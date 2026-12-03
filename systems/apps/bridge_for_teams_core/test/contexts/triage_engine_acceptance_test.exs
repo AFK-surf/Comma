@@ -44,6 +44,33 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
       do: raise("ordinary intake must not call a selection model")
   end
 
+  defmodule SilenceIntakeGate do
+    @behaviour SalixIM.Ports.TriageIntakeGate
+
+    @impl true
+    def evaluate(snapshot, identity, _opts) do
+      owner = SystemsRuntime.fetch_env!(:bridge_for_teams_core, :triage_acceptance_owner)
+      SystemsRuntime.Proc.send(owner, {:intake_gate_called, snapshot, identity})
+
+      {:silence, "no_actionable_request",
+       "Stage-1 intake gate classified ambient chatter with no actionable request (silence_bp=9600, confidence_bp=9200).",
+       %{"provider" => "typesafe", "model" => "jev-1.13.0"}}
+    end
+  end
+
+  defmodule FullCmftStub do
+    def resolve_cmft_project(group_id) do
+      {:ok, {:cmft, %{salix_group_id: group_id, cmft_workspace_mode: "full"}}}
+    end
+  end
+
+  defmodule CrashingIntakeGate do
+    @behaviour SalixIM.Ports.TriageIntakeGate
+
+    @impl true
+    def evaluate(_snapshot, _identity, _opts), do: raise("transient gate outage")
+  end
+
   defmodule NoWakeWorkerDelivery do
     def notify_conversation(agent, source),
       do: SalixIM.TestSupport.ConversationDelivery.notify(__MODULE__, agent, source)
@@ -774,6 +801,86 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
              end)
 
     refute_receive {:slack_reply_posted, _}
+  end
+
+  test "Stage-1 intake gate silences ambient chatter without creating a Worker Task or waking CMFT Router, and fails open on error",
+       %{authority: authority, project: project} do
+    previous_gate = SystemsRuntime.get_env(:salix_im, :triage_intake_gate)
+    previous_cmft = SystemsRuntime.get_env(:bridge_for_teams_core, :triage_cmft_mod)
+
+    on_exit(fn ->
+      SystemsRuntime.put_env(:salix_im, :triage_intake_gate, previous_gate)
+
+      if is_nil(previous_cmft),
+        do: SystemsRuntime.delete_env(:bridge_for_teams_core, :triage_cmft_mod),
+        else: SystemsRuntime.put_env(:bridge_for_teams_core, :triage_cmft_mod, previous_cmft)
+    end)
+
+    # 1. Ambient chatter silenced by Stage-1 gate: 0 Tasks created, 0 CMFT Router wakes, replay valid.
+    SystemsRuntime.put_env(:salix_im, :triage_intake_gate, SilenceIntakeGate)
+    SystemsRuntime.put_env(:bridge_for_teams_core, :triage_cmft_mod, FullCmftStub)
+    namespace = "triage-gate-silence-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    server = start_engine!(namespace, debounce_ms: 50)
+    Fixture.put_thread([Fixture.mirrored_message(Fixture.root_ts(), "U_LIN", "thanks everyone!")])
+    _receipt = Fixture.admit_root!(server, authority, "Ev-gate-silence", "thanks everyone!")
+
+    run = Fixture.await_run!(server)
+    assert run["status"] == "evaluated"
+    assert run["evaluator"]["schema"] == "comma.triage-intake-gate.v1"
+    assert run["evaluator"]["request_count"] == 1
+    assert run["model_request_count"] == 1
+    assert run["model"] == "jev-1.13.0"
+    assert {:ok, ^run} = Triage.replay(server, run["run_id"])
+    assert_received {:intake_gate_called, gate_snapshot, gate_identity}
+    assert gate_identity.agent_id == authority["inbound_agent_id"]
+
+    # Confirm the real TriageContext snapshot carries actor_ref and FileAttachments catalogue map.
+    [projected_msg] = get_in(gate_snapshot, ["slack_context", "messages"])
+    assert is_binary(projected_msg["actor_ref"])
+
+    assert %{"items" => [], "total_count" => 0, "truncated" => false} =
+             projected_msg["file_attachments"]
+
+    refute Map.has_key?(gate_snapshot["slack_context"], "channel_name")
+
+    assert {:ok, %{claimed: claimed, applied: applied, failed: 0}} =
+             ProductEffectWorker.process_once(
+               adapter: AuditSink,
+               holder: "triage-gate-silence",
+               batch_size: 50
+             )
+
+    assert claimed >= 1
+    assert applied == claimed
+
+    assert {:ok, [outcome]} = TriageProductRuntime.recent_outcomes(project.id)
+    assert outcome.state == :applied
+    assert outcome.result["external_writes"] == 0
+    assert outcome.result["communication"]["reason"] == "no_actionable_request"
+    assert outcome.result["metadata"]["delegations"] == []
+    refute_received {:worker_delivery, _}
+
+    # 2. Gate crash fails open and hands off to the single CMFT Router on CMFT full swarms.
+    SystemsRuntime.put_env(:salix_im, :triage_intake_gate, CrashingIntakeGate)
+    namespace2 = "triage-gate-failopen-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    server2 = start_engine!(namespace2, debounce_ms: 50)
+    text2 = "Did the staging deploy finish?"
+    Fixture.put_thread([Fixture.mirrored_message(ts(10), "U_LIN", text2)])
+
+    _receipt2 =
+      Fixture.admit_root!(server2, authority, "Ev-gate-failopen", text2, root_ts: ts(10))
+
+    run2 = Fixture.await_run!(server2)
+    assert run2["status"] == "evaluated"
+    assert run2["evaluator"]["schema"] == "comma.triage-worker-assignment.v1"
+    assert {:ok, ^run2} = Triage.replay(server2, run2["run_id"])
+
+    {:ok, [claim2]} = Fixture.claim_round!(%{namespace: namespace2, run: run2}, "cmft-failopen")
+    [delegation2] = claim2.payload["delegations"]
+    req2 = "triage-delegation:#{claim2.obligation_id}:0"
+    assert {:ok, prepared2} = BridgeForTeams.TriageDelegation.prepare(claim2, delegation2, req2)
+    assert is_map(prepared2.handoff)
+    refute Map.has_key?(prepared2, :worker_agent_id)
   end
 
   defp claim_triage_route!(authority, target) do

@@ -1118,74 +1118,50 @@ defmodule SalixIM.MailInteractionTest do
     refute Map.has_key?(result_entries, MailInteraction.key("internal", "stale-byte"))
   end
 
-  test "humanize_home_content replaces known Slack and Feishu IDs in prose and question blocks while preserving URLs and code" do
+  test "public projection drops legacy display_names and internal presented_seq, and present clears stale presented_seq" do
     now = 1_000_000_000
+    key = MailInteraction.key("slack-1", "t1")
 
     conversation =
-      %{"metadata" => %{}}
-      |> run(now, %{
+      %{
+        "metadata" => %{
+          "mail_interactions" => %{
+            key => %{
+              "owner_id" => "user-1",
+              "account_id" => "slack-1",
+              "thread_id" => "t1",
+              "message_id" => "m0",
+              "generation" => 1,
+              "state" => "active",
+              "presented_seq" => 42,
+              "display_names" => %{"channels" => %{"C01" => "general"}}
+            }
+          }
+        }
+      }
+
+    public_before = MailInteraction.public(MailInteraction.entries(conversation)[key])
+    refute Map.has_key?(public_before, "display_names")
+    refute Map.has_key?(public_before, "presented_seq")
+
+    updated =
+      run(conversation, now, %{
         "action" => "present",
         "automatic" => true,
         "urgency" => "high",
-        "key" => MailInteraction.key("slack-1", "t1"),
-        "request_id" => "req-dn-1",
+        "key" => key,
+        "generation" => 1,
+        "request_id" => "req-clear-seq",
         "account_id" => "slack-1",
         "thread_id" => "t1",
         "message_id" => "m1",
-        "source_url" => "https://acme.slack.com/archives/C0BEVT4QPC7/p1796190000000000",
-        "channel" => "#comma-ios",
-        "display_names" => %{
-          "channels" => %{"C0BEVT4QPC7" => "comma-ios"},
-          "users" => %{"U09KNU8QD1V" => "pengxiao"}
-        },
+        "source_url" => "https://acme.slack.com/archives/C01/p1",
+        "channel" => "#general",
         "text" => "Ping"
       })
-      |> run(now + 1, %{
-        "action" => "present",
-        "automatic" => true,
-        "urgency" => "high",
-        "key" => MailInteraction.key("feishu-1", "t2"),
-        "request_id" => "req-dn-2",
-        "account_id" => "feishu-1",
-        "thread_id" => "t2",
-        "message_id" => "m2",
-        "source_url" => "https://applink.feishu.cn/client/chat/open?openChatId=oc_launch99",
-        "channel" => "Comma 研发群",
-        "text" => "Lark ping"
-      })
 
-    url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1796190000000000"
-
-    content = [
-      %{
-        "type" => "text",
-        "text" =>
-          "<@U09KNU8QD1V> 在 <#C0BEVT4QPC7> 和 #C0BEVT4QPC7 提到 oc_launch99，<!here> 原消息见 #{url}，代码 `#C0BEVT4QPC7` 和\n```\noc_launch99 <@U09KNU8QD1V>\n```\n未解析 #C99999999 保留。"
-      },
-      %{
-        "type" => "question",
-        "prompt" => "要在 #C0BEVT4QPC7 回复 <@U09KNU8QD1V> 吗？",
-        "choices" => [
-          %{
-            "id" => "c1",
-            "label" => "回复 oc_launch99",
-            "description" => "在 <#C0BEVT4QPC7> 里同步状态"
-          }
-        ]
-      }
-    ]
-
-    [text_block, question_block] = MailInteraction.humanize_home_content(content, conversation)
-
-    assert text_block["text"] ==
-             "@pengxiao 在 #comma-ios 和 #comma-ios 提到 Comma 研发群，@here 原消息见 #{url}，代码 `#C0BEVT4QPC7` 和\n```\noc_launch99 <@U09KNU8QD1V>\n```\n未解析 #C99999999 保留。"
-
-    assert question_block["prompt"] == "要在 #comma-ios 回复 @pengxiao 吗？"
-    assert hd(question_block["choices"])["label"] == "回复 Comma 研发群"
-    assert hd(question_block["choices"])["description"] == "在 #comma-ios 里同步状态"
-
-    # Public projection strips internal display_names map.
-    entry = MailInteraction.entries(conversation)[MailInteraction.key("slack-1", "t1")]
+    entry = MailInteraction.entries(updated)[key]
+    refute Map.has_key?(entry, "presented_seq")
     refute Map.has_key?(MailInteraction.public(entry), "display_names")
   end
 end

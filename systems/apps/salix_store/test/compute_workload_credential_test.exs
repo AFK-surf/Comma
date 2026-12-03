@@ -57,5 +57,8 @@ defmodule SalixStore.Compute.WorkloadCredentialTest do
 
     assert {:error, :credential_signer_unavailable} =
              WorkloadCredential.issue("workload-1", nil, ["runtime"], 60)
+
+    assert {:error, :credential_signer_unavailable} =
+             WorkloadCredential.verify_connect(credential["token"])
   end
 end

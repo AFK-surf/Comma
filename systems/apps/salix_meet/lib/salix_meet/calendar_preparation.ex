@@ -7,8 +7,29 @@ defmodule SalixMeet.CalendarPreparation do
   # They are still ours: the next writeback replaces them.
   @legacy_block_begin "<!-- cue:meeting-preparation:begin -->"
   @legacy_block_end "<!-- cue:meeting-preparation:end -->"
+  @legacy_block_re ~r/<!--\s*cue:meeting-preparation:begin\s*-->.*?<!--\s*cue:meeting-preparation:end\s*-->/si
+  @legacy_unclosed_re ~r/<!--\s*cue:meeting-preparation:begin\s*-->.*\z/si
   @max_report_bytes 16_000
   @max_description_bytes 128_000
+
+  @doc """
+  Removes pre-rename (`<!-- cue:meeting-preparation:begin -->`) calendar
+  preparation blocks (including truncated unclosed tails) while preserving human
+  notes and current `<!-- comma:meeting-preparation:begin -->` blocks.
+  """
+  def strip_legacy_block(text) when is_binary(text) do
+    if Regex.match?(~r/cue:meeting-preparation/i, text) do
+      text
+      |> then(&Regex.replace(@legacy_block_re, &1, ""))
+      |> then(&Regex.replace(@legacy_unclosed_re, &1, ""))
+      |> then(&Regex.replace(~r/\n{3,}/, &1, "\n\n"))
+      |> String.trim()
+    else
+      text
+    end
+  end
+
+  def strip_legacy_block(other), do: other
 
   @doc "Preserve all bytes outside the single Comma block; reject ambiguous boundaries."
   def merge(description, report)

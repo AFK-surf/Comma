@@ -48,6 +48,41 @@ defmodule BridgeForTeamsWeb.DashboardAPIPersonalLinksTest do
            ).allow_cft_to_personal
   end
 
+  test "CXO global read: off by default, owners alone turn it on", %{
+    conn: conn,
+    org: org
+  } do
+    path = "/dashboard/api/v1/orgs/#{org.slug}/settings/cxo-global-read"
+
+    assert %{"data" => %{"enabled" => false, "effective_at" => nil}} =
+             conn |> get(path) |> json_response(200)
+
+    for role <- ~w(admin member) do
+      other = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, other.id, role)
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               build_conn()
+               |> log_in_user(other)
+               |> put(path, %{"enabled" => true})
+               |> json_response(403)
+    end
+
+    assert %{"error" => %{"code" => "invalid_policy"}} =
+             conn |> put(path, %{"enabled" => "yes"}) |> json_response(422)
+
+    assert %{"data" => %{"enabled" => true, "effective_at" => at}} =
+             conn |> put(path, %{"enabled" => true}) |> json_response(200)
+
+    assert is_binary(at)
+
+    assert [_audit] =
+             Observability.list_audit_logs(org.id,
+               action: "org.cxo_global_read.updated",
+               result: "ok"
+             )
+  end
+
   test "a member approves a link for their own membership; Comma completes it", %{
     conn: conn,
     org: org

@@ -29,4 +29,20 @@
     <item name="settings_change_email_input" type="id" />
     <item name="settings_change_email_code_input" type="id" />
     <item name="settings_delete_account_email_input" type="id" />
+    <item name="settings_meetings" type="id" />
+    <item name="settings_debug" type="id" />
+    <item name="settings_debug_personal_meeting_bot" type="id" />
+    <item name="meetings_card" type="id" />
+    <item name="meetings_view_task" type="id" />
+    <item name="meetings_leave" type="id" />
+    <item name="meetings_invite" type="id" />
+    <item name="meetings_bot_name" type="id" />
+    <item name="meetings_language" type="id" />
+    <item name="meetings_autojoin" type="id" />
+    <item name="meetings_retain_audio" type="id" />
+    <item name="meetings_prefer_local" type="id" />
+    <item name="meetings_join_link" type="id" />
+    <item name="meetings_join_paste" type="id" />
+    <item name="meetings_join_title" type="id" />
+    <item name="meetings_join" type="id" />
 </resources>

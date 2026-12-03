@@ -34,6 +34,9 @@ defmodule Comma.Salix.Client do
   @callback enter_meeting_task(map(), String.t(), map()) :: {:ok, map()} | {:error, term()}
   @callback update_meeting_task(map(), String.t(), String.t(), map()) ::
               {:ok, map()} | {:error, term()}
+  @callback join_personal_meeting(map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  @callback leave_personal_meeting(map(), String.t()) :: {:ok, map()} | {:error, term()}
+  @callback list_personal_meetings(map(), keyword()) :: {:ok, map()} | {:error, term()}
   @doc """
   Create the Task an accepted Task Request asks for (`Comma.TaskRequests`).
   `attrs` carries `title`, `content`, `client_request_id`, `owner_user_id`,
@@ -85,6 +88,9 @@ defmodule Comma.Salix.Client do
                       create_requested_task: 3,
                       create_collaborative_task: 2,
                       update_meeting_task: 4,
+                      join_personal_meeting: 3,
+                      leave_personal_meeting: 2,
+                      list_personal_meetings: 2,
                       get_group_conversation_participant_history: 4
   @callback list_group_conversation_pins(workspace :: map()) ::
               {:ok, map()} | {:error, term()}
@@ -686,6 +692,9 @@ defmodule Comma.Salix.Client do
 
   def suspend_workspace_scope(workspace),
     do: call_optional(:suspend_workspace_scope, [workspace])
+
+  def resume_workspace_scope(workspace),
+    do: call_optional(:resume_workspace_scope, [workspace])
 
   def retire_collaboration_group(group),
     do: call_optional(:retire_collaboration_group, [group])

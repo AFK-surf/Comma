@@ -670,6 +670,96 @@ describe("ConversationChannel", () => {
     ).toBeUndefined();
   });
 
+  it("normalizes matching reply_preview excerpts, drops mismatched ones, and updates on change", () => {
+    const base: SalixMessage = {
+      actor_type: "agent",
+      agent_id: "router-a",
+      message_id: "reply-1",
+      kind: "message",
+      content: [{ type: "text", text: "截图好了" }],
+      reply_to_message_id: "origin-1",
+      thread_root_message_id: "origin-1",
+      reply_preview: {
+        message_id: "origin-1",
+        role: "user",
+        actor_type: "user",
+        user_id: "usr1_owner",
+        text: "帮我生成两张 App 浅色模式对比截图",
+      },
+    };
+    const initial = normalizeServerMessages([base], [], "user_chat");
+    expect(initial[0]?.replyPreview).toEqual({
+      messageId: "origin-1",
+      role: "user",
+      actorType: "user",
+      createdBy: "usr1_owner",
+      text: "帮我生成两张 App 浅色模式对比截图",
+    });
+    expect(normalizeServerMessages([base], initial, "user_chat")).toBe(initial);
+
+    const updated = normalizeServerMessages(
+      [
+        {
+          ...base,
+          reply_preview: {
+            message_id: "origin-1",
+            role: "user",
+            actor_type: "user",
+            text: "",
+            attachment_name: "design.png",
+          },
+        },
+      ],
+      initial,
+      "user_chat"
+    );
+    expect(updated).not.toBe(initial);
+    expect(updated[0]?.replyPreview).toEqual({
+      messageId: "origin-1",
+      role: "user",
+      actorType: "user",
+      text: "",
+      attachmentName: "design.png",
+    });
+
+    const mismatched = normalizeServerMessages(
+      [
+        {
+          ...base,
+          reply_preview: {
+            message_id: "other-msg",
+            role: "user",
+            actor_type: "user",
+            text: "Wrong target",
+          },
+        },
+      ],
+      [],
+      "user_chat"
+    );
+    expect(mismatched[0]?.replyPreview).toBeUndefined();
+  });
+
+  it("drops malformed or future-role reply_preview without rejecting the message", async () => {
+    const { salixMessageSchema } = await import("../../../comma/api-schemas");
+    const parsed = salixMessageSchema.parse({
+      message_id: "msg1_future",
+      kind: "message",
+      actor_type: "agent",
+      reply_to_message_id: "msg1_origin",
+      reply_preview: {
+        message_id: "msg1_origin",
+        role: "system",
+        actor_type: "system",
+        text: "Future role excerpt",
+      },
+      content: [{ type: "text", text: "Reply still parses" }],
+      created_at: 1_700_000_000_000,
+    });
+    expect(parsed.message_id).toBe("msg1_future");
+    expect(parsed.reply_preview).toBeUndefined();
+  });
+
   it("shows platform inputs and delivered replies without their private prompt envelopes", () => {
     const incoming: SalixMessage = {
       message_id: "wechat-input",
@@ -3744,6 +3834,72 @@ describe("ConversationChannel", () => {
     expect(channel.getSnapshot().participantStatus?.loopWake).toBeUndefined();
     channel.stop();
     vi.useRealTimers();
+  });
+
+  it("projects an agent_task's parent_messages as originMessages and preserves them across subsequent snapshots", async () => {
+    const api = createConversationApi();
+    const accepted = conversation(
+      {
+        kind: "agent_task",
+        status: "completed",
+        updated_at: 2,
+      },
+      [message("msg_1", "assistant", "请排查这个超时告警")]
+    );
+    api.client.acceptTaskReview = vi.fn(async () => accepted);
+    const channel = createChannel(api, { initialKind: "agent_task" });
+    channel.start();
+
+    api.resolvePoll(0, {
+      conversation: conversation(
+        {
+          kind: "agent_task",
+          status: "ready_for_review",
+          review_version: 1,
+          updated_at: 1,
+          parent_conversation_id: "cnv_home",
+          parent_message: message(
+            "msg_home_origin_2",
+            "user",
+            "重点看近 24 小时慢请求"
+          ),
+          parent_messages: [
+            message("msg_home_origin_1", "user", "帮我排查接口偶发 504"),
+            message("msg_home_origin_2", "user", "重点看近 24 小时慢请求"),
+          ],
+        },
+        [message("msg_1", "assistant", "请排查这个超时告警")]
+      ),
+      notModified: false,
+    });
+    await flushMicrotasks();
+
+    const first = channel.getSnapshot();
+    expect(first.originConversationId).toBe("cnv_home");
+    expect(first.originMessages?.map((item) => item.messageId)).toEqual([
+      "msg_home_origin_1",
+      "msg_home_origin_2",
+    ]);
+
+    const projected = conversationProjectionSchema.parse(
+      toConversationProjection(first, {
+        groupId: "grp_1",
+        workspaceId: "wsp_1",
+      })
+    );
+    expect(projected.originConversationId).toBe("cnv_home");
+    expect(projected.originMessages?.map((item) => item.messageId)).toEqual([
+      "msg_home_origin_1",
+      "msg_home_origin_2",
+    ]);
+
+    await start(channel.acceptTaskReview(1));
+    expect(channel.getSnapshot().originMessages?.map((item) => item.messageId)).toEqual(
+      ["msg_home_origin_1", "msg_home_origin_2"]
+    );
+    expect(channel.getSnapshot().originConversationId).toBe("cnv_home");
+
+    channel.stop();
   });
 
   it("clears Participant-owned realtime state when its owner becomes unavailable", () => {

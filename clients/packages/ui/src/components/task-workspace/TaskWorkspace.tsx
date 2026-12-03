@@ -135,6 +135,8 @@ export type TaskWorkspaceProps = {
    * control.
    */
   workerFilterOptions?: readonly TaskWorker[];
+  /** One line shown under the toolbar, above the Tasks (the sandbox keepalive), or nothing. */
+  notice?: ReactNode;
 };
 
 const TASKS_NOT_CONNECTED_TOAST_ID = "tasks-not-connected";
@@ -184,6 +186,7 @@ export function TaskWorkspace({
   tasks = [],
   userEmail,
   workerFilterOptions,
+  notice,
 }: TaskWorkspaceProps) {
   const rootRef = useRef<HTMLElement | null>(null);
   const locale = useCommaLocale();
@@ -635,6 +638,7 @@ export function TaskWorkspace({
             actions={toolbarActions}
             label={isFiltered ? messages.tasks_filtered() : messages.tasks_all()}
           />
+          {notice}
 
           <div className="min-h-0 min-w-0 flex-1">
             {view === "feed" ? (

@@ -99,6 +99,8 @@ export interface MenuItemProps<T extends object = object> extends Omit<
    * description, not as part of its name.
    */
   note?: ReactNode;
+  /** Marks a non-selectable row (such as a submenu trigger whose chosen value lives inside it) as checked. */
+  selected?: boolean;
   /**
    * How a selectable row shows its state: a checkbox for multi-select filters,
    * or a plain checkmark (Central checkmark-1) for single-select pickers, where
@@ -175,6 +177,7 @@ export const MenuItem = <T extends object = object>({
   icon,
   layout = "row",
   note,
+  selected,
   selectionIndicator,
   shortcut,
   textValue,
@@ -196,11 +199,13 @@ export const MenuItem = <T extends object = object>({
           state.isDisabled && menuItemClasses.disabled
         )
       }
+      data-checked={selected ? "true" : undefined}
       data-slot="menu-item"
       data-appearance={appearance}
       data-tone={tone}
     >
       {(state) => {
+        const isSelected = selected ?? state.isSelected;
         const isActive =
           !state.isDisabled &&
           (state.isPressed ||
@@ -259,7 +264,7 @@ export const MenuItem = <T extends object = object>({
               {selectionIndicator === "check" ? (
                 <span
                   aria-hidden
-                  className={cx(menuItemClasses.icon, !state.isSelected && "invisible")}
+                  className={cx(menuItemClasses.icon, !isSelected && "invisible")}
                   data-slot="menu-item-selection-indicator"
                 >
                   <CheckLargeIcon />
@@ -714,6 +719,7 @@ const SelectionAlignedMenuPopover = forwardRef<
     animation = "auto",
     children,
     className,
+    closeSubmenusOnPointerLeave = false,
     offset,
     placement = "bottom start",
     selectionAlign,
@@ -727,15 +733,47 @@ const SelectionAlignedMenuPopover = forwardRef<
   // both hosts.
   const overlayState = useContext(OverlayTriggerStateContext);
   const isOpen = props.isOpen ?? rootMenuState?.isOpen ?? overlayState?.isOpen ?? false;
+  const inheritedGroup = useContext(MenuPopoverGroupContext);
+  const ownedGroup = useRef<MenuPopoverGroup>({
+    popovers: new Set(),
+    rootPopover: null,
+    safeAreaControllers: new Set(),
+    onSafeAreaReleaseOutside: null,
+  }).current;
+  const [safeAreaController] = useState(() => createMenuSafeAreaController());
+  const group = closeSubmenusOnPointerLeave ? ownedGroup : inheritedGroup;
+  const handleKeyDownCapture = useCallback(
+    (event: KeyboardEvent) => {
+      if (!event.defaultPrevented && event.currentTarget instanceof HTMLElement) {
+        preserveSubmenuTriggerFocus(event.currentTarget, event.key, group);
+      }
+    },
+    [group]
+  );
+  const attachSafeAreaParent = useCallback(
+    (popover: HTMLDivElement | null) => {
+      safeAreaController.attachParent(popover);
+    },
+    [safeAreaController]
+  );
   const popoverElementRef = useRef<HTMLDivElement | null>(null);
-  const popoverRef = useMemo(() => mergeRefs(ref, popoverElementRef), [ref]);
+  const combinedRef = useMemo(
+    () => mergeRefs(ref, popoverElementRef, attachSafeAreaParent),
+    [attachSafeAreaParent, ref]
+  );
+  const popoverRef = useMenuPopoverRef(
+    group,
+    combinedRef,
+    closeSubmenusOnPointerLeave,
+    handleKeyDownCapture
+  );
   const resolvedAnimation = animation === "auto" ? "anchor" : animation;
   const size = selectionAlign.size ?? "sm";
   const aligned = useSelectionAlignedPopover({
     // A menu row's check and icon lie before its text, so the menu moves
     // sideways to open the checked row's text over the trigger's.
     checkedLabelSelector:
-      '[data-slot="menu-item"][aria-checked="true"] [data-slot="menu-item-label"]',
+      '[data-slot="menu-item"]:is([aria-checked="true"], [data-checked="true"]) [data-slot="menu-item-label"]',
     chromeBorderWidth: borderWidth["0-5"],
     isOpen,
     items: selectionAlign.items,
@@ -748,6 +786,21 @@ const SelectionAlignedMenuPopover = forwardRef<
   });
   useOpeningClickKeepsMenuOpen(isOpen, popoverElementRef, selectionAlign.triggerRef);
   useSelectionAsideWhileOpen(isOpen, props.isNonModal, popoverElementRef);
+  useCloseSubmenusOnPointerLeave(closeSubmenusOnPointerLeave, ownedGroup);
+
+  useEffect(() => {
+    if (!group) return;
+    group.safeAreaControllers.add(safeAreaController);
+    safeAreaController.setOnReleaseOutsideGroup((point) => {
+      group.onSafeAreaReleaseOutside?.(point);
+    });
+    return () => {
+      group.safeAreaControllers.delete(safeAreaController);
+      safeAreaController.setOnReleaseOutsideGroup(null);
+    };
+  }, [group, safeAreaController]);
+
+  useEffect(() => () => safeAreaController.destroy(), [safeAreaController]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -755,14 +808,14 @@ const SelectionAlignedMenuPopover = forwardRef<
     // way macOS highlights the row the pointer is already resting on.
     const frame = uiClock.frame(() => {
       const checked = popoverElementRef.current?.querySelector<HTMLElement>(
-        '[data-slot="menu-item"][aria-checked="true"]'
+        '[data-slot="menu-item"]:is([aria-checked="true"], [data-checked="true"])'
       );
       checked?.focus({ preventScroll: true });
     });
     return () => frame();
   }, [isOpen]);
 
-  return (
+  const popover = (
     <AriaPopover
       {...props}
       ref={popoverRef}
@@ -784,6 +837,7 @@ const SelectionAlignedMenuPopover = forwardRef<
       }
       data-animation={resolvedAnimation}
       data-slot="menu-popover"
+      data-submenu-safe-area={SUBMENU_SAFE_AREA_MANAGED}
     >
       <ScrollArea
         ref={aligned.scrollViewportRef}
@@ -803,6 +857,20 @@ const SelectionAlignedMenuPopover = forwardRef<
       </ScrollArea>
       <SelectionAlignedRevealIndicator onReveal={aligned.revealAllContent} />
     </AriaPopover>
+  );
+
+  const providedPopover = (
+    <ParentMenuSafeAreaContext.Provider value={safeAreaController}>
+      {popover}
+    </ParentMenuSafeAreaContext.Provider>
+  );
+
+  return closeSubmenusOnPointerLeave ? (
+    <MenuPopoverGroupContext.Provider value={ownedGroup}>
+      {providedPopover}
+    </MenuPopoverGroupContext.Provider>
+  ) : (
+    providedPopover
   );
 });
 

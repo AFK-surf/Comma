@@ -423,17 +423,26 @@ defmodule CommaWeb.MiniAppPort do
     with {:ok, %{"router_agent_id" => router}} when is_binary(router) <-
            SalixIM.GroupDirectory.get_group(group),
          {:ok, created} <-
-           SalixIM.TaskPlacement.create_task_conversation(group, router, %{
-             "runs_on" => %{"kind" => "sandbox"},
-             "repo" => %{"owner" => app.repo_owner, "name" => app.repo_name, "base_ref" => "main"},
-             "mini_app" => %{"app_id" => app.id},
-             "content" => text,
-             "title" => "Remix #{source_app.name}",
-             "client_request_id" => "comma-mini-app-remix:" <> app.id,
-             "owner_user_id" => user["id"],
-             "initial_author" => "owner",
-             "source_refs" => %{"origin_agent_id" => router}
-           }) do
+           SalixIM.TaskPlacement.create_task_conversation(
+             group,
+             router,
+             %{
+               "runs_on" => %{"kind" => "sandbox"},
+               "repo" => %{
+                 "owner" => app.repo_owner,
+                 "name" => app.repo_name,
+                 "base_ref" => "main"
+               },
+               "mini_app" => %{"app_id" => app.id},
+               "content" => text,
+               "title" => "Remix #{source_app.name}",
+               "client_request_id" => "comma-mini-app-remix:" <> app.id,
+               "owner_user_id" => user["id"],
+               "initial_author" => "owner",
+               "source_refs" => %{"origin_agent_id" => router}
+             },
+             %{requester_user_id: user["id"]}
+           ) do
       {:ok, %{"group_id" => group, "conversation_id" => created["conversation_id"]}}
     else
       {:error, _} = error -> error

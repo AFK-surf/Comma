@@ -17,13 +17,13 @@ export interface TaskRunOption {
   place: ChatTaskRun["place"];
   /** The model's name; absent for a default, which `runtime` names on a computer. */
   model?: string;
-  runtime?: "codex" | "claude";
+  runtime?: "codex" | "claude" | "agy";
   /** The model's maker, whose mark the picker shows (`comma` for Comma's own). */
   vendor?: string;
 }
 
-const RUNTIMES = ["claude", "codex"] as const;
-const RUNTIME_VENDOR = { claude: "anthropic", codex: "openai" } as const;
+const RUNTIMES = ["claude", "codex", "agy"] as const;
+const RUNTIME_VENDOR = { claude: "anthropic", codex: "openai", agy: "google" } as const;
 
 /** A computer takes a Task now: connected, and its station speaks the Tasks protocol. */
 const takesTasks = (device: ShownDevice) =>

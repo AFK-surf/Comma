@@ -563,6 +563,50 @@ defmodule CommaWeb.AccountDeletionTest do
              )
   end
 
+  test "deleting an account with Apple login sessions clears login_identity_id before removing identities",
+       ctx do
+    {:ok, identity} =
+      %Identity{}
+      |> Identity.changeset(%{
+        user_id: ctx.user["id"],
+        provider: "apple",
+        issuer: "https://appleid.apple.com",
+        subject: "apple-sub-#{ctx.prefix}",
+        email_snapshot: ctx.email,
+        email_verified: true,
+        last_authenticated_at: SystemsClock.utc_now()
+      })
+      |> Repo.insert()
+
+    {:ok, issued} =
+      Comma.Accounts.SessionIssuer.issue(ctx.user,
+        auth_method: "apple",
+        login_identity_id: identity.id
+      )
+
+    challenge = call(:post, "/v1/comma/me/account-deletion/code", %{}, ctx.token) |> json()
+
+    deleted =
+      call(
+        :post,
+        "/v1/comma/me/account-deletion",
+        %{"challenge_id" => challenge["challenge_id"], "code" => challenge["code"]},
+        ctx.token
+      )
+
+    assert deleted.status == 200
+    {:ok, scheduled_at, 0} = DateTime.from_iso8601(json(deleted)["deletion_scheduled_at"])
+
+    assert :ok = Comma.AccountDeletion.delete_due(scheduled_at)
+
+    assert Repo.get!(User, ctx.user["id"]).status == "deleted"
+    refute Repo.exists?(from(i in Identity, where: i.user_id == ^ctx.user["id"]))
+
+    session = Repo.get!(Comma.Accounts.AuthSession, issued["session_id"])
+    assert %DateTime{} = session.revoked_at
+    assert is_nil(session.login_identity_id)
+  end
+
   defp ensure_billing_account(workspace) do
     BillingCore.Accounts.ensure_account(%{
       billing_account_id: workspace.billing_owner_id,

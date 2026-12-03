@@ -12,6 +12,7 @@ defmodule SalixWeb.Auth do
   plug entirely — willow's `Handler()` branches before the API mux).
   """
   import Plug.Conn
+  require Logger
 
   alias Salix.Control.Tenants
 
@@ -217,7 +218,26 @@ defmodule SalixWeb.Auth do
       |> assign(:tenant_id, tenant_id)
       |> assign(:connector_workload, workload)
     else
-      _ -> deny(conn)
+      {:error, :credential_signer_unavailable} ->
+        Logger.warning(
+          "workload connect rejected stage=auth status=503 reason=credential_signer_unavailable"
+        )
+
+        unavailable(conn)
+
+      {:error, reason} ->
+        reason_label = if is_atom(reason), do: Atom.to_string(reason), else: "invalid"
+
+        Logger.info("workload connect rejected stage=auth status=401 reason=#{reason_label}")
+
+        deny(conn)
+
+      nil ->
+        Logger.info(
+          "workload connect rejected stage=auth status=401 reason=environment_not_found"
+        )
+
+        deny(conn)
     end
   end
 

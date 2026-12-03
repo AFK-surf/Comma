@@ -54,6 +54,7 @@ defmodule BridgeForTeams.Salix.Erpc do
 
   @tenants Salix.Control.Tenants
   @groups Salix.Control.Groups
+  @cxo_global_read Salix.Control.CxoGlobalRead
   @oauth_apps Salix.Control.OAuthApps
   @composio_settings Salix.Control.ComposioSettings
   @m2square_settings Salix.Control.M2squareSettings
@@ -111,6 +112,9 @@ defmodule BridgeForTeams.Salix.Erpc do
   @task_place SalixAgent.TaskPlace
   @task_placement SalixIM.TaskPlacement
   @skill_catalog SalixAgent.SkillCatalog
+  @dreaming_skill_cards SalixIM.DreamingSkillCards
+  @cross_swarm_ask_cards SalixIM.CrossSwarmAskCards
+  @cross_swarm_ask_replies SalixIM.CrossSwarmAskReplies
   @env_control SalixEnv.Control
   @connector_tokens SalixEnv.ConnectorTokens
   @group_api_keys Salix.Control.GroupApiKeys
@@ -923,6 +927,10 @@ defmodule BridgeForTeams.Salix.Erpc do
       )
 
   @impl true
+  def apply_cxo_global_read(tenant_id, request),
+    do: call(@cxo_global_read, :apply, [tenant_id, request], hint: tenant_id)
+
+  @impl true
   def verify_conversation_audience(tenant_id, group_id, connect_id, scope_id) do
     scope = %{tenant_id: tenant_id, group_id: group_id, connect_id: connect_id}
 
@@ -1378,9 +1386,9 @@ defmodule BridgeForTeams.Salix.Erpc do
     do: call(@oauth_bindings, :update, [group_id, binding_id, attrs], hint: group_id)
 
   @impl true
-  def start_oauth_authorization(tenant_id, group_id, provider, params),
+  def start_oauth_authorization(tenant_id, group_id, provider, params, opts),
     do:
-      call(@oauth_flow, :start_authorization, [tenant_id, group_id, provider, params],
+      call(@oauth_flow, :start_authorization, [tenant_id, group_id, provider, params, opts],
         hint: group_id
       )
 
@@ -1688,6 +1696,76 @@ defmodule BridgeForTeams.Salix.Erpc do
   @impl true
   def delete_agent_skill(agent_id, tenant_id, skill_id, actor),
     do: call(@skill_catalog, :delete, [agent_id, tenant_id, skill_id, actor], hint: agent_id)
+
+  @impl true
+  def publish_dreaming_skill(group_id, attrs),
+    do: call(@skill_catalog, :publish_cxo_dreaming, [group_id, attrs], hint: group_id)
+
+  @impl true
+  def retract_dreaming_skill(group_id, skill_id, proposal_id),
+    do:
+      call(@skill_catalog, :retract_cxo_dreaming, [group_id, skill_id, proposal_id],
+        hint: group_id
+      )
+
+  @impl true
+  def send_dreaming_skill_card(tenant_id, group_id, connect_id, open_id, view),
+    do:
+      call(@dreaming_skill_cards, :send, [tenant_id, group_id, connect_id, open_id, view],
+        hint: group_id
+      )
+
+  @impl true
+  def update_dreaming_skill_card(tenant_id, group_id, connect_id, message_id, view),
+    do:
+      call(@dreaming_skill_cards, :update, [tenant_id, group_id, connect_id, message_id, view],
+        hint: group_id
+      )
+
+  # A previous Salix does not implement it. Never fall back to ordinary Task create.
+  @impl true
+  def create_cxo_dreaming_task_conversation(group_id, router_agent_id, attrs, context) do
+    @task_placement
+    |> call(
+      :create_cxo_dreaming_task_conversation,
+      [group_id, router_agent_id, attrs, context],
+      hint: group_id
+    )
+    |> unknown_before_release(@task_placement)
+  end
+
+  # A previous Salix does not implement it. Never fall back to ordinary Task create.
+  @impl true
+  def create_cross_swarm_ask_task_conversation(group_id, router_agent_id, attrs, context) do
+    @task_placement
+    |> call(
+      :create_cross_swarm_ask_task_conversation,
+      [group_id, router_agent_id, attrs, context],
+      hint: group_id
+    )
+    |> unknown_before_release(@task_placement)
+  end
+
+  @impl true
+  def deliver_cross_swarm_ask_reply(group_id, attrs) do
+    @cross_swarm_ask_replies
+    |> call(:deliver, [group_id, attrs], hint: group_id)
+    |> unknown_before_release(@cross_swarm_ask_replies)
+  end
+
+  @impl true
+  def send_cross_swarm_ask_card(tenant_id, group_id, connect_id, open_id, view),
+    do:
+      call(@cross_swarm_ask_cards, :send, [tenant_id, group_id, connect_id, open_id, view],
+        hint: group_id
+      )
+
+  @impl true
+  def update_cross_swarm_ask_card(tenant_id, group_id, connect_id, message_id, view),
+    do:
+      call(@cross_swarm_ask_cards, :update, [tenant_id, group_id, connect_id, message_id, view],
+        hint: group_id
+      )
 
   @impl true
   def read_agent_file(agent_id, path),
@@ -2214,6 +2292,17 @@ defmodule BridgeForTeams.Salix.Erpc do
   defp readiness_boolean(:ready), do: true
   defp readiness_boolean(:unavailable), do: false
   defp readiness_boolean(:unknown), do: nil
+
+  @impl true
+  def group_coverage(tenant, operation, args)
+      when operation in [:summary, :chats, :connections, :refresh] do
+    timeout = if operation == :refresh, do: @default_timeout, else: 1_000
+
+    call(SalixIM.ChatPresence.Dashboard, operation, [tenant | args],
+      hint: tenant,
+      timeout: timeout
+    )
+  end
 
   @doc """
   Run an `:erpc.call` to a live salix node with the salix error taxonomy and the

@@ -30,6 +30,7 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
     TeamWorkspaceAdminGeneral,
     TeamWorkspaceAdminMembers,
     TeamWorkspaceAdminRead,
+    TeamWorkspaceAdminSwarms,
     TeamWorkspaceProjection
   }
 
@@ -740,15 +741,17 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
          {:ok, org_role} <- ensure_org_member(org_uuid, user_uuid),
          :ok <- require_active_org_binding(org_uuid, user_uuid) do
       swarms =
-        if org_role in ["owner", "admin"] do
+        if BridgeForTeams.SwarmGovernance.org_derived_admin?(org_uuid, org_role) do
           org_uuid
-          |> Projects.list_projects()
+          |> Projects.list_projects(kinds: Memberships.conversable_kinds(org_role))
           |> Enum.map(&swarm_dto(&1, "admin"))
         else
           from(p in Project,
             join: m in ProjectMembership,
             on: m.project_id == p.id,
-            where: p.org_id == ^org_uuid and m.user_id == ^user_uuid and is_nil(p.archived_at),
+            where:
+              p.org_id == ^org_uuid and m.user_id == ^user_uuid and is_nil(p.archived_at) and
+                p.kind == "standard",
             order_by: [asc: p.name, asc: p.id],
             select: {p, m.role}
           )
@@ -764,8 +767,11 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   @doc """
   Send a message from a Team Comma Workspace to a CFT Agent Swarm, enforcing
-  active Team Workspace binding, `Memberships.project_role/2` RBAC, and billing
-  to `ba_teams_<org.id>` via `BridgeForTeams.Agents.deliver/3`.
+  active Team Workspace binding, `Memberships.project_role/2` RBAC, the
+  Swarm's inbound whitelist (`BridgeForTeams.InboundPrincipals.authorize_sender/2`:
+  while it is on, only an org owner or an explicit grant holder, else
+  `{:error, :inbound_whitelist_denied}`), and billing to `ba_teams_<org.id>`
+  via `BridgeForTeams.Agents.deliver/3`.
 
   Normalizes `SalixAgent.deliver/3`'s `{:ok, :created | :duplicate}` response
   to a map matching the `Comma.Ports.CftBridge` contract and forwards a stable
@@ -784,7 +790,8 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
          {:ok, _org_role} <- ensure_org_member(org.id, user_uuid),
          :ok <- require_active_org_binding(org.id, user_uuid),
          {:ok, project} <- get_active_org_project(org.id, swarm_uuid),
-         {:ok, _project_role} <- require_project_access(project.id, user_uuid),
+         {:ok, _project_role} <- require_project_access(project, user_uuid),
+         :ok <- BridgeForTeams.InboundPrincipals.authorize_sender(project, user_uuid),
          {:ok, _seats_or_unmanaged} <- BillingCore.TeamsAccess.check(org.billing_account_id),
          {:ok, router} <- find_project_router(project.id) do
       delivery_payload =
@@ -997,6 +1004,61 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
       )
 
   def update_org_models(_, _, _, _), do: {:error, :invalid_principal}
+
+  @doc """
+  One page of the caller's org Agent Swarms with their usage
+  (`TeamWorkspaceAdminSwarms.swarm_usage/4`, org `owner` only). `opts`
+  accepts `:request_id`.
+  """
+  @spec get_team_swarm_usage(map(), map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def get_team_swarm_usage(principal, org_ref, params, opts) when is_map(opts),
+    do: TeamWorkspaceAdminSwarms.swarm_usage(principal, org_ref, params, admin_auth_opts(opts))
+
+  def get_team_swarm_usage(_, _, _, _), do: {:error, :invalid_principal}
+
+  @doc """
+  One swarm's models (`TeamWorkspaceAdminSwarms.swarm_models/4`, org `owner`
+  only). `opts` accepts `:request_id`.
+  """
+  @spec get_team_swarm_models(map(), map(), String.t(), map()) :: {:ok, map()} | {:error, term()}
+  def get_team_swarm_models(principal, org_ref, swarm_id, opts) when is_map(opts),
+    do: TeamWorkspaceAdminSwarms.swarm_models(principal, org_ref, swarm_id, admin_auth_opts(opts))
+
+  def get_team_swarm_models(_, _, _, _), do: {:error, :invalid_principal}
+
+  @doc """
+  Set or clear a swarm's default Task model (`params`: `swarm_id`, `model`;
+  `TeamWorkspaceAdminSwarms.set_swarm_task_model/4`, org `owner` only).
+  """
+  @spec set_team_swarm_task_model(map(), map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def set_team_swarm_task_model(principal, org_ref, params, opts)
+      when is_map(params) and is_map(opts),
+      do:
+        TeamWorkspaceAdminSwarms.set_swarm_task_model(
+          principal,
+          org_ref,
+          params,
+          admin_auth_opts(opts)
+        )
+
+  def set_team_swarm_task_model(_, _, _, _), do: {:error, :invalid_params}
+
+  @doc """
+  Set or clear the model of a swarm's Router (`params`: `swarm_id`, `model`;
+  `TeamWorkspaceAdminSwarms.set_swarm_agent_model/4`, org `owner` only).
+  """
+  @spec set_team_swarm_agent_model(map(), map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def set_team_swarm_agent_model(principal, org_ref, params, opts)
+      when is_map(params) and is_map(opts),
+      do:
+        TeamWorkspaceAdminSwarms.set_swarm_agent_model(
+          principal,
+          org_ref,
+          params,
+          admin_auth_opts(opts)
+        )
+
+  def set_team_swarm_agent_model(_, _, _, _), do: {:error, :invalid_params}
 
   @doc """
   Team Workspace settings overview of the caller's org (plain data). Delegates
@@ -1783,10 +1845,20 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
     if exists?, do: :ok, else: {:error, :not_bound}
   end
 
-  defp require_project_access(project_id, user_id) do
-    case Memberships.project_role(project_id, user_id) do
-      {:ok, role} -> {:ok, role}
-      {:error, :not_found} -> {:error, :forbidden}
+  # A restricted Project the user cannot see does not exist for them, and a
+  # `"privacy"` Project takes no conversation from anyone.
+  defp require_project_access(%Project{} = project, user_id) do
+    case Memberships.project_role(project.id, user_id) do
+      {:ok, _role} when project.kind == "privacy" ->
+        {:error, :not_found}
+
+      {:ok, role} ->
+        {:ok, role}
+
+      {:error, :not_found} ->
+        if Memberships.restricted_kind?(project.kind),
+          do: {:error, :not_found},
+          else: {:error, :forbidden}
     end
   end
 

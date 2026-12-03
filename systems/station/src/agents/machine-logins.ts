@@ -22,6 +22,53 @@ const homeOf = (env: Env) => platform.home(env) ?? ".";
 export const claudeCredentialsFile = (env: Env) => join(homeOf(env), ".claude", ".credentials.json");
 export const codexHome = (env: Env) => (env.CODEX_HOME ? env.CODEX_HOME : join(homeOf(env), ".codex"));
 export const codexAuthFile = (env: Env) => join(codexHome(env), "auth.json");
+/// Where the machine's Antigravity CLI keeps its sign-in when it keeps it in a file (on a desktop it is in the OS
+/// keyring instead).
+export const agyTokenFile = (env: Env) => join(homeOf(env), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+export const grokMachineHome = (env: Env) => (env.GROK_HOME ? env.GROK_HOME : join(homeOf(env), ".grok"));
+export const grokAuthFile = (env: Env) => join(grokMachineHome(env), "auth.json");
+export const devinCredentialsFile = (env: Env) =>
+  join(env.XDG_DATA_HOME ? env.XDG_DATA_HOME : join(homeOf(env), ".local", "share"), "devin", "credentials.toml");
+export const hermesMachineHome = (env: Env) => (env.HERMES_HOME ? env.HERMES_HOME : join(homeOf(env), ".hermes"));
+export const hermesAuthFile = (env: Env) => join(hermesMachineHome(env), "auth.json");
+export const hermesEnvFile = (env: Env) => join(hermesMachineHome(env), ".env");
+export const hermesConfigFile = (env: Env) => join(hermesMachineHome(env), "config.yaml");
+export const kiroDataDir = (env: Env) =>
+  platform.os === "macos"
+    ? join(homeOf(env), "Library", "Application Support", "kiro-cli")
+    : env.KIRO_DATA_DIR
+      ? env.KIRO_DATA_DIR
+      : join(env.XDG_DATA_HOME ? env.XDG_DATA_HOME : join(homeOf(env), ".local", "share"), "kiro-cli");
+export const kiroDataFile = (env: Env) => join(kiroDataDir(env), "data.sqlite3");
+export const dshMachineHome = (env: Env) => (env.DSH_HOME ? env.DSH_HOME : join(homeOf(env), ".dsh"));
+export const piMachineHome = (env: Env) => (env.PI_CODING_AGENT_DIR ? env.PI_CODING_AGENT_DIR : join(homeOf(env), ".pi", "agent"));
+export const piAuthFile = (env: Env) => join(piMachineHome(env), "auth.json");
+export const piModelsFile = (env: Env) => join(piMachineHome(env), "models.json");
+export const cursorAuthFile = (env: Env) => join(homeOf(env), ".cursor", "auth.json");
+export const cursorConfigAuthFile = (env: Env) =>
+  join(env.XDG_CONFIG_HOME ? env.XDG_CONFIG_HOME : join(homeOf(env), ".config"), "cursor", "auth.json");
+export const copilotMachineDir = (env: Env) => (env.COPILOT_HOME ? env.COPILOT_HOME : join(homeOf(env), ".copilot"));
+export const copilotConfigDir = (env: Env) =>
+  join(env.XDG_CONFIG_HOME ? env.XDG_CONFIG_HOME : join(homeOf(env), ".config"), "github-copilot");
+/// The machine's runtime logins kept in files: what nothing the station serves may read or write (mesh.ts `protect`).
+export const machineLoginFiles = (env: Env) => [
+  claudeCredentialsFile(env),
+  codexAuthFile(env),
+  agyTokenFile(env),
+  grokAuthFile(env),
+  devinCredentialsFile(env),
+  hermesAuthFile(env),
+  hermesEnvFile(env),
+  hermesConfigFile(env),
+  kiroDataDir(env),
+  dshMachineHome(env),
+  piAuthFile(env),
+  piModelsFile(env),
+  cursorAuthFile(env),
+  cursorConfigAuthFile(env),
+  copilotMachineDir(env),
+  copilotConfigDir(env),
+];
 
 /// The keychain item Claude Code keeps the machine's login in on macOS (no CLAUDE_CONFIG_DIR, so no suffix).
 const CLAUDE_KEYCHAIN_ITEM = "Claude Code-credentials";

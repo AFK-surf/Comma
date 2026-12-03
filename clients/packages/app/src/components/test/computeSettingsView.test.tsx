@@ -89,6 +89,7 @@ const installed: HostMaintenanceState = {
 const failedRequest = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
 const bridge = {
   platform: "electron",
+  os: "macos",
   computeNode: {
     state: { subscribe: () => () => {} },
     hostMaintenanceState: mock.read,
@@ -123,6 +124,7 @@ async function show() {
 }
 
 beforeEach(() => {
+  bridge.os = "macos";
   mock.environments = [
     {
       key: "local-env",
@@ -237,7 +239,7 @@ it("shows storage and maintenance sections in Sandbox storage & maintenance", as
   expect(screen.getByRole("button", { name: "Continue maintenance" })).toBeTruthy();
 });
 
-it("confirms Restart & repair, Reset environment, and Uninstall in-app before calling maintainHost", async () => {
+it("confirms repair in Settings and dispatches reset and uninstall directly to Main", async () => {
   await show();
   await userEvent.click(
     screen.getByRole("button", { name: "Sandbox storage & maintenance" })
@@ -264,14 +266,9 @@ it("confirms Restart & repair, Reset environment, and Uninstall in-app before ca
     ).toBe(false)
   );
 
-  // 2. Reset environment
   mock.maintain.mockClear();
   await userEvent.click(screen.getByRole("button", { name: "Reset environment…" }));
-  expect(mock.maintain).not.toHaveBeenCalled();
-  const resetDialog = screen.getByRole("dialog");
-  await userEvent.click(
-    within(resetDialog).getByRole("button", { name: "Reset environment" })
-  );
+  expect(screen.queryByRole("dialog")).toBeNull();
   await waitFor(() =>
     expect(mock.maintain).toHaveBeenCalledWith({
       action: "reinstall",
@@ -284,14 +281,9 @@ it("confirms Restart & repair, Reset environment, and Uninstall in-app before ca
     ).toBe(false)
   );
 
-  // 3. Uninstall
   mock.maintain.mockClear();
   await userEvent.click(screen.getByRole("button", { name: "Uninstall…" }));
-  expect(mock.maintain).not.toHaveBeenCalled();
-  const uninstallDialog = screen.getByRole("dialog");
-  await userEvent.click(
-    within(uninstallDialog).getByRole("button", { name: "Uninstall components" })
-  );
+  expect(screen.queryByRole("dialog")).toBeNull();
   await waitFor(() =>
     expect(mock.maintain).toHaveBeenCalledWith({
       action: "uninstall",
@@ -452,13 +444,13 @@ it("says once that disk usage is unavailable when an installed Agent VMM gives n
 it("reads the local maintenance record again when Check status is selected", async () => {
   mock.host = { ...installed, recordUnreadable: true };
   const card = await show();
-  expect(card.getByText(/Cannot read the compute record/)).toBeTruthy();
+  expect(card.getByText(/Cannot read the maintenance record/)).toBeTruthy();
   const reads = mock.read.mock.calls.length;
   mock.host = installed;
   await userEvent.click(card.getByRole("button", { name: "Check status" }));
   expect(mock.refresh).toHaveBeenCalled();
   expect(mock.read.mock.calls.length).toBeGreaterThan(reads);
-  expect(card.queryByText(/Cannot read the compute record/)).toBeNull();
+  expect(card.queryByText(/Cannot read the maintenance record/)).toBeNull();
 });
 
 it("shows a failed request as preparing while Continue maintenance is submitted", async () => {
@@ -486,4 +478,150 @@ it("shows a failed request as preparing while Continue maintenance is submitted"
   expect(card.queryByText(/Comma could not install the components/)).toBeNull();
   expect(card.queryByRole("button", { name: "Continue maintenance" })).toBeNull();
   await act(async () => finish({ ...installed, operation: failed }));
+});
+
+it.each([true, false])(
+  "shows the failed maintenance exits with canResume=%s",
+  async (canResume) => {
+    mock.host = {
+      ...installed,
+      operation: {
+        requestId: failedRequest,
+        action: "reinstall",
+        dataPolicy: "preserve",
+        phase: "failed",
+        failedPhase: "preparing",
+        outcome: "failed",
+        canResume,
+      },
+    };
+    await show();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Sandbox storage & maintenance" })
+    );
+    expect(!!screen.queryByRole("button", { name: "Continue maintenance" })).toBe(
+      canResume
+    );
+    expect(!!screen.queryByText(/Select Continue maintenance to try again/)).toBe(
+      canResume
+    );
+    expect(screen.queryByRole("button", { name: "Restart & repair…" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Uninstall…" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "Reset environment…" }));
+    expect(mock.maintain).toHaveBeenCalledExactlyOnceWith({
+      action: "reinstall",
+      dataPolicy: "reset",
+    });
+  }
+);
+
+it.each(["maintenance_rejected", "outcome_unknown"] as const)(
+  "offers the same force recovery on the device and in settings when Main reports %s",
+  async (failureCode) => {
+    mock.host = {
+      ...installed,
+      forceRecoveryRecommended: true,
+      operation: {
+        requestId: failedRequest,
+        action: "reinstall",
+        dataPolicy: "reset",
+        phase: "failed",
+        failedPhase: "preparing",
+        outcome: "failed",
+        failureCode,
+      },
+    };
+    mock.maintain.mockResolvedValue(mock.host);
+    const card = await show();
+    expect(card.getByText("The regular reset could not continue.")).toBeTruthy();
+    await userEvent.click(card.getByRole("button", { name: "Force wipe & reinstall" }));
+    expect(mock.maintain).toHaveBeenCalledExactlyOnceWith({
+      action: "reinstall",
+      dataPolicy: "reset",
+      force: true,
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Sandbox storage & maintenance" })
+    );
+    expect(screen.getByText("The regular reset could not continue.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Continue maintenance" })).toBeEnabled();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Force wipe & reinstall" })
+    );
+    expect(mock.maintain).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+);
+
+it("reports a damaged record on both surfaces even with a historical success", async () => {
+  mock.state = { ...mock.state, status: "ready" };
+  mock.host = {
+    ...installed,
+    recordUnreadable: true,
+    operation: {
+      requestId: failedRequest,
+      action: "reinstall",
+      dataPolicy: "preserve",
+      phase: "completed",
+      outcome: "succeeded",
+      canResume: false,
+    },
+  };
+  const card = await show();
+  expect(card.getByText(/Cannot read the maintenance record/)).toBeTruthy();
+  expect(card.getByRole("button", { name: "Check status" })).toBeEnabled();
+  expect(card.queryByRole("button", { name: "Force wipe & reinstall" })).toBeNull();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Sandbox storage & maintenance" })
+  );
+  expect(screen.getByText(/confirm a reset, uninstall, or force wipe/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Force wipe & reinstall" })).toBeEnabled();
+});
+
+it("allows force for an external pending receipt and prevents duplicate local submissions", async () => {
+  mock.host = {
+    ...installed,
+    operation: {
+      requestId: failedRequest,
+      action: "reinstall",
+      dataPolicy: "reset",
+      phase: "installing",
+      outcome: "pending",
+      canResume: false,
+    },
+  };
+  let resolve!: (state: HostMaintenanceState) => void;
+  mock.maintain.mockImplementation(
+    () =>
+      new Promise((done) => {
+        resolve = done;
+      })
+  );
+  await show();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Sandbox storage & maintenance" })
+  );
+  expect(screen.queryByRole("button", { name: "Continue maintenance" })).toBeNull();
+  const force = screen.getByRole("button", { name: "Force wipe & reinstall" });
+  expect(force).toBeEnabled();
+  await userEvent.click(force);
+  expect(force).toBeDisabled();
+  await userEvent.click(force);
+  expect(mock.maintain).toHaveBeenCalledExactlyOnceWith({
+    action: "reinstall",
+    dataPolicy: "reset",
+    force: true,
+  });
+  await act(async () => resolve(mock.host));
+  expect(force).toBeEnabled();
+});
+
+it("hides force recovery off macOS", async () => {
+  bridge.os = "linux";
+  await show();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Sandbox storage & maintenance" })
+  );
+  expect(screen.queryByRole("button", { name: "Force wipe & reinstall" })).toBeNull();
 });

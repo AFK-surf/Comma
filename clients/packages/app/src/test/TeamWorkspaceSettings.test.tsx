@@ -135,11 +135,19 @@ function teamOverview(
   };
 }
 
-const team = {
+const team: {
+  id: string;
+  groupId: string;
+  name: string;
+  kind: "team";
+  orgId: string;
+  orgName: string;
+  orgRole?: TeamOrgRole;
+} = {
   id: "ws_team",
   groupId: "grp_team",
   name: "Acme",
-  kind: "team" as const,
+  kind: "team",
   orgId: "org_acme",
   orgName: "Acme",
 };
@@ -186,6 +194,9 @@ function members(page: Partial<TeamAdminMemberPage> = {}): TeamAdminMembersValue
 }
 
 const sidebar = () => screen.getByRole("complementary", { name: "Settings sections" });
+// Account & General's General comes first in the sidebar; the organization's is the second.
+const orgGeneral = () =>
+  within(sidebar()).getAllByRole("button", { name: "General" })[1]!;
 
 function teamSettings({
   overview,
@@ -240,15 +251,23 @@ function teamSettings({
 }
 
 describe("Settings › Team Workspace", () => {
-  it("adds the Team Workspace group in a Team Workspace and leaves out the personal-machine and personal-billing pages", async () => {
+  it("adds the organization group in a Team Workspace and leaves out the personal-machine and personal-billing pages", async () => {
     teamSettings({ overview: teamOverview("owner") });
     await flush();
-    const group = within(sidebar()).getByText("Team Workspace");
-    expect(group).toBeVisible();
+    // The org-wide pages are named for the organization; the member's own copy of the workspace is "Your workspace".
+    expect(within(sidebar()).getByText("Organization (Acme)")).toBeVisible();
+    expect(within(sidebar()).getByText("Your workspace")).toBeVisible();
+    expect(within(sidebar()).queryByText(/^Current workspace/)).toBeNull();
+    // The member's own Account & General group comes first, the organization's pages after it.
+    const text = sidebar().textContent ?? "";
+    expect(text.indexOf("Account & General")).toBeGreaterThanOrEqual(0);
+    expect(text.indexOf("Account & General")).toBeLessThan(
+      text.indexOf("Organization (Acme)")
+    );
     const names = within(sidebar())
       .getAllByRole("button")
       .map((button) => button.textContent);
-    const start = names.indexOf("General");
+    const start = names.indexOf("Members") - 1;
     expect(names.slice(start, start + 7)).toEqual([
       "General",
       "Members",
@@ -262,19 +281,17 @@ describe("Settings › Team Workspace", () => {
       expect(within(sidebar()).queryByRole("button", { name: hidden })).toBeNull();
   });
 
-  it("has no Team Workspace group in a personal workspace", async () => {
+  it("has no organization group in a personal workspace", async () => {
     teamSettings({ active: personal });
     await flush();
-    expect(within(sidebar()).queryByText("Team Workspace")).toBeNull();
+    expect(within(sidebar()).queryByText(/^Organization/)).toBeNull();
     expect(within(sidebar()).queryByRole("button", { name: "Members" })).toBeNull();
   });
 
   it("lets an owner edit the org and shows a member the same facts read-only", async () => {
     const owner = teamSettings({ overview: teamOverview("owner") });
     await flush();
-    await owner.user.click(
-      within(sidebar()).getAllByRole("button", { name: "General" })[0]!
-    );
+    await owner.user.click(orgGeneral());
     await flush();
     expect(
       setting("team.general.name").getByRole("button", { name: "Edit name: Acme" })
@@ -310,9 +327,7 @@ describe("Settings › Team Workspace", () => {
   it("shows a member the org read-only", async () => {
     const member = teamSettings({ overview: teamOverview("member") });
     await flush();
-    await member.user.click(
-      within(sidebar()).getAllByRole("button", { name: "General" })[0]!
-    );
+    await member.user.click(orgGeneral());
     await flush();
     expect(setting("team.general.name").queryByRole("button")).toBeNull();
     expect(setting("team.general.name").getByText("Acme")).toBeVisible();
@@ -342,7 +357,7 @@ describe("Settings › Team Workspace", () => {
           : null,
     });
     await flush();
-    await user.click(within(sidebar()).getAllByRole("button", { name: "General" })[0]!);
+    await user.click(orgGeneral());
     await flush();
     await user.click(
       setting("team.general.slug").getByRole("button", {
@@ -375,7 +390,7 @@ describe("Settings › Team Workspace", () => {
       },
     });
     await flush();
-    await user.click(within(sidebar()).getAllByRole("button", { name: "General" })[0]!);
+    await user.click(orgGeneral());
     await flush();
     await user.click(
       setting("team.general.leave").getByRole("button", { name: "Leave" })
@@ -402,7 +417,7 @@ describe("Settings › Team Workspace", () => {
       overview: teamOverview("owner", { soleOwner: true }),
     });
     await flush();
-    await user.click(within(sidebar()).getAllByRole("button", { name: "General" })[0]!);
+    await user.click(orgGeneral());
     await flush();
     expect(
       setting("team.general.leave").queryByRole("button", { name: "Leave" })
@@ -851,6 +866,69 @@ const mcpServers: McpServersValue = {
     { id: "bind_drive", name: "Drive", status: "needs_authorization", tools: 0 },
   ],
 };
+
+describe("Team Workspace Linear", () => {
+  // The member's own Team Workspace holds the Linear installation it made, which every colleague who links that
+  // Linear organization uses: only an org owner or admin is offered its removal. Unlinking stays the member's.
+  const linear = {
+    workspace: "ws_team",
+    state: {
+      configured: true,
+      installation: {
+        id: "li_1",
+        organization_id: "lo_1",
+        organization_name: "Acme Linear",
+        organization_url_key: "acme",
+        installer: true,
+        revoked: false,
+        installed_at: "2026-11-01T00:00:00Z",
+        updated_at: "2026-11-01T00:00:00Z",
+      },
+      member: {
+        id: "lm_1",
+        linear_user_id: "lu_1",
+        linear_user_name: "Lin",
+        linear_user_email: "lin@example.com",
+        completion_state_policy: "unchanged",
+        linked_at: "2026-11-01T00:00:00Z",
+        updated_at: "2026-11-01T00:00:00Z",
+      },
+      completion_state_policies: ["unchanged", "in_review", "done"],
+      workspace_id: "ws_team",
+      workspace_name: "Acme",
+    },
+    attempt: null,
+    checks: 0,
+    error: false,
+    busy: false,
+  };
+
+  it.each([
+    ["owner", true],
+    ["admin", true],
+    ["member", false],
+  ] as const)(
+    "a %s is offered removing Comma from the Linear organization: %s",
+    async (role, offered) => {
+      const { user } = teamSettings({
+        active: { ...team, orgRole: role },
+        topics: { linear },
+      });
+      await flush();
+      await user.click(within(sidebar()).getByRole("button", { name: "Channels" }));
+      await user.click(screen.getByRole("button", { name: "Manage" }));
+      expect(screen.getByRole("menuitem", { name: "Disconnect" })).toBeVisible();
+      if (offered)
+        expect(
+          screen.getByRole("menuitem", { name: "Remove from organization" })
+        ).toBeVisible();
+      else
+        expect(
+          screen.queryByRole("menuitem", { name: "Remove from organization" })
+        ).toBeNull();
+    }
+  );
+});
 
 describe("Team Workspace MCP", () => {
   it.each(["owner", "admin"] as const)(

@@ -88,7 +88,8 @@ export function linkAgentHome(agentHome: string, profiles: ProfileHome[]) {
   for (const { runtimes, home } of profiles) {
     mkdirSync(home, { recursive: true });
     // Each runtime it runs reads the memory under its own name.
-    for (const runtime of runtimes) link(memory, join(home, runtime === "claude" ? "CLAUDE.md" : "AGENTS.md"));
+    // (Local-only ACP runtimes receive instructions through ACP rules/context, not the profile's home.)
+    for (const runtime of runtimes) if (runtime === "claude" || runtime === "codex") link(memory, join(home, runtime === "claude" ? "CLAUDE.md" : "AGENTS.md"));
     link(skills, join(home, "skills"));
   }
 }
@@ -103,7 +104,7 @@ export function linkTranscripts(dataDir: string, profiles: ProfileHome[]) {
       const shared = join(dataDir, "transcripts", runtime);
       mkdirSync(shared, { recursive: true });
       mkdirSync(home, { recursive: true });
-      const path = join(home, runtime === "claude" ? "projects" : "sessions");
+      const path = join(home, runtime === "claude" ? "projects" : runtime === "codex" ? "sessions" : `${runtime}-sessions`);
       if (!existsSync(path) && !isLink(path)) symlinkSync(shared, path);
       else if (!isLink(path) || readlinkSync(path) !== shared) log.warn("agent_home", "a profile's transcripts are not in the shared place", { profile: id, path });
     }

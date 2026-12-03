@@ -18,6 +18,8 @@ data class ChatPalette(
     val error: Int,
     /** What code sits on inside an agent bubble: the page colour, so it stands off the grey. */
     val bubbleInset: Int = 0xFFFFFFFF.toInt(),
+    /** Quoted reply preview pill text colour (`token_text_tertiary`). */
+    val replyPreviewText: Int = 0xFF5B5E63.toInt(),
 ) {
     companion object {
         /** Light-theme token values; used where no Context exists (JVM tests). */
@@ -42,6 +44,7 @@ data class ChatPalette(
                 inlineCodeBackground = color(R.color.token_markdown_bg_inline_code),
                 error = color(R.color.token_text_error_primary),
                 bubbleInset = color(R.color.token_bg_primary),
+                replyPreviewText = color(R.color.token_text_tertiary),
             )
         }
     }

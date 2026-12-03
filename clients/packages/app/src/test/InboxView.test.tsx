@@ -206,6 +206,25 @@ describe("InboxView", () => {
     expect(screen.getByTestId("inbox-list")).toBeInTheDocument();
   });
 
+  it("says a refused read in plain words, with the server's status", async () => {
+    renderInbox(
+      {
+        source: "cache",
+        errorCode: "unknown",
+        errorStatus: 503,
+        items: [],
+      },
+      {},
+      undefined,
+      { toasts: true }
+    );
+    await flush();
+
+    const banner = screen.getByTestId("inbox-banner");
+    expect(banner).toHaveTextContent("Showing local cache");
+    expect(banner).toHaveTextContent("Couldn't refresh the list (error 503).");
+  });
+
   it("surfaces the error on the error state", async () => {
     renderInbox(
       {

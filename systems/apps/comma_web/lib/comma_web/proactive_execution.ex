@@ -6,11 +6,8 @@ defmodule CommaWeb.ProactiveExecution do
   matter into Home, `resolve/5` inspects only local indexed state (zero network
   calls, zero LLM calls) to ground concrete next-step execution targets:
 
-  - GitHub repository / pull request parsed from verified URLs in the item,
-    `linked`, or `research` (`runs_on: %{"kind" => "sandbox"}, repo: ...`)
-  - Matching active owner `still.fail` station chats from
-    `SalixStore.StationTaskIndex` (`im_api.internal.send_message` to
-    `station:<station_id>:<thread>`)
+  - GitHub repository / pull request parsed from verified URLs in the item or
+    its `linked` GitHub evidence (`runs_on: %{"kind" => "sandbox"}, repo: ...`)
   - Currently connected `still.fail` stations from `SalixEnv.StillfailDevices`
     (`runs_on: %{"kind" => "station", "device_id" => ...}`)
   - Actionability gating (`actionable: false` for read-only FYIs/praise; `nil`
@@ -20,13 +17,10 @@ defmodule CommaWeb.ProactiveExecution do
     click supplies `source_message_id`).
   """
 
-  alias CommaWeb.{MemberPortrait, ProactiveOwner, ProactiveResearch}
-  alias SalixIM.Ports.StationHostedTasks
+  alias CommaWeb.MemberPortrait
 
-  @max_station_tasks 2
   @max_connected_stations 3
   @max_suggestions 3
-  @station_read_limit 100
   @empty_costs MapSet.new(["", "none", "n/a", "na", "null", "nil", "无", "没有", "暂无", "-"])
 
   @non_repo_github_owners ~w(
@@ -36,10 +30,6 @@ defmodule CommaWeb.ProactiveExecution do
   )
 
   @github_ident_re ~r/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
-  @https_url_re ~r/https:\/\/[^\s<>\]\)"'）】，。；、|]+/u
-  @trailing_url_punct ~r/[.,;:!?)\]\}'"]+$/
-  @explicit_repo_re ~r/(?:^|[^\p{L}\p{N}_\/-])([a-z0-9][a-z0-9._-]{0,99})\/([a-z0-9][a-z0-9._-]{0,99})(?:$|[^\p{L}\p{N}_\/-])/u
-
   @doc """
   Resolves bounded local execution targets for a routed proactive matter.
   Returns `nil` for verification codes, non-actionable FYIs, or when no
@@ -61,11 +51,7 @@ defmodule CommaWeb.ProactiveExecution do
         end
 
       env = %{
-        station_rows: list_station_rows(group_id),
         stations: list_stillfail_stations(group_id),
-        owner_email: ProactiveOwner.owner_email(owner_user_id),
-        device_owner_emails:
-          ProactiveOwner.device_owner_emails(group_id, owner_user_id, workspace),
         portrait_repos: portrait_repos
       }
 
@@ -77,8 +63,7 @@ defmodule CommaWeb.ProactiveExecution do
 
   @doc """
   Pure execution target builder over explicit `item`, `evidence`, and `env`
-  (`:station_rows`, `:stations`, `:owner_email`, `:device_owner_emails`,
-  `:portrait_repos`).
+  (`:stations`, `:portrait_repos`).
   """
   def build(item, evidence \\ %{}, env \\ %{})
       when is_map(item) and is_map(evidence) and is_map(env) do
@@ -86,37 +71,18 @@ defmodule CommaWeb.ProactiveExecution do
       nil
     else
       stations = List.wrap(env[:stations] || env["stations"] || [])
-      station_rows = List.wrap(env[:station_rows] || env["station_rows"] || [])
-      owner_email = ProactiveOwner.normalize_email(env[:owner_email] || env["owner_email"])
-      device_emails = env[:device_owner_emails] || env["device_owner_emails"] || %{}
       portrait_repos = List.wrap(env[:portrait_repos] || env["portrait_repos"] || [])
 
       connected = connected_stations(stations)
-      connected_ids = MapSet.new(connected, & &1["device_id"])
-      station_names = station_name_map(stations)
       github_repo = extract_github_target(item, evidence, portrait_repos)
+      suggestions = build_suggestions(item, github_repo, connected)
 
-      matched_tasks =
-        match_station_tasks(
-          item,
-          evidence,
-          github_repo,
-          station_rows,
-          owner_email,
-          device_emails,
-          connected_ids,
-          station_names
-        )
-
-      suggestions = build_suggestions(item, github_repo, matched_tasks, connected)
-
-      if is_nil(github_repo) and matched_tasks == [] and connected == [] and suggestions == [] do
+      if is_nil(github_repo) and connected == [] and suggestions == [] do
         nil
       else
         %{
           "actionable" => true,
           "github_repo" => github_repo,
-          "station_tasks" => matched_tasks,
           "connected_stations" => connected,
           "suggested_actions" => Enum.take(suggestions, @max_suggestions)
         }
@@ -127,19 +93,21 @@ defmodule CommaWeb.ProactiveExecution do
   end
 
   @doc """
-  Extracts the primary GitHub `{owner, name, pull_request?}` target only from
-  canonical item URLs, structured GitHub-linked evidence, structured GitHub
-  research pool items, or URLs matching portrait-watched `repo:owner/name`
-  targets (never arbitrary third-party body links).
+  Extracts the primary open GitHub `{owner, name, pull_request?}` target only
+  from the canonical item URL, structured GitHub-linked evidence, or URLs
+  matching portrait-watched `repo:owner/name` targets (never from speculative
+  `research` snippets or arbitrary third-party body links).
   """
   def extract_github_target(item, evidence \\ %{}, portrait_repos \\ [])
       when is_map(item) and is_map(evidence) do
+    closed_keys = closed_github_keys(evidence)
+
     canonical_urls =
       [item["url"]]
       |> Enum.filter(&is_binary/1)
-      |> Kernel.++(structured_github_urls(evidence["linked"]))
-      |> Kernel.++(structured_github_urls(evidence["linked_after_screening"]))
-      |> Kernel.++(research_github_urls(evidence["research"]))
+      |> Enum.reject(&closed_github_url?(&1, closed_keys))
+      |> Kernel.++(structured_github_urls(evidence["linked"], closed_keys))
+      |> Kernel.++(structured_github_urls(evidence["linked_after_screening"], closed_keys))
 
     watched_set =
       portrait_repos
@@ -150,8 +118,9 @@ defmodule CommaWeb.ProactiveExecution do
     watched_urls =
       if MapSet.size(watched_set) > 0 do
         ([item["excerpt"], get_in(item, ["context", "text"])] ++
-           List.wrap(evidence["linked"]))
+           open_linked_entries(evidence["linked"]))
         |> collect_urls()
+        |> Enum.reject(&closed_github_url?(&1, closed_keys))
         |> Enum.filter(fn url ->
           case parse_github_url(url) do
             [%{"owner" => o, "name" => n}] ->
@@ -206,22 +175,7 @@ defmodule CommaWeb.ProactiveExecution do
 
   defp code?(item), do: get_in(item, ["assessment", "code"]) == true
 
-  defp build_suggestions(item, github_repo, matched_tasks, connected_stations) do
-    connected_matches = Enum.filter(matched_tasks, &(&1["connected"] == true))
-
-    continue_opts =
-      connected_matches
-      |> Enum.take(1)
-      |> Enum.map(fn task ->
-        %{
-          "kind" => "continue_station_task",
-          "tool" => "im_api.internal.send_message",
-          "conversation_id" => task["task_id"],
-          "title" => task["title"],
-          "station" => task["station"]
-        }
-      end)
-
+  defp build_suggestions(item, github_repo, connected_stations) do
     sandbox_opts =
       if is_map(github_repo) do
         kind =
@@ -244,7 +198,7 @@ defmodule CommaWeb.ProactiveExecution do
         item["app"] in ~w(GitHub Linear)
 
     new_station_opts =
-      if connected_matches == [] and connected_stations != [] and coding_like? do
+      if connected_stations != [] and coding_like? do
         primary = hd(connected_stations)
 
         [
@@ -260,7 +214,7 @@ defmodule CommaWeb.ProactiveExecution do
       end
 
     draft_opts =
-      if continue_opts == [] and sandbox_opts == [] do
+      if sandbox_opts == [] do
         [
           %{
             "kind" => "draft_task",
@@ -272,132 +226,7 @@ defmodule CommaWeb.ProactiveExecution do
         []
       end
 
-    Enum.take(continue_opts ++ sandbox_opts ++ new_station_opts ++ draft_opts, @max_suggestions)
-  end
-
-  defp match_station_tasks(
-         item,
-         evidence,
-         github_repo,
-         rows,
-         owner_email,
-         device_emails,
-         connected_ids,
-         station_names
-       ) do
-    matter_text = matter_match_text(item, evidence)
-    matter_tokens = MapSet.new(ProactiveResearch.tokens(matter_text))
-
-    full_repo =
-      if is_map(github_repo),
-        do: String.downcase("#{github_repo["owner"]}/#{github_repo["name"]}"),
-        else: nil
-
-    repo_name = if is_map(github_repo), do: String.downcase(github_repo["name"]), else: nil
-
-    pr_str =
-      if is_map(github_repo) and github_repo["pull_request"],
-        do: "#{github_repo["pull_request"]}",
-        else: nil
-
-    rows
-    |> Enum.filter(&active_owner_row?(&1, owner_email, device_emails))
-    |> Enum.flat_map(fn row ->
-      station_id = field(row, :station_id, "station_id")
-      thread = field(row, :thread, "thread")
-      title = to_string(field(row, :title, "title") || "")
-      note = to_string(field(row, :note, "note") || "")
-      device_id = field(row, :device_id, "device_id")
-
-      if is_binary(station_id) and station_id != "" and is_binary(thread) and thread != "" do
-        haystack = String.downcase(title <> "\n" <> note)
-
-        if conflicting_repo_owner?(haystack, github_repo) do
-          []
-        else
-          row_tokens = MapSet.new(ProactiveResearch.tokens(haystack))
-          overlap = MapSet.intersection(matter_tokens, row_tokens) |> MapSet.to_list()
-          hits = length(overlap)
-
-          token_score =
-            Enum.reduce(overlap, 0, fn tok, acc ->
-              acc + if(String.length(tok) >= 4, do: 3, else: 2)
-            end)
-
-          exact_repo_match? = is_binary(full_repo) and String.contains?(haystack, full_repo)
-
-          bare_repo_match? =
-            not exact_repo_match? and is_binary(repo_name) and String.length(repo_name) >= 5 and
-              Regex.match?(
-                ~r/(?:^|[^\p{L}\p{N}_\/-])#{Regex.escape(repo_name)}(?:$|[^\p{L}\p{N}_\/-])/u,
-                haystack
-              )
-
-          repo_bonus =
-            cond do
-              exact_repo_match? -> 8
-              bare_repo_match? -> 6
-              true -> 0
-            end
-
-          pr_bonus =
-            if repo_bonus > 0 and is_binary(pr_str) and
-                 Regex.match?(~r/(?:^|[^\d])#?#{Regex.escape(pr_str)}(?:[^\d]|$)/, haystack),
-               do: 8,
-               else: 0
-
-          total_score = token_score + repo_bonus + pr_bonus
-
-          matched? =
-            cond do
-              is_map(github_repo) ->
-                (exact_repo_match? and (pr_bonus > 0 or hits >= 1)) or
-                  (bare_repo_match? and (pr_bonus > 0 or hits >= 2))
-
-              true ->
-                hits >= 2 and token_score >= 6
-            end
-
-          if matched? do
-            connected? = is_binary(device_id) and MapSet.member?(connected_ids, device_id)
-            activity = field(row, :last_activity_at, "last_activity_at") || 0
-
-            [
-              {
-                {connected?, total_score, activity},
-                %{
-                  "task_id" => StationHostedTasks.ref(station_id, thread),
-                  "title" => String.slice(String.trim(title), 0, 120),
-                  "status" => field(row, :status, "status"),
-                  "station" => Map.get(station_names, device_id) || station_id,
-                  "device_id" => device_id,
-                  "connected" => connected?,
-                  "url" => field(row, :url, "url")
-                }
-                |> Enum.reject(fn {_k, v} -> is_nil(v) or v == "" end)
-                |> Map.new()
-              }
-            ]
-          else
-            []
-          end
-        end
-      else
-        []
-      end
-    end)
-    |> Enum.sort_by(fn {{connected?, score, activity}, _map} ->
-      {if(connected?, do: 0, else: 1), -score, -activity}
-    end)
-    |> Enum.take(@max_station_tasks)
-    |> Enum.map(&elem(&1, 1))
-  end
-
-  defp active_owner_row?(row, owner_email, device_emails) do
-    status = field(row, :status, "status")
-
-    status in ~w(in_progress needs_review) and
-      ProactiveOwner.station_row_owned_by?(row, owner_email, device_emails)
+    Enum.take(sandbox_opts ++ new_station_opts ++ draft_opts, @max_suggestions)
   end
 
   defp connected_stations(stations) do
@@ -434,96 +263,69 @@ defmodule CommaWeb.ProactiveExecution do
     |> Enum.take(@max_connected_stations)
   end
 
-  defp station_name_map(stations) do
-    Enum.reduce(stations, %{}, fn station, acc ->
-      device_id = field(station, :id, "id") || field(station, :device_id, "device_id")
-      ws = field(station, :workspace, "workspace") || %{}
-      name = field(station, :name, "name") || field(ws, :station, "station")
-
-      if is_binary(device_id) and is_binary(name) and name != "",
-        do: Map.put(acc, device_id, String.slice(name, 0, 80)),
-        else: acc
-    end)
-  end
-
-  defp matter_match_text(item, evidence) do
-    parts = [
-      item["title"],
-      item["excerpt"],
-      get_in(item, ["context", "text"]),
-      get_in(item, ["context", "watchedTerm"]),
-      item["url"],
-      inspect_urls_text(evidence["linked"]),
-      inspect_urls_text(evidence["research"])
-    ]
-
-    parts
-    |> Enum.filter(&(is_binary(&1) and &1 != ""))
-    |> Enum.join("\n")
-  end
-
-  defp inspect_urls_text(list) when is_list(list) do
-    list
-    |> Enum.flat_map(fn
-      %{"title" => t, "url" => u} -> [t, u]
-      %{"url" => u} -> [u]
-      %{"matches" => matches} when is_list(matches) -> [inspect_urls_text(matches)]
-      _ -> []
-    end)
-    |> Enum.filter(&is_binary/1)
-    |> Enum.join("\n")
-  end
-
-  defp inspect_urls_text(_other), do: ""
-
-  defp structured_github_urls(list) when is_list(list) do
-    for %{"kind" => kind, "url" => url} <- list,
+  defp structured_github_urls(list, closed_keys) when is_list(list) do
+    for %{"kind" => kind, "url" => url} = entry <- list,
         kind in ~w(github_pull_request github_issue github_actions_run),
         is_binary(url),
+        not closed_github_entry?(entry),
+        not closed_github_url?(url, closed_keys),
         do: url
   end
 
-  defp structured_github_urls(_other), do: []
+  defp structured_github_urls(_other, _closed_keys), do: []
 
-  defp research_github_urls(list) when is_list(list) do
-    Enum.flat_map(list, fn
-      %{"matches" => matches} when is_list(matches) ->
-        for %{"app" => app, "url" => url} <- matches,
-            is_binary(app) and String.downcase(app) == "github",
-            is_binary(url),
-            do: url
+  defp open_linked_entries(list) when is_list(list),
+    do: Enum.reject(list, &closed_github_entry?/1)
 
-      _ ->
-        []
+  defp open_linked_entries(_other), do: []
+
+  defp closed_github_keys(evidence) when is_map(evidence) do
+    (List.wrap(evidence["linked"]) ++ List.wrap(evidence["linked_after_screening"]))
+    |> Enum.reduce(MapSet.new(), fn
+      %{"kind" => kind, "url" => url} = entry, acc
+      when kind in ~w(github_pull_request github_issue) and is_binary(url) ->
+        if closed_github_entry?(entry) do
+          Enum.reduce(github_identity_keys(url), acc, &MapSet.put(&2, &1))
+        else
+          acc
+        end
+
+      _, acc ->
+        acc
     end)
   end
 
-  defp research_github_urls(_other), do: []
+  defp closed_github_entry?(%{"merged" => true}), do: true
 
-  defp conflicting_repo_owner?(haystack, %{"owner" => owner, "name" => name})
-       when is_binary(haystack) and is_binary(owner) and is_binary(name) do
-    owner_down = String.downcase(owner)
-    name_down = String.downcase(name)
+  defp closed_github_entry?(%{"state" => state}) when is_binary(state),
+    do: String.downcase(String.trim(state)) != "open"
 
-    @explicit_repo_re
-    |> Regex.scan(haystack)
-    |> Enum.any?(fn
-      [_, found_owner, found_name] ->
-        String.downcase(found_name) == name_down and String.downcase(found_owner) != owner_down
+  defp closed_github_entry?(_entry), do: false
 
-      _ ->
-        false
-    end)
+  defp closed_github_url?(url, closed_keys) when is_binary(url) do
+    MapSet.size(closed_keys) > 0 and
+      Enum.any?(github_identity_keys(url), &MapSet.member?(closed_keys, &1))
   end
 
-  defp conflicting_repo_owner?(_haystack, _github_repo), do: false
+  defp closed_github_url?(_url, _closed_keys), do: false
 
-  defp collect_urls(value) when is_binary(value) do
-    @https_url_re
-    |> Regex.scan(value)
-    |> List.flatten()
-    |> Enum.map(&Regex.replace(@trailing_url_punct, &1, ""))
+  defp github_identity_keys(url) when is_binary(url) do
+    trimmed = String.trim(url)
+    normalized = trimmed |> String.trim_trailing("/") |> String.downcase()
+
+    pr_keys =
+      case parse_github_url(trimmed) do
+        [%{"owner" => o, "name" => n, "pull_request" => pr}] ->
+          [{:pr, String.downcase(o), String.downcase(n), pr}]
+
+        _ ->
+          []
+      end
+
+    [{:url, normalized} | pr_keys]
   end
+
+  defp collect_urls(value) when is_binary(value), do: Comma.ProactiveText.scan_https_urls(value)
 
   defp collect_urls(value) when is_list(value), do: Enum.flat_map(value, &collect_urls/1)
 
@@ -605,14 +407,6 @@ defmodule CommaWeb.ProactiveExecution do
 
   defp valid_github_ident?(seg) when is_binary(seg) do
     seg not in [".", ".."] and Regex.match?(@github_ident_re, seg)
-  end
-
-  defp list_station_rows(group_id) do
-    group_id
-    |> SalixStore.StationTaskIndex.list_for_members()
-    |> Enum.take(@station_read_limit)
-  rescue
-    _ -> []
   end
 
   defp list_stillfail_stations(group_id) do

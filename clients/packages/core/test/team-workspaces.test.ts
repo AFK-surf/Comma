@@ -44,6 +44,52 @@ function setup(host = new FakeHost()) {
 }
 
 describe("team workspaces core contracts", () => {
+  it("reads a colleague's avatar before the account connects to them", async () => {
+    const t = setup();
+    t.api.on("GET", WORKSPACES_URL, {
+      data: [{ id: "ws_team", group_id: "grp_t", name: "Acme", kind: "team" }],
+    });
+    t.api.on("GET", "/v1/comma/workspaces/ws_team/team-colleagues", {
+      colleagues: [
+        {
+          bft_user_id: "u_1",
+          user_id: "cu_1",
+          name: "Daniel",
+          email: "daniel@acme.test",
+          workspace_id: "ws_daniel",
+          avatar_id: "avt_1",
+          connected: false,
+        },
+        { bft_user_id: "u_2", name: "Faceless", workspace_id: "ws_f", avatar_id: null },
+      ],
+    });
+    const face = "/v1/comma/workspaces/ws_team/team-colleagues/ws_daniel/avatar/avt_1";
+    t.api.on("GET", face, () => ({
+      status: 200,
+      headers: [["content-type", "image/png"]],
+      body: Uint8Array.of(0x89, 0x50),
+    }));
+
+    t.watch<WorkspacesValue>({ topic: "workspaces" });
+    const colleagues = t.watch<TeamColleaguesValue>({
+      topic: "teamColleagues",
+      workspace: "ws_team",
+    });
+    await t.time.pass(100);
+    const [daniel, faceless] = colleagues()?.colleagues ?? [];
+    expect(faceless?.avatar).toBeNull();
+    expect(daniel?.avatar).toBeTruthy();
+
+    const read = t.client.call("files.read", daniel?.avatar);
+    await t.time.pass(100);
+    expect(await read).toEqual({ bytes: Uint8Array.of(0x89, 0x50), type: "image/png" });
+    expect(t.api.seen("GET", face)).toHaveLength(1);
+    // The faces come with the list: nothing is read per colleague but the face shown.
+    expect(
+      t.api.requests.filter((r) => r.path.includes("/team-colleagues/"))
+    ).toHaveLength(1);
+  });
+
   it("parses workspaces with suspended/unknown statuses gracefully and exposes kind/org metadata", async () => {
     const t = setup();
     t.api.on("GET", WORKSPACES_URL, {
@@ -197,6 +243,172 @@ describe("team workspaces core contracts", () => {
     expect(connectReq?.body).toEqual({ colleague_workspace_id: "ws_daniel" });
   });
 
+  it("reads the colleagues again when the team workspace's task stream says a member joined", async () => {
+    const t = setup();
+    t.api.on("GET", WORKSPACES_URL, {
+      data: [{ id: "ws_team", group_id: "grp_t", name: "Acme", kind: "team" }],
+    });
+    const daniel = {
+      bft_user_id: "u_1",
+      comma_user_id: "cu_1",
+      name: "Daniel",
+      workspace_id: "ws_daniel",
+    };
+    const colleaguesPath = "/v1/comma/workspaces/ws_team/team-colleagues";
+    t.api.on("GET", colleaguesPath, { colleagues: [daniel] });
+    const events = "/v1/comma/groups/grp_t/conversations/events";
+    t.api.on("GET", "/v1/comma/groups/grp_t/conversations", { data: [] });
+    t.api.onStream(events);
+    t.watch({ topic: "tasks", workspace: "" });
+    const colleagues = t.watch<TeamColleaguesValue>({
+      topic: "teamColleagues",
+      workspace: "ws_team",
+    });
+    await t.time.pass(100);
+    expect(colleagues()?.colleagues.map((c) => c.commaUserId)).toEqual(["cu_1"]);
+    // A team workspace's task stream asks to hear of its org's members.
+    expect(t.api.requests.map((r) => r.path)).toContain(
+      `${events}?with=station_tasks,task_requests,swarm_task_requests,team_colleagues,team_org`
+    );
+
+    // Mia accepted the invitation: her Team Workspace is ready, and the stream says so.
+    const mia = {
+      bft_user_id: "u_2",
+      comma_user_id: "cu_2",
+      name: "Mia",
+      workspace_id: "ws_mia",
+    };
+    t.api.on("GET", colleaguesPath, { colleagues: [daniel, mia] });
+    const reads = t.api.seen("GET", colleaguesPath).length;
+    t.api
+      .open(events)!
+      .event({ type: "team_colleagues_invalidated", group_id: "grp_t" });
+    await t.time.pass(100);
+    expect(colleagues()?.colleagues.map((c) => c.commaUserId)).toEqual([
+      "cu_1",
+      "cu_2",
+    ]);
+    // One read for the one shown page.
+    expect(t.api.seen("GET", colleaguesPath).length).toBe(reads + 1);
+  });
+
+  it("refreshes the workspace summary when the team stream says the org profile changed", async () => {
+    const t = setup();
+    const teamWs = {
+      id: "ws_team",
+      group_id: "grp_t",
+      name: "Acme",
+      kind: "team",
+      org_id: "org_1",
+      org_name: "Acme",
+      org_icon_hash: "oldhash",
+      org_icon_url: "/v1/comma/workspaces/ws_team/org-icon?v=oldhash",
+    };
+    t.api.on("GET", WORKSPACES_URL, { data: [teamWs] });
+    const events = "/v1/comma/groups/grp_t/conversations/events";
+    t.api.on("GET", "/v1/comma/groups/grp_t/conversations", { data: [] });
+    t.api.onStream(events);
+    const ws = t.watch<WorkspacesValue>({ topic: "workspaces" });
+    t.watch({ topic: "tasks", workspace: "" });
+    await t.time.pass(100);
+    expect(ws()?.workspaces[0]?.orgIconHash).toBe("oldhash");
+
+    t.api.on("GET", WORKSPACES_URL, {
+      data: [
+        {
+          ...teamWs,
+          org_icon_hash: "newhash",
+          org_icon_url: "/v1/comma/workspaces/ws_team/org-icon?v=newhash",
+        },
+      ],
+    });
+    const reads = t.api.seen("GET", WORKSPACES_URL).length;
+    t.api.open(events)!.event({ type: "team_org_invalidated", group_id: "grp_t" });
+    await t.time.pass(100);
+    expect(ws()?.workspaces[0]?.orgIconHash).toBe("newhash");
+    expect(ws()?.workspaces[0]?.orgIconUrl).toBe(
+      "/v1/comma/workspaces/ws_team/org-icon?v=newhash"
+    );
+    expect(t.api.seen("GET", WORKSPACES_URL).length).toBe(reads + 1);
+
+    // An org profile change while the stream was down: the reconnected stream's resync reads workspaces again.
+    t.api.on("GET", WORKSPACES_URL, {
+      data: [
+        {
+          ...teamWs,
+          org_icon_hash: "resynchash",
+          org_icon_url: "/v1/comma/workspaces/ws_team/org-icon?v=resynchash",
+        },
+      ],
+    });
+    const readsBeforeResync = t.api.seen("GET", WORKSPACES_URL).length;
+    t.api.open(events)!.event({
+      type: "conversation_list_resync_required",
+      group_id: "grp_t",
+      kind: "agent_task",
+      version: "v9",
+    });
+    await t.time.pass(100);
+    expect(ws()?.workspaces[0]?.orgIconHash).toBe("resynchash");
+    expect(ws()?.workspaces[0]?.orgIconUrl).toBe(
+      "/v1/comma/workspaces/ws_team/org-icon?v=resynchash"
+    );
+    expect(t.api.seen("GET", WORKSPACES_URL).length).toBe(readsBeforeResync + 1);
+  });
+
+  it("keeps the colleagues loading while the account's Team Workspace is set up, then reads them", async () => {
+    const t = setup();
+    t.api.on("GET", WORKSPACES_URL, {
+      data: [{ id: "ws_team", group_id: "grp_t", name: "Acme", kind: "team" }],
+    });
+    const path = "/v1/comma/workspaces/ws_team/team-colleagues";
+    t.api.on("GET", path, () =>
+      json(202, { error: "workspace_provisioning", retry_after_seconds: 2 })
+    );
+    t.watch<WorkspacesValue>({ topic: "workspaces" });
+    const colleagues = t.watch<TeamColleaguesValue>({
+      topic: "teamColleagues",
+      workspace: "ws_team",
+    });
+    await t.time.pass(100);
+    // Not an empty org: the list is not known yet.
+    expect(colleagues()?.status).toBe("loading");
+
+    t.api.on("GET", path, {
+      colleagues: [{ bft_user_id: "u_1", comma_user_id: "cu_1", name: "Daniel" }],
+    });
+    await t.time.pass(2_000);
+    expect(colleagues()).toMatchObject({
+      status: "ready",
+      colleagues: [{ commaUserId: "cu_1" }],
+    });
+  });
+
+  it("reads a team workspace's colleagues once, not again on every session change", async () => {
+    const t = setup();
+    t.api.on("GET", WORKSPACES_URL, {
+      data: [{ id: "ws_team", group_id: "grp_t", name: "Acme", kind: "team" }],
+    });
+    t.api.on("GET", "/v1/comma/workspaces/ws_team/team-colleagues", { colleagues: [] });
+    const reads = () =>
+      t.api.requests.filter(
+        (r) => r.path === "/v1/comma/workspaces/ws_team/team-colleagues"
+      ).length;
+    const colleagues = t.watch<TeamColleaguesValue>({
+      topic: "teamColleagues",
+      workspace: "ws_team",
+    });
+    await t.time.pass(100);
+    expect(colleagues()?.status).toBe("ready");
+    expect(reads()).toBe(1);
+
+    // The same session published again (as its lifecycle does): the list it resolves to is the same.
+    for (let i = 0; i < 5; i += 1) t.core.observeSession(signedIn());
+    await t.client.call("workspace.refresh", {});
+    await t.time.pass(100);
+    expect(reads()).toBe(1);
+  });
+
   it("clears personal plans/store and suppresses creditWarning when managed_by_org is true", async () => {
     const t = setup();
     t.api.on("GET", WORKSPACES_URL, {
@@ -282,6 +494,37 @@ describe("team workspaces core contracts", () => {
     await t.time.pass(100);
     expect(chat()?.status).toBe("ready");
     expect(chat()?.chat?.workspaceId).toBe("ws_team");
+    expect(chat()?.chat?.conversationId).toBe("conv_team");
+  });
+
+  it("waits for a new team workspace that is still being set up, then opens its chat", async () => {
+    const t = setup();
+    t.api.on("GET", WORKSPACES_URL, {
+      data: [{ id: "ws_team", group_id: "grp_t", name: "Acme", kind: "team" }],
+    });
+    let provisioning = true;
+    t.api.on("POST", "/v1/comma/groups/grp_t/assistant-chat", () =>
+      provisioning
+        ? json(202, { error: "workspace_provisioning", retry_after_seconds: 2 })
+        : json(200, {
+            id: "conv_team",
+            group_id: "grp_t",
+            title: "Acme",
+            kind: "user_chat",
+            status: "open",
+            messages: [],
+          })
+    );
+    const chat = t.watch<WorkspaceChatValue>({
+      topic: "workspaceChat",
+      workspace: "ws_team",
+    });
+    await t.time.pass(100);
+    expect(chat()?.status).toBe("provisioning");
+
+    provisioning = false;
+    await t.time.pass(2_000, 100);
+    expect(chat()?.status).toBe("ready");
     expect(chat()?.chat?.conversationId).toBe("conv_team");
   });
 

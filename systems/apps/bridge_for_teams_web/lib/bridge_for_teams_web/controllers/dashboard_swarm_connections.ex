@@ -32,6 +32,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
   alias BridgeForTeams.{
+    GroupCoverage,
     Agents,
     FeishuAppBindings,
     Models,
@@ -75,6 +76,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
        "project" => public_project(project, role),
        "org_admin" => org_role in ~w(owner admin),
        "messaging" => messaging(org, project),
+       "group_coverage" => if(role == "admin", do: GroupCoverage.connections(org, project)),
        "signal" => signal(org, project),
        "accounts" => accounts(org, user, project),
        "composio" => composio(org, project),

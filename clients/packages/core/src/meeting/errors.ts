@@ -9,6 +9,7 @@ export type MeetingSubmissionStage =
   | "journal"
   | "prepare"
   | "snapshot"
+  | "upload"
   | "register"
   | "submit"
   | "confirm";
@@ -78,15 +79,17 @@ export function meetingSubmissionError(
       detail = "The request timed out or the session changed.";
   } else if (error instanceof HostError && stage === "journal")
     detail = "Local storage error: the journal could not be written.";
+  else if (error instanceof HostError && stage === "upload")
+    detail = "Local file error: the recording could not be read.";
   return `Meeting submission (${stage}): ${detail}`;
 }
 
-/** Only registration and submission are retried on their own, and only when a later try may succeed. */
+/** Upload, registration and submission are retried on their own when a later try may succeed. */
 export function canRetryMeetingSubmission(
   stage: MeetingSubmissionStage,
   error: unknown
 ): boolean {
-  if (stage !== "register" && stage !== "submit") return false;
+  if (stage !== "upload" && stage !== "register" && stage !== "submit") return false;
   if (error instanceof MeetingPortFailure)
     return error.failure.kind === "registration" && error.failure.retryable;
   if (error instanceof CoreError) {

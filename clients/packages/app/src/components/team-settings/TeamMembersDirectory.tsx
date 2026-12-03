@@ -183,21 +183,25 @@ function MemberRow({
       {managerRole ? (
         <td className="team-members-actions team-members-last">
           {actions.length > 0 ? (
-            <SettingsControlView
-              control={{
-                type: "menu",
-                label: m.team_settings_member_actions({ name }),
-                icon: <MoreHorizontalIcon className="size-4" />,
-                items: actions.map((action) => ({
-                  id: action.kind === "role" ? `role-${action.role}` : action.kind,
-                  label: actionLabel(m, action),
-                  group: memberActionGroup(action),
-                  ...(action.kind === "remove" ? { tone: "destructive" as const } : {}),
-                  onPress: () => onAction(member, action),
-                })),
-              }}
-              label={name}
-            />
+            <div className="flex items-center justify-end">
+              <SettingsControlView
+                control={{
+                  type: "menu",
+                  label: m.team_settings_member_actions({ name }),
+                  icon: <MoreHorizontalIcon className="size-4" />,
+                  items: actions.map((action) => ({
+                    id: action.kind === "role" ? `role-${action.role}` : action.kind,
+                    label: actionLabel(m, action),
+                    group: memberActionGroup(action),
+                    ...(action.kind === "remove"
+                      ? { tone: "destructive" as const }
+                      : {}),
+                    onPress: () => onAction(member, action),
+                  })),
+                }}
+                label={name}
+              />
+            </div>
           ) : null}
         </td>
       ) : null}

@@ -29,6 +29,11 @@ defmodule CommaWeb.NativePluginConnectionsTest do
     import Plug.Conn
     def init(opts), do: opts
 
+    # The app a member's sign-in must use: their scanned bot's, unless a test
+    # names the organization's.
+    defp member_app,
+      do: SystemsRuntime.get_env(:comma_web, :lark_member_app, {"cli_scanned", "scanned-secret"})
+
     def call(conn, _) do
       case conn.request_path do
         "/x-mcp" ->
@@ -310,7 +315,8 @@ defmodule CommaWeb.NativePluginConnectionsTest do
         "/oauth/v1/device_authorization" ->
           {:ok, body, conn} = read_body(conn)
           form = URI.decode_query(body)
-          true = form["client_id"] == "cli_scanned"
+          {client_id, _secret} = member_app()
+          true = form["client_id"] == client_id
           SystemsRuntime.put_env(:comma_web, :lark_member_scope, form["scope"])
 
           conn
@@ -328,8 +334,9 @@ defmodule CommaWeb.NativePluginConnectionsTest do
 
         "/oauth/v3/token" ->
           {:ok, body, conn} = read_body(conn)
+          {_client_id, secret} = member_app()
 
-          %{"device_code" => "dc-member", "client_secret" => "scanned-secret"} =
+          %{"device_code" => "dc-member", "client_secret" => ^secret} =
             URI.decode_query(body)
 
           answer =
@@ -365,12 +372,13 @@ defmodule CommaWeb.NativePluginConnectionsTest do
 
         "/open-apis/authen/v2/oauth/token" ->
           {:ok, body, conn} = read_body(conn)
+          {client_id, secret} = member_app()
 
           %{
             "grant_type" => "refresh_token",
             "refresh_token" => "member-refresh",
-            "client_id" => "cli_scanned",
-            "client_secret" => "scanned-secret"
+            "client_id" => ^client_id,
+            "client_secret" => ^secret
           } = Jason.decode!(body)
 
           conn
@@ -400,6 +408,32 @@ defmodule CommaWeb.NativePluginConnectionsTest do
               }
             })
           )
+
+        # The organization's app's directory: an email's open_id in that app.
+        "/open-apis/contact/v3/users/batch_get_id" ->
+          {:ok, body, conn} = read_body(conn)
+          %{"emails" => [email]} = Jason.decode!(body)
+
+          case SystemsRuntime.get_env(:comma_web, :lark_directory, %{}) do
+            :unavailable ->
+              conn
+              |> put_resp_content_type("application/json")
+              |> send_resp(400, ~s({"code":99991672,"msg":"Access denied"}))
+
+            directory ->
+              listed =
+                case directory[email] do
+                  nil -> %{"email" => email}
+                  open_id -> %{"email" => email, "user_id" => open_id}
+                end
+
+              conn
+              |> put_resp_content_type("application/json")
+              |> send_resp(
+                200,
+                Jason.encode!(%{"code" => 0, "data" => %{"user_list" => [listed]}})
+              )
+          end
 
         "/open-apis/auth/v3/tenant_access_token/internal" ->
           # A test holds the first credential check to overlap two asks.
@@ -472,6 +506,8 @@ defmodule CommaWeb.NativePluginConnectionsTest do
       {:comma_web, :lark_member_open_id},
       {:comma_web, :lark_member_throttled},
       {:comma_web, :lark_member_scope},
+      {:comma_web, :lark_member_app},
+      {:comma_web, :lark_directory},
       {:salix_im, :lark_registration_base_urls},
       {:salix_im, :lark_api_base_url},
       {:salix_im, :feishu_api_base_url},
@@ -1038,6 +1074,360 @@ defmodule CommaWeb.NativePluginConnectionsTest do
     # The Workspace's own Feishu app is not the scan's to remove.
     assert {:ok, %{"app_id" => "cli_workspace"}} =
              SalixIM.Ports.ProviderAppStore.get_feishu_tenant_app(w["salix_tenant_id"])
+  end
+
+  # A Team Workspace's member signs in to Feishu or Lark with the
+  # organization's own OAuth app: no bot of the Workspace is needed, and the
+  # sign-in is the member's alone.
+  for provider <- ["feishu", "lark"] do
+    @provider provider
+
+    test "#{provider}: a Team Workspace member without a bot signs in with the organization's app, for their own reads only",
+         %{user: user, workspace: w} do
+      provider = @provider
+      member_alias = provider <> "-member"
+      w = team_workspace!(w)
+      group = w["default_group_id"]
+      org_app!(w, provider, %{user["email"] => "ou_team_member"})
+
+      # The plugin installs without a scan; the dialog asks for the sign-in at once.
+      assert {:ok, installed} = PluginConnections.install(user, %{}, w["id"], provider)
+      assert installed["plugin"]["installed"]
+
+      assert %{"state" => "waiting", "step" => "member", "token" => token} =
+               installed["registration"]
+
+      assert {:ok, []} = SalixIM.ProviderConnects.list_group_im_connects(group, provider)
+
+      assert %{"state" => "needs_authorization"} = member_source(user, w, provider)
+
+      assert {:ok, %{"registration" => %{"state" => "waiting", "step" => "member"}}} =
+               PluginConnections.install(user, %{}, w["id"], provider, %{"registration" => token})
+
+      SystemsRuntime.put_env(:comma_web, :lark_member_confirmed, true)
+
+      # The link reached a colleague, who confirmed it: the organization's
+      # directory names another account for the member's email, so it is refused.
+      SystemsRuntime.put_env(:comma_web, :lark_member_open_id, "ou_colleague")
+
+      assert {:ok, %{"registration" => %{"state" => "failed", "error" => "not_app_owner"}}} =
+               PluginConnections.install(user, %{}, w["id"], provider, %{"registration" => token})
+
+      assert [] = group |> OAuthBindings.list() |> Enum.filter(&(&1["provider"] == provider))
+
+      # The member's own account confirms.
+      SystemsRuntime.put_env(:comma_web, :lark_member_open_id, "ou_team_member")
+
+      assert {:ok, signed_in} =
+               PluginConnections.install(user, %{}, w["id"], provider, %{"registration" => token})
+
+      refute Map.has_key?(signed_in, "registration")
+      assert %{"state" => "ready"} = member_source(user, w, provider)
+
+      [binding] = group |> OAuthBindings.list() |> Enum.filter(&(&1["provider"] == provider))
+      assert binding["alias"] == member_alias
+      assert binding["owner"] == "comma_user|" <> user["id"]
+      assert binding["provider_account_id"] == "ou_team_member"
+      {:ok, grant} = SalixStore.OAuth.get(binding["connection_id"])
+      assert grant["app_source"] == %{"kind" => "tenant_oauth_app"}
+
+      accounts =
+        if provider == "lark",
+          do: Salix.Bindings.IMLarkUserAccounts,
+          else: Salix.Bindings.IMFeishuUserAccounts
+
+      acting = fn subject ->
+        %{
+          "trusted_origin" => subject && %{"principal_ref" => %{"subject_id" => subject}},
+          "group_id" => group
+        }
+      end
+
+      agent_id = CommaWeb.TestWorkers.with_default_worker!(w)["default_worker_agent_id"]
+      mine = acting.(user["id"])
+
+      # A user-state read for the member resolves their token, and refreshes
+      # it with the organization's app.
+      assert {:ok, [%{"alias" => ^member_alias, "open_id" => "ou_team_member"}]} =
+               accounts.list(group, mine)
+
+      assert {:ok, "member-token"} = accounts.access_token(agent_id, member_alias, mine)
+      :ok = SalixStore.OAuth.put(binding["connection_id"], %{grant | "expires_at" => 1})
+      assert {:ok, "member-token-2"} = accounts.access_token(agent_id, member_alias, mine)
+
+      # For another member, and for nobody, the sign-in does not exist.
+      {:ok, other} =
+        Comma.Accounts.create_user(%{
+          "email" => "team-other-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+        })
+
+      for someone <- [other["id"], nil] do
+        assert {:ok, []} = accounts.list(group, acting.(someone))
+
+        assert {:error, :not_found} =
+                 accounts.access_token(agent_id, member_alias, acting.(someone))
+      end
+
+      refute SalixAgent.OAuthCredentials.usable_by?(binding, "comma_user|" <> other["id"])
+
+      # Another member cannot ask the registration, nor sign in in this Workspace.
+      assert {:error, _} =
+               PluginConnections.install(other, %{}, w["id"], provider, %{
+                 "registration" => token
+               })
+
+      assert {:error, _} =
+               PluginConnections.reauthorize(other, %{}, w["id"], provider, %{
+                 "connection_id" => member_alias
+               })
+
+      # A registration another Workspace began is not asked here.
+      other_w = other |> create_ready_workspace!() |> team_workspace!()
+      org_app!(other_w, provider, %{other["email"] => "ou_other_member"})
+
+      assert {:ok, %{"registration" => %{"token" => other_token}}} =
+               PluginConnections.install(other, %{}, other_w["id"], provider)
+
+      assert {:ok, %{"registration" => %{"state" => "failed", "step" => "member"}}} =
+               PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
+                 "registration" => other_token
+               })
+
+      assert [%{"binding_id" => same, "provider_account_id" => "ou_team_member"}] =
+               group |> OAuthBindings.list() |> Enum.filter(&(&1["provider"] == provider))
+
+      assert same == binding["binding_id"]
+
+      assert [] =
+               other_w["default_group_id"]
+               |> OAuthBindings.list()
+               |> Enum.filter(&(&1["provider"] == provider))
+
+      # Uninstall ends the sign-in; the organization's app stays.
+      assert {:ok, removed} = PluginConnections.uninstall(user, %{}, w["id"], provider)
+      refute removed["installed"]
+
+      assert [] = group |> OAuthBindings.list() |> Enum.filter(&(&1["provider"] == provider))
+
+      assert {:ok, %{"client_id" => "cli_org"}} =
+               OAuthApps.get_own(w["salix_tenant_id"], provider)
+    end
+
+    test "#{provider}: a Team Workspace sign-in fails closed without the organization's app",
+         %{user: user, workspace: w} do
+      provider = @provider
+      w = team_workspace!(w)
+
+      # The deployment's default app is never the organization's.
+      {:ok, _} =
+        OAuthApps.put_default(provider, %{
+          "client_id" => "cli_default",
+          "client_secret" => "default-secret"
+        })
+
+      on_exit(fn -> OAuthApps.delete_default(provider) end)
+
+      # Without the organization's app, adding the plugin is the bot's scan as before.
+      assert {:ok, begun} = PluginConnections.install(user, %{}, w["id"], provider)
+      refute begun["plugin"]["installed"]
+      assert %{"state" => "waiting", "url" => url} = begun["registration"]
+      refute Map.has_key?(begun["registration"], "step")
+      assert url =~ "/page/cli?"
+
+      {:ok, _} = Comma.Plugins.install(user, %{}, w["id"], provider)
+
+      assert {:ok,
+              %{
+                "registration" => %{
+                  "state" => "failed",
+                  "step" => "member",
+                  "error" => error
+                }
+              }} =
+               PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
+                 "connection_id" => provider <> "-member"
+               })
+
+      assert error == "#{provider} organization app is not configured"
+      refute SystemsRuntime.get_env(:comma_web, :lark_member_scope)
+
+      # A Workspace whose tenant is not its organization's has no organization app.
+      org_app!(w, provider, %{user["email"] => "ou_team_member"})
+
+      {1, _} =
+        Comma.Data.Workspace
+        |> where([workspace], workspace.id == ^w["id"])
+        |> Comma.Repo.update_all(set: [org_salix_tenant_id: "tnt_another_org"])
+
+      assert {:ok, %{"registration" => %{"state" => "failed", "error" => ^error}}} =
+               PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
+                 "connection_id" => provider <> "-member"
+               })
+
+      refute SystemsRuntime.get_env(:comma_web, :lark_member_scope)
+
+      assert [] =
+               w["default_group_id"]
+               |> OAuthBindings.list()
+               |> Enum.filter(&(&1["provider"] == provider))
+    end
+
+    test "#{provider}: the organization's app refuses a member its directory does not name",
+         %{user: user, workspace: w} do
+      provider = @provider
+      w = team_workspace!(w)
+      org_app!(w, provider)
+      SystemsRuntime.put_env(:comma_web, :lark_member_confirmed, true)
+
+      # No account for the member's email: no sign-in begins.
+      assert {:ok, installed} = PluginConnections.install(user, %{}, w["id"], provider)
+      assert installed["plugin"]["installed"]
+
+      assert %{"state" => "failed", "step" => "member", "error" => "member_not_in_directory"} =
+               installed["registration"]
+
+      refute SystemsRuntime.get_env(:comma_web, :lark_member_scope)
+
+      # A directory that cannot be read refuses it as well.
+      SystemsRuntime.put_env(:comma_web, :lark_directory, :unavailable)
+
+      assert {:ok,
+              %{
+                "registration" => %{
+                  "state" => "failed",
+                  "step" => "member",
+                  "error" => "directory_unavailable"
+                }
+              }} =
+               PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
+                 "connection_id" => provider <> "-member"
+               })
+
+      # So does the directory failing after the code was shown.
+      SystemsRuntime.put_env(:comma_web, :lark_directory, %{user["email"] => "ou_member"})
+
+      assert {:ok, %{"registration" => %{"state" => "waiting", "token" => token}}} =
+               PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
+                 "connection_id" => provider <> "-member"
+               })
+
+      SystemsRuntime.put_env(:comma_web, :lark_directory, :unavailable)
+
+      assert {:ok,
+              %{"registration" => %{"state" => "failed", "error" => "directory_unavailable"}}} =
+               PluginConnections.install(user, %{}, w["id"], provider, %{"registration" => token})
+
+      assert [] =
+               w["default_group_id"]
+               |> OAuthBindings.list()
+               |> Enum.filter(&(&1["provider"] == provider))
+    end
+
+    test "#{provider}: a Team Workspace without the organization's app signs in with its own bot",
+         %{user: user, workspace: w} do
+      provider = @provider
+      w = team_workspace!(w)
+
+      # The deployment's default app is never the organization's.
+      {:ok, _} =
+        OAuthApps.put_default(provider, %{
+          "client_id" => "cli_default",
+          "client_secret" => "default-secret"
+        })
+
+      on_exit(fn -> OAuthApps.delete_default(provider) end)
+
+      assert {:ok, %{"registration" => %{"token" => scan}}} =
+               PluginConnections.install(user, %{}, w["id"], provider)
+
+      SystemsRuntime.put_env(:comma_web, :lark_confirmed, provider)
+
+      assert {:ok, installed} =
+               PluginConnections.install(user, %{}, w["id"], provider, %{"registration" => scan})
+
+      assert installed["plugin"]["installed"]
+
+      assert %{"state" => "waiting", "step" => "member", "token" => token} =
+               installed["registration"]
+
+      # The bot's app: only the person whose scan made it confirms.
+      SystemsRuntime.put_env(:comma_web, :lark_member_confirmed, true)
+      SystemsRuntime.put_env(:comma_web, :lark_member_open_id, "ou_colleague")
+
+      assert {:ok, %{"registration" => %{"state" => "failed", "error" => "not_app_owner"}}} =
+               PluginConnections.install(user, %{}, w["id"], provider, %{"registration" => token})
+
+      SystemsRuntime.delete_env(:comma_web, :lark_member_open_id)
+
+      assert {:ok, signed_in} =
+               PluginConnections.install(user, %{}, w["id"], provider, %{"registration" => token})
+
+      refute Map.has_key?(signed_in, "registration")
+
+      [binding] =
+        w["default_group_id"]
+        |> OAuthBindings.list()
+        |> Enum.filter(&(&1["provider"] == provider))
+
+      assert binding["provider_account_id"] == "ou_member"
+      {:ok, grant} = SalixStore.OAuth.get(binding["connection_id"])
+      assert %{"kind" => "lark_im_connect"} = grant["app_source"]
+      assert {:ok, _removed} = PluginConnections.uninstall(user, %{}, w["id"], provider)
+    end
+
+    test "#{provider}: a Personal Workspace still signs in with its bot, not its tenant's app",
+         %{user: user, workspace: w} do
+      provider = @provider
+      org_app!(w, provider)
+
+      assert {:ok, begun} = PluginConnections.install(user, %{}, w["id"], provider)
+      refute begun["plugin"]["installed"]
+      refute Map.has_key?(begun["registration"], "step")
+      assert begun["registration"]["url"] =~ "/page/cli?"
+    end
+  end
+
+  defp team_workspace!(w) do
+    {1, _} =
+      Comma.Data.Workspace
+      |> where([workspace], workspace.id == ^w["id"])
+      |> Comma.Repo.update_all(
+        set: [
+          kind: "team",
+          org_id: "org_" <> w["id"],
+          org_name: "Lark Corp",
+          org_salix_tenant_id: w["salix_tenant_id"],
+          bft_user_id: "bft_" <> w["id"],
+          binding_id: "bnd_" <> w["id"],
+          binding_version: 1
+        ]
+      )
+
+    Map.put(w, "kind", "team")
+  end
+
+  # The organization's own app, as `BridgeForTeams.OrgOAuthApps` saves it.
+  defp org_app!(w, provider, directory \\ %{}) do
+    SystemsRuntime.put_env(
+      :comma_web,
+      :lark_directory,
+      Map.merge(SystemsRuntime.get_env(:comma_web, :lark_directory, %{}), directory)
+    )
+
+    {:ok, _} =
+      OAuthApps.put(w["salix_tenant_id"], provider, %{
+        "client_id" => "cli_org",
+        "client_secret" => "org-secret"
+      })
+
+    SystemsRuntime.put_env(:comma_web, :lark_member_app, {"cli_org", "org-secret"})
+  end
+
+  defp member_source(user, w, provider) do
+    {:ok, %{"sources" => sources}} =
+      PluginConnections.personal_sources(user, %{}, w["id"], provider)
+
+    Enum.find(sources, &(&1["connectionId"] == provider <> "-member"))
   end
 
   test "X installs with a workspace token, reads through MCP, rotates, and disconnects", %{

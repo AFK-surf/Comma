@@ -1,6 +1,7 @@
 package surf.comma.android.tasks.pages
 
 import android.content.res.Configuration
+import android.os.SystemClock
 import android.view.Gravity
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -92,6 +93,8 @@ internal class TaskDetailPane(
         someone = activity.getString(R.string.chat_someone),
         replyErrorTitle = activity.getString(R.string.chat_reply_error_title),
         replyErrorDetail = activity.getString(R.string.chat_reply_error_detail),
+        replyAttachment = activity.getString(R.string.chat_reply_attachment),
+        replyLoadEarlier = activity.getString(R.string.chat_reply_load_earlier),
     )
     /** What the directory knows of the messages' tasks; tasks in their running text take their titles from it. */
     private val knownTasks = refs.knownChanges()
@@ -101,6 +104,9 @@ internal class TaskDetailPane(
     private val namesRead = MutableStateFlow(0)
     private val writers = surf.comma.android.people.ConversationWriters(activity) { namesRead.value++ }
     private var prepared: List<PreparedChatMessage> = emptyList()
+    private var entryRows: Map<String, Long> = emptyMap()
+    private var messageEntries: Map<String, String> = emptyMap()
+    private var pendingReveal: Pair<String, Long>? = null
     /** A read of this task has finished, so an empty list really means no messages. */
     private var synced = false
     /** The status line is always a row, so emptiness is about the messages. */
@@ -126,6 +132,19 @@ internal class TaskDetailPane(
         view.onRetry = ::claim
         timeline.onLongPressMessage = MessageActionsPopup::show
         timeline.onCopyCode = { MessageActionsPopup.copyCode(activity, it) }
+        timeline.onReplyPreviewClick = { entryKey, targetMessageId ->
+            val resolvedKey = entryKey ?: messageEntries[targetMessageId]
+            val row = resolvedKey?.let(entryRows::get)
+            if (row != null) {
+                pendingReveal = null
+                timeline.revealRow(row)
+            } else if (shown?.hasOlder == true || shown?.loading == true) {
+                pendingReveal = targetMessageId to (SystemClock.uptimeMillis() + REVEAL_WAIT_MS)
+                if (shown?.hasOlder == true && shown?.loading != true) {
+                    activity.lifecycleScope.launch { repository.loadOlderDetail() }
+                }
+            }
+        }
         timeline.onLoadOlderHistory = { activity.lifecycleScope.launch { repository.loadOlderDetail() } }
         timeline.onToggleBrief = { id ->
             expandedBriefs.value = expandedBriefs.value.let { if (id in it) it - id else it + id }
@@ -163,6 +182,7 @@ internal class TaskDetailPane(
     fun release() {
         if (released) return
         released = true
+        pendingReveal = null
         writers.close()
         TaskDetailOwner.release(this, repository)
         val repository = repository
@@ -196,10 +216,12 @@ internal class TaskDetailPane(
         val detail = shown.detail
         val state = ConversationState(conversationId = taskId, timeline = detail.timeline, hasOlder = detail.hasOlder)
         val writers = writers.writers(detail.timeline, task = true)
-        val rows = withContext(Background.compute) {
-            taskDetailRows(mapConversation(state, labels, tasks = shown.known, writers = writers), detail.timeline, shown.task, shown.labels, strings,
-                shown.expanded)
+        val (mapped, rows) = withContext(Background.compute) {
+            val mapped = mapConversation(state, labels, tasks = shown.known, writers = writers)
+            mapped to taskDetailRows(mapped, detail.timeline, shown.task, shown.labels, strings, shown.expanded)
         }
+        entryRows = mapped.entryRows
+        messageEntries = mapped.messageEntries
         refs.track(referencedTaskIds(detail.timeline.map { it.message }))
         val next = precomputer.prepareChanged(
             previous = prepared, messages = rows, viewportWidthPx = timeline.width,
@@ -216,6 +238,15 @@ internal class TaskDetailPane(
         hasMessages = detail.timeline.isNotEmpty()
         // With nothing but the status line, it belongs under the title, not at the list's foot.
         timeline.stacksFromEnd = hasMessages
+        pendingReveal?.let { (target, until) ->
+            val row = entryRows[target] ?: messageEntries[target]?.let(entryRows::get)
+            if (row != null) {
+                pendingReveal = null
+                timeline.revealRow(row)
+            } else if (SystemClock.uptimeMillis() > until || (!detail.hasOlder && !detail.loading)) {
+                pendingReveal = null
+            }
+        }
         updateNotice()
     }
 
@@ -242,6 +273,8 @@ internal class TaskDetailPane(
     private companion object {
         /** DESIGN §4's page gutter, shared with the bar and the status line. */
         const val PAGE_GUTTER_DP = 16f
+        /** Timeout before clearing an unresolved off-page reply reveal wait. */
+        const val REVEAL_WAIT_MS = 15_000L
         /** The button's gap above the page's foot, its 48dp touch target taking it 4dp further. */
         const val SCROLL_TO_LATEST_MARGIN_DP = 12f
     }

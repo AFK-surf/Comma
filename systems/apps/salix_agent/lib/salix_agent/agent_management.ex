@@ -161,6 +161,25 @@ defmodule SalixAgent.AgentManagement do
       do: %{"kind" => "platform", "tier" => "worker", "name" => SalixAgent.PlatformModels.name()}
   end
 
+  # Under the CFT organization's strict Swarm governance only one of the
+  # Group's leads renames a Worker or changes its purpose
+  # (`SalixAgent.SwarmGovernance`). A Group that cannot be read refuses.
+  defp identity_writer(scope, ctx) do
+    case SalixAgent.SwarmGovernance.group(scope.group_id, scope.tenant_id) do
+      {:ok, group} ->
+        if SalixAgent.SwarmGovernance.strict?(group) and
+             not SalixAgent.SwarmGovernance.lead?(
+               group,
+               SalixAgent.SwarmGovernance.requester_key(ctx)
+             ),
+           do: {:error, :swarm_identity_locked},
+           else: :ok
+
+      {:error, _reason} ->
+        {:error, :management_unavailable}
+    end
+  end
+
   defp get(scope, id) do
     with true <- Ids.valid_agent_id_for_group?(id, scope.group_id),
          {:ok, record} <- Control.get_including_archived(id, scope.tenant_id),
@@ -180,8 +199,9 @@ defmodule SalixAgent.AgentManagement do
          do: {:ok, %{"agent" => Projection.detail(record)}}
   end
 
-  defp command(scope, :update, args, _ctx) do
-    with {:ok, before} <- get(scope, args["agent_id"]),
+  defp command(scope, :update, args, ctx) do
+    with :ok <- identity_writer(scope, ctx),
+         {:ok, before} <- get(scope, args["agent_id"]),
          {:ok, %{record: record, result: result}} <-
            Control.configure_worker_metadata(
              before["agent_id"],

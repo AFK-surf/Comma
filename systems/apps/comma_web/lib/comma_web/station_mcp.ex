@@ -19,9 +19,9 @@ defmodule CommaWeb.StationMcp do
   `disabled_tools`, `SalixAgent.ToolPolicy.role_disabled_tools/1` and its
   `inspector_policy` on every path: `tools/list`, `cft_tool_search`,
   `cft_tool_help`, `cft_tool_call` and a direct `tools/call`. Execution goes
-  through `SalixAgent.InternalAgentRuntime.execute_session_tool/5` with every
-  `source_message_ids` of the call, where the session's own disclosure is
-  checked once more. Reply and send tools (`im_api.*`, `ui.create`,
+  through `SalixAgent.InternalAgentRuntime.execute_bound_session_tool/5` with every
+  `source_message_ids` of the call (they place replies), where the session's
+  own disclosure is checked once more. Reply and send tools (`im_api.*`, `ui.create`,
   `oauth.request_authorization`) are available: in CMFT v2 they are the only
   way out (`outbound_mode: "mcp_only"`).
 
@@ -31,13 +31,38 @@ defmodule CommaWeb.StationMcp do
   `cft_vfs_read` and `cft_vfs_write` read and write the agent's workspace files
   (inbound attachments included) for file sends.
 
-  Every call applies `policy/1`: `task_request.targets` and `task_request.send`
-  act for the person who sent the message a turn answers, and a call here is
-  not yet bound server-side to that message, so they are refused with
-  `cmft_source_binding_required` however they are reached.
+  A machine names the inputs a call answers in `_meta`, but it cannot name an
+  input Comma did not deliver to this Session (the Session keeps only its
+  unacknowledged ones), and among those only the ids the call's
+  `CommaWeb.CmftMcpToken` signs (the input its dispatch carried), narrowed to
+  the ids the call names when it names any, are bound (`bound_source_ids/2`).
+  The token is verified and checked live against this Project and machine
+  (`station_id` or `device_id`) first. The bound ids alone decide:
+
+    * whom a tool acts for: the person whose credentials, sign-ins and
+      personal services it uses (`requester_source_message_ids`; none bound
+      means no person, whatever `_meta` names);
+    * the catalog every discovery method and execution share (Task-delegated
+      grants, Triage disclosure);
+    * `policy/2`: `task_request.targets` and `task_request.send` run with the
+      bound ids only, and are refused with `cmft_source_binding_required` when
+      none is bound (a station call without a token, a token without signed
+      ids, or no common id), however they are reached.
+
+  A token minted for a Swarm Task Request's own thread (`cft_req:<srq_id>`,
+  `CommaWeb.CmftSwarmRequests`) signs that request: `task_request.report`
+  (direct or through `cft_tool_call`, listed with its `request_id` and
+  `content` schema) then reports for it only, through
+  `CommaWeb.CmftSwarmRequests.report/2`, checked against the request's live
+  binding to this machine (`station_id` or `device_id`) and Project. Every
+  call on such a thread names the thread key as its only source, never an
+  input of the Router Session it shares: no reply placement, no
+  `reply_origin`, no person. Any other token reports only through the Cloud
+  path, which needs a Cloud Task.
   """
 
   import Plug.Conn
+  require SystemsClock
 
   alias Comma.Ports.CmftControl
   alias Comma.Stations
@@ -87,8 +112,8 @@ defmodule CommaWeb.StationMcp do
 
   @meta_tools ~w(cft_tool_search cft_tool_help cft_tool_call cft_vfs_read cft_vfs_write)
 
-  # Tools that act for the sender of the message a turn answers. Refused here
-  # until a call is bound server-side to that message's thread.
+  # Tools that act for the sender of the message a turn answers: they run only
+  # for a source id the call's session token signs (`policy/2`).
   @source_bound_tools MapSet.new(["task_request.targets", "task_request.send"])
 
   @doc """
@@ -252,10 +277,20 @@ defmodule CommaWeb.StationMcp do
       true ->
         with {:ok, agent} <- verify_agent(claims.agent_id, claims.role, mcp_ctx),
              :ok <- verify_session(claims.agent_id, claims.role, claims.cft_session_id, agent) do
-          {:ok, identity_ctx(mcp_ctx, agent, claims.agent_id, claims.cft_session_id, claims.role)}
+          {:ok,
+           mcp_ctx
+           |> identity_ctx(agent, claims.agent_id, claims.cft_session_id, claims.role)
+           |> Map.put(:signed_source_ids, claims[:source_message_ids])
+           |> Map.put(:machine_id, claims[:station_id] || claims[:device_id])
+           |> Map.put(:swarm_request, swarm_request(claims))}
         end
     end
   end
+
+  defp swarm_request(%{srq_id: id, thread_key: key}) when is_binary(id) and is_binary(key),
+    do: %{srq_id: id, thread_key: key}
+
+  defp swarm_request(_claims), do: nil
 
   # The agent a station call names in `_meta.metadata`: honored only for a
   # Worker of the station's own group, or the Project's Router itself.
@@ -429,7 +464,7 @@ defmodule CommaWeb.StationMcp do
     params = if is_map(req["params"]), do: req["params"], else: %{}
     requested_name = params["name"]
     arguments = if is_map(params["arguments"]), do: params["arguments"], else: %{}
-    source_message_ids = extract_source_message_ids(params)
+    source_message_ids = call_source_ids(ctx, params)
 
     case call_tool(requested_name, arguments, source_message_ids, ctx) do
       {:unknown, _name} ->
@@ -472,7 +507,7 @@ defmodule CommaWeb.StationMcp do
   defp call_tool("cft_vfs_write", args, ids, ctx), do: vfs_write(args, ids, ctx)
 
   defp call_tool(name, arguments, ids, ctx) when is_binary(name) and name != "" do
-    case policy(name) do
+    case policy(name, request_bound_ids(ctx, ids)) do
       {:error, _reason} = refused ->
         refused
 
@@ -504,37 +539,77 @@ defmodule CommaWeb.StationMcp do
 
   # One catalog read per request: the tool methods read it several times.
   # The catalog is the agent's for this Session as the round would see it:
-  # the Session's own context, with the trusted origins of the messages this
-  # call acts on, so Task-delegated grants and Triage disclosure apply.
+  # the Session's own context, with the trusted origins of the inputs this
+  # call is bound to (`bound_source_ids/2`), so Task-delegated grants and
+  # Triage disclosure apply only for an input Comma dispatched with this
+  # token. Listing, search, help and execution share this one set.
   defp with_catalog(%{"method" => method} = payload, ctx)
        when method in ["tools/list", "tools/call"] do
     params = if is_map(payload["params"]), do: payload["params"], else: %{}
-    ids = extract_source_message_ids(params)
-    ctx = Map.put(ctx, :session_context, session_context(ctx, ids))
-    Map.put(ctx, :catalog, allowed_catalog(ctx))
+    bound = bound_source_ids(ctx, extract_source_message_ids(params))
+
+    ctx =
+      ctx
+      |> Map.put(:bound_source_ids, bound)
+      |> Map.put(:session_context, session_context(ctx, bound))
+
+    Map.put(ctx, :catalog, request_catalog(allowed_catalog(ctx), ctx))
   end
 
   defp with_catalog(_payload, ctx), do: ctx
 
+  # On a Swarm Task Request's own thread, `task_request.report` is the CMFT
+  # report (`report_swarm_request/2`): the request id and the text, no Task.
+  defp request_catalog(catalog, %{swarm_request: %{}}) do
+    Enum.map(catalog, fn
+      %{"name" => "task_request.report"} = entry ->
+        Map.merge(entry, %{
+          "description" =>
+            "Send the requester the result of this thread's Swarm Task request, once, when the work is done. content is all they get: write what answers them and leave out what they need not see. A different report later is refused.",
+          "input_schema" => %{
+            "type" => "object",
+            "additionalProperties" => false,
+            "properties" => %{
+              "request_id" => %{
+                "type" => "string",
+                "description" => "The request_id this thread was given."
+              },
+              "content" => %{
+                "type" => "string",
+                "description" => "The text the requester gets."
+              }
+            },
+            "required" => ["request_id", "content"]
+          }
+        })
+
+      entry ->
+        entry
+    end)
+  end
+
+  defp request_catalog(catalog, _ctx), do: catalog
+
+  # The inputs a call answers. On a Swarm Task Request's own thread that is
+  # the request itself (its thread key), never an input of the Router Session
+  # the thread shares: with none, the Session would take its current inputs,
+  # and a send without a destination would default to their IM chat.
+  defp call_source_ids(%{swarm_request: %{thread_key: key}}, _params), do: [key]
+  defp call_source_ids(_ctx, params), do: extract_source_message_ids(params)
+
   @doc false
   def session_context(ctx, source_message_ids) do
-    case SalixAgent.InternalSessionStore.read(ctx.agent_id, ctx.session_id) do
-      {:ok, session} ->
-        base = SalixAgent.RoundConfig.round_session_context(session)
-
-        if source_message_ids == [] do
-          base
-        else
-          origins =
-            SalixAgent.InternalSession.current_turn_trusted_origins(session, source_message_ids)
-
-          # Like a round's context: ids and their origins only. The IM
-          # discovery seam picks the current origin and its source id itself
-          # (Task-delegated grants check that pairing).
-          base
-          |> Map.put(:source_message_ids, source_message_ids)
-          |> Map.put(:trusted_origins, origins)
-        end
+    case SalixAgent.session_context(ctx.agent_id, ctx.session_id, source_message_ids,
+           timeout: 5_000
+         ) do
+      {:ok, context, origins} ->
+        # Like a round's context, but with the bound ids and their origins
+        # only, never the Session's whole current turn: no bound input, no
+        # origin. The IM discovery seam picks the current origin and its
+        # source id itself (Task-delegated grants check that pairing).
+        context
+        |> Map.put(:source_message_ids, source_message_ids)
+        |> Map.put(:trusted_origins, origins)
 
       _ ->
         %{session_id: ctx.session_id}
@@ -580,7 +655,7 @@ defmodule CommaWeb.StationMcp do
 
   @doc false
   def policy_allowed?(name, ctx) do
-    policy(name) == :ok and
+    policy(name, Map.get(ctx, :bound_source_ids, [])) == :ok and
       not MapSet.member?(@excluded_tools, name) and
       not Enum.any?(
         SalixAgent.ToolPolicy.tool_permission_names(name),
@@ -906,60 +981,378 @@ defmodule CommaWeb.StationMcp do
   # ── Execution ──────────────────────────────────────────────────────────
 
   @doc """
-  Whether a station may run `canonical_name` through this gateway: `:ok`, or
+  Whether a machine may run `name` through this gateway, given
+  `bound_source_ids`, the source message ids of the call its verified session
+  token signs (`bound_source_ids/2`): `:ok`, or
   `{:error, :cmft_source_binding_required}` for a tool that acts for the
   sender of the message a turn answers (`task_request.targets`,
-  `task_request.send`).
+  `task_request.send`) when no id is bound.
   """
-  @spec policy(term()) :: :ok | {:error, :cmft_source_binding_required}
-  def policy(name) when is_binary(name) do
-    canonical = String.replace(name, "__", ".")
-
-    if MapSet.member?(@source_bound_tools, canonical),
+  @spec policy(term(), [String.t()]) :: :ok | {:error, :cmft_source_binding_required}
+  def policy(name, bound_source_ids) when is_binary(name) do
+    if source_bound_tool?(name) and bound_source_ids == [],
       do: {:error, :cmft_source_binding_required},
       else: :ok
   end
 
-  def policy(_name), do: :ok
+  def policy(_name, _bound_source_ids), do: :ok
 
+  @doc """
+  The source message ids a call is bound to: those its verified session token
+  signs, narrowed to the ids the call names in `_meta` when it names any. None
+  for a call without a token or with a token signed before the claim existed.
+  """
+  @spec bound_source_ids(map(), [String.t()]) :: [String.t()]
+  def bound_source_ids(%{signed_source_ids: signed}, []) when is_list(signed), do: signed
+
+  def bound_source_ids(%{signed_source_ids: signed}, ids) when is_list(signed),
+    do: Enum.filter(ids, &(&1 in signed))
+
+  def bound_source_ids(_ctx, _ids), do: []
+
+  defp source_bound_tool?(name),
+    do: MapSet.member?(@source_bound_tools, String.replace(name, "__", "."))
+
+  defp request_bound_ids(ctx, ids),
+    do: Map.get_lazy(ctx, :bound_source_ids, fn -> bound_source_ids(ctx, ids) end)
+
+  # Two sources go to the Session. The person a tool acts for, and whose
+  # credentials and sign-ins it uses, comes only from the bound ids
+  # (`requester_source_message_ids`; none bound means no person). The call's
+  # `_meta` ids, which the Session narrows to its unacknowledged inputs, keep
+  # placing replies in the thread they answer. A tool that acts for a
+  # message's sender (`task_request.*`) runs with the bound ids for both.
   defp invoke_tool(ctx, canonical_name, arguments, source_message_ids) do
-    case policy(canonical_name) do
-      :ok ->
-        exec_opts =
-          if source_message_ids == [],
-            do: [],
-            else: [source_message_ids: source_message_ids]
+    bound = request_bound_ids(ctx, source_message_ids)
 
-        execute_tool(ctx, canonical_name, arguments, exec_opts)
+    case policy(canonical_name, bound) do
+      :ok ->
+        if canonical_name == "task_request.report" and is_map(ctx[:swarm_request]) do
+          report_swarm_request(ctx, arguments)
+        else
+          ids = if source_bound_tool?(canonical_name), do: bound, else: source_message_ids
+
+          exec_opts =
+            if(ids == [], do: [], else: [source_message_ids: ids]) ++
+              [requester_source_message_ids: bound]
+
+          execute_tool(ctx, canonical_name, arguments, exec_opts)
+        end
 
       {:error, _reason} = refused ->
         refused
     end
   end
 
-  defp execute_tool(ctx, canonical_name, arguments, exec_opts) do
-    executor =
-      SystemsRuntime.get_env(
-        :comma_web,
-        :station_mcp_executor,
-        &SalixAgent.InternalAgentRuntime.execute_session_tool/5
-      )
-
-    cond do
-      is_function(executor, 5) ->
-        executor.(ctx.agent_id, ctx.session_id, canonical_name, arguments, exec_opts)
-
-      is_function(executor, 4) ->
-        executor.(ctx.agent_id, ctx.session_id, canonical_name, arguments)
-
-      true ->
-        {:error, :tool_execution_failed}
-    end
+  # A Swarm Task Request's own thread (`CommaWeb.CmftSwarmRequests`): the
+  # report binds to the request its token signs, never to a Cloud Task; it is
+  # archived at the external-runtime seam like the agent's other tool calls.
+  defp report_swarm_request(ctx, arguments) do
+    SalixAgent.AgentActor.external_tool_call(
+      ctx.agent_id,
+      ctx.session_id,
+      "task_request.report",
+      arguments,
+      fn -> CommaWeb.CmftSwarmRequests.report(arguments, ctx) end
+    )
   rescue
     _ -> {:error, :tool_execution_failed}
   catch
     :exit, _ -> {:error, :tool_execution_failed}
   end
+
+  @default_tool_wait_timeout_ms 30_000
+
+  defp execute_tool(ctx, canonical_name, arguments, exec_opts) do
+    executor =
+      SystemsRuntime.get_env(
+        :comma_web,
+        :station_mcp_executor,
+        &SalixAgent.InternalAgentRuntime.execute_bound_session_tool/5
+      )
+
+    run = fn ->
+      cond do
+        is_function(executor, 5) ->
+          executor.(ctx.agent_id, ctx.session_id, canonical_name, arguments, exec_opts)
+
+        is_function(executor, 4) ->
+          executor.(ctx.agent_id, ctx.session_id, canonical_name, arguments)
+
+        true ->
+          {:error, :tool_execution_failed}
+      end
+    end
+
+    execute_and_await_tool(ctx.agent_id, ctx.session_id, run)
+  rescue
+    _ -> {:error, :tool_execution_failed}
+  catch
+    :exit, _ -> {:error, :tool_execution_failed}
+  end
+
+  # Session actors admit tools with zero synchronous mailbox wait and return
+  # `async_running` immediately. Subscribe before admission so a fast terminal
+  # cannot be missed, then wait up to a bounded window for the exact tool call
+  # to settle and return its terminal result to the external MCP client.
+  defp execute_and_await_tool(agent_id, session_id, run) do
+    topic = CommaWeb.PubSubNotifier.topic(agent_id)
+    subscriptions = subscribe_agent_events(topic)
+
+    try do
+      case run.() do
+        {:ok, result} when is_map(result) ->
+          await_session_tool_mcp(agent_id, session_id, result, subscriptions != [])
+
+        other ->
+          other
+      end
+    after
+      Enum.each(subscriptions, fn server ->
+        Phoenix.PubSub.unsubscribe(server, topic)
+      end)
+
+      if subscriptions != [] do
+        flush_agent_events(agent_id)
+      end
+    end
+  end
+
+  defp flush_agent_events(agent_id) do
+    SystemsClock.vreceive do
+      {:salix_agent_event, ^agent_id, _event} -> flush_agent_events(agent_id)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp subscribe_agent_events(topic) do
+    configured = SystemsRuntime.get_env(:comma_core, :pubsub_server, CommaWeb.PubSub)
+
+    [configured, SalixWeb.PubSub]
+    |> Enum.uniq()
+    |> Enum.filter(fn server ->
+      is_atom(server) and not is_nil(SystemsRuntime.Proc.whereis(server)) and
+        Phoenix.PubSub.subscribe(server, topic) == :ok
+    end)
+  end
+
+  defp await_session_tool_mcp(agent_id, session_id, result, subscribed?) do
+    cond do
+      not session_tool_running?(result) ->
+        {:ok, result}
+
+      session_tool_callback_handoff?(result) ->
+        {:ok, session_tool_mcp_result(result)}
+
+      not subscribed? ->
+        {:ok, result}
+
+      true ->
+        case session_tool_call_id(result) do
+          tool_call_id when is_binary(tool_call_id) and tool_call_id != "" ->
+            deadline =
+              SystemsClock.monotonic_time(:millisecond) + station_mcp_tool_wait_timeout_ms()
+
+            await_session_tool_terminal(agent_id, session_id, tool_call_id, deadline, result)
+
+          _missing_id ->
+            {:ok, result}
+        end
+    end
+  end
+
+  defp await_session_tool_terminal(agent_id, session_id, tool_call_id, deadline, initial_result) do
+    case SalixAgent.Runtime.get_async_tool_call(agent_id, session_id, tool_call_id) do
+      {:ok, record} ->
+        case session_tool_terminal_result(record) do
+          {:ok, settled} ->
+            {:ok, settled}
+
+          :external_callback ->
+            session_tool_setup_result(agent_id, session_id, tool_call_id, initial_result)
+
+          :running ->
+            wait_for_session_tool_update(
+              agent_id,
+              session_id,
+              tool_call_id,
+              deadline,
+              initial_result
+            )
+        end
+
+      {:error, :not_found} ->
+        {:ok, session_tool_mcp_result(initial_result)}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp wait_for_session_tool_update(agent_id, session_id, tool_call_id, deadline, initial_result) do
+    remaining = max(deadline - SystemsClock.monotonic_time(:millisecond), 0)
+
+    if remaining == 0 do
+      final_session_tool_read(agent_id, session_id, tool_call_id, initial_result)
+    else
+      SystemsClock.vreceive do
+        {:salix_agent_event, ^agent_id, {:session_updated, ^session_id}} ->
+          await_session_tool_terminal(
+            agent_id,
+            session_id,
+            tool_call_id,
+            deadline,
+            initial_result
+          )
+      after
+        remaining ->
+          final_session_tool_read(agent_id, session_id, tool_call_id, initial_result)
+      end
+    end
+  end
+
+  defp final_session_tool_read(agent_id, session_id, tool_call_id, initial_result) do
+    case SalixAgent.Runtime.get_async_tool_call(agent_id, session_id, tool_call_id) do
+      {:ok, record} ->
+        case session_tool_terminal_result(record) do
+          {:ok, settled} ->
+            {:ok, settled}
+
+          :external_callback ->
+            session_tool_setup_result(agent_id, session_id, tool_call_id, initial_result)
+
+          :running ->
+            {:ok, session_tool_running_result(record, tool_call_id)}
+        end
+
+      {:error, :not_found} ->
+        {:ok, session_tool_mcp_result(initial_result)}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp session_tool_terminal_result(record) do
+    case map_value(record, :status) do
+      status when status in ["completed", :completed] ->
+        {:ok, session_tool_stored_result(record, false)}
+
+      status when status in ["failed", :failed] ->
+        {:ok, session_tool_stored_result(record, true)}
+
+      status when status in ["cancelled", :cancelled] ->
+        reason = map_value(record, :cancel_reason) || "session tool was cancelled"
+        {:ok, %{"is_error" => true, "content" => encode_text(reason), "status" => "cancelled"}}
+
+      status when status in ["running", :running] ->
+        if map_value(record, :completion_mode) in ["external_callback", :external_callback],
+          do: :external_callback,
+          else: :running
+
+      _non_terminal ->
+        :running
+    end
+  end
+
+  defp session_tool_setup_result(agent_id, session_id, tool_call_id, initial_result) do
+    case SalixAgent.Runtime.get_async_tool_setup_result(agent_id, session_id, tool_call_id) do
+      {:ok, result} -> {:ok, session_tool_mcp_result(result)}
+      {:error, :not_found} -> {:ok, session_tool_mcp_result(initial_result)}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp session_tool_mcp_result(result) do
+    failed? =
+      map_value(result, :error) in [true, "true", 1] or
+        map_value(result, :is_error) in [true, "true", 1]
+
+    %{
+      "is_error" => failed?,
+      "content" => encode_text(map_value(result, :content) || map_value(result, :output) || ""),
+      "status" => to_string(map_value(result, :status) || "completed")
+    }
+  end
+
+  defp session_tool_stored_result(record, failed?) do
+    stored = map_value(record, :result)
+    stored = if is_map(stored), do: stored, else: %{}
+
+    failed? =
+      failed? or map_value(stored, :error) in [true, "true", 1] or
+        map_value(stored, :is_error) in [true, "true", 1]
+
+    content =
+      map_value(stored, :content) || map_value(stored, :output) ||
+        map_value(record, :error_message) ||
+        if(failed?, do: "session tool failed", else: "")
+
+    %{
+      "is_error" => failed?,
+      "content" => encode_text(content),
+      "status" => if(failed?, do: "error", else: "completed")
+    }
+  end
+
+  defp session_tool_running_result(record, tool_call_id) do
+    content =
+      %{
+        "status" => "running",
+        "tool_call_id" => tool_call_id,
+        "message" =>
+          "tool is still running asynchronously; poll or cancel it with the exact tool_call_id"
+      }
+      |> put_if_present("tool_name", map_value(record, :tool_name))
+      |> Jason.encode!()
+
+    %{"is_error" => false, "content" => content, "status" => "running"}
+  end
+
+  defp session_tool_running?(result),
+    do: map_value(result, :status) in ["async_running", :async_running, "running", :running]
+
+  defp session_tool_callback_handoff?(result) do
+    result
+    |> map_value(:events)
+    |> List.wrap()
+    |> Enum.any?(fn event ->
+      map_value(event, :type) == "async_tool_call_started" and
+        map_value(event, :completion_mode) in ["external_callback", :external_callback]
+    end)
+  end
+
+  defp session_tool_call_id(result) do
+    map_value(result, :id) || map_value(result, :tool_call_id) ||
+      with content when is_binary(content) <- map_value(result, :content),
+           {:ok, decoded} <- Jason.decode(content),
+           do: decoded["tool_call_id"]
+  end
+
+  defp station_mcp_tool_wait_timeout_ms do
+    case SystemsRuntime.get_env(
+           :comma_web,
+           :station_mcp_tool_wait_timeout_ms,
+           @default_tool_wait_timeout_ms
+         ) do
+      ms when is_integer(ms) and ms >= 0 -> ms
+      _ -> @default_tool_wait_timeout_ms
+    end
+  end
+
+  defp map_value(map, key) when is_map(map) and is_atom(key) do
+    case Map.fetch(map, key) do
+      {:ok, value} -> value
+      :error -> Map.get(map, Atom.to_string(key))
+    end
+  end
+
+  defp map_value(_map, _key), do: nil
+
+  defp put_if_present(map, _key, nil), do: map
+  defp put_if_present(map, _key, ""), do: map
+  defp put_if_present(map, key, value), do: Map.put(map, key, value)
 
   # Every distinct source message id of the call from transport `_meta` only:
   # Pion forwards all ids of the delivered batch in `_meta.source_message_ids`;
@@ -996,7 +1389,31 @@ defmodule CommaWeb.StationMcp do
     |> Enum.take(@max_source_ids)
   end
 
+  defp format_tool_result({:ok, %{"is_error" => true, "content" => content, "status" => _}})
+       when is_binary(content) and content != "" do
+    %{"content" => [%{"type" => "text", "text" => content}], "isError" => true}
+  end
+
   defp format_tool_result({:ok, %{"is_error" => true} = payload}) do
+    %{"content" => [%{"type" => "text", "text" => encode_text(payload)}], "isError" => true}
+  end
+
+  defp format_tool_result({:ok, %{"is_error" => false, "content" => content, "status" => status}})
+       when is_binary(content) and status in ["completed", "running", "async_running"] do
+    %{"content" => [%{"type" => "text", "text" => content}], "isError" => false}
+  end
+
+  defp format_tool_result({:ok, %{error: true, content: content}})
+       when is_binary(content) and content != "" do
+    %{"content" => [%{"type" => "text", "text" => content}], "isError" => true}
+  end
+
+  defp format_tool_result({:ok, %{status: "guidance", content: content}})
+       when is_binary(content) and content != "" do
+    %{"content" => [%{"type" => "text", "text" => content}], "isError" => true}
+  end
+
+  defp format_tool_result({:ok, %{error: true} = payload}) do
     %{"content" => [%{"type" => "text", "text" => encode_text(payload)}], "isError" => true}
   end
 

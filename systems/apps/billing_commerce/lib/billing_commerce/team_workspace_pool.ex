@@ -20,6 +20,9 @@ defmodule BillingCommerce.TeamWorkspacePool do
   alias BillingCore.{Credits, Metadata, TeamWorkspacePools}
 
   @default_limit 50
+  # A due `planned` allocation older than this after a sweep is stuck: the
+  # scheduler sweeps every minute, so a healthy backlog drains well before it.
+  @planned_stale_after_seconds 900
   @max_limit 200
   @backfill_batch_size 100
 
@@ -414,8 +417,86 @@ defmodule BillingCommerce.TeamWorkspacePool do
         end
       end)
 
+    report_planned_backlog(repo, at, failed, attrs)
+
     {:ok, %{processed: processed, issued: issued, failed: failed}}
   end
+
+  # Observation only: one bounded read after the sweep, outside its locks. It
+  # never changes the sweep result. The telemetry event
+  # `[:billing, :team_pool_allocation, :planned_backlog]` carries counts and
+  # ages only. The warning log names the oldest stuck allocation.
+  defp report_planned_backlog(repo, at, failed, attrs) do
+    stale_after =
+      case attrs[:stale_after_seconds] || attrs["stale_after_seconds"] do
+        seconds when is_integer(seconds) and seconds >= 0 -> seconds
+        _ -> @planned_stale_after_seconds
+      end
+
+    {due_count, oldest} =
+      case Ecto.Adapters.SQL.query!(
+             repo,
+             """
+             WITH due AS (
+               SELECT a.id, a.org_id, a.window_id,
+                 GREATEST(
+                   w.period_start,
+                   COALESCE(c.period_start, w.period_start),
+                   COALESCE(
+                     NULLIF(c.source_metadata->'payment_sources'->a.invoice_id->>'coverage_start', '')::timestamptz,
+                     NULLIF(c.source_metadata->'payment_sources'->a.invoice_id->>'effective_at', '')::timestamptz,
+                     w.period_start
+                   )
+                 ) AS due_at
+               FROM team_workspace_pool_allocations a
+               JOIN team_workspace_pool_windows w ON w.id = a.window_id
+               LEFT JOIN billing_subscription_cycles c ON c.id = a.cycle_id
+               WHERE a.status = 'planned'
+             )
+             SELECT id, org_id, window_id, due_at, COUNT(*) OVER ()
+             FROM due
+             WHERE due_at <= $1
+             ORDER BY due_at ASC, id ASC
+             LIMIT 1
+             """,
+             [at]
+           ).rows do
+        [[alloc_id, org_id, window_id, due_at, count]] ->
+          {count, %{alloc_id: alloc_id, org_id: org_id, window_id: window_id, due_at: due_at}}
+
+        [] ->
+          {0, nil}
+      end
+
+    oldest_age_seconds =
+      if oldest, do: max(DateTime.diff(at, to_utc(oldest.due_at), :second), 0), else: 0
+
+    SystemsRuntime.Telemetry.execute(
+      [:billing, :team_pool_allocation, :planned_backlog],
+      %{due_planned: due_count, oldest_age_seconds: oldest_age_seconds, failed: failed},
+      %{}
+    )
+
+    if oldest && (failed > 0 or oldest_age_seconds >= stale_after) do
+      Logger.warning(
+        "team workspace pool planned allocation stuck org_id=#{oldest.org_id} " <>
+          "window_id=#{oldest.window_id} alloc_id=#{oldest.alloc_id} " <>
+          "oldest_age_seconds=#{oldest_age_seconds} due_planned=#{due_count} failed=#{failed}"
+      )
+    end
+
+    :ok
+  rescue
+    error ->
+      Logger.warning(
+        "team workspace pool planned backlog check failed: #{Exception.message(error)}"
+      )
+
+      :ok
+  end
+
+  defp to_utc(%DateTime{} = dt), do: dt
+  defp to_utc(%NaiveDateTime{} = dt), do: DateTime.from_naive!(dt, "Etc/UTC")
 
   defp bump_failed_allocation_order(repo, alloc_id, server_now) do
     Ecto.Adapters.SQL.query!(

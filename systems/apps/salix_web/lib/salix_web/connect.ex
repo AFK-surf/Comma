@@ -27,6 +27,7 @@ defmodule SalixWeb.Connect do
   """
 
   import Plug.Conn
+  require Logger
   alias SalixEnv.Registry
 
   # Bandit's 8,000,000-byte default rejects a valid 8 MiB inline read once the
@@ -206,9 +207,19 @@ defmodule SalixWeb.Connect do
             )
         end
 
+        status = registry_error_status(reason)
+
+        if workload = Map.get(scope, :workload) do
+          Logger.warning(
+            "workload connect rejected stage=connect status=#{status} " <>
+              "workload=#{workload.id} generation=#{workload.generation} " <>
+              "reason=#{workload_reject_reason(reason)}"
+          )
+        end
+
         json_error(
           conn,
-          registry_error_status(reason),
+          status,
           "could not register connector run: #{inspect(reason)}"
         )
     end
@@ -318,9 +329,34 @@ defmodule SalixWeb.Connect do
          }
        }}
     else
-      _ -> {:error, {403, "this Workload has no device to connect as"}}
+      other ->
+        Logger.warning(
+          "workload connect rejected stage=connect status=403 " <>
+            "workload=#{workload.id} generation=#{workload.generation} " <>
+            "reason=#{workload_scope_reject_reason(other)}"
+        )
+
+        {:error, {403, "this Workload has no device to connect as"}}
     end
   end
+
+  defp workload_reject_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp workload_reject_reason({:http, status}) when is_integer(status), do: "http_#{status}"
+
+  defp workload_reject_reason({:http, status, _body}) when is_integer(status),
+    do: "http_#{status}"
+
+  defp workload_reject_reason({:ambiguous, _reason}), do: "ambiguous"
+  defp workload_reject_reason(_reason), do: "error"
+
+  defp workload_scope_reject_reason({:error, reason}) when is_atom(reason),
+    do: Atom.to_string(reason)
+
+  defp workload_scope_reject_reason({:ok, %{"tenant_id" => _}}), do: "tenant_mismatch"
+  defp workload_scope_reject_reason({:ok, _rec}), do: "missing_scope_fields"
+  defp workload_scope_reject_reason(nil), do: "missing_env_id"
+  defp workload_scope_reject_reason(""), do: "missing_env_id"
+  defp workload_scope_reject_reason(_other), do: "unavailable"
 
   # A name chosen when the credential was minted wins over the dialed one, so a
   # client that dials with a fixed product name still shows as its own device.

@@ -22,6 +22,10 @@ import { useTaskLabelsCategory } from "./tasks/useTaskLabelsCategory";
 import { useCondensedWorkspaceCategory } from "./condensed-workspace/useCondensedWorkspaceCategory";
 import { useRouterApiKeysCategory } from "./inbound-api/useRouterApiKeysCategory";
 import { useVoiceSettingsCategory } from "./voice/useVoiceSettingsCategory";
+import { usePersonalMeetingSettings } from "./meetings/usePersonalMeetingSettings";
+import { useMeetingRecordingRecovery } from "./meetings/useMeetingRecordingRecovery";
+import { openTaskTarget } from "./tasks/openTaskTarget";
+import { useRouter } from "@tanstack/react-router";
 import { useSignalIntegration } from "./signal/useSignalIntegration";
 import { useIMessageIntegration } from "./imessage/useIMessageIntegration";
 import { useLineIntegration } from "./line/useLineIntegration";
@@ -282,10 +286,16 @@ export function AppSettingsRoute({
       activeWorkspace?.workspace?.name ||
       m.workspace_team_badge()
     : m.workspace_personal_label();
+  // A Team Workspace is the member's own copy in the organization (its own Group and Router): what it scopes reaches
+  // no colleague, so the note says so rather than naming the organization alone.
   const withWorkspaceScopeNote = (base: string) =>
-    hasMultipleWorkspaces
-      ? `${base} ${m.settings_workspace_scope_note({ name: workspaceScopeName })}`
-      : base;
+    !hasMultipleWorkspaces
+      ? base
+      : `${base} ${
+          isTeamWorkspace
+            ? m.settings_workspace_scope_note_team({ name: workspaceScopeName })
+            : m.settings_workspace_scope_note({ name: workspaceScopeName })
+        }`;
   const effectivePeopleEnabled = usePeopleEnabled();
   const clientSettingsPending = useCommaClientSettingsPending();
   // Keyed by every view, so a new rail page cannot ship without its option.
@@ -381,10 +391,25 @@ export function AppSettingsRoute({
   const routerApiKeysCategory = useRouterApiKeysCategory(
     activeCategoryId === "inbound-api"
   );
-  const voiceCategory = useVoiceSettingsCategory(
-    activeCategoryId === "voice",
-    clientSettings.settings.voiceLabsEnabled
-  );
+  const voiceCategory = useVoiceSettingsCategory(activeCategoryId === "voice");
+  const router = useRouter({ warn: false });
+  const meetingRecoverySection = useMeetingRecordingRecovery({
+    enabled: activeCategoryId === "meeting" && !needsDesktopApp(),
+  });
+  const personalMeetingSettings = usePersonalMeetingSettings({
+    enabled:
+      activeCategoryId === "meeting" &&
+      !guest &&
+      clientSettings.settings.personalMeetingBotEnabled,
+    ...(router
+      ? {
+          onOpenTask: (target) => {
+            closeSettings();
+            void router.navigate(openTaskTarget(target));
+          },
+        }
+      : {}),
+  });
   const usageBillingCategory = useUsageBillingCategory(
     activeCategoryId === "usage-billing"
   );
@@ -2372,7 +2397,12 @@ export function AppSettingsRoute({
                   },
                 ],
               },
+              ...(meetingRecoverySection ? [meetingRecoverySection] : []),
+              ...(personalMeetingSettings ? [personalMeetingSettings.section] : []),
             ],
+            ...(personalMeetingSettings
+              ? { overlay: personalMeetingSettings.overlay }
+              : {}),
           },
           {
             id: "recommendations",
@@ -2734,26 +2764,6 @@ export function AppSettingsRoute({
                 ],
               },
               {
-                id: "debug.voice-labs",
-                title: m.settings_debug_voice_labs_title(),
-                items: [
-                  {
-                    id: "debug.voice-labs.enabled",
-                    title: m.settings_debug_voice_labs(),
-                    description: m.settings_debug_voice_labs_description(),
-                    control: {
-                      type: "toggle",
-                      checked: clientSettings.settings.voiceLabsEnabled,
-                      disabled: clientSettingsPending,
-                      onChange: (event) =>
-                        void clientSettings.update({
-                          voiceLabsEnabled: event.target.checked,
-                        }),
-                    },
-                  },
-                ],
-              },
-              {
                 id: "debug.people",
                 title: m.settings_debug_people_title(),
                 items: [
@@ -2769,6 +2779,38 @@ export function AppSettingsRoute({
                         void clientSettings.update({
                           peopleEnabled: event.target.checked,
                         }),
+                    },
+                  },
+                ],
+              },
+              {
+                id: "debug.personal-meeting-bot",
+                title: m.settings_debug_personal_meeting_bot_title(),
+                items: [
+                  {
+                    id: "debug.personal-meeting-bot.enabled",
+                    title: m.settings_debug_personal_meeting_bot(),
+                    description: m.settings_debug_personal_meeting_bot_description(),
+                    control: {
+                      type: "toggle",
+                      checked: clientSettings.settings.personalMeetingBotEnabled,
+                      disabled: clientSettingsPending,
+                      onChange: (event) => {
+                        const nextEnabled = event.target.checked;
+                        void clientSettings.update({
+                          personalMeetingBotEnabled: nextEnabled,
+                        });
+                        const personalGroupId =
+                          !guest && !isTeamWorkspace
+                            ? activeWorkspace?.workspace?.groupId
+                            : null;
+                        if (personalGroupId) {
+                          void call("personalMeetings.updateSettings", {
+                            groupId: personalGroupId,
+                            enabled: nextEnabled,
+                          }).catch(() => undefined);
+                        }
+                      },
                     },
                   },
                 ],
@@ -2865,7 +2907,6 @@ export function AppSettingsRoute({
         const all = visibleBaseGroups.flatMap((group) => group.categories);
         return createSettingsRegistry({
           groups: [
-            ...(teamSettingsGroup ? [teamSettingsGroup] : []),
             {
               // Keep the base group ids so sidebar items like General and Channels do not
               // unmount mid-click when the workspace topic resolves after Settings opens.
@@ -2875,11 +2916,15 @@ export function AppSettingsRoute({
                 (category) => !workspaceScopedCategoryIds.has(category.id)
               ),
             },
+            // The member's own account comes first; the organization's pages follow it.
+            ...(teamSettingsGroup ? [teamSettingsGroup] : []),
             {
               id: "work",
-              label: m.settings_group_current_workspace({
-                name: workspaceScopeName,
-              }),
+              label: isTeamWorkspace
+                ? m.settings_group_your_workspace()
+                : m.settings_group_current_workspace({
+                    name: workspaceScopeName,
+                  }),
               categories: all.filter((category) =>
                 workspaceScopedCategoryIds.has(category.id)
               ),
@@ -2889,10 +2934,17 @@ export function AppSettingsRoute({
       })()
     : isTeamWorkspace
       ? createSettingsRegistry({
-          groups: [
-            ...(teamSettingsGroup ? [teamSettingsGroup] : []),
-            ...visibleBaseGroups,
-          ],
+          // The organization's pages follow the member's own preferences.
+          groups:
+            teamSettingsGroup &&
+            visibleBaseGroups.some((group) => group.id === "preferences")
+              ? visibleBaseGroups.flatMap((group) =>
+                  group.id === "preferences" ? [group, teamSettingsGroup] : [group]
+                )
+              : [
+                  ...(teamSettingsGroup ? [teamSettingsGroup] : []),
+                  ...visibleBaseGroups,
+                ],
         })
       : baseRegistry;
   // A guest account has no profile to edit: it can sign up or be discarded.

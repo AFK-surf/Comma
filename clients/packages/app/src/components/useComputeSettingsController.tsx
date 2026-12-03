@@ -10,6 +10,7 @@ import { Dialog } from "@comma/ui/components/dialog";
 import type { ComputeNodeExpectedBinding } from "@comma/native-bridge";
 import { useActiveWorkspaceId } from "./activeWorkspace";
 import { useComputeNode } from "./useComputeNode";
+import type { MaintenanceAction } from "./useHostMaintenanceCategory";
 import { computeNodeCard, type ComputeCardActionId } from "./computeNodeCard";
 import {
   useComputeWorkloadsSection,
@@ -41,9 +42,7 @@ export function useComputeSettingsController(
   );
   const refreshWorkloads = workloads.refresh;
   const [confirm, setConfirm] = useState<"drain" | "remove" | "recover">();
-  const [maintenanceConfirm, setMaintenanceConfirm] = useState<
-    "repair" | "reset" | "uninstall"
-  >();
+  const [repairConfirm, setRepairConfirm] = useState(false);
   const target = useRef<string | undefined>(undefined);
   const expectedBinding = useRef<ComputeNodeExpectedBinding | undefined>(undefined);
   const refreshRef = useRef(node.refresh);
@@ -91,7 +90,7 @@ export function useComputeSettingsController(
   };
   useEffect(() => {
     setConfirm(undefined);
-    setMaintenanceConfirm(undefined);
+    setRepairConfirm(false);
     target.current = undefined;
     expectedBinding.current = undefined;
   }, [
@@ -129,6 +128,7 @@ export function useComputeSettingsController(
       state,
       maintenance: {
         state: local.maintenance.state,
+        forceAvailable: local.maintenance.forceAvailable,
         active:
           maintenanceActive && (!local.maintenance.failed || local.maintenance.pending),
         pending: local.maintenance.pending,
@@ -154,21 +154,10 @@ export function useComputeSettingsController(
     setConfirm(action);
   };
   // Closes an install request that the cloud never handed over; Main decides when that is possible.
-  const startMaintenance = (
-    action:
-      | "update"
-      | "reinstall"
-      | "uninstall"
-      | "uninstall_reset"
-      | "clear"
-      | "reinstall_reset"
-  ) => {
+  const startMaintenance = (action: MaintenanceAction) => {
     workloads.close();
     setDetail("settings");
     void local.maintenance.submit(action);
-  };
-  const openMaintenanceConfirm = (action: "repair" | "reset" | "uninstall") => {
-    setMaintenanceConfirm(action);
   };
   /** Runs one card action. Enabling binds the one workspace the card names, so it needs no dialog. */
   const run = (action: ComputeCardActionId) => {
@@ -207,6 +196,9 @@ export function useComputeSettingsController(
       case "reinstall_reset":
         startMaintenance("reinstall_reset");
         return;
+      case "force_recovery":
+        void local.maintenance.submit("force_recovery");
+        return;
       case "check_status":
         checkWorkspace();
         return;
@@ -216,9 +208,11 @@ export function useComputeSettingsController(
   const canRun = (action: ComputeCardActionId) =>
     action === "manage_storage"
       ? true
-      : action === "resume_maintenance" || action === "reinstall_reset"
+      : action === "force_recovery"
         ? !local.maintenance.pending
-        : eligible && !node.pending;
+        : action === "resume_maintenance" || action === "reinstall_reset"
+          ? !local.maintenance.pending
+          : eligible && !node.pending;
   return {
     node,
     local,
@@ -240,7 +234,7 @@ export function useComputeSettingsController(
     run,
     canRun,
     startMaintenance,
-    openMaintenanceConfirm,
+    confirmRepair: () => setRepairConfirm(true),
     openConfirm,
     checkWorkspace,
     nodeOverlay: confirm ? (
@@ -290,48 +284,27 @@ export function useComputeSettingsController(
           },
         ]}
       />
-    ) : maintenanceConfirm ? (
+    ) : repairConfirm ? (
       <Dialog
         isOpen
         isDismissable
-        title={
-          maintenanceConfirm === "repair"
-            ? m.compute_sandbox_repair_title()
-            : maintenanceConfirm === "reset"
-              ? m.compute_sandbox_reset_title()
-              : m.compute_sandbox_uninstall_title()
-        }
-        description={
-          maintenanceConfirm === "repair"
-            ? m.compute_sandbox_repair_confirm()
-            : maintenanceConfirm === "reset"
-              ? m.compute_sandbox_reset_confirm()
-              : m.compute_sandbox_uninstall_confirm()
-        }
+        title={m.compute_sandbox_repair_title()}
+        description={m.compute_sandbox_repair_confirm()}
         onOpenChange={(open) => {
-          if (!open) setMaintenanceConfirm(undefined);
+          if (!open) setRepairConfirm(false);
         }}
         actions={[
           {
             label: m.settings_profile_cancel(),
             hierarchy: "secondary-gray",
-            onPress: () => setMaintenanceConfirm(undefined),
+            onPress: () => setRepairConfirm(false),
           },
           {
-            label:
-              maintenanceConfirm === "repair"
-                ? m.compute_sandbox_repair_confirm_action()
-                : maintenanceConfirm === "reset"
-                  ? m.compute_sandbox_reset_confirm_action()
-                  : m.compute_sandbox_uninstall_confirm_action(),
-            hierarchy: maintenanceConfirm === "repair" ? "primary" : "destructive",
-            disabled: false,
+            label: m.compute_sandbox_repair_confirm_action(),
+            hierarchy: "primary",
             onPress: () => {
-              const action = maintenanceConfirm;
-              setMaintenanceConfirm(undefined);
-              if (action === "repair") startMaintenance("reinstall");
-              else if (action === "reset") startMaintenance("reinstall_reset");
-              else startMaintenance("uninstall_reset");
+              setRepairConfirm(false);
+              startMaintenance("reinstall");
             },
           },
         ]}

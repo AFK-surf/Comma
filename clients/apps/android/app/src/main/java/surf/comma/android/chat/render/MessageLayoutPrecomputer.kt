@@ -6,6 +6,7 @@ import android.graphics.text.LineBreaker
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.TextUtils
 import android.util.LruCache
 import surf.comma.android.chat.math.MathBox
 import surf.comma.android.chat.math.MathLimits
@@ -219,6 +220,8 @@ data class PreparedChatMessage(
      * bubble; 0 without one. Only the last bubble of a run of one speaker has a tail.
      */
     val tailPx: Int = 0,
+    /** Quoted target pill over an assistant reply resuming an earlier thread, and where it sits. */
+    val replyPreview: PreparedReplyPreview? = null,
     /** Another person's name over their bubble in a Task together ([ChatMessage.writerLabel]), and where it sits. */
     val writerLabel: StaticLayout? = null,
     val writerLabelTopPx: Int = 0,
@@ -232,6 +235,19 @@ data class PreparedChatMessage(
     val tailable: Boolean get() = drawBubble && brief == null && message.cardKind == null &&
         (message.role == ChatRole.USER || message.role == ChatRole.AGENT)
 }
+
+/** Measured quoted reply preview pill drawn above an assistant reply bubble. */
+data class PreparedReplyPreview(
+    val layout: StaticLayout,
+    val topPx: Int,
+    val widthPx: Int,
+    val heightPx: Int,
+    val padHPx: Int,
+    val padVPx: Int,
+    val cornerRadiusPx: Float,
+    val targetKey: String?,
+    val targetMessageId: String,
+)
 
 /** Copy for the task brief card; the defaults are only for tests. */
 data class MessageBriefLabels(
@@ -341,7 +357,7 @@ class MessageLayoutPrecomputer(
             val previousRole = if (index == 0) firstPreviousRole else messages[index - 1].role
             val preceding = prior
             val precedingTail = if (bubbles && preceding?.tailable == true && (preceding.message.role != message.role || message.cardKind == TimelineBlockKinds.REPLY_ERROR ||
-                    message.cardPayload == TimelineBlockKinds.LIVE_STATUS_SKELETON))
+                    message.cardPayload == TimelineBlockKinds.LIVE_STATUS_SKELETON || message.replyPreviewText != null))
                 (BubbleTail.DEPTH_DP * density).toInt() else 0
             val key = buildKey(message, previousRole, viewportWidthPx, fontScale, darkTheme, palette) + ":gap$precedingTail"
             // A row whose tail came or went is still unchanged underneath; the tail is put back below.
@@ -391,7 +407,8 @@ class MessageLayoutPrecomputer(
             val next = rows.getOrNull(index + 1)
             val continues = next != null && next.message.role == row.message.role && next.message.speaker == row.message.speaker &&
                 next.message.cardKind != TimelineBlockKinds.REPLY_ERROR &&
-                next.message.cardPayload != TimelineBlockKinds.LIVE_STATUS_SKELETON
+                next.message.cardPayload != TimelineBlockKinds.LIVE_STATUS_SKELETON &&
+                next.message.replyPreviewText == null
             withTail(row, if (row.tailable && !continues) depth else 0)
         }
     }
@@ -435,6 +452,7 @@ class MessageLayoutPrecomputer(
         val role = message.role
         val topMargin = (when {
             previousRole == null -> dp(4f)
+            message.replyPreviewText != null -> dp(USER_TO_AGENT_GAP_DP)
             previousRole == role -> dp(SAME_SPEAKER_GAP_DP)
             role == ChatRole.USER -> dp(AGENT_TO_USER_GAP_DP)
             else -> dp(USER_TO_AGENT_GAP_DP)
@@ -605,6 +623,42 @@ class MessageLayoutPrecomputer(
         val bubblePad = if (drawBubble) verticalPadding else 0
         val reusable = reusablePrefix(previousStreaming, contents, cacheKey)
         val blocks = ArrayList<PreparedContentBlock>(contents.size + 2)
+        val replyPreview = message.replyPreviewText?.takeIf { it.isNotEmpty() }?.let { quote ->
+            val targetMessageId = message.replyPreviewTargetMessageId ?: return@let null
+            val padH = dp(REPLY_PREVIEW_PAD_H_DP)
+            val padV = dp(REPLY_PREVIEW_PAD_V_DP)
+            val previewMaxTextWidth = (maxTextWidth + horizontalPadding * 2 - padH * 2).coerceAtLeast(dp(60f))
+            val previewPaint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
+                val base = palette.replyPreviewText
+                val dimmedAlpha = (((base ushr 24) and 0xFF) * REPLY_PREVIEW_ALPHA).toInt().coerceIn(0, 255)
+                color = (dimmedAlpha shl 24) or (base and 0x00FFFFFF)
+                textSize = sp(REPLY_PREVIEW_SP)
+                typeface = UiSansTypeface
+            }
+            val layout = StaticLayout.Builder.obtain(quote, 0, quote.length, previewPaint, previewMaxTextWidth)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE)
+                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                .setIncludePad(false)
+                .setLineSpacing(lineSpacingExtra(previewPaint, sp(REPLY_PREVIEW_LINE_SP)), 1f)
+                .setMaxLines(REPLY_PREVIEW_MAX_LINES)
+                .setEllipsize(TextUtils.TruncateAt.END)
+                .build()
+            var measured = 0f
+            for (line in 0 until layout.lineCount) measured = max(measured, layout.getLineWidth(line))
+            val boxWidth = (ceil(measured).toInt() + padH * 2).coerceAtMost(previewMaxTextWidth + padH * 2)
+            PreparedReplyPreview(
+                layout = layout,
+                topPx = topMargin,
+                widthPx = boxWidth,
+                heightPx = layout.height + padV * 2,
+                padHPx = padH,
+                padVPx = padV,
+                cornerRadiusPx = REPLY_PREVIEW_RADIUS_DP * density,
+                targetKey = message.replyPreviewTargetKey,
+                targetMessageId = targetMessageId,
+            )
+        }
         // Another person's name over the first bubble of their run, as an Agent's name sits over its own.
         val writerLabel = message.otherWriterName?.takeIf { message.writerLabel }?.let { name ->
             val labelPaint = textPaint(ChatRole.SYSTEM, palette, sp(WRITER_LABEL_SP), UiSansTypeface).apply {
@@ -612,8 +666,8 @@ class MessageLayoutPrecomputer(
             }
             buildLayout(name, 0, name.length, labelPaint, maxTextWidth, lineSpacingExtra(labelPaint, sp(WRITER_LABEL_LINE_SP)))
         }
-        val writerLabelTop = topMargin
-        val contentTop = topMargin + (writerLabel?.let { it.height + dp(WRITER_LABEL_GAP_DP) } ?: 0)
+        val writerLabelTop = topMargin + (replyPreview?.let { it.heightPx + dp(REPLY_PREVIEW_GAP_DP) } ?: 0)
+        val contentTop = writerLabelTop + (writerLabel?.let { it.height + dp(WRITER_LABEL_GAP_DP) } ?: 0)
         var y = contentTop + bubblePad
         var widest = 0
         var briefTitle: StaticLayout? = null
@@ -1073,6 +1127,7 @@ class MessageLayoutPrecomputer(
             sendFailedNote = failedNote,
             sendFailedNoteTopPx = failedNoteTop,
             brief = brief,
+            replyPreview = replyPreview,
             writerLabel = writerLabel,
             writerLabelTopPx = writerLabelTop,
         )
@@ -1554,6 +1609,12 @@ class MessageLayoutPrecomputer(
         append(':')
         append(message.speakerAvatar)
         append(':')
+        append(message.replyPreviewText.hashCode())
+        append(':')
+        append(message.replyPreviewTargetKey)
+        append(':')
+        append(message.replyPreviewTargetMessageId)
+        append(':')
         append(previousRole)
         append(':')
         append(viewportWidthPx)
@@ -1590,6 +1651,15 @@ class MessageLayoutPrecomputer(
         private const val WRITER_LABEL_SP = 13f
         private const val WRITER_LABEL_LINE_SP = 18f
         private const val WRITER_LABEL_GAP_DP = 4f
+        /** Quoted reply preview pill over an interrupted reply, matching iOS `ReplyPreview` and desktop CSS. */
+        private const val REPLY_PREVIEW_SP = 12f
+        private const val REPLY_PREVIEW_LINE_SP = 16f
+        private const val REPLY_PREVIEW_MAX_LINES = 2
+        private const val REPLY_PREVIEW_PAD_H_DP = 10f
+        private const val REPLY_PREVIEW_PAD_V_DP = 5f
+        private const val REPLY_PREVIEW_RADIUS_DP = 14f
+        private const val REPLY_PREVIEW_GAP_DP = 6f
+        internal const val REPLY_PREVIEW_ALPHA = 0.7f
         /** A speaker's avatar in a Task, and the gutter it takes: the avatar and the gap to the row's content. */
         const val SPEAKER_AVATAR_DP = 24f
         const val SPEAKER_GUTTER_DP = 32f

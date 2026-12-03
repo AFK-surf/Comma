@@ -1,4 +1,4 @@
-import { announcesTasks, asksRouter, type ChatMessage } from "@comma/core/chat";
+import { announcesTasks, type ChatMessage } from "@comma/core/chat";
 import { createContext, useLayoutEffect, useState } from "react";
 import { MAX_FOCUS_TASK_FEEDS } from "../thread/activity/activityFocus";
 
@@ -44,31 +44,6 @@ export function taskAnnouncements(
 }
 
 /**
- * How many times the person must have written since a message for its Task
- * card to be history: a finished Task's card then shrinks to one line.
- */
-export const TASK_CARD_SETTLED_ASKS = 2;
-
-/**
- * The messages among `announced` that the person has written to the chat
- * TASK_CARD_SETTLED_ASKS times since: the conversation has moved on from them.
- */
-export function settledTaskAnnouncements(
-  messages: readonly ChatMessage[],
-  announced: ReadonlyMap<string, string>
-): Set<string> {
-  const settled = new Set<string>();
-  let asks = 0;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]!;
-    if (asks >= TASK_CARD_SETTLED_ASKS && announced.has(message.messageId))
-      settled.add(message.messageId);
-    if (asksRouter(message)) asks += 1;
-  }
-  return settled;
-}
-
-/**
  * The chat's Task cards, shared by its rows. Rows read their own message's
  * Task and whether its card follows the Worker; each answer is a plain value,
  * so one new message re-renders only the rows it affects.
@@ -80,8 +55,6 @@ export function settledTaskAnnouncements(
  */
 export class ChatTaskCards {
   private announced = new Map<string, string>();
-  /** Announcing messages the conversation has moved on from (settledTaskAnnouncements). */
-  private settled: ReadonlySet<string> = new Set();
   /** Each announced Task's message, by transcript order. */
   private order = new Map<string, number>();
   /** How many cards show each Task running. */
@@ -101,11 +74,6 @@ export class ChatTaskCards {
     return messageId ? this.announced.get(messageId) : undefined;
   }
 
-  /** Whether the conversation has moved on from this message's Task card. */
-  isSettled(messageId: string | undefined): boolean {
-    return messageId ? this.settled.has(messageId) : false;
-  }
-
   follows(conversationId: string): boolean {
     return this.followed.has(conversationId);
   }
@@ -120,12 +88,7 @@ export class ChatTaskCards {
       this.announced = next;
       this.order = new Map([...next.values()].map((id, index) => [id, index] as const));
     }
-    const settled = settledTaskAnnouncements(messages, next);
-    const settledChanged =
-      settled.size !== this.settled.size ||
-      [...settled].some((messageId) => !this.settled.has(messageId));
-    if (settledChanged) this.settled = settled;
-    if (this.refollow() || changed || settledChanged) this.notify();
+    if (this.refollow() || changed) this.notify();
   }
 
   /**

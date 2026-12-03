@@ -164,8 +164,6 @@ defmodule SalixAgent.Loops.Reconciler do
 
   @impl true
   def init(_opts) do
-    schedule_sweep()
-
     {:ok,
      %{
        inflight: %{},
@@ -176,7 +174,8 @@ defmodule SalixAgent.Loops.Reconciler do
        missing_agents: %{},
        settle_cursor: nil,
        undeliverable_cursor: nil,
-       settle_task: nil
+       settle_task: nil,
+       sweep_timer: schedule_sweep(nil)
      }}
   end
 
@@ -198,7 +197,7 @@ defmodule SalixAgent.Loops.Reconciler do
 
   @impl true
   def handle_info(:sweep, state) do
-    schedule_sweep()
+    state = %{state | sweep_timer: schedule_sweep(state.sweep_timer)}
 
     # Objects of an Agent this node no longer holds must go; every locally
     # served Agent gets an idempotent adoption pass.
@@ -254,7 +253,9 @@ defmodule SalixAgent.Loops.Reconciler do
 
   # The periodic pass. With `config :salix_agent, loops_sweep: false` (the test
   # configuration) a pass runs only when a `:sweep` message asks for one.
-  defp schedule_sweep do
+  defp schedule_sweep(old_timer) do
+    if is_reference(old_timer), do: SystemsClock.cancel_timer(old_timer)
+
     if SystemsRuntime.get_env(:salix_agent, :loops_sweep, true),
       do: SystemsClock.send_after(SystemsRuntime.Proc.self(), :sweep, @sweep_ms)
   end

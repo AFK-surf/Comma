@@ -1,12 +1,19 @@
 defmodule BridgeForTeamsWeb.DashboardDataPolicy do
   @moduledoc """
   The Data policy page for `DashboardAPIController`: who may make one Agent
-  Swarm's assistant change its memory, and its supervisors, who may have it
-  search other Agent Swarms.
+  Swarm's assistant change its memory, its supervisors, who may have it
+  search other Agent Swarms, and its inbound whitelist, who may reach it
+  through its Feishu and Lark connects (`SalixIM.LarkSuiteInboundGate`).
+  A `"cxo"` Agent Swarm's whitelist is `locked`: it lists the Organization
+  owners, the owner may read it, and a write is refused with 422
+  `inbound_whitelist_locked`. A `"privacy"` Agent Swarm has no data policy and
+  is not found.
 
   `BridgeForTeams.MemoryWriters` resolves the Agent Swarm inside the org
   before any group id reaches Salix, so a forged id cannot write another
-  organization's settings. The controller admits owners and admins only. A
+  organization's settings, and checks the user is the Agent Swarm's admin, so
+  an org admin gets not found for a `"cxo"` or `"privacy"` one. The
+  controller admits owners and admins only. A
   write answers with the settings read again, because the reader is looking at
   what they changed.
   """
@@ -15,13 +22,16 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
   alias BridgeForTeams.MemoryWriters
 
   @doc "Who may change memory in one Agent Swarm, and its chat workspaces."
-  def overview(org, project_id) do
-    case MemoryWriters.overview(org, project_id) do
+  def overview(org, user, project_id) do
+    case MemoryWriters.overview(org, user.id, project_id) do
       {:ok, overview} ->
         {:ok,
          %{
            "memory_writers" => memory_writers(overview["memory_writers"]),
            "supervisors" => Enum.flat_map(overview["supervisors"] || [], &writer/1),
+           "inbound_whitelist" =>
+             inbound_whitelist(overview["inbound_whitelist"], overview["project_kind"]),
+           "lead_principals" => Enum.flat_map(overview["lead_principals"] || [], &writer/1),
            "connects" => Enum.map(overview["connects"] || [], &public_connect/1)
          }}
 
@@ -39,17 +49,17 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
   or id), or the names and emails of `ids` (comma-separated) the overview
   showed without one.
   """
-  def people(org, project_id, connect_id, %{"query" => query}) when is_binary(query) do
-    case MemoryWriters.people(org, project_id, connect_id, query) do
+  def people(org, user, project_id, connect_id, %{"query" => query}) when is_binary(query) do
+    case MemoryWriters.people(org, user.id, project_id, connect_id, query) do
       {:ok, people} -> {:ok, %{"people" => Enum.map(people, &public_person/1)}}
       {:error, reason} -> error(reason)
     end
   end
 
-  def people(org, project_id, connect_id, %{"ids" => ids}) when is_binary(ids) do
+  def people(org, user, project_id, connect_id, %{"ids" => ids}) when is_binary(ids) do
     ids = ids |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
 
-    case MemoryWriters.describe_people(org, project_id, connect_id, ids) do
+    case MemoryWriters.describe_people(org, user.id, project_id, connect_id, ids) do
       {:ok, people} ->
         {:ok, %{"people" => Map.new(people, fn {id, p} -> {id, public_person(p)} end)}}
 
@@ -58,26 +68,42 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
     end
   end
 
-  def people(_org, _project_id, _connect_id, _params), do: error(:invalid_query)
+  def people(_org, _user, _project_id, _connect_id, _params), do: error(:invalid_query)
 
   @doc "Set who may change memory, then read the settings again."
-  def change(org, project_id, %{"memory_writers" => %{} = writers}) do
-    case MemoryWriters.set(org, project_id, writers["restricted"], writers["writers"]) do
-      {:ok, _result} -> overview(org, project_id)
-      :ok -> overview(org, project_id)
+  def change(org, user, project_id, %{"memory_writers" => %{} = writers}) do
+    case MemoryWriters.set(org, user.id, project_id, writers["restricted"], writers["writers"]) do
+      {:ok, _result} -> overview(org, user, project_id)
+      :ok -> overview(org, user, project_id)
       {:error, reason} -> error(reason)
     end
   end
 
-  def change(org, project_id, %{"supervisors" => supervisors}) when is_list(supervisors) do
-    case MemoryWriters.set_supervisors(org, project_id, supervisors) do
-      {:ok, _result} -> overview(org, project_id)
-      :ok -> overview(org, project_id)
+  def change(org, user, project_id, %{"supervisors" => supervisors})
+      when is_list(supervisors) do
+    case MemoryWriters.set_supervisors(org, user.id, project_id, supervisors) do
+      {:ok, _result} -> overview(org, user, project_id)
+      :ok -> overview(org, user, project_id)
       {:error, reason} -> error(reason)
     end
   end
 
-  def change(_org, _project_id, _params), do: error(:invalid_principal)
+  def change(org, user, project_id, %{"inbound_whitelist" => %{} = whitelist}) do
+    case MemoryWriters.set_inbound_whitelist(
+           org,
+           user.id,
+           project_id,
+           whitelist["restricted"],
+           whitelist["members"]
+         ) do
+      {:ok, _result} -> overview(org, user, project_id)
+      :ok -> overview(org, user, project_id)
+      {:error, {:bad_request, _reason}} -> error(:inbound_whitelist_invalid)
+      {:error, reason} -> error(reason)
+    end
+  end
+
+  def change(_org, _user, _project_id, _params), do: error(:invalid_principal)
 
   defp public_connect(connect), do: Map.take(connect, ~w(connect_id provider name))
 
@@ -95,9 +121,33 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
 
   defp memory_writers(_absent), do: %{"restricted" => false, "writers" => []}
 
+  defp inbound_whitelist(whitelist, kind) do
+    whitelist = if is_map(whitelist), do: whitelist, else: %{}
+
+    %{
+      "restricted" => kind == "cxo" or whitelist["restricted"] == true,
+      "members" => Enum.flat_map(whitelist["members"] || [], &writer/1),
+      "locked" => kind == "cxo"
+    }
+  end
+
   defp error(:project_not_found),
     do:
       {:error, 404, "project_not_found", gettext("That Agent Swarm is no longer available."), %{}}
+
+  defp error(:inbound_whitelist_locked),
+    do:
+      {:error, 422, "inbound_whitelist_locked",
+       gettext(
+         "This Agent Swarm's whitelist always holds the organization's owners and cannot be changed here."
+       ), %{}}
+
+  defp error(:inbound_whitelist_invalid),
+    do:
+      {:error, 422, "invalid_data_policy",
+       gettext(
+         "Choose up to 500 people from this Agent Swarm's Feishu or Lark connects, and say whether the whitelist is on."
+       ), %{}}
 
   defp error(:connect_not_found),
     do:
@@ -110,6 +160,8 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
        gettext(
          "The directory could not be read in full, so this person may still exist. Search by email, or check the app's contacts permission range."
        ), %{}}
+
+  defp error({:connect_unavailable, _reason}), do: error(:unavailable)
 
   defp error(reason) when reason in [:unavailable, :timeout, :tenant_not_ready],
     do:

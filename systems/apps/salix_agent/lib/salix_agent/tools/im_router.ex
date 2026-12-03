@@ -315,13 +315,20 @@ defmodule SalixAgent.Tools.ImRouter do
             |> Enum.flat_map(&SalixAgent.ToolCallProvenance.message_origins(&1, ids))
         end
 
-      origin = List.last(origins)
+      origin = origins |> bound_origins(ctx) |> List.last()
 
       ctx
       |> Map.put(:trusted_origin, origin)
       |> Map.put(:source_message_id, origin && origin["source_message_id"])
       |> provider_tool_context()
     end
+  end
+
+  # A caller that bound the acting person apart (`requester_source_message_ids`,
+  # the CMFT MCP gateway) left `trusted_origin` empty because no input is
+  # bound: the other origins only place replies and grant nothing here.
+  defp bound_origins(origins, ctx) do
+    if is_list(ctx[:requester_source_message_ids]), do: [], else: origins
   end
 
   # A per-call context that carries no admitted source ids still carries the
@@ -1212,6 +1219,16 @@ defmodule SalixAgent.Tools.ImRouter do
     }
     |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" or value == [] end)
     |> Map.new()
+    |> put_reply_origin(ctx)
+  end
+
+  # A call that bound the acting person apart (`requester_source_message_ids`)
+  # names where a send without a destination goes separately, nil included:
+  # `SalixIM.Provider.reply_origin/0` then never falls back to the person.
+  defp put_reply_origin(context, ctx) do
+    if Map.has_key?(ctx, :reply_origin),
+      do: Map.put(context, "reply_origin", ctx[:reply_origin]),
+      else: context
   end
 
   # Round's activation-wide IDs also correlate ACKs and tool completions.
@@ -1224,8 +1241,10 @@ defmodule SalixAgent.Tools.ImRouter do
     origin_source =
       if is_map(origin), do: origin[:source_message_id] || origin["source_message_id"]
 
-    if is_binary(provider) and provider not in ["", "internal"] and
-         is_binary(current) and current in source_ids and origin_source == current do
+    # A person bound apart from the reply sources narrows no reply source.
+    if not is_list(ctx[:requester_source_message_ids]) and is_binary(provider) and
+         provider not in ["", "internal"] and is_binary(current) and current in source_ids and
+         origin_source == current do
       {[current], [origin]}
     else
       {source_ids, ctx[:trusted_origins] || ctx["trusted_origins"]}
@@ -1234,7 +1253,8 @@ defmodule SalixAgent.Tools.ImRouter do
 
   defp correlated_source_message_ids(ctx) do
     source_message_ids =
-      case ctx[:source_message_ids] || ctx["source_message_ids"] do
+      case ctx[:activation_source_message_ids] || ctx[:source_message_ids] ||
+             ctx["source_message_ids"] do
         message_ids when is_list(message_ids) and message_ids != [] -> message_ids
         _missing -> [ctx[:source_message_id] || ctx["source_message_id"]]
       end

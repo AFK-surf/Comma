@@ -73,6 +73,13 @@ defmodule CommaWeb.SwarmTaskRequestReceipts do
       %Request{next_reconcile_at: nil} ->
         :ok
 
+      # Bound to its CMFT thread: never looked up or created in Cloud.
+      %Request{task_conversation_id: "cft_req:" <> _, status: status} = request
+      when status in ["pending", "dispatch_uncertain"] ->
+        if Dispatch.active?(request.dispatch_job_id),
+          do: :ok,
+          else: CommaWeb.CmftSwarmRequests.reconcile(request)
+
       %Request{status: status} = request when status in ["pending", "dispatch_uncertain"] ->
         if Dispatch.active?(request.dispatch_job_id) do
           :ok
@@ -86,6 +93,11 @@ defmodule CommaWeb.SwarmTaskRequestReceipts do
         observe_bound(request)
     end
   end
+
+  # A CMFT request has no Cloud Task: its own thread on the Swarm's machine
+  # (`CommaWeb.CmftSwarmRequests`).
+  defp observe_bound(%Request{task_conversation_id: "cft_req:" <> _} = request),
+    do: CommaWeb.CmftSwarmRequests.reconcile(request)
 
   defp observe_bound(%Request{salix_group_id: group, task_conversation_id: task} = request)
        when is_binary(task),
@@ -224,7 +236,10 @@ defmodule CommaWeb.SwarmTaskRequestReceipts do
 
   defp record_matches(_request, _task), do: {:error, :forbidden}
 
-  defp verify_requester(request) do
+  @doc false
+  # The requester still holds the Workspace, a full session and CFT's
+  # authority for this request (policy, link or binding, membership, role).
+  def verify_requester(request) do
     with {:ok, _workspace} <- SwarmTaskRequests.current_workspace(request),
          {:ok, _principal} <-
            CommaWeb.TeamWorkspaceAdminAuth.verified_principal(

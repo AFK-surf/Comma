@@ -329,6 +329,42 @@ def prepare (state args : Term) : KernelM Term := do
   let outcome := result "handed_over" (b reason.name)
   return .tuple [a "done", outcome, list (event :: (← resultEvents sid outcome source))]
 
+/-! ## External runtime -/
+
+/-- A Session whose turns run on an external runtime (CMFT) makes no model call here, so the
+policy never starts a generation for it and none of its input counts as read. The external
+runtime keeps its own context; this Session keeps the turn's provenance, and the host
+acknowledges the input each external turn took. Args: `{keep, over}`. The counts are of the
+live window as a model reads it (`fencedLive`: `role: "event"` records are not in it, and a cut
+moves them with the messages around them). When more than `over` messages of the live window
+are acknowledged, a generation starts after the greatest message,
+at most the one before the newest `keep` acknowledged, that ends a tool-closed group of the
+whole live window. Unacknowledged input, the current turn, stays in the window. Answers the
+events: none, or one `handover` event (`external_runtime`, `afresh`). -/
+def externalPrepare (state args : Term) : KernelM Term := do
+  let .tuple [keepT, overT] := args | fail "function_clause"
+  let (some keep, some over) := (natOf keepT, natOf overT) | fail "function_clause"
+  if (← field state "status") == a "active" then return list []
+  let lastAck := integerValue ((← field state "last_ack_message_id").default (i 0))
+  let full ← fencedLive state
+  let acked := full.filter fun message =>
+    let id := CompactionQuery.compactionMessageId message
+    id.isInteger && integerValue id ≤ lastAck
+  if acked.length ≤ max over keep then return list []
+  let cut := integerValue (CompactionQuery.compactionMessageId (acked.getD (acked.length - keep - 1) nil))
+  let groups ← CompactionQuery.toolClosedGroups full
+  let ends : Std.HashSet Int := groups.foldl (fun acc grp =>
+    match grp.getLast? with
+    | some last => acc.insert (integerValue (CompactionQuery.compactionMessageId last))
+    | none => acc) {}
+  let mut found : Option Term := none
+  for message in acked do
+    let id := CompactionQuery.compactionMessageId message
+    if integerValue id ≤ cut && ends.contains (integerValue id) then found := some id
+  let some through := found | return list []
+  if ← atMost through ((← field state "compacted_through").default (i 0)) then return list []
+  return list [← handoverEvent state .external false through]
+
 /-! ## Results outside a handover -/
 
 /-- `{result, events}` of a request that settles without running: a noop or a
@@ -386,6 +422,7 @@ def table : OpTable :=
    ("context_overflow_pending?", fun state _ => return Term.bool (← overflowPending state)),
    ("compaction_window", fun _ config => return window config),
    ("compaction_prepare", prepare),
+   ("external_handover", externalPrepare),
    ("compaction_result_events", settledResultEvents),
    ("context_overflow_failure", fun _ reason => return overflowFailure reason)]
 

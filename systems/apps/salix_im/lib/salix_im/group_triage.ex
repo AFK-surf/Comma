@@ -28,6 +28,13 @@ defmodule SalixIM.GroupTriage do
   enabled and no later batch of the same thread is pending; otherwise the
   batch is `stale` and nothing is written to the chat.
 
+  A Swarm whose Router runs on its CMFT machine has one public voice
+  (`SalixIM.Ports.CmftVoice`): the batch goes to that Router with the
+  platform's ingress metadata (`router_metadata/2`) and no evaluation runs;
+  the Router decides whether to reply, react or stay silent. A CMFT mode that
+  cannot be read leaves the batch claimed, and it is claimed again after its
+  lease (`retry`); nothing is written to the chat.
+
   The evaluator is `SalixIM.Ports.GroupTriageEvaluator`
   (`:group_triage_evaluator`); the release binds the model call, which
   passes the batch's archive identity to `SalixAgent.LLM.complete/4`.
@@ -93,6 +100,7 @@ defmodule SalixIM.GroupTriage do
     with {:ok, connect} <- connect(batch),
          true <- active?(batch) || {:stale, "source_disabled"},
          adapter = Adapter.for(batch.provider),
+         {:ok, :triage} <- voice(batch, opts),
          batch = adapter.sender_names(batch, connect, opts),
          recent_context = adapter.recent_context(batch, connect, opts),
          team_context = team_context(batch),
@@ -107,6 +115,8 @@ defmodule SalixIM.GroupTriage do
       |> Map.put(:messages_json, batch.messages_json)
       |> maybe_attach_context_write(scope, batch, decision)
     else
+      {:ok, :router} -> hand_to_router(batch, opts)
+      {:retry, reason} -> %{state: "retry", reason_code: reason}
       {:stale, reason} -> %{state: "stale", reason_code: reason}
       {:error, code} when is_binary(code) -> %{state: "failed", error_code: code}
     end
@@ -128,6 +138,93 @@ defmodule SalixIM.GroupTriage do
   end
 
   def persist_context(_batch, _outcome, _opts), do: :ok
+
+  defp voice(batch, opts) do
+    port = Keyword.get(opts, :voice_port, SalixIM.Ports.CmftVoice)
+
+    case port.triage_voice(batch.group_id) do
+      {:ok, voice} when voice in [:router, :triage] -> {:ok, voice}
+      _unavailable -> {:retry, "cmft_voice_unavailable"}
+    end
+  end
+
+  # The Router answers with its own tools. The source id is the batch's (the
+  # one a `:router_reply` escalation uses), so a retried batch hands it on once.
+  # A newer batch of the thread does not supersede this one: each batch holds
+  # only its own messages, and the Router, one session, reads both. The
+  # outcome is recorded as a `delegate` to the Router, as a `:router_reply`
+  # escalation is.
+  defp hand_to_router(batch, opts) do
+    adapter = Adapter.for(batch.provider)
+
+    with {:ok, connect} <- connect(batch),
+         true <- adapter.router_allowed?(batch, connect) || {:error, "chat_not_allowed"} do
+      batch = adapter.sender_names(batch, connect, opts)
+      metadata = adapter.router_metadata(batch, connect)
+      source_id = "im_provider:#{batch.provider}:#{batch.connect_id}:triage:#{batch.id}"
+      content = router_content(batch, adapter)
+
+      result =
+        case Keyword.get(opts, :router_handoff) do
+          fun when is_function(fun, 4) ->
+            fun.(batch.group_id, content, metadata, source_id)
+
+          nil ->
+            ProviderConnects.enqueue_group_router_im_provider_message(
+              batch.group_id,
+              content,
+              metadata,
+              source_id
+            )
+        end
+
+      base = %{
+        decision_kind: "delegate",
+        task_title: "Router",
+        messages_json: batch.messages_json
+      }
+
+      case result do
+        {:ok, _queued} ->
+          Map.merge(base, %{state: "applied", reason_code: "cmft_router"})
+
+        # The Router's Group or connect is gone: no retry brings it back.
+        {:error, reason} when reason in [:not_found, :router_not_configured, :invalid] ->
+          Map.merge(base, %{state: "failed", error_code: "router_unavailable"})
+
+        _transient ->
+          %{state: "retry", reason_code: "router_handoff_unavailable"}
+      end
+    else
+      {:error, code} when is_binary(code) ->
+        %{state: "failed", decision_kind: "delegate", error_code: code}
+    end
+  end
+
+  defp router_content(batch, adapter) do
+    messages =
+      batch.messages_json
+      |> Enum.map(fn message ->
+        sender = text(message["sender_name"]) |> then(&if(&1 == "", do: "someone", else: &1))
+        "- #{sender} (#{text(message["sender_id"])}): #{text(message["text"])}"
+      end)
+      |> Enum.join("\n")
+      |> bounded(@max_prompt_bytes)
+
+    """
+    #{batch.provider} group messages in #{text(batch.chat_name)} (#{batch.chat_id}) that did not mention you, oldest first:
+    #{messages}
+
+    Group triage hands them to you instead of answering: you are this swarm's only public voice in the chat. Decide whether to #{router_choices(adapter)}. For chatter, a personal plan or a message meant for someone else, send nothing. Answer only when your tools or knowledge add something useful, as a reply to the newest message.
+    """
+    |> String.trim()
+  end
+
+  defp router_choices(adapter) do
+    if adapter.router_reacts?(),
+      do: "reply to the newest message, react to it, or send nothing",
+      else: "reply to the newest message or send nothing"
+  end
 
   defp connect(batch) do
     case ProviderConnects.get_active_connect_by_id(

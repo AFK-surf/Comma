@@ -28,6 +28,12 @@ func TestGenerateTracksOnlyRealClassInputs(t *testing.T) {
 	afterRecipe = mustGenerate(t, root)
 	assertDigests(t, beforeRecovery, afterRecipe, map[string]bool{"shell": true, "station": true})
 
+	// npm's tar adapter is part of the shared tools of both images.
+	writeFixture(t, root, "systems/runtime-images/station/npm-tar/index.js", "npm tar adapter changed")
+	beforeAdapter := afterRecipe
+	afterRecipe = mustGenerate(t, root)
+	assertDigests(t, beforeAdapter, afterRecipe, map[string]bool{"shell": true, "station": true})
+
 	writeFixture(t, root, "systems/runtime-images/cmd/comma-shell-runtime/main.go", "shell changed")
 	afterShell := mustGenerate(t, root)
 	assertDigests(t, afterRecipe, afterShell, map[string]bool{"shell": true})
@@ -98,6 +104,7 @@ func inputFixture(t *testing.T) string {
 		"systems/station/computer-use/native/ignored-native-file": "ignored",
 		"systems/runtime-images/station/Dockerfile":               "station",
 		"systems/runtime-images/station/apt-package-recovery.mjs": "package recovery",
+		"systems/runtime-images/station/npm-tar/index.js":         "npm tar adapter",
 		"systems/station/package.json":                            "station package",
 		"systems/station/src/main.ts":                             "station source",
 		"clients/packages/mesh/package.json":                      "mesh package",

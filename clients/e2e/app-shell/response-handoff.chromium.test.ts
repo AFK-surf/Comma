@@ -1288,8 +1288,11 @@ test("route: a tall reply target lands at its beginning without focus bouncing",
   await show(page, { messages });
   const target = page.locator('article[data-message-id="navigation-B"]');
   const preview = page.locator('[data-reply-preview-target="navigation-B"]');
-  await page.getByRole("log").hover();
-  await page.mouse.wheel(0, 10000);
+  // Jump to the tail via End (like the other reply-navigation tests above) so a
+  // synthetic 10,000 px wheel gesture at maxScrollTop cannot leave trailing
+  // macOS compositor scroll deltas to abort the virtual smooth scroll.
+  await expect(page.locator('article[data-message-id="navigation-D"]')).toBeAttached();
+  await page.getByRole("log").press("End");
   await expect(preview).toBeInViewport();
   await preview.click();
   const observation = await observeReplyNavigation(page, "navigation-B");
@@ -1535,8 +1538,9 @@ test("route: replies connect messages, quote crossings, and group each sender", 
     actorId: "worker-b",
     text: "I checked keyboard navigation.",
   };
-  await show(page, { messages: [a, secondUser, b, c, d, e, f] });
-  const row = (id: string) => page.locator(`article[data-message-id="${id}"]`);
+  // When only right-side user bubbles sit between a user prompt and a Router
+  // reply, the left column is clear and the bracket line connects them directly.
+  await show(page, { messages: [a, secondUser, c] });
   await expect(page.locator('[data-reply-source="reply-C"]')).toHaveCount(1);
   for (const width of [760, 800]) {
     await page.setViewportSize({ width, height: 720 });
@@ -1576,6 +1580,15 @@ test("route: replies connect messages, quote crossings, and group each sender", 
       )
       .toBeLessThan(1);
   }
+
+  // Once an unrelated left-side assistant message sits between reply-A and
+  // reply-C, both reply-C and the crossing reply-D fall back to quoted previews
+  // instead of cutting through intervening bubbles.
+  await show(page, { messages: [a, secondUser, b, c, d, e, f] });
+  const row = (id: string) => page.locator(`article[data-message-id="${id}"]`);
+  await expect(page.locator('[data-reply-preview-target="reply-A"]')).toContainText(
+    a.text
+  );
   const preview = page.locator('[data-reply-preview-target="reply-B"]');
   await expect(preview).toContainText(b.text);
   await expect(

@@ -13,8 +13,11 @@ defmodule CommaWeb.ChannelBridge do
     proactive, meeting, Task callbacks, system notices).
   - The Project's Router runs as one continuous Swarm brain
     (`cmft:router:<project_id>`); each Worker Session without a station binding
-    runs isolated (`cmft:worker:<project_id>:<agent_id>:<session_id>`). With a
-    bound workspace in `workers_only` mode the Router stays in the cloud.
+    runs isolated (`cmft:worker:<project_id>:<agent_id>:<session_id>`), except
+    `triage_investigation` Worker deliveries which stay in Salix's lightweight
+    cloud runtime (`:passthrough`) so ambient channel triage never launches
+    external station/sandbox sessions. With a bound workspace in `workers_only`
+    mode the Router stays in the cloud.
   - Each frame carries `outbound_mode: "mcp_only"`, the agent's
     `CommaWeb.CmftContextBundle` and a `session_mcp` scoped to that agent and
     session. The station answers only through CFT MCP `im_api.*` tools.
@@ -35,6 +38,13 @@ defmodule CommaWeb.ChannelBridge do
 
   @external_providers ~w(slack feishu lark qq telegram)
   @max_thread_key_bytes 200
+  # An inbound delivery forwards inside the caller's delivery deadline
+  # (`SalixAgent.deliver/3`, 5 s), which also covers committing the input
+  # after the ack. Choosing the targets and dispatching to them get this
+  # budget: when it ends, the frame is queued (`CmftDispatchWorker`) and the
+  # delivery commits, instead of that deadline killing the delivery after a
+  # target took the frame.
+  @inbound_dispatch_budget_ms 3_500
 
   # ── Inbound: Unified SessionDelivery Stage -> CMFT target ─────────────
 
@@ -81,6 +91,9 @@ defmodule CommaWeb.ChannelBridge do
 
               :passthrough ->
                 :passthrough
+
+              {:error, _reason} = error ->
+                error
             end
         end
     end
@@ -134,13 +147,18 @@ defmodule CommaWeb.ChannelBridge do
   Whether `agent_id` still runs its `session_id` on the Swarm's CMFT machine
   now (Router not kept in the cloud by `workers_only`; Worker live, of the
   group, without its own station binding): `{:ok, identity}` or
-  `:passthrough`. A queued dispatch checks it again before each retry.
+  `:passthrough`. A queued dispatch checks it again before each retry. An
+  agent record that cannot be read answers `{:error, :cmft_identity_unavailable}`
+  so the delivery retries instead of running in the cloud.
   """
   def current_identity(agent_id, project_ctx, session_id),
     do: cmft_identity(agent_id, project_ctx, %{session_id: session_id})
 
   defp worker_identity(agent_id, ctx, session_id) do
-    case SalixAgent.AgentControl.get_record(agent_id) do
+    agent_control =
+      SystemsRuntime.get_env(:comma_web, :cmft_agent_control, SalixAgent.AgentControl)
+
+    case agent_control.get_record(agent_id) do
       {:ok, %{"role" => "worker"} = record} ->
         cond do
           record["group_id"] != ctx.salix_group_id ->
@@ -167,11 +185,19 @@ defmodule CommaWeb.ChannelBridge do
              }}
         end
 
-      _ ->
+      {:ok, _not_worker} ->
         :passthrough
+
+      {:error, :not_found} ->
+        :passthrough
+
+      _unavailable ->
+        {:error, :cmft_identity_unavailable}
     end
   rescue
-    _ -> :passthrough
+    _ -> {:error, :cmft_identity_unavailable}
+  catch
+    :exit, _ -> {:error, :cmft_identity_unavailable}
   end
 
   defp bounded_thread_key(raw, prefix) do
@@ -202,7 +228,10 @@ defmodule CommaWeb.ChannelBridge do
       )
 
     sender_map = extract_sender_map(payload)
-    sender_str = extract_sender_string(sender_map, payload)
+
+    sender_str =
+      extract_sender_string(sender_map, payload, trusted_origin, text, event_kind, channel_name)
+
     trusted_attachments = extract_trusted_attachments(payload)
 
     stored_origin =
@@ -256,6 +285,7 @@ defmodule CommaWeb.ChannelBridge do
         last_trusted_origin: stored_origin
       })
 
+    opts = Keyword.put_new(opts, :dispatch_budget_ms, @inbound_dispatch_budget_ms)
     {:cmft_forward, fn -> forward(project_ctx, identity, frame, opts) end}
   end
 
@@ -267,9 +297,12 @@ defmodule CommaWeb.ChannelBridge do
   it is never dropped and never falls back to the cloud LLM.
   """
   def forward(project_ctx, identity, frame, opts \\ []) do
-    targets = CmftTransport.targets(project_ctx, frame["thread_key"], opts)
+    send = fn ->
+      targets = CmftTransport.targets(project_ctx, frame["thread_key"], opts)
+      dispatch_first(targets, project_ctx, identity, frame, opts)
+    end
 
-    case dispatch_first(targets, project_ctx, identity, frame, opts) do
+    case within_budget(send, Keyword.get(opts, :dispatch_budget_ms)) do
       {:ok, _ack} = ok ->
         ok
 
@@ -285,6 +318,29 @@ defmodule CommaWeb.ChannelBridge do
         else
           {:error, reason}
         end
+    end
+  end
+
+  defp within_budget(send, nil), do: send.()
+
+  # One bound for choosing the targets and dispatching. The task is linked:
+  # an exit inside it comes back as a result, so the frame is still queued.
+  defp within_budget(send, budget_ms) when is_integer(budget_ms) do
+    task =
+      SystemsRuntime.Task.async(fn ->
+        try do
+          send.()
+        rescue
+          _ -> {:error, :station_disconnected}
+        catch
+          :exit, _ -> {:error, :station_disconnected}
+        end
+      end)
+
+    case SystemsClock.yield(task, budget_ms) || SystemsRuntime.Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      {:exit, _reason} -> {:error, :station_disconnected}
+      nil -> {:error, :timeout}
     end
   end
 
@@ -349,9 +405,16 @@ defmodule CommaWeb.ChannelBridge do
   end
 
   # The context bundle and the target's MCP access, at send time, so a queued
-  # frame never holds a credential.
+  # frame never holds a credential. The access token signs this input's source
+  # id: tools that act for its sender run only for it.
   defp full_frame(frame, target, project_ctx, identity, bundle) do
-    with {:ok, session_mcp} <- CmftTransport.session_mcp(target, project_ctx, identity) do
+    sources =
+      case get_in(frame, ["metadata", "source_message_id"]) do
+        id when is_binary(id) and id != "" and byte_size(id) <= 256 -> [id]
+        _ -> []
+      end
+
+    with {:ok, session_mcp} <- CmftTransport.session_mcp(target, project_ctx, identity, sources) do
       {:ok,
        frame
        |> Map.merge(bundle)
@@ -425,6 +488,11 @@ defmodule CommaWeb.ChannelBridge do
     cond do
       text == nil ->
         {:error, :empty_outbound_text}
+
+      # A Swarm Task Request's thread answers only through MCP
+      # (`task_request.report`), never through a channel.
+      CommaWeb.CmftSwarmRequests.request_thread?(thread_key) ->
+        {:error, :mcp_only_thread}
 
       true ->
         with {:ok, ctx} <- CmftControl.authorize_channel_outbound(station_id, thread_key) do
@@ -1110,6 +1178,9 @@ defmodule CommaWeb.ChannelBridge do
       payload[:no_wake] == true or payload["no_wake"] == true ->
         false
 
+      triage_investigation_payload?(payload) ->
+        false
+
       event_kind(payload) != "user_message" ->
         true
 
@@ -1184,6 +1255,11 @@ defmodule CommaWeb.ChannelBridge do
     end
   end
 
+  defp triage_investigation_payload?(payload) do
+    origin = extract_trusted_origin(payload)
+    is_map(origin["triage_investigation"])
+  end
+
   defp extract_trusted_origin(payload) do
     origin = payload[:trusted_origin] || payload["trusted_origin"]
     if is_map(origin), do: origin, else: %{}
@@ -1213,8 +1289,11 @@ defmodule CommaWeb.ChannelBridge do
     end
   end
 
-  defp extract_sender_string(sender_map, payload) do
-    candidates = [
+  @generic_sender_names MapSet.new(["user", "unknown", "a user"])
+  @known_provider_header_names ~w(Slack Feishu Lark QQ Telegram WeChat WeCom WhatsApp Discord Email SMS)
+
+  defp extract_sender_string(sender_map, payload, trusted_origin, text, event_kind, channel_name) do
+    explicit_candidates = [
       sender_map["name"],
       sender_map[:name],
       sender_map["id"],
@@ -1227,15 +1306,128 @@ defmodule CommaWeb.ChannelBridge do
       if(is_binary(payload["sender"]), do: payload["sender"], else: nil)
     ]
 
-    Enum.find_value(candidates, "user", fn
-      s when is_binary(s) ->
-        trimmed = String.trim(s)
-        if trimmed == "", do: nil, else: trimmed
+    Enum.find_value(explicit_candidates, &non_generic_sender/1) ||
+      extract_provider_context_sender(trusted_origin) ||
+      extract_header_sender(text) ||
+      cond do
+        (trusted_origin["source_actor_type"] || trusted_origin[:source_actor_type]) == "agent" ->
+          "Router"
+
+        event_kind != "user_message" ->
+          "Comma"
+
+        true ->
+          provider_display_name(channel_name) ||
+            provider_display_name(trusted_origin["provider"] || trusted_origin[:provider]) ||
+            "Comma"
+      end
+  end
+
+  defp extract_provider_context_sender(trusted_origin) when is_map(trusted_origin) do
+    ctx = trusted_origin["provider_context"] || trusted_origin[:provider_context]
+
+    if is_map(ctx) do
+      [
+        ctx["sender_name"],
+        ctx[:sender_name],
+        ctx["from_username"],
+        ctx[:from_username],
+        ctx["api_key_name"],
+        ctx[:api_key_name]
+      ]
+      |> Enum.find_value(&non_generic_sender/1)
+    else
+      nil
+    end
+  end
+
+  defp extract_provider_context_sender(_), do: nil
+
+  defp extract_header_sender(text) when is_binary(text) do
+    cleaned = strip_leading_system_reminders(text)
+
+    case String.split(cleaned, ~r/\r?\n/, parts: 2) do
+      [first_line, _body] ->
+        trimmed = String.trim_trailing(first_line)
+
+        if String.ends_with?(trimmed, ":") do
+          without_colon = String.slice(trimmed, 0, String.length(trimmed) - 1)
+
+          Enum.find_value(@known_provider_header_names, fn provider ->
+            prefix = provider <> " message from "
+
+            if String.starts_with?(without_colon, prefix) do
+              rest = String.replace_prefix(without_colon, prefix, "")
+              name = rest |> String.split(" in ", parts: 2) |> hd()
+              non_generic_sender(name)
+            end
+          end)
+        else
+          nil
+        end
 
       _ ->
         nil
-    end)
+    end
   end
+
+  defp extract_header_sender(_), do: nil
+
+  defp strip_leading_system_reminders(text) when is_binary(text) do
+    trimmed = String.trim_leading(text)
+
+    if String.starts_with?(trimmed, "<system-reminder>") do
+      case :binary.match(trimmed, "</system-reminder>") do
+        {pos, len} ->
+          rest = binary_part(trimmed, pos + len, byte_size(trimmed) - pos - len)
+          strip_leading_system_reminders(rest)
+
+        :nomatch ->
+          trimmed
+      end
+    else
+      trimmed
+    end
+  end
+
+  defp strip_leading_system_reminders(_), do: ""
+
+  defp non_generic_sender(value) when is_binary(value) do
+    cleaned =
+      value
+      |> String.replace(~r/[\r\n\t]+/, " ")
+      |> String.trim()
+
+    if cleaned == "" or MapSet.member?(@generic_sender_names, String.downcase(cleaned)) do
+      nil
+    else
+      String.slice(cleaned, 0, 80)
+    end
+  end
+
+  defp non_generic_sender(_), do: nil
+
+  defp provider_display_name(provider) when is_binary(provider) do
+    case String.downcase(String.trim(provider)) do
+      "" -> nil
+      "cft" -> nil
+      "internal" -> nil
+      "slack" -> "Slack"
+      "feishu" -> "Feishu"
+      "lark" -> "Lark"
+      "qq" -> "QQ"
+      "telegram" -> "Telegram"
+      "wechat" -> "WeChat"
+      "wecom" -> "WeCom"
+      "whatsapp" -> "WhatsApp"
+      "discord" -> "Discord"
+      "email" -> "Email"
+      "sms" -> "SMS"
+      other -> String.capitalize(other)
+    end
+  end
+
+  defp provider_display_name(_), do: nil
 
   defp normalize_attachments(refs) when is_list(refs) do
     Enum.flat_map(refs, fn

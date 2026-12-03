@@ -1,6 +1,7 @@
 import { LoadingIndicator } from "../LoadingIndicator";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button as AriaButton } from "react-aria-components";
+import { Button } from "../Button";
 import {
   ChevronDownSmallIcon,
   MicrophoneFilledIcon,
@@ -139,6 +140,43 @@ export function RecorderStopMenu({
         >
           <MenuItem id="discard" tone="destructive" onAction={() => onDiscard?.()}>
             {m.ui_meeting_recorder_discard()}
+          </MenuItem>
+        </Menu>
+      </MenuPopover>
+    </MenuTrigger>
+  );
+}
+
+/** The chevron half of the detected card's Start button: the other way to record. */
+export function RecorderStartMenu({
+  onSendBot,
+  onMenuOpenChange,
+}: Pick<MeetingRecorderProps, "onSendBot"> & {
+  onMenuOpenChange?: (open: boolean) => void;
+}) {
+  const m = useCommaMessages();
+  return (
+    <MenuTrigger onOpenChange={(open) => onMenuOpenChange?.(open)}>
+      <Button
+        aria-label={m.ui_meeting_recorder_start_options()}
+        className="comma-recorder-start-more"
+        data-slot="meeting-recorder-start-options"
+        hierarchy="secondary-gray"
+        iconLeading={<ChevronDownSmallIcon />}
+        iconOnly
+        size="xs"
+      />
+      <MenuPopover placement="bottom end" className="comma-recorder-menu">
+        <Menu
+          aria-label={m.ui_meeting_recorder_start_options()}
+          className="w-max min-w-44"
+        >
+          <MenuItem
+            id="send-bot"
+            data-slot="meeting-recorder-send-bot"
+            onAction={() => onSendBot?.()}
+          >
+            {m.ui_meeting_recorder_send_bot()}
           </MenuItem>
         </Menu>
       </MenuPopover>

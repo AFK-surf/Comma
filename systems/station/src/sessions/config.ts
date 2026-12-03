@@ -3,7 +3,7 @@
 // edits apply to the next decision. A profile stays config.json's object (the drivers read its access, env, model…),
 // its home made absolute and what parse_config derives added: name, runtimes, models, backgroundOnMessage.
 import { isAbsolute, join } from "node:path";
-import type { Profile as RuntimeProfile } from "../agents/runtime.ts";
+import { isRuntimeKind, runtimeLabel, type Profile as RuntimeProfile } from "../agents/runtime.ts";
 import { profileRuntimes, type Runtime } from "../agents/profiles.ts";
 import { modelKey } from "../read/usage.ts";
 
@@ -121,6 +121,6 @@ export const sameModel = (a: string, b: string): boolean => a === b || modelKey(
 export const profilesFor = (config: HubConfig, connect: Connect): Profile[] => config.profiles.filter((p) => p.runtimes.includes(connect.bind.runtime));
 
 export const runtimeName = (r: Runtime) => r;
-export const runtimeNamed = (name: string): Runtime | null => (name === "claude" || name === "codex" ? name : null);
+export const runtimeNamed = (name: string): Runtime | null => (isRuntimeKind(name) ? name : null);
 /// How people call a runtime.
-export const runtimeTitle = (r: Runtime) => (r === "claude" ? "Claude Code" : "Codex");
+export const runtimeTitle = (r: Runtime) => runtimeLabel(r);

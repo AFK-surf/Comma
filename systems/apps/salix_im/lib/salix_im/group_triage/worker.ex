@@ -76,8 +76,15 @@ defmodule SalixIM.GroupTriage.Worker do
   end
 
   defp settle(batch, holder, opts, store_opts) do
-    outcome = GroupTriage.process_batch(batch, opts)
+    case GroupTriage.process_batch(batch, opts) do
+      # Nothing was written to the chat: the claim lapses and the batch is
+      # claimed again after its lease.
+      %{state: "retry"} -> {batch.id, "retry"}
+      outcome -> complete(batch, holder, outcome, opts, store_opts)
+    end
+  end
 
+  defp complete(batch, holder, outcome, opts, store_opts) do
     case Store.complete_batch(batch.id, holder, outcome, store_opts) do
       :ok ->
         GroupTriage.persist_context(batch, outcome, opts)

@@ -31,6 +31,18 @@ public struct PlatformMessage: Codable, Equatable, Sendable {
     }
 }
 
+public struct MessageReplyPreview: Codable, Equatable, Sendable {
+    public let messageID: String
+    public let text: String
+    public let attachmentName: String?
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id", text, attachmentName = "attachment_name"
+    }
+    public init(messageID: String, text: String, attachmentName: String? = nil) {
+        self.messageID = messageID; self.text = text; self.attachmentName = attachmentName
+    }
+}
+
 public struct Message: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let kind: String
@@ -47,6 +59,7 @@ public struct Message: Codable, Equatable, Identifiable, Sendable {
     public let metadata: [String: JSONValue]?
     public let agentInput: JSONValue?
     public let platformMessage: PlatformMessage?
+    public let replyPreview: MessageReplyPreview?
     public var displayContent: [ContentBlock] { platformMessage?.content ?? content }
     public var rawText: String { content.compactMap(\.text).joined(separator: "\n") }
     public var text: String { Self.publicText(displayContent.compactMap(\.text).joined(separator: "\n")) }
@@ -80,15 +93,18 @@ public struct Message: Codable, Equatable, Identifiable, Sendable {
         case replyToMessageID = "reply_to_message_id", threadRootMessageID = "thread_root_message_id"
         case participantID = "participant_id", agentID = "agent_id", userID = "user_id", roleLabel = "role_label"
         case createdAt = "created_at", metadata, agentInput = "agent_input", platformMessage = "platform_message"
+        case replyPreview = "reply_preview"
     }
     public init(id: String, kind: String, actorType: String, content: [ContentBlock], clientRequestID: String? = nil,
                 replyToMessageID: String? = nil, threadRootMessageID: String? = nil, participantID: String? = nil, agentID: String? = nil,
                 userID: String? = nil, roleLabel: String? = nil, createdAt: Double? = nil,
-                metadata: [String: JSONValue]? = nil, agentInput: JSONValue? = nil, platformMessage: PlatformMessage? = nil) {
+                metadata: [String: JSONValue]? = nil, agentInput: JSONValue? = nil, platformMessage: PlatformMessage? = nil,
+                replyPreview: MessageReplyPreview? = nil) {
         self.id = id; self.kind = kind; self.actorType = actorType; self.content = content
         self.clientRequestID = clientRequestID; self.replyToMessageID = replyToMessageID
         self.threadRootMessageID = threadRootMessageID; self.participantID = participantID; self.agentID = agentID; self.userID = userID; self.roleLabel = roleLabel
         self.createdAt = createdAt; self.metadata = metadata; self.agentInput = agentInput; self.platformMessage = platformMessage
+        self.replyPreview = replyPreview
     }
     /// The text a member may see: everything before the protocol tail, without private `comma:` fences.
     /// Runs for every row on every transcript pass, so text without either marker skips the split and the regex;

@@ -903,12 +903,17 @@ defmodule BridgeForTeams.Auth do
       {:ok, nil}
     else
       with {:ok, membership} <-
-             BridgeForTeams.Memberships.put_org_member(org_id, user.id, role || "member"),
+             BridgeForTeams.Memberships.put_org_member(org_id, user.id, sso_member_role(role)),
            {:ok, _audit} <- maybe_record_sso_membership_audit(conn, user, membership, opts) do
         {:ok, membership}
       end
     end
   end
+
+  # A row written before `OrgSsoConnection` refused `"owner"` still
+  # provisions an ordinary member.
+  defp sso_member_role(role) when role in ["admin", "member"], do: role
+  defp sso_member_role(_role), do: "member"
 
   defp maybe_record_sso_membership_audit(
          %OrgSsoConnection{} = conn,

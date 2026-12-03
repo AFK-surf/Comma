@@ -278,6 +278,114 @@ defmodule SalixAgent.CollaborationPolicyTest do
     assert CollaborationPolicy.allowed_call?(%{}, "fs.read_file", %{"path" => "/drive/notes.md"})
   end
 
+  test "a Team Collaborative Task's Worker reads /org, writes nothing there and reaches nothing personal" do
+    team = CollaborationPolicy.team_purpose()
+    assert CollaborationPolicy.collaboration_purpose?(team)
+    assert CollaborationPolicy.policy_for_purpose(team) == :team_restricted
+
+    worker = %{tool_disclosure: %{"collaboration_policy" => "team_restricted"}}
+    assert CollaborationPolicy.restricted?(worker)
+    assert CollaborationPolicy.team?(worker)
+    authorize = &CollaborationPolicy.authorize_call(worker, &1, &2)
+
+    for {name, args} <- [
+          {"fs.read_file", %{"path" => "/org/handbook.md"}},
+          {"fs.stat_file", %{"path" => "/org/handbook.md"}},
+          {"fs.list_files", %{"prefix" => "/org"}},
+          {"fs.list_files", %{"prefix" => "/org/policies/"}},
+          {"fs.write_file", %{"path" => "/task/plan.md", "content" => "x"}}
+        ] do
+      assert authorize.(name, args) == :ok, inspect({name, args})
+    end
+
+    # No write, edit, delete, move or copy touches /org, and no path climbs
+    # into or out of it.
+    for {name, args} <- [
+          {"fs.write_file", %{"path" => "/org/handbook.md", "content" => "x"}},
+          {"fs.edit_file", %{"path" => "/org/handbook.md", "old" => "a", "new" => "b"}},
+          {"fs.delete_file", %{"path" => "/org/handbook.md"}},
+          {"fs.move_file", %{"from" => "/org/a.md", "to" => "/task/a.md"}},
+          {"fs.copy_file", %{"from" => "/task/a.md", "to" => "/org/a.md"}},
+          {"fs.copy_file", %{"from" => "/org/a.md", "to" => "/task/a.md"}},
+          {"fs.read_file", %{"path" => "/org/../drive/notes.md"}},
+          {"fs.read_file", %{"path" => "/org/./handbook.md"}},
+          {"fs.read_file", %{"path" => "/org//handbook.md"}},
+          {"fs.read_file", %{"path" => "/task/../org/handbook.md"}},
+          {"fs.read_file", %{"path" => "/org/a\\..\\b.md"}},
+          {"fs.read_file", %{"path" => "/org/a.md" <> <<0>>}},
+          {"fs.read_file", %{"path" => "/organization/a.md"}},
+          {"fs.read_file", %{"path" => "/org/a.md", "to" => "/drive/a.md"}}
+        ] do
+      assert authorize.(name, args) == {:error, :blocked}, inspect({name, args})
+    end
+
+    # Nobody's personal Drive, memory, volume, accounts, devices or computers.
+    for denied <- ~w(
+          memory.search memory.write drive.list drive.read browser.open mcp.call
+          composio.connect env.exec station.list station.fs station.process
+          device.list device.get computer.use cloud_vm.start agent.create_worker
+          im_api.internal.read_conversation team_workspace.members
+        ) do
+      refute CollaborationPolicy.allowed_tool?(worker, denied), denied
+      assert authorize.(denied, %{}) == {:error, :blocked}, denied
+    end
+
+    assert authorize.("fs.read_file", %{"path" => "/drive/notes.md"}) == {:error, :blocked}
+    assert authorize.("fs.read_file", %{"path" => "/memory/index.md"}) == {:error, :blocked}
+
+    names =
+      ToolDisclosure.materialize_static("worker", :internal, worker)
+      |> Map.fetch!("tools")
+      |> Enum.map(& &1["name"])
+
+    assert "fs.read_file" in names
+    assert Enum.all?(names, &CollaborationPolicy.allowed_tool?(worker, &1))
+    refute Enum.any?(names, &String.starts_with?(&1, ~w(memory. drive. station. device. env.)))
+
+    # No one's GitHub account, the host's included: no repository or Mini App
+    # sub-task and no Mini App, even on the host's own command.
+    previous = SystemsRuntime.get_env(:salix_agent, :collaboration_command_mod)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :collaboration_command_mod, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :collaboration_command_mod)
+    end)
+
+    SystemsRuntime.put_env(:salix_agent, :collaboration_command_mod, HostCommand)
+    host_round = Map.put(worker, :host?, true)
+    sandbox = %{"content" => "Build it", "runs_on" => %{"kind" => "sandbox"}}
+
+    for {name, args} <- [
+          {"im_api.internal.task.create",
+           Map.put(sandbox, "repo", %{"owner" => "a", "name" => "b"})},
+          {"im_api.internal.task.create", Map.put(sandbox, "mini_app", %{"app_id" => "app_1"})},
+          {"im_api.internal.apps.create", %{"name" => "Planner"}}
+        ] do
+      assert CollaborationPolicy.authorize_call(host_round, name, args) == {:error, :blocked},
+             inspect({name, args})
+    end
+
+    refute CollaborationPolicy.allowed_tool?(worker, "im_api.internal.apps.create")
+
+    assert CollaborationPolicy.authorize_call(host_round, "im_api.internal.task.create", sandbox) ==
+             :ok
+
+    # The personal Collaborative Task's Worker keeps its rules: no /org at all.
+    personal = %{collaboration_policy: :restricted}
+    refute CollaborationPolicy.organization_read?(personal)
+    refute CollaborationPolicy.organization_write?(worker)
+    assert CollaborationPolicy.organization_read?(worker)
+
+    assert CollaborationPolicy.authorize_call(personal, "fs.read_file", %{
+             "path" => "/org/handbook.md"
+           }) == {:error, :blocked}
+
+    # An ordinary round keeps its Organization Drive rules.
+    assert CollaborationPolicy.organization_read?(%{})
+    assert CollaborationPolicy.organization_write?(%{})
+  end
+
   test "a Collaborative Task's sandbox TaskAgent uses fail-closed sandbox_restricted policy" do
     assert CollaborationPolicy.collaboration_purpose?(CollaborationPolicy.sandbox_purpose())
 

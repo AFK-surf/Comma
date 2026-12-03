@@ -87,21 +87,12 @@ Router stays silent. Do not restore Worker-return/Router-polish.
 Group `triage_worker` owns Worker selection for intake and configuration.
 Triage administrators with project-management permission select an available ordinary Worker in the same Swarm. That Worker can also do other tasks.
 Empty selection pauses intake. Intake cannot create or replace Workers. Existing assignments keep their Worker.
-Only Triage configures assignment. Agents manages the Worker and links its usage badge to Triage.
-Each change attempts an audit first. The binding keeps actor, request, previous Worker, and revision. A second row confirms success.
-If confirmation fails, the page reports the applied change and incomplete audit.
-Stale forms fail instead of overwriting a later selection.
-Selection freezes with input. Accepted assignments and Tasks keep their Worker through delays and retries.
-An archived Worker or failed preparation stops new intake with `triage_worker_unavailable`. Triage cannot select a replacement or reactivate an archived Worker automatically.
-Configuration filters at most 20 Agent records per page and reads at most two runtime statuses. Search and pagination are manual, without polling.
-The Agents page marks the selected Worker as Used by Triage.
-Before archive, BFT rechecks the binding. Archive of the selected Worker requires confirmation of the current revision.
-The dialog names the Swarm and links to Triage to select a replacement.
-Confirmed archive keeps the binding, so new assignments stop without fallback. Existing tasks are not reassigned.
-The ordinary Agent archive contract still stops execution and pauses Agent-owned schedules.
-Confirmation is a preflight, not a transaction. Intake still checks current Worker availability.
-Configuration does not prove model execution.
-Ordinary assignment sends no model request, reply, or reaction and keeps no context.
+Only Triage configures assignment. Agents shows the `Used by Triage` badge and links to Triage on archive confirmation.
+Each change audits first (actor, request, previous Worker, revision), then confirms; stale forms fail instead of overwriting.
+Selection freezes with input; accepted assignments and Tasks keep their Worker. Archived or unavailable Workers stop new intake (`triage_worker_unavailable`) with no automatic fallback.
+Configuration filters at most 20 Agents per page and reads at most two runtime statuses (manual pagination, no polling).
+Archiving the selected Worker requires current-revision confirmation, stops new intake, leaves existing Tasks running, and follows the ordinary Agent archive contract.
+Ordinary intake runs a calibrated Stage-1 gate (`SalixIM.Ports.TriageIntakeGate`, `comma.triage-intake-gate.v1`) via `SalixAgent.Decide` (Jev, `settlement: "record"`): high-confidence ambient chatter settles as silence (no Task, no CMFT Router wake, no external write); anything actionable, below threshold, or unconfigured fails open to Worker assignment (`comma.triage-worker-assignment.v1`, or CMFT Router handoff on CMFT `full` swarms), which sends no reply or reaction and keeps no context.
 
 Task creation rechecks current project, Router, Worker, and source authority.
 The decision and Task target is the newest batch message in the source.

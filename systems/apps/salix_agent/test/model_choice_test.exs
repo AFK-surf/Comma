@@ -90,6 +90,86 @@ defmodule SalixAgent.ModelChoiceTest do
              ModelChoice.choose(%{"kind" => "catalog", "model" => "gpt-6.1-sol"}, tenant)
   end
 
+  # Antigravity CLI runs what the computer's own agy offers, which the catalog
+  # need not list; the station refuses a model its agy does not offer.
+  test "an Antigravity CLI runtime choice takes a model outside the catalog, with an agy thinking level",
+       %{tenant: tenant} do
+    choice = %{
+      "kind" => "runtime",
+      "provider" => "agy",
+      "model" => "claude-opus-5-5",
+      "reasoning_effort" => "high"
+    }
+
+    assert {:ok, ^choice} = ModelChoice.choose(choice, tenant)
+
+    assert {:ok,
+            %{
+              "provider_config" => %{
+                "runtime_provider" => "agy",
+                "runtime_model" => "claude-opus-5-5"
+              }
+            }} =
+             ModelChoice.record(choice, tenant)
+
+    assert {:error, :invalid_model_configuration} =
+             ModelChoice.choose(%{choice | "reasoning_effort" => "turbo"}, tenant)
+  end
+
+  test "station-local runtimes accept arbitrary model ids and valid efforts",
+       %{tenant: tenant} do
+    for {provider, model, effort} <- [
+          {"grok", "grok-4", "high"},
+          {"devin", "swe-2", "medium"},
+          {"hermes", "hermes/custom-router-model", nil},
+          {"kiro", "claude-sonnet-4", "high"},
+          {"dsh", "deepseek-chat", "high"},
+          {"pi", "anthropic/claude-sonnet-4", "medium"},
+          {"cursor", "composer-1.5", nil},
+          {"copilot", "gpt-5.4", "high"}
+        ] do
+      choice =
+        %{"kind" => "runtime", "provider" => provider, "model" => model}
+        |> then(fn map -> if effort, do: Map.put(map, "reasoning_effort", effort), else: map end)
+
+      assert {:ok, ^choice} = ModelChoice.choose(choice, tenant)
+
+      assert {:ok,
+              %{
+                "provider_config" => %{
+                  "runtime_provider" => ^provider,
+                  "runtime_model" => ^model
+                }
+              }} = ModelChoice.record(choice, tenant)
+    end
+
+    for unsupported <- ~w(none minimal) do
+      assert {:error, :invalid_model_configuration} =
+               ModelChoice.choose(
+                 %{
+                   "kind" => "runtime",
+                   "provider" => "grok",
+                   "model" => "grok-4",
+                   "reasoning_effort" => unsupported
+                 },
+                 tenant
+               )
+    end
+
+    for unsupported <- ~w(none minimal xhigh) do
+      assert {:error, :invalid_model_configuration} =
+               ModelChoice.choose(
+                 %{
+                   "kind" => "runtime",
+                   "provider" => "dsh",
+                   "model" => "deepseek-chat",
+                   "reasoning_effort" => unsupported
+                 },
+                 tenant
+               )
+    end
+  end
+
   defp subscription(tenant, provider, extra \\ %{}) do
     {:ok, record} =
       Store.create(

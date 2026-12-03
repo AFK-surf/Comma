@@ -55,6 +55,16 @@
   font-size: var(--text-sm);
   line-height: var(--text-sm--line-height);
 }
+@container (max-width: 340px) {
+  .comma-devices__header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+  .comma-devices__header p {
+    flex-basis: 100%;
+  }
+}
 .comma-devices__list {
   margin-top: var(--spacing-3xl);
 }
@@ -400,6 +410,19 @@
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
   text-align: right;
+}
+@container (max-width: 420px) {
+  .comma-device__agent {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    row-gap: var(--spacing-sm);
+  }
+  .comma-device__agent > .comma-device__agent-identity {
+    flex-basis: calc(100% - var(--spacing-4xl) - var(--spacing-lg));
+  }
+  .comma-device__agent > .compute-actions {
+    margin-inline-start: calc(var(--spacing-4xl) + var(--spacing-lg));
+  }
 }
 .comma-device__agent-status[data-ready="true"] {
   color: var(--device-green);

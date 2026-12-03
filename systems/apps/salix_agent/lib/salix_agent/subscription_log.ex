@@ -37,7 +37,7 @@ defmodule SalixAgent.SubscriptionLog do
     emit(event <> "_start", fields)
 
     try do
-      result = fun.()
+      result = if is_function(fun, 1), do: fun.(started), else: fun.()
       finish(event, fields, result_fields(result), started, extra)
       result
     catch
@@ -51,7 +51,8 @@ defmodule SalixAgent.SubscriptionLog do
     emit(
       event <> "_finish",
       fields ++
-        result ++ [duration_ms: SystemsClock.monotonic_time(:millisecond) - started] ++ extra.()
+        result ++
+        [duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started, 0)] ++ extra.()
     )
   rescue
     _ -> :ok
@@ -89,7 +90,7 @@ defmodule SalixAgent.SubscriptionLog do
       SystemsRuntime.Atomics.put(
         stats,
         3,
-        SystemsClock.monotonic_time(:millisecond) - started + 1
+        max(SystemsClock.monotonic_time(:millisecond) - started, 0) + 1
       )
     end
 

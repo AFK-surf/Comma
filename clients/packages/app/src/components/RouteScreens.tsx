@@ -1,4 +1,3 @@
-import { HomeCallControl, useDesktopCallEnabled } from "./voice/DesktopCall";
 import { useOpenPendingScreen } from "./remote-screen/pendingScreen";
 import {
   createChatDraftSnippet,
@@ -865,12 +864,6 @@ function HomeConversationSurface({
     ),
     [tasksContent, tasksLabel]
   );
-  // Without voice labs Home's chat keeps its own layout: no row for the call.
-  const callEnabled = useDesktopCallEnabled();
-  const homeAccessory = useMemo(
-    () => (callEnabled ? <HomeCallControl workspaceId={workspaceId} /> : undefined),
-    [callEnabled, workspaceId]
-  );
 
   return (
     <ConversationView
@@ -886,7 +879,6 @@ function HomeConversationSurface({
       state={state}
       surfaceActive={surfaceActive}
       trailingPanel={trailingPanel}
-      homeAccessory={homeAccessory}
       variant="home"
       workspaceId={workspaceId}
     />

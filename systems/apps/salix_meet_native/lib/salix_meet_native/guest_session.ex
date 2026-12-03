@@ -67,6 +67,7 @@ defmodule SalixMeetNative.GuestSession do
       token_factory: Keyword.get(opts, :token_factory, []),
       total: 0,
       consecutive: 0,
+      rejoining?: false,
       last_error: nil,
       chat_dedupe: %{},
       roster: [],
@@ -255,8 +256,13 @@ defmodule SalixMeetNative.GuestSession do
   defp step_result(state, :handoff, {:error, {:login_required, _url}}),
     do: finish(state, :google_login_required)
 
-  defp step_result(%{last_error: last} = state, :handoff, {:error, reason})
-       when last != nil do
+  defp step_result(%{rejoining?: true} = state, :handoff, {:error, reason}) do
+    if transient_handoff_error?(reason),
+      do: retry_handoff(state, {:token_factory, reason}),
+      else: finish(state, {:token_factory, reason})
+  end
+
+  defp step_result(%{total: 1} = state, :handoff, {:error, reason}) do
     if transient_handoff_error?(reason),
       do: retry_handoff(state, {:token_factory, reason}),
       else: finish(state, {:token_factory, reason})
@@ -818,7 +824,8 @@ defmodule SalixMeetNative.GuestSession do
 
     state = %{
       state
-      | last_error: reason,
+      | rejoining?: true,
+        last_error: reason,
         consecutive: if(stable?, do: 0, else: state.consecutive)
     }
 

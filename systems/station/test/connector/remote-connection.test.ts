@@ -7,13 +7,16 @@
 // failure is fatal.
 // Salix is the in-memory Sockets service; timers run on the connector's TestClock.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Deferred, Duration, Effect, Exit, Fiber, Layer, Queue } from "effect";
-import { CLEANUP_QUEUE_SIZE, type Connector, ConnectorFatal, MAX_FILE_BYTES, WEBSOCKET_DIAL_TIMEOUT, WEBSOCKET_READ_TIMEOUT, WEBSOCKET_WRITE_TIMEOUT, makeConnector } from "../../src/connector/connector.ts";
+import type WebSocket from "ws";
+import { CLEANUP_QUEUE_SIZE, type Connector, ConnectorFatal, MAX_FILE_BYTES, SCOPE_LOCAL_FILE_READ, WEBSOCKET_DIAL_TIMEOUT, WEBSOCKET_READ_TIMEOUT, WEBSOCKET_WRITE_TIMEOUT, makeConnector } from "../../src/connector/connector.ts";
 import { STREAM_FRAMES_HEADER, binaryStreamFrame, readBinaryStreamFrame } from "../../src/connector/message.ts";
-import { Sockets } from "../../src/connector/sockets.ts";
+import { Sockets, jsonSocketOf } from "../../src/connector/sockets.ts";
+import { AuthError } from "../../src/connector/status.ts";
 import { settle } from "./support/memory-net.ts";
 import { type Peer, memorySockets } from "./support/memory-socket.ts";
 import { tempDir } from "./support/temp.ts";
@@ -624,6 +627,240 @@ test("a Task's sandbox tells Salix when a Session's browser opens on its display
       assert.equal("screen_active" in (yield* metadata()).capabilities, false);
       yield* peer.close;
       yield* Fiber.await(session);
+      yield* c.close();
+    }),
+  ));
+
+test("a workload retries at max backoff after 401 and 403, logs without response body, and resets backoff on recovery", () =>
+  run(
+    Effect.gen(function* () {
+      const salix = yield* memorySockets();
+      let attempts = 0;
+      const sockets = Layer.succeed(Sockets)({
+        dial: (url, headers, proxy) => {
+          attempts += 1;
+          if (attempts === 1) return Effect.fail(new AuthError(401, "sensitive-401-body"));
+          if (attempts === 2) return Effect.fail(new AuthError(403, "sensitive-403-body"));
+          return Effect.gen(function* () {
+            const live = yield* Sockets;
+            return yield* live.dial(url, headers, proxy);
+          }).pipe(Effect.provide(salix.layer));
+        },
+      });
+      const statusPath = join(tempDir(), "connector.status.json");
+      const stderrLines: string[] = [];
+      const originalWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array) => {
+        stderrLines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      }) as typeof process.stderr.write;
+      const c = makeConnector(
+        { ...isolated, server: "https://salix.test", workloadCredential: "connect-credential", name: "sandbox", root: tempDir(), statusPath, reconnect: true, testClock: true },
+        sockets,
+      );
+      try {
+        const remote = yield* Effect.forkChild(c.runRemote);
+        yield* settle;
+        assert.equal(attempts, 1);
+        assert.equal(remote.pollUnsafe(), undefined, "workload stopped permanently after a 401");
+        assert.equal(JSON.parse(readFileSync(statusPath, "utf8")).state, "auth_required");
+
+        // Workload AuthError waits at max backoff (24–30 s with jitter), not the 1 s initial backoff.
+        yield* c.advanceClockForTest(Duration.seconds(20));
+        yield* settle;
+        assert.equal(attempts, 1, "workload redialed before max backoff elapsed");
+        yield* c.advanceClockForTest(Duration.seconds(11));
+        yield* settle;
+        assert.equal(attempts, 2, "workload did not retry after 401");
+        assert.equal(remote.pollUnsafe(), undefined, "workload stopped permanently after a 403");
+
+        // Second retry (after 403) succeeds and resets backoff to MIN_RECONNECT_BACKOFF_MS.
+        yield* c.advanceClockForTest(Duration.seconds(31));
+        yield* settle;
+        assert.equal(attempts, 3);
+        const peer = yield* Queue.take(salix.accepted);
+        assert.equal((yield* peer.receive).type, "metadata");
+        yield* peer.send({ type: "connected", connector_run_id: "run-recovered" });
+        yield* settle;
+
+        // A disconnect after recovery uses the short initial backoff again.
+        yield* peer.close;
+        yield* settle;
+        yield* c.advanceClockForTest(Duration.seconds(2));
+        yield* settle;
+        assert.equal(attempts, 4, "backoff did not reset after workload recovered");
+        const nextPeer = yield* Queue.take(salix.accepted);
+        yield* nextPeer.close;
+        yield* Fiber.interrupt(remote);
+        yield* c.close();
+      } finally {
+        process.stderr.write = originalWrite;
+      }
+      const combined = stderrLines.join("");
+      assert.match(combined, /Salix connection failed; reconnecting.*stage=auth error_class=auth.*consecutive_failures=1 status=401/);
+      assert.match(combined, /Salix connection failed; reconnecting.*stage=auth error_class=auth.*consecutive_failures=2 status=403/);
+      assert.ok(!combined.includes("sensitive-401-body"), "reconnect log leaked 401 response body");
+      assert.ok(!combined.includes("sensitive-403-body"), "reconnect log leaked 403 response body");
+    }),
+  ));
+
+test("read and write deadlines abort the underlying socket immediately while normal close stays graceful", () =>
+  run(
+    Effect.gen(function* () {
+      let aborts = 0;
+      const readBlockedSockets = Layer.succeed(Sockets)({
+        dial: () =>
+          Effect.succeed({
+            send: () => Effect.void,
+            receive: Effect.never,
+            ping: Effect.void,
+            close: Effect.void,
+            abort: () => Effect.sync(() => void aborts++),
+          }),
+      });
+
+      // Read timeout aborts instead of waiting for a graceful Close handshake.
+      const cRead = makeConnector(
+        { ...isolated, server: "https://salix.test", token: "tok", name: "read-timeout", root: tempDir(), testClock: true },
+        readBlockedSockets,
+      );
+      const readSession = yield* Effect.forkChild(cRead.runRemoteOnce);
+      yield* settle;
+      yield* cRead.advanceClockForTest(WEBSOCKET_READ_TIMEOUT);
+      const readExit = yield* Fiber.await(readSession);
+      assert.ok(Exit.isFailure(readExit));
+      assert.match(String(readExit.cause), /websocket read deadline exceeded/);
+      assert.equal(aborts, 1, "read timeout did not abort the socket");
+      yield* cRead.close();
+
+      // Write timeout aborts instead of waiting for a graceful Close handshake.
+      aborts = 0;
+      let receiveCalls = 0;
+      const writeBlockedSockets = Layer.succeed(Sockets)({
+        dial: () =>
+          Effect.succeed({
+            send: () => Effect.never,
+            receive: Effect.suspend(() => (receiveCalls++ === 0 ? Effect.succeed({ type: "heartbeat" }) : Effect.never)),
+            ping: Effect.void,
+            close: Effect.void,
+            abort: () => Effect.sync(() => void aborts++),
+          }),
+      });
+      const cWrite = makeConnector(
+        { ...isolated, server: "https://salix.test", token: "tok", name: "write-timeout", root: tempDir(), testClock: true },
+        writeBlockedSockets,
+      );
+      const writeSession = yield* Effect.forkChild(cWrite.runRemoteOnce);
+      yield* settle;
+      yield* cWrite.advanceClockForTest(WEBSOCKET_WRITE_TIMEOUT);
+      const writeExit = yield* Fiber.await(writeSession);
+      assert.ok(Exit.isFailure(writeExit));
+      assert.match(String(writeExit.cause), /websocket write deadline exceeded/);
+      assert.equal(aborts, 1, "write timeout did not abort the socket");
+      yield* cWrite.close();
+
+      // On real jsonSocketOf after `connected`, a stalled heartbeat reply write deadline must preserve
+      // `websocket write deadline exceeded` even when `abort` wakes the concurrent `receive` reader first.
+      let terminates = 0;
+      let closes = 0;
+      const sentTypes: string[] = [];
+      const fakeWs = Object.assign(new EventEmitter(), {
+        send: (raw: string, cb?: (err?: Error) => void) => {
+          const parsed = JSON.parse(raw) as { type?: string };
+          sentTypes.push(String(parsed.type ?? ""));
+          // Allow initial metadata through; stall the heartbeat reply write.
+          if (parsed.type === "metadata") cb?.();
+        },
+        ping: () => {},
+        close: () => {
+          closes += 1;
+        },
+        terminate: () => {
+          terminates += 1;
+        },
+      });
+      const jsonSocketLayer = Layer.succeed(Sockets)({
+        dial: () => Effect.succeed(jsonSocketOf(fakeWs as unknown as WebSocket)),
+      });
+      const cEstablished = makeConnector(
+        { ...isolated, server: "https://salix.test", token: "tok", name: "write-timeout-established", root: tempDir(), testClock: true },
+        jsonSocketLayer,
+      );
+      const establishedSession = yield* Effect.forkChild(cEstablished.runRemoteOnce);
+      yield* settle;
+      fakeWs.emit("message", Buffer.from(JSON.stringify({ type: "connected", connector_run_id: "run_1" })), false);
+      fakeWs.emit("message", Buffer.from(JSON.stringify({ type: "heartbeat" })), false);
+      yield* settle;
+      yield* cEstablished.advanceClockForTest(WEBSOCKET_WRITE_TIMEOUT);
+      const establishedExit = yield* Fiber.await(establishedSession);
+      assert.deepEqual(sentTypes, ["metadata", "heartbeat"]);
+      assert.equal(terminates, 1, "established write timeout did not terminate the underlying ws");
+      assert.equal(closes, 0, "established write timeout called graceful ws.close() after terminate");
+      assert.ok(Exit.isFailure(establishedExit));
+      assert.match(String(establishedExit.cause), /websocket write deadline exceeded/);
+      yield* cEstablished.close();
+    }),
+  ));
+
+test("reconnect logs omit raw parse error text and rate-limit repeated identical short-backoff failures", () =>
+  run(
+    Effect.gen(function* () {
+      let attempts = 0;
+      const failing = Layer.succeed(Sockets)({
+        dial: () => {
+          attempts += 1;
+          return attempts === 1
+            ? Effect.fail(new SyntaxError('Unexpected token "<" in JSON: SECRET_FRAME_FRAGMENT'))
+            : Effect.fail(new AuthError(401, "SECRET_AUTH_BODY"));
+        },
+      });
+      const stderrLines: string[] = [];
+      const originalWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array) => {
+        stderrLines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      }) as typeof process.stderr.write;
+      const c = makeConnector(
+        { ...isolated, server: "https://salix.test", token: "device-tok", name: "laptop", root: tempDir(), reconnect: true, testClock: true },
+        failing,
+      );
+      try {
+        const remote = yield* Effect.forkChild(c.runRemote);
+        yield* settle;
+        // 1st failure (protocol parse error) logged; 2nd (401) logged on class change; 3rd & 4th (identical 401 at short backoff) suppressed.
+        for (let i = 0; i < 3; i++) {
+          yield* c.advanceClockForTest(Duration.seconds(3));
+          yield* settle;
+        }
+        assert.ok(attempts >= 4, `expected at least 4 dial attempts, got ${attempts}`);
+        yield* Fiber.interrupt(remote);
+        yield* c.close();
+      } finally {
+        process.stderr.write = originalWrite;
+      }
+      const warnLines = stderrLines.filter((line) => line.includes("Salix connection failed; reconnecting"));
+      assert.equal(warnLines.length, 2, `expected 2 rate-limited warnings, got ${warnLines.length}: ${warnLines.join("")}`);
+      const combined = stderrLines.join("");
+      assert.match(combined, /stage=protocol error_class=protocol/);
+      assert.match(combined, /stage=auth error_class=auth.*status=401/);
+      assert.ok(!combined.includes("SECRET_FRAME_FRAGMENT"), "reconnect log leaked parse error text");
+      assert.ok(!combined.includes("SECRET_AUTH_BODY"), "reconnect log leaked auth body");
+    }),
+  ));
+
+test("a local_file_read scoped device connector still stops on AuthError", () =>
+  run(
+    Effect.gen(function* () {
+      const refusing = Layer.succeed(Sockets)({
+        dial: () => Effect.fail(new AuthError(401, "revoked")),
+      });
+      const c = makeConnector(
+        { ...isolated, server: "https://salix.test", token: "device-token", scope: SCOPE_LOCAL_FILE_READ, name: "laptop", root: tempDir(), reconnect: true, testClock: true },
+        refusing,
+      );
+      const exit = yield* Effect.exit(c.runRemote);
+      assert.ok(Exit.isFailure(exit), "scoped device connector kept running after 401");
+      assert.match(String(exit.cause), /local_file_read/);
       yield* c.close();
     }),
   ));

@@ -99,13 +99,21 @@ You work in an isolated local worktree of github.com/${owner}/${name} on the non
   }
   return `# Coding session
 
-You work in a checkout of github.com/${owner}/${name} on the branch ${branch}, in a cloud sandbox of your own. The sandbox is temporary: it stops when it is idle, and its files may be lost then. Commit and push work that must survive it.
+You work in a checkout of github.com/${owner}/${name} on the branch ${branch}, in a cloud sandbox. Its local disk can be evicted after it stops. Commit and push work that must survive it.
 ${pullRequest === undefined ? "" : `${branch} is the head branch of pull request #${pullRequest}: what you push to it updates that pull request. Do not open another pull request for this work.
 `}These are default behaviors. Follow explicit user instructions when they differ, including requests to leave changes uncommitted, use another branch, or force-push.
 - By default, commit your changes and push ${branch} before you end a turn in which you changed files.
 - By default, push to ${branch} without force. When the user requests a force-push, prefer --force-with-lease to protect concurrent changes.
 - If a push fails, report the error. If work remains uncommitted or unpushed, explain that it may be lost when the sandbox stops.`;
 };
+
+export const sandboxPersistInstructions = `# Sandbox storage
+
+The local NVMe cache holds $HOME and /workspace. L4ES can evict this disk after the sandbox stops.
+When COMMA_PERSIST_DIR is /persist, use findmnt -n -o FSTYPE --target /persist to check for JuiceFS before saving files there.
+The volume has a 20 GiB limit and uses JuiceFS backed by R2. Keep SQLite and other lock-sensitive databases on the local disk. Save snapshots and outputs to /persist.
+A clean shutdown commits a final checkpoint. After host failure, the volume restores the last checkpoint committed to object storage. Checkpoints run on a 60 to 300 second schedule.
+Keep the Station state on the local disk.`;
 
 /// A Session of a Task Salix keeps: it reaches Comma's own tools through the station (tools/salix.ts).
 export const salixToolsInstructions = `# Comma tools
@@ -115,7 +123,8 @@ This Task is kept in Comma (Salix). Besides the station's tools you have Comma's
 - The web (web.search, web.read_pages), this Task's own conversation (im_api.internal.read_conversation), decide, and files: fs.* paths are your Worker's own files in Comma, /drive/... is the Workspace's shared Drive, which its members see. Write a result people should keep to /drive/..., or to a path under your Worker's files; this sandbox is temporary.
 - This sandbox's disk can be lost whenever it stops. Keep files and settings that must last in your Worker's files or /drive/.... Never keep a credential on disk or in those files: a login inside this sandbox does not last. Run a command that needs an account with \`comma exec --credential <provider>/<alias>=<ENV_VAR> -- <command>\`, which gives it a fresh token for that one command; \`comma call oauth.list_credentials\` lists the accounts. When the account is not connected, end the turn with need_human and say which one: the Router asks the person to connect it.
 - Not available from here: other conversations, memory, calendars, other devices, agents, Loops, schedules, permissions, posting to chats (post with chat_post), or asking a person (end the turn with need_human instead).
-- A login or a credential only the person has: never ask for it in the chat, and never send them to this sandbox's terminal. oauth.request_authorization puts a card in this Task; they fill it in or authorize there, and the call returns with their answer. A CLI that takes no token and needs its own login: the login tool, which runs it here and asks them on a card.`;
+- A login or a credential only the person has: never ask for it in the chat, and never send them to this sandbox's terminal. oauth.request_authorization puts a card in this Task; they fill it in or authorize there, and the call returns with their answer. A CLI that takes no token and needs its own login: the login tool, which runs it here and asks them on a card.
+- A shared sandbox stops when its Tasks are idle, and a Session that only waits (a background service or watch, no turn running) stops it once it has waited 2 hours. Before you leave a service or watch running longer, hold a keepalive: \`comma call im_api.internal.task.keepalive --json '{"connect_id":"internal","keepalive":true}'\` (days 1 to 30, default 30; billed while it runs). A lease of 4 days or more is reminded about 72 hours before it expires; renew it then. A lost, failed, suspended or billing-stopped sandbox releases its leases: set a new one after you restart the service. Release it with \`{"connect_id":"internal","keepalive":false}\` when the work is done.`;
 
 /// A Session on a machine that brings its agents a browser (agents/browser-mcp.ts): a coding sandbox.
 export const browserInstructions = `# Browser

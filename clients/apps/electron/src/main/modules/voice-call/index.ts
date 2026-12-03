@@ -2,6 +2,8 @@
 // call (packages/core/src/voice-call.ts) and gives this socket its voice key: the key stays in Main, and only the
 // socket's text messages go back to the core. The call's audio goes between the socket and the main window, in the
 // order Salix sent it: frames, the marks it asks to hear back once played, and a clear when the caller interrupts.
+// The window's audio runs from the call's first open until the core closes the call: a socket that drops mid-call and
+// is reopened (`session.resume`) keeps the same speaker and microphone, so the caller hears no restart.
 import type {
   VoiceCallSocketEvent,
   VoiceCallSocketOp,
@@ -57,6 +59,8 @@ export class VoiceCallSocket {
   readonly #deps: VoiceCallSocketDeps;
   #socket: VoiceSocketLike | null = null;
   #open = false;
+  /** Whether the window's call audio is on (told `start`, not yet `stop`). */
+  #audio = false;
 
   constructor(deps: VoiceCallSocketDeps) {
     this.#deps = deps;
@@ -90,7 +94,7 @@ export class VoiceCallSocket {
   }
 
   #connect(url: string, key: string): void {
-    this.#close();
+    this.#drop();
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -106,7 +110,10 @@ export class VoiceCallSocket {
     socket.on("open", () => {
       if (!mine()) return;
       this.#open = true;
-      this.#deps.audio({ kind: "start" });
+      if (!this.#audio) {
+        this.#audio = true;
+        this.#deps.audio({ kind: "start" });
+      }
       this.#deps.tell({ kind: "open" });
     });
     socket.on("message", (data, binary) => {
@@ -132,19 +139,26 @@ export class VoiceCallSocket {
       if (!mine()) return;
       this.#socket = null;
       this.#open = false;
-      this.#deps.audio({ kind: "stop" });
+      // The window keeps its audio: the core reopens the call or closes it.
       this.#deps.tell({ kind: "closed", code, reason: reason.toString() });
     });
   }
 
-  /** The core hung up: Salix hears the caller leave. The core already knows, so it is not told. */
+  /** The core ended the call: Salix hears the caller leave and the window's audio stops. The core is not told. */
   #close(): void {
+    this.#drop();
+    if (!this.#audio) return;
+    this.#audio = false;
+    this.#deps.audio({ kind: "stop" });
+  }
+
+  /** Lets the socket go, if any, without telling the core. */
+  #drop(): void {
     const socket = this.#socket;
     if (!socket) return;
     const open = this.#open;
     this.#socket = null;
     this.#open = false;
-    this.#deps.audio({ kind: "stop" });
     if (open) socket.close(1000);
     else socket.terminate();
   }

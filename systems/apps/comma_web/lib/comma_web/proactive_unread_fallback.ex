@@ -67,11 +67,25 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     with true <- eligible?(entry),
          true <- present?(owner_id, opts),
          [_ | _] <- ready_targets(workspace, owner_id) do
+      presented_seq = presented_seq(group_id, home_id, key, generation)
+      tail_seq = current_tail_seq(group_id, home_id)
+      after_seq = presented_seq || tail_seq
+
       # Establish the workspace's Router read baseline before the Router emits
       # its visible Home reply so desktop-only workspaces do not initialize
-      # `read_seq` past the reminder on a later badge poll.
-      _ = safe_reconcile(workspace)
-      after_seq = current_tail_seq(group_id, home_id)
+      # `read_seq` past the reminder on a later badge poll. Skip initializing an
+      # empty baseline if the Router already posted its reply before `notify`.
+      if is_integer(RouterNotifications.read_seq(workspace_id)) or
+           not visible_reply_already_posted?(
+             group_id,
+             home_id,
+             presented_seq,
+             workspace["router_agent_id"],
+             key
+           ) do
+        _ = safe_reconcile(workspace)
+      end
+
       delay = Keyword.get(opts, :delay_seconds, @delay_seconds)
 
       job_args = %{
@@ -195,6 +209,21 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     end)
   end
 
+  @doc "Best-effort baseline initialization before a proactive handoff wakes the Router."
+  def ensure_read_baseline(%{"id" => workspace_id} = workspace) when is_binary(workspace_id) do
+    if is_nil(RouterNotifications.read_seq(workspace_id)) do
+      _ = safe_reconcile(workspace)
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  def ensure_read_baseline(_workspace), do: :ok
+
   defp safe_reconcile(workspace) do
     RouterNotifications.reconcile(workspace, continue?: false)
   rescue
@@ -202,6 +231,30 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   catch
     _, _ -> :error
   end
+
+  defp presented_seq(group_id, home_id, key, generation) do
+    with {:ok, conversation} <- Conversations.get_group_conversation_record(group_id, home_id),
+         %{"generation" => ^generation, "presented_seq" => seq}
+         when is_integer(seq) and seq > 0 <- MailInteraction.entries(conversation)[key] do
+      seq
+    else
+      _ -> nil
+    end
+  end
+
+  defp visible_reply_already_posted?(group_id, home_id, presented_seq, router_agent_id, key)
+       when is_integer(presented_seq) and presented_seq > 0 do
+    case list_messages_after(group_id, home_id, presented_seq) do
+      {:ok, messages} ->
+        match?({:ok, _, _}, find_reminder_message(messages, router_agent_id, key))
+
+      _ ->
+        false
+    end
+  end
+
+  defp visible_reply_already_posted?(_group_id, _home_id, _presented_seq, _router_agent_id, _key),
+    do: false
 
   defp current_tail_seq(group_id, home_id) do
     case Conversations.list_group_conversation_message_page(group_id, home_id, limit: 1) do

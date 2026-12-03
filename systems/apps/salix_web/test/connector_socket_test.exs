@@ -2175,6 +2175,145 @@ defmodule SalixWeb.ConnectorSocketTest do
            end)
   end
 
+  test "coalescing metadata and heartbeats preserves receipt-time heartbeat_at without letting bare metadata refresh liveness",
+       %{group_id: group_id, connector_token: token} do
+    previous_interval = SystemsRuntime.get_env(:salix_web, :connector_heartbeat_ms)
+    previous_timeout = SystemsRuntime.get_env(:salix_web, :connector_heartbeat_timeout_ms)
+    previous_retry = SystemsRuntime.get_env(:salix_web, :connector_control_retry_ms)
+
+    SystemsRuntime.put_env(:salix_web, :connector_heartbeat_ms, 600_000)
+    SystemsRuntime.put_env(:salix_web, :connector_heartbeat_timeout_ms, 1_200_000)
+    SystemsRuntime.put_env(:salix_web, :connector_control_retry_ms, 25_000)
+
+    on_exit(fn ->
+      SalixStore.S3.Fake.clear_blackhole()
+      restore_app_env(:salix_web, :connector_heartbeat_ms, previous_interval)
+      restore_app_env(:salix_web, :connector_heartbeat_timeout_ms, previous_timeout)
+      restore_app_env(:salix_web, :connector_control_retry_ms, previous_retry)
+    end)
+
+    attach_liveness_telemetry([[:salix, :operation, :stop]])
+
+    {:ok, pid} =
+      FakeConnector.start_query(
+        ws_base(),
+        %{"name" => "coalesce", "os" => "linux", "reply_heartbeat" => false},
+        token,
+        SystemsRuntime.Proc.self()
+      )
+
+    track(pid)
+
+    env_id =
+      SystemsClock.vreceive do
+        {:connected, env_id} -> env_id
+      after
+        3_000 -> flunk("connector never received the connected frame")
+      end
+
+    {:ok, device} = environment_device_for_run(env_id)
+    device_key = Keys.ctl_group_device(tenant_id(), group_id, device["device_id"])
+
+    # Establish a baseline heartbeat_at.
+    baseline_hb = SystemsClock.system_time(:millisecond)
+    SystemsRuntime.Proc.send(pid, {:send_frame, %{"type" => "heartbeat"}})
+
+    assert eventually(fn ->
+             environment_device_for_run!(env_id)["heartbeat_at"] == baseline_hb
+           end)
+
+    # Pure metadata updates meta and updated_at without advancing heartbeat_at.
+    SystemsClock.advance(5_000)
+
+    SystemsRuntime.Proc.send(
+      pid,
+      {:send_frame, %{"type" => "metadata", "capabilities" => %{"phase" => "meta_only"}}}
+    )
+
+    assert eventually(fn ->
+             get_in(environment_device_for_run!(env_id), ["meta", "capabilities", "phase"]) ==
+               "meta_only"
+           end)
+
+    after_meta_only = environment_device_for_run!(env_id)
+    assert after_meta_only["heartbeat_at"] == baseline_hb
+    assert after_meta_only["updated_at"] >= baseline_hb + 5_000
+
+    # Metadata fails -> heartbeat arrives -> second metadata arrives -> retry persists both with receipt-time heartbeat_at.
+    :ok = SalixStore.S3.Fake.blackhole({:fail, 503, :put, device_key})
+
+    SystemsRuntime.Proc.send(
+      pid,
+      {:send_frame, %{"type" => "metadata", "capabilities" => %{"phase" => "p1", "k1" => true}}}
+    )
+
+    settle_receive(
+      {:liveness_telemetry, [:salix, :operation, :stop], _measurements,
+       %{component: "salix_env", operation: "connector_metadata", outcome: "error"}}
+    )
+
+    SystemsClock.advance(3_000)
+    t_hb1 = SystemsClock.system_time(:millisecond)
+    SystemsRuntime.Proc.send(pid, {:send_frame, %{"type" => "heartbeat"}})
+    settle()
+
+    SystemsClock.advance(2_000)
+
+    SystemsRuntime.Proc.send(
+      pid,
+      {:send_frame, %{"type" => "metadata", "capabilities" => %{"phase" => "p2", "k2" => true}}}
+    )
+
+    settle()
+
+    :ok = SalixStore.S3.Fake.clear_blackhole()
+    SystemsClock.advance(25_000)
+    t_commit1 = SystemsClock.system_time(:millisecond)
+
+    assert eventually(fn ->
+             get_in(environment_device_for_run!(env_id), ["meta", "capabilities", "phase"]) ==
+               "p2"
+           end)
+
+    after_meta_then_hb = environment_device_for_run!(env_id)
+    assert after_meta_then_hb["heartbeat_at"] == t_hb1
+    assert after_meta_then_hb["updated_at"] >= t_commit1
+    assert get_in(after_meta_then_hb, ["meta", "capabilities", "k2"]) == true
+
+    # Reverse order: heartbeat fails -> metadata arrives while retry is armed -> both persist with receipt-time heartbeat_at.
+    :ok = SalixStore.S3.Fake.blackhole({:fail, 503, :put, device_key})
+    SystemsClock.advance(5_000)
+    t_hb2 = SystemsClock.system_time(:millisecond)
+    SystemsRuntime.Proc.send(pid, {:send_frame, %{"type" => "heartbeat"}})
+
+    settle_receive(
+      {:liveness_telemetry, [:salix, :operation, :stop], _measurements,
+       %{component: "salix_env", operation: "connector_heartbeat", outcome: "error"}}
+    )
+
+    SystemsClock.advance(2_000)
+
+    SystemsRuntime.Proc.send(
+      pid,
+      {:send_frame, %{"type" => "metadata", "capabilities" => %{"phase" => "p3"}}}
+    )
+
+    settle()
+
+    :ok = SalixStore.S3.Fake.clear_blackhole()
+    SystemsClock.advance(25_000)
+    t_commit2 = SystemsClock.system_time(:millisecond)
+
+    assert eventually(fn ->
+             get_in(environment_device_for_run!(env_id), ["meta", "capabilities", "phase"]) ==
+               "p3"
+           end)
+
+    after_hb_then_meta = environment_device_for_run!(env_id)
+    assert after_hb_then_meta["heartbeat_at"] == t_hb2
+    assert after_hb_then_meta["updated_at"] >= t_commit2
+  end
+
   test "metadata frame persists system info and its update time into the record",
        %{group_id: group_id, connector_token: token} do
     {pid, env_id} = connect(group_id, "laptop", token)

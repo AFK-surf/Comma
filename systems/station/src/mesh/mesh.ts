@@ -8,7 +8,7 @@ import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { AdbShares, AdminApi, ControlPlane, Key, MeshNative, Paths, Store, Up } from "../services.ts";
 import { DeviceTools, accessOf } from "../device/tools.ts";
-import { claudeCredentialsFile, codexAuthFile } from "../agents/machine-logins.ts";
+import { machineLoginFiles } from "../agents/machine-logins.ts";
 import { Superseded } from "./gone.ts";
 import { TOOLS_ALPN, adminSessions, presenceTools, serveTools } from "./tools.ts";
 import { Agents } from "../sessions/agents.ts";
@@ -244,8 +244,7 @@ export const MeshLive = Layer.effectDiscard(
               cloud.state.data,
               agents.config.path,
               ...agents.hub.config().profiles.map((p) => p.home),
-              claudeCredentialsFile(process.env),
-              codexAuthFile(process.env),
+              ...machineLoginFiles(process.env),
             ],
             sessions: adminSessions(
               () => admin,

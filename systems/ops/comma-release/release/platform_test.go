@@ -170,24 +170,18 @@ func TestLifecycleEpochJobUsesCandidateImageAndKeepsTokenOutOfJobIdentity(t *tes
 	})
 }
 
-func TestCutoverJobRequestsAutopilotEvictionProtection(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		p := KubectlPlatform{Spec: EnvironmentSpec{Namespace: "comma"}}
-
-		cutover := p.jobManifest(JobSpec{Name: "cutover", Stage: "cutover", Image: "image"}, map[string]string{})
-		template := cutover["spec"].(map[string]any)["template"].(map[string]any)
-		annotations := template["metadata"].(map[string]any)["annotations"].(map[string]string)
-		if got := annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"]; got != "false" {
-			t.Fatalf("cutover Job safe-to-evict = %q, want false", got)
-		}
-
-		plan := p.jobManifest(JobSpec{Name: "plan", Stage: "plan", Image: "image"}, map[string]string{})
-		planTemplate := plan["spec"].(map[string]any)["template"].(map[string]any)
-		planAnnotations := planTemplate["metadata"].(map[string]any)["annotations"].(map[string]string)
-		if _, ok := planAnnotations["cluster-autoscaler.kubernetes.io/safe-to-evict"]; ok {
-			t.Fatal("non-cutover Job unexpectedly requested extended eviction protection")
-		}
-	})
+func TestReleaseJobsRequestAutopilotEvictionProtection(t *testing.T) {
+	p := KubectlPlatform{Spec: EnvironmentSpec{Namespace: "comma"}}
+	for _, stage := range []string{"plan", "online", "cutover", "provider", "legacy-online", "legacy-cutover", "session-lifecycle-epoch-assert"} {
+		t.Run(stage, func(t *testing.T) {
+			job := p.jobManifest(JobSpec{Name: stage, Stage: stage, Image: "image"}, map[string]string{})
+			template := job["spec"].(map[string]any)["template"].(map[string]any)
+			annotations := template["metadata"].(map[string]any)["annotations"].(map[string]string)
+			if got := annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"]; got != "false" {
+				t.Fatalf("%s Job safe-to-evict = %q, want false", stage, got)
+			}
+		})
+	}
 }
 
 func TestOfflineCutoverJobResourcesStayScopedToCutover(t *testing.T) {

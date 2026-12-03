@@ -554,7 +554,7 @@ defmodule SalixIM.Triage.Pipeline do
          {:ok, model_input} <- freeze(input, context_port),
          :ok <- bind_snapshot(snapshot_authority, model_input),
          :ok <- authorize_model(model_input, snapshot_authority) do
-      case evaluate(model_input, evaluator_port) do
+      case evaluate(model_input, evaluator_port, snapshot_authority) do
         {:ok, decision, proof} ->
           Logger.info("triage_pipeline_stage stage=evaluator result=ok")
 
@@ -624,7 +624,7 @@ defmodule SalixIM.Triage.Pipeline do
          {:ok, model_input} <- freeze(input, context_port),
          :ok <- RunFence.bind_compatibility_snapshot(snapshot_authority, input, model_input),
          false <- get_in(model_input, ["snapshot", "answered_recheck", "answered"]) do
-      case evaluate(model_input, evaluator_port) do
+      case evaluate(model_input, evaluator_port, snapshot_authority) do
         {:ok, decision, proof} ->
           model_input
           |> validate_model_result(decision, proof, snapshot_authority)
@@ -711,17 +711,93 @@ defmodule SalixIM.Triage.Pipeline do
     end
   end
 
-  defp evaluate(%{"snapshot" => snapshot} = input, evaluator_port) do
+  defp evaluate(input, evaluator_port, snapshot_authority \\ nil)
+
+  defp evaluate(%{"snapshot" => snapshot} = input, evaluator_port, snapshot_authority) do
     if WorkerSelection.intake?(snapshot) do
-      with {:ok, decision} <- WorkerSelection.assignment(input) do
-        {:ok, decision, %{"schema" => "comma.triage-worker-assignment.v1"}}
+      case run_intake_gate(input, snapshot_authority) do
+        {:silence, reason, explanation, meta} ->
+          {:ok, WorkerSelection.pregate_silence_decision(reason, explanation),
+           %{
+             "schema" => "comma.triage-intake-gate.v1",
+             "provider" => meta["provider"],
+             "model" => meta["model"]
+           }}
+
+        :investigate ->
+          with {:ok, decision} <- WorkerSelection.assignment(input) do
+            {:ok, decision, %{"schema" => "comma.triage-worker-assignment.v1"}}
+          end
       end
     else
       evaluate_provider(input, evaluator_port)
     end
   end
 
-  defp evaluate(input, evaluator_port), do: evaluate_provider(input, evaluator_port)
+  defp evaluate(input, evaluator_port, _snapshot_authority),
+    do: evaluate_provider(input, evaluator_port)
+
+  defp run_intake_gate(input, %IdentityFenceHandle{} = snapshot_authority) do
+    case SystemsRuntime.get_env(:salix_im, :triage_intake_gate) do
+      nil ->
+        :investigate
+
+      gate ->
+        {mod, opts} = normalize_port(gate)
+
+        with {:ok, %{"agent_id" => agent_id}} when is_binary(agent_id) <-
+               IdentityFence.model_runtime(snapshot_authority),
+             {:ok, identity} <- intake_gate_identity(agent_id, input),
+             {:silence, reason, explanation, meta} when is_map(meta) <-
+               call_intake_gate(mod, input["snapshot"], identity, opts),
+             true <- reason in WorkerSelection.pregate_silence_reasons(),
+             true <- is_binary(explanation) and String.trim(explanation) != "" do
+          {:silence, reason, explanation,
+           %{
+             "provider" => non_empty_gate_label(meta["provider"]),
+             "model" => non_empty_gate_label(meta["model"])
+           }}
+        else
+          _investigate_or_error -> :investigate
+        end
+    end
+  end
+
+  defp run_intake_gate(_input, _snapshot_authority), do: :investigate
+
+  defp call_intake_gate(mod, snapshot, identity, opts) do
+    apply(mod, :evaluate, [snapshot, identity, opts])
+  rescue
+    _error -> :investigate
+  catch
+    _kind, _reason -> :investigate
+  end
+
+  defp intake_gate_identity(agent_id, input) do
+    snap_id =
+      input
+      |> Map.get("canonical_snapshot_sha256", "")
+      |> to_string()
+      |> String.slice(0, 16)
+
+    {:ok,
+     %{
+       tenant_id: SalixStore.Ids.tenant_id_from_agent!(agent_id),
+       group_id: SalixStore.Ids.group_id_from_agent!(agent_id),
+       agent_id: agent_id,
+       session_id: "slack_triage_gate:" <> snap_id,
+       round_id: "gate:" <> snap_id
+     }}
+  rescue
+    _error -> :error
+  end
+
+  defp non_empty_gate_label(value) when is_binary(value) do
+    trimmed = String.trim(value)
+    if trimmed != "", do: trimmed, else: "analyze"
+  end
+
+  defp non_empty_gate_label(_value), do: "analyze"
 
   defp evaluate_provider(input, evaluator_port) do
     {mod, opts} = normalize_port(evaluator_port)
@@ -741,6 +817,34 @@ defmodule SalixIM.Triage.Pipeline do
   defp result_class(_other), do: "invalid"
 
   @doc false
+  def validate_model_result(
+        input,
+        decision,
+        %{
+          "schema" => "comma.triage-intake-gate.v1",
+          "provider" => provider,
+          "model" => model
+        } = metadata,
+        authority
+      )
+      when map_size(metadata) == 3 and is_binary(provider) and provider != "" and
+             is_binary(model) and model != "" do
+    with true <- WorkerSelection.intake?(input["snapshot"]),
+         true <- WorkerSelection.pregate_silence_decision?(decision),
+         :ok <- validate_identity_decision(input, decision, authority),
+         :ok <- validate_decision_sources(decision, input["source_refs"]) do
+      {:ok, decision,
+       Map.merge(metadata, %{
+         "canonical_snapshot_sha256" => input["canonical_snapshot_sha256"],
+         "source_refs_sha256" => input["source_refs_sha256"],
+         "request_count" => 1
+       })}
+    else
+      false -> {:error, :invalid_triage_worker_assignment}
+      error -> error
+    end
+  end
+
   def validate_model_result(
         input,
         decision,

@@ -142,7 +142,7 @@ struct ChatTranscriptView: View {
                                 .padding(.top, offset == 0 ? 0 : spacing(before: row, after: rows[shown.lowerBound + offset - 1]))
                                 .transition(transition(for: row))
                                 .id(row.id)
-                                .onScrollVisibilityChange(threshold: 0.1) { visible in
+                                .onScrollVisibilityChange(threshold: 0.01) { visible in
                                     if visible { scroll.visibleRows.insert(row.id) } else { scroll.visibleRows.remove(row.id) }
                                     if let message = row.message { messageVisibilityChanged(message.id, visible) }
                                 }

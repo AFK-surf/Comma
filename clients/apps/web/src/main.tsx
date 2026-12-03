@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   adoptImClaimLinkLocation,
+  adoptCftLinkReturn,
   CommaApp,
   CommaClientSettingsI18nProvider,
   CommaSessionHostProvider,
@@ -38,6 +39,7 @@ globalThis.commaNative = {
 // Move `/im-claim/<token>` into its hash route before analytics or auth boots so
 // initial pageviews sanitize as `/im-claim/:token` and sign-in preserves the flow.
 adoptImClaimLinkLocation(window.location, window.history);
+adoptCftLinkReturn(window.location, window.history);
 
 const apiBaseUrl = defaultApiBaseUrl();
 const { core, dispose: disposeCore } = connectWebCore(apiBaseUrl, {

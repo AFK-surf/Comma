@@ -65,6 +65,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
   onOpenConversationRef,
   onPreviewLocalFile,
   referenceMode,
+  replyPreview,
   replyPreviewTarget,
   replyPreviewTargetId,
   showActions,
@@ -175,9 +176,10 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
         ) : null}
       </div>
     ) : null;
-  const replyPreview =
+  const replyPreviewElement =
     replyPreviewTargetId && relationshipId ? (
       <MessageReplyPreview
+        preview={replyPreview}
         sourceId={relationshipId}
         target={replyPreviewTarget}
         targetId={replyPreviewTargetId}
@@ -247,7 +249,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
       data-actor-role={actorRole}
       data-router-identity-hidden={hideRouterIdentity || undefined}
       data-bubble-tail={hideRouterIdentity && bubbleTail ? "left" : undefined}
-      data-reply-preview={replyPreview ? true : undefined}
+      data-reply-preview={replyPreviewElement ? true : undefined}
       data-widget={holdsWidget || undefined}
       data-slot="chat-assistant-output"
       data-testid={streaming ? "chat-assistant-draft" : undefined}
@@ -261,7 +263,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
           )}
         />
       ) : null}
-      {replyPreview}
+      {replyPreviewElement}
       <div
         className="comma-chat-assistant-response-body"
         data-source-label={sourceLabel ? true : undefined}

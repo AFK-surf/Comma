@@ -4,8 +4,8 @@ defmodule BridgeForTeams.Analytics do
   """
   import Ecto.Query
 
-  alias BridgeForTeams.{DashboardProjection, Projects, Repo}
-  alias BridgeForTeams.Schema.{Organization, Project}
+  alias BridgeForTeams.{DashboardProjection, Memberships, Projects, Repo}
+  alias BridgeForTeams.Schema.{Organization, Project, ProjectDashboardSnapshot}
 
   @type token_usage :: %{
           input: non_neg_integer(),
@@ -59,9 +59,89 @@ defmodule BridgeForTeams.Analytics do
     }
   end
 
+  @doc """
+  Per-Agent-Swarm usage of `org_id` from the precomputed dashboard snapshots
+  (`DashboardProjection`), for the non-archived Projects of `kinds`, one page
+  at a time (ordered by name, then id), with org totals over all of them.
+
+  A `"privacy"` row carries its token usage only: no conversation count and no
+  snapshot error text, and its conversations count toward no total
+  (`Memberships.conversations_readable?/1`). No row carries a conversation,
+  Task, message or meeting. Options: `:limit` (required), `:offset`.
+  """
+  @spec org_swarm_usage(Ecto.UUID.t(), [String.t()], keyword()) :: map()
+  def org_swarm_usage(org_id, kinds, opts) when is_list(kinds) do
+    limit = Keyword.fetch!(opts, :limit)
+    offset = Keyword.get(opts, :offset, 0)
+    scope = from(p in Project, where: p.org_id == ^org_id and is_nil(p.archived_at))
+    scope = where(scope, [p], p.kind in ^kinds)
+
+    projects =
+      scope
+      |> order_by([p], asc: p.name, asc: p.id)
+      |> limit(^limit)
+      |> offset(^offset)
+      |> Repo.all()
+
+    snapshots = DashboardProjection.snapshots_for_projects(Enum.map(projects, & &1.id))
+
+    %{
+      total_count: Repo.aggregate(scope, :count),
+      totals: swarm_usage_totals(scope),
+      rows: Enum.map(projects, &swarm_usage_row(&1, Map.get(snapshots, &1.id)))
+    }
+  end
+
+  defp swarm_usage_totals(scope) do
+    from(p in scope,
+      join: s in ProjectDashboardSnapshot,
+      on: s.project_id == p.id,
+      select: %{
+        conversation_count:
+          sum(fragment("CASE WHEN ? = 'privacy' THEN 0 ELSE ? END", p.kind, s.conversation_count)),
+        input: sum(s.token_input),
+        output: sum(s.token_output),
+        cache_read: sum(s.token_cache_read),
+        cache_write: sum(s.token_cache_write),
+        total: sum(s.token_total)
+      }
+    )
+    |> Repo.one()
+    |> Map.new(fn {key, value} -> {key, to_count(value)} end)
+    |> then(fn totals ->
+      %{
+        conversation_count: totals.conversation_count,
+        token_usage: Map.delete(totals, :conversation_count)
+      }
+    end)
+  end
+
+  # Postgres `SUM` answers a `Decimal` (or nil without rows).
+  defp to_count(nil), do: 0
+  defp to_count(%Decimal{} = value), do: Decimal.to_integer(value)
+  defp to_count(value) when is_integer(value), do: value
+
+  defp swarm_usage_row(%Project{} = project, snapshot) do
+    usage = project_usage(project, snapshot)
+
+    row = %{
+      project_id: project.id,
+      name: project.name,
+      kind: project.kind,
+      token_usage: usage.token_usage,
+      snapshot_status: usage.snapshot_status,
+      refreshed_at: Map.get(usage, :refreshed_at)
+    }
+
+    if Memberships.conversations_readable?(project),
+      do: Map.put(row, :conversation_count, usage.conversation_count),
+      else: row
+  end
+
+  # Org-wide, without a viewer: only `"standard"` Projects.
   defp list_active_projects(org_id) do
     from(p in Project,
-      where: p.org_id == ^org_id and is_nil(p.archived_at),
+      where: p.org_id == ^org_id and is_nil(p.archived_at) and p.kind == "standard",
       order_by: [asc: p.name]
     )
     |> Repo.all()

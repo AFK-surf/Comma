@@ -475,4 +475,228 @@ class VoiceSessionTest {
         settle()
         assertEquals(0, server.requests.size)
     }
+
+    private val resumable =
+        """{"type":"session.started","call_id":"c","audio_format":"pcm16_24k","max_duration_s":3600,"resume_token":"resume-secret"}"""
+
+    /** A call the server answered, with a resume token, and whose first audio arrived. */
+    private fun connected(sink: Sink = Sink()): Pair<VoiceSession, MemoryVoiceServer.Peer> {
+        val peer = server.upgrade()
+        val call = call(sink)
+        peer.nextText()
+        peer.send(resumable)
+        peer.pcm()
+        settle()
+        assertEquals(CallPhase.Connected, call.state.value.phase)
+        texts(peer)
+        return call to peer
+    }
+
+    @Test fun aDroppedConnectionResumesTheSameCallWithoutStartingANewOne() {
+        val sink = Sink()
+        val (call, first) = connected(sink)
+        val requests = server.requests.size
+        val next = server.accept()
+        val clears = sink.clears
+        first.drop()
+        settle()
+        assertEquals(CallPhase.Connected, call.state.value.phase)
+        assertEquals("audio queued for the dead connection is dropped", clears + 1, sink.clears)
+        assertFalse("no microphone audio while reconnecting", call.offerAudio(ByteArray(960)))
+        pass(499)
+        assertEquals(requests, server.requests.size)
+        pass(1)
+        // A resume skips the readiness check: the call itself still holds the Group.
+        assertEquals(requests + 1, server.requests.size)
+        val resume = next.nextText()
+        assertEquals("session.resume", resume.getString("type"))
+        assertEquals("resume-secret", resume.getString("resume_token"))
+        pass(100)
+        assertTrue("no audio before the server reattached the call", next.audio.isEmpty())
+        next.send("""{"type":"session.started","call_id":"c","audio_format":"pcm16_24k","max_duration_s":3600,"resumed":true,"resume_token":"resume-2"}""")
+        settle()
+        assertEquals(CallPhase.Connected, call.state.value.phase)
+        assertEquals(1L, call.resumes())
+        pass(40)
+        assertTrue("audio flows again", next.audio.isNotEmpty())
+        // A second drop uses the newer token.
+        val third = server.accept()
+        next.drop()
+        pass(500)
+        assertEquals("resume-2", third.nextText().getString("resume_token"))
+    }
+
+    @Test fun anExpiredResumeEndsTheCallWithoutTryingAgain() {
+        val (call, first) = connected()
+        val next = server.accept()
+        first.drop()
+        pass(500)
+        assertEquals("session.resume", next.nextText().getString("type"))
+        val requests = server.requests.size
+        next.send("""{"type":"error","code":4404,"message":"voice session expired"}""")
+        next.close(4404, "resume_expired")
+        settle()
+        assertEquals(CallPhase.Failed, call.state.value.phase)
+        pass(20_000)
+        assertEquals(requests, server.requests.size)
+    }
+
+    @Test fun aServerCloseForAStalledConnectionResumesTheCall() {
+        for ((code, reason) in listOf(4410 to "slow_reader", 4408 to "pong_timeout")) {
+            val (call, first) = connected()
+            val next = server.accept()
+            // The server says why before it closes; the call waits for a resume on its side.
+            first.send("""{"type":"error","code":$code,"message":"stalled"}""")
+            settle()
+            assertEquals("$code", CallPhase.Connected, call.state.value.phase)
+            first.close(code, reason)
+            settle()
+            assertEquals("$code", CallPhase.Connected, call.state.value.phase)
+            pass(500)
+            assertEquals("$code", "session.resume", next.nextText().getString("type"))
+            next.send("""{"type":"session.started","call_id":"c","audio_format":"pcm16_24k","max_duration_s":3600,"resumed":true}""")
+            settle()
+            assertEquals("$code", CallPhase.Connected, call.state.value.phase)
+        }
+    }
+
+    @Test fun aTimeoutThatEndsTheCallIsNotResumed() {
+        val (call, peer) = connected()
+        val requests = server.requests.size
+        peer.send("""{"type":"error","code":4408,"message":"no caller audio for 60 s"}""")
+        peer.close(4408, "idle_timeout")
+        settle()
+        assertEquals(CallPhase.Failed, call.state.value.phase)
+        assertEquals(CallResult.Interrupted, call.state.value.result)
+        pass(20_000)
+        assertEquals(requests, server.requests.size)
+    }
+
+    @Test fun anUnreachableServerIsRetriedWithBackoffUntilFifteenSecondsThenTheCallFails() {
+        val (call, first) = connected()
+        val requests = server.requests.size
+        server.down = true
+        first.drop()
+        settle()
+        pass(500)
+        assertEquals(requests + 1, server.requests.size)
+        assertEquals(CallPhase.Connected, call.state.value.phase)
+        pass(1_500)
+        assertEquals(requests + 2, server.requests.size)
+        pass(3_000)
+        assertEquals(requests + 3, server.requests.size)
+        // Then every 3 s: at 8, 11 and 14 s.
+        repeat(3) { pass(3_000) }
+        assertEquals(requests + 6, server.requests.size)
+        pass(999)
+        assertEquals(CallPhase.Connected, call.state.value.phase)
+        pass(1)
+        assertEquals(CallPhase.Failed, call.state.value.phase)
+        assertEquals(CallResult.Interrupted, call.state.value.result)
+        val tried = server.requests.size
+        pass(10_000)
+        assertEquals(tried, server.requests.size)
+    }
+
+    @Test fun aCallTheServerEndsIsNotResumed() {
+        val (call, peer) = connected()
+        val requests = server.requests.size
+        peer.close(1000, "completed")
+        settle()
+        assertEquals(CallPhase.Ended, call.state.value.phase)
+        pass(20_000)
+        assertEquals(requests, server.requests.size)
+    }
+
+    @Test fun aCallThatNeverConnectedIsNotResumed() {
+        val peer = server.upgrade()
+        val call = call()
+        peer.nextText()
+        peer.send(resumable)
+        settle()
+        peer.drop()
+        settle()
+        assertEquals(CallPhase.Failed, call.state.value.phase)
+    }
+
+    @Test fun metricsAreSentEveryTenSecondsAndOnHangUpWithCountsOnly() {
+        val (call, peer) = connected()
+        pass(9_999)
+        assertTrue(texts(peer).none { it.getString("type") == "client.metrics" })
+        pass(1)
+        val metrics = texts(peer).single { it.getString("type") == "client.metrics" }
+        // One downlink frame measures no jitter yet, so the message leaves it out.
+        assertEquals(setOf("type", "underruns", "buffer_ms"), metrics.keys().asSequence().toSet())
+        call.hangUp()
+        settle()
+        assertEquals(listOf("client.metrics", "session.end"), texts(peer).map { it.getString("type") })
+    }
+
+    @Test fun aPauseInTheAgentsSpeechIsNotReportedAsJitter() {
+        val (call, peer) = connected()
+        // 20 ms of audio every 20 ms: no jitter.
+        repeat(5) {
+            pass(20)
+            peer.pcm()
+            settle()
+        }
+        // Five seconds of silence, then the next sentence.
+        pass(5_000)
+        peer.pcm()
+        settle()
+        texts(peer)
+        call.hangUp()
+        settle()
+        val metrics = texts(peer).single { it.getString("type") == "client.metrics" }
+        assertEquals(0, metrics.getInt("jitter_ms"))
+    }
+
+    @Test fun aKeyRevokedDuringAConnectedCallEndsItWithoutRedialing() {
+        val credentials = Credentials()
+        val peer = server.upgrade()
+        val call = call(credentials = credentials)
+        peer.nextText()
+        peer.send(resumable)
+        peer.pcm()
+        settle()
+        assertEquals(CallPhase.Connected, call.state.value.phase)
+        val requests = server.requests.size
+        peer.close(4401, "revoked")
+        settle()
+        pass(20_000)
+        assertEquals(CallPhase.Failed, call.state.value.phase)
+        assertEquals(CallResult.CredentialsExpired, call.state.value.result)
+        assertEquals(1, credentials.fetches)
+        assertEquals(requests, server.requests.size)
+    }
+
+    @Test fun refusedBusyOrUnavailableClosesAreNotResumed() {
+        for ((code, reason) in listOf(4401 to "revoked", 4409 to "busy", 4503 to "draining")) {
+            val (call, peer) = connected()
+            val requests = server.requests.size
+            peer.close(code, reason)
+            settle()
+            assertNotEquals("$code", CallPhase.Connected, call.state.value.phase)
+            pass(20_000)
+            assertEquals("$code", requests, server.requests.size)
+        }
+    }
+
+    @Test fun aMutedCallerStaysMutedThroughAReconnect() {
+        val (call, first) = connected()
+        call.setMuted(true)
+        val next = server.accept()
+        first.drop()
+        settle()
+        assertFalse(call.offerAudio(ByteArray(960) { 9 }))
+        pass(500)
+        next.nextText()
+        next.send("""{"type":"session.started","call_id":"c","audio_format":"pcm16_24k","max_duration_s":3600,"resumed":true}""")
+        settle()
+        assertEquals(CallPhase.Connected, call.state.value.phase)
+        assertFalse(call.offerAudio(ByteArray(960) { 9 }))
+        pass(60)
+        assertTrue(next.audio.isNotEmpty())
+        next.audio.forEach { frame -> assertTrue(frame.toByteArray().all { it == 0.toByte() }) }
+    }
 }

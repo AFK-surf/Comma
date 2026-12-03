@@ -43,15 +43,95 @@ defmodule SalixLlm.SiteProxy do
 
   @receive_timeout 300_000
 
+  # The account pool names what served a platform Router's request by
+  # writing `"funding"` into the success map (`AccountPool.tag_served/2`).
+  # The proxy wraps the body and the usage so that map is its own envelope,
+  # never the response body sent to the client or the usage.
+  @body :site_proxy_body
+  @usage :site_proxy_usage
+
   @spec complete(map() | keyword() | nil, req(), keyword()) ::
           {:ok, map()} | {:error, term()}
-  def complete(llm_opts, req, opts \\ []),
-    do: routed(llm_opts, &do_complete(&1, req, opts))
+  def complete(llm_opts, req, opts \\ []) do
+    case complete_served(llm_opts, req, opts) do
+      {:ok, resp, _meta} -> {:ok, resp}
+      {:error, reason, _meta} -> {:error, reason}
+    end
+  end
 
-  @spec stream(map() | keyword() | nil, req(), (map() -> any())) ::
+  @doc """
+  `complete/3` with the dispatch meta kept apart from the response body:
+  `{:ok, resp, meta}` or `{:error, reason, meta}`. On a catalog route,
+  `meta["funding"]` names what served or refused the request
+  (`SalixAgent.AccountPool`); otherwise `meta` is `%{}`. Neither the
+  response body nor the error reason carries it. `opts[:platform_admit]` is the caller's fee check that
+  `deduct` billing asks before a platform key serves.
+  """
+  @spec complete_served(map() | keyword() | nil, req(), keyword()) ::
+          {:ok, map(), map()} | {:error, term(), map()}
+  def complete_served(llm_opts, req, opts \\ []) do
+    call = fn llm_opts -> llm_opts |> do_complete(req, opts) |> wrap_body() end
+
+    case routed(put_platform_admit(llm_opts, opts), call) do
+      {:ok, %{@body => resp} = envelope} -> {:ok, resp, served_meta(envelope)}
+      {:ok, resp} -> {:ok, resp, %{}}
+      {:error, reason} -> {:error, without_meta(reason), served_meta(reason)}
+    end
+  end
+
+  @spec stream(map() | keyword() | nil, req(), (map() -> any()), keyword()) ::
           {:ok, map() | nil} | {:error, term(), map() | nil}
-  def stream(llm_opts, req, on_chunk) when is_function(on_chunk, 1),
-    do: routed(llm_opts, &do_stream(&1, req, on_chunk))
+  def stream(llm_opts, req, on_chunk, opts \\ []) when is_function(on_chunk, 1) do
+    case stream_served(llm_opts, req, on_chunk, opts) do
+      {:ok, usage, _meta} -> {:ok, usage}
+      {:error, reason, usage, _meta} -> {:error, reason, usage}
+    end
+  end
+
+  @doc """
+  `stream/4` with the dispatch meta kept apart from the usage:
+  `{:ok, usage, meta}` or `{:error, reason, usage, meta}`, `meta` as in
+  `complete_served/3`. A stream without usage keeps its meta.
+  """
+  @spec stream_served(map() | keyword() | nil, req(), (map() -> any()), keyword()) ::
+          {:ok, map() | nil, map()} | {:error, term(), map() | nil, map()}
+  def stream_served(llm_opts, req, on_chunk, opts \\ []) when is_function(on_chunk, 1) do
+    call = fn llm_opts ->
+      case do_stream(llm_opts, req, on_chunk) do
+        {:ok, usage} -> {:ok, %{@usage => usage}}
+        other -> other
+      end
+    end
+
+    case routed(put_platform_admit(llm_opts, opts), call) do
+      {:ok, %{@usage => usage} = envelope} -> {:ok, usage, served_meta(envelope)}
+      {:error, reason, usage} -> {:error, reason, usage, %{}}
+      # A dispatch that ends before any attempt runs (nothing serves, a fee
+      # refusal) answers with a bare error.
+      {:error, reason} -> {:error, without_meta(reason), nil, served_meta(reason)}
+    end
+  end
+
+  defp wrap_body({:ok, resp}), do: {:ok, %{@body => resp}}
+  defp wrap_body(other), do: other
+
+  defp served_meta(%{"funding" => funding}) when is_map(funding), do: %{"funding" => funding}
+  defp served_meta(_), do: %{}
+
+  defp without_meta(%{} = reason), do: Map.delete(reason, "funding")
+  defp without_meta(reason), do: reason
+
+  defp put_platform_admit(llm_opts, opts) do
+    admit = Keyword.get(opts, :platform_admit)
+
+    cond do
+      not is_function(admit, 0) -> llm_opts
+      not SalixAgent.AccountPool.platform_route?(llm_opts) -> llm_opts
+      is_map(llm_opts) -> Map.put(llm_opts, :platform_admit, admit)
+      Keyword.keyword?(llm_opts) -> Keyword.put(llm_opts, :platform_admit, admit)
+      true -> llm_opts
+    end
+  end
 
   # A catalog route (`catalog://`) or a subscription pool route
   # (`subscription://`) names no endpoint to post to: the account pool picks

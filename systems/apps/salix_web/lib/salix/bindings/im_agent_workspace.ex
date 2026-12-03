@@ -89,6 +89,24 @@ defmodule Salix.Bindings.IMAgentWorkspace do
   end
 
   @impl true
+  def delete(agent_id, path) do
+    cond do
+      trim(agent_id) == "" ->
+        {:error, "agent VFS is not available"}
+
+      trim(path) == "" ->
+        {:error, "path is required"}
+
+      true ->
+        case SalixAgent.Workspace.delete(agent_id, path) do
+          {:ok, result} -> {:ok, result}
+          {:error, :not_found} -> {:ok, %{"deleted" => 0}}
+          {:error, reason} -> {:error, control_error(reason)}
+        end
+    end
+  end
+
+  @impl true
   def file_ref(agent_id, path) do
     cond do
       trim(agent_id) == "" ->

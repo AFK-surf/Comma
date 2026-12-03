@@ -341,9 +341,18 @@ button.comma-task-panel-pill:focus-visible .comma-task-coding-affordance {
   justify-content: flex-start;
 }
 
-.comma-task-coding-pr-title .comma-task-coding-pr-glyph svg {
+/* The glyph keeps the rows' 20px icon column, so the title lines up with the
+   other rows' text, but draws at 16px to sit at the 14px title's weight. */
+.comma-task-coding-pr-title .comma-task-coding-pr-glyph {
   width: var(--spacing-2xl);
   height: var(--spacing-2xl);
+  align-items: center;
+  justify-content: center;
+}
+
+.comma-task-coding-pr-title .comma-task-coding-pr-glyph svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
 }
 
 .comma-task-coding-pr-name {

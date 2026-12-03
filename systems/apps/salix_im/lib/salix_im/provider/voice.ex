@@ -9,6 +9,12 @@ defmodule SalixIM.Provider.Voice do
   depend on `salix_voice`: the scope is only an atom here, and a node that
   does not run the voice application answers `voice_call_ended`.
 
+  `voice.say` and `voice.note` may name the Worker Task doing the work
+  (`task_id`, `task_title`, at most 256 bytes each); the call shows it to the
+  caller's client with the request's progress. A delegation taken from the
+  current voice source, not given, is marked `delegation_implicit`: the call
+  then matches a known Task to its own request first.
+
   The CallActor checks that the request's Group and connect equal its own. A
   missing or dead call process is `voice_call_ended`; the tool never retries.
   """
@@ -18,6 +24,7 @@ defmodule SalixIM.Provider.Voice do
   @pg_scope SalixVoice.PG
   @call_timeout_ms 5_000
   @max_text_bytes 16_000
+  @max_task_field_bytes 256
   @ops %{"voice.say" => :say, "voice.note" => :note, "voice.hang_up" => :hang_up}
 
   @doc "The `:pg` scope that holds CallActor groups."
@@ -29,14 +36,21 @@ defmodule SalixIM.Provider.Voice do
     with {:ok, op} <- operation(api),
          :ok <- Util.ensure_connected(connect),
          {:ok, text} <- text(op, params["text"]),
+         {:ok, task} <- task(op, params),
          {:ok, call_id} <- call_id(params) do
-      request = %{
-        "group_id" => connect["group_id"],
-        "connect_id" => connect["connect_id"],
-        "agent_id" => agent_id,
-        "delegation_id" => if(op == :hang_up, do: nil, else: delegation_id(params, call_id)),
-        "text" => text
-      }
+      {delegation_id, implicit?} =
+        if op == :hang_up, do: {nil, false}, else: delegation_id(params, call_id)
+
+      request =
+        task
+        |> Map.merge(%{
+          "group_id" => connect["group_id"],
+          "connect_id" => connect["connect_id"],
+          "agent_id" => agent_id,
+          "delegation_id" => delegation_id,
+          "text" => text
+        })
+        |> then(&if(implicit?, do: Map.put(&1, "delegation_implicit", true), else: &1))
 
       dispatch(call_id, op, request)
     end
@@ -68,6 +82,35 @@ defmodule SalixIM.Provider.Voice do
   defp text(:hang_up, _text), do: {:error, "text must be a string"}
   defp text(_op, _text), do: {:error, "text is required"}
 
+  defp task(op, params) when op in [:say, :note] do
+    Enum.reduce_while(["task_id", "task_title"], {:ok, %{}}, fn key, {:ok, acc} ->
+      case params[key] do
+        nil ->
+          {:cont, {:ok, acc}}
+
+        value when is_binary(value) ->
+          value = String.trim(value)
+
+          cond do
+            value == "" ->
+              {:cont, {:ok, acc}}
+
+            byte_size(value) <= @max_task_field_bytes and String.valid?(value) ->
+              {:cont, {:ok, Map.put(acc, key, value)}}
+
+            true ->
+              {:halt,
+               {:error, "#{key} must be valid UTF-8 of at most #{@max_task_field_bytes} bytes"}}
+          end
+
+        _ ->
+          {:halt, {:error, "#{key} must be a string"}}
+      end
+    end)
+  end
+
+  defp task(_op, _params), do: {:ok, %{}}
+
   defp bounded_text(text) do
     if byte_size(text) <= @max_text_bytes and String.valid?(text),
       do: {:ok, text},
@@ -90,6 +133,8 @@ defmodule SalixIM.Provider.Voice do
     end
   end
 
+  # `{delegation_id, implicit?}`: an explicit id, or the current voice
+  # source's request (implicit: a named Task's own request wins over it).
   defp delegation_id(params, call_id) do
     case param(params, "delegation_id") do
       "" ->
@@ -97,16 +142,16 @@ defmodule SalixIM.Provider.Voice do
 
         if context["chat_id"] == call_id and is_binary(context["message_id"]) and
              context["message_id"] != "",
-           do: context["message_id"],
-           else: nil
+           do: {context["message_id"], true},
+           else: {nil, false}
 
       id ->
-        id
+        {id, false}
     end
   end
 
   defp origin_context do
-    case SalixIM.Provider.current_tool_context()["trusted_origin"] do
+    case SalixIM.Provider.reply_origin() do
       %{"provider" => "voice", "provider_context" => context} when is_map(context) -> context
       _ -> %{}
     end

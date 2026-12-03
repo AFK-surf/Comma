@@ -57,6 +57,8 @@ describe("Electron onboarding window surface isolation", () => {
       ipcMain: {
         handle: (channel, handler) => handlers.set(channel, handler as Handler),
         removeHandler: (channel) => handlers.delete(channel),
+        on: (channel, listener) => handlers.set(channel, listener as Handler),
+        removeAllListeners: (channel) => handlers.delete(channel),
       },
       onboardingWindow,
       openExternalUrl,
@@ -190,7 +192,12 @@ function createTestContext(overrides: Partial<ElectronMainRuntimeDeps> = {}) {
     authApiBaseUrl: "https://salix.test",
     devServerUrl: undefined,
     getOperatingSystem: () => "macos",
-    ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
+    ipcMain: {
+      handle: vi.fn(),
+      removeHandler: vi.fn(),
+      on: vi.fn(),
+      removeAllListeners: vi.fn(),
+    },
     isDevelopment: false,
     localFileIndexRoot: join(root, "local-file-index"),
     notch: {

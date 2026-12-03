@@ -144,6 +144,22 @@ defmodule BridgeForTeams.Cmft.Subscriptions do
     end
   end
 
+  @doc """
+  Enabled Profiles per sandbox that are not rate limited at `now_ms`:
+  `{:ok, counts}`, or `{:error, reason}` when the Profile store cannot be
+  read (never mistaken for no Profile).
+  """
+  def usable_account_counts_by_sandbox([], _now_ms), do: {:ok, %{}}
+
+  def usable_account_counts_by_sandbox(sandbox_ids, now_ms)
+      when is_list(sandbox_ids) and is_integer(now_ms) do
+    case rpc(:usable_account_counts_by_sandbox, [sandbox_ids, now_ms]) do
+      {:ok, map} when is_map(map) -> {:ok, map}
+      {:error, _} = error -> error
+      _ -> {:error, :profiles_unavailable}
+    end
+  end
+
   # ── Monoid v3 `managed_profiles` wire protocol ─────────────────────────
 
   def managed_profiles_frame(station_id) when is_binary(station_id) do

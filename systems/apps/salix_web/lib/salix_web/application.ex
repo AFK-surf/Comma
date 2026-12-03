@@ -83,16 +83,14 @@ defmodule SalixWeb.Application do
       {SystemsRuntime.TaskSupervisor,
        name: SalixWeb.CloudVM.ImageArchiveSupervisor, max_children: 4},
       {SystemsRuntime.TaskSupervisor, name: SalixWeb.SiteOgImage.Supervisor, max_children: 8},
+      {SystemsRuntime.TaskSupervisor, name: Salix.Drive.Files.StreamSupervisor},
       background(SalixWeb.CloudVM.ArchiveGC, :cloud_vm_archive_gc),
       # What this node recently made true in L4ES workspaces.
       background(SalixWeb.L4ESRecent, :l4es_recent),
       # Coding Tasks' sandboxes: a bounded check of the due ones on a timer.
       background(SalixWeb.CodingSandboxes, :coding_sandboxes),
       Salix.Control.PluginCatalogCache,
-      # One supervised Redis connection for the global SiteLLM sliding window.
-      {SalixWeb.SiteAPI.RateLimit,
-       url: SystemsRuntime.fetch_env!(:salix_web, :site_rate_limit_redis_url)},
-      # And one for the Router post_message API's per-key / per-group windows.
+      # One supervised Redis connection for the Router post_message API's per-key / per-group windows.
       {Salix.App.RouterInbox.RateLimit,
        url: SystemsRuntime.fetch_env!(:salix_web, :site_rate_limit_redis_url)},
       # Site-API node-local _api.json config cache.

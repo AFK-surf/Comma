@@ -1455,8 +1455,47 @@ async function createElectronMainContext() {
       powerMonitor.on("resume", listener);
       return () => powerMonitor.removeListener("resume", listener);
     },
-    // Updates preserve data silently; destructive maintenance actions are confirmed in-app via React Dialog.
-    confirmHostMaintenance: async () => true,
+    confirmHostMaintenance: async (input) => {
+      const reset = input.dataPolicy === "reset";
+      if (!input.force && !reset && input.action !== "uninstall") return true;
+      const locale = { locale: electronMainLocale };
+      const confirmation = input.force
+        ? {
+            message: messages.compute_maintenance_confirm_force_title,
+            detail: messages.compute_maintenance_confirm_force_detail,
+            action: messages.compute_maintenance_force_action,
+          }
+        : input.action === "uninstall"
+          ? reset
+            ? {
+                message: messages.compute_maintenance_confirm_uninstall_reset_title,
+                detail: messages.compute_maintenance_confirm_uninstall_reset_detail,
+                action: messages.compute_maintenance_confirm_uninstall_reset_action,
+              }
+            : {
+                message: messages.compute_sandbox_uninstall_title,
+                detail: messages.compute_maintenance_confirm_uninstall_detail,
+                action: messages.compute_sandbox_uninstall_confirm_action,
+              }
+          : {
+              message: messages.compute_maintenance_confirm_reset_title,
+              detail: messages.compute_maintenance_confirm_reset_detail,
+              action: messages.compute_maintenance_confirm_reset_action,
+            };
+      const result = await dialog.showMessageBox({
+        type: "warning",
+        message: confirmation.message({}, locale),
+        detail: confirmation.detail({}, locale),
+        buttons: [
+          messages.settings_profile_cancel({}, locale),
+          confirmation.action({}, locale),
+        ],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      return result.response === 1;
+    },
     confirmLocalDisposal: async (preview) => {
       const result = await dialog.showMessageBox({
         type: "warning",

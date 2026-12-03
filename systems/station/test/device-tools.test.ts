@@ -10,8 +10,9 @@ import { test } from "node:test";
 import { Effect } from "effect";
 import { type Access, DeviceTools, OPS, READ_OPS, type Sessions, accessOf, permitted } from "../src/device/tools.ts";
 import { checkConfig } from "../src/accounts/check.ts";
+import { machineLoginFiles } from "../src/agents/machine-logins.ts";
 import { ConfigFile } from "../src/ops/config.ts";
-import { WINDOWS } from "../src/platform/index.ts";
+import { platform, WINDOWS } from "../src/platform/index.ts";
 
 const run = (tools: DeviceTools, op: string, args: Record<string, unknown> = {}, access: Access = "full") =>
   Effect.runPromise(Effect.result(tools.run(op, args, { user_email: "a@x" }, access))).then((r) =>
@@ -271,8 +272,35 @@ test("the station's data and the machine's logins are refused at every level, al
   mkdirSync(join(home, ".codex"));
   writeFileSync(join(home, ".codex", "auth.json"), "{}");
   writeFileSync(join(home, ".codex", "config.toml"), "");
+  mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+  writeFileSync(join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "{}");
+  mkdirSync(join(home, ".grok"), { recursive: true });
+  writeFileSync(join(home, ".grok", "auth.json"), "{}");
+  mkdirSync(join(home, ".local", "share", "devin"), { recursive: true });
+  writeFileSync(join(home, ".local", "share", "devin", "credentials.toml"), 'windsurf_api_key = "k"');
+  mkdirSync(join(home, ".hermes"), { recursive: true });
+  writeFileSync(join(home, ".hermes", "auth.json"), "{}");
+  writeFileSync(join(home, ".hermes", ".env"), "OPENAI_API_KEY=k\n");
+  mkdirSync(join(home, ".local", "share", "kiro-cli"), { recursive: true });
+  writeFileSync(join(home, ".local", "share", "kiro-cli", "data.sqlite3"), "db");
+  mkdirSync(join(home, "Library", "Application Support", "kiro-cli"), { recursive: true });
+  writeFileSync(join(home, "Library", "Application Support", "kiro-cli", "data.sqlite3"), "db");
+  mkdirSync(join(home, ".dsh"), { recursive: true });
+  writeFileSync(join(home, ".dsh", "auth.json"), "{}");
+  mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+  writeFileSync(join(home, ".pi", "agent", "auth.json"), "{}");
+  writeFileSync(join(home, ".pi", "agent", "models.json"), "{}");
+  mkdirSync(join(home, ".cursor"), { recursive: true });
+  writeFileSync(join(home, ".cursor", "auth.json"), "{}");
+  mkdirSync(join(home, ".config", "cursor"), { recursive: true });
+  writeFileSync(join(home, ".config", "cursor", "auth.json"), "{}");
+  mkdirSync(join(home, ".copilot"), { recursive: true });
+  writeFileSync(join(home, ".copilot", "github-token"), "gho_secret");
+  mkdirSync(join(home, ".config", "github-copilot"), { recursive: true });
+  writeFileSync(join(home, ".config", "github-copilot", "apps.json"), "{}");
   symlinkSync(data, join(home, "innocent"));
-  const t = new DeviceTools({ home, env: { PATH: process.env.PATH, HOME: home }, protect: () => [data, join(home, ".codex", "auth.json")] });
+  // What the station protects (mesh.ts): its data and the machine's runtime logins.
+  const t = new DeviceTools({ home, env: { PATH: process.env.PATH, HOME: home }, protect: () => [data, ...machineLoginFiles({ HOME: home })] });
   const refused = async (op: string, args: Record<string, unknown>, access: Access) => {
     const r = await run(t, op, args, access);
     assert.equal(!r.ok && r.code, "forbidden", `${op} ${JSON.stringify(args)} under ${access}`);
@@ -284,6 +312,19 @@ test("the station's data and the machine's logins are refused at every level, al
     await refused("fs.list", { path: ".comma-station" }, access);
     await refused("fs.stat", { path: "innocent" }, access);
     await refused("fs.read", { path: ".codex/auth.json" }, access);
+    await refused("fs.read", { path: ".gemini/antigravity-cli/antigravity-oauth-token" }, access);
+    await refused("fs.read", { path: ".grok/auth.json" }, access);
+    await refused("fs.read", { path: ".local/share/devin/credentials.toml" }, access);
+    await refused("fs.read", { path: ".hermes/auth.json" }, access);
+    await refused("fs.read", { path: ".hermes/.env" }, access);
+    await refused("fs.read", { path: platform.os === "macos" ? "Library/Application Support/kiro-cli/data.sqlite3" : ".local/share/kiro-cli/data.sqlite3" }, access);
+    await refused("fs.read", { path: ".dsh/auth.json" }, access);
+    await refused("fs.read", { path: ".pi/agent/auth.json" }, access);
+    await refused("fs.read", { path: ".pi/agent/models.json" }, access);
+    await refused("fs.read", { path: ".cursor/auth.json" }, access);
+    await refused("fs.read", { path: ".config/cursor/auth.json" }, access);
+    await refused("fs.read", { path: ".copilot/github-token" }, access);
+    await refused("fs.read", { path: ".config/github-copilot/apps.json" }, access);
   }
   // Spelled in another case, as a case-insensitive file system (macOS's) takes it.
   if (existsSync(join(home, ".COMMA-STATION"))) {

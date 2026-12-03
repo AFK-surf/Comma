@@ -299,12 +299,48 @@ defmodule BridgeForTeamsWeb.Dashboard.OrgTopupTest do
     assert [{"cus_org_topup", %{invoice_settings: %{default_payment_method: "pm_org"}}}] =
              StripeSandbox.calls(:customer_update)
 
-    assert {:ok, %{enabled: true}} = OrgTopup.update_auto_topup(org, settings(), user)
+    put_balance(org, 2_000_000)
+
+    assert {:ok, %{enabled: true, triggered_topup: nil}} =
+             OrgTopup.update_auto_topup(org, settings(), user)
+
+    assert [] == StripeSandbox.calls(:payment)
 
     assert [%{actor_user_id: actor}] =
              Observability.list_audit_logs(org.id, action: "billing_auto_topup.updated")
 
     assert actor == user.id
+  end
+
+  test "saving enabled settings below the threshold charges the saved card once",
+       %{conn: conn, org: org, user: user} do
+    assert {:ok, _} = OrgTopup.create_setup_intent(org)
+    assert {:ok, _} = deliver(setup_event(org))
+    put_balance(org, 0)
+
+    StripeSandbox.set(:pay, fn params ->
+      assert params.amount == 500 and params.off_session and params.confirm
+      # A second save while the charge is in flight starts no other charge.
+      other = Task.async(fn -> OrgTopup.update_auto_topup(org, settings(), user) end)
+      assert {:ok, %{enabled: true, triggered_topup: nil}} = Task.await(other, :infinity)
+      StripeSandbox.set({:intent, "pi_settings"}, paid_intent("pi_settings", 500))
+      {:ok, %{"id" => "pi_settings", "status" => "succeeded"}}
+    end)
+
+    assert %{
+             "data" => %{
+               "enabled" => true,
+               "triggered_topup" => %{"status" => "succeeded", "amount_credits" => 5_000_000}
+             }
+           } = conn |> patch(billing_path(org, "auto-topup"), settings()) |> json_response(200)
+
+    assert [{_, "teams:auto-topup:settings:" <> _}] = StripeSandbox.calls(:payment)
+    assert [[5_000_000, nil, "active"]] = grant_rows(org, "pi_settings")
+
+    # The balance is now above the threshold: a later save starts no job.
+    assert {:ok, %{triggered_topup: nil}} = OrgTopup.update_auto_topup(org, settings(), user)
+    assert length(StripeSandbox.calls(:payment)) == 1
+    assert [%{status: "succeeded"}] = OrgAutoTopupWorker.recent(org.id)
   end
 
   test "a removed portal default cannot charge the former card", %{org: org, user: user} do
@@ -379,21 +415,17 @@ defmodule BridgeForTeamsWeb.Dashboard.OrgTopupTest do
     assert [%{status: "skipped", failure_code: "balance_above_threshold"}] =
              OrgAutoTopupWorker.recent(org.id)
 
-    {:ok, _} = OrgTopup.update_auto_topup(org, %{"threshold_credits" => 3_000_000}, user)
-
     StripeSandbox.set(:pay, fn _ ->
       StripeSandbox.set({:intent, "pi_cap"}, paid_intent("pi_cap", 500))
       {:ok, %{"id" => "pi_cap", "status" => "succeeded"}}
     end)
 
-    assert :ok = OrgAutoTopupWorker.run(org.id, "use-cap")
-    assert {:ok, _} = OrgTopup.update_auto_topup(org, %{"threshold_credits" => 8_000_000}, user)
-    assert :ok = OrgAutoTopupWorker.run(org.id, "blocked-by-cap")
+    # Raising the threshold above the live balance charges at once.
+    assert {:ok, %{triggered_topup: %{status: "succeeded"}}} =
+             OrgTopup.update_auto_topup(org, %{"threshold_credits" => 3_000_000}, user)
 
-    assert Enum.any?(
-             OrgAutoTopupWorker.recent(org.id),
-             &(&1.failure_code == "monthly_cap_reached")
-           )
+    assert {:ok, %{triggered_topup: %{status: "skipped", failure_code: "monthly_cap_reached"}}} =
+             OrgTopup.update_auto_topup(org, %{"threshold_credits" => 8_000_000}, user)
 
     assert length(StripeSandbox.calls(:payment)) == 1
   end
@@ -421,7 +453,13 @@ defmodule BridgeForTeamsWeb.Dashboard.OrgTopupTest do
               }
             }} = OrgTopup.get_billing_overview(org)
 
-    assert {:ok, %{enabled: true, paused_reason: nil}} =
+    StripeSandbox.set(:pay, fn _ ->
+      StripeSandbox.set({:intent, "pi_resumed"}, paid_intent("pi_resumed", 500))
+      {:ok, %{"id" => "pi_resumed", "status" => "succeeded"}}
+    end)
+
+    # Resuming below the threshold charges the card at once.
+    assert {:ok, %{enabled: true, paused_reason: nil, triggered_topup: %{status: "succeeded"}}} =
              OrgTopup.update_auto_topup(org, %{"enabled" => true}, user)
   end
 
@@ -624,7 +662,12 @@ defmodule BridgeForTeamsWeb.Dashboard.OrgTopupTest do
   defp enable(org, user) do
     assert {:ok, _} = OrgTopup.create_setup_intent(org)
     assert {:ok, _} = deliver(setup_event(org))
-    assert {:ok, %{enabled: true}} = OrgTopup.update_auto_topup(org, settings(), user)
+    # Start above the threshold so saving does not charge; each test drops the balance.
+    put_balance(org, 2_000_000)
+
+    assert {:ok, %{enabled: true, triggered_topup: nil}} =
+             OrgTopup.update_auto_topup(org, settings(), user)
+
     put_balance(org, 0)
   end
 

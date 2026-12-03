@@ -114,6 +114,22 @@ defmodule Comma.Ports.CftBridge.Erpc do
     do: rpc(:get_team_admin_icon, [principal, org_ref, opts])
 
   @impl true
+  def get_team_swarm_usage(principal, org_ref, params, opts),
+    do: rpc(:get_team_swarm_usage, [principal, org_ref, params, opts])
+
+  @impl true
+  def get_team_swarm_models(principal, org_ref, swarm_id, opts),
+    do: rpc(:get_team_swarm_models, [principal, org_ref, swarm_id, opts])
+
+  @impl true
+  def set_team_swarm_task_model(principal, org_ref, params, opts),
+    do: rpc(:set_team_swarm_task_model, [principal, org_ref, params, opts])
+
+  @impl true
+  def set_team_swarm_agent_model(principal, org_ref, params, opts),
+    do: rpc(:set_team_swarm_agent_model, [principal, org_ref, params, opts])
+
+  @impl true
   def leave_org(principal, org_ref, opts),
     do: rpc(:leave_org, [principal, org_ref, opts])
 
@@ -169,6 +185,10 @@ defmodule Comma.Ports.CftBridge.Erpc do
   @impl true
   def verify_personal_recipient(params),
     do: rpc(@personal_mod, :verify_personal_recipient, [params])
+
+  @impl true
+  def list_org_personal_link_members(org_id, cursor),
+    do: rpc(@personal_mod, :list_org_personal_link_members, [org_id, cursor])
 
   @impl true
   def personal_project_role(org_id, project_id, bft_user_id),

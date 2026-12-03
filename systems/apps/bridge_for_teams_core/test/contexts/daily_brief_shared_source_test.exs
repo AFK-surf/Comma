@@ -403,7 +403,7 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
       assert picked(result, ctx.alice) == [{"10.0", [:jev_recall], :p1}]
     end
 
-    test "skips other-user mentions from Jev recall and scopes Jev recall by member role and exclusions",
+    test "skips other-user mentions from Jev recall and enforces exact atomic exclusions without dropping broad updates",
          ctx do
       SystemsRuntime.put_env(
         :bridge_for_teams_core,
@@ -442,7 +442,7 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
           {:ok,
            %{
              messages: [
-               msg("C_FIN", "20.0", "UCAROL1", "AWS November invoice is due today for finance"),
+               msg("C_FIN", "20.0", "UCAROL1", "AWS billing invoice for November is due today"),
                msg("C_FIN", "20.5", "UCAROL1", "<@UDAVE1> please approve this wire transfer")
              ],
              next_cursor: nil,
@@ -463,7 +463,7 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
           {:ok,
            %{
              messages: [
-               msg("C_ALL", "22.0", "UCAROL1", "<!channel> Company-wide release freeze at 18:00")
+               msg("C_ALL", "22.0", "UCAROL1", "Company-wide release freeze at 18:00")
              ],
              next_cursor: nil,
              has_more?: false
@@ -480,7 +480,7 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
       # Message 20.5 explicitly mentions <@UDAVE1> so it is never sent to Jev recall.
       assert Enum.map(sent_messages, & &1.ts) == ["20.0", "21.0", "22.0"]
 
-      # Finance AWS invoice is blocked; domain-matching iOS outage and <!channel> broadcast pass.
+      # Excluded AWS billing update is blocked; iOS outage and team-wide release freeze pass.
       assert picked(result, alice) == [
                {"21.0", [:jev_recall], :p1},
                {"22.0", [:jev_recall], :p1}
@@ -611,43 +611,34 @@ defmodule BridgeForTeams.DailyBriefSharedSourceTest do
       assert Classifier.tier(Classifier.reasons(dropped, member)) == nil
     end
 
-    test "strips natural Chinese duty and exclusion affixes for Jev recall scoping" do
+    test "enforces atomic exclusion terms without stopword/stemmer false positives on generic roles or English negation" do
       member =
         Classifier.member(
           "ou_chenmin",
           [
             %{term: "陈敏", kind: "name"},
-            %{term: "负责支付结算和对账服务", kind: "duty"},
-            %{term: "不负责财务报销和发薪审批", kind: "exclusion"}
+            %{term: "服务端研发", kind: "role"},
+            %{term: "财务报销", kind: "exclusion"},
+            %{term: "not responsible for finance", kind: "exclusion"}
           ],
           []
         )
 
-      pay_outage =
-        msg("oc_ops", "om_1", "ou_other", "线上支付结算超时告警持续 10 分钟，请尽快排查")
+      release_freeze =
+        msg("oc_ops", "om_1", "ou_other", "今天 18:00 全员封版，请提前合入代码")
         |> Map.put(:jev_recall_bp, 8_500)
 
-      reconcile_issue =
-        msg("oc_ops", "om_2", "ou_other", "银联通道对账差异排查今天中午前需要结论")
+      english_not =
+        msg("oc_ops", "om_2", "ou_other", "Staging deploy is not blocked anymore")
         |> Map.put(:jev_recall_bp, 8_500)
 
       finance_excl =
         msg("oc_fin", "om_3", "ou_other", "12 月财务报销单据今天下午 5 点截止审批")
         |> Map.put(:jev_recall_bp, 8_500)
 
-      payroll_excl =
-        msg("oc_fin", "om_4", "ou_other", "本月发薪日调整通知")
-        |> Map.put(:jev_recall_bp, 8_500)
-
-      generic_service =
-        msg("oc_ops", "om_5", "ou_other", "线上服务配置更新完成")
-        |> Map.put(:jev_recall_bp, 8_500)
-
-      assert Classifier.reasons(pay_outage, member) == [:jev_recall]
-      assert Classifier.reasons(reconcile_issue, member) == [:jev_recall]
+      assert Classifier.reasons(release_freeze, member) == [:jev_recall]
+      assert Classifier.reasons(english_not, member) == [:jev_recall]
       assert Classifier.reasons(finance_excl, member) == []
-      assert Classifier.reasons(payroll_excl, member) == []
-      assert Classifier.reasons(generic_service, member) == []
     end
   end
 

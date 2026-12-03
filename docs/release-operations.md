@@ -100,7 +100,7 @@ Provider work stays outside the manifest.
 
 Every PostgreSQL or ClickHouse migration enters the manifest in the same change.
 Choose `expand`, `contract`, `exclusive`, or `local_seed`.
-Declare owner, exact source, version and checksum, compatibility, idempotency, transactionality, timeout and lock budgets, destructiveness, backup need, rollback, postconditions, and repair.
+Declare owner, exact source, version and checksum, compatibility, idempotency, transactionality, Postgres per-statement timeout (exceeding it fails the step), lock budget, destructiveness, backup need, rollback, postconditions, and repair.
 Nontransactional steps need idempotent repair and explicit schema postconditions.
 `destructive` records data removal. `backupRequired` records whether the owner requires preservation of durable facts.
 Durable facts require backups. Owner-approved disposable projections do not.

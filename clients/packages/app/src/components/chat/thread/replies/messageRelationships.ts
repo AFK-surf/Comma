@@ -1,4 +1,4 @@
-import type { ChatMessage } from "@comma/chat-contract";
+import type { ChatMessage, ChatReplyPreview } from "@comma/chat-contract";
 
 export type MessageGroupPosition = {
   first: boolean;
@@ -29,6 +29,7 @@ export type RowRelationshipProps = {
   bubbleTail: boolean;
   groupFirst?: boolean | undefined;
   groupLast?: boolean | undefined;
+  replyPreview?: ChatReplyPreview | undefined;
   replyPreviewTarget?: ChatMessage | undefined;
   replyPreviewTargetId?: string | undefined;
 };
@@ -146,22 +147,20 @@ export function messageRelationships(
     }
     const targetIndex = anchor === undefined ? undefined : indexes.get(anchor);
     const firstIndex = indexes.get(first.messageId)!;
-    // Beside a Router that hides its identity (Home chat), reply lines between
-    // assistant rows run vertically at the bubbles' left text inset rather than
-    // in an avatar gutter. Any intervening non-user message occupies that left
-    // column, so drawing a bubble-to-bubble line would cut behind an unrelated
-    // bubble; fall back to a quoted preview instead.
+    // Beside a Router that hides its identity (Home chat), reply lines run
+    // vertically at the bubbles' left text inset rather than in an avatar
+    // gutter. Any intervening non-user message occupies that left column, so
+    // drawing a reply line past it — whether targeting an assistant row or a
+    // user bubble — would cut behind an unrelated bubble or card; fall back
+    // to a quoted preview instead.
     const placedBy =
       first.role === "user"
         ? targetIndex === undefined
           ? undefined
           : messages[targetIndex]
         : first;
-    const targetMessage = targetIndex === undefined ? undefined : messages[targetIndex];
     const obstructedByLeftBubble =
       targetIndex !== undefined &&
-      targetMessage !== undefined &&
-      targetMessage.role !== "user" &&
       placedBy !== undefined &&
       placedBy.role !== "user" &&
       hidesRouterIdentity(placedBy.actorRole, defaultActorRole) &&
@@ -175,12 +174,18 @@ export function messageRelationships(
         : "line";
     // A member's reply has no preview slot: it connects only when the line is clear.
     if (first.role === "user" && presentation === "preview") continue;
+    const isQuestionAnswer =
+      first.role === "user" &&
+      Boolean(first.parts?.some((part) => part.kind === "question-answer"));
     if (first.role === "user" && anchor)
       memberReplies.set(last.messageId, {
         messageId: first.messageId,
         target: anchor,
         occupied: occupiedThrough,
       });
+    // Option-card answers show a card citation pill above their bubble instead of
+    // a cross-column connector line.
+    if (isQuestionAnswer) continue;
     occupiedThrough = indexes.get(last.messageId)!;
     replies.set(first.messageId, {
       messageId: first.messageId,

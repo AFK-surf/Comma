@@ -128,6 +128,60 @@ defmodule SalixAnalytics.FeishuMirrorClickHouseTest do
              )
   end
 
+  test "the CXO search reads many apps in one query, group chats only, each from its floor",
+       %{database: database} do
+    migrate!(database)
+
+    app_b = &Map.put(&1, "app_id", "cli_app_b")
+
+    assert :ok =
+             FeishuMirror.record_batch([
+               # A group chat both apps are in: the old message is under app
+               # A's floor, the bot's send carries no chat type.
+               row("om_old", 1_000, "needle old"),
+               row("om_new", 3_000, "needle new") |> Map.put("chat_type", ""),
+               row("om_new", 3_000, "needle new") |> app_b.(),
+               # A private chat: its typed row and the bot's untyped reply.
+               row("om_dm", 3_000, "needle dm")
+               |> Map.merge(%{"chat_id" => "oc_dm", "chat_type" => "p2p"}),
+               row("om_dm_reply", 3_100, "needle dm reply")
+               |> Map.merge(%{"chat_id" => "oc_dm", "chat_type" => ""}),
+               # A chat with no typed row (history only), another app, another tenant.
+               row("om_hist", 3_000, "needle history")
+               |> Map.merge(%{"chat_id" => "oc_hist", "chat_type" => ""}),
+               row("om_c", 3_000, "needle app c") |> Map.put("app_id", "cli_app_c"),
+               row("om_t", 3_000, "needle tenant") |> Map.put("tenant_id", "tenant-b")
+             ])
+
+    scope = %{"tenant_id" => "tenant-a", "apps" => %{"cli_app_a" => 2_000_000, "cli_app_b" => 0}}
+
+    assert {:ok, %{messages: rows}} = Reader.search_group_chats(scope, patterns: ["%needle%"])
+
+    assert rows |> Enum.map(&{&1["app_id"], &1["message_id"]}) |> Enum.sort() ==
+             [{"cli_app_a", "om_new"}, {"cli_app_b", "om_new"}]
+
+    # A chat read never reaches a private chat or a row under the floor.
+    assert {:ok, %{messages: []}} = Reader.search_group_chats(scope, chat_id: "oc_dm")
+
+    assert {:ok, %{messages: [%{"message_id" => "om_new"}]}} =
+             Reader.search_group_chats(%{scope | "apps" => %{"cli_app_a" => 2_000_000}},
+               chat_id: "oc_chat"
+             )
+
+    # One app with no floor, as the plain cross-Swarm search reads it: the
+    # private chat's untyped bot reply and the history-only chat stay out.
+    assert {:ok, %{messages: one_app}} =
+             Reader.search_group_chats(
+               %{"tenant_id" => "tenant-a", "apps" => %{"cli_app_a" => 0}},
+               patterns: ["%needle%"]
+             )
+
+    assert one_app |> Enum.map(& &1["message_id"]) |> Enum.sort() == ["om_new", "om_old"]
+
+    assert {:error, :invalid_feishu_mirror_scope} =
+             Reader.search_group_chats(%{scope | "apps" => %{}}, chat_id: "oc_chat")
+  end
+
   defp row(message_id, create_ms, text) do
     %{
       "tenant_id" => "tenant-a",

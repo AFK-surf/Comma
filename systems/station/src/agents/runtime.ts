@@ -1,8 +1,88 @@
-// The seam between the station and a coding-agent runtime (Claude Code, Codex), as the Rust station's runtime/mod.rs has it:
+// The seam between the station and a coding-agent runtime (Claude Code, Codex, Antigravity CLI), as the Rust station's runtime/mod.rs has it:
 // everything above is runtime-agnostic. A driver opens sessions; what a session's runtime does comes back as events,
 // in order, to the one listener it was opened with. Processes run under runners (./runner.ts): a station that starts
 // again takes its sessions up from the runners (`adopt`), from what the previous one left (`snapshot`) or, after a
 // crash, from what the runner kept unread.
+
+/// The coding-agent runtimes a station drives: Claude Code, Codex, ACP runtimes (Antigravity CLI, Grok Build, Devin,
+/// Hermes Agent, Kiro), and bridge/RPC runtimes (DeepSeek Harness, Pi, Cursor, GitHub Copilot).
+export type RuntimeKind = "claude" | "codex" | "agy" | "grok" | "devin" | "hermes" | "kiro" | "dsh" | "pi" | "cursor" | "copilot";
+
+export const RUNTIME_KINDS: readonly RuntimeKind[] = ["claude", "codex", "agy", "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot"];
+
+export const isRuntimeKind = (v: unknown): v is RuntimeKind => typeof v === "string" && (RUNTIME_KINDS as readonly string[]).includes(v);
+
+/// Runtimes that run only on a person's computer (not on Cloud VM/sandbox or shared API-provider profiles).
+export const isLocalOnlyRuntime = (r: unknown): r is Exclude<RuntimeKind, "claude" | "codex"> =>
+  isRuntimeKind(r) && r !== "claude" && r !== "codex";
+
+/// The CLI binary name on PATH for a runtime.
+export const runtimeCommand = (r: RuntimeKind): string => {
+  switch (r) {
+    case "kiro":
+      return "kiro-cli";
+    case "cursor":
+      return "cursor-agent";
+    default:
+      return r;
+  }
+};
+
+/// Terminal sign-in command shown for runtimes that sign in via their own CLI rather than a station-driven flow.
+export const runtimeLoginHint = (r: RuntimeKind): string => {
+  switch (r) {
+    case "agy":
+      return "agy";
+    case "grok":
+      return "grok login";
+    case "devin":
+      return "devin auth login";
+    case "hermes":
+      return "hermes login";
+    case "kiro":
+      return "kiro-cli login";
+    case "dsh":
+      return "dsh";
+    case "pi":
+      return "pi";
+    case "cursor":
+      return "cursor-agent login";
+    case "copilot":
+      return "gh auth login";
+    case "claude":
+      return "claude auth login";
+    case "codex":
+      return "codex login";
+  }
+};
+
+/// How people call a runtime.
+export const runtimeLabel = (r: RuntimeKind): string => {
+  switch (r) {
+    case "claude":
+      return "Claude Code";
+    case "codex":
+      return "Codex";
+    case "agy":
+      return "Antigravity CLI";
+    case "grok":
+      return "Grok Build";
+    case "devin":
+      return "Devin";
+    case "hermes":
+      return "Hermes Agent";
+    case "kiro":
+      return "Kiro";
+    case "dsh":
+      return "DeepSeek Harness";
+    case "pi":
+      return "Pi";
+    case "cursor":
+      return "Cursor";
+    case "copilot":
+      return "GitHub Copilot";
+  }
+};
 
 export type FailureReason = "auth" | "rate_limit" | "model" | "exited" | "other";
 
@@ -26,7 +106,7 @@ export type RuntimeEvent =
 
 export type Profile = {
   id: string;
-  runtime: "claude" | "codex";
+  runtime: RuntimeKind;
   /// The profile's home (CLAUDE_CONFIG_DIR / CODEX_HOME).
   home: string;
   /// Whatever else the profile's config says (env, access kind, machine…): read by the drivers as runtime/*.rs do.
@@ -74,7 +154,7 @@ export interface AgentSession {
 }
 
 export interface AgentDriver {
-  runtime(): "claude" | "codex";
+  runtime(): RuntimeKind;
   open(options: OpenOptions, events: (event: RuntimeEvent) => void): Promise<AgentSession>;
   /// Takes up a session whose process a runner kept: `snapshot` as the previous station left it, or null after a crash
   /// (then what the runner kept unread says where the turn is). What it does comes to `events` from now on.

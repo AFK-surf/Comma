@@ -32,6 +32,11 @@ defmodule CommaWeb.Coding.EndpointsTest do
     def branches("ghu_x", _owner, _name, _page), do: {:error, :not_found}
   end
 
+  defmodule L4ESSigner do
+    @moduledoc false
+    def sign(_claims), do: {:ok, "test-l4es-assertion"}
+  end
+
   setup do
     owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
     SystemsRuntime.put_env(:salix_web, :coding_github, GitHub)
@@ -56,7 +61,8 @@ defmodule CommaWeb.Coding.EndpointsTest do
     %{
       base: "http://127.0.0.1:#{port}/v1/comma/workspaces/#{workspace.id}/coding",
       owner: owner_session,
-      viewer: viewer_session
+      viewer: viewer_session,
+      workspace: workspace
     }
   end
 
@@ -124,6 +130,189 @@ defmodule CommaWeb.Coding.EndpointsTest do
 
     assert %{status: 403} =
              post(ctx.base <> "/sessions/cnv_missing/pull-request", ctx.viewer, %{})
+  end
+
+  test "a writable peer cannot open the terminal of another member's shared sandbox", ctx do
+    alias SalixStore.CodingSandboxes
+
+    {peer, peer_session} = user!()
+    member!(ctx.workspace, peer, "member")
+    {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Coding terminal"})
+
+    {:ok, group} =
+      Salix.Control.Groups.create(%{"name" => "Coding terminal"}, tenant["tenant_id"])
+
+    workspace =
+      ctx.workspace
+      |> Ecto.Changeset.change(
+        salix_tenant_id: tenant["tenant_id"],
+        salix_group_id: group["group_id"]
+      )
+      |> Repo.update!()
+
+    task = Ids.new_conversation_id()
+
+    {:ok, workload} =
+      CodingSandboxes.create(%{
+        tenant_id: workspace.salix_tenant_id,
+        group_id: workspace.salix_group_id,
+        conversation_id: task,
+        workspace: "comma:" <> workspace.salix_group_id,
+        member_user_id: workspace.owner_user_id
+      })
+
+    {:ok, seed} =
+      SalixIM.ConversationSeedInput.prepare(workspace.salix_group_id, task, %{
+        "messages" => [],
+        "conversation" => %{
+          "kind" => "agent_task",
+          "runs_on" => %{"kind" => "sandbox", "device_id" => workload.spec["device_id"]},
+          "owner_user_id" => workspace.owner_user_id,
+          "participants" => []
+        }
+      })
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.seed_group_conversation_transcript(
+               workspace.salix_group_id,
+               task,
+               seed
+             )
+
+    assert {:ok, _} =
+             CodingSandboxes.update(workload.id, fn w ->
+               {:ok,
+                Map.merge(w.spec, %{
+                  "state" => "ready",
+                  "sandbox" => "shared-machine",
+                  "next_check_at" => nil
+                })}
+             end)
+
+    Req.Test.stub(__MODULE__, &Req.Test.json(&1, %{"members" => []}))
+    Req.Test.set_req_test_to_shared()
+
+    config = [
+      l4es: [url: "https://l4es.example.test", req_options: [plug: {Req.Test, __MODULE__}]],
+      l4es_assertion_signer: L4ESSigner
+    ]
+
+    for {key, value} <- config do
+      previous = SystemsRuntime.get_env(:salix_web, key)
+      SystemsRuntime.put_env(:salix_web, key, value)
+
+      on_exit(fn ->
+        if previous,
+          do: SystemsRuntime.put_env(:salix_web, key, previous),
+          else: SystemsRuntime.delete_env(:salix_web, key)
+      end)
+    end
+
+    assert %{status: 403, body: %{"error" => "forbidden"}} =
+             post(ctx.base <> "/sessions/" <> task <> "/terminal", peer_session, %{})
+
+    expected = "https://l4es.example.test/t/comma:#{workspace.salix_group_id}/shared-machine"
+
+    assert %{status: 200, body: %{"url" => ^expected}} =
+             post(ctx.base <> "/sessions/" <> task <> "/terminal", ctx.owner, %{})
+  end
+
+  test "only the owner or a manager releases a member sandbox keepalive", ctx do
+    alias SalixStore.CodingSandboxes
+
+    {peer, peer_session} = user!()
+    member!(ctx.workspace, peer, "member")
+    {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Coding keepalive"})
+
+    {:ok, group} =
+      Salix.Control.Groups.create(%{"name" => "Coding keepalive"}, tenant["tenant_id"])
+
+    workspace =
+      ctx.workspace
+      |> Ecto.Changeset.change(
+        salix_tenant_id: tenant["tenant_id"],
+        salix_group_id: group["group_id"]
+      )
+      |> Repo.update!()
+
+    task = Ids.new_conversation_id()
+
+    {:ok, workload} =
+      CodingSandboxes.create(%{
+        tenant_id: workspace.salix_tenant_id,
+        group_id: workspace.salix_group_id,
+        conversation_id: task,
+        workspace: "comma:" <> workspace.salix_group_id,
+        member_user_id: workspace.owner_user_id
+      })
+
+    {:ok, _} =
+      CodingSandboxes.update(workload.id, fn w ->
+        {:ok, Map.merge(w.spec, %{"state" => "ready", "sandbox" => "shared-machine"})}
+      end)
+
+    until = SystemsClock.system_time(:millisecond) + 86_400_000
+
+    {:ok, _} =
+      CodingSandboxes.update(CodingSandboxes.task_ref(workload), fn t ->
+        {:ok, Map.put(t.spec, "keepalive_until", until)}
+      end)
+
+    assert %{status: 200, body: %{"active" => false, "until" => nil}} =
+             get(ctx.base <> "/sandbox/keepalive", peer_session)
+
+    assert %{status: 200, body: %{"active" => true, "task_ids" => [^task], "until" => iso}} =
+             get(ctx.base <> "/sandbox/keepalive", ctx.owner)
+
+    assert {:ok, at, _} = DateTime.from_iso8601(iso)
+    assert DateTime.to_unix(at, :millisecond) == until
+
+    assert %{status: 403} =
+             post(ctx.base <> "/sandbox/keepalive/release", peer_session, %{
+               "member_user_id" => workspace.owner_user_id
+             })
+
+    assert %{status: 403} =
+             post(ctx.base <> "/sandbox/keepalive/release", ctx.viewer, %{})
+
+    assert %{status: 200, body: %{"active" => true}} =
+             get(ctx.base <> "/sandbox/keepalive", ctx.owner)
+
+    assert %{status: 200, body: %{"active" => false, "released" => 1, "task_ids" => []}} =
+             post(ctx.base <> "/sandbox/keepalive/release", ctx.owner, %{})
+
+    # A Workspace manager releases another member's leases.
+    peer_task = Ids.new_conversation_id()
+
+    {:ok, peer_workload} =
+      CodingSandboxes.create(%{
+        tenant_id: workspace.salix_tenant_id,
+        group_id: workspace.salix_group_id,
+        conversation_id: peer_task,
+        workspace: "comma:" <> workspace.salix_group_id,
+        member_user_id: peer["id"]
+      })
+
+    {:ok, _} =
+      CodingSandboxes.update(peer_workload.id, fn w ->
+        {:ok, Map.merge(w.spec, %{"state" => "ready", "sandbox" => "peer-machine"})}
+      end)
+
+    {:ok, _} =
+      CodingSandboxes.update(CodingSandboxes.task_ref(peer_workload), fn t ->
+        {:ok, Map.put(t.spec, "keepalive_until", until)}
+      end)
+
+    assert %{status: 200, body: %{"active" => true, "task_count" => 1}} =
+             get(ctx.base <> "/sandbox/keepalive", peer_session)
+
+    assert %{status: 200, body: %{"released" => 1, "active" => false}} =
+             post(ctx.base <> "/sandbox/keepalive/release", ctx.owner, %{
+               "member_user_id" => peer["id"]
+             })
+
+    assert %{status: 200, body: %{"active" => false}} =
+             get(ctx.base <> "/sandbox/keepalive", peer_session)
   end
 
   test "public_history_page strips internal session ledgers, session IDs, and agent_id" do

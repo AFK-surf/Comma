@@ -43,6 +43,7 @@ defmodule BridgeForTeams.TriageDelegationTest do
       {:bridge_for_teams_core, :salix_client, BridgeForTeams.Salix.Erpc},
       {:bridge_for_teams_core, :test_triage_delegation_pid, SystemsRuntime.Proc.self()},
       {:salix_im, :agent_delivery_mod, NoWakeDelivery},
+      {:salix_im, :triage_delegation_mod, TriageDelegation},
       {:salix_store, :s3_backend, SalixStore.S3.Fake},
       {:salix_agent, :group_context_mod, SalixAgent.TestSupport.GroupContext}
     ]
@@ -207,6 +208,7 @@ defmodule BridgeForTeams.TriageDelegationTest do
 
     assert {:ok, prepared} = TriageDelegation.prepare(claim, delegation, @request_id)
     assert prepared.worker_agent_id == task_agent_id
+    assert prepared.attrs["runs_on"] == %{"kind" => "salix"}
 
     assert get_in(prepared.attrs, ["source_refs", "triage_investigation", "worker_agent_id"]) ==
              task_agent_id
@@ -215,6 +217,183 @@ defmodule BridgeForTeams.TriageDelegationTest do
     refute worker_prompt =~ "claim-secret"
     refute worker_prompt =~ "hidden-payload-secret"
     refute worker_prompt =~ "raw-body-secret"
+  end
+
+  test "triage Task pins Salix internal runtime and built-in worker model even when Group defaults to sandbox and a catalog Task model",
+       %{project: project, router: router} do
+    SalixAgent.TestSupport.create_control_group!(project.salix_group_id, %{
+      "router_agent_id" => router.salix_agent_id,
+      "default_task_place" => %{"kind" => "sandbox"},
+      "default_task_model" => %{"kind" => "catalog", "model" => "anthropic/claude-opus-5-5"}
+    })
+
+    {:ok, %{"agent_id" => task_agent_id}} = BridgeForTeams.TriageContext.task_agent(project)
+    run_id = "triage-pin-" <> ULID.generate()
+    namespace = "triage-pin-" <> run_id
+    namespace_key = SalixStore.TriageKeys.namespace_key(namespace)
+    obligation_id = "triage-product-" <> SalixIM.Triage.CanonicalJSON.sha256(run_id)
+    request_id = "triage-delegation:#{obligation_id}:0"
+
+    base =
+      claim(project, router)
+      |> Map.merge(%{
+        namespace_key: namespace_key,
+        obligation_id: obligation_id,
+        run_id: run_id
+      })
+
+    delegation =
+      base.payload["delegations"]
+      |> hd()
+      |> Map.put("worker_ref", "comma-agent://" <> task_agent_id)
+
+    payload =
+      base.payload
+      |> Map.merge(%{
+        "schema" => "comma.triage-product-obligation.v1",
+        "obligation_id" => obligation_id,
+        "namespace" => namespace,
+        "fence_key" => "triage-pin-fence://#{run_id}",
+        "run_id" => run_id,
+        "communication" => SalixIM.Triage.WorkerSelection.pending_communication(),
+        "context_candidates" => [],
+        "delegations" => [delegation],
+        "target_cutoff" => %{"event_message_timestamps" => ["1788775201.000002"]},
+        "settled_at" => 1
+      })
+
+    claim = Map.put(base, :payload, payload)
+
+    SalixStore.Repo.query!(
+      "INSERT INTO triage_runs (record_key, namespace_key, run_id, body) VALUES ($1,$2,$3,$4)",
+      [
+        "triage-pin-run://#{run_id}",
+        namespace_key,
+        run_id,
+        %{
+          "schema" => "comma.triage-run.v1",
+          "run_id" => run_id,
+          "authoritative" => true,
+          "created_at" => 1,
+          "status" => "evaluated"
+        }
+      ]
+    )
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO triage_product_obligations (namespace_key, run_id, obligation_id, payload, state)
+      VALUES ($1,$2,$3,$4,'applied')
+      """,
+      [namespace_key, run_id, obligation_id, claim.payload]
+    )
+
+    assert {:ok, prepared} = TriageDelegation.prepare(claim, delegation, request_id)
+    assert prepared.attrs["runs_on"] == %{"kind" => "salix"}
+
+    assert {:ok,
+            %{
+              "disposition" => "created",
+              "conversation_id" => conversation_id,
+              "worker_agent_id" => ^task_agent_id
+            }} = TriageDelegation.commit(prepared)
+
+    {:ok, conv} =
+      SalixIM.Conversations.get_group_conversation_record(project.salix_group_id, conversation_id)
+
+    assert is_nil(conv["runs_on"])
+
+    {:ok, participants} =
+      SalixIM.ConversationParticipantProjection.list_bounded(
+        project.salix_group_id,
+        conversation_id
+      )
+
+    worker_participant =
+      Enum.find(participants, &(&1["agent_id"] == task_agent_id and &1["role_label"] == "worker"))
+
+    assert is_map(worker_participant)
+    assert is_nil(get_in(worker_participant, ["payload", "session_model"]))
+  end
+
+  defmodule UnavailableCmft do
+    def resolve_cmft_project(_group_id), do: {:error, :cft_unavailable}
+  end
+
+  test "a swarm whose Router runs on CMFT admits the Task agent delegation to that Router and creates no Task",
+       %{project: project, router: router} do
+    cmft!(project, nil)
+    claim = task_agent_claim(project, router)
+    delegation = hd(claim.payload["delegations"])
+
+    assert {:ok, prepared} = TriageDelegation.prepare(claim, delegation, @request_id)
+    refute Map.has_key?(prepared, :worker_agent_id)
+
+    assert TriageDelegation.commit(prepared) ==
+             {:ok, %{"disposition" => "routed", "request_id" => @request_id}}
+
+    settle_receive({:router_admission, router_id, payload, _opts})
+    assert router_id == router.salix_agent_id
+    assert payload.trusted_origin["triage_delegation"]["router_agent_id"] == router.salix_agent_id
+    assert payload.trusted_origin["provider_context"]["channel_id"] == "C_SOURCE"
+    assert_no_tasks!(project)
+  end
+
+  test "Triage speaks through the Router only while the Router runs on CMFT", %{project: project} do
+    group_id = project.salix_group_id
+    assert {:ok, :triage} = TriageDelegation.triage_voice(group_id)
+
+    project = cmft!(project, nil)
+    assert {:ok, :router} = TriageDelegation.triage_voice(group_id)
+
+    cmft!(project, "workers_only")
+    assert {:ok, :triage} = TriageDelegation.triage_voice(group_id)
+
+    SystemsRuntime.put_env(:bridge_for_teams_core, :triage_cmft_mod, UnavailableCmft)
+    on_exit(fn -> SystemsRuntime.delete_env(:bridge_for_teams_core, :triage_cmft_mod) end)
+    assert {:error, :cft_unavailable} = TriageDelegation.triage_voice(group_id)
+    assert {:error, :cft_unavailable} = TriageDelegation.triage_voice(nil)
+  end
+
+  test "a CMFT swarm whose Router stays in the cloud keeps the Task agent Task",
+       %{project: project, router: router} do
+    cmft!(project, "workers_only")
+    {:ok, %{"agent_id" => task_agent_id}} = BridgeForTeams.TriageContext.task_agent(project)
+    claim = task_agent_claim(project, router)
+
+    assert {:ok, %{worker_agent_id: ^task_agent_id}} =
+             TriageDelegation.prepare(claim, hd(claim.payload["delegations"]), @request_id)
+  end
+
+  test "an unreadable CMFT mode retries instead of creating a Task", %{
+    project: project,
+    router: router
+  } do
+    SystemsRuntime.put_env(:bridge_for_teams_core, :triage_cmft_mod, UnavailableCmft)
+    on_exit(fn -> SystemsRuntime.delete_env(:bridge_for_teams_core, :triage_cmft_mod) end)
+    claim = task_agent_claim(project, router)
+
+    assert {:error, _reason, true} =
+             TriageDelegation.prepare(claim, hd(claim.payload["delegations"]), @request_id)
+
+    refute_received {:router_admission, _, _, _}
+    assert_no_tasks!(project)
+  end
+
+  test "a Task prepared before the Router moved onto CMFT is not created", %{
+    project: project,
+    router: router
+  } do
+    claim = task_agent_claim(project, router)
+
+    assert {:ok, %{worker_agent_id: _} = prepared} =
+             TriageDelegation.prepare(claim, hd(claim.payload["delegations"]), @request_id)
+
+    cmft!(project, nil)
+
+    assert {:error, _reason, true} = TriageDelegation.commit(prepared)
+    refute_received {:router_admission, _, _, _}
+    assert_no_tasks!(project)
   end
 
   test "repeated commit retains the stable source id and persists one Router input", %{
@@ -321,6 +500,28 @@ defmodule BridgeForTeams.TriageDelegationTest do
              )
 
     refute_received {:router_admission, _, _, _}
+  end
+
+  defp cmft!(project, workspace_mode) do
+    Repo.update!(
+      Ecto.Changeset.change(project,
+        execution_mode: "cmft",
+        cmft_workspace_mode: workspace_mode,
+        cmft_workspace_device_id: if(workspace_mode, do: "device-1")
+      )
+    )
+  end
+
+  defp task_agent_claim(project, router) do
+    {:ok, %{"agent_id" => task_agent_id}} = BridgeForTeams.TriageContext.task_agent(project)
+    base = claim(project, router)
+
+    delegation =
+      base.payload["delegations"]
+      |> hd()
+      |> Map.put("worker_ref", "comma-agent://" <> task_agent_id)
+
+    put_in(base, [:payload, "delegations"], [delegation])
   end
 
   defp remove_agent_configuration_fixture!(agent_id) do

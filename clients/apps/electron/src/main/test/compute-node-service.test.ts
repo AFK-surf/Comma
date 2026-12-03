@@ -2419,6 +2419,7 @@ it("silently runs automaticUpdate once per release pair when enabled and idle, a
     continuePending: async () => false,
     state: async () => maintenanceState,
     automaticUpdate,
+    canAutoUpdate: () => true,
   } as unknown as LocalHostMaintenance;
   const hostReinstalled = vi.spyOn(ComputeNodeService.prototype, "hostReinstalled");
   const session = signedInSessionSnapshotSchema.parse({
@@ -2535,7 +2536,11 @@ it("automatically reconfigures back to ready after a reset reinstall when previo
       installation: "installed",
       updateAvailable: false,
     }),
-    maintain: async (): Promise<HostMaintenanceState> => {
+    maintain: async (
+      _input: unknown,
+      onAccepted: () => Promise<void>
+    ): Promise<HostMaintenanceState> => {
+      await onAccepted();
       present = false;
       remoteConnected = false;
       deviceId = "dev-after";

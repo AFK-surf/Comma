@@ -41,6 +41,9 @@ defmodule CommaWeb.CmftV2ParityTest do
   # A bound Monoid workspace as `SalixEnv.Registry` and `SalixEnv.Connector` see it.
   defmodule FakeWorkspace do
     def get_device(_tenant, group, device_id) do
+      if reads = SystemsRuntime.get_env(:comma_web, :cmft_v2_device_reads),
+        do: :counters.add(reads, 1, 1)
+
       case SystemsRuntime.get_env(:comma_web, :cmft_v2_fake_devices, %{}) do
         %{^device_id => device} -> {:ok, Map.put(device, "group_id", group)}
         _ -> {:error, :not_found}
@@ -69,6 +72,40 @@ defmodule CommaWeb.CmftV2ParityTest do
     end
   end
 
+  # Fails loudly if the cloud LLM loop ever runs on a CMFT-managed session.
+  defmodule NoCloudLlm do
+    @moduledoc false
+    @behaviour SalixAgent.LLM
+
+    @impl true
+    def complete(messages, tools) do
+      if pid = SystemsRuntime.get_env(:comma_web, :cmft_v2_test_pid) do
+        SystemsRuntime.Proc.send(pid, {:unexpected_cloud_llm_call, messages, tools})
+      end
+
+      {:ok, %{content: "unexpected cloud reply", tool_calls: [], stop_reason: "end_turn"}}
+    end
+  end
+
+  # An agent record store that cannot answer.
+  defmodule UnavailableAgentControl do
+    @moduledoc false
+    def get_record(_agent_id), do: {:error, :timeout}
+  end
+
+  # Group credentials as `SalixAgent.OAuthStore` hands them to `oauth.*` tools.
+  defmodule OAuthStub do
+    @moduledoc false
+    defp cfg, do: SystemsRuntime.get_env(:comma_web, :cmft_v2_oauth, %{})
+
+    def agent_oauth_context(_agent_id), do: {:ok, cfg().context}
+    def provider_app(_tenant, _provider), do: {:error, :not_configured}
+    def bindings_for_group(_group_id), do: {:ok, cfg().bindings}
+    def public_base_url, do: nil
+
+    def delete_binding(_tenant, _group_id, _binding_id), do: :ok
+  end
+
   @envs [
     {:bridge_for_teams_core, :cmft_l4es_client},
     {:bridge_for_teams_core, :cmft_device_registry},
@@ -83,8 +120,14 @@ defmodule CommaWeb.CmftV2ParityTest do
     {:comma_web, :cmft_connector},
     {:salix_agent, :event_archive_mod},
     {:comma_web, :cmft_v2_fake_devices},
+    {:comma_web, :cmft_v2_device_reads},
     {:comma_web, :cmft_v2_workspace_answer},
-    {:comma_web, :cmft_v2_test_pid}
+    {:comma_web, :cmft_v2_test_pid},
+    {:comma_web, :cmft_v2_oauth},
+    {:salix_agent, :oauth_store_mod},
+    {:salix_agent, :llm},
+    {:salix_im, :slack_req_options},
+    {:comma_web, :cmft_agent_control}
   ]
 
   setup do
@@ -212,6 +255,7 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert Enum.all?(frames, &(&1["metadata"]["cft_session_id"] == router_session))
 
     assert slack["channel"] == "slack"
+    assert slack["sender"] == "Lin"
     assert slack["metadata"]["event_kind"] == "user_message"
     assert slack["metadata"]["source_message_id"] == "slack_src_1"
     assert slack["metadata"]["reply_target"]["thread_ts"] == "1700000001.000100"
@@ -231,8 +275,14 @@ defmodule CommaWeb.CmftV2ParityTest do
              "headers" => %{"x-cmft-session-token" => router_token}
            } = slack["session_mcp"]["cft"]
 
-    assert {:ok, %{station_id: station_id, agent_id: ^router_id, role: "router"}} =
-             CmftMcpToken.verify(router_token)
+    # It signs this input's source id.
+    assert {:ok,
+            %{
+              station_id: station_id,
+              agent_id: ^router_id,
+              role: "router",
+              source_message_ids: ["slack_src_1"]
+            }} = CmftMcpToken.verify(router_token)
 
     assert station_id == station.id
 
@@ -308,7 +358,110 @@ defmodule CommaWeb.CmftV2ParityTest do
              )
   end
 
-  test "a Triage Worker's input gets the Triage prompt and tools, which a plain Worker input does not",
+  test "extracts human-readable CMFT sender from provider context, provider header, agent origin, and channel fallback",
+       %{project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "sender-extract")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+
+    header_body =
+      "<system-reminder>Internal note</system-reminder>\n\nSlack message from Bob in #eng:\nCan you review this?"
+
+    entries = [
+      {"snd_ctx_1",
+       %{
+         session_id: router_session,
+         kind: "user",
+         text: "hello from context",
+         trusted_origin: %{
+           "provider" => "slack",
+           "provider_context" => %{
+             "connect_id" => "sl_s1",
+             "channel_id" => "C_S1",
+             "thread_ts" => "1700000100.000100",
+             "sender_name" => "Alice"
+           }
+         }
+       }},
+      {"snd_hdr_1",
+       %{
+         session_id: router_session,
+         kind: "user",
+         text: header_body,
+         trusted_origin: %{
+           "provider" => "slack",
+           "provider_context" => %{
+             "connect_id" => "sl_s1",
+             "channel_id" => "C_S1",
+             "thread_ts" => "1700000101.000100"
+           }
+         }
+       }},
+      {"snd_generic_1",
+       %{
+         session_id: router_session,
+         kind: "user",
+         sender: "user",
+         text: "Slack message from a user in #eng:\nPing",
+         trusted_origin: %{
+           "provider" => "slack",
+           "provider_context" => %{
+             "connect_id" => "sl_s1",
+             "channel_id" => "C_S1",
+             "thread_ts" => "1700000102.000100"
+           }
+         }
+       }},
+      {"snd_agent_1",
+       %{
+         session_id: router_session,
+         kind: "user",
+         text: "delegated task",
+         trusted_origin: %{
+           "provider" => "internal",
+           "source_actor_type" => "agent"
+         }
+       }},
+      {"snd_cron_1",
+       %{
+         session_id: router_session,
+         kind: "cron",
+         text: ""
+       }},
+      {"snd_plain_1",
+       %{
+         session_id: router_session,
+         kind: "user",
+         text: "plain message"
+       }}
+    ]
+
+    {_sock, frames} =
+      Enum.reduce(entries, {sock, []}, fn {source, payload}, {sock, acc} ->
+        task =
+          Task.async(fn ->
+            SessionDelivery.stage(router_id, %{source_message_id: source, payload: payload},
+              cmft_check: true,
+              online_station_ids: [station.id]
+            )
+          end)
+
+        {sock, frame} = accept_inbound_frame!(sock)
+        assert {:ok, :committed, []} = Task.await(task, :infinity)
+        {sock, acc ++ [frame]}
+      end)
+
+    [ctx_frame, hdr_frame, generic_frame, agent_frame, cron_frame, plain_frame] = frames
+    assert ctx_frame["sender"] == "Alice"
+    assert hdr_frame["sender"] == "Bob"
+    assert hdr_frame["text"] == header_body
+    assert generic_frame["sender"] == "Slack"
+    assert agent_frame["sender"] == "Router"
+    assert cron_frame["sender"] == "Comma"
+    assert plain_frame["sender"] == "Comma"
+  end
+
+  test "a Triage Worker's input stays in Salix cloud runtime instead of forwarding to CMFT, while a plain Worker input still forwards",
        %{org: org, project: project} do
     {station, sock} = setup_cmft_station!(project, "triage")
     worker_id = insert_worker!(org, project, "Triage")
@@ -319,32 +472,190 @@ defmodule CommaWeb.CmftV2ParityTest do
       "triage_investigation" => %{"source_id" => "src_slack_1", "scope" => "triage_investigation"}
     }
 
-    frames =
-      for {session, source, origin} <- [
-            {"ses1_0000000000000073401", "tri_src_1", triage_origin},
-            {"ses1_0000000000000073402", "plain_src_1", nil}
-          ] do
-        payload =
-          %{session_id: session, kind: "user", text: "look into this"}
-          |> then(&if(origin, do: Map.put(&1, :trusted_origin, origin), else: &1))
+    triage_payload = %{
+      session_id: "ses1_0000000000000073401",
+      kind: "user",
+      text: "look into this",
+      trusted_origin: triage_origin
+    }
 
-        task =
-          Task.async(fn ->
-            SessionDelivery.stage(worker_id, %{source_message_id: source, payload: payload},
-              cmft_check: true,
-              online_station_ids: [station.id]
-            )
-          end)
+    assert :passthrough =
+             CommaWeb.ChannelBridge.maybe_dispatch_staged_delivery(
+               worker_id,
+               %{source_message_id: "tri_src_1", payload: triage_payload},
+               online_station_ids: [station.id]
+             )
 
-        {_sock, frame} = accept_inbound_frame!(sock)
-        Task.await(task, :infinity)
-        frame
-      end
+    assert {:ok, :committed, [%{runtime: :internal, session_id: "ses1_0000000000000073401"}]} =
+             SessionDelivery.stage(
+               worker_id,
+               %{source_message_id: "tri_src_1", payload: triage_payload},
+               cmft_check: true,
+               online_station_ids: [station.id]
+             )
 
-    [triage, plain] = frames
-    assert triage["system_instructions"] =~ "## Triage investigation protocol"
+    # Already-queued CMFT retry jobs carrying a triage_investigation origin cancel cleanly.
+    assert {:cancel, :triage_runs_in_cloud} =
+             CommaWeb.CmftDispatchWorker.perform(%Oban.Job{
+               args: %{
+                 "project_id" => project.id,
+                 "group_id" => project.salix_group_id,
+                 "agent_id" => worker_id,
+                 "cft_session_id" => "ses1_0000000000000073401",
+                 "frame" => %{
+                   "metadata" => %{"trusted_origin" => triage_origin}
+                 }
+               }
+             })
+
+    # A plain Worker input without triage_investigation still forwards to CMFT.
+    plain_payload = %{
+      session_id: "ses1_0000000000000073402",
+      kind: "user",
+      text: "look into this"
+    }
+
+    task =
+      Task.async(fn ->
+        SessionDelivery.stage(
+          worker_id,
+          %{source_message_id: "plain_src_1", payload: plain_payload},
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+
+    {_sock, plain} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task, :infinity)
     refute plain["system_instructions"] =~ "## Triage investigation protocol"
-    assert triage["context_rev"] != plain["context_rev"]
+  end
+
+  test "an ambient Triage signal and a later @mention in one thread reach the same Router brain: no Task agent Task and no cloud round",
+       %{project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "one-voice")
+    SystemsRuntime.put_env(:salix_agent, :llm, NoCloudLlm)
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+    thread_ts = "1796265640.631039"
+    connect_id = SalixStore.Ids.new_connect_id()
+
+    # The @mention in the thread goes to the Router, as every directed message does.
+    mention_id = "im_provider:slack:" <> connect_id <> ":EvMention1"
+
+    task =
+      Task.async(fn ->
+        SessionDelivery.stage(
+          router_id,
+          %{
+            source_message_id: mention_id,
+            payload: %{
+              session_id: router_session,
+              kind: "user",
+              text: "<@UBOT> explain this",
+              trusted_origin: %{
+                "provider" => "slack",
+                "source_actor_type" => "provider_user",
+                "source_message_id" => mention_id,
+                "provider_context" => %{
+                  "connect_id" => connect_id,
+                  "channel_id" => "C_ONE",
+                  "thread_ts" => thread_ts
+                }
+              }
+            }
+          },
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+
+    {sock, mention} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task, :infinity)
+
+    # Triage selected the Task agent for the ambient root message of that thread.
+    {:ok, %{"agent_id" => task_agent_id}} = BridgeForTeams.TriageContext.task_agent(project)
+    obligation_id = "triage-product-" <> String.duplicate("c", 64)
+    request_id = "triage-delegation:#{obligation_id}:0"
+
+    delegation = %{
+      "task" => "Read the current source and decide whether to reply",
+      "worker_ref" => "comma-agent://" <> task_agent_id,
+      "source_refs" => ["slack://T_ONE/C_ONE/#{thread_ts}/#{thread_ts}"]
+    }
+
+    claim = %{
+      namespace_key: String.duplicate("a", 64),
+      obligation_id: obligation_id,
+      payload: %{
+        "product_identity" => %{
+          "project_id" => project.id,
+          "project_salix_group_id" => project.salix_group_id,
+          "agent_id" => router.id,
+          "salix_agent_id" => router_id
+        },
+        "target" => %{
+          "connect_id" => connect_id,
+          "connect_generation" => "generation-1",
+          "workspace_id" => "T_ONE",
+          "channel_id" => "C_ONE",
+          "thread_ts" => thread_ts
+        },
+        "source_messages" => [
+          %{"actor_kind" => "human", "message_ts" => thread_ts, "excerpt" => "a link"}
+        ],
+        "delegations" => [delegation]
+      }
+    }
+
+    assert {:ok, prepared} =
+             BridgeForTeams.TriageDelegation.prepare(claim, delegation, request_id)
+
+    assert BridgeForTeams.TriageDelegation.commit(prepared) ==
+             {:ok, %{"disposition" => "routed", "request_id" => request_id}}
+
+    {_sock, signal} = accept_inbound_frame!(sock)
+
+    brain = "cmft:router:" <> project.id
+    assert mention["thread_key"] == brain
+    assert signal["thread_key"] == brain
+    assert signal["metadata"]["role"] == "router"
+    assert signal["metadata"]["agent_id"] == router_id
+    assert signal["metadata"]["source_message_id"] == request_id
+
+    assert {:ok, %{"data" => [], "has_more" => false}} =
+             SalixIM.Conversations.list_group_conversations(project.salix_group_id,
+               kind: "agent_task",
+               limit: 10
+             )
+
+    refute_received {:comma_station_channel_inbound, _, _, _}
+    refute_received {:unexpected_cloud_llm_call, _, _}
+  end
+
+  test "a Worker delivery whose agent record cannot be read retries instead of running in the cloud",
+       %{org: org, project: project} do
+    {station, _sock} = setup_cmft_station!(project, "identity-down")
+    worker_id = insert_worker!(org, project, "Worker")
+    SystemsRuntime.put_env(:salix_agent, :llm, NoCloudLlm)
+    SystemsRuntime.put_env(:comma_web, :cmft_agent_control, UnavailableAgentControl)
+    session_id = "ses1_0000000000000073409"
+
+    assert {:error, :cmft_identity_unavailable} =
+             SessionDelivery.stage(
+               worker_id,
+               %{
+                 source_message_id: "worker_src_down",
+                 payload: %{session_id: session_id, kind: "user", text: "look into this"}
+               },
+               cmft_check: true,
+               online_station_ids: [station.id]
+             )
+
+    refute_received {:comma_station_channel_inbound, _, _, _}
+    refute_received {:unexpected_cloud_llm_call, _, _}
+
+    assert {:ok, :new} =
+             SalixAgent.AgentActor.SessionDelivery.session_birth_runtime(worker_id, session_id)
   end
 
   test "a target that never answers queues the frame durably; the retry moves it with affinity, and a refusal cancels it",
@@ -512,8 +823,29 @@ defmodule CommaWeb.CmftV2ParityTest do
                online_station_ids: []
              )
 
+    reads = :counters.new(1, [])
+    SystemsRuntime.put_env(:comma_web, :cmft_v2_device_reads, reads)
     assert {:ok, %{"ok" => true, "chat_key" => _}} = forward.()
+    # Choosing the workspace and sending to it read its device once.
+    assert :counters.get(reads, 1) == 1
     assert_received {:workspace_request, "run_ws_1", "cmft.dispatch", params, _opts}
+
+    # A target built without its run still reaches the workspace's current run.
+    :counters.put(reads, 1, 0)
+    project_ctx = %{project_id: project.id, salix_group_id: project.salix_group_id}
+
+    assert {:ok, %{"ok" => true}} =
+             CommaWeb.CmftTransport.dispatch(
+               %{kind: :workspace, id: device_id},
+               %{"id" => "cft_bare_target", "type" => "channel_inbound"},
+               project_ctx
+             )
+
+    assert :counters.get(reads, 1) == 1
+
+    assert_received {:workspace_request, "run_ws_1", "cmft.dispatch",
+                     %{"id" => "cft_bare_target"}, _}
+
     assert params["thread_key"] == "cmft:worker:#{project.id}:#{worker_id}:#{worker_session}"
     assert params["metadata"]["event_kind"] == "task_request"
 
@@ -561,7 +893,8 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert call.status == 200
 
     assert_received {:mcp_exec, ^worker_id, ^worker_session, "im_api.internal.triage.complete",
-                     %{"verdict" => "done"}, [source_message_ids: ["w1", "w0"]]}
+                     %{"verdict" => "done"},
+                     [source_message_ids: ["w1", "w0"], requester_source_message_ids: ["w1"]]}
 
     list = fn token ->
       bearer_mcp(token, %{"jsonrpc" => "2.0", "id" => 2, "method" => "tools/list"}).status
@@ -593,6 +926,89 @@ defmodule CommaWeb.CmftV2ParityTest do
 
     assert list.(sign.(%{agent_id: router_id, cft_session_id: router_session, role: "router"})) ==
              403
+
+    # Task requests act for the sender of the input this dispatch carried: the
+    # token signs `w1`, and `_meta` can only narrow that, never name another.
+    assert {:ok, %{device_id: ^device_id, source_message_ids: ["w1"]}} =
+             CmftMcpToken.verify(token)
+
+    SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn _ctx ->
+      [%{"name" => "task_request.send", "description" => "send"}]
+    end)
+
+    send_request = fn token, meta ->
+      bearer_mcp(token, %{
+        "jsonrpc" => "2.0",
+        "id" => 3,
+        "method" => "tools/call",
+        "params" => %{
+          "name" => "task_request__send",
+          "arguments" => %{"content" => "ship it", "source_message_id" => "w0"},
+          "_meta" => meta
+        }
+      })
+    end
+
+    sent = send_request.(token, %{"source_message_ids" => ["w0", "w1"]})
+    assert sent.status == 200
+    refute Jason.decode!(sent.resp_body)["result"]["isError"]
+
+    assert_received {:mcp_exec, ^worker_id, ^worker_session, "task_request.send", _args,
+                     [source_message_ids: ["w1"], requester_source_message_ids: ["w1"]]}
+
+    # A forged `_meta` id, a token without signed ids (signed before the claim
+    # existed, or for an input without a source) or a token of no input: refused.
+    for {bad_token, meta} <- [
+          {token, %{"source_message_ids" => ["w0"]}},
+          {token, %{"metadata" => %{"source_message_id" => "w0"}}},
+          {legacy_token(%{
+             tenant_id: org.salix_tenant_id,
+             group_id: project.salix_group_id,
+             project_id: project.id,
+             agent_id: worker_id,
+             cft_session_id: worker_session,
+             role: "worker",
+             device_id: device_id
+           }), %{"source_message_ids" => ["w1"]}},
+          {sign.(%{}), %{"source_message_ids" => ["w1"]}}
+        ] do
+      assert source_binding_refused?(send_request.(bad_token, meta))
+    end
+
+    # The signed source binds only its own Project and machine: replayed on
+    # another Project, as a station's token, tampered or expired, it is refused.
+    other_project = insert_project!(org, "swarm-v2-replay")
+
+    assert send_request.(
+             sign.(%{project_id: other_project.id, source_message_ids: ["w1"]}),
+             %{}
+           ).status == 403
+
+    assert send_request.(
+             sign.(%{device_id: nil, station_id: gen_station().id, source_message_ids: ["w1"]}),
+             %{}
+           ).status == 401
+
+    assert send_request.(swap_payload(token, sign.(%{source_message_ids: ["w0"]})), %{}).status ==
+             401
+
+    {:ok, expired, _} =
+      CmftMcpToken.sign(
+        %{
+          tenant_id: org.salix_tenant_id,
+          group_id: project.salix_group_id,
+          project_id: project.id,
+          agent_id: worker_id,
+          cft_session_id: worker_session,
+          role: "worker",
+          device_id: device_id,
+          source_message_ids: ["w1"]
+        },
+        ttl_seconds: 0
+      )
+
+    assert send_request.(expired, %{}).status == 401
+    refute_received {:mcp_exec, _, _, "task_request." <> _, _, _}
 
     # A queued Router frame is cancelled, not retried, while the Router stays in the cloud.
     assert {:cancel, :agent_not_on_cmft} =
@@ -716,7 +1132,7 @@ defmodule CommaWeb.CmftV2ParityTest do
       })
 
     assert_received {:mcp_exec, ^router_id, ^router_session, "calendar.op_77", %{"n77" => "x"},
-                     [source_message_ids: ["s1", "s2"]]}
+                     [source_message_ids: ["s1", "s2"], requester_source_message_ids: []]}
 
     denied =
       mcp_req(station, %{
@@ -840,6 +1256,187 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert Jason.decode!(foreign.resp_body)["error"] == "agent_scope_forbidden"
   end
 
+  test "an L4ES station runs task requests only for the source its dispatch token signs; unbound, tampered, expired and replayed calls fail closed",
+       %{org: org, project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "bind")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+    test_pid = self()
+
+    SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn _ctx ->
+      [
+        %{"name" => "task_request.targets", "description" => "targets"},
+        %{"name" => "task_request.send", "description" => "send"},
+        %{"name" => "web.search", "description" => "search"}
+      ]
+    end)
+
+    SystemsRuntime.put_env(:comma_web, :station_mcp_executor, fn agent_id,
+                                                                 sid,
+                                                                 tool,
+                                                                 args,
+                                                                 opts ->
+      send(test_pid, {:mcp_exec, agent_id, sid, tool, args, opts})
+      {:ok, %{"status" => "ok"}}
+    end)
+
+    task =
+      Task.async(fn ->
+        SessionDelivery.stage(
+          router_id,
+          %{
+            source_message_id: "src_a",
+            payload: %{
+              session_id: router_session,
+              kind: "user",
+              text: "ask the team",
+              trusted_origin: %{"conversation_id" => "cnv_a"}
+            }
+          },
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+
+    {_sock, frame} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task, :infinity)
+    token = frame["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+    station_id = station.id
+
+    assert {:ok, %{station_id: ^station_id, source_message_ids: ["src_a"]}} =
+             CmftMcpToken.verify(token)
+
+    tool_call = fn name, arguments, meta, opts ->
+      mcp_req(
+        station,
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 1,
+          "method" => "tools/call",
+          "params" => %{"name" => name, "arguments" => arguments, "_meta" => meta}
+        },
+        opts
+      )
+    end
+
+    listed = fn opts ->
+      resp = mcp_req(station, %{"jsonrpc" => "2.0", "id" => 2, "method" => "tools/list"}, opts)
+      Enum.map(Jason.decode!(resp.resp_body)["result"]["tools"], & &1["name"])
+    end
+
+    assert "task_request__send" in listed.(token: token)
+    refute "task_request__send" in listed.([])
+
+    # Search and help disclose task requests only for a bound call too: the
+    # token signs `src_a`, so naming only `src_b` discloses none.
+    discovered = fn meta ->
+      text = fn resp ->
+        [%{"text" => text}] = Jason.decode!(resp.resp_body)["result"]["content"]
+        Jason.decode!(text)
+      end
+
+      search =
+        text.(tool_call.("cft_tool_search", %{"query" => "task_request"}, meta, token: token))
+
+      help =
+        text.(tool_call.("cft_tool_help", %{"name" => "task_request.send"}, meta, token: token))
+
+      Enum.map(search["tools"] ++ help["tools"], & &1["name"])
+    end
+
+    assert discovered.(%{}) == ["task_request.targets", "task_request.send", "task_request.send"]
+    assert discovered.(%{"source_message_ids" => ["src_b"]}) == []
+
+    # Bound: the requester is the signed input, whatever else `_meta` or the
+    # model's arguments name; with no `_meta` it is the signed input itself.
+    sent =
+      tool_call.(
+        "task_request__send",
+        %{"content" => "ship it", "source_message_id" => "src_forged"},
+        %{"source_message_ids" => ["src_forged", "src_a"]},
+        token: token
+      )
+
+    refute Jason.decode!(sent.resp_body)["result"]["isError"]
+
+    assert_received {:mcp_exec, ^router_id, ^router_session, "task_request.send", _,
+                     [source_message_ids: ["src_a"], requester_source_message_ids: ["src_a"]]}
+
+    _ = tool_call.("task_request.targets", %{}, %{}, token: token)
+
+    assert_received {:mcp_exec, ^router_id, ^router_session, "task_request.targets", _,
+                     [source_message_ids: ["src_a"], requester_source_message_ids: ["src_a"]]}
+
+    _ =
+      tool_call.(
+        "cft_tool_call",
+        %{"name" => "task_request.send", "arguments" => %{"content" => "ship"}},
+        %{"metadata" => %{"source_message_id" => "src_a"}},
+        token: token
+      )
+
+    assert_received {:mcp_exec, ^router_id, ^router_session, "task_request.send", _,
+                     [source_message_ids: ["src_a"], requester_source_message_ids: ["src_a"]]}
+
+    # Other tools keep the call's `_meta` ids to place replies; the person they
+    # act for is the bound input only.
+    _ = tool_call.("web.search", %{}, %{"source_message_ids" => ["src_b", "src_a"]}, token: token)
+
+    assert_received {:mcp_exec, ^router_id, ^router_session, "web.search", _,
+                     [
+                       source_message_ids: ["src_b", "src_a"],
+                       requester_source_message_ids: ["src_a"]
+                     ]}
+
+    claims = %{
+      tenant_id: org.salix_tenant_id,
+      group_id: project.salix_group_id,
+      project_id: project.id,
+      agent_id: router_id,
+      cft_session_id: router_session,
+      role: "router",
+      station_id: station.id
+    }
+
+    sign = fn extra ->
+      {:ok, signed, _} = CmftMcpToken.sign(Map.merge(claims, extra))
+      signed
+    end
+
+    # Unbound: a forged `_meta` id, no token, a token signed before the claim
+    # existed, or one whose input had no source.
+    for {meta, opts} <- [
+          {%{"source_message_ids" => ["src_b"]}, [token: token]},
+          {%{"source_message_ids" => ["src_a"]}, []},
+          {%{"metadata" => %{"source_message_id" => "src_a"}}, []},
+          {%{"source_message_ids" => ["src_a"]}, [token: legacy_token(claims)]},
+          {%{"source_message_ids" => ["src_a"]}, [token: sign.(%{})]}
+        ] do
+      assert source_binding_refused?(
+               tool_call.("task_request__send", %{"content" => "ship"}, meta, opts)
+             )
+    end
+
+    # Replayed or altered: a tampered claim, an expired token, another
+    # station's token, a workspace device's token, or another Project's.
+    other_project = insert_project!(org, "swarm-v2-bind-other")
+
+    {:ok, expired, _} =
+      CmftMcpToken.sign(Map.put(claims, :source_message_ids, ["src_a"]), ttl_seconds: 0)
+
+    for {bad, status} <- [
+          {swap_payload(token, sign.(%{source_message_ids: ["src_b"]})), 401},
+          {expired, 401},
+          {sign.(%{station_id: gen_station().id, source_message_ids: ["src_a"]}), 401},
+          {sign.(%{station_id: nil, device_id: "dev_x", source_message_ids: ["src_a"]}), 401},
+          {sign.(%{project_id: other_project.id, source_message_ids: ["src_a"]}), 403}
+        ] do
+      assert tool_call.("task_request__send", %{}, %{}, token: bad).status == status
+    end
+
+    refute_received {:mcp_exec, _, _, "task_request." <> _, _, _}
+  end
+
   test "turn usage is stored and archived once per Project turn, and drafts drive the Session activity",
        %{org: org, project: project, router: router} do
     {station, sock} = setup_cmft_station!(project, "usage")
@@ -944,13 +1541,13 @@ defmodule CommaWeb.CmftV2ParityTest do
   test "a CMFT input becomes the Session's current turn: its trusted origin reaches the real tool path, and the cloud loop has nothing to run",
        %{org: org, project: project} do
     {station, sock} = setup_cmft_station!(project, "turn")
-    worker_id = insert_worker!(org, project, "Triage")
+    worker_id = insert_worker!(org, project, "MeetingPrep")
     session_id = "ses1_0000000000000073501"
 
     origin = %{
       "provider" => "internal",
-      "source_message_id" => "tri_src_9",
-      "triage_investigation" => %{"source_id" => "src_slack_9", "scope" => "triage_investigation"}
+      "source_message_id" => "meet_src_9",
+      "meeting_preparation" => %{"meeting_plan_id" => "mp_9"}
     }
 
     task =
@@ -958,7 +1555,7 @@ defmodule CommaWeb.CmftV2ParityTest do
         SessionDelivery.stage(
           worker_id,
           %{
-            source_message_id: "tri_src_9",
+            source_message_id: "meet_src_9",
             payload: %{
               session_id: session_id,
               kind: "user",
@@ -978,13 +1575,13 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert SalixAgent.InternalSession.query(session, :input_queue_length) == 0
     refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
 
-    assert [%{"triage_investigation" => %{}}] =
-             SalixAgent.InternalSession.current_turn_trusted_origins(session, ["tri_src_9"])
+    assert [%{"meeting_preparation" => %{}}] =
+             SalixAgent.InternalSession.current_turn_trusted_origins(session, ["meet_src_9"])
 
-    assert %{trusted_origins: [%{"triage_investigation" => %{}}]} =
+    assert %{trusted_origins: [%{"meeting_preparation" => %{}}]} =
              CommaWeb.StationMcp.session_context(
                %{agent_id: worker_id, session_id: session_id},
-               ["tri_src_9"]
+               ["meet_src_9"]
              )
 
     # The Worker's chat, with its session token, lists and calls through the
@@ -995,7 +1592,6 @@ defmodule CommaWeb.CmftV2ParityTest do
       mcp_req(station, %{"jsonrpc" => "2.0", "id" => 1, "method" => "tools/list"}, token: token)
 
     names = Enum.map(Jason.decode!(listed.resp_body)["result"]["tools"], & &1["name"])
-    assert "im_api__internal__triage__complete" in names
     assert "fs__list_files" in names or "cft_tool_call" in names
 
     called =
@@ -1008,13 +1604,227 @@ defmodule CommaWeb.CmftV2ParityTest do
           "params" => %{
             "name" => "cft_tool_call",
             "arguments" => %{"name" => "fs.list_files", "arguments" => %{"prefix" => "/"}},
-            "_meta" => %{"source_message_ids" => ["tri_src_9"]}
+            "_meta" => %{"source_message_ids" => ["meet_src_9"]}
           }
         },
         token: token
       )
 
-    assert %{"result" => %{"isError" => false}} = Jason.decode!(called.resp_body)
+    assert %{
+             "result" => %{
+               "isError" => true,
+               "content" => [%{"text" => meeting_refusal}]
+             }
+           } = Jason.decode!(called.resp_body)
+
+    assert meeting_refusal =~ "meeting authorization"
+
+    # A second, plain input in the same turn. Its dispatch token binds only it:
+    # naming the scoped input in `_meta` binds nothing, so plain tool calls
+    # remain unaffected by the earlier meeting_preparation origin.
+    plain_task =
+      Task.async(fn ->
+        SessionDelivery.stage(
+          worker_id,
+          %{
+            source_message_id: "plain_src_9",
+            payload: %{
+              session_id: session_id,
+              kind: "user",
+              text: "and this",
+              trusted_origin: %{"provider" => "internal", "source_message_id" => "plain_src_9"}
+            }
+          },
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+
+    {_sock, plain_frame} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(plain_task, :infinity)
+    plain_token = plain_frame["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+
+    plain_called =
+      mcp_req(
+        station,
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 4,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "cft_tool_call",
+            "arguments" => %{"name" => "fs.list_files", "arguments" => %{"prefix" => "/"}},
+            "_meta" => %{"source_message_ids" => ["meet_src_9"]}
+          }
+        },
+        token: plain_token
+      )
+
+    assert %{"result" => %{"isError" => false, "content" => [%{"text" => plain_text}]}} =
+             Jason.decode!(plain_called.resp_body)
+
+    refute plain_text =~ "meeting authorization"
+    refute plain_text =~ "async_running"
+  end
+
+  test "a CMFT tool acts for the person whose input its dispatch token signs: their credentials only, and nobody's for an unbound call",
+       %{org: org, project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "person")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+
+    person = fn subject, source ->
+      %{
+        "provider" => "slack",
+        "source_message_id" => source,
+        "source_actor_type" => "provider_user",
+        "principal_ref" => %{"connect_id" => "c_person", "subject_id" => subject}
+      }
+    end
+
+    # Two members' messages wait in the Router's one continuous turn.
+    [ann_token, bob_token] =
+      for {subject, source} <- [{"ann", "src_ann"}, {"bob", "src_bob"}] do
+        task =
+          Task.async(fn ->
+            SessionDelivery.stage(
+              router_id,
+              %{
+                source_message_id: source,
+                payload: %{
+                  session_id: router_session,
+                  kind: "user",
+                  text: "use my GitHub",
+                  trusted_origin: person.(subject, source)
+                }
+              },
+              cmft_check: true,
+              online_station_ids: [station.id]
+            )
+          end)
+
+        {_sock, frame} = accept_inbound_frame!(sock)
+        assert {:ok, :committed, []} = Task.await(task, :infinity)
+        frame["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+      end
+
+    owner = fn subject ->
+      SalixAgent.OAuthCredentials.acting_for(%{trusted_origin: person.(subject, "x")})
+    end
+
+    binding = fn subject ->
+      %{
+        "binding_id" => "b_" <> subject,
+        "provider" => "github",
+        "alias" => subject,
+        "connection_id" => "conn_" <> subject,
+        "status" => "active",
+        "owner" => owner.(subject)
+      }
+    end
+
+    SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, OAuthStub)
+
+    SystemsRuntime.put_env(:comma_web, :cmft_v2_oauth, %{
+      context: %{tenant: org.salix_tenant_id, group_id: project.salix_group_id},
+      bindings: [binding.("ann"), binding.("bob")]
+    })
+
+    SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn _ctx ->
+      [
+        %{"name" => "oauth.list_credentials", "description" => "list"},
+        %{"name" => "oauth.delete_credential", "description" => "delete"}
+      ]
+    end)
+
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_executor)
+    both = %{"source_message_ids" => ["src_ann", "src_bob"]}
+
+    call = fn token, name, args, meta ->
+      resp =
+        mcp_req(
+          station,
+          %{
+            "jsonrpc" => "2.0",
+            "id" => 1,
+            "method" => "tools/call",
+            "params" => %{"name" => name, "arguments" => args, "_meta" => meta}
+          },
+          token: token
+        )
+
+      Jason.decode!(resp.resp_body)["result"]
+    end
+
+    # The person a call acts for, verified end-to-end from the settled tool result.
+    usable_aliases = fn token, meta ->
+      result = call.(token, "oauth__list_credentials", %{}, meta)
+      refute result["isError"], inspect(result)
+      [%{"text" => text}] = result["content"]
+
+      text
+      |> Jason.decode!()
+      |> Map.fetch!("credentials")
+      |> Enum.filter(& &1["usable"])
+      |> Enum.map(& &1["alias"])
+    end
+
+    delete_ann_allowed? = fn token, meta ->
+      result =
+        call.(
+          token,
+          "oauth__delete_credential",
+          %{"provider" => "github", "alias" => "ann"},
+          meta
+        )
+
+      not result["isError"]
+    end
+
+    # The same `_meta` names both inputs; the token decides whose credentials.
+    assert usable_aliases.(ann_token, both) == ["ann"]
+    assert usable_aliases.(bob_token, both) == ["bob"]
+    assert usable_aliases.(bob_token, %{}) == ["bob"]
+    assert delete_ann_allowed?.(ann_token, both)
+    refute delete_ann_allowed?.(bob_token, both)
+
+    # Bound to no input (the token signs Bob's and `_meta` names Ann's, or a
+    # token signed before the claim existed): nobody, so no personal
+    # credential is usable or deletable.
+    legacy =
+      legacy_token(%{
+        tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        project_id: project.id,
+        agent_id: router_id,
+        cft_session_id: router_session,
+        role: "router",
+        station_id: station.id
+      })
+
+    for token <- [legacy, bob_token],
+        meta <- [both, %{"source_message_ids" => ["src_ann"]}],
+        token == legacy or meta != both do
+      assert usable_aliases.(token, meta) == []
+      refute delete_ann_allowed?.(token, meta)
+    end
+
+    no_token =
+      mcp_req(station, %{
+        "jsonrpc" => "2.0",
+        "id" => 2,
+        "method" => "tools/call",
+        "params" => %{"name" => "oauth__list_credentials", "arguments" => %{}, "_meta" => both}
+      })
+
+    no_token_result = Jason.decode!(no_token.resp_body)["result"]
+    refute no_token_result["isError"], inspect(no_token_result)
+    [%{"text" => text}] = no_token_result["content"]
+
+    assert text
+           |> Jason.decode!()
+           |> Map.fetch!("credentials")
+           |> Enum.filter(& &1["usable"]) == []
   end
 
   test "model-supplied source_message_id arguments cannot spoof disclosure or execution provenance while transport _meta stays valid",
@@ -1085,11 +1895,11 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert is_map(cft_tool_call_spec)
     refute Map.has_key?(cft_tool_call_spec["inputSchema"]["properties"], "source_message_ids")
 
-    assert_received {:mcp_catalog_provenance, ["sealed_router_src_1"],
-                     [%{"provider" => "slack", "source_message_id" => "sealed_router_src_1"}]}
+    assert_received {:mcp_catalog_provenance, [], []}
 
     # 1. Direct tools/call with model-supplied source_message_id / _source_message_id and no _meta:
-    #    disclosure stays on the session's base context (ignores spoofed args) and execution gets [].
+    #    a call bound to no input (no session token) discloses with no origin, and execution gets
+    #    no source and no person.
     _ =
       mcp_result!(station, "tools/call", %{
         "name" => "im_api__slack__reply_message",
@@ -1100,15 +1910,14 @@ defmodule CommaWeb.CmftV2ParityTest do
         }
       })
 
-    assert_received {:mcp_catalog_provenance, ["sealed_router_src_1"],
-                     [%{"provider" => "slack", "source_message_id" => "sealed_router_src_1"}]}
+    assert_received {:mcp_catalog_provenance, [], []}
 
     assert_received {:mcp_exec, ^router_id, ^router_session, "im_api.slack.reply_message",
                      %{
                        "text" => "hi",
                        "source_message_id" => "spoof_arg_1",
                        "_source_message_id" => "spoof_arg_2"
-                     }, []}
+                     }, [requester_source_message_ids: []]}
 
     # 2. cft_tool_call with model-supplied source_message_ids and no _meta:
     #    both disclosure and execution must ignore model arguments.
@@ -1122,14 +1931,13 @@ defmodule CommaWeb.CmftV2ParityTest do
         }
       })
 
-    assert_received {:mcp_catalog_provenance, ["sealed_router_src_1"],
-                     [%{"provider" => "slack", "source_message_id" => "sealed_router_src_1"}]}
+    assert_received {:mcp_catalog_provenance, [], []}
 
     assert_received {:mcp_exec, ^router_id, ^router_session, "im_api.slack.reply_message",
-                     %{"text" => "via meta tool"}, []}
+                     %{"text" => "via meta tool"}, [requester_source_message_ids: []]}
 
-    # 3. Legacy single-id transport _meta.metadata.source_message_id still flows into both
-    #    disclosure and execution, while model arguments stay ignored.
+    # 3. Legacy single-id transport _meta.metadata.source_message_id still places the reply,
+    #    but an unsigned id changes neither the catalog nor the person the tool acts for.
     _ =
       mcp_result!(station, "tools/call", %{
         "name" => "im_api__slack__reply_message",
@@ -1137,13 +1945,16 @@ defmodule CommaWeb.CmftV2ParityTest do
         "_meta" => %{"metadata" => %{"source_message_id" => "legacy_transport_1"}}
       })
 
-    assert_received {:mcp_catalog_provenance, ["legacy_transport_1"], []}
+    assert_received {:mcp_catalog_provenance, [], []}
 
     assert_received {:mcp_exec, ^router_id, ^router_session, "im_api.slack.reply_message",
                      %{"text" => "legacy", "source_message_id" => "spoof_arg_3"},
-                     [source_message_ids: ["legacy_transport_1"]]}
+                     [
+                       source_message_ids: ["legacy_transport_1"],
+                       requester_source_message_ids: []
+                     ]}
 
-    # 4. Transport _meta.metadata.source_message_id referencing a sealed turn still resolves its origin.
+    # 4. An unsigned transport id of a sealed turn still places the reply only.
     _ =
       mcp_result!(station, "tools/call", %{
         "name" => "im_api__slack__reply_message",
@@ -1151,12 +1962,14 @@ defmodule CommaWeb.CmftV2ParityTest do
         "_meta" => %{"metadata" => %{"source_message_id" => "sealed_router_src_1"}}
       })
 
-    assert_received {:mcp_catalog_provenance, ["sealed_router_src_1"],
-                     [%{"provider" => "slack", "source_message_id" => "sealed_router_src_1"}]}
+    assert_received {:mcp_catalog_provenance, [], []}
 
     assert_received {:mcp_exec, ^router_id, ^router_session, "im_api.slack.reply_message",
                      %{"text" => "sealed", "source_message_id" => "spoof_arg_4"},
-                     [source_message_ids: ["sealed_router_src_1"]]}
+                     [
+                       source_message_ids: ["sealed_router_src_1"],
+                       requester_source_message_ids: []
+                     ]}
   end
 
   test "a draft from the station shows in the Router Session's draft surface for its CMFT input",
@@ -1280,6 +2093,382 @@ defmodule CommaWeb.CmftV2ParityTest do
     refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
   end
 
+  test "CMFT-forwarded delivery drops provider_reply_obligation so the cloud Router is never woken",
+       %{project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "obligation")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+    source_id = "im_provider:slack:slack-ob-1:EvObligation1"
+
+    task =
+      Task.async(fn ->
+        SessionDelivery.stage(
+          router_id,
+          %{
+            source_message_id: source_id,
+            payload: %{
+              session_id: router_session,
+              kind: "user",
+              text: "hello from slack",
+              trusted_origin: %{
+                "provider" => "slack",
+                "source_actor_type" => "provider_user",
+                "source_message_id" => source_id,
+                "provider_context" => %{
+                  "connect_id" => "slack-ob-1",
+                  "channel_id" => "C123",
+                  "thread_ts" => "1796254220.706489"
+                }
+              },
+              provider_reply_obligation: %{
+                "key" => "slack:slack-ob-1:C123:1796254220.706489",
+                "provider" => "slack",
+                "connect_id" => "slack-ob-1",
+                "channel_id" => "C123",
+                "thread_ts" => "1796254220.706489",
+                "source_message_id" => source_id
+              }
+            }
+          },
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+
+    {_sock, _frame} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task, :infinity)
+
+    {:ok, session} = SalixAgent.InternalSessionStore.read(router_id, router_session)
+    refute SalixAgent.InternalSession.pending_obligations?(session)
+    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+    assert SalixAgent.InternalSession.work_reasons(session) == []
+  end
+
+  test "StationMcp awaits zero-wait async_running tool completion and never arms cloud auto_wait",
+       %{project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "mcp-await")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_executor)
+
+    SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn _ctx ->
+      [
+        %{"name" => "fs.list_files", "description" => "List files", "input_schema" => %{}},
+        %{"name" => "fs.read_file", "description" => "Read file", "input_schema" => %{}}
+      ]
+    end)
+
+    task =
+      Task.async(fn ->
+        SessionDelivery.stage(
+          router_id,
+          %{
+            source_message_id: "src_mcp_await_1",
+            payload: %{
+              session_id: router_session,
+              kind: "user",
+              text: "check workspace files",
+              trusted_origin: %{
+                "provider" => "internal",
+                "source_message_id" => "src_mcp_await_1"
+              }
+            }
+          },
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+
+    {_sock, frame} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task, :infinity)
+    token = frame["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+
+    ok_resp =
+      mcp_req(
+        station,
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 1,
+          "method" => "tools/call",
+          "params" => %{"name" => "fs__list_files", "arguments" => %{"prefix" => "/"}}
+        },
+        token: token
+      )
+
+    assert ok_resp.status == 200
+    ok_result = Jason.decode!(ok_resp.resp_body)["result"]
+    refute ok_result["isError"], inspect(ok_result)
+    ok_text = ok_result |> Map.fetch!("content") |> hd() |> Map.fetch!("text")
+    refute String.contains?(ok_text, "async_running"), inspect(ok_result)
+    refute String.contains?(ok_text, "still running asynchronously"), inspect(ok_result)
+
+    err_resp =
+      mcp_req(
+        station,
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 2,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "fs__read_file",
+            "arguments" => %{"path" => "/does-not-exist-cmft-await.txt"}
+          }
+        },
+        token: token
+      )
+
+    assert err_resp.status == 200
+    err_result = Jason.decode!(err_resp.resp_body)["result"]
+    assert err_result["isError"] == true, inspect(err_result)
+    err_text = err_result |> Map.fetch!("content") |> hd() |> Map.fetch!("text")
+    refute String.contains?(err_text, "async_running"), inspect(err_result)
+
+    {:ok, session} = SalixAgent.InternalSessionStore.read(router_id, router_session)
+    assert SalixAgent.InternalSession.get(session, :wait) == nil
+    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+  end
+
+  test "Slack inbound with provider_reply_obligation + real im_api.slack.reply_message via StationMcp sends exactly 1 reply and 0 cloud rounds past 20s auto_wait",
+       %{org: org, project: project, router: router} do
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    {station, sock} = setup_cmft_station!(project, "slack-e2e")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+
+    SystemsRuntime.put_env(:salix_agent, :llm, NoCloudLlm)
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_executor)
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_tools_fn)
+
+    connect_id =
+      "sl_cmft_e2e_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    {:ok, _} =
+      SalixStore.CasRecord.create(
+        SalixStore.Keys.ctl_im_connect(project.salix_group_id, connect_id),
+        %{
+          "tenant_id" => org.salix_tenant_id,
+          "group_id" => project.salix_group_id,
+          "connect_id" => connect_id,
+          "provider" => "slack",
+          "workspace_id" => "T_CMFT_E2E",
+          "workspace_name" => "CMFT E2E",
+          "bot_token" => "xoxb-cmft-e2e",
+          "granted_bot_scopes" => ["chat:write"],
+          "oauth_completed_at" => now_ms,
+          "created_at" => now_ms,
+          "updated_at" => now_ms
+        }
+      )
+
+    test_pid = SystemsRuntime.Proc.self()
+
+    Req.Test.stub(:cmft_slack_parity_stub, fn conn ->
+      {:ok, raw_body, conn} = Plug.Conn.read_body(conn)
+      form = URI.decode_query(raw_body)
+      SystemsRuntime.Proc.send(test_pid, {:slack_http_post, conn.request_path, form})
+
+      Req.Test.json(conn, %{
+        "ok" => true,
+        "channel" => form["channel"],
+        "ts" => "1700009999.000100"
+      })
+    end)
+
+    Req.Test.set_req_test_to_shared()
+
+    SystemsRuntime.put_env(:salix_im, :slack_req_options,
+      plug: {Req.Test, :cmft_slack_parity_stub}
+    )
+
+    source_id = "im_provider:slack:" <> connect_id <> ":EvReplyOnce1"
+
+    task =
+      Task.async(fn ->
+        SessionDelivery.stage(
+          router_id,
+          %{
+            source_message_id: source_id,
+            payload: %{
+              session_id: router_session,
+              kind: "user",
+              text: "hello router from slack",
+              trusted_origin: %{
+                "provider" => "slack",
+                "source_actor_type" => "provider_user",
+                "source_message_id" => source_id,
+                "provider_context" => %{
+                  "connect_id" => connect_id,
+                  "channel_id" => "C_CMFT_1",
+                  "thread_ts" => "1796254220.706489"
+                }
+              },
+              provider_reply_obligation: %{
+                "key" => "slack:" <> connect_id <> ":C_CMFT_1:1796254220.706489",
+                "provider" => "slack",
+                "connect_id" => connect_id,
+                "channel_id" => "C_CMFT_1",
+                "thread_ts" => "1796254220.706489",
+                "source_message_id" => source_id
+              }
+            }
+          },
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+
+    {_sock, frame} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task, :infinity)
+    token = frame["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+
+    resp =
+      mcp_req(
+        station,
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 1,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "im_api__slack__reply_message",
+            "arguments" => %{
+              "connect_id" => connect_id,
+              "channel" => "C_CMFT_1",
+              "thread_ts" => "1796254220.706489",
+              "text" => "hello from external runtime"
+            }
+          }
+        },
+        token: token
+      )
+
+    assert resp.status == 200
+    result = Jason.decode!(resp.resp_body)["result"]
+    refute result["isError"], inspect(result)
+    text = result |> Map.fetch!("content") |> hd() |> Map.fetch!("text")
+    refute String.contains?(text, "async_running"), inspect(result)
+    assert text =~ "1700009999.000100"
+
+    assert_received {:slack_http_post, "/api/chat.postMessage", form}
+    assert form["channel"] == "C_CMFT_1"
+    assert form["thread_ts"] == "1796254220.706489"
+    assert form["text"] == "hello from external runtime"
+    refute_received {:slack_http_post, _, _}
+    refute_received {:unexpected_cloud_llm_call, _, _}
+
+    # Advance past the 20s auto_wait window and verify no cloud round or second reply fires.
+    SystemsClock.advance(25_000)
+
+    case SystemsRuntime.Registry.lookup(
+           SalixAgent.Registry,
+           SalixAgent.InternalSessionActor.key(router_id, router_session)
+         ) do
+      [{pid, _}] -> _ = :sys.get_state(pid)
+      [] -> :ok
+    end
+
+    refute_received {:unexpected_cloud_llm_call, _, _}
+    refute_received {:slack_http_post, _, _}
+
+    {:ok, session} = SalixAgent.InternalSessionStore.read(router_id, router_session)
+    refute SalixAgent.InternalSession.pending_obligations?(session)
+    assert SalixAgent.InternalSession.get(session, :wait) == nil
+    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+  end
+
+  test "StationMcp tool call against a cold passivated session actor starts it with process_on_init: false and runs 0 cloud rounds",
+       %{project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "cold-actor")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+
+    SystemsRuntime.put_env(:salix_agent, :llm, NoCloudLlm)
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_executor)
+
+    SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn _ctx ->
+      [%{"name" => "fs.list_files", "description" => "List files", "input_schema" => %{}}]
+    end)
+
+    task =
+      Task.async(fn ->
+        SessionDelivery.stage(
+          router_id,
+          %{
+            source_message_id: "src_cold_actor_1",
+            payload: %{
+              session_id: router_session,
+              kind: "user",
+              text: "cold actor check",
+              trusted_origin: %{
+                "provider" => "internal",
+                "source_message_id" => "src_cold_actor_1"
+              }
+            }
+          },
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+
+    {_sock, frame} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task, :infinity)
+    token = frame["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+
+    # Passivate the session actor so execute_bound_tool must start it cold.
+    actor_key = SalixAgent.InternalSessionActor.key(router_id, router_session)
+
+    stopped_pid =
+      case SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key) do
+        [{pid, _}] ->
+          :ok = GenServer.stop(pid, :normal)
+          pid
+
+        [] ->
+          nil
+      end
+
+    Enum.reduce_while(1..200, :ok, fn _, _ ->
+      if SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key) == [] do
+        {:halt, :ok}
+      else
+        :erlang.yield()
+        {:cont, :ok}
+      end
+    end)
+
+    assert [] == SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key)
+
+    resp =
+      mcp_req(
+        station,
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 1,
+          "method" => "tools/call",
+          "params" => %{"name" => "fs__list_files", "arguments" => %{"prefix" => "/"}}
+        },
+        token: token
+      )
+
+    assert resp.status == 200
+    result = Jason.decode!(resp.resp_body)["result"]
+    refute result["isError"], inspect(result)
+    text = result |> Map.fetch!("content") |> hd() |> Map.fetch!("text")
+    refute String.contains?(text, "async_running"), inspect(result)
+
+    assert [{started_pid, _}] = SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key)
+    assert started_pid != stopped_pid
+    _ = :sys.get_state(started_pid)
+
+    refute_received {:unexpected_cloud_llm_call, _, _}
+
+    {:ok, session} = SalixAgent.InternalSessionStore.read(router_id, router_session)
+    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+  end
+
   # ── helpers ──────────────────────────────────────────────────────────
 
   defp setup_cmft_station!(project, label) do
@@ -1389,6 +2578,32 @@ defmodule CommaWeb.CmftV2ParityTest do
       end
     end)
     |> Router.call(Router.init([]))
+  end
+
+  defp source_binding_refused?(resp) do
+    resp.status == 200 and
+      Jason.decode!(resp.resp_body)["result"] == %{
+        "isError" => true,
+        "content" => [%{"type" => "text", "text" => "cmft_source_binding_required"}]
+      }
+  end
+
+  # A session token as Comma signed it before tokens carried source ids.
+  defp legacy_token(claims) do
+    secret = SystemsRuntime.get_env(:comma_core, :auth, [])[:secret]
+    key = :crypto.mac(:hmac, :sha256, secret, "comma-cmft-mcp-token-key-v1")
+    now = SystemsClock.system_time(:second)
+
+    Plug.Crypto.sign(key, "comma-cmft-mcp-token-v1", Map.put(claims, :exp, now + 3600),
+      signed_at: now * 1000
+    )
+  end
+
+  # `token`'s signature over `other`'s claims: a machine editing what it was given.
+  defp swap_payload(token, other) do
+    [prefix, _payload, signature] = String.split(token, ".")
+    [_prefix, payload, _signature] = String.split(other, ".")
+    Enum.join([prefix, payload, signature], ".")
   end
 
   defp router_session!(router_id) do

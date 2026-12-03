@@ -155,6 +155,31 @@ defmodule SalixAgent.ToolPolicyTest do
     refute descriptions =~ ~r/\bthe owner\b/i
   end
 
+  test "proactive watch and act read schema admits web.search and web.read_pages alongside connected sources" do
+    {"proactive.watch", _desc, schema, _fun, _timeout, _opts} =
+      Enum.find(SalixAgent.Tools.Proactive.defs(), &(elem(&1, 0) == "proactive.watch"))
+
+    pattern = get_in(schema, ["properties", "source", "properties", "tool", "pattern"])
+    re = Regex.compile!(pattern)
+
+    for allowed <- [
+          "composio.execute",
+          "im_api.internal.read_conversation",
+          "recommendation.read",
+          "web.search",
+          "web.read_pages",
+          "mcp.slack.conversations_replies",
+          "mcp.github.get_pull_request"
+        ] do
+      assert Regex.match?(re, allowed), "expected #{allowed} to match proactive read schema"
+    end
+
+    for rejected <- ["bash", "web.fetch", "mcp.unknown.read"] do
+      refute Regex.match?(re, rejected),
+             "expected #{rejected} to be rejected by proactive read schema"
+    end
+  end
+
   test "Router, Worker, and guest prompts include the user-facing answers section" do
     guest_ctx =
       SalixAgent.TestSupport.with_plugin_projection(%{
@@ -201,6 +226,45 @@ defmodule SalixAgent.ToolPolicyTest do
 
     refute prompt =~ "or must run on the Cloud VM or in a sandbox."
     assert prompt =~ "or must run in a sandbox."
+  end
+
+  # `SalixAgent.SwarmGovernance`: a Router of a Group under strict Swarm
+  # governance gets one more section, after its agent instructions, so they
+  # cannot override it; any other Router's prompt is unchanged.
+  test "a governed Router's added identity section comes after its instructions" do
+    ctx = SalixAgent.TestSupport.with_plugin_projection(%{agent_id: "router-agent"})
+    disclosure = ToolDisclosure.materialize("router", :internal, ctx)
+    instructions = "You are Ada, the sales assistant."
+    prompts = %{"router_system_prompt" => instructions}
+
+    plain = ToolPolicy.session_prompt("router", prompts, nil, :internal, disclosure)
+
+    governed =
+      ToolPolicy.session_prompt(
+        "router",
+        prompts,
+        nil,
+        :internal,
+        Map.put(disclosure, "strict_governance", true)
+      )
+
+    assert plain ==
+             ToolPolicy.session_prompt(
+               "router",
+               prompts,
+               nil,
+               :internal,
+               Map.put(disclosure, "strict_governance", false)
+             )
+
+    # The governed prompt is the plain one with one block inserted.
+    prefix = :binary.longest_common_prefix([plain, governed])
+    suffix = :binary.longest_common_suffix([plain, governed])
+    assert prefix + suffix >= byte_size(plain)
+    assert byte_size(governed) > byte_size(plain)
+
+    {at, _} = :binary.match(governed, instructions)
+    assert at + byte_size(instructions) <= prefix
   end
 
   test "meeting role omits tool disclosure, turn rules, and web/shopping guidance" do

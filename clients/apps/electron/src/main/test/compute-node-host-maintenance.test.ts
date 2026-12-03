@@ -1,5 +1,6 @@
 import {
   access,
+  stat,
   mkdir,
   mkdtemp,
   readdir,
@@ -9,7 +10,9 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
+import { AccountComputeNodeService } from "../modules/compute-node/account-service";
 import { LocalHostMaintenance } from "../modules/compute-node/host-maintenance";
 import {
   AgentVMMHostPreparation,
@@ -25,6 +28,8 @@ import {
   type ComputeNodeRuntimeAdapter,
   type ComputeNodeInstallAuthorizationOwner,
 } from "../modules/compute-node";
+import { hostMaintenanceInputSchema } from "@comma/native-bridge";
+import { signedInSessionSnapshotSchema } from "@comma/session-contract";
 import type { NativeRequestReceipt } from "../modules/compute-node/runtime-adapter";
 
 const directories: string[] = [];
@@ -42,13 +47,15 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
     directory
   );
   await mkdir(config.appPath, { recursive: true });
-  const sourceApp = join(directory, "frozen", "Agent VMM Host.app");
-  await mkdir(join(sourceApp, "Contents", "Helpers"), { recursive: true });
-  await writeFile(
-    join(sourceApp, "Contents", "Helpers", "agent-vmm-lifecycle"),
-    "test helper"
-  );
-  let receipt: NativeReceipt | undefined;
+  let sourceApp: string;
+  const receipts = new Map<string, NativeReceipt>();
+  const fences = new Map<string, string>();
+  const effects: string[] = [];
+  let active: string | undefined;
+  let latest: string | undefined;
+  let retryable = true;
+  let damagedOwner = false;
+  let rejectForce = false;
   let succeeds = false,
     installed = false,
     helperInstalled = true,
@@ -68,22 +75,107 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
       throw Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" });
     if (file !== config.lifecyclePath && !file.startsWith("/usr/bin/"))
       await access(file);
-    if (args[0] === "version") return JSON.stringify(installedVersion);
-    if (args[0] === "maintenance-status") return JSON.stringify(receipt ?? null);
+    if (args[0] === "version")
+      return JSON.stringify(
+        file === config.lifecyclePath
+          ? installedVersion
+          : { contractVersion: 1, release_id: publishedHost.release_id }
+      );
+    if (args[0] === "maintenance-status") {
+      if (damagedOwner) throw new Error("unsupported Host maintenance state");
+      const id = JSON.parse(stdin!).requestId ?? latest;
+      if (fences.has(id) && !receipts.has(id))
+        throw new Error(
+          "accepted maintenance receipt is unavailable; keep the owner journal for recovery"
+        );
+      return JSON.stringify(receipts.get(id) ?? null);
+    }
     if (args[0] === "host-maintain") {
       const request = JSON.parse(stdin!);
       requests.push(request);
-      receipt = {
+      if ((!request.force && damagedOwner) || (request.force && rejectForce))
+        throw new ComputeNodeCommandError(
+          "Host maintenance could not be admitted.",
+          "command_failed"
+        );
+      if (fences.has(request.requestId))
+        throw new ComputeNodeCommandError("Request was superseded.", "command_failed", {
+          code: "maintenance_rejected",
+          reason: "superseded",
+        });
+      if (
+        !request.force &&
+        request.supersedesRequestId &&
+        request.supersedesRequestId !== active
+      )
+        throw new ComputeNodeCommandError(
+          "Cannot supersede this request.",
+          "command_failed",
+          {
+            code: "maintenance_rejected",
+            reason: "supersession",
+          }
+        );
+      if (
+        !request.force &&
+        active &&
+        request.requestId !== active &&
+        request.supersedesRequestId !== active
+      )
+        throw new ComputeNodeCommandError(
+          "An active request must be superseded.",
+          "command_failed",
+          {
+            code: "maintenance_rejected",
+            reason: "active_request",
+          }
+        );
+      const receipt: NativeReceipt = {
         contractVersion: 1,
         version: 1,
         requestId: request.requestId,
         action: request.action,
         dataPolicy: request.dataPolicy,
+        targetApp: request.targetApp,
+        targetReleaseId: request.targetReleaseId,
+        ...(request.force
+          ? {
+              force: true,
+              supersedesRequestId: request.supersedesRequestId,
+              ...(active && active !== request.requestId
+                ? { displacedActiveRequestId: active }
+                : {}),
+            }
+          : {}),
         stage: "restore",
         outcome: succeeds ? "succeeded" : "failed",
-        retryable: !succeeds,
+        retryable: !succeeds && retryable && failureCode !== "target_older_than_data",
         ...(!succeeds ? { failureCode } : {}),
       };
+      const firstAdmission = !receipts.has(request.requestId);
+      // The preflight records its refusal without changing the active request.
+      if (succeeds || failureCode !== "target_older_than_data") {
+        if (request.force) damagedOwner = false;
+        const displaced = request.force
+          ? new Set([request.supersedesRequestId, receipt.displacedActiveRequestId])
+          : [active];
+        for (const id of displaced) {
+          if (!id || id === request.requestId) continue;
+          if (request.force) fences.set(id, request.requestId);
+          const predecessor = receipts.get(id);
+          if (predecessor)
+            receipts.set(id, {
+              ...predecessor,
+              outcome: "superseded",
+              retryable: false,
+            });
+        }
+        active = receipt.retryable ? request.requestId : undefined;
+      }
+      latest = request.requestId;
+      receipts.set(request.requestId, receipt);
+      if (firstAdmission && failureCode !== "target_older_than_data")
+        effects.push(request.requestId);
       if (succeeds) installed = request.action !== "uninstall";
       // Native removes only the installed Host bundle.
       if (succeeds && request.action === "uninstall") {
@@ -97,7 +189,15 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   const preparation = new AgentVMMHostPreparation(config, run);
   const staged = vi
     .spyOn(preparation, "stageMaintenance")
-    .mockImplementation(async (_requestId, _report, _artifact, consume) => {
+    .mockImplementation(async (requestId, _report, _artifact, consume) => {
+      sourceApp = join(
+        config.directory,
+        `.maintenance-${requestId}`,
+        "Agent VMM Host.app"
+      );
+      const helper = join(sourceApp, "Contents", "Helpers", "agent-vmm-lifecycle");
+      await mkdir(join(sourceApp, "Contents", "Helpers"), { recursive: true });
+      await writeFile(helper, "test helper");
       const prepared = {
         sourceApp,
         targetReleaseId:
@@ -110,27 +210,53 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
     });
   const confirm = vi.fn(async () => true);
   const timers = new Set<() => void>();
-  const maintenance = new LocalHostMaintenance(
-    preparation,
-    join(directory, "intent"),
-    run,
-    confirm,
-    undefined,
-    { find: async () => [], signal: () => false, sleep: async () => {} },
-    {
-      now: () => 1000,
-      setTimer: (_ms, fire) => {
-        timers.add(fire);
-        return () => timers.delete(fire);
-      },
-    }
-  );
+  let now = 1000;
+  const findExecutor = vi.fn(async (_path: string): Promise<number[]> => []);
+  const newMain = (
+    localDisposals?: ConstructorParameters<typeof LocalHostMaintenance>[4]
+  ) =>
+    new LocalHostMaintenance(
+      preparation,
+      join(directory, "intent"),
+      run,
+      confirm,
+      localDisposals,
+      { find: findExecutor, signal: () => false, sleep: async () => {} },
+      {
+        now: () => now,
+        setTimer: (_ms, fire) => {
+          timers.add(fire);
+          return () => timers.delete(fire);
+        },
+      }
+    );
   return {
     directory,
+    fences,
+    damageOwner: () => {
+      damagedOwner = true;
+    },
+    rejectForce: (reject: boolean) => {
+      rejectForce = reject;
+    },
     timers,
-    maintenance,
+    receipts,
+    setOwner: (id: string | undefined) => {
+      active = id && receipts.get(id)?.retryable ? id : undefined;
+      latest = id;
+    },
+    setRetryable: (value: boolean) => {
+      retryable = value;
+    },
+    advance: (ms: number) => {
+      now += ms;
+    },
+    maintenance: newMain(),
+    newMain,
+    effects,
     requests,
     staged,
+    findExecutor,
     preparation,
     confirm,
     setOutcome: (success: boolean) => {
@@ -157,7 +283,9 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
       helperInstalled = false;
       await rm(config.appPath, { recursive: true, force: true });
     },
-    sourceApp,
+    get sourceApp() {
+      return sourceApp;
+    },
   };
 }
 
@@ -535,7 +663,7 @@ it("shows a reinstall of a removed Agent VMM as preparing while it downloads, an
   }
 });
 
-it("still reports an unreadable record when the saved request or its staged helper cannot be read", async () => {
+it("distinguishes an unreadable Comma record from an unavailable native receipt", async () => {
   const f = await fixture();
   await f.removeInstalledHost();
   await mkdir(join(f.directory, "intent"), { recursive: true });
@@ -545,7 +673,12 @@ it("still reports an unreadable record when the saved request or its staged help
   const g = await fixture();
   await g.maintenance.maintain({ action: "reinstall", dataPolicy: "preserve" });
   await rm(g.sourceApp, { recursive: true, force: true });
-  expect((await g.maintenance.state()).recordUnreadable).toBe(true);
+  // ENOENT on the staged helper can fall back to the installed reader.
+  expect((await g.maintenance.state()).operation?.outcome).toBe("failed");
+  await g.removeInstalledHost();
+  const unknown = await g.maintenance.state();
+  expect(unknown.recordUnreadable).toBeUndefined();
+  expect(unknown.operation?.failureCode).toBe("outcome_unknown");
 });
 
 /** Stages each request's bundle in the Host directory, as `stageMaintenance` does. */
@@ -680,6 +813,9 @@ it("stages the published helper for uninstall when the installed helper is older
       deadlineAt: 100_000,
     })
   );
+  ownerReceipt(g, pendingId, "pending");
+  g.receipts.get(pendingId)!.action = "uninstall";
+  g.setOwner(pendingId);
   g.setOutcome(true);
   expect(await g.maintenance.continuePending()).toBe(true);
   expect(g.staged).toHaveBeenCalledTimes(1);
@@ -849,4 +985,1061 @@ it("removes the bundles of a reset that also removed Main's record, without writ
   expect(f.requests).toHaveLength(1);
   expect(await maintenanceFiles(f.config.directory)).toEqual([]);
   await expect(readFile(record)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it.each([
+  ["target_older_than_data", "reset"],
+  ["host_start_failed", "reset"],
+  ["host_start_failed", "setup"],
+] as const)(
+  "recovers from a settled %s refusal via %s without superseding it",
+  async (failureCode, action) => {
+    const f = await fixture();
+    f.setFailureCode(failureCode);
+    f.setRetryable(false);
+    await f.maintenance.maintain({ action: "update", dataPolicy: "preserve" });
+    f.setOutcome(true);
+    const state =
+      action === "setup"
+        ? await f.maintenance.prepareForSetup(true, () => {})
+        : await f.maintenance.maintain({ action: "reinstall", dataPolicy: "reset" });
+    expect(f.requests).toHaveLength(2);
+    expect(f.requests[1]).not.toHaveProperty("supersedesRequestId");
+    expect(state?.operation?.outcome).toBe("succeeded");
+  }
+);
+
+it("pauses an expired request without an owner receipt and continues the same ID", async () => {
+  const f = await fixture();
+  let finish!: () => void;
+  let staged!: () => void;
+  const started = new Promise<void>((resolve) => {
+    staged = resolve;
+  });
+  f.staged.mockImplementationOnce(async () => {
+    staged();
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    throw new Error("network offline");
+  });
+  const request = f.maintenance.maintain({
+    action: "reinstall",
+    dataPolicy: "preserve",
+  });
+  await started;
+  f.advance(45 * 60_000);
+  expect((await f.maintenance.state()).operation?.outcome).toBe("pending");
+  finish();
+  const state = await request;
+  const id = state.operation!.requestId;
+  expect((await f.maintenance.state()).operation).toMatchObject({
+    requestId: id,
+    outcome: "failed",
+    failedPhase: "preparing",
+  });
+  expect(f.timers.size).toBe(0);
+  f.setOutcome(true);
+  expect((await f.maintenance.resume(id)).operation).toMatchObject({
+    requestId: id,
+    outcome: "succeeded",
+  });
+});
+
+const externalId = "11111111-1111-4111-8111-111111111111";
+const frozenId = "22222222-2222-4222-8222-222222222222";
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function saveIntent(f: Fixture, requestId: string, supersedesRequestId?: string) {
+  const path = join(f.directory, "intent", "comma.json");
+  await mkdir(join(f.directory, "intent"), { recursive: true });
+  const intent = {
+    version: 2,
+    requestId,
+    action: "reinstall",
+    dataPolicy: "preserve",
+    targetApp: f.config.appPath,
+    artifact: publishedHost,
+    deadlineAt: 45 * 60_000 + 1000,
+    ...(supersedesRequestId ? { supersedesRequestId } : {}),
+  };
+  await writeFile(path, JSON.stringify(intent));
+  return intent;
+}
+
+function ownerReceipt(
+  f: Fixture,
+  requestId: string,
+  outcome: NativeReceipt["outcome"]
+) {
+  f.receipts.set(requestId, {
+    contractVersion: 1,
+    version: 1,
+    requestId,
+    targetApp: f.config.appPath,
+    action: "reinstall",
+    dataPolicy: "preserve",
+    stage: "restore",
+    outcome,
+    retryable: outcome === "pending",
+  });
+}
+
+it("supersedes the exact active software request when the saved ID never reached native", async () => {
+  const f = await fixture();
+  await saveIntent(f, frozenId);
+  ownerReceipt(f, externalId, "pending");
+  f.setOwner(externalId);
+  f.setOutcome(true);
+  const state = await f.maintenance.maintain({
+    action: "reinstall",
+    dataPolicy: "reset",
+  });
+  expect(f.requests).toHaveLength(1);
+  expect(f.requests[0]).toMatchObject({ supersedesRequestId: externalId });
+  expect(state.operation?.outcome).toBe("succeeded");
+});
+
+it("discards an unsubmitted frozen supersession of a settled request and clears only its bundle", async () => {
+  const f = await fixture();
+  ownerReceipt(f, externalId, "succeeded");
+  f.setOwner(externalId);
+  await saveIntent(f, frozenId, externalId);
+  const obsolete = `.maintenance-${frozenId}`;
+  const other = `.maintenance-${externalId}`;
+  await mkdir(join(f.config.directory, obsolete));
+  await mkdir(join(f.config.directory, other));
+  const state = await f.maintenance.state();
+  expect(state.operation).toMatchObject({
+    requestId: externalId,
+    outcome: "succeeded",
+    canResume: false,
+  });
+  expect(await maintenanceFiles(f.config.directory)).toEqual([other]);
+  expect(await f.maintenance.continuePending()).toBe(false);
+  expect((await f.maintenance.resume(frozenId)).operation?.requestId).toBe(externalId);
+  expect(f.requests).toHaveLength(0);
+  f.setOutcome(true);
+  const next = await f.maintenance.maintain({
+    action: "reinstall",
+    dataPolicy: "reset",
+  });
+  expect(f.requests).toHaveLength(1);
+  expect(f.requests[0]).not.toHaveProperty("supersedesRequestId");
+  expect(next.operation?.outcome).toBe("succeeded");
+});
+
+it.each([
+  ["maintenance_rejected", false, "maintenance_rejected"],
+  ["maintenance_rejected", true, "outcome_unknown"],
+  [undefined, false, "outcome_unknown"],
+  [undefined, true, "outcome_unknown"],
+  ["owner_busy", true, undefined],
+] as const)(
+  "projects a %s failure with unreadable=%s as %s",
+  async (code, unreadable, failureCode) => {
+    const outcome = failureCode ? "failed" : "pending";
+    const f = await fixture();
+    const run = f.run.getMockImplementation()!;
+    let rejected = false;
+    f.run.mockImplementation(async (file, args, stdin) => {
+      if (args[0] === "host-maintain") {
+        rejected = true;
+        throw new ComputeNodeCommandError(
+          "Could not proceed https://example.test/path?token=secret",
+          "command_failed",
+          code ? { code, reason: "test" } : undefined
+        );
+      }
+      if (args[0] === "maintenance-status" && rejected && unreadable)
+        throw new Error("Invalid owner journal");
+      return run(file, args, stdin);
+    });
+    const state = await f.maintenance.maintain({
+      action: unreadable ? "uninstall" : "reinstall",
+      dataPolicy: unreadable ? "preserve" : "reset",
+    });
+    expect(state.operation).toMatchObject({
+      outcome,
+      ...(outcome === "failed" ? { failedPhase: "preparing" } : {}),
+      problem: "Could not proceed https://example.test/path",
+    });
+    expect(state.operation?.failureCode).toBe(failureCode);
+    expect(state.forceRecoveryRecommended).toBe(failureCode ? true : undefined);
+    expect(f.timers.size).toBe(outcome === "failed" ? 0 : 1);
+    if (failureCode) {
+      const restarted = f.newMain();
+      expect((await restarted.state()).forceRecoveryRecommended).toBe(true);
+      expect(await restarted.continuePending()).toBe(false);
+      const original = state.operation!.requestId;
+      f.run.mockClear();
+      await restarted.resume(original);
+      const call = f.run.mock.calls.find(
+        ([, args]) => args[0] === "maintenance-status"
+      );
+      expect(JSON.parse(call?.[2] ?? "{}")).toEqual({ requestId: original });
+    }
+  }
+);
+
+it("uses owner state after a native supersession and suppresses updates when that state is busy or unreadable", async () => {
+  const f = await fixture();
+  await saveIntent(f, frozenId);
+  ownerReceipt(f, frozenId, "superseded");
+  ownerReceipt(f, externalId, "pending");
+  f.setOwner(externalId);
+  const state = await f.maintenance.state();
+  expect(state.operation).toMatchObject({
+    requestId: externalId,
+    outcome: "pending",
+    canResume: false,
+  });
+  expect(f.maintenance.canAutoUpdate(state)).toBe(false);
+  expect(await f.maintenance.continuePending()).toBe(false);
+  expect((await f.maintenance.resume(frozenId)).operation?.requestId).toBe(externalId);
+  expect(f.requests).toHaveLength(0);
+  const run = f.run.getMockImplementation()!;
+  f.run.mockImplementation(async (file, args, stdin) => {
+    if (args[0] === "maintenance-status" && !JSON.parse(stdin!).requestId)
+      throw new Error("Owner journal unreadable");
+    return run(file, args, stdin);
+  });
+  const unreadable = await f.maintenance.state();
+  expect(unreadable.operation).toBeUndefined();
+  expect(unreadable.recordUnreadable).toBeUndefined();
+  expect(f.maintenance.canAutoUpdate(unreadable)).toBe(false);
+  f.run.mockImplementation(run);
+  f.setOwner(undefined);
+  const idle = await f.maintenance.state();
+  expect(idle.operation).toBeUndefined();
+  expect(f.maintenance.canAutoUpdate(idle)).toBe(true);
+});
+
+it.each(["timer", "setup"] as const)(
+  "fences a late %s continuation after the saved request changes",
+  async (path) => {
+    const f = await fixture();
+    f.staged.mockRejectedValueOnce(new Error("network offline"));
+    const old = await f.maintenance.maintain({
+      action: "reinstall",
+      dataPolicy: "preserve",
+    });
+    const lateTimer = [...f.timers][0]!;
+    await saveIntent(f, externalId);
+    const record = join(f.directory, "intent", "comma.json");
+    if (path === "timer") {
+      lateTimer();
+      await f.maintenance.state();
+      expect(f.requests).toHaveLength(0);
+    } else {
+      const run = f.run.getMockImplementation()!;
+      let held = false;
+      f.run.mockImplementation(async (file, args, stdin) => {
+        if (
+          args[0] === "maintenance-status" &&
+          JSON.parse(stdin!).requestId === externalId
+        ) {
+          const competing = new DatabaseSync(
+            join(f.directory, "intent", "comma.sqlite")
+          );
+          try {
+            expect(() => competing.exec("BEGIN IMMEDIATE")).toThrow(/locked/);
+            held = true;
+          } finally {
+            competing.close();
+          }
+        }
+        return run(file, args, stdin);
+      });
+      f.setOutcome(true);
+      await f.maintenance.prepareForSetup(false, () => {});
+      expect(held).toBe(true);
+      expect(f.requests.map((request) => request.requestId)).toEqual([externalId]);
+    }
+    expect(JSON.parse(await readFile(record, "utf8")).requestId).not.toBe(
+      old.operation!.requestId
+    );
+  }
+);
+
+it("cancelling a native prompt preserves a pending reset rebind and leaves historical success untouched", async () => {
+  const f = await setupFixture();
+  f.setOutcome(true);
+  await f.maintenance.maintain({ action: "reinstall", dataPolicy: "preserve" });
+  const session = signedInSessionSnapshotSchema.parse({
+    contractVersion: 1,
+    authority: { authorityInstanceId: "main", kind: "electron_main" },
+    cleanup: { revocation: "idle" },
+    generation: 1,
+    revision: 1,
+    phase: "signed_in",
+    principal: { userId: "account", email: "account@example.test" },
+    session: {
+      audience: "https://example.test",
+      sessionId: "session",
+      expiresAtEpochSeconds: 1900000000,
+    },
+  });
+  const startup = vi.spyOn(f.maintenance, "continuePending");
+  const account = new AccountComputeNodeService(
+    {
+      filePath: f.filePath,
+      adapter: f.adapter,
+      installAuthorization: f.owner,
+      platform: "darwin",
+      arch: "arm64",
+      clock: { now: () => 1000, setTimer: () => () => {} },
+    },
+    session,
+    undefined,
+    f.maintenance
+  );
+  await startup.mock.results[0]?.value;
+  await account.refresh();
+  const capture = account as unknown as {
+    pendingResetRebind?: { key: string; workspaceId: string; wasEnabled: boolean };
+    settledMaintenanceId?: string;
+  };
+  const pending = { key: "prior", workspaceId: "old-workspace", wasEnabled: true };
+  capture.pendingResetRebind = pending;
+  const before = f.requests.length;
+  f.run.mockClear();
+  f.confirm.mockResolvedValueOnce(false);
+  const cancelled = await account.maintainHost({
+    action: "uninstall",
+    dataPolicy: "reset",
+  });
+  expect(cancelled.operation?.outcome).toBe("succeeded");
+  expect(f.requests).toHaveLength(before);
+  expect(f.run).not.toHaveBeenCalled();
+  expect(capture.pendingResetRebind).toBe(pending);
+  expect(capture.settledMaintenanceId).toBeUndefined();
+});
+
+it.each(["registration-claim", "registration-remove", "remove", "update"] as const)(
+  "reads the latest %s service receipt without mistaking it for software maintenance",
+  async (action) => {
+    const f = await fixture();
+    const busy = action === "remove" || action === "update";
+    const leftover = ".maintenance-orphan";
+    await mkdir(join(f.config.directory, leftover));
+    const run = f.run.getMockImplementation()!;
+    f.run.mockImplementation(async (file, args, stdin) => {
+      if (
+        args[0] === "maintenance-status" &&
+        !JSON.parse(stdin!).requestId &&
+        !f.requests.length
+      )
+        return JSON.stringify({
+          contractVersion: 1,
+          version: 1,
+          requestId: "legacy-service-42",
+          action,
+          kind: action,
+          dataPolicy: "",
+          targetApp: "",
+          stage: "settled",
+          outcome: busy ? "pending" : "succeeded",
+          retryable: false,
+        });
+      return run(file, args, stdin);
+    });
+    const state = await f.maintenance.state();
+    expect(state.operation).toBeUndefined();
+    expect(state.recordUnreadable).toBeUndefined();
+    expect(f.maintenance.canAutoUpdate(state)).toBe(!busy);
+    expect(await maintenanceFiles(f.config.directory)).toEqual(busy ? [leftover] : []);
+    f.setOutcome(true);
+    await f.maintenance.automaticUpdate();
+    expect(f.requests).toHaveLength(busy ? 0 : 1);
+  }
+);
+
+it.each([
+  { action: "reinstall", dataPolicy: "reset" },
+  { action: "uninstall", dataPolicy: "preserve" },
+] as const)(
+  "requires a native confirmation for an unaccepted legacy $action/$dataPolicy request",
+  async (input) => {
+    const f = await fixture();
+    const intent = await saveIntent(f, frozenId);
+    const journal = join(f.directory, "intent", "comma.json");
+    await writeFile(journal, JSON.stringify({ ...intent, ...input }));
+    f.confirm.mockResolvedValue(false);
+    expect(await f.maintenance.continuePending()).toBe(false);
+    await f.maintenance.prepareForSetup(true, () => {});
+    expect((await f.maintenance.resume(frozenId)).operation).toMatchObject({
+      requestId: frozenId,
+      outcome: "failed",
+      failedPhase: "preparing",
+      canResume: false,
+    });
+    expect(JSON.parse(await readFile(journal, "utf8")).deadlineAt).toBe(1000);
+    expect(
+      f.run.mock.calls.filter(([, args]) => args[0] === "host-maintain")
+    ).toHaveLength(0);
+    expect(f.staged).not.toHaveBeenCalled();
+    expect(f.confirm).not.toHaveBeenCalled();
+    await f.maintenance.maintain(input);
+    expect(f.requests).toHaveLength(0);
+
+    f.setOutcome(true);
+    f.confirm.mockResolvedValueOnce(true);
+    expect((await f.maintenance.maintain(input)).operation?.outcome).toBe("succeeded");
+    expect(JSON.parse(await readFile(journal, "utf8"))).toHaveProperty(
+      "nativeConfirmed",
+      true
+    );
+    expect(f.requests[0]?.requestId).not.toBe(frozenId);
+  }
+);
+
+it("continues a destructive legacy request that the native owner already accepted", async () => {
+  const f = await fixture();
+  const intent = await saveIntent(f, frozenId);
+  const journal = join(f.directory, "intent", "comma.json");
+  await writeFile(journal, JSON.stringify({ ...intent, dataPolicy: "reset" }));
+  ownerReceipt(f, frozenId, "pending");
+  f.receipts.get(frozenId)!.dataPolicy = "reset";
+  f.setOwner(frozenId);
+  f.setOutcome(true);
+  expect(await f.maintenance.continuePending()).toBe(true);
+  expect(f.requests[0]).toMatchObject({
+    requestId: frozenId,
+    confirmDataDeletion: true,
+  });
+  expect(f.confirm).not.toHaveBeenCalled();
+});
+
+it("shows and supersedes a native ID created by an external tool", async () => {
+  const f = await fixture();
+  const id = "local-tool-42";
+  ownerReceipt(f, id, "pending");
+  f.setOwner(id);
+  expect((await f.maintenance.state()).operation).toMatchObject({
+    requestId: id,
+    outcome: "pending",
+    canResume: false,
+  });
+  f.setOutcome(true);
+  const completed = await f.maintenance.maintain({
+    action: "reinstall",
+    dataPolicy: "reset",
+  });
+  expect(completed.operation?.outcome).toBe("succeeded");
+  expect(f.requests[0]?.supersedesRequestId).toBe(id);
+  expect(f.findExecutor).toHaveBeenCalledWith(
+    join(
+      f.config.directory,
+      `.maintenance-${id}`,
+      "Agent VMM Host.app",
+      "Contents",
+      "Helpers",
+      "agent-vmm-lifecycle"
+    )
+  );
+  expect((await f.maintenance.state()).operation?.outcome).toBe("succeeded");
+});
+
+it("reads the installation on first cancellation without staging or writing an intent", async () => {
+  const f = await fixture();
+  f.confirm.mockResolvedValueOnce(false);
+  expect(
+    await f.maintenance.maintain({ action: "uninstall", dataPolicy: "preserve" })
+  ).toMatchObject({
+    installation: "installed",
+    updateAvailable: true,
+  });
+  expect(f.requests).toHaveLength(0);
+  expect(f.staged).not.toHaveBeenCalled();
+  await expect(
+    readFile(join(f.directory, "intent", "comma.json"))
+  ).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+});
+
+it("pauses a legacy reset if the accepted receipt disappears while staging", async () => {
+  const f = await fixture();
+  const intent = await saveIntent(f, frozenId);
+  await writeFile(
+    join(f.directory, "intent", "comma.json"),
+    JSON.stringify({ ...intent, dataPolicy: "reset" })
+  );
+  ownerReceipt(f, frozenId, "pending");
+  f.receipts.get(frozenId)!.dataPolicy = "reset";
+  f.setOwner(frozenId);
+  const stage = f.staged.getMockImplementation()!;
+  f.staged.mockImplementationOnce(async (...args) => {
+    f.receipts.delete(frozenId);
+    f.setOwner(undefined);
+    return stage(...args);
+  });
+
+  f.setOutcome(true);
+  await f.maintenance.continuePending();
+  expect(f.requests).toHaveLength(0);
+  expect(f.timers.size).toBe(0);
+  expect((await f.maintenance.state()).operation).toMatchObject({
+    requestId: frozenId,
+    outcome: "failed",
+    canResume: false,
+  });
+});
+
+it("accepts the force field only for a reset reinstall", () => {
+  for (const [action, dataPolicy, force] of [
+    ["update", "preserve", true],
+    ["reinstall", "preserve", true],
+    ["uninstall", "reset", true],
+    ["uninstall", "preserve", false],
+  ]) {
+    expect(
+      hostMaintenanceInputSchema.safeParse({ action, dataPolicy, force }).success
+    ).toBe(false);
+  }
+  expect(
+    hostMaintenanceInputSchema.parse({
+      action: "reinstall",
+      dataPolicy: "reset",
+      force: true,
+    }).force
+  ).toBe(true);
+});
+
+it("does not recommend force for preparation failure, window expiry or an unreadable installation alone", async () => {
+  const f = await fixture();
+  f.staged.mockRejectedValue(new Error("Download failed"));
+  const failed = await f.maintenance.maintain({
+    action: "reinstall",
+    dataPolicy: "reset",
+  });
+  expect(failed.operation?.failureCode).toBe("prepare_failed");
+  expect(failed.forceRecoveryRecommended).toBeUndefined();
+  expect(f.requests).toHaveLength(0);
+  f.advance(45 * 60_000);
+  expect(await f.newMain().state()).toMatchObject({
+    operation: { outcome: "failed", failureCode: "prepare_failed" },
+  });
+  expect((await f.newMain().state()).forceRecoveryRecommended).toBeUndefined();
+
+  const g = await fixture();
+  g.run.mockRejectedValue(new Error("Cannot read installation"));
+  const unreadable = await g.maintenance.state();
+  expect(unreadable.installation).toBe("unreadable");
+  expect(unreadable.forceRecoveryRecommended).toBeUndefined();
+});
+
+it("isolates a damaged Comma record only after native confirmation and while holding the shared lock", async () => {
+  const f = await fixture();
+  const directory = join(f.directory, "intent");
+  const journal = join(directory, "comma.json");
+  const quarantine = join(directory, "comma.unreadable.json");
+  await mkdir(directory, { recursive: true });
+  await writeFile(journal, "damaged local record", { mode: 0o644 });
+  await writeFile(quarantine, "older damaged record", { mode: 0o600 });
+  const input = { action: "reinstall", dataPolicy: "reset", force: true } as const;
+  expect((await f.maintenance.state()).recordUnreadable).toBe(true);
+  await expect(f.maintenance.continuePending()).rejects.toThrow("unreadable");
+  f.confirm.mockResolvedValueOnce(false);
+  await f.maintenance.maintain(input);
+  expect(f.confirm).toHaveBeenCalledWith(input);
+  expect(await readFile(journal, "utf8")).toBe("damaged local record");
+  expect(await readFile(quarantine, "utf8")).toBe("older damaged record");
+  expect(f.requests).toHaveLength(0);
+
+  const lock = new DatabaseSync(join(directory, "comma.sqlite"));
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    await expect(f.maintenance.maintain(input)).rejects.toThrow(/locked/);
+    expect(await readFile(journal, "utf8")).toBe("damaged local record");
+    expect(f.findExecutor).not.toHaveBeenCalled();
+  } finally {
+    lock.close();
+  }
+
+  f.setOutcome(true);
+  const result = await f.maintenance.maintain(input);
+  expect(await readFile(quarantine, "utf8")).toBe("damaged local record");
+  expect((await stat(quarantine)).mode & 0o777).toBe(0o600);
+  await expect(readFile(journal, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  expect(f.requests[0]).toMatchObject({ ...input, confirmDataDeletion: true });
+  expect(result.operation?.outcome).toBe("succeeded");
+});
+
+it("fences an old Main's stale reset write and finishes the same force request after restart", async () => {
+  const f = await fixture();
+  const directory = join(f.directory, "intent");
+  const journal = join(directory, "comma.json");
+  const oldIntent = {
+    ...(await saveIntent(f, frozenId)),
+    action: "reinstall",
+    dataPolicy: "reset",
+  };
+  await writeFile(journal, JSON.stringify(oldIntent));
+  // An old flavor takes this snapshot before it owns comma.sqlite.
+  const stale = await readFile(journal, "utf8");
+  ownerReceipt(f, frozenId, "succeeded");
+  f.setOwner(frozenId);
+
+  const disposal = {
+    currentDisposalRequest: vi.fn(async () => "dispose-1"),
+    supersedeAfterHostReset: vi.fn(async () => undefined),
+  };
+  const first = f.newMain(disposal);
+  const pending = await first.maintain({
+    action: "reinstall",
+    dataPolicy: "reset",
+    force: true,
+  });
+  const forceId = pending.operation!.requestId;
+  expect(f.requests[0]).toMatchObject({
+    requestId: forceId,
+    force: true,
+    supersedesRequestId: frozenId,
+  });
+  expect(pending.operation?.outcome).toBe("failed");
+  expect(await readFile(join(directory, "comma.force.json"), "utf8")).toContain(
+    forceId
+  );
+  const legacyLock = new DatabaseSync(join(directory, "comma.sqlite"));
+  try {
+    legacyLock.exec("BEGIN IMMEDIATE");
+    await writeFile(journal, stale);
+    await expect(
+      f.run(f.config.lifecyclePath, ["host-maintain"], JSON.stringify(oldIntent))
+    ).rejects.toMatchObject({ native: { code: "maintenance_rejected" } });
+  } finally {
+    legacyLock.close();
+  }
+  expect(f.effects).toEqual([forceId]);
+
+  const restarted = f.newMain(disposal);
+  const rebind = vi.fn();
+  restarted.onHostReset(rebind);
+  f.setOutcome(true);
+  expect(await restarted.continuePending()).toBe(true);
+  expect(f.requests.map(({ requestId }) => requestId)).toEqual([
+    forceId,
+    frozenId,
+    forceId,
+  ]);
+  expect(f.effects).toEqual([forceId]);
+  expect(await restarted.state()).toMatchObject({
+    operation: { requestId: forceId, outcome: "succeeded" },
+  });
+  expect(disposal.supersedeAfterHostReset).toHaveBeenCalledExactlyOnceWith(
+    "dispose-1",
+    forceId
+  );
+  expect(rebind).toHaveBeenCalledTimes(1);
+});
+
+it("treats an unfinished registration claim as nonexclusive for automatic software updates", async () => {
+  const f = await fixture();
+  const run = f.run.getMockImplementation()!;
+  f.run.mockImplementation((file, args, stdin) =>
+    args[0] === "maintenance-status" && !JSON.parse(stdin ?? "{}").requestId
+      ? Promise.resolve(
+          JSON.stringify({
+            contractVersion: 1,
+            requestId: "registration",
+            action: "registration-claim",
+            outcome: "pending",
+          })
+        )
+      : run(file, args, stdin)
+  );
+  const state = await f.maintenance.state();
+  expect(state.operation).toBeUndefined();
+  expect(f.maintenance.canAutoUpdate(state)).toBe(true);
+});
+
+it("retains the confirmed force ID when an old flavor writes before native admission", async () => {
+  const f = await fixture();
+  const stage = f.staged.getMockImplementation()!;
+  f.staged.mockRejectedValueOnce(new Error("Preparation interrupted"));
+  const state = await f.maintenance.maintain({
+    action: "reinstall",
+    dataPolicy: "reset",
+    force: true,
+  });
+  const forceId = state.operation!.requestId;
+  expect(f.requests).toHaveLength(0);
+  const old = await saveIntent(f, frozenId);
+  await writeFile(
+    join(f.directory, "intent", "comma.json"),
+    JSON.stringify({ ...old, dataPolicy: "reset" })
+  );
+
+  f.staged.mockImplementation(stage);
+  f.setOutcome(true);
+  const restarted = f.newMain();
+  expect(await restarted.continuePending()).toBe(true);
+  expect(f.requests).toHaveLength(1);
+  expect(f.requests[0]).toMatchObject({ requestId: forceId, force: true });
+  expect((await restarted.state()).operation?.requestId).toBe(forceId);
+});
+
+it("consumes a committed force reset after a Main restart without dispatching it again", async () => {
+  const f = await fixture();
+  f.setOutcome(true);
+  f.maintenance.onHostReset(async () => {
+    throw new Error("Could not save the reset binding");
+  });
+  await expect(
+    f.maintenance.maintain({ action: "reinstall", dataPolicy: "reset", force: true })
+  ).rejects.toThrow("Could not save the reset binding");
+  const requestId = f.requests[0]!.requestId;
+  const restarted = f.newMain();
+  const reset = vi.fn();
+  restarted.onHostReset(reset);
+  expect(await restarted.continuePending()).toBe(true);
+  expect(f.requests).toHaveLength(1);
+  expect(reset).toHaveBeenCalledTimes(1);
+  expect((await restarted.state()).operation).toMatchObject({
+    requestId,
+    outcome: "succeeded",
+  });
+  expect(await restarted.continuePending()).toBe(false);
+});
+
+it("only continues force recovery with this client's saved confirmation", async () => {
+  const f = await fixture();
+  f.receipts.set(externalId, {
+    contractVersion: 1,
+    version: 1,
+    requestId: externalId,
+    targetApp: f.config.appPath,
+    targetReleaseId: publishedHost.release_id,
+    action: "reinstall",
+    dataPolicy: "reset",
+    force: true,
+    stage: "stop",
+    outcome: "pending",
+    retryable: true,
+  });
+  f.setOwner(externalId);
+
+  expect(await f.maintenance.continuePending()).toBe(false);
+  expect((await f.maintenance.state()).operation).toMatchObject({
+    requestId: externalId,
+    outcome: "pending",
+    canResume: false,
+  });
+  expect(f.confirm).not.toHaveBeenCalled();
+  expect(f.requests).toHaveLength(0);
+  await expect(
+    readFile(join(f.directory, "intent", "comma.force.json"))
+  ).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it.each([false, true])(
+  "a completed force fences a receipt-less regular reset after a failed force attempt and late rewrite=%s",
+  async (lateWrite) => {
+    const f = await fixture();
+    const journal = join(f.directory, "intent", "comma.json");
+    const reset = { action: "reinstall", dataPolicy: "reset" } as const;
+    f.damageOwner();
+    const regular = await f.maintenance.maintain(reset);
+    expect(regular.forceRecoveryRecommended).toBe(true);
+    const predecessor = regular.operation!.requestId;
+    const stale = await readFile(journal, "utf8");
+    f.rejectForce(true);
+    const rejectedForce = await f.maintenance.maintain({ ...reset, force: true });
+    expect(rejectedForce.operation?.failureCode).toBe("outcome_unknown");
+    f.rejectForce(false);
+    f.setOutcome(true);
+    const force = await f.maintenance.maintain({ ...reset, force: true });
+    const forceId = force.operation!.requestId;
+    expect(forceId).not.toBe(rejectedForce.operation?.requestId);
+    expect(f.fences.get(predecessor)).toBe(forceId);
+    expect(f.receipts.has(predecessor)).toBe(false);
+    await expect(readFile(journal)).rejects.toMatchObject({ code: "ENOENT" });
+
+    if (lateWrite) {
+      const lock = new DatabaseSync(join(f.directory, "intent", "comma.sqlite"));
+      try {
+        lock.exec("BEGIN IMMEDIATE");
+        await writeFile(journal, stale);
+      } finally {
+        lock.close();
+      }
+      await expect(
+        f.run(
+          f.config.lifecyclePath,
+          ["maintenance-status"],
+          JSON.stringify({
+            requestId: predecessor,
+          })
+        )
+      ).rejects.toThrow("accepted maintenance receipt is unavailable");
+    }
+
+    const restarted = f.newMain();
+    const onReset = vi.fn();
+    restarted.onHostReset(onReset);
+    const current = await restarted.state();
+    expect(current.operation).toMatchObject({
+      requestId: forceId,
+      outcome: "succeeded",
+      canResume: false,
+    });
+    expect(current.forceRecoveryRecommended).toBeUndefined();
+    expect(restarted.canAutoUpdate(current)).toBe(true);
+    expect(await restarted.continuePending()).toBe(false);
+    await expect(restarted.resume(predecessor)).rejects.toThrow(
+      "confirmation is unavailable"
+    );
+    expect(f.effects).toEqual([forceId]);
+    expect(f.requests).toHaveLength(3);
+    expect(onReset).not.toHaveBeenCalled();
+
+    await saveIntent(f, externalId);
+    const unrelated = f.newMain();
+    expect((await unrelated.state()).operation?.requestId).toBe(externalId);
+    expect(await unrelated.continuePending()).toBe(true);
+    expect(f.effects).toEqual([forceId, externalId]);
+  }
+);
+
+it.each([
+  ["update", "preserve"],
+  ["reinstall", "reset"],
+] as const)(
+  "a failed status read during %s backoff leaves its retry armed",
+  async (action, dataPolicy) => {
+    const f = await fixture();
+    const state = await f.maintenance.maintain({ action, dataPolicy });
+    const run = f.run.getMockImplementation()!;
+    f.run.mockImplementation((file, args, stdin) =>
+      args[0] === "maintenance-status"
+        ? Promise.reject(new Error("Command timed out."))
+        : run(file, args, stdin)
+    );
+    const blip = await f.maintenance.state();
+    expect(blip.operation?.failureCode).toBe("outcome_unknown");
+    expect(blip.forceRecoveryRecommended).toBeUndefined();
+    expect(f.timers.size).toBe(1);
+    f.run.mockImplementation(run);
+    f.setOutcome(true);
+    expect(await f.maintenance.continuePending()).toBe(true);
+    expect((await f.maintenance.state()).operation).toMatchObject({
+      requestId: state.operation!.requestId,
+      outcome: "succeeded",
+    });
+  }
+);
+
+it("settles a regular reset even if a reset listener fails", async () => {
+  const f = await fixture();
+  f.setOutcome(true);
+  f.maintenance.onHostReset(async () => {
+    throw new Error("Reset listener failed");
+  });
+  const rebind = vi.fn();
+  const settled = vi.fn();
+  f.maintenance.onHostReset(rebind);
+  f.maintenance.onSettled(settled);
+  const state = await f.maintenance.maintain({
+    action: "reinstall",
+    dataPolicy: "reset",
+  });
+  expect(state.operation?.outcome).toBe("succeeded");
+  expect(rebind).toHaveBeenCalledTimes(1);
+  expect(settled).toHaveBeenCalledExactlyOnceWith(state);
+});
+
+it("clears the original failure while the same confirmed request is preparing on Continue", async () => {
+  const f = await fixture();
+  const run = f.run.getMockImplementation()!;
+  let reject = true;
+  f.run.mockImplementation((file, args, stdin) =>
+    args[0] === "host-maintain" && reject
+      ? Promise.reject(
+          new ComputeNodeCommandError("Rejected.", "command_failed", {
+            code: "maintenance_rejected",
+            reason: "active_request",
+          })
+        )
+      : run(file, args, stdin)
+  );
+  const failed = await f.maintenance.maintain({
+    action: "reinstall",
+    dataPolicy: "reset",
+  });
+  expect(failed.operation?.failureCode).toBe("maintenance_rejected");
+  const requestId = failed.operation!.requestId;
+  reject = false;
+  const stage = f.staged.getMockImplementation()!;
+  f.staged.mockImplementationOnce(async (...args) => {
+    const during = await f.maintenance.state();
+    expect(during.operation).toMatchObject({ requestId, outcome: "pending" });
+    expect(during.operation?.failureCode).toBeUndefined();
+    return stage(...args);
+  });
+  f.setOutcome(true);
+  expect((await f.maintenance.resume(requestId)).operation).toMatchObject({
+    requestId,
+    outcome: "succeeded",
+  });
+});
+
+it("reports a damaged Comma record alongside the native historical result", async () => {
+  const f = await fixture();
+  ownerReceipt(f, externalId, "succeeded");
+  f.setOwner(externalId);
+  const intentPath = join(f.directory, "intent");
+  await mkdir(intentPath);
+  await writeFile(join(intentPath, "comma.json"), "damaged local record");
+  expect(await f.maintenance.state()).toMatchObject({
+    recordUnreadable: true,
+    operation: { requestId: externalId, outcome: "succeeded", canResume: false },
+  });
+});
+
+it("requires native confirmation with a damaged completed-force cache and rewrites it on success", async () => {
+  const f = await fixture();
+  const force = { action: "reinstall", dataPolicy: "reset", force: true } as const;
+  const cache = join(f.directory, "intent", "comma.force-completed.json");
+  f.setOutcome(true);
+  const first = await f.maintenance.maintain(force);
+  await writeFile(cache, "");
+
+  const restarted = f.newMain();
+  f.confirm.mockResolvedValueOnce(false);
+  await restarted.maintain(force);
+  expect(f.requests).toHaveLength(1);
+  expect(await readFile(cache, "utf8")).toBe("");
+
+  const second = await restarted.maintain(force);
+  expect(second.operation?.outcome).toBe("succeeded");
+  expect(f.confirm).toHaveBeenCalledTimes(3);
+  expect(f.requests).toHaveLength(2);
+  expect(JSON.parse(await readFile(cache, "utf8"))).toEqual({
+    requestId: second.operation?.requestId,
+    supersededRequestIds: [first.operation?.requestId],
+  });
+});
+
+it("allows manual and automatic maintenance with a damaged completed-force cache", async () => {
+  const f = await fixture();
+  f.setOutcome(true);
+  await f.maintenance.maintain({
+    action: "reinstall",
+    dataPolicy: "reset",
+    force: true,
+  });
+  await writeFile(join(f.directory, "intent", "comma.force-completed.json"), "");
+
+  const restarted = f.newMain();
+  const state = await restarted.state();
+  expect(state.recordUnreadable).toBeUndefined();
+  expect(restarted.canAutoUpdate(state)).toBe(true);
+  const update = { action: "update", dataPolicy: "preserve" } as const;
+  const reset = { action: "reinstall", dataPolicy: "reset" } as const;
+  expect((await restarted.maintain(update)).operation?.outcome).toBe("succeeded");
+  expect((await restarted.automaticUpdate()).operation?.outcome).toBe("succeeded");
+  expect((await restarted.maintain(reset)).operation?.outcome).toBe("succeeded");
+  expect(f.requests.slice(1)).toMatchObject([update, update, reset]);
+});
+
+it("finishes force recovery when the completed-force cache is damaged during staging", async () => {
+  const f = await fixture();
+  const force = { action: "reinstall", dataPolicy: "reset", force: true } as const;
+  const directory = join(f.directory, "intent");
+  const cache = join(directory, "comma.force-completed.json");
+  f.setOutcome(true);
+  const first = await f.maintenance.maintain(force);
+  const stage = f.staged.getMockImplementation()!;
+  f.staged.mockImplementationOnce(async (...args) => {
+    await writeFile(cache, "");
+    return stage(...args);
+  });
+  const reset = vi.fn();
+  f.maintenance.onHostReset(reset);
+
+  const second = await f.maintenance.maintain(force);
+  expect(second.operation?.outcome).toBe("succeeded");
+  expect(reset).toHaveBeenCalledTimes(1);
+  expect(await readdir(directory)).not.toContain("comma.force.json");
+  expect(JSON.parse(await readFile(cache, "utf8"))).toEqual({
+    requestId: second.operation?.requestId,
+    supersededRequestIds: [first.operation?.requestId],
+  });
+
+  const restarted = f.newMain();
+  const resetAgain = vi.fn();
+  restarted.onHostReset(resetAgain);
+  expect(await restarted.continuePending()).toBe(false);
+  expect(resetAgain).not.toHaveBeenCalled();
+  expect(f.requests).toHaveLength(2);
+});
+
+it("ignores the earliest superseded reset after seventeen completed force recoveries", async () => {
+  const f = await fixture();
+  const directory = join(f.directory, "intent");
+  const journal = join(directory, "comma.json");
+  const force = { action: "reinstall", dataPolicy: "reset", force: true } as const;
+  const predecessors = Array.from(
+    { length: 17 },
+    (_, index) => `11111111-1111-4111-8111-${String(index + 1).padStart(12, "0")}`
+  );
+  const forceIds: string[] = [];
+  let oldestRecord = "";
+  f.setOutcome(true);
+  for (const predecessor of predecessors) {
+    const intent = await saveIntent(f, predecessor);
+    const record = JSON.stringify({
+      ...intent,
+      dataPolicy: "reset",
+      nativeConfirmed: true,
+    });
+    if (predecessor === predecessors[0]) oldestRecord = record;
+    await writeFile(journal, record);
+    const { operation } = await f.maintenance.maintain(force);
+    expect(operation?.outcome).toBe("succeeded");
+    forceIds.push(operation!.requestId);
+    expect(f.fences.get(predecessor)).toBe(operation!.requestId);
+    expect(f.receipts.has(predecessor)).toBe(false);
+  }
+  expect(
+    JSON.parse(await readFile(join(directory, "comma.force-completed.json"), "utf8"))
+  ).toEqual({
+    requestId: forceIds.at(-1),
+    supersededRequestIds: predecessors,
+  });
+
+  const lock = new DatabaseSync(join(directory, "comma.sqlite"));
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    await writeFile(journal, oldestRecord);
+  } finally {
+    lock.close();
+  }
+  await expect(
+    f.run(
+      f.config.lifecyclePath,
+      ["maintenance-status"],
+      JSON.stringify({ requestId: predecessors[0] })
+    )
+  ).rejects.toThrow("accepted maintenance receipt is unavailable");
+  const restarted = f.newMain();
+  const state = await restarted.state();
+  expect(state.operation).toMatchObject({
+    requestId: forceIds.at(-1),
+    outcome: "succeeded",
+    canResume: false,
+  });
+  expect(state.forceRecoveryRecommended).toBeUndefined();
+  expect(await restarted.continuePending()).toBe(false);
+  await expect(restarted.resume(predecessors[0]!)).rejects.toThrow(
+    "confirmation is unavailable"
+  );
+  expect(f.requests).toHaveLength(17);
+  expect(f.effects).toEqual(forceIds);
+
+  await saveIntent(f, externalId);
+  expect(await restarted.continuePending()).toBe(true);
+  expect(f.effects).toEqual([...forceIds, externalId]);
 });

@@ -30,7 +30,7 @@ defmodule SalixAgent.AgentControl do
   @lifecycle_stop_timeout_ms 5_000
   @generated_id_retries 5
   @router_session_switch_retries 5
-  @station_runtime_providers ~w(codex claude)
+  @station_runtime_providers ~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot)
 
   @doc "One bounded native storage page of visible group Workers; filters never scan ahead."
   def page_workers(tenant_id, group_id, opts \\ []) do
@@ -78,6 +78,9 @@ defmodule SalixAgent.AgentControl do
           (is_nil(role) or record["role"] == role) and record["hidden"] != true and
             record["agent_id"] != task_agent and
             not SalixAgent.CollaborationPolicy.collaboration_purpose?(record["purpose"]) and
+            not SalixAgent.PrivacyCftPolicy.privacy_purpose?(record["purpose"]) and
+            not SalixAgent.CrossSwarmAskPolicy.ask_worker_purpose?(record["purpose"]) and
+            not SalixAgent.CxoDreamingPolicy.dreaming_worker_purpose?(record["purpose"]) and
             (lifecycle == "all" or archived?(record) == (lifecycle == "archived")) and
             (is_nil(source) or source == actual_source) and
             (is_nil(provider) or provider == actual_provider) and
@@ -454,7 +457,10 @@ defmodule SalixAgent.AgentControl do
   # changes after creation.
   defp reject_guest_router_escalation(%{"purpose" => purpose}, attrs) do
     if (purpose == SalixStore.TenantProfiles.guest_router_purpose() or
-          SalixAgent.CollaborationPolicy.collaboration_purpose?(purpose)) and
+          SalixAgent.CollaborationPolicy.collaboration_purpose?(purpose) or
+          SalixAgent.PrivacyCftPolicy.privacy_purpose?(purpose) or
+          SalixAgent.CrossSwarmAskPolicy.ask_worker_purpose?(purpose) or
+          SalixAgent.CxoDreamingPolicy.dreaming_worker_purpose?(purpose)) and
          (Map.has_key?(attrs, "purpose") or Map.has_key?(attrs, "disabled_tools") or
             Map.has_key?(attrs, "runtime_config") or
             Map.has_key?(attrs, "inspector_policy")),
@@ -1388,6 +1394,15 @@ defmodule SalixAgent.AgentControl do
       |> Enum.reject(fn {_k, value} -> is_nil(value) end)
       |> Map.new()
 
+    if needs_creation_materialization?(attrs, fork_source) do
+      create_with_materialization(id, attrs, fork_source, runtime_updates, rec)
+    else
+      with :ok <- settle_mutation(AgentPGStore.create_published(id, SalixAgent.State, rec)),
+           do: {:ok, rec}
+    end
+  end
+
+  defp create_with_materialization(id, attrs, fork_source, runtime_updates, rec) do
     with {:ok, owned} <-
            settle_mutation(AgentPGStore.begin_create(id, local_node_id(), SalixAgent.State, rec)) do
       materialize =
@@ -1412,6 +1427,9 @@ defmodule SalixAgent.AgentControl do
       end
     end
   end
+
+  defp needs_creation_materialization?(attrs, fork_source),
+    do: not blank?(attrs["fork_from"]) or not is_nil(fork_source)
 
   defp cleanup_creation({:error, {:commit_indeterminate, pending}}, attempts) when attempts > 0 do
     result =

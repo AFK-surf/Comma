@@ -1,5 +1,6 @@
 import { flush } from "@comma/test-utils/fake-clock";
 import { settle as waitForResponse } from "@comma/test-utils/settle";
+import { testEpoch } from "@comma/test-utils/test-clock";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,7 +25,8 @@ const portalUrl = "https://billing.stripe.com/example";
 
 async function mountBilling(
   org: string,
-  paymentMethod?: BillingOverview["payment_method"]
+  paymentMethod?: BillingOverview["payment_method"],
+  history?: BillingOverview["recent_auto_topups"]
 ) {
   const redirect = vi.fn();
   const reply = (input: RequestInfo | URL, init?: RequestInit) => {
@@ -37,10 +39,13 @@ async function mountBilling(
       return Response.json({ ok: true, data: { url: portalUrl } });
     if (endpoint.endsWith("-checkout"))
       return Response.json({ ok: true, data: { id: "session_1", url: checkoutUrl } });
-    if (endpoint === "/overview" && paymentMethod) {
+    if (endpoint === "/overview" && (paymentMethod || history)) {
       const demo = billingDemoOverview();
-      demo.payment_method = paymentMethod;
-      demo.auto_topup = { ...demo.auto_topup, paused_reason: null, paused_at: null };
+      if (paymentMethod) {
+        demo.payment_method = paymentMethod;
+        demo.auto_topup = { ...demo.auto_topup, paused_reason: null, paused_at: null };
+      }
+      if (history) demo.recent_auto_topups = history;
       return Response.json({ ok: true, data: demo });
     }
     if (url.pathname.includes("/meetings/")) {
@@ -105,28 +110,33 @@ async function mountBilling(
 }
 
 describe("CFT Billing & audit", () => {
-  it("summarizes the pool and validates the custom top-up before going to Stripe", async () => {
-    const { request, redirect, settle, user } = await mountBilling("topup");
-    expect(screen.getByText("$642.50")).toBeVisible();
-    expect(screen.getByText("$142.50")).toBeVisible();
-    expect(screen.getByText("$500.00")).toBeVisible();
-    expect(screen.getByText("642,500,000 credits")).toBeVisible();
+  it("leads with the balance and validates the custom top-up before going to Stripe", async () => {
+    const { request, redirect, settle, user } = await mountBilling("topup", {
+      has_payment_method: false,
+      brand: null,
+      last4: null,
+    });
+    const balance = within(screen.getByRole("region", { name: "Available balance" }));
+    expect(balance.getByText("$642.50")).toBeVisible();
+    expect(balance.getByText("Includes $142.50 in expiring credits")).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "Add credits" }));
     const dialog = within(screen.getByRole("dialog", { name: "Add credits" }));
-    const amount = dialog.getByRole("textbox", { name: "Amount (USD)" });
-    const checkout = dialog.getByRole("button", { name: "Continue to Stripe" });
+    const amount = dialog.getByRole("textbox", { name: "Amount" });
+    const checkout = dialog.getByRole("button", { name: "Pay with Stripe" });
+    expect(checkout).toBeEnabled();
+    await user.clear(amount);
     await user.type(amount, "4.99");
     expect(checkout).toBeDisabled();
     await user.clear(amount);
     await user.type(amount, "50000.01");
     expect(checkout).toBeDisabled();
-    await user.click(dialog.getByRole("button", { name: "$25.00" }));
+    await user.click(dialog.getByRole("button", { name: "$25" }));
     expect(amount).toHaveValue("25");
     await user.clear(amount);
     await user.type(amount, "27.15");
     await user.click(
-      dialog.getByRole("checkbox", { name: "Save this card for automatic top-ups" })
+      dialog.getByRole("checkbox", { name: "Save the card for auto top-up" })
     );
     await user.click(checkout);
 
@@ -140,18 +150,82 @@ describe("CFT Billing & audit", () => {
     expect(new Headers(posted?.headers).get("x-csrf-token")).toBe("test-csrf");
   });
 
-  it("opens hosted card setup when no card exists and blocks enabling automatic top-ups", async () => {
+  it("does not offer to replace the saved card from a top-up", async () => {
+    const { request, settle, user } = await mountBilling("topup-card");
+    await user.click(screen.getByRole("button", { name: "Add credits" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Add credits" }));
+    expect(dialog.queryByRole("checkbox")).toBeNull();
+    await user.click(dialog.getByRole("button", { name: "Pay with Stripe" }));
+    await settle();
+    expect(JSON.parse(String(request("/topup-checkout", "POST")?.body))).toEqual({
+      amount_cents: 10_000,
+      save_card: false,
+    });
+  });
+
+  it("asks for a card when an admin turns on automatic top-ups without one", async () => {
     const { request, redirect, settle, user } = await mountBilling("no-card", {
       has_payment_method: false,
       brand: null,
       last4: null,
     });
-    expect(screen.getByText("No card saved")).toBeVisible();
-    expect(screen.getByLabelText("Enable automatic top-ups")).toBeDisabled();
-    await user.click(screen.getByRole("button", { name: "Add card" }));
+    await user.click(screen.getByRole("button", { name: "Turn on" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Add a card first" }));
+    await user.click(dialog.getByRole("button", { name: "Continue to Stripe" }));
     await settle();
     expect(redirect).toHaveBeenCalledWith(checkoutUrl);
     expect(request("/setup-checkout", "POST")?.body).toBe("{}");
+    expect(request("/auto-topup", "PATCH")).toBeUndefined();
+  });
+
+  it("turns on below the threshold in one step, charges the card, and shows the result", async () => {
+    window.history.replaceState(null, "", "/?billing-state=low-balance");
+    const { request, settle, user } = await mountBilling("low-balance");
+    await user.click(screen.getByRole("button", { name: "Turn on" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Turn on auto top-up" }));
+    await user.click(
+      dialog.getByRole("button", { name: "Turn on and charge $100 now" })
+    );
+    await settle();
+    expect(JSON.parse(String(request("/auto-topup", "PATCH")?.body))).toEqual({
+      enabled: true,
+      threshold_credits: 50_000_000,
+      amount_credits: 100_000_000,
+      monthly_cap_credits: 500_000_000,
+    });
+    expect(screen.getByText("Charged $100 to the card.")).toBeVisible();
+    expect(
+      screen.getByText(
+        "When the balance falls below $50, add $100, up to $500 a month."
+      )
+    ).toBeVisible();
+    const balance = within(screen.getByRole("region", { name: "Available balance" }));
+    expect(balance.getByText("$100.00")).toBeVisible();
+    const history = within(screen.getByRole("table", { name: "Recent top-ups" }));
+    expect(history.getByText("$100.00")).toBeVisible();
+  });
+
+  it("does not promise a charge when this month's top-ups already reach the limit", async () => {
+    window.history.replaceState(null, "", "/?billing-state=low-balance");
+    // Every test starts at testEpoch: a top-up then is this month's.
+    const charged = new Date(testEpoch).toISOString();
+    const { user } = await mountBilling("capped", undefined, [
+      {
+        id: "topup_month",
+        inserted_at: charged,
+        updated_at: charged,
+        amount_credits: 500_000_000,
+        amount_cents: 50_000,
+        currency: "usd",
+        status: "succeeded",
+        failure_code: null,
+        triggered_balance_credits: 0,
+      },
+    ]);
+    await user.click(screen.getByRole("button", { name: "Turn on" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Turn on auto top-up" }));
+    expect(dialog.getByRole("button", { name: "Turn on" })).toBeEnabled();
+    expect(dialog.queryByRole("button", { name: /charge/ })).toBeNull();
   });
 
   it("shows a saved card when Stripe does not provide its brand or last four digits", async () => {
@@ -160,37 +234,70 @@ describe("CFT Billing & audit", () => {
       brand: null,
       last4: null,
     });
-    expect(screen.getByText("Card on file")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Stripe billing portal" })).toBeEnabled();
+    expect(screen.getByText("Saved card")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Change card" })).toBeEnabled();
   });
 
-  it("shows a failed charge, opens the billing portal, and lets an admin resume", async () => {
-    const { request, redirect, settle, user } = await mountBilling("resume");
-    expect(screen.getByText(/Automatic top-ups are paused/)).toBeVisible();
-    expect(screen.getByText(/visa •••• 4242/i)).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Stripe billing portal" }));
+  it("explains a paused top-up, changes the card, turns it back on, and off", async () => {
+    const { fetch, redirect, settle, user } = await mountBilling("resume");
+    expect(screen.getByText("Paused. Card declined.")).toBeVisible();
+    const history = within(screen.getByRole("table", { name: "Recent top-ups" }));
+    expect(history.getByText("Card declined")).toBeVisible();
+    expect(screen.getByText("Visa •••• 4242")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Change card" }));
     await settle();
     expect(redirect).toHaveBeenCalledWith(portalUrl);
-    await user.click(screen.getByRole("button", { name: "Resume automatic top-ups" }));
-    await settle();
-    expect(screen.getByLabelText("Enable automatic top-ups")).toBeChecked();
-    expect(screen.queryByText(/Automatic top-ups are paused/)).toBeNull();
-    expect(JSON.parse(String(request("/auto-topup", "PATCH")?.body))).toEqual({
-      enabled: true,
+
+    const patches = () =>
+      fetch.mock.calls
+        .filter(
+          ([input, init]) =>
+            String(input).includes("/auto-topup") && init?.method === "PATCH"
+        )
+        .map(([, init]) => JSON.parse(String(init?.body)));
+    const rule = {
       threshold_credits: 50_000_000,
       amount_credits: 100_000_000,
       monthly_cap_credits: 500_000_000,
-    });
+    };
+    // The balance is above the threshold, so turning on charges nothing.
+    await user.click(screen.getByRole("button", { name: "Turn on" }));
+    await user.click(
+      within(screen.getByRole("dialog", { name: "Turn on auto top-up" })).getByRole(
+        "button",
+        { name: "Turn on" }
+      )
+    );
+    await settle();
+    expect(patches()).toEqual([{ enabled: true, ...rule }]);
+    expect(screen.queryByText("Paused. Card declined.")).toBeNull();
+    expect(
+      screen.getByText(
+        "When the balance falls below $50, add $100, up to $500 a month."
+      )
+    ).toBeVisible();
+
+    // Turning off keeps the saved amounts, not an edit that was never saved.
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const edit = within(screen.getByRole("dialog", { name: "Edit auto top-up" }));
+    const amount = edit.getByRole("textbox", { name: "Top-up amount" });
+    await user.clear(amount);
+    await user.type(amount, "250");
+    await user.click(edit.getByRole("button", { name: "Turn off" }));
+    await settle();
+    expect(patches()).toEqual([
+      { enabled: true, ...rule },
+      { enabled: false, ...rule },
+    ]);
+    expect(screen.getByRole("button", { name: "Turn on" })).toBeVisible();
   });
 
   it("clears a spend cap and saves alert targets for email, Slack, Feishu, and Lark", async () => {
     const { request, settle, user } = await mountBilling("controls");
-    const cap = screen.getByRole("textbox", { name: "Daily spend cap (USD)" });
+    const cap = screen.getByRole("textbox", { name: "Daily cap" });
     expect(cap).toHaveValue("150");
     await user.clear(cap);
-    const addresses = screen.getByRole("textbox", {
-      name: "Additional email recipients",
-    });
+    const addresses = screen.getByRole("textbox", { name: "Also send to" });
     await user.clear(addresses);
     await user.type(addresses, "lin@example.com");
     await user.click(screen.getByRole("switch", { name: "Slack" }));
@@ -200,8 +307,8 @@ describe("CFT Billing & audit", () => {
     for (const channel of ["Feishu", "Lark"]) {
       const group = within(screen.getByRole("group", { name: channel }));
       for (const [label, option] of [
-        ["Swarm", "Support Desk"],
-        ["Bot connection", "Billing alerts"],
+        ["Agent Swarm", "Support Desk"],
+        ["Bot", "Billing alerts"],
         ["Channel or group", /Finance/],
       ] as const) {
         const trigger = group.getByRole("button", { name: label });
@@ -212,9 +319,8 @@ describe("CFT Billing & audit", () => {
         await user.click(picker.getByRole("button", { name: option }));
       }
     }
-    await user.click(screen.getByRole("button", { name: "Save spend controls" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
     await settle();
-    expect(request("/controls", "PATCH")).toBeDefined();
     expect(JSON.parse(String(request("/controls", "PATCH")?.body))).toEqual({
       daily_spend_cap_credits: null,
       alert_channels: { slack: false, feishu: true, lark: true },
@@ -228,10 +334,37 @@ describe("CFT Billing & audit", () => {
         lark_chat_id: "oc_finance",
       },
     });
-    expect(screen.getByText("/ No cap")).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Daily cap" })).toHaveValue("");
+    expect(screen.getByText("Saved")).toBeVisible();
   });
 
-  it("pages the audit, applies its source filter, and downloads with the applied filters", async () => {
+  it("shows a bad cap on its field and leaves alert percentages alone without caps", async () => {
+    const { request, settle, user } = await mountBilling("caps");
+    const daily = screen.getByRole("textbox", { name: "Daily cap" });
+    await user.clear(daily);
+    await user.type(daily, "0");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(
+      screen.getByText("Enter an amount above $0, or leave it blank for no cap.")
+    ).toBeVisible();
+    expect(request("/controls", "PATCH")).toBeUndefined();
+
+    // Percentages of no cap do nothing: a bad value no longer blocks the save.
+    const thresholds = screen.getByRole("textbox", { name: "Alert at (% of cap)" });
+    await user.clear(thresholds);
+    await user.type(thresholds, "abc");
+    await user.clear(daily);
+    await user.clear(screen.getByRole("textbox", { name: "Monthly cap" }));
+    expect(screen.queryByRole("textbox", { name: "Alert at (% of cap)" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await settle();
+    expect(JSON.parse(String(request("/controls", "PATCH")?.body))).toEqual({
+      daily_spend_cap_credits: null,
+      monthly_spend_cap_credits: null,
+    });
+  });
+
+  it("pages the audit, applies its source filter at once, and downloads with the applied filters", async () => {
     const { fetch, settle, user } = await mountBilling("audit");
     expect(screen.getAllByText("lin@example.com")).not.toHaveLength(0);
     const audit = within(screen.getByRole("table", { name: "Usage audit" }));
@@ -242,9 +375,12 @@ describe("CFT Billing & audit", () => {
     expect(audit.getAllByRole("row")).toHaveLength(7);
     await user.click(screen.getByRole("button", { name: "Previous page" }));
     expect(screen.getByText("1", { selector: "output" })).toBeVisible();
-    await user.click(screen.getByRole("button", { name: /All sources Source/ }));
-    await user.click(screen.getByRole("option", { name: "Team Workspace" }));
-    await user.click(screen.getByRole("button", { name: "Apply filters" }));
+    await user.click(screen.getByRole("button", { name: "Source" }));
+    await user.click(
+      within(screen.getByRole("dialog", { name: "Source" })).getByRole("button", {
+        name: "Team Workspace",
+      })
+    );
     await settle();
     expect(screen.getByRole("link", { name: "Export CSV" })).toHaveAttribute(
       "download"
@@ -266,6 +402,22 @@ describe("CFT Billing & audit", () => {
     expect(fetch.mock.calls.some(([input]) => String(input).includes("cursor=6"))).toBe(
       true
     );
+
+    // One Agent Swarm narrows the source too.
+    await user.click(screen.getByRole("button", { name: "Source" }));
+    await user.click(
+      within(screen.getByRole("dialog", { name: "Source" })).getByRole("button", {
+        name: /Support Desk/,
+      })
+    );
+    await settle();
+    const last = new URL(
+      String(fetch.mock.calls.at(-1)?.[0]),
+      "https://teams.example.com"
+    );
+    expect(last.pathname).toBe("/dashboard/api/v1/orgs/audit/billing/usage-audit");
+    expect(last.searchParams.get("source")).toBe("swarm");
+    expect(last.searchParams.get("project_id")).toBe(billingDemoSwarms[0]?.id);
   });
 
   it("shows a forbidden state on a member deep link without fetching billing data", async () => {

@@ -2,6 +2,10 @@ defmodule BridgeForTeams.Conversations do
   @moduledoc """
   Conversation read context for project-scoped dashboard surfaces.
 
+  A `"privacy"` Project's conversations are readable and writable by nobody
+  here, its org owner included (`Memberships.conversations_readable?/1`):
+  every function taking such a Project answers `{:error, :not_found}`.
+
   BridgeForTeams stores the project and agent records in Postgres, while
   conversation records live in Salix under the project's group id. This module
   keeps that Salix boundary behind the configured client implementation.
@@ -37,11 +41,16 @@ defmodule BridgeForTeams.Conversations do
   """
   @spec create_project_task_conversation(Project.t(), Agent.t(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}
+  def create_project_task_conversation(project, router, attrs, opts \\ [])
+
+  def create_project_task_conversation(%Project{kind: "privacy"}, _router, _attrs, _opts),
+    do: {:error, :not_found}
+
   def create_project_task_conversation(
         %Project{salix_group_id: group_id} = project,
         %Agent{role: "router"} = router,
         attrs,
-        opts \\ []
+        opts
       )
       when is_map(attrs) do
     attrs = stringify(attrs)
@@ -98,6 +107,15 @@ defmodule BridgeForTeams.Conversations do
   @spec create_project_task_conversation(Project.t(), Agent.t(), Agent.t(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def create_project_task_conversation(
+        %Project{kind: "privacy"},
+        _router,
+        _worker,
+        _attrs,
+        _opts
+      ),
+      do: {:error, :not_found}
+
+  def create_project_task_conversation(
         %Project{salix_group_id: group_id} = project,
         %Agent{role: "router"} = router,
         %Agent{role: "worker"} = worker,
@@ -146,6 +164,9 @@ defmodule BridgeForTeams.Conversations do
   @doc "Accept the current version of a Task after human review."
   @spec accept_project_task_review(Project.t(), String.t(), pos_integer()) ::
           {:ok, map()} | {:error, term()}
+  def accept_project_task_review(%Project{kind: "privacy"}, _conversation_id, _review_version),
+    do: {:error, :not_found}
+
   def accept_project_task_review(
         %Project{salix_group_id: group_id},
         conversation_id,
@@ -174,6 +195,9 @@ defmodule BridgeForTeams.Conversations do
   @doc "Read the canonical recurrence for a Task Schedule owned by this conversation."
   @spec get_project_task_schedule(Project.t(), String.t(), String.t()) ::
           {:ok, map()} | {:error, term()}
+  def get_project_task_schedule(%Project{kind: "privacy"}, _conversation_id, _schedule_id),
+    do: {:error, :not_found}
+
   def get_project_task_schedule(
         %Project{salix_group_id: group_id},
         conversation_id,
@@ -208,7 +232,11 @@ defmodule BridgeForTeams.Conversations do
   """
   @spec page_project_conversations(Project.t(), keyword()) ::
           {:ok, %{items: [map()], next_cursor: String.t() | nil}} | {:error, term()}
-  def page_project_conversations(%Project{salix_group_id: group_id} = project, opts \\ []) do
+  def page_project_conversations(project, opts \\ [])
+
+  def page_project_conversations(%Project{kind: "privacy"}, _opts), do: {:error, :not_found}
+
+  def page_project_conversations(%Project{salix_group_id: group_id} = project, opts) do
     limit = Keyword.get(opts, :limit, @default_limit)
     list_opts = [limit: limit] ++ if(opts[:cursor], do: [cursor: opts[:cursor]], else: [])
 
@@ -291,11 +319,16 @@ defmodule BridgeForTeams.Conversations do
   """
   @spec create_project_conversation(Project.t(), Agent.t(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}
+  def create_project_conversation(project, agent, attrs, opts \\ [])
+
+  def create_project_conversation(%Project{kind: "privacy"}, _agent, _attrs, _opts),
+    do: {:error, :not_found}
+
   def create_project_conversation(
         %Project{salix_group_id: group_id} = project,
         %Agent{} = agent,
         attrs,
-        opts \\ []
+        opts
       ) do
     attrs = stringify(attrs)
     opts = Keyword.put_new(opts, :request_id, SystemsRuntime.Proc.uuid())
@@ -329,6 +362,9 @@ defmodule BridgeForTeams.Conversations do
 
   @doc "Fetch a single project conversation."
   @spec get_project_conversation(Project.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def get_project_conversation(%Project{kind: "privacy"}, _conversation_id),
+    do: {:error, :not_found}
+
   def get_project_conversation(%Project{salix_group_id: group_id}, conversation_id) do
     Client.impl().get_group_conversation(group_id, conversation_id)
   end
@@ -342,6 +378,14 @@ defmodule BridgeForTeams.Conversations do
         ) ::
           {:ok, %{filename: String.t(), body: binary()}} | {:error, term()}
   def get_project_conversation_attachment(
+        %Project{kind: "privacy"},
+        _conversation_id,
+        _message_id,
+        _index
+      ),
+      do: {:error, :not_found}
+
+  def get_project_conversation_attachment(
         %Project{salix_group_id: group_id},
         conversation_id,
         message_id,
@@ -353,10 +397,15 @@ defmodule BridgeForTeams.Conversations do
   @doc "List participants for a project conversation."
   @spec list_project_conversation_participants(Project.t(), String.t(), keyword()) ::
           {:ok, [map()]} | {:error, term()}
+  def list_project_conversation_participants(project, conversation_id, opts \\ [])
+
+  def list_project_conversation_participants(%Project{kind: "privacy"}, _conversation_id, _opts),
+    do: {:error, :not_found}
+
   def list_project_conversation_participants(
         %Project{salix_group_id: group_id},
         conversation_id,
-        opts \\ []
+        opts
       ) do
     case Client.impl().list_group_conversation_participants(group_id, conversation_id, opts) do
       {:ok, %{"participants" => participants}} when is_list(participants) ->
@@ -378,10 +427,15 @@ defmodule BridgeForTeams.Conversations do
   """
   @spec get_project_conversation_with_messages(Project.t(), String.t(), keyword()) ::
           {:ok, %{conversation: map(), messages: [map()]}} | {:error, term()}
+  def get_project_conversation_with_messages(project, conversation_id, opts \\ [])
+
+  def get_project_conversation_with_messages(%Project{kind: "privacy"}, _conversation_id, _opts),
+    do: {:error, :not_found}
+
   def get_project_conversation_with_messages(
         %Project{salix_group_id: group_id},
         conversation_id,
-        opts \\ []
+        opts
       ) do
     limit = Keyword.get(opts, :limit, @default_limit)
 
@@ -408,10 +462,15 @@ defmodule BridgeForTeams.Conversations do
   @doc "List messages for a project conversation."
   @spec list_project_conversation_messages(Project.t(), String.t(), keyword()) ::
           {:ok, [map()]} | {:error, term()}
+  def list_project_conversation_messages(project, conversation_id, opts \\ [])
+
+  def list_project_conversation_messages(%Project{kind: "privacy"}, _conversation_id, _opts),
+    do: {:error, :not_found}
+
   def list_project_conversation_messages(
         %Project{salix_group_id: group_id},
         conversation_id,
-        opts \\ []
+        opts
       ) do
     limit = Keyword.get(opts, :limit, @default_limit)
     message_opts = opts |> Keyword.take([:after_id, :tail]) |> Keyword.put(:limit, limit)
@@ -451,11 +510,21 @@ defmodule BridgeForTeams.Conversations do
   """
   @spec send_project_conversation_message(Project.t(), String.t(), String.t(), keyword()) ::
           {:ok, map()} | {:error, term()}
+  def send_project_conversation_message(project, conversation_id, text, opts \\ [])
+
+  def send_project_conversation_message(
+        %Project{kind: "privacy"},
+        _conversation_id,
+        _text,
+        _opts
+      ),
+      do: {:error, :not_found}
+
   def send_project_conversation_message(
         %Project{salix_group_id: group_id} = project,
         conversation_id,
         text,
-        opts \\ []
+        opts
       ) do
     text = String.trim(to_string(text || ""))
 
@@ -474,6 +543,9 @@ defmodule BridgeForTeams.Conversations do
       end
     end
   end
+
+  def ensure_project_bft_participant(%Project{kind: "privacy"}, _conversation_id),
+    do: {:error, :not_found}
 
   def ensure_project_bft_participant(
         %Project{salix_group_id: group_id},
@@ -583,13 +655,21 @@ defmodule BridgeForTeams.Conversations do
   @doc "Read durable delivery/session diagnostics for one project conversation participant."
   @spec project_conversation_delivery_status(Project.t(), String.t(), keyword()) ::
           {:ok, map()} | {:error, term()}
+  def project_conversation_delivery_status(project, conversation_id, opts \\ [])
+
+  def project_conversation_delivery_status(%Project{kind: "privacy"}, _conversation_id, _opts),
+    do: {:error, :not_found}
+
   def project_conversation_delivery_status(
         %Project{salix_group_id: group_id},
         conversation_id,
-        opts \\ []
+        opts
       ) do
     Client.impl().group_conversation_delivery_status(group_id, conversation_id, opts)
   end
+
+  def redeliver_message(%Project{kind: "privacy"}, _conversation_id, _attrs),
+    do: {:error, :not_found}
 
   def redeliver_message(%Project{salix_group_id: group_id}, conversation_id, attrs),
     do:
@@ -602,6 +682,13 @@ defmodule BridgeForTeams.Conversations do
   @doc "Read the public activity projection for one project conversation participant."
   @spec project_conversation_participant_status(Project.t(), String.t(), String.t()) ::
           {:ok, map()} | {:error, term()}
+  def project_conversation_participant_status(
+        %Project{kind: "privacy"},
+        _conversation_id,
+        _participant_id
+      ),
+      do: {:error, :not_found}
+
   def project_conversation_participant_status(
         %Project{salix_group_id: group_id},
         conversation_id,
@@ -620,6 +707,13 @@ defmodule BridgeForTeams.Conversations do
   @doc "Read public activity projections for already-loaded participants."
   @spec project_conversation_participant_statuses(Project.t(), String.t(), [map()]) ::
           {:ok, %{String.t() => map()}} | {:error, term()}
+  def project_conversation_participant_statuses(
+        %Project{kind: "privacy"},
+        _conversation_id,
+        _participants
+      ),
+      do: {:error, :not_found}
+
   def project_conversation_participant_statuses(_project, _conversation_id, []), do: {:ok, %{}}
 
   def project_conversation_participant_statuses(
@@ -736,6 +830,9 @@ defmodule BridgeForTeams.Conversations do
       }
     ]
   end
+
+  defp mutate_project_task_schedule(%Project{kind: "privacy"}, _id, _action, _attrs, _opts),
+    do: {:error, :not_found}
 
   defp mutate_project_task_schedule(
          %Project{salix_group_id: group_id} = project,

@@ -32,6 +32,9 @@ defmodule Comma.Conversations do
   @task_order_id_limit 500
   @conversation_page_default 50
   @conversation_page_max 50
+  @task_origin_page_limit 21
+  @task_origin_max_messages 10
+  @task_origin_burst_window_seconds 1_800
 
   @public_activity_keys [
     "phase",
@@ -1056,7 +1059,12 @@ defmodule Comma.Conversations do
   def get(user, session, group_id, conversation_id, opts \\ []) do
     with {:ok, workspace, binding} <-
            authorize_conversation_read(user, session, group_id, conversation_id),
-         {:ok, conversation} <- read_conversation(workspace, binding, opts) do
+         {:ok, conversation} <-
+           read_conversation(
+             workspace,
+             binding,
+             Keyword.merge(opts, user: user, session: session)
+           ) do
       {:ok, messages_after(conversation, Keyword.get(opts, :after_seq))}
     end
   end
@@ -1576,11 +1584,13 @@ defmodule Comma.Conversations do
       client = Comma.Salix.Client.impl()
 
       if callback_exported?(client, :list_group_conversation_message_page, 3) do
+        page_opts = if slim, do: opts, else: Keyword.put(opts, :reply_previews, true)
+
         with {:ok, page} <-
                client.list_group_conversation_message_page(
                  workspace,
                  salix_conversation_id(binding),
-                 opts
+                 page_opts
                ) do
           {:ok, if(slim, do: Map.update(page, "messages", [], &Enum.map(&1, slim)), else: page)}
         end
@@ -1610,11 +1620,12 @@ defmodule Comma.Conversations do
 
     with {:ok, slim} <- page_view(view),
          {:ok, workspace, binding} <- authorize_member(user, session, group_id, conversation_id),
+         page_opts = if(slim, do: opts, else: Keyword.put(opts, :reply_previews, true)),
          {:ok, page} <-
            Comma.Salix.Client.impl().list_group_conversation_message_page(
              workspace,
              salix_conversation_id(binding),
-             opts
+             page_opts
            ) do
       {:ok, if(slim, do: Map.update(page, "messages", [], &Enum.map(&1, slim)), else: page)}
     end
@@ -1779,8 +1790,9 @@ defmodule Comma.Conversations do
         @suggestion_max_pages
       )
     else
-      with {:ok, conversation} <-
-             read_conversation(workspace, binding, message_limit: @suggestion_page_limit) do
+      read_opts = [message_limit: @suggestion_page_limit, reply_previews: false]
+
+      with {:ok, conversation} <- read_conversation(workspace, binding, read_opts) do
         {:ok, conversation["messages"] || []}
       end
     end
@@ -2414,12 +2426,182 @@ defmodule Comma.Conversations do
        |> Map.put("message_count", salix_conversation["message_count"] || length(messages))
        |> put_optional("review_version", task_review_version(salix_conversation))
        |> put_task_run(workspace, binding, salix_conversation)
-       |> Map.put("messages", messages)}
+       |> Map.put("messages", messages)
+       |> put_task_origin_message(workspace, salix_conversation, opts)}
     else
       false -> {:error, :not_found}
       {:error, _} = error -> error
     end
   end
+
+  # When a Task was created from user message(s) in the Workspace's Router chat,
+  # include that originating user burst (display-only; never written to the Task
+  # transcript or sent to the Worker) on initial snapshot reads for callers
+  # authorized to read the parent Router chat. Never leaks to guest/restricted
+  # sessions, channel panels, collaboration groups, or other users.
+  defp put_task_origin_message(detail, workspace, salix_conversation, opts) do
+    user = Keyword.get(opts, :user)
+    session = Keyword.get(opts, :session)
+    after_seq = Keyword.get(opts, :after_seq)
+
+    parent_conversation_id =
+      nonempty_string(get_in(salix_conversation, ["source_refs", "parent_conversation_id"]))
+
+    parent_message_id =
+      nonempty_string(get_in(salix_conversation, ["source_refs", "parent_message_id"]))
+
+    with true <- is_nil(after_seq),
+         true <- is_binary(parent_conversation_id) and is_binary(parent_message_id),
+         true <- authorized_parent_origin_read?(user, session, workspace, parent_conversation_id),
+         {:ok, %{"actor_type" => "user"} = anchor} <-
+           Comma.Salix.Client.get_group_conversation_message(
+             workspace,
+             parent_conversation_id,
+             parent_message_id
+           ),
+         true <- origin_user_message?(anchor) do
+      origin_messages =
+        collect_task_origin_messages(
+          workspace,
+          parent_conversation_id,
+          anchor,
+          salix_conversation
+        )
+
+      detail
+      |> Map.put("parent_conversation_id", parent_conversation_id)
+      |> Map.put("parent_message", anchor)
+      |> Map.put("parent_messages", origin_messages)
+    else
+      _ -> detail
+    end
+  end
+
+  defp collect_task_origin_messages(workspace, parent_conversation_id, anchor, salix_conversation) do
+    client = Comma.Salix.Client.impl()
+    anchor_seq = anchor["seq"]
+
+    with true <- is_integer(anchor_seq) and anchor_seq > 0,
+         true <- callback_exported?(client, :list_group_conversation_message_page, 3),
+         {:ok, %{"messages" => page_messages}} when is_list(page_messages) <-
+           client.list_group_conversation_message_page(
+             workspace,
+             parent_conversation_id,
+             around: anchor_seq,
+             limit: @task_origin_page_limit
+           ) do
+      before_anchor =
+        page_messages
+        |> Enum.filter(&(is_integer(&1["seq"]) and &1["seq"] < anchor_seq))
+        |> Enum.sort_by(& &1["seq"], :desc)
+        |> take_consecutive_origin_messages(anchor, :backward, nil)
+        |> Enum.reverse()
+
+      task_created_at = origin_timestamp_seconds(salix_conversation["created_at"])
+
+      after_anchor =
+        if is_integer(task_created_at) do
+          page_messages
+          |> Enum.filter(&(is_integer(&1["seq"]) and &1["seq"] > anchor_seq))
+          |> Enum.sort_by(& &1["seq"], :asc)
+          |> take_consecutive_origin_messages(anchor, :forward, task_created_at)
+        else
+          []
+        end
+
+      (before_anchor ++ [anchor] ++ after_anchor)
+      |> Enum.uniq_by(& &1["message_id"])
+      |> Enum.take(-@task_origin_max_messages)
+    else
+      _ -> [anchor]
+    end
+  end
+
+  defp take_consecutive_origin_messages(candidates, anchor, direction, task_created_at) do
+    {kept, _last} =
+      Enum.reduce_while(candidates, {[], anchor}, fn msg, {acc, adjacent} ->
+        if same_origin_user_message?(msg, anchor) and
+             within_origin_burst_gap?(msg, adjacent, direction) and
+             allowed_forward_origin_time?(msg, direction, task_created_at) do
+          {:cont, {[msg | acc], msg}}
+        else
+          {:halt, {acc, adjacent}}
+        end
+      end)
+
+    Enum.reverse(kept)
+  end
+
+  defp origin_user_message?(%{"actor_type" => "user"} = msg) do
+    is_nil(msg["source_agent_id"]) and
+      msg["tombstone"] != true and
+      msg["kind"] in [nil, "message"]
+  end
+
+  defp origin_user_message?(_msg), do: false
+
+  defp same_origin_user_message?(msg, anchor) do
+    origin_user_message?(msg) and
+      (is_nil(msg["user_id"]) or is_nil(anchor["user_id"]) or
+         msg["user_id"] == anchor["user_id"])
+  end
+
+  defp within_origin_burst_gap?(msg, adjacent, direction) do
+    msg_ts = origin_timestamp_seconds(msg["created_at"])
+    adj_ts = origin_timestamp_seconds(adjacent["created_at"])
+
+    case {msg_ts, adj_ts, direction} do
+      {m, a, :backward} when is_integer(m) and is_integer(a) ->
+        a - m >= 0 and a - m <= @task_origin_burst_window_seconds
+
+      {m, a, :forward} when is_integer(m) and is_integer(a) ->
+        m - a >= 0 and m - a <= @task_origin_burst_window_seconds
+
+      _ ->
+        true
+    end
+  end
+
+  defp allowed_forward_origin_time?(_msg, :backward, _task_created_at), do: true
+
+  defp allowed_forward_origin_time?(msg, :forward, task_created_at)
+       when is_integer(task_created_at) do
+    case origin_timestamp_seconds(msg["created_at"]) do
+      msg_ts when is_integer(msg_ts) -> msg_ts <= task_created_at
+      _ -> false
+    end
+  end
+
+  defp allowed_forward_origin_time?(_msg, :forward, _task_created_at), do: false
+
+  defp origin_timestamp_seconds(ts) when is_integer(ts) and ts > 10_000_000_000,
+    do: div(ts, 1_000)
+
+  defp origin_timestamp_seconds(ts) when is_integer(ts) and ts > 0, do: ts
+
+  defp origin_timestamp_seconds(ts) when is_float(ts) and ts > 10_000_000_000,
+    do: div(trunc(ts), 1_000)
+
+  defp origin_timestamp_seconds(ts) when is_float(ts) and ts > 0, do: trunc(ts)
+  defp origin_timestamp_seconds(_ts), do: nil
+
+  defp authorized_parent_origin_read?(user, session, workspace, parent_conversation_id)
+       when is_map(user) and is_map(session) and is_map(workspace) do
+    owner_id = workspace["owner_user_id"]
+    router_conv_id = workspace["router_conversation_id"]
+    group_id = workspace["default_group_id"]
+
+    session["session_source"] != "channel_task_panel" and
+      session["restricted"] != true and
+      is_nil(workspace["home_group_id"]) and
+      is_binary(router_conv_id) and
+      parent_conversation_id == router_conv_id and
+      (is_nil(owner_id) or owner_id == "" or user["id"] == owner_id) and
+      Workspaces.group_session_scope(session, group_id, parent_conversation_id) == :ok
+  end
+
+  defp authorized_parent_origin_read?(_user, _session, _workspace, _parent_conversation_id),
+    do: false
 
   defp snapshot_read_opts(opts) do
     tail =
@@ -2428,12 +2610,19 @@ defmodule Comma.Conversations do
         @transcript_limit
       )
 
-    case Keyword.get(opts, :after_seq) do
-      after_seq when is_integer(after_seq) and after_seq >= 0 ->
-        [tail: tail, after_seq: after_seq]
+    base =
+      case Keyword.get(opts, :after_seq) do
+        after_seq when is_integer(after_seq) and after_seq >= 0 ->
+          [tail: tail, after_seq: after_seq]
 
-      _ ->
-        [tail: tail]
+        _ ->
+          [tail: tail]
+      end
+
+    if Keyword.get(opts, :reply_previews, true) == false do
+      base
+    else
+      base ++ [reply_previews: true]
     end
   end
 
@@ -3005,6 +3194,9 @@ defmodule Comma.Conversations do
       "parent_message_id",
       nonempty_string(get_in(salix_conversation, ["source_refs", "parent_message_id"]))
     )
+    # The text of the Task's latest Agent Message, its Worker's reply or the
+    # Router's brief or request: the second line of the Task in a list.
+    |> put_optional("latest_agent_text", nonempty_string(salix_conversation["latest_agent_text"]))
     |> Map.put("labels", labels)
   end
 
@@ -3067,6 +3259,7 @@ defmodule Comma.Conversations do
       "requested_by_avatar",
       "together",
       "parent_message_id",
+      "latest_agent_text",
       "loop",
       "pull_request",
       "created_at",

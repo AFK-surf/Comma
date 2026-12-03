@@ -249,6 +249,28 @@ defmodule SalixAgent.Tools.OAuth do
     end
   end
 
+  # Under the CFT organization's strict Swarm governance only one of the
+  # Group's leads starts an authorization, for a personal or a shared account
+  # (`SalixAgent.SwarmGovernance`). A Group that cannot be read refuses.
+  defp ensure_governed_requester!(group_id, tenant, ctx) do
+    case SalixAgent.SwarmGovernance.group(group_id, tenant) do
+      {:ok, group} ->
+        if SalixAgent.SwarmGovernance.strict?(group) and
+             not SalixAgent.SwarmGovernance.lead?(
+               group,
+               SalixAgent.SwarmGovernance.requester_key(ctx)
+             ) do
+          raise "In this Agent Swarm only its lead may connect an account. Nothing was started. " <>
+                  "Tell the person to ask the Agent Swarm's lead."
+        end
+
+        :ok
+
+      {:error, _reason} ->
+        raise "who may connect an account here could not be read just now; try again"
+    end
+  end
+
   # Authorizing an alias replaces its connection and revokes the old one, so
   # nobody takes over another person's alias.
   defp ensure_alias_free!(group_id, provider, alias_, owner) do
@@ -348,7 +370,8 @@ defmodule SalixAgent.Tools.OAuth do
     alias_ = required_arg(args, "alias")
     required_arg(args, "reason")
 
-    {_tenant, group_id} = oauth_context!(ctx.agent_id)
+    {tenant, group_id} = oauth_context!(ctx.agent_id)
+    ensure_governed_requester!(group_id, tenant, ctx)
     owner = requested_owner!(args, ctx)
     ensure_alias_free!(group_id, provider, alias_, owner)
 
@@ -398,6 +421,7 @@ defmodule SalixAgent.Tools.OAuth do
         "provider" => provider,
         "alias" => alias_,
         "owner" => owner,
+        "authorized_by" => OAuthCredentials.acting_for(ctx),
         "scopes" => scopes,
         "device_code" => device["device_code"],
         "origin" => "agent",
@@ -476,6 +500,7 @@ defmodule SalixAgent.Tools.OAuth do
       "provider" => provider,
       "alias" => alias_,
       "owner" => owner,
+      "authorized_by" => OAuthCredentials.acting_for(ctx),
       "fields" => fields,
       "scopes" => scopes,
       "code_verifier" => code_verifier,

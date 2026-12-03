@@ -2,6 +2,7 @@
 // pool's choice among the station's profiles, kept while usable, moved off one whose allowance ran out, and changed by
 // hand (profile, model, effort, fast). How profiles are doing comes from outside (the accounts module's checks and
 // allowances: `setHealth`); which ran into their allowance lately is kept here.
+import type { RuntimeKind } from "../agents/runtime.ts";
 import type { Clock } from "effect";
 import { log } from "../ops/log.ts";
 import { tr, type Lang, stationLang } from "../ops/i18n.ts";
@@ -149,7 +150,7 @@ export class Accounts {
 
   /// The reasoning levels every eligible account offers for a model (a pinned account may offer more): automatic
   /// selection must work on every one, quota failover included.
-  modelEfforts(runtime: "claude" | "codex", model: string | null, pinned: string | null): string[] {
+  modelEfforts(runtime: RuntimeKind, model: string | null, pinned: string | null): string[] {
     const profiles = this.deps
       .config()
       .profiles.filter((p) => p.runtimes.includes(runtime))

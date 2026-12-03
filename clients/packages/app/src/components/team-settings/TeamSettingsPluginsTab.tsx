@@ -180,7 +180,7 @@ export function useTeamSettingsPluginsTab(
         ...(chosen.summary ? { description: chosen.summary } : {}),
         ...(!chosen.locked
           ? {
-              actions: (
+              titleAction: (
                 <Button
                   className={settingsCompactButtonClassName}
                   hierarchy="secondary-gray"

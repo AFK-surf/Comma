@@ -812,7 +812,6 @@ defmodule BridgeForTeams.Plugins do
 
       case Observability.record_audit(%{
              org_id: org.id,
-             project_id: project && project.id,
              actor_user_id: Keyword.get(opts, :actor_user_id),
              actor_label: Keyword.get(opts, :actor_label),
              action: action,
@@ -840,7 +839,6 @@ defmodule BridgeForTeams.Plugins do
     if audit_enabled?(opts) do
       case Observability.record_write_attempt(%{
              org_id: org_id,
-             project_id: project_id,
              actor_user_id: Keyword.get(opts, :actor_user_id),
              actor_label: Keyword.get(opts, :actor_label),
              action: action,
@@ -851,7 +849,10 @@ defmodule BridgeForTeams.Plugins do
              reason: reason,
              request_id: Keyword.get(opts, :request_id, SystemsRuntime.Proc.uuid()),
              surface: "plugins",
+             # `project_id` names the Swarm for the audit trail's readers
+             # (`Observability.page_audit_logs/2`).
              metadata: %{
+               "project_id" => audit_project_id(project_id),
                "owner_scope" => attrs["owner_scope"],
                "plugin_id_configured" => not blank?(attrs["plugin_id"]),
                "name_configured" => not blank?(attrs["name"])
@@ -869,8 +870,18 @@ defmodule BridgeForTeams.Plugins do
 
   defp maybe_record_write_attempt(_result, _action, _org_id, _project_id, _attrs, _opts), do: :ok
 
+  defp audit_project_id(project_id) do
+    case is_binary(project_id) && Ecto.UUID.cast(project_id) do
+      {:ok, id} -> id
+      _ -> nil
+    end
+  end
+
+  # `project_id` names the Swarm for the audit trail's readers
+  # (`Observability.page_audit_logs/2`).
   defp audit_metadata(%Organization{} = org, project, attrs, extra) do
     %{
+      "project_id" => project && project.id,
       "salix_tenant_id" => org.salix_tenant_id,
       "salix_group_id" => project && project.salix_group_id,
       "owner_scope" => attrs["owner_scope"],

@@ -79,19 +79,33 @@ def permanent (provider reason : String) : Term :=
 def transport (provider : Term) (reason : Term) : Term :=
   .tuple [a "error", (base provider (b "transport_error") (b "LLM provider transport failed") true).put (b "reason") (preview reason)]
 
-def http (provider status body : Term) : KernelM Term := do
+private def httpError (provider status body : Term) : KernelM Term := do
   let retryable := match status with | .integer n => n == 408 || n == 429 || n ≥ 500 | _ => false
   let over := status != i 429 && status != i 401 && status != i 403 && overflow body
   let thinkingSig := provider == b "anthropic" && status == i 400 && !over && thinkingSignatureInvalid body
   let category := if over then "context_overflow" else if retryable then "retryable_provider_error" else "permanent_provider_error"
   let message ← if over then pure (b "LLM provider rejected the request as over context") else cat [b "LLM provider returned HTTP ", status]
   let err := (base provider (b category) message (!over && retryable)).put (b "status") status |>.put (b "body") (preview body)
-  let err := if thinkingSig then err.put (b "reason") (b "thinking_signature_invalid") else err
-  return .tuple [a "error", err]
+  return if thinkingSig then err.put (b "reason") (b "thinking_signature_invalid") else err
+
+def http (provider status body : Term) : KernelM Term := do
+  return .tuple [a "error", ← httpError provider status body]
+
+/-- The HTTP status of a failure that an OpenAI protocol can also report inside an HTTP 200 answer. -/
+private def answerStatus (details : Term) : Option Int :=
+  let error := if (get details "error").isMap then get details "error" else details
+  [("server_is_overloaded", 529), ("rate_limit_exceeded", 429), ("server_error", 500)].findSome? fun (code, status) =>
+    if get error "code" == b code || get error "type" == b code then some status else none
 
 def state (provider status details : Term) : KernelM Term := do
   if !member status ["incomplete", "failed", "cancelled", "expired"] then return nil
   let over := overflow details
+  -- Overload, a rate limit and a server fault are the same failure with a status or inside an answer.
+  if let (false, true, some code) := (over, status == b "failed", answerStatus details) then
+    let body := match ← Json.encode details with | some raw => Term.binary raw | none => details
+    let err ← httpError provider (i code) body
+    let message ← cat [b "LLM provider response ended as ", status]
+    return .tuple [a "error", err.put (b "message") message |>.put (b "provider_status") status]
   let category := if over then "context_overflow" else "permanent_provider_error"
   let message ← if over then pure (b "LLM provider rejected the request as over context") else cat [b "LLM provider response ended as ", status]
   return .tuple [a "error", (base provider (b category) message).put (b "provider_status") status |>.put (b "details") (preview details)]

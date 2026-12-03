@@ -13,7 +13,7 @@
 .comma-recording-block > div:first-child > svg {
   transition: color 50ms ease-out;
 }
-.comma-recording-block[data-paused] > div:first-child > svg {
+.comma-recording-block:is([data-paused], [data-waiting]) > div:first-child > svg {
   color: var(--color-ai-input-panel-icon-disabled);
 }
 .comma-draggable-recorder {
@@ -58,6 +58,17 @@
   width: var(--meeting-recorder-width);
   max-width: min(100%, calc(100vw - var(--spacing-xl) * 2));
   min-width: 0;
+}
+/* A meeting-detected card keeps its app's name on one line: it grows past the
+   shared width to fit it, up to its own cap, and a longer name truncates. */
+.comma-recorder-motion:has(.comma-meeting-recorder[data-phase="detected"]) {
+  width: max-content;
+  min-width: min(var(--meeting-recorder-width), calc(100vw - var(--spacing-xl) * 2));
+  max-width: min(
+    var(--meeting-recorder-detected-max-width),
+    100%,
+    calc(100vw - var(--spacing-xl) * 2)
+  );
 }
 .comma-meeting-recorder {
   position: relative;
@@ -116,7 +127,8 @@
 }
 .comma-recorder-subtitle {
   display: flex;
-  align-items: center;
+  /* The app's mark sits on the first line, should the text ever wrap. */
+  align-items: flex-start;
   gap: var(--spacing-xs);
   margin-top: var(--spacing-xxs);
   color: var(--color-text-secondary);
@@ -126,6 +138,14 @@
 .comma-recorder-product {
   display: inline-flex;
   flex-shrink: 0;
+  align-items: center;
+  height: var(--text-mini--line-height);
+}
+.comma-meeting-recorder[data-phase="detected"] .comma-recorder-subtitle-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .comma-recorder-product img {
   width: var(--spacing-xl);
@@ -375,6 +395,26 @@
   gap: var(--spacing-xs);
   font-size: var(--text-mini);
   line-height: var(--text-mini--line-height);
+}
+
+/* Split Start: the chevron shares the button's border and outer radius. */
+.comma-recorder-start-group {
+  display: inline-flex;
+}
+.comma-meeting-recorder
+  .comma-recorder-start-group
+  > .comma-recorder-start:not(:last-child) {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+.comma-meeting-recorder .comma-recorder-start-more {
+  width: var(--meeting-recorder-start-button-height);
+  height: var(--meeting-recorder-start-button-height);
+  min-height: var(--meeting-recorder-start-button-height);
+  margin-inline-start: calc(-1 * var(--border-width-default));
+  padding: 0;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
 }
 
 /* Geometry and visibility use separate compositor animations. */

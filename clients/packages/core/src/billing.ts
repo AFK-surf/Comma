@@ -194,12 +194,36 @@ function grantScope(summary: BillingSummary): string {
   return JSON.stringify(summary.active_grants.map((grant) => grant.id).toSorted());
 }
 
+/**
+ * What a Team Workspace's member has run out of: the org's shared pool, else their own cap. A suspended pool (the
+ * member is no longer in the org) or one not read says nothing.
+ */
+export function teamExhaustion(summary: BillingSummary): CreditWarning["scope"] {
+  const pool = summary.team_pool;
+  if (!pool || pool.status === "suspended") return undefined;
+  if (
+    typeof pool.pool_remaining_credits === "number" &&
+    pool.pool_remaining_credits <= 0
+  )
+    return "team_pool_exhausted";
+  if (
+    typeof pool.member_remaining_credits === "number" &&
+    pool.member_remaining_credits <= 0
+  )
+    return "team_member_cap";
+  return undefined;
+}
+
 /** The warning a summary calls for, before any dismissal. */
 export function creditWarning(
   summary: BillingSummary,
   plans: readonly BillingPlan[]
 ): CreditWarning | null {
-  if (summary.managed_by_org) return null;
+  if (summary.managed_by_org) {
+    // An org pays: its member has no plan or grant to measure, only whether the pool or their cap is spent.
+    const scope = teamExhaustion(summary);
+    return scope ? { percent: 0, threshold: 0, scope } : null;
+  }
   const allowance = creditAllowance(summary, plans);
   // The summary lists only unexpired grants. With none left there is no allowance to compare against, but billed work
   // is already refused, so that reads as exhausted rather than unknown.
@@ -481,7 +505,8 @@ export class Billing {
             const account = ctx.session.current();
             const summary = account?.doc<BillingSummary>(summaryDoc(workspace))?.value;
             const warning = this.#warningValue(workspace);
-            if (!account || !summary || !warning) return null;
+            // A team stop is the org's to lift: closing it keeps nothing.
+            if (!account || !summary || !warning || warning.scope) return null;
             account.setMeta(dismissalKey(summary.billing_account_id), {
               grants: grantScope(summary),
               threshold: warning.threshold,
@@ -921,9 +946,11 @@ export class Billing {
     const account = this.#ctx.session.current();
     if (!account || this.#warningFailed.has(workspace)) return null;
     const summary = account.doc<BillingSummary>(summaryDoc(workspace))?.value;
-    if (summary?.managed_by_org === true) return null;
+    if (!summary) return null;
+    // A team warning needs no plans and is not dismissed: only the org's admin can lift it.
+    if (summary.managed_by_org === true) return creditWarning(summary, []);
     const plans = account.doc<BillingPlan[]>(PLANS_DOC)?.value;
-    if (!summary || !plans) return null;
+    if (!plans) return null;
     const warning = creditWarning(summary, plans);
     if (!warning) return null;
     const dismissal = account.meta<Dismissal>(dismissalKey(summary.billing_account_id));

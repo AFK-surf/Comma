@@ -232,7 +232,7 @@ defmodule CommaWeb.RouterCreatedWorkersTest do
     assert length(workers(c.workspace)) == 1
   end
 
-  test "meeting-tasks maps task model selection billing and transient failures instead of 400",
+  test "meeting-tasks routes an unfunded workspace and maps transient failures instead of 400",
        c do
     alias SalixAgent.DecideFixture
 
@@ -252,7 +252,8 @@ defmodule CommaWeb.RouterCreatedWorkersTest do
       ]
     }
 
-    # Unfunded workspace with routing enabled: decision metering rejects -> HTTP 402.
+    # Unfunded workspace with routing enabled: the platform routing decision is
+    # recorded, not charged, so an empty pool does not refuse the Task.
     unfunded_user =
       admin_req(:post, "/v1/comma/admin/users",
         json: %{
@@ -292,29 +293,15 @@ defmodule CommaWeb.RouterCreatedWorkersTest do
       "archive_date" => "2026-10-02"
     }
 
-    billing_resp =
-      user_req(unfunded_token, :post, "/v1/comma/groups/#{unfunded_group}/meeting-tasks",
-        json: meeting_entry
-      )
-      |> expect_status(402)
-
-    assert billing_resp.body == %{
-             "error" => "billing_unavailable",
-             "reason" => "insufficient_credits"
-           }
-
-    # Once funded, retrying the exact same meeting entry succeeds with HTTP 200.
-    fund!(unfunded)
-
-    recovered =
+    routed =
       user_req(unfunded_token, :post, "/v1/comma/groups/#{unfunded_group}/meeting-tasks",
         json: meeting_entry
       )
       |> expect_status(200)
       |> Map.fetch!(:body)
 
-    assert recovered["group_id"] == unfunded_group
-    assert is_binary(recovered["task_id"])
+    assert routed["group_id"] == unfunded_group
+    assert is_binary(routed["task_id"])
 
     # Decision provider unconfigured/unavailable on a funded workspace -> HTTP 503, not 400.
     group = c.workspace["default_group_id"]

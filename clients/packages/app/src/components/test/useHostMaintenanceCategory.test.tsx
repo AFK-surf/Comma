@@ -206,3 +206,14 @@ it("titles a failed request as preparing while its continuation is submitted", a
   await act(async () => finish({ ...installed, operation: failed }));
   expect(result.current.title).toBe("Maintenance is incomplete");
 });
+
+it("does not dispatch Continue for a receipt owned by another client", async () => {
+  mock.read.mockResolvedValue({
+    ...installed,
+    operation: { ...operation, canResume: false },
+  });
+  const { result } = renderHook(() => useHostMaintenanceCategory(true, 0));
+  await act(async () => {});
+  await act(async () => result.current.resume());
+  expect(mock.resume).not.toHaveBeenCalled();
+});

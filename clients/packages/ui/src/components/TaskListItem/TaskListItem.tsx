@@ -35,7 +35,10 @@ import {
   taskListItemSelected,
   taskListItemChecked,
   taskListItemSidebarBadges,
+  taskListItemSidebarLine,
   taskListItemSidebarMain,
+  taskListItemSidebarStack,
+  taskListItemSubtitle,
   taskListItemTailByLayout,
   taskListItemTailContents,
   taskListItemTailDate,
@@ -76,6 +79,11 @@ export interface TaskListItemProps extends Omit<
    * one transitions in place (`TitleSwap`); a row reused for another shows it at once.
    */
   titleIdentity?: Key | undefined;
+  /**
+   * A second, quieter line under the title (sidebar layout only), such as the
+   * latest words said in the Task. A row without one stays one line high.
+   */
+  subtitle?: ReactNode;
   /** Chips shown after the title, ahead of the tail. */
   badges?: ReactNode;
   /** Sits ahead of the status icon (content layout only): a selection checkbox. */
@@ -207,6 +215,20 @@ const TaskListItemTitle = ({
     </span>
   );
 
+/** A sidebar row's title line, and its subtitle line under it when it has one. */
+const SidebarLines = ({
+  children,
+  subtitle,
+}: {
+  children: ReactNode;
+  subtitle: ReactNode;
+}) => (
+  <div className={taskListItemSidebarStack}>
+    <div className={taskListItemSidebarLine}>{children}</div>
+    {subtitle}
+  </div>
+);
+
 export const TaskListItem = ({
   as: element = "div",
   icon,
@@ -214,6 +236,7 @@ export const TaskListItem = ({
   dot = false,
   title,
   titleIdentity,
+  subtitle,
   badges,
   leading,
   tail,
@@ -369,7 +392,18 @@ export const TaskListItem = ({
             ) : null}
           </>
         ) : (
-          <>
+          <SidebarLines
+            subtitle={
+              subtitle ? (
+                <span
+                  className={taskListItemSubtitle}
+                  data-slot="task-list-item-subtitle"
+                >
+                  {subtitle}
+                </span>
+              ) : null
+            }
+          >
             <div className={taskListItemSidebarMain} data-slot="task-list-item-main">
               <TaskListItemIconSlot
                 icon={icon}
@@ -408,7 +442,7 @@ export const TaskListItem = ({
                 {tail}
               </span>
             ) : null}
-          </>
+          </SidebarLines>
         )}
       </Root>
       {contextMenu ? (

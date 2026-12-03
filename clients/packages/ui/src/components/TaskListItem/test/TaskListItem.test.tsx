@@ -59,6 +59,37 @@ describe("TaskListItem", () => {
     );
   });
 
+  it("shows a sidebar row's subtitle as a second line under the title line, and none without one", () => {
+    const { container, rerender } = render(
+      <TaskListItem
+        icon={<Icon name="task-icon" />}
+        layout="sidebar"
+        subtitle="Team is the cheapest."
+        tail="6h"
+        title="Compare the plans"
+      />
+    );
+
+    const subtitle = container.querySelector('[data-slot="task-list-item-subtitle"]');
+    const line = container.querySelector(
+      '[data-slot="task-list-item-main"]'
+    )?.parentElement;
+    expect(subtitle).toHaveTextContent("Team is the cheapest.");
+    // The tail stays on the title's line; the subtitle follows that line.
+    expect(line).toContainElement(screen.getByText("6h"));
+    expect(line?.nextElementSibling).toBe(subtitle);
+
+    rerender(
+      <TaskListItem
+        icon={<Icon name="task-icon" />}
+        layout="sidebar"
+        tail="6h"
+        title="Compare the plans"
+      />
+    );
+    expect(container.querySelector('[data-slot="task-list-item-subtitle"]')).toBeNull();
+  });
+
   it("indents the content row icon under the group header with a hidden handle", () => {
     const { container } = render(
       <div className="w-[360px]">

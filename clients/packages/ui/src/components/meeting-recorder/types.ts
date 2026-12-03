@@ -55,6 +55,8 @@ export interface MeetingRecorderProps {
   /** A saved-file action failed; the recording remains saved and can be retried. */
   fileActionError?: string;
   onStart?: () => void;
+  /** Sends the personal cloud meeting bot instead: a menu on the detected card's Start button. */
+  onSendBot?: () => void;
   /** "Not now" on the detected card. */
   onDismiss?: () => void;
   onPause?: () => void;

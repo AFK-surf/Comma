@@ -87,6 +87,8 @@ final class FakeSpeaker: VoicePlaybackSink, @unchecked Sendable {
     private var pendingMarks: [@Sendable () -> Void] = []
     private var clears = 0
     var rejects = false
+    var metrics: VoicePlaybackMetrics?
+    var playbackMetrics: VoicePlaybackMetrics? { lock.withLock { metrics } }
 
     var played: [Data] { lock.withLock { chunks } }
     var clearCount: Int { lock.withLock { clears } }
@@ -170,3 +172,10 @@ func textTypes(_ socket: FakeVoiceSocket) -> [String] {
 }
 
 let startedJSON = #"{"type":"session.started","call_id":"call-1","audio_format":"pcm16_24k","max_duration_s":1800}"#
+
+let resumableStartedJSON = #"{"type":"session.started","call_id":"call-1","audio_format":"pcm16_24k","max_duration_s":1800,"resume_token":"tok-1","resumed":false}"#
+let resumedJSON = #"{"type":"session.started","call_id":"call-1","audio_format":"pcm16_24k","max_duration_s":1800,"resumed":true}"#
+
+func texts(_ socket: FakeVoiceSocket, type: String) -> [[String: Any]] {
+    socket.texts.compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }.filter { $0["type"] as? String == type }
+}

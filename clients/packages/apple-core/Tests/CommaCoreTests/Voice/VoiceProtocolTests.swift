@@ -11,7 +11,7 @@ struct VoiceProtocolTests {
     }
 
     @Test func decodesServerMessagesAndIgnoresTheRest() {
-        #expect(VoiceProtocol.decode(startedJSON) == .started(callID: "call-1", audioFormat: "pcm16_24k", maxDurationSeconds: 1800))
+        #expect(VoiceProtocol.decode(startedJSON) == .started(VoiceStarted(callID: "call-1", audioFormat: "pcm16_24k", maxDurationSeconds: 1800)))
         #expect(VoiceProtocol.decode(#"{"type":"output.mark","name":"m1","extra":1}"#) == .mark("m1"))
         #expect(VoiceProtocol.decode(#"{"type":"transcript","role":"agent","text":"Hi","final":true}"#) == .transcript(role: "agent", text: "Hi", final: true))
         #expect(VoiceProtocol.decode(#"{"type":"session.ended","reason":"completed","duration_s":null}"#) == .ended(reason: "completed", durationSeconds: nil))
@@ -34,5 +34,22 @@ struct VoiceProtocolTests {
         #expect(VoiceProtocol.closeResult(code: nil, reason: "busy") == .busy)
         #expect(VoiceProtocol.closeResult(code: 4401, reason: "") == .credentialsExpired)
         #expect(VoiceProtocol.diagnosticReason("secret text") == "unrecognized")
+    }
+
+    @Test func decodesTheResumeFieldsOfSessionStarted() {
+        let started = #"{"type":"session.started","call_id":"vc_1","audio_format":"pcm16_24k","max_duration_s":1800,"resume_token":"tok","resumed":true}"#
+        #expect(VoiceProtocol.decode(started) == .started(VoiceStarted(callID: "vc_1", audioFormat: "pcm16_24k", maxDurationSeconds: 1800,
+                                                                          resumeToken: "tok", resumed: true)))
+        let empty = #"{"type":"session.started","call_id":"vc_1","audio_format":"pcm16_24k","max_duration_s":1800,"resume_token":""}"#
+        #expect(VoiceProtocol.decode(empty) == .started(VoiceStarted(callID: "vc_1", audioFormat: "pcm16_24k", maxDurationSeconds: 1800)))
+    }
+
+    @Test func resumeAndMetricsFramesCarryOnlyWhatTheServerNeeds() throws {
+        let resume = try #require(JSONSerialization.jsonObject(with: Data(try VoiceProtocol.resume(token: "tok", version: "2.0").utf8)) as? [String: String])
+        #expect(resume == ["type": "session.resume", "resume_token": "tok", "audio_format": "pcm16_24k", "client": "comma-ios/2.0"])
+        #expect(throws: CommaError.self) { try VoiceProtocol.resume(token: "", version: "2.0") }
+        let metrics = try #require(JSONSerialization.jsonObject(with: Data(VoiceProtocol.metrics(underruns: 2, bufferMilliseconds: 120, jitterMilliseconds: 18).utf8)) as? [String: AnyHashable])
+        #expect(metrics == ["type": "client.metrics", "underruns": 2, "buffer_ms": 120, "jitter_ms": 18])
+        #expect(VoiceProtocol.fatalClose(4404) && VoiceProtocol.fatalClose(4401) && !VoiceProtocol.fatalClose(1006) && !VoiceProtocol.fatalClose(nil))
     }
 }

@@ -668,10 +668,14 @@ defmodule BridgeForTeams.ProjectKnowledge do
     end
   end
 
-  defp validate_entity_scope(%Project{org_id: org_id}, {:project, target_project_id}) do
+  # Another Project is named only when it is a `"standard"` one: a `"cxo"` or
+  # `"privacy"` Project does not exist for other Projects' knowledge.
+  defp validate_entity_scope(%Project{id: id, org_id: org_id}, {:project, target_project_id}) do
     if Repo.exists?(
          from(p in Project,
-           where: p.id == ^target_project_id and p.org_id == ^org_id and is_nil(p.archived_at)
+           where:
+             p.id == ^target_project_id and p.org_id == ^org_id and is_nil(p.archived_at) and
+               (p.kind == "standard" or p.id == ^id)
          )
        ) do
       :ok

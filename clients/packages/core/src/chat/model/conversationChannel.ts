@@ -364,6 +364,10 @@ export type ConversationChannelState = {
   syncWarning: ChatSyncWarning | undefined;
   /** A Task's Activity, as a window receives it; the core reads it from `serverMessages` when it projects. */
   taskActivity?: ChatTaskActivity | undefined;
+  /** Originating user message(s) from the parent chat (e.g. Home) when Router opened this Task. */
+  originMessages?: ChatMessage[] | undefined;
+  /** Parent conversation id of `originMessages`. */
+  originConversationId?: string | undefined;
 };
 
 /** Where the conversation's next reply stands: the one reading every client shows. */
@@ -2877,6 +2881,31 @@ export class ConversationChannel {
       this.clearActivityTimer();
     }
 
+    const nextOriginConversationId =
+      conversation.kind === "agent_task"
+        ? (conversation.parent_conversation_id ?? this.state.originConversationId)
+        : undefined;
+    const rawOriginMessages =
+      conversation.parent_messages && conversation.parent_messages.length > 0
+        ? conversation.parent_messages
+        : conversation.parent_message
+          ? [conversation.parent_message]
+          : undefined;
+    const nextOriginMessages =
+      conversation.kind !== "agent_task"
+        ? undefined
+        : rawOriginMessages
+          ? (() => {
+              const normalized = normalizeServerMessages(
+                rawOriginMessages,
+                this.state.originMessages ?? [],
+                "user_chat",
+                nextOriginConversationId
+              ).filter((message) => message.role === "user");
+              return normalized.length > 0 ? normalized : undefined;
+            })()
+          : this.state.originMessages;
+
     this.state = {
       ...this.state,
       activity:
@@ -2884,6 +2913,8 @@ export class ConversationChannel {
           ? undefined
           : this.state.activity,
       conversation,
+      originConversationId: nextOriginConversationId,
+      originMessages: nextOriginMessages,
       pending: reconciledPending,
       // The owner status and draft share the snapshot's Participant read. A
       // canonical reply must not inherit the previous feed's active owner
@@ -3613,6 +3644,12 @@ export function toConversationProjection(
       state.loopRuns,
       state.activityEarlier
     ),
+    ...(state.originMessages && state.originMessages.length > 0
+      ? { originMessages: state.originMessages }
+      : {}),
+    ...(state.originConversationId
+      ? { originConversationId: state.originConversationId }
+      : {}),
   };
 }
 
@@ -3771,16 +3808,7 @@ export function normalizeServerMessages(
         ? { routerRequest: true as const }
         : {}),
       ...(endsTurn(message) ? { endsTurn: true as const } : {}),
-      replyToMessageId:
-        message.reply_to_message_id &&
-        hiddenWatchReplies.has(message.reply_to_message_id)
-          ? hiddenWatchReplies.get(message.reply_to_message_id)?.replyTo
-          : message.reply_to_message_id,
-      threadRootMessageId:
-        message.thread_root_message_id &&
-        hiddenWatchReplies.has(message.thread_root_message_id)
-          ? hiddenWatchReplies.get(message.thread_root_message_id)?.threadRoot
-          : message.thread_root_message_id,
+      ...normalizedReplyFields(message, hiddenWatchReplies),
       parts,
       refs: blockViews.refs,
       role,
@@ -4021,6 +4049,7 @@ function sameMessage(a: ChatMessage, b: ChatMessage) {
     a.messageId === b.messageId &&
     a.replyToMessageId === b.replyToMessageId &&
     a.threadRootMessageId === b.threadRootMessageId &&
+    sameReplyPreview(a.replyPreview, b.replyPreview) &&
     a.role === b.role &&
     a.platformSource === b.platformSource &&
     a.seq === b.seq &&
@@ -4055,6 +4084,62 @@ function contentBlocksToText(content: SalixContentBlock[]): string {
       return text === undefined ? [] : [text];
     })
     .join("\n");
+}
+
+function normalizedReplyFields(
+  message: SalixMessage,
+  hiddenWatchReplies: ReadonlyMap<
+    string,
+    { replyTo: string | undefined; threadRoot: string | undefined }
+  >
+): Pick<ChatMessage, "replyToMessageId" | "threadRootMessageId" | "replyPreview"> {
+  const replyToMessageId =
+    message.reply_to_message_id && hiddenWatchReplies.has(message.reply_to_message_id)
+      ? hiddenWatchReplies.get(message.reply_to_message_id)?.replyTo
+      : message.reply_to_message_id;
+  const threadRootMessageId =
+    message.thread_root_message_id &&
+    hiddenWatchReplies.has(message.thread_root_message_id)
+      ? hiddenWatchReplies.get(message.thread_root_message_id)?.threadRoot
+      : message.thread_root_message_id;
+  const expectedTargetId = threadRootMessageId ?? replyToMessageId;
+  const rawPreview = message.reply_preview;
+  const replyPreview: ChatMessage["replyPreview"] =
+    rawPreview && expectedTargetId && rawPreview.message_id === expectedTargetId
+      ? {
+          messageId: rawPreview.message_id,
+          role: rawPreview.role,
+          actorType: rawPreview.actor_type,
+          ...(rawPreview.actor_role ? { actorRole: rawPreview.actor_role } : {}),
+          ...(rawPreview.user_id ? { createdBy: rawPreview.user_id } : {}),
+          text: rawPreview.text,
+          ...(rawPreview.attachment_name
+            ? { attachmentName: rawPreview.attachment_name }
+            : {}),
+        }
+      : undefined;
+  return {
+    replyToMessageId,
+    threadRootMessageId,
+    ...(replyPreview ? { replyPreview } : {}),
+  };
+}
+
+function sameReplyPreview(
+  a: ChatMessage["replyPreview"],
+  b: ChatMessage["replyPreview"]
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.messageId === b.messageId &&
+    a.role === b.role &&
+    a.actorType === b.actorType &&
+    a.actorRole === b.actorRole &&
+    a.createdBy === b.createdBy &&
+    a.text === b.text &&
+    a.attachmentName === b.attachmentName
+  );
 }
 
 function writerOf(value: string): ChatMessage["actorType"] {

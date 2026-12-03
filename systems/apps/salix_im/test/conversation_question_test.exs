@@ -187,4 +187,31 @@ defmodule SalixIM.ConversationQuestionTest do
     assert {:error, {:bad_request, _}} =
              ConversationQuestion.normalize_agent_content([bad_action_q])
   end
+
+  test "normalize_agent_content admits natural user-side Chinese and English choice wording without regex rejection" do
+    natural = %{
+      "type" => "question",
+      "prompt" => "Next step?",
+      "choices" => [
+        %{
+          "id" => "c1",
+          "label" => "我来处理",
+          "description" => "由你直接跟进该事项。"
+        },
+        %{
+          "id" => "c2",
+          "label" => "Remind me tomorrow",
+          "description" => "Sends a reminder to your phone."
+        },
+        %{
+          "id" => "c3",
+          "label" => "Phase I rollout",
+          "description" => "Apply to your workspace."
+        }
+      ]
+    }
+
+    assert {:ok, normalized} = ConversationQuestion.normalize_agent_content([natural])
+    assert :ok = ConversationQuestion.validate_blocks(normalized)
+  end
 end

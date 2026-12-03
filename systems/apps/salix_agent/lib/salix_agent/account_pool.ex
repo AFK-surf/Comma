@@ -1522,8 +1522,14 @@ defmodule SalixAgent.AccountPool do
   # (higher `priority` first, then by id), so a failure before output moves
   # to the next. In `deduct`
   # billing a gate asks the caller's fee check (`platform_admit`) first; a
-  # refusal skips them all. The member sees only `"source" => "platform"`,
-  # never a platform Profile.
+  # refusal skips them all. A `deduct` dispatch without a fee check never
+  # spends a platform key: only the Tenant's own Profiles stay candidates.
+  # The member sees only `"source" => "platform"`, never a platform Profile.
+  defp platform_attempts(_base, _model, "deduct", admit) when not is_function(admit, 0) do
+    Log.emit("platform_admit_missing", outcome: "error", error_code: "platform_admit_missing")
+    {:ok, []}
+  end
+
   defp platform_attempts(base, model, billing, admit) do
     with {:ok, keys} <- Store.usable_api_keys(@platform) do
       served = %{"scope" => "platform", "billing" => billing}
@@ -1535,7 +1541,7 @@ defmodule SalixAgent.AccountPool do
         end
 
       gate =
-        if billing == "deduct" and is_function(admit, 0) and attempts != [],
+        if billing == "deduct" and attempts != [],
           do: [{:platform_gate, %{"source" => "platform"}, admit}],
           else: []
 

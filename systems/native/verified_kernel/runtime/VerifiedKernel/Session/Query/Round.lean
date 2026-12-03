@@ -106,6 +106,26 @@ def currentTurnTrustedOrigins (state args : Term) : KernelM Term := do
     return acc) []
   return list (uniq collected)
 
+/-- `GroupSearch` requesters: the ids among `args` that name only `no_wake`
+input of the open activation. Such input (a context-only Telegram or API
+message, a context note) is staged for whichever ordinary input activates next
+and asks nothing itself, so it names no requester. An id that also names a
+wakeable input is not context-only. -/
+def contextOnlySourceIds (state args : Term) : KernelM Term := do
+  let .list sources := args | return list []
+  let messages := wrap (atomFirst state "messages")
+  let lastAck := (atomFirst state "last_ack_message_id").default (i 0)
+  let unacked ← messages.filterM (fun message => do
+    let id := (atomFirst message "id").default (i 0)
+    if (atomFirst message "role") != b "user" then return false
+    if !id.isInteger then return false
+    greater id lastAck)
+  let quiet := unacked.filter (fun message => atomFirst message "no_wake" == a "true")
+  let wakeable := unacked.filter (fun message => atomFirst message "no_wake" != a "true")
+  return list (uniq (sources.filter (fun id =>
+    quiet.any (fun message => atomFirst message "source_message_id" == id) &&
+      !wakeable.any (fun message => atomFirst message "source_message_id" == id))))
+
 /-- `Round.current_turn_source/2`: the input an effect that names none acts on, and
 where a reply goes: the last person among this activation's wakeable human sources,
 else the last of them, else the last declared id, with the origin that carries it.
@@ -620,6 +640,7 @@ def table : OpTable :=
    ("current_source_ids", fun state _ => currentSourceIds state),
    ("current_turn_trusted_origins", currentTurnTrustedOrigins),
    ("current_turn_source", currentTurnSource),
+   ("context_only_source_ids", contextOnlySourceIds),
    ("async_result_by_seq", asyncResultBySeq),
    ("earliest_delivered_at_ms", earliestDeliveredAt),
    ("input_queue_length", fun state _ => inputQueueLength state),

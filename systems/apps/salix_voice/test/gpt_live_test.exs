@@ -300,6 +300,68 @@ defmodule SalixVoice.Model.GptLiveTest do
     settle_receive({:voice_model, ^ref, :speech_started})
   end
 
+  test "barge-in: filler sounds and clicks do not cut the agent off; one Chinese word does",
+       %{url: url} do
+    {_pid, ref, server} = start_model(url, :pcm16_24k)
+    push = fn event -> SystemsRuntime.Proc.send(server, {:push, event}) end
+
+    fragment = fn type, delta, start_ms, ms ->
+      %{"type" => type, "delta" => delta, "start_ms" => start_ms, "end_ms" => start_ms + ms}
+    end
+
+    push.(fragment.("session.output_transcript.delta", " Here is the plan.", 1_000, 150))
+    # Filler sounds and punctuation, each a new utterance: not interruptions.
+    for {delta, at} <- [{"嗯", 1_500}, {" …", 2_500}, {"Mm.", 3_500}, {" uh, hmm", 4_500}],
+        do: push.(fragment.("session.input_transcript.delta", delta, at, 150))
+
+    settle_receive({:voice_model, ^ref, {:input_transcript, " uh, hmm", true, 4_500}})
+    refute_received {:voice_model, ^ref, :speech_started}
+
+    # "Stop" in Chinese is one character.
+    push.(fragment.("session.input_transcript.delta", "停", 5_500, 150))
+    settle_receive({:voice_model, ^ref, :speech_started})
+
+    # In the next run a lone short letter (a click) is not speech, until the
+    # utterance lasts 350 ms.
+    push.(fragment.("session.output_transcript.delta", " Sure.", 6_000, 150))
+    push.(fragment.("session.input_transcript.delta", "s", 6_500, 100))
+    settle_receive({:voice_model, ^ref, {:input_transcript, "s", true, 6_500}})
+    refute_received {:voice_model, ^ref, :speech_started}
+    push.(fragment.("session.input_transcript.delta", ".", 6_700, 200))
+    settle_receive({:voice_model, ^ref, :speech_started})
+
+    # Two letters are speech at once.
+    push.(fragment.("session.output_transcript.delta", " Okay.", 8_000, 150))
+    push.(fragment.("session.input_transcript.delta", "No", 8_500, 100))
+    settle_receive({:voice_model, ^ref, :speech_started})
+  end
+
+  test "caller audio goes out in 40 ms appends; a short tail is sent within 40 ms and before close",
+       %{url: url} do
+    {pid, _ref, _server} = start_model(url, :pcm16_24k)
+    settle_receive({:client_event, %{"type" => "session.start"}})
+
+    # Two 20 ms frames of PCM16 24 kHz (960 bytes each) make one append.
+    a = :binary.copy(<<1>>, 960)
+    b = :binary.copy(<<2>>, 960)
+    GptLive.send_audio(pid, a)
+    GptLive.send_audio(pid, b)
+    settle_receive({:client_event, %{"type" => "session.input_audio.append", "audio" => both}})
+    assert Base.decode64!(both) == a <> b
+
+    # A lone frame waits for the flush timer, not for the next frame.
+    GptLive.send_audio(pid, a)
+    settle_receive({:client_event, %{"type" => "session.input_audio.append", "audio" => tail}})
+    assert Base.decode64!(tail) == a
+
+    # Held audio goes out before session.close.
+    GptLive.send_audio(pid, b)
+    GptLive.close(pid)
+    settle_receive({:client_event, %{"type" => "session.input_audio.append", "audio" => last}})
+    assert Base.decode64!(last) == b
+    settle_receive({:client_event, %{"type" => "session.close"}})
+  end
+
   test "PCM16 24 kHz uses the service default format; a lost transport reports last usage", %{
     url: url
   } do

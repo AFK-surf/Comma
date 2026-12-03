@@ -1063,11 +1063,9 @@ test("a failed desktop window load prevents automatic capture and reports it in 
         app.evaluate(() => globalThis.recorderFixture.state().then((s) => s.phase))
       )
       .toBe("error");
-    await expect(
-      client.getByText(
-        "Could not open the recording controls. Restart Comma and try again."
-      )
-    ).toBeVisible();
+    await expect(client.locator('[data-slot="meeting-recording-error"]')).toHaveText(
+      "Could not open the recording controls. Restart Comma and try again."
+    );
     expect(await app.evaluate(() => globalThis.recorderFixture.counts())).toEqual({
       starts: 0,
       stops: 0,
@@ -1469,14 +1467,17 @@ test("meeting Task persists through saved summary Toast after a failed submissio
     await block.getByRole("button", { name: "Stop recording", exact: true }).click();
     await expect(card).toHaveAttribute("data-phase", "saving");
     await application.evaluate(() => globalThis.recorderFixture.finish());
+    const savedToast = client.getByTestId("meeting-recording-saved");
     await expect(
-      client.getByRole("button", { name: "Check the summary" })
+      savedToast.getByRole("button", { name: "Check the summary" })
     ).toBeVisible();
-    await expect(client.getByRole("button", { name: "Show in Drive" })).toBeVisible();
     await expect(
-      client.getByText(/Meeting submission \(submit\): HTTP 403\./)
+      savedToast.getByRole("button", { name: "Show in Drive" })
     ).toBeVisible();
-    await client.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(
+      savedToast.getByText(/Meeting submission \(submit\): HTTP 403\./)
+    ).toBeVisible();
+    await savedToast.getByRole("button", { name: "Retry", exact: true }).click();
     await expect(
       client.getByText(/Meeting submission \(submit\): HTTP 403\./)
     ).toHaveCount(0);

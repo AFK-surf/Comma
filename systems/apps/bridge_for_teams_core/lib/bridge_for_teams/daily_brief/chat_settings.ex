@@ -355,6 +355,8 @@ defmodule BridgeForTeams.DailyBrief.ChatSettings do
   defp apply_time("team", settings, member, at) do
     with {:ok, role} when role in ["owner", "admin"] <-
            Memberships.org_role(settings.org_id, member.user_id),
+         # Under strict Swarm governance an org admin needs a grant on it.
+         true <- team_manager?(settings, member.user_id, role),
          {:ok, settings} <-
            DailyBrief.put_settings(settings.org_id, %{
              project_id: settings.project_id,
@@ -366,6 +368,16 @@ defmodule BridgeForTeams.DailyBrief.ChatSettings do
       {:ok, _role} -> {:error, :owner_or_admin_required}
       {:error, %Ecto.Changeset{}} -> {:error, :daily_brief_settings_invalid}
       _other -> {:error, :owner_or_admin_required}
+    end
+  end
+
+  defp team_manager?(settings, user_id, role) do
+    case Repo.get(Project, settings.project_id) do
+      %Project{kind: "standard"} = project ->
+        BridgeForTeams.SwarmGovernance.org_admin_manages?(project, user_id, role)
+
+      _other ->
+        true
     end
   end
 

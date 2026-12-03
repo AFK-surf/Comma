@@ -77,7 +77,7 @@ describe("a workspace's task list", () => {
     expect(shown()).toMatchObject({ source: "live-sync", items: [{ id: "grp_a:c1" }] });
   });
 
-  it("shows what the device kept, offline, with each task's labels, platform, creation and archive facts", async () => {
+  it("shows what the device kept, offline, with each task's labels, platform, latest Agent text, creation and archive facts", async () => {
     const host = new FakeHost();
     host.api.on("GET", listA, {
       data: [
@@ -87,6 +87,7 @@ describe("a workspace's task list", () => {
           origin: "telegram",
           archive_availability: { allowed: false, reason: "not_finished" },
           created_at: 1_690_000_000,
+          latest_agent_text: "Team is the cheapest.",
           secret_internal_field: "dropped",
         }),
       ],
@@ -118,6 +119,7 @@ describe("a workspace's task list", () => {
           archiveVersion: 1_700_000_000,
           updatedAt: 1_700_000_000_000,
           createdAt: 1_690_000_000_000,
+          latestAgentText: "Team is the cheapest.",
           workspaceName: "Alpha",
           // Every client shows it in the same section.
           statusBucket: "in_progress",
@@ -425,12 +427,94 @@ describe("a workspace's task list", () => {
     failing = true;
     await t.client.call("tasks.refresh", { workspace: "wsp_a" }).catch(() => undefined);
     await t.time.pass(100);
-    expect(inbox()).toMatchObject({ source: "cache", errorCode: "unknown" });
+    expect(inbox()).toMatchObject({
+      source: "cache",
+      errorCode: "unknown",
+      errorStatus: 503,
+    });
     failing = false;
     await t.time.pass(1_000, 100);
     expect(inbox()).toMatchObject({ source: "live-sync" });
     expect(inbox().errorCode).toBeUndefined();
+    expect(inbox().errorStatus).toBeUndefined();
     expect(t.api.streams.filter((s) => s.path === eventsA)).toHaveLength(1);
+  });
+
+  it("keeps a new team workspace's list loading while it is set up, then shows it", async () => {
+    const t = setup();
+    let provisioning = true;
+    t.api.on("GET", listA, () =>
+      provisioning
+        ? json(202, { error: "workspace_provisioning", retry_after_seconds: 3 })
+        : json(200, { data: [conversation("c1")] })
+    );
+    t.core.observeSession(signedIn());
+    const shown = t.watch({ topic: "tasks", workspace: "wsp_a" });
+    await t.time.pass(100);
+    // Loading, not a failed read: no error to show, and no stream on a group not set up yet.
+    expect(shown()).toBeNull();
+    expect(t.api.streams.filter((s) => s.path === eventsA)).toHaveLength(0);
+    const reads = () => t.api.seen("GET", listA).length;
+    expect(reads()).toBe(1);
+    // Read again after the server's wait, not before.
+    await t.time.pass(2_800);
+    expect(reads()).toBe(1);
+    await t.time.pass(300, 100);
+    expect(reads()).toBe(2);
+    expect(shown()).toBeNull();
+
+    provisioning = false;
+    await t.time.pass(3_100, 100);
+    expect(reads()).toBe(3);
+    expect(shown()).toMatchObject({ source: "live-sync", items: [{ id: "grp_a:c1" }] });
+    expect(shown().errorCode).toBeUndefined();
+  });
+
+  it("waits longer each time its stream ends right after it opens, instead of reading again every second", async () => {
+    const t = setup();
+    t.api.on("GET", listA, { data: [conversation("c1")] });
+    t.core.observeSession(signedIn());
+    t.watch({ topic: "tasks", workspace: "wsp_a" });
+    // The server ends each stream at once, after its resync: each resync reads the list again.
+    const answered = new Set<unknown>();
+    const reads = () => t.api.seen("GET", listA).length;
+    for (let i = 0; i < 600; i++) {
+      await t.time.pass(100);
+      for (const stream of t.api.streams)
+        if (stream.path === eventsA && !answered.has(stream)) {
+          answered.add(stream);
+          stream.event({
+            ...invalidated("1"),
+            type: "conversation_list_resync_required",
+          });
+          stream.end();
+        }
+    }
+    // 60 s: reconnects after 1, 2, 4, 8, 15, 15, 15 s, not one a second.
+    expect(t.api.streams.filter((s) => s.path === eventsA).length).toBeLessThanOrEqual(
+      8
+    );
+    expect(reads()).toBeLessThanOrEqual(9);
+  });
+
+  it("starts again at once after a stream that stayed up ends", async () => {
+    const t = setup();
+    t.api.on("GET", listA, { data: [conversation("c1")] });
+    t.core.observeSession(signedIn());
+    t.watch({ topic: "tasks", workspace: "wsp_a" });
+    await t.time.pass(100);
+    const opened = () => t.api.streams.filter((s) => s.path === eventsA);
+    // Two streams that end at once: the third waits 2 s.
+    opened().at(-1)!.end();
+    await t.time.pass(1_100, 100);
+    opened().at(-1)!.end();
+    await t.time.pass(2_100, 100);
+    expect(opened()).toHaveLength(3);
+    // The third stays up for a minute, then ends: the next opens after 1 s again.
+    await t.time.pass(60_000, 1_000);
+    opened().at(-1)!.end();
+    await t.time.pass(1_100, 100);
+    expect(opened()).toHaveLength(4);
   });
 
   it("follows the focused workspace, and retries its read though another group's stream is open", async () => {

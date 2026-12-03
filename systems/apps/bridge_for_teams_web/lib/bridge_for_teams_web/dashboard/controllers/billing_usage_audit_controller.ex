@@ -31,8 +31,8 @@ defmodule BridgeForTeamsWeb.Dashboard.BillingUsageAuditController do
   def index(conn, %{"org" => slug} = params) do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
-    with {:ok, org} <- authorize(conn, slug),
-         {:ok, query} <- BillingAudit.prepare(org, params) do
+    with {:ok, org, role} <- authorize(conn, slug),
+         {:ok, query} <- BillingAudit.prepare(org, params, role) do
       json(conn, BillingAudit.list(query))
     else
       {:error, reason} -> error(conn, reason)
@@ -42,9 +42,9 @@ defmodule BridgeForTeamsWeb.Dashboard.BillingUsageAuditController do
   def export(conn, %{"org" => slug} = params) do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
-    with {:ok, org} <- authorize(conn, slug),
+    with {:ok, org, role} <- authorize(conn, slug),
          {:ok, format} <- export_format(params["format"]),
-         {:ok, query} <- BillingAudit.prepare(org, Map.drop(params, ["cursor", "limit"])),
+         {:ok, query} <- BillingAudit.prepare(org, Map.drop(params, ["cursor", "limit"]), role),
          :ok <- record_export(conn, org, format, params) do
       content_type = if format == "csv", do: "text/csv", else: "application/json"
 
@@ -65,7 +65,7 @@ defmodule BridgeForTeamsWeb.Dashboard.BillingUsageAuditController do
   defp authorize(conn, slug) do
     with {:ok, org} <- Orgs.get_org_by_slug(slug) do
       case Memberships.org_role(org.id, conn.assigns.current_user.id) do
-        {:ok, role} when role in ["owner", "admin"] -> {:ok, org}
+        {:ok, role} when role in ["owner", "admin"] -> {:ok, org, role}
         _ -> {:error, :forbidden}
       end
     end

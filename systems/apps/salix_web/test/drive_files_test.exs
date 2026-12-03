@@ -451,4 +451,144 @@ defmodule Salix.Drive.FilesTest do
     assert {:error, {:retryable, _}} = Files.list(@drive, "")
     assert {:error, {:retryable, _}} = Files.read(@drive, "a", 10)
   end
+
+  describe "async streaming across processes" do
+    test "a stream opened in one process can be enumerated from a worker Task" do
+      port =
+        start_http_server(fn sock ->
+          head = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nhello"
+          :ok = :gen_tcp.send(sock, head)
+
+          :ok = :gen_tcp.send(sock, "world")
+        end)
+
+      assert {:ok, stream, 10} = Files.stream(http_drive(port), "meeting.m4a")
+
+      worker =
+        SystemsRuntime.Task.async(fn ->
+          stream |> Enum.to_list() |> IO.iodata_to_binary()
+        end)
+
+      assert {:ok, "helloworld"} = SystemsClock.yield(worker, 5_000)
+    end
+
+    test "halting early or stalling in a worker Task cancels without killing opener" do
+      port =
+        start_http_server(fn sock ->
+          head = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\nhello"
+          :ok = :gen_tcp.send(sock, head)
+
+          _ = :gen_tcp.recv(sock, 0, 5_000)
+        end)
+
+      assert {:ok, early_stream, 100} = Files.stream(http_drive(port), "early.m4a")
+
+      early_worker =
+        SystemsRuntime.Task.async(fn ->
+          early_stream |> Enum.take(1) |> IO.iodata_to_binary()
+        end)
+
+      assert {:ok, "hello"} = SystemsClock.yield(early_worker, 5_000)
+
+      assert {:ok, stalled_stream, 100} =
+               Files.stream(http_drive(port, receive_timeout: 200), "stalled.m4a")
+
+      stalled_worker =
+        SystemsRuntime.Task.async(fn ->
+          try do
+            Enum.to_list(stalled_stream)
+          rescue
+            error -> {:rescued, Exception.message(error)}
+          end
+        end)
+
+      assert {:ok, {:rescued, "synchronicity download stalled"}} =
+               SystemsClock.yield(stalled_worker, 5_000)
+    end
+  end
+
+  defp start_http_server(file_handler) do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [
+        :binary,
+        packet: :raw,
+        active: false,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
+
+    {:ok, port} = :inet.port(listen)
+
+    SystemsRuntime.Proc.spawn(fn ->
+      accept_loop(listen, file_handler)
+    end)
+
+    on_exit(fn ->
+      :gen_tcp.close(listen)
+    end)
+
+    port
+  end
+
+  defp accept_loop(listen, file_handler) do
+    case :gen_tcp.accept(listen, 5_000) do
+      {:ok, sock} ->
+        SystemsRuntime.Proc.spawn(fn ->
+          handle_http_socket(sock, file_handler)
+        end)
+
+        accept_loop(listen, file_handler)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  defp handle_http_socket(sock, file_handler) do
+    try do
+      request = read_http_headers(sock, "")
+
+      if String.contains?(request, "/browse/file?") do
+        file_handler.(sock)
+      else
+        body =
+          Jason.encode!(%{
+            "enabled" => true,
+            "devices" => [],
+            "writes" => %{"enabled" => false, "attached" => false, "device" => ""}
+          })
+
+        headers =
+          "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n" <>
+            "content-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n"
+
+        :ok = :gen_tcp.send(sock, headers <> body)
+      end
+    after
+      :gen_tcp.close(sock)
+    end
+  end
+
+  defp read_http_headers(sock, acc) do
+    if String.contains?(acc, "\r\n\r\n") do
+      acc
+    else
+      case :gen_tcp.recv(sock, 0, 5_000) do
+        {:ok, data} -> read_http_headers(sock, acc <> data)
+        {:error, _} -> acc
+      end
+    end
+  end
+
+  defp http_drive(port, req_options \\ []) do
+    %Handle{
+      group_id: "grp_1",
+      base_url: "http://127.0.0.1:#{port}",
+      org_slug: "comma-x",
+      network: "default",
+      space: "comma-drive",
+      token: "synch_token",
+      req_options: req_options
+    }
+  end
 end

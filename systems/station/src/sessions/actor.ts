@@ -5,6 +5,7 @@
 //   tool answers once it is recorded: a turn's end comes after the tool's answer, so nothing a tool said is lost.
 // Its process is a runner's (src/agents/runner.ts): this actor can go (a station stopping or handing over) and the
 // next take it up (`snapshot` / `adopt`), its turn going on all along.
+import { isRuntimeKind, runtimeLabel, type RuntimeKind } from "../agents/runtime.ts";
 import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { Clock, Effect, Exit, FiberSet, Scope, Semaphore } from "effect";
@@ -83,7 +84,7 @@ export type Surface = {
 export type SessionDeps = {
   store: SessionStore;
   chat(connect: string): Surface | undefined;
-  driver(runtime: "claude" | "codex"): AgentDriver;
+  driver(runtime: RuntimeKind): AgentDriver;
   /// The profile a session's runtime starts on now: its own while usable, else another that can take it on.
   runOn(key: string): Profile & { spelling?(model: string): string | null };
   /// A turn ran into its profile's allowance: the profile left and the one moved to, when it moved.
@@ -146,7 +147,7 @@ const LAST_FAILURE_CHARS = 200;
 /// What a next station takes up from this one (session.rs `HandedSession`, without the process: the runner keeps it).
 export type Snapshot = {
   key: string;
-  runtime: "claude" | "codex";
+  runtime: RuntimeKind;
   agent: unknown | null;
   turn: { id: string; authRetried: boolean; by: TurnFor; declared: string | null; wait: number | null } | null;
   workingFor: Working[];
@@ -165,7 +166,7 @@ export const START_AGAIN_MAX_MS = 60_000;
 export class SessionActor {
   readonly key: string;
   /// The runtime it was made with; its session may go on with another (configure).
-  private readonly made: "claude" | "codex";
+  private readonly made: RuntimeKind;
   private deps: SessionDeps;
   private lock = Semaphore.makeUnsafe(1);
   /// Runs an effect as a fiber of this actor's (its tasks, its wait's timer): they end when it closes.
@@ -175,7 +176,7 @@ export class SessionActor {
   /// The runtime's session now. `browser`: it called a browser tool in the turn under way (agents/browser-mcp.ts), so
   /// its browser is on the machine's display with something to look at; until it closes the browser, the turn ends, or
   /// its process goes.
-  private agentNow: { generation: number; session: AgentSession; runtime: "claude" | "codex"; browser?: boolean } | null = null;
+  private agentNow: { generation: number; session: AgentSession; runtime: RuntimeKind; browser?: boolean } | null = null;
   private get agent() {
     return this.agentNow;
   }
@@ -231,7 +232,7 @@ export class SessionActor {
   private failingSince = 0;
   private lastStartFailure: string | null = null;
 
-  constructor(key: string, runtime: "claude" | "codex", deps: SessionDeps) {
+  constructor(key: string, runtime: RuntimeKind, deps: SessionDeps) {
     this.key = key;
     this.made = runtime;
     this.deps = deps;
@@ -246,9 +247,9 @@ export class SessionActor {
   }
 
   /// The runtime its session runs now.
-  get runtime(): "claude" | "codex" {
+  get runtime(): RuntimeKind {
     const runtime = this.deps.store.getSession(this.key)?.runtime;
-    return runtime === "claude" || runtime === "codex" ? runtime : this.made;
+    return isRuntimeKind(runtime) ? runtime : this.made;
   }
 
   // ── the queue ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -806,7 +807,7 @@ export class SessionActor {
       return user === "" ? name : `${name} (<@${user}>)`;
     }
     const row = this.deps.store.getSession(key);
-    return row ? `${row.runtime === "claude" ? "Claude Code" : "Codex"}${row.model ? ` ${row.model}` : ""}` : "another agent";
+    return row ? `${isRuntimeKind(row.runtime) ? runtimeLabel(row.runtime) : row.runtime}${row.model ? ` ${row.model}` : ""}` : "another agent";
   }
 
   /// Starts a turn with `text` for someone. On failure the thread is told and the error thrown, so callers leave their

@@ -256,6 +256,28 @@ defmodule SalixAgent.InternalSessionActor do
     )
   end
 
+  @doc """
+  `execute_tool/5` with the person the tool acts for bound apart: the trusted
+  origin of the last of `requester_source_message_ids` (none: no person)
+  instead of the last of `source_message_ids`, which still place replies.
+  """
+  def execute_bound_tool(
+        pid,
+        tool_name,
+        attrs,
+        timeout,
+        source_message_ids,
+        requester_source_message_ids
+      )
+      when SystemsRuntime.Proc.is_process(pid) and is_binary(tool_name) and is_map(attrs) and
+             is_list(source_message_ids) and is_list(requester_source_message_ids) do
+    SalixAgent.SessionResidency.call(
+      pid,
+      {:execute_bound_tool, tool_name, attrs, source_message_ids, requester_source_message_ids},
+      timeout
+    )
+  end
+
   def complete_async_tool_call(pid, tool_call_id, result, meta, timeout \\ :infinity)
       when SystemsRuntime.Proc.is_process(pid) and is_binary(tool_call_id) and is_map(result) and
              is_map(meta) do
@@ -280,6 +302,22 @@ defmodule SalixAgent.InternalSessionActor do
     SalixAgent.SessionResidency.call(
       pid,
       {:stage_delivery, entry, SalixStore.ReadScope.capture()},
+      timeout
+    )
+  end
+
+  @doc """
+  `stage_delivery/3` for input an external runtime (CMFT) has already taken:
+  the owner commits it, then absorbs it (`absorb_external_input/2`) and
+  applies `bound` (`ack_external_input/3`) in the same call, over the revision
+  the commit returned. The absorption is best effort: a failure leaves the
+  input queued for the next one. The reply is the stage's own.
+  """
+  def stage_external_input(pid, entry, bound, timeout \\ :infinity)
+      when SystemsRuntime.Proc.is_process(pid) and is_map(entry) and is_map(bound) do
+    SalixAgent.SessionResidency.call(
+      pid,
+      {:stage_external_input, entry, bound, SalixStore.ReadScope.capture()},
       timeout
     )
   end
@@ -381,6 +419,23 @@ defmodule SalixAgent.InternalSessionActor do
   def ack_external_input(pid, bound, timeout \\ :infinity)
       when SystemsRuntime.Proc.is_process(pid) and is_map(bound),
       do: SalixAgent.SessionResidency.call(pid, {:ack_external_input, bound}, timeout)
+
+  @doc """
+  The visible-reply scope of the Session's current unacknowledged input and
+  its source ids, from the owner's resident revision: `{:ok, ids, scope}`, or
+  `:none` without such input.
+  """
+  def external_reply_scope(pid, timeout \\ :infinity) when SystemsRuntime.Proc.is_process(pid),
+    do: SalixAgent.SessionResidency.call(pid, :external_reply_scope, timeout)
+
+  @doc """
+  The Session's round context (`SalixAgent.RoundConfig.round_session_context/1`)
+  and the current-turn trusted origins of `source_ids`, from the owner's
+  resident revision: `{:ok, context, origins}`.
+  """
+  def session_context(pid, source_ids, timeout \\ :infinity)
+      when SystemsRuntime.Proc.is_process(pid) and is_list(source_ids),
+      do: SalixAgent.SessionResidency.call(pid, {:session_context, source_ids}, timeout)
 
   def seed_transcript_in_owner(agent_id, session_id, event)
       when is_binary(agent_id) and is_binary(session_id) and is_map(event) do
@@ -562,42 +617,16 @@ defmodule SalixAgent.InternalSessionActor do
     handle_call({:execute_tool, tool_name, attrs, []}, from, data)
   end
 
-  def handle_call({:execute_tool, tool_name, attrs, source_message_ids}, _from, data) do
-    case SessionToolExecution.execute(
-           data.agent_id,
-           data.session_id,
-           :internal,
-           source_message_ids,
-           tool_name,
-           attrs
-         ) do
-      {:ok, result, pending_async, events, observed_result} ->
-        case commit_session_events(data.agent_id, data.session_id, events) do
-          {:ok, _session} ->
-            SessionToolExecution.emit_result(observed_result)
-            data = forget(data)
+  def handle_call({:execute_tool, tool_name, attrs, source_message_ids}, _from, data),
+    do: execute_tool_call(tool_name, attrs, source_message_ids, :sources, data)
 
-            data =
-              Enum.reduce(pending_async, data, fn item, acc ->
-                %{acc | pending_async_tools: Map.put(acc.pending_async_tools, item.ref, item)}
-              end)
-
-            data =
-              if Enum.any?(pending_async, &completion_activates?/1) do
-                request_process(data)
-              else
-                data
-              end
-
-            reply({:ok, result}, data)
-
-          {:error, reason} ->
-            reply({:error, reason}, data)
-        end
-
-      {:error, _} = error ->
-        reply(error, data)
-    end
+  def handle_call(
+        {:execute_bound_tool, tool_name, attrs, source_message_ids, requester_source_message_ids},
+        _from,
+        data
+      ) do
+    requester = {:requester, requester_source_message_ids}
+    execute_tool_call(tool_name, attrs, source_message_ids, requester, data)
   end
 
   def handle_call({:complete_async_tool_call, tool_call_id, result, meta}, _from, data) do
@@ -870,14 +899,80 @@ defmodule SalixAgent.InternalSessionActor do
     reply(result, forget(data))
   end
 
+  def handle_call({:stage_external_input, entry, bound, read_scope}, _from, data) do
+    data = cancel_prompt_cache_keepalive(data)
+
+    commit = fn data ->
+      SalixStore.ReadScope.run(read_scope || %{}, fn -> commit_inbound_delivery(data, entry) end)
+    end
+
+    # An archive publication since the owner's last write advanced the stored
+    # revision without changing the Session; the input commit refuses the
+    # older one and nothing was written. Commit once more over the stored one.
+    {result, data} =
+      case commit.(data) do
+        {{:error, {:stale_revision, _}}, data} -> commit.(data)
+        committed -> committed
+      end
+
+    data =
+      case result do
+        {:ok, :committed} ->
+          data |> settle_external_input([:absorb, {:ack, bound}, :handover]) |> elem(1)
+
+        _ ->
+          data
+      end
+
+    reply(result, data)
+  end
+
+  def handle_call({:session_context, source_ids}, _from, data) do
+    case owned_revision(data) do
+      {:ok, revision, data} ->
+        session = revision.state
+
+        origins =
+          if source_ids == [],
+            do: [],
+            else: InternalSession.current_turn_trusted_origins(session, source_ids)
+
+        reply({:ok, SalixAgent.RoundConfig.round_session_context(session), origins}, data)
+
+      {:error, _} = error ->
+        reply(error, forget(data))
+    end
+  end
+
+  def handle_call(:external_reply_scope, _from, data) do
+    case owned_revision(data) do
+      {:ok, revision, data} ->
+        session = revision.state
+
+        result =
+          with ids when is_list(ids) and ids != [] <-
+                 SalixAgent.VisibleReplyScope.current_source_message_ids(session),
+               {:ok, scope} <- SalixAgent.VisibleReplyScope.derive(session, ids) do
+            {:ok, ids, scope}
+          else
+            _ -> :none
+          end
+
+        reply(result, data)
+
+      {:error, _} = error ->
+        reply(error, forget(data))
+    end
+  end
+
   def handle_call(:absorb_external_input, _from, data) do
-    result = absorb_external_input_in_owner(data.agent_id, data.session_id)
-    reply(notify_session_result(result, data.agent_id, data.session_id), forget(data))
+    {result, data} = settle_external_input(data, [:absorb])
+    reply(result, data)
   end
 
   def handle_call({:ack_external_input, bound}, _from, data) do
-    result = ack_external_input_in_owner(data.agent_id, data.session_id, bound)
-    reply(notify_session_result(result, data.agent_id, data.session_id), forget(data))
+    {result, data} = settle_external_input(data, [{:ack, bound}, :handover])
+    reply(result, data)
   end
 
   def handle_call({:seed_transcript, event}, _from, data) do
@@ -2079,15 +2174,18 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   # The kernel settles a standalone `end_turn` as soon as it reads the
-  # response, so premature sends before a queued same-thread follow-up and
-  # a done that leaves the activation's person with nothing are refused here
-  # (`SalixAgent.FollowupReplyGuard`, `SalixAgent.UnansweredPersonGuard`).
+  # response, so premature sends before a queued same-thread follow-up, a done
+  # that leaves the activation's person with nothing, and a done that drops an
+  # automatic proactive handoff without recording `proactive.act` are refused
+  # here (`SalixAgent.FollowupReplyGuard`, `SalixAgent.UnansweredPersonGuard`,
+  # `SalixAgent.ProactiveHandoffGuard`).
   defp guard_response(%Revision{state: state}, pending, response) do
     phase = pending[:visible_reply_phase] || :clean
 
     response
     |> SalixAgent.FollowupReplyGuard.guard(state, pending[:role], phase)
     |> SalixAgent.UnansweredPersonGuard.guard(state, pending[:role], phase)
+    |> SalixAgent.ProactiveHandoffGuard.guard(state, pending[:role], phase)
   end
 
   defp guard_response(_revision, _pending, response), do: response
@@ -3085,64 +3183,125 @@ defmodule SalixAgent.InternalSessionActor do
     end
   end
 
-  # The count before the seed is taken here, in the owner, after any
-  # activation this actor is fencing: a caller-side read could observe the
-  # session before that fence and report the activation's own messages as
-  # appended by the seed.
-  defp absorb_external_input_in_owner(agent_id, session_id) do
-    with {:ok, session} <- InternalSessionStore.read(agent_id, session_id) do
-      queued = InternalSession.query(session, :input_queue_length)
+  # ---- external-runtime input (CMFT) ----
+  #
+  # One durable fence over the owner's resident revision for every step:
+  # `:absorb` turns queued no-wake input into transcript the way an activation
+  # would (still `no_wake`, so no round is due), and `{:ack, bound}` ends the
+  # turns `bound` names with the kernel's own `ack`. Both count from the
+  # revision the previous step wrote, after any activation this actor fenced.
+  # A step that does not apply writes nothing; the result names the last one.
+  defp settle_external_input(data, steps, retry? \\ true) do
+    with {:ok, revision, data} <- owned_revision(data),
+         {:ok, written, outcome} <- external_input_writes(revision, steps) do
+      if written == revision do
+        {{:ok, outcome}, data}
+      else
+        case InternalSessionStore.durable_fence(data.agent_id, data.session_id, written) do
+          {:ok, committed} ->
+            SalixAgent.Notifier.notify(data.agent_id, {:session_updated, data.session_id})
+            SessionActivity.notify(data.agent_id, data.session_id)
+            {{:ok, committed.state}, retain(data, committed)}
 
-      cond do
-        not is_integer(queued) or queued == 0 ->
-          {:ok, :nothing_queued}
+          # A write through the plain store API since this revision was
+          # retained: count again from the stored one.
+          {:error, {:stale_revision, _}} when retry? ->
+            settle_external_input(forget(data), steps, false)
 
-        InternalSession.status(session) not in [:idle, "idle"] ->
-          {:ok, :session_busy}
-
-        true ->
-          case InternalSession.materialize_pending_input_events(session, queued) do
-            {[], _wake?, _hwm} ->
-              {:ok, :nothing_queued}
-
-            # Something queued would wake the cloud loop: that is the loop's.
-            {_events, true, _hwm} ->
-              {:ok, :cloud_input_pending}
-
-            {events, false, hwm} ->
-              InternalSessionStore.commit(agent_id, session_id, events, hwm: hwm)
-          end
+          error ->
+            {error, forget(data)}
+        end
       end
+    else
+      {:error, _} = error -> {error, forget(data)}
     end
   end
 
-  defp ack_external_input_in_owner(agent_id, session_id, bound) do
-    with {:ok, session} <- InternalSessionStore.read(agent_id, session_id) do
-      last_ack = InternalSession.last_ack_message_id(session) || 0
-
-      unacked =
-        session
-        |> InternalSession.get(:messages)
-        |> List.wrap()
-        |> Enum.filter(&(is_integer(message_id(&1)) and message_id(&1) > last_ack))
-
-      cond do
-        InternalSession.status(session) not in [:idle, "idle"] ->
-          {:ok, :session_busy}
-
-        InternalSession.has_unprocessed_stable_work?(session) ->
-          {:ok, :cloud_input_pending}
-
-        true ->
-          case external_ack_hwm(unacked, bound) do
-            hwm when is_integer(hwm) and hwm > last_ack ->
-              InternalSessionStore.commit(agent_id, session_id, [
-                %{"type" => "ack", "session_id" => session_id, "last_ack_message_id" => hwm}
-              ])
-
-            _ ->
-              {:ok, :within_bound}
+  defp external_input_writes(revision, steps) do
+    Enum.reduce_while(steps, {:ok, revision, :nothing_queued}, fn step, {:ok, current, _} ->
+      case external_input_step(current.state, step) do
+        {:write, events, opts, outcome} ->
+          case InternalSessionStore.write_revision(current, events, opts) do
+            {:ok, written} -> {:cont, {:ok, written, outcome}}
+            {:error, _} = error -> {:halt, error}
           end
+
+        {:skip, outcome} ->
+          {:cont, {:ok, current, outcome}}
+      end
+    end)
+  end
+
+  # An external runtime keeps its own context and never starts a context
+  # generation of this Session. Without one, every acknowledged input stays in
+  # the window, and a read of the Session hydrates every archived segment
+  # since the Session started. The kernel starts a generation after the
+  # acknowledged input past the newest `keep` once more than `over` are
+  # acknowledged (`external_handover`); the current turn stays in the window,
+  # and the archive keeps the history.
+  @external_window {16, 32}
+
+  defp external_input_step(session, :absorb) do
+    queued = InternalSession.query(session, :input_queue_length)
+
+    cond do
+      not is_integer(queued) or queued == 0 ->
+        {:skip, :nothing_queued}
+
+      InternalSession.status(session) not in [:idle, "idle"] ->
+        {:skip, :session_busy}
+
+      true ->
+        case InternalSession.materialize_pending_input_events(session, queued) do
+          {[], _wake?, _hwm} -> {:skip, :nothing_queued}
+          # Something queued would wake the cloud loop: that is the loop's.
+          {_events, true, _hwm} -> {:skip, :cloud_input_pending}
+          {events, false, hwm} -> {:write, events, [hwm: hwm], :absorbed}
+        end
+    end
+  end
+
+  # Never while the Session is busy or holds input that would wake the cloud
+  # loop: those turns are the cloud loop's to end.
+  defp external_input_step(session, {:ack, bound}) do
+    cond do
+      InternalSession.status(session) not in [:idle, "idle"] ->
+        {:skip, :session_busy}
+
+      InternalSession.has_unprocessed_stable_work?(session) ->
+        {:skip, :cloud_input_pending}
+
+      true ->
+        last_ack = InternalSession.last_ack_message_id(session) || 0
+        messages = session |> InternalSession.get(:messages) |> List.wrap()
+
+        unacked =
+          Enum.filter(messages, &(is_integer(message_id(&1)) and message_id(&1) > last_ack))
+
+        case external_ack_hwm(unacked, bound) do
+          hwm when is_integer(hwm) and hwm > last_ack ->
+            event = %{
+              "type" => "ack",
+              "session_id" => InternalSession.session_id(session),
+              "last_ack_message_id" => hwm
+            }
+
+            {:write, [event], [], :acknowledged}
+
+          _ ->
+            {:skip, :within_bound}
+        end
+    end
+  end
+
+  defp external_input_step(session, :handover) do
+    if InternalSession.status(session) not in [:idle, "idle"] or
+         InternalSession.has_unprocessed_stable_work?(session) do
+      {:skip, :session_busy}
+    else
+      case InternalSession.query(session, :external_handover, @external_window) do
+        [] -> {:skip, :within_window}
+        events -> {:write, events, [], :handed_over}
       end
     end
   end
@@ -3539,7 +3698,8 @@ defmodule SalixAgent.InternalSessionActor do
           SalixVerifiedKernel.AgentLoop.completion_wake(
             completion_owner(pending),
             sibling_completion_owners(data, ref),
-            events
+            events,
+            InternalSession.query(revision.state, :waiting?)
           )
 
         data = invalidate_round_config_after(data, result)
@@ -3904,14 +4064,12 @@ defmodule SalixAgent.InternalSessionActor do
   defp observation?(_message), do: false
 
   # A completion whose batch sibling is still settling in this actor is
-  # queued without a wake: the auto-wait holds until the last sibling settles
-  # (its completion wakes and materializes every queued result), the wait
-  # deadline fires, or other input arrives. Activating on the first result
-  # would only be steered as stale once the sibling lands. This is the
-  # batching the pre-dispatch admission fence removed: the tool-result commit
-  # that once followed dispatch let concurrent completions reach the mailbox
-  # before the first one could activate. The flag is durable, so a stale
-  # actor wake cannot bypass it.
+  # queued without a wake unless the session is idle in a wait: a response
+  # computed meanwhile is not steered by a result that lands during it, and
+  # the last sibling's completion wakes and materializes every queued result.
+  # An idle session in a wait has no response to protect, so each completion
+  # wakes it when it settles. The flag is durable, so a stale actor wake
+  # cannot bypass it.
   defp commit_session_revision(
          agent_id,
          session_id,
@@ -4215,7 +4373,7 @@ defmodule SalixAgent.InternalSessionActor do
   # The kernel's completion_wake decision for one call with no siblings.
   defp completion_activates?(pending) do
     {_events, activates?, _speculate?} =
-      SalixVerifiedKernel.AgentLoop.completion_wake(completion_owner(pending), [], [])
+      SalixVerifiedKernel.AgentLoop.completion_wake(completion_owner(pending), [], [], false)
 
     activates?
   end
@@ -4259,4 +4417,70 @@ defmodule SalixAgent.InternalSessionActor do
 
   defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
   defp stringify(value), do: value
+
+  # One tool call in this Session (`execute_tool/5`, `execute_bound_tool/6`),
+  # over the owner's resident revision: the tool reads it as its context and
+  # its events commit on it.
+  defp execute_tool_call(tool_name, attrs, source_message_ids, requester, data) do
+    with {:ok, revision, data} <- owned_revision(data) do
+      case SessionToolExecution.execute(
+             data.agent_id,
+             data.session_id,
+             :internal,
+             source_message_ids,
+             tool_name,
+             attrs,
+             requester,
+             revision.state
+           ) do
+        {:ok, result, pending_async, events, observed_result} ->
+          case commit_tool_events(data, revision, events) do
+            {:ok, data} ->
+              SessionToolExecution.emit_result(observed_result)
+
+              data =
+                Enum.reduce(pending_async, data, fn item, acc ->
+                  %{acc | pending_async_tools: Map.put(acc.pending_async_tools, item.ref, item)}
+                end)
+
+              data =
+                if Enum.any?(pending_async, &completion_activates?/1) do
+                  request_process(data)
+                else
+                  data
+                end
+
+              reply({:ok, result}, data)
+
+            {:error, reason, data} ->
+              reply({:error, reason}, data)
+          end
+
+        # The tool may have written this Session before it failed.
+        {:error, _} = error ->
+          reply(error, forget(data))
+      end
+    else
+      {:error, _} = error -> reply(error, forget(data))
+    end
+  end
+
+  defp commit_tool_events(data, revision, events) do
+    case commit_revision_events(data.agent_id, data.session_id, revision, events) do
+      {:ok, committed} ->
+        {:ok, retain(data, committed)}
+
+      # The tool wrote this Session through the plain store API (a direct
+      # capability admission) after this revision: its events commit on the
+      # stored one.
+      {:error, {:stale_revision, _}} ->
+        case commit_session_events(data.agent_id, data.session_id, events) do
+          {:ok, _session} -> {:ok, forget(data)}
+          {:error, reason} -> {:error, reason, forget(data)}
+        end
+
+      {:error, reason} ->
+        {:error, reason, forget(data)}
+    end
+  end
 end

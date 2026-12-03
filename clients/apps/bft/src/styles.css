@@ -4371,6 +4371,27 @@ p.bft-health-reasons {
   }
 }
 
+@container (max-width: 560px) {
+  .bft-task-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  .bft-task-grid .bft-task-rail {
+    max-height: 25dvh;
+  }
+
+  .bft-swarm-tasks-table {
+    table-layout: auto;
+  }
+
+  .bft-swarm-tasks-table .bft-link,
+  .bft-swarm-tasks-table .bft-setting-row-sub {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 /* Daily brief operations */
 .bft-daily-brief-today {
   display: flex;
@@ -4485,98 +4506,167 @@ p.bft-health-reasons {
   margin: 0;
 }
 
-/* Organization credit settings and audit. Use the Settings page's fields and rows. */
+/*
+ * Organization credits and audit: the balance, then hairline sections whose
+ * sub-groups carry a small label instead of another divider.
+ */
 .bft-org-billing {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--spacing-md);
+  container-type: inline-size;
 }
 
-.bft-billing-balance .bft-metrics {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--spacing-11xl)), 1fr));
+.bft-org-billing .bft-form-section-head {
+  flex-wrap: wrap;
 }
 
-.bft-billing-balance .bft-metric-label,
-.bft-billing-balance .bft-metric-value,
-.bft-billing-balance .bft-metric-detail {
-  overflow-wrap: anywhere;
-  white-space: normal;
+.bft-billing-balance {
+  display: grid;
+  gap: var(--spacing-xxs);
+  padding-bottom: var(--spacing-2xl);
 }
 
-.bft-billing-row,
-.bft-billing-actions {
-  display: flex;
-  flex-wrap: wrap-reverse;
-  align-items: flex-start;
-  gap: var(--spacing-md);
-}
-
-.bft-billing-row {
-  justify-content: space-between;
-}
-
-.bft-billing-card-name {
+.bft-billing-balance-label,
+.bft-billing-subhead {
   margin: 0;
+  color: var(--bft-text-3);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+}
+
+.bft-billing-balance-value {
+  margin: 0;
+  color: var(--bft-text);
+  font-size: var(--text-display-sm);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: var(--text-display-sm--letter-spacing);
+  line-height: var(--text-display-sm--line-height);
+  white-space: nowrap;
+}
+
+.bft-billing-group {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: var(--spacing-xs);
+}
+
+.bft-billing-rule,
+.bft-billing-card {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.bft-billing-rule {
+  color: var(--bft-text);
+}
+
+.bft-billing-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--spacing-xs) var(--spacing-lg);
+  color: var(--bft-text-2);
   font-variant-numeric: tabular-nums;
 }
 
-.bft-billing-card-name[data-has-brand="true"] {
-  text-transform: capitalize;
+.bft-billing-actions,
+.bft-billing-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-sm);
 }
 
 .bft-billing-spent {
   display: grid;
+  align-content: start;
+  gap: var(--spacing-md);
+}
+
+.bft-billing-spent-usage {
+  display: grid;
   gap: var(--spacing-xs);
 }
 
-.bft-billing-spent p {
+.bft-billing-spent-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--spacing-xs) var(--spacing-md);
+}
+
+.bft-billing-spent-head p {
   margin: 0;
+}
+
+.bft-billing-spent-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--spacing-md);
+  color: var(--bft-text);
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-md--line-height);
+}
+
+.bft-billing-spent-value .bft-status {
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-regular);
 }
 
 .bft-billing-spent .bft-meter {
   margin: 0;
+  background: linear-gradient(
+    to right,
+    var(--bft-brand) var(--bft-meter),
+    var(--bft-line) var(--bft-meter)
+  );
 }
 
-.bft-billing-payment {
-  align-items: center;
+.bft-billing-spent .bft-meter[data-tone="warn"] {
+  background: linear-gradient(
+    to right,
+    var(--bft-warn) var(--bft-meter),
+    var(--bft-line) var(--bft-meter)
+  );
 }
 
-.bft-billing-filters {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--spacing-11xl)), 1fr));
+/* Both caps and the alert percentages share one row; inputs line up at the bottom. */
+.bft-billing-caps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: end;
+  gap: var(--spacing-lg) var(--spacing-2xl);
 }
 
-.bft-billing-breakdown {
-  align-items: baseline;
+@container (max-width: 640px) {
+  .bft-billing-caps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.bft-billing-channels > li {
+  display: grid;
+  gap: var(--spacing-md);
+  padding: var(--spacing-md) 0;
+}
+
+/* A channel's own fields start under its switch label. */
+.bft-billing-nested {
+  padding-inline-start: calc(var(--spacing-4xl) + var(--spacing-lg));
+}
+
+.bft-billing-channel {
+  display: flex;
+  align-items: flex-start;
   justify-content: space-between;
-}
-
-.bft-billing-table-wrap {
-  max-width: 100%;
-  overflow-x: auto;
-}
-
-.bft-billing-table {
-  table-layout: auto;
-}
-
-.bft-billing-table th,
-.bft-billing-table td {
-  vertical-align: top;
-}
-
-.bft-billing-table td {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.bft-billing-num {
-  font-variant-numeric: tabular-nums;
-}
-
-.bft-billing-page-number {
-  align-self: center;
-  color: var(--bft-text-3);
-  font-variant-numeric: tabular-nums;
+  gap: var(--spacing-md);
 }
 
 .bft-billing-target {
@@ -4584,4 +4674,284 @@ p.bft-health-reasons {
   margin: 0;
   padding: 0;
   border: 0;
+}
+
+.bft-billing-filters {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--spacing-11xl)), 1fr));
+}
+
+.bft-billing-total {
+  display: grid;
+  gap: var(--spacing-xxs);
+}
+
+.bft-billing-total p {
+  margin: 0;
+}
+
+.bft-billing-total-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--spacing-xs) var(--spacing-lg);
+  color: var(--bft-text-3);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-sm--line-height);
+}
+
+.bft-billing-total-main {
+  color: var(--bft-text);
+  font-size: var(--text-display-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: var(--text-display-xs--letter-spacing);
+  line-height: var(--text-display-xs--line-height);
+}
+
+.bft-billing-total-line [data-tone="warn"] {
+  color: var(--bft-warn);
+}
+
+.bft-billing-breakdowns {
+  column-gap: var(--spacing-2xl);
+}
+
+.bft-billing-breakdown {
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+/* Billing tables sit flush with their section: hairlines, no header band. */
+.bft-billing-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.bft-billing-table {
+  table-layout: auto;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.bft-billing-table th {
+  position: static;
+  background: none;
+  padding: var(--spacing-sm) 0 var(--spacing-sm) var(--spacing-xl);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.bft-billing-table td {
+  padding: var(--spacing-md) 0 var(--spacing-md) var(--spacing-xl);
+  white-space: normal;
+  vertical-align: top;
+}
+
+.bft-billing-table th:first-child,
+.bft-billing-table td:first-child {
+  padding-inline-start: 0;
+}
+
+.bft-billing-table tbody tr:hover {
+  background: none;
+}
+
+/* The text, not the dot, sets the baseline; the dot centers on the first line. */
+.bft-billing-table .bft-status {
+  align-items: baseline;
+}
+
+.bft-billing-table .bft-status::before {
+  align-self: flex-start;
+  margin-top: calc((1lh - var(--spacing-sm)) / 2);
+}
+
+.bft-billing-table .bft-billing-time {
+  width: calc(4 * var(--spacing-4xl));
+  color: var(--bft-text-2);
+  white-space: nowrap;
+}
+
+.bft-billing-day {
+  white-space: nowrap;
+}
+
+/* On a phone the time wraps between date and time so the amount stays in view. */
+@container (max-width: 480px) {
+  .bft-billing-table .bft-billing-time {
+    width: auto;
+    white-space: normal;
+  }
+
+  .bft-billing-table .bft-billing-wide {
+    display: none;
+  }
+}
+
+@container (max-width: 280px) {
+  .bft-billing-table .bft-billing-spare {
+    display: none;
+  }
+}
+
+.bft-billing-num,
+.bft-billing-table .bft-billing-num {
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
+
+.bft-billing-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--spacing-md);
+  /* Text buttons: their label, not their padding, meets the column edge. */
+  margin-inline-end: calc(-1 * var(--spacing-lg));
+}
+
+/* What the last save did: plain text whose edge tells the outcome. */
+.bft-billing-result {
+  color: var(--bft-text);
+}
+
+.bft-billing-result[data-kind="info"] {
+  border-left-color: var(--bft-ok);
+}
+
+.bft-billing-result[data-kind="error"] {
+  border-left-color: var(--bft-error);
+}
+
+.bft-billing-page-number {
+  color: var(--bft-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-metrics[data-count="5"] {
+  grid-template-columns: 1.16fr 1fr 0.86fr 1fr 1.43fr;
+}
+
+.bft-metric-heading[data-explanation] {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
+.bft-metric-heading .bft-metric-label a {
+  color: var(--bft-text);
+}
+
+.bft-metric-heading button {
+  inline-size: var(--spacing-3xl);
+  block-size: var(--spacing-3xl);
+  min-block-size: var(--spacing-3xl);
+  flex: none;
+  margin-block: calc(-1 * var(--spacing-xs));
+  padding: 0;
+}
+
+.bft-metrics[data-count="5"] .bft-metric-label,
+.bft-metric-value[data-wrap],
+.bft-metric-detail[data-wrap] {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.bft-coverage-filters,
+.bft-coverage-pagination,
+.bft-connection-coverage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-md);
+}
+
+.bft-connect-head:has(.bft-connection-coverage) {
+  align-items: start;
+}
+
+.bft-coverage-refresh {
+  display: grid;
+  align-content: start;
+  justify-items: end;
+  gap: var(--spacing-xs);
+  color: var(--bft-text-3);
+  text-align: end;
+}
+
+.bft-coverage-refresh-note {
+  font-size: 0.875em;
+}
+
+.bft-coverage-summary {
+  margin: 0;
+  color: var(--bft-text-3);
+}
+
+.bft-coverage-summary strong {
+  margin-inline-end: var(--spacing-md);
+  color: var(--bft-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-coverage-scroll {
+  min-height: 0;
+}
+
+.bft-coverage-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr);
+  align-items: start;
+  gap: var(--spacing-lg);
+  padding-block: var(--spacing-lg);
+  overflow-wrap: anywhere;
+}
+
+.bft-coverage-platform {
+  display: grid;
+  gap: var(--spacing-xs);
+}
+
+.bft-coverage-platform small,
+.bft-coverage-row-context {
+  color: var(--bft-text-3);
+}
+
+.bft-coverage-pagination {
+  justify-content: end;
+}
+
+@media (max-width: 1250px) {
+  .bft-metrics[data-count="5"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .bft-metrics[data-count="5"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .bft-coverage-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.bft-coverage-page .bft-page-heading p {
+  white-space: normal;
+}
+
+@media (max-width: 640px) {
+  .bft-coverage-page .bft-page-header {
+    flex-wrap: wrap;
+  }
+
+  .bft-coverage-page .bft-page-heading {
+    flex-basis: 100%;
+  }
+
+  .bft-coverage-refresh {
+    justify-items: start;
+    text-align: start;
+  }
 }

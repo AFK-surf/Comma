@@ -12,6 +12,91 @@ defmodule SalixAgent.LLMMetering do
 
   def before_llm_call(fact), do: safe_call(:before_llm_call, fact)
 
+  @doc """
+  The fee check before a proxied LLM call (the site LLM proxy and
+  `SalixWeb.LLMProxy`). It fails closed:
+
+    * `{:ok, fact}`: the call may go on. `fact` carries the decision
+      (`capture_decision/2`) and a `request_id`, which `platform_admit/1`
+      and the meter record share.
+    * `{:error, :billing_owner_missing}`: the call is not tenant-funded and
+      names no billing account, so nothing could pay for it.
+    * `{:error, {:billing_unavailable, decision}}`: the fee check refused.
+    * `{:error, {:billing_check_unavailable, reason}}`: the fee check failed,
+      raised or timed out. The caller may retry later.
+
+  `tenant_funded: true` marks a call that the Tenant's own credentials pay
+  for (`tenant_funded_route?/1`). It needs no billing account, and a failed
+  fee check does not stop it.
+  """
+  @spec admit(map(), keyword()) ::
+          {:ok, map()}
+          | {:error, :billing_owner_missing}
+          | {:error, {:billing_unavailable, term()}}
+          | {:error, {:billing_check_unavailable, term()}}
+  def admit(fact, opts \\ []) when is_map(fact) do
+    tenant_funded? = Keyword.get(opts, :tenant_funded, false) == true
+    fact = Map.put_new_lazy(fact, :request_id, &new_request_id/0)
+
+    if not tenant_funded? and not present?(fact[:billing_account_id]) do
+      {:error, :billing_owner_missing}
+    else
+      case before_llm_call(fact) do
+        :ok ->
+          {:ok, capture_decision(fact, :ok)}
+
+        {:ok, _decision} = decision ->
+          {:ok, capture_decision(fact, decision)}
+
+        {:error, {:billing_unavailable, _decision}} = refused ->
+          refused
+
+        _failed when tenant_funded? ->
+          {:ok, capture_decision(fact, nil)}
+
+        {:error, reason} ->
+          {:error, {:billing_check_unavailable, reason}}
+
+        other ->
+          {:error, {:billing_check_unavailable, {:unexpected_result, other}}}
+      end
+    end
+  end
+
+  @doc """
+  Whether the Tenant's own credentials pay for a resolved route: its
+  account pool, or its own Profiles (`credential_scope` `tenant`), and not
+  a platform Router's route, whose platform keys spend platform credits.
+  """
+  @spec tenant_funded_route?(term()) :: boolean()
+  def tenant_funded_route?(llm) when is_map(llm) or is_list(llm) do
+    not SalixAgent.AccountPool.platform_route?(llm) and
+      (SalixAgent.AccountPool.owns_route?(llm) or route_scope(llm) == "tenant")
+  end
+
+  def tenant_funded_route?(_llm), do: false
+
+  @doc """
+  The dispatch option that asks `platform_admit/1` before a platform key
+  serves a platform Router's route in `deduct` billing
+  (`SalixAgent.AccountPool`).
+  """
+  @spec platform_admit_fun(map()) :: (-> :ok | {:ok, map()} | {:error, term()})
+  def platform_admit_fun(fact) when is_map(fact), do: fn -> platform_admit(fact) end
+
+  defp route_scope(llm) do
+    Enum.find_value(llm, fn
+      {key, value} when key in [:credential_scope, "credential_scope"] -> value
+      _ -> nil
+    end)
+  end
+
+  defp present?(value), do: is_binary(value) and String.trim(value) != ""
+
+  defp new_request_id do
+    "req-" <> Base.encode16(SystemsRuntime.Proc.random_bytes(16), case: :lower)
+  end
+
   def capture_decision(fact, {:ok, decision}) when is_map(decision) do
     fact =
       if Map.get(decision, :billing_exemption) == "free_router_model" or

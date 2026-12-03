@@ -133,6 +133,9 @@ defmodule SalixIM.Provider.Lark do
       |> Map.put("__tool_call_id", scope[:tool_call_id])
 
     with :ok <- ensure_connected(connect),
+         # Under strict Swarm governance only a lead's turn brings the bot
+         # into a chat (`SalixIM.SwarmGovernance`).
+         :ok <- SalixIM.SwarmGovernance.authorize_tool(connect, api),
          {:ok, acting} <- acting_connect(agent_id, connect, api, params) do
       agent_id
       |> do_call(acting, api, params)
@@ -904,7 +907,7 @@ defmodule SalixIM.Provider.Lark do
 
   # The chat and message of the Lark message this turn answers.
   defp origin_context(connect) do
-    case SalixIM.Provider.current_tool_context()["trusted_origin"] do
+    case SalixIM.Provider.reply_origin() do
       %{"provider" => "lark", "provider_context" => %{} = context} ->
         if context["connect_id"] == connect["connect_id"], do: context, else: %{}
 
@@ -1047,7 +1050,8 @@ defmodule SalixIM.Provider.Lark do
   # Best effort: the reply is out, and without the mark the thread only needs
   # a mention again.
   defp join_thread(connect, chat_id, sent) do
-    with thread_id when thread_id != "" <- str(sent["thread_id"]),
+    with false <- SalixIM.LarkSuiteInboundGate.privacy_connect?(connect),
+         thread_id when thread_id != "" <- str(sent["thread_id"]),
          {:error, reason} <- LarkThreads.join(connect, chat_id, thread_id) do
       Logger.warning("lark_thread_join_failed", reason: inspect(reason))
     end
@@ -1084,13 +1088,19 @@ defmodule SalixIM.Provider.Lark do
     :ok
   end
 
+  # A `privacy` Group's bot keeps no marks of its conversations: its chats
+  # are routed by `SalixIM.PrivacyCftRouter`, which reads none.
   defp join_mark(connect, chat_id, id) do
-    case LarkThreads.join(connect, chat_id, id) do
-      :ok -> :ok
-      {:error, reason} -> Logger.warning("lark_thread_join_failed", reason: inspect(reason))
-    end
+    if SalixIM.LarkSuiteInboundGate.privacy_connect?(connect) do
+      :ok
+    else
+      case LarkThreads.join(connect, chat_id, id) do
+        :ok -> :ok
+        {:error, reason} -> Logger.warning("lark_thread_join_failed", reason: inspect(reason))
+      end
 
-    :ok
+      :ok
+    end
   end
 
   defp chat_type(connect, chat_id) do
@@ -1099,9 +1109,13 @@ defmodule SalixIM.Provider.Lark do
   end
 
   # Lark sends the bot no event for its own message, so a sent message is
-  # recorded here. Best effort: the send already happened.
-  defp record_sent(connect, params, %{"message_id" => _id} = sent),
-    do: LarkMessageRecord.observe_sent(connect, sent, to_string(params["text"] || ""))
+  # recorded here. Best effort: the send already happened. A `privacy`
+  # Group's bot keeps no record of what it sent (`SalixIM.PrivacyCftRouter`).
+  defp record_sent(connect, params, %{"message_id" => _id} = sent) do
+    if SalixIM.LarkSuiteInboundGate.privacy_connect?(connect),
+      do: :ok,
+      else: LarkMessageRecord.observe_sent(connect, sent, to_string(params["text"] || ""))
+  end
 
   defp record_sent(_connect, _params, _sent), do: :ok
 

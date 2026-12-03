@@ -115,6 +115,9 @@ defmodule SalixIM.Provider.Feishu do
       |> Map.put("__tool_call_id", scope[:tool_call_id])
 
     with :ok <- ensure_connected(connect),
+         # Under strict Swarm governance only a lead's turn brings the bot
+         # into a chat (`SalixIM.SwarmGovernance`).
+         :ok <- SalixIM.SwarmGovernance.authorize_tool(connect, api),
          {:ok, acting} <- acting_connect(agent_id, connect, api, params) do
       agent_id
       |> do_call(acting, api, params)
@@ -1164,7 +1167,7 @@ defmodule SalixIM.Provider.Feishu do
 
   # The chat and message of the Feishu message this turn answers.
   defp origin_context(connect) do
-    case SalixIM.Provider.current_tool_context()["trusted_origin"] do
+    case SalixIM.Provider.reply_origin() do
       %{"provider" => "feishu", "provider_context" => %{} = context} ->
         if context["connect_id"] == connect["connect_id"], do: context, else: %{}
 

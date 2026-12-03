@@ -129,6 +129,7 @@ describe("RuntimeWorkbenchRoute", () => {
         byTransport: {
           "file-handle": 0,
           "ipc-rpc": 3,
+          "ipc-send": 0,
           "message-port": 0,
           "native-stream": 0,
         },

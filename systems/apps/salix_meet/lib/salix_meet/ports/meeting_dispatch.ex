@@ -9,6 +9,13 @@ defmodule SalixMeet.Ports.MeetingDispatch do
   @callback join(map()) :: {:ok, map()} | :ok | {:error, term()}
 
   @doc """
+  Command the joined bot to leave the live meeting gracefully and deliver
+  whatever recording and captions it captured so far.
+  """
+  @callback leave(map()) :: {:ok, map()} | :ok | {:error, term()}
+  @optional_callbacks leave: 1
+
+  @doc """
   Command the joined bot to post a chat message into the live meeting.
 
   `payload` carries the Meeting's persisted target, a stable `"message_id"`,
@@ -32,6 +39,14 @@ defmodule SalixMeet.Ports.MeetingDispatch do
 
   def join(payload), do: impl().join(payload)
 
+  def leave(payload) do
+    mod = impl()
+
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :leave, 1),
+      do: mod.leave(payload),
+      else: {:error, :meeting_leave_not_supported}
+  end
+
   def send_chat(payload), do: impl().send_chat(payload)
 
   def session_status(payload), do: impl().session_status(payload)
@@ -46,6 +61,9 @@ defmodule SalixMeet.Ports.MeetingDispatch do
 
     @impl true
     def join(_payload), do: {:error, :meeting_dispatch_not_configured}
+
+    @impl true
+    def leave(_payload), do: {:error, :meeting_dispatch_not_configured}
 
     @impl true
     def send_chat(_payload), do: {:error, :meeting_dispatch_not_configured}

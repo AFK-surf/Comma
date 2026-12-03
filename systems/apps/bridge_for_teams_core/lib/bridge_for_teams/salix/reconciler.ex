@@ -23,6 +23,23 @@ defmodule BridgeForTeams.Salix.Reconciler do
     * `"team_workspace_projection"` — `%{"scope" => "org" | "member", "org_id" =>, "bft_user_id" =>}`
       → `BridgeForTeams.TeamWorkspaceProjection.perform/1` (sends the current snapshot)
     * `"send_binding_invite"`  — Team Workspace invitation email → `BridgeForTeams.TeamWorkspaceInvites.deliver/1`
+    * `"sync_inbound_principals"` — `%{"project_id" =>}` → `BridgeForTeams.InboundPrincipals.sync/1`
+      (builds the Group's `lead_principals`, and a `"cxo"` Group's
+      `inbound_whitelist`, from the memberships as they are when it runs).
+      A retried row waits 5 s, doubling up to 5 min, before it runs again.
+    * `"sync_cxo_global_read"` — `%{"org_id" =>}` → `BridgeForTeams.CxoGlobalRead.sync/1`
+      (the `"cxo"` Groups' `cxo_global_read` flags and the tenant's target
+      projection, from the Organization as it is when it runs), with the same
+      backoff.
+    * `"cross_swarm_ask_progress"` — `%{"ask_id" =>}` → `BridgeForTeams.CrossSwarmAsks.progress/1`
+      (creates the target Swarm's Task, asks its leads once, or tells the
+      source Swarm's Router the outcome once, as the ask's state owes), with
+      the same backoff. Each drain also expires the pending asks whose time
+      ran out (`BridgeForTeams.CrossSwarmAsks.expire_due/0`).
+    * `"deliver_dreaming_skill"` — `%{"proposal_id" =>}` →
+      `BridgeForTeams.DreamingSkillProposals.deliver_from_outbox/1` (each
+      target of an approved proposal, then its cards), with the same backoff
+      while a failed target has tries left.
 
   A Group's `search_group_ids` is sent as Postgres holds it when the row is
   applied (`BridgeForTeams.Departments.effective_search_group_ids_for_group/1`),
@@ -52,6 +69,13 @@ defmodule BridgeForTeams.Salix.Reconciler do
   @defer_warn_attempts 5
   # Errors that mean "salix briefly unreachable" — keep the row pending.
   @transient [:unavailable, :timeout]
+  # Ops whose retries wait 5 s, doubling up to 5 min.
+  @backoff_ops [
+    "sync_inbound_principals",
+    "sync_cxo_global_read",
+    "cross_swarm_ask_progress",
+    "deliver_dreaming_skill"
+  ]
 
   @doc "Start the reconcile worker."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -161,8 +185,20 @@ defmodule BridgeForTeams.Salix.Reconciler do
   @impl true
   def handle_info(:drain, state) do
     _ = drain_once(limit: state.limit)
+    expire_cross_swarm_asks()
     schedule(state.interval)
     {:noreply, state}
+  end
+
+  # Pending cross-Swarm asks whose time ran out (`CrossSwarmAsks.expire_due/0`),
+  # a bounded batch per drain. A failure waits for the next drain.
+  defp expire_cross_swarm_asks do
+    _ = BridgeForTeams.CrossSwarmAsks.expire_due()
+    :ok
+  rescue
+    exception ->
+      Logger.warning("cross swarm ask expiry failed", reason: Exception.message(exception))
+      :ok
   end
 
   defp schedule(interval),
@@ -177,8 +213,20 @@ defmodule BridgeForTeams.Salix.Reconciler do
   # pending row per `aggregate_id` is selectable so queued rows behind a failing
   # head never occupy a `limit: 1` slot or run out of order.
   defp select_pending_ids(limit) when is_integer(limit) and limit > 0 do
+    now_ms = SystemsClock.system_time(:millisecond)
+
     from(r in ReconcileOutbox,
       where: r.status == "pending",
+      # A retried `@backoff_ops` row waits 5 s, doubling to at most 5 min, so a
+      # directory or Salix write that keeps failing does not hold the drainer.
+      where:
+        r.op not in ^@backoff_ops or r.attempts == 0 or
+          fragment(
+            "COALESCE((?->>'last_tried_at_ms')::bigint, 0) + LEAST(5000 * power(2, LEAST(?, 8) - 1), 300000) <= ?",
+            r.payload,
+            r.attempts,
+            ^now_ms
+          ),
       where:
         r.op != "update_member_credit_cap" or
           fragment(
@@ -225,12 +273,17 @@ defmodule BridgeForTeams.Salix.Reconciler do
 
       %ReconcileOutbox{} = row ->
         outcome = apply_op(row.op, normalize(row.payload))
+        gen = row_gen(row)
 
+        # A row whose `attempts` or payload `"gen"` changed while it ran was
+        # made due again by a later write (`CxoGlobalRead.enqueue/1`): it
+        # stays pending and runs again.
         case Repo.transaction(fn ->
                case from(r in ReconcileOutbox,
                       where:
                         r.id == ^row.id and r.status == "pending" and
-                          r.attempts == ^row.attempts,
+                          r.attempts == ^row.attempts and
+                          fragment("COALESCE(?->>'gen', '0') = ?", r.payload, ^gen),
                       lock: "FOR UPDATE SKIP LOCKED"
                     )
                     |> Repo.one() do
@@ -246,6 +299,9 @@ defmodule BridgeForTeams.Salix.Reconciler do
         0
     end
   end
+
+  defp row_gen(%ReconcileOutbox{payload: payload}),
+    do: to_string(Map.get(normalize(payload), "gen", 0))
 
   defp settle_row_outcome(%ReconcileOutbox{} = row, outcome) do
     base = %{aggregate: row.aggregate, aggregate_id: row.aggregate_id, op: row.op}
@@ -393,6 +449,22 @@ defmodule BridgeForTeams.Salix.Reconciler do
 
   defp apply_op("send_binding_invite", payload) do
     BridgeForTeams.TeamWorkspaceInvites.deliver(payload)
+  end
+
+  defp apply_op("sync_inbound_principals", payload) do
+    BridgeForTeams.InboundPrincipals.sync(fetch(payload, "project_id"))
+  end
+
+  defp apply_op("sync_cxo_global_read", payload) do
+    BridgeForTeams.CxoGlobalRead.sync(fetch(payload, "org_id"))
+  end
+
+  defp apply_op("cross_swarm_ask_progress", payload) do
+    BridgeForTeams.CrossSwarmAsks.progress(fetch(payload, "ask_id"))
+  end
+
+  defp apply_op("deliver_dreaming_skill", payload) do
+    BridgeForTeams.DreamingSkillProposals.deliver_from_outbox(fetch(payload, "proposal_id"))
   end
 
   defp apply_op(_unknown, _payload), do: :unknown_op

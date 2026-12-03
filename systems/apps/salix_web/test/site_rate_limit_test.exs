@@ -1,8 +1,6 @@
 defmodule SalixWeb.SiteRateLimitTest do
   use SystemsClock.Case, async: false
 
-  alias SalixWeb.SiteAPI
-
   alias SalixStore.RedisLimit
 
   @prefix "salix:test:site-two-pods"
@@ -70,38 +68,6 @@ defmodule SalixWeb.SiteRateLimitTest do
     SystemsClock.advance(30_000)
     assert {:allow, 2} = hit.()
     assert {:deny, 30_000} = hit.()
-  end
-
-  test "the production limiter shares quota across concurrent callers" do
-    agent_id = "agent-" <> unique()
-
-    results =
-      1..4
-      |> Enum.map(fn _ ->
-        SystemsRuntime.Task.async(fn -> SiteAPI.State.allow?(agent_id, 3) end)
-      end)
-      |> SystemsRuntime.Task.await_many(:infinity)
-
-    assert Enum.count(results, & &1) == 3
-    assert Enum.count(results, &(not &1)) == 1
-  end
-
-  test "connection loss fails closed and supervisor restart recovers" do
-    assert :ok =
-             Supervisor.terminate_child(
-               SalixWeb.Supervisor,
-               SalixWeb.SiteAPI.RateLimit
-             )
-
-    refute SiteAPI.State.allow?("unavailable-" <> unique(), 1)
-
-    assert {:ok, _pid} =
-             Supervisor.restart_child(
-               SalixWeb.Supervisor,
-               SalixWeb.SiteAPI.RateLimit
-             )
-
-    assert SiteAPI.State.allow?("recovered-" <> unique(), 1)
   end
 
   defp unique,

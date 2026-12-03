@@ -25,7 +25,8 @@ defmodule SalixIM.Provider.LarkSuite.BackfillRunner do
 
   require Logger
 
-  alias SalixIM.ProviderConnects
+  alias SalixIM.{LarkSuiteInboundGate, ProviderConnects}
+  alias SalixStore.ReadScope
 
   @default_pace_ms 500
   @default_lease_ttl_ms 120_000
@@ -267,7 +268,7 @@ defmodule SalixIM.Provider.LarkSuite.BackfillRunner do
       {:ok, connect} ->
         if connect["tenant_id"] == claimed["tenant_id"] and connect["status"] == "connected" and
              valid_credentials?(connect, region),
-           do: {:ok, connect},
+           do: admitted(connect),
            else: {:error, :unreachable}
 
       {:error, :not_found} ->
@@ -275,6 +276,16 @@ defmodule SalixIM.Provider.LarkSuite.BackfillRunner do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  # A connect whose Group admits nothing (`SalixIM.LarkSuiteInboundGate`) has
+  # no history to walk: like a deleted one, its ledger row goes.
+  defp admitted(connect) do
+    case LarkSuiteInboundGate.admit_connect(connect) do
+      :allow -> {:ok, connect}
+      {:deny, _reason} -> {:error, :unreachable}
+      {:error, _reason} = error -> error
     end
   end
 
@@ -291,11 +302,22 @@ defmodule SalixIM.Provider.LarkSuite.BackfillRunner do
              ]),
            :ok <-
              ledger(opts, region).upsert_connects(
-               Enum.map(page.candidates, &Map.take(&1, ~w(connect_id tenant_id group_id)))
+               page.candidates
+               |> discoverable()
+               |> Enum.map(&Map.take(&1, ~w(connect_id tenant_id group_id)))
              ) do
         {:ok, %{next_cursor: page.next_cursor, scan_complete: page.scan_complete}}
       end
     end
+  end
+
+  # Only a connect its Group admits is recorded. One whose Group cannot be
+  # read now is left out, and the next discovery pass looks again. Connects
+  # of one Group on the page share one Group read.
+  defp discoverable(connects) do
+    ReadScope.run(fn ->
+      Enum.filter(connects, &(LarkSuiteInboundGate.admit_connect(&1) == :allow))
+    end)
   end
 
   defp valid_credentials?(connect, region) do

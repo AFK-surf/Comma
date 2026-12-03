@@ -70,6 +70,23 @@ export function projectionToChannelState(
     status: projection.status,
     syncWarning: projection.syncWarning,
     taskActivity: projection.taskActivity,
+    ...(projection.originMessages && projection.originMessages.length > 0
+      ? {
+          originMessages: mapKept(
+            projection.originMessages,
+            last && last.projection.originMessages && last.state.originMessages
+              ? {
+                  from: last.projection.originMessages,
+                  made: last.state.originMessages,
+                }
+              : undefined,
+            channelMessage
+          ),
+        }
+      : {}),
+    ...(projection.originConversationId
+      ? { originConversationId: projection.originConversationId }
+      : {}),
   };
 }
 

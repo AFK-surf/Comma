@@ -3,6 +3,7 @@
 // with a person's configuration token, their installs, new connects from tokens, the token check, the people of the
 // connected Slack workspaces, and a viewer saying a Slack user is them. Config edits go through config.json
 // (ConfigFile.update); what answers with the overview is given it (`overview`).
+import type { RuntimeKind } from "../../agents/runtime.ts";
 import { randomBytes } from "node:crypto";
 import { type Answer, type Request, error, json, param, percentDecode } from "../request.ts";
 import type { Route } from "../admin.ts";
@@ -250,7 +251,7 @@ export const routes = (deps: SlackRoutesDeps): Route[] => {
       const profile = kept("profile");
       // A connect's runtime is chosen when it is made: its sessions and their history belong to it.
       const given = get(bind, "runtime");
-      let runtime: "claude" | "codex";
+      let runtime: RuntimeKind;
       if (oldBind !== null) runtime = oldBind.runtime === "codex" ? "codex" : "claude";
       else if (given !== undefined) {
         if (given !== "claude" && given !== "codex") throw new Error(`unknown runtime ${typeof given === "string" ? given : JSON.stringify(given)}`);

@@ -301,6 +301,7 @@ export const unix: Platform = {
   codexStandalone: true,
 
   hasKeychain: MACOS,
+  hasSecretService: process.platform === "linux",
   hasQuickLook: MACOS,
   hasFolderPermissions: MACOS,
   hasComputerUse: MACOS,

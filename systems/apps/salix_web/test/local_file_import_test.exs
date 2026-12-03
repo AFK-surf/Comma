@@ -1,6 +1,8 @@
 defmodule Salix.Bindings.LocalFileImportTest do
   use SystemsClock.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Salix.Bindings.LocalFileImport
 
   @ref "lfi1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -50,7 +52,7 @@ defmodule Salix.Bindings.LocalFileImportTest do
   defmodule Connector do
     def read_stream(run_id, request, timeout) do
       SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:read_ref, run_id, request, timeout})
-      {:ok, ["bytes"], nil}
+      Process.get(:connector_result, {:ok, ["bytes"], nil})
     end
   end
 
@@ -422,6 +424,44 @@ defmodule Salix.Bindings.LocalFileImportTest do
       assert_receive {:discarded, _event}
       refute_received {:committed, _, _, _, _, _}
     end
+  end
+
+  test "logs safe atom tuple failure classes without leaking host paths" do
+    err = {:error, {:stream_failed, {:path, "/Users/alice/secret.m4a"}}}
+    Process.put(:connector_result, err)
+
+    log =
+      capture_log(fn ->
+        assert {:error, :local_file_unavailable} =
+                 LocalFileImport.materialize_delivery("agt1_exact", delivery(),
+                   actor: Actor,
+                   connector: Connector,
+                   conversations: Conversations,
+                   prepare: Prepare,
+                   refs: Refs,
+                   workspace: Workspace
+                 )
+      end)
+
+    assert log =~ "local file import failed: message=msg1_exact reason=:stream_failed"
+    refute log =~ "/Users/alice/secret.m4a"
+
+    Process.put(:connector_result, {:error, {:exit, :timeout}})
+
+    tuple_log =
+      capture_log(fn ->
+        assert {:error, :local_file_unavailable} =
+                 LocalFileImport.materialize_delivery("agt1_exact", delivery(),
+                   actor: Actor,
+                   connector: Connector,
+                   conversations: Conversations,
+                   prepare: Prepare,
+                   refs: Refs,
+                   workspace: Workspace
+                 )
+      end)
+
+    assert tuple_log =~ "local file import failed: message=msg1_exact reason={:exit, :timeout}"
   end
 
   defp delivery do

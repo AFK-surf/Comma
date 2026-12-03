@@ -14,13 +14,7 @@
 // Bounds: at most 32 retained meetings; one send at a time; two delayed retries of a failed finalize; a question about
 // a meeting found after a restart holds the lane until it is answered.
 import { lazySchema } from "@comma/chat-contract";
-import {
-  CoreError,
-  fromUtf8,
-  type HostError,
-  type Scoped,
-  utf8,
-} from "@comma/core-kernel";
+import { CoreError, fromUtf8, HostError, type Scoped, utf8 } from "@comma/core-kernel";
 import { type CommaLocale, formatDate } from "@comma/i18n";
 import * as messages from "@comma/i18n/messages";
 import {
@@ -38,9 +32,9 @@ import {
 } from "effect";
 import { z } from "zod";
 import type { Account } from "../account.ts";
-import { route } from "../api.ts";
+import { REQUEST_TIMEOUT_MS, route } from "../api.ts";
 import { workspaceBootstrapSchema } from "../comma/schemas.ts";
-import type { MeetingTaskReference } from "../contract.ts";
+import type { MeetingPendingSyncItem, MeetingTaskReference } from "../contract.ts";
 import type { Ctx } from "../ctx.ts";
 import type {
   MeetingLocalFile,
@@ -111,7 +105,9 @@ type MeetingTaskCommand = { version: number } & (
         durationMs: number;
         driveFile: { space: string; path: string };
       };
-      file: { localFileRef: string; name: string; mediaType: string; size: number };
+      file:
+        | { uploadedPath: string; name: string; mediaType: string; size: number }
+        | { localFileRef: string; name: string; mediaType: string; size: number };
     }
 );
 
@@ -155,6 +151,26 @@ const entrySchema = lazySchema(() =>
       })
       .strip()
       .optional(),
+    upload: z
+      .object({
+        groupId: z.string(),
+        localFileRef: z.string(),
+        uploadId: z.string(),
+        partSize: z.number().int().positive(),
+        etags: z.array(z.string()),
+      })
+      .strip()
+      .optional(),
+    uploaded: z
+      .object({
+        groupId: z.string(),
+        localFileRef: z.string(),
+        path: z.string(),
+        name: z.string(),
+        size: z.number().int().nonnegative(),
+      })
+      .strip()
+      .optional(),
     outputs: z.array(z.enum(meetingOutputExtensions)).max(3).default([]),
     /** Archiving its outputs failed, and that was shown: later tries are quiet until they save them. */
     archiveFailureShown: z.boolean().optional(),
@@ -175,6 +191,43 @@ const entrySchema = lazySchema(() =>
 );
 type Entry = z.infer<typeof entrySchema>;
 const journalSchema = lazySchema(() => z.array(entrySchema).max(32));
+
+const uploadStartSchema = lazySchema(() =>
+  z.object({
+    upload_id: z.string().min(1),
+    part_size: z.number().int().positive(),
+  })
+);
+const uploadPartSchema = lazySchema(() =>
+  z.object({
+    etag: z.string().min(1),
+  })
+);
+const uploadCompleteSchema = lazySchema(() =>
+  z.object({
+    path: z.string().min(1),
+    name: z.string().min(1),
+    size: z.number().int().nonnegative(),
+  })
+);
+
+function parseUploadJson<S extends z.ZodType>(
+  schema: S,
+  body: Uint8Array
+): Effect.Effect<z.infer<S>, CoreError> {
+  return Effect.suspend(() => {
+    try {
+      const parsed = schema.safeParse(JSON.parse(fromUtf8(body)));
+      if (!parsed.success)
+        return Effect.fail(
+          new CoreError("invalid_response", "Invalid upload response.")
+        );
+      return Effect.succeed(parsed.data);
+    } catch {
+      return Effect.fail(new CoreError("invalid_response", "Invalid upload response."));
+    }
+  });
+}
 
 /** A meeting's Task as the recorder shows it. */
 export type MeetingTaskState = {
@@ -202,6 +255,15 @@ export class MeetingTaskError extends Error {
 /** A failed finalize, tried again twice: 5 s and 15 s after. */
 const RETRY = { schedule: Schedule.exponential(Duration.seconds(5), 3), times: 2 };
 
+/** Stall retry delays (ms) for multipart upload/finalize; reset whenever a part completes. */
+const UPLOAD_RETRY_DELAYS_MS = [5_000, 15_000, 45_000, 60_000, 60_000] as const;
+
+const NON_RESNAPSHOT_HOST_ERRORS = new Set([
+  "Local file reader is unavailable.",
+  "Local recording file is empty.",
+  "Local recording slice was shorter than expected.",
+]);
+
 type Reply<A> = Deferred.Deferred<A, MeetingTaskError>;
 type Command =
   | { kind: "enter"; meeting: MeetingPresenceMeeting; reply: Reply<void> }
@@ -222,6 +284,8 @@ type Command =
   | { kind: "archiveTime"; key: string; reply: Reply<number | undefined> }
   /** `person`: a person's Retry, which shows how archiving ends again, a failure shown before included. */
   | { kind: "retry"; person: boolean; reply: Reply<void> }
+  /** Removes a finalized entry from the pending recovery queue without deleting files on disk. */
+  | { kind: "discardPending"; id: string; reply: Reply<void> }
   /** A scheduled retry of a failed finalize, for the session it failed in. */
   | {
       kind: "resend";
@@ -318,6 +382,7 @@ export class MeetingTasks {
   readonly #ctx: Ctx;
   readonly #ports: MeetingPorts;
   readonly #publish: (key: string, state: MeetingTaskState) => void;
+  readonly #onPendingChanged: ((items: MeetingPendingSyncItem[]) => void) | undefined;
   readonly #locale: () => CommaLocale;
   readonly #scope: Scoped;
   readonly #commands = Effect.runSync(Queue.unbounded<Command>());
@@ -326,6 +391,13 @@ export class MeetingTasks {
   /** `${account}:${presence key}` → the occurrence that owns that key now. */
   readonly #current = new Map<string, string>();
   readonly #retries = new Map<string, Fiber.Fiber<unknown, unknown>>();
+  readonly #pendingErrors = new Map<string, string>();
+  readonly #lastPendingById = new Map<
+    string,
+    { json: string; item: MeetingPendingSyncItem }
+  >();
+  #lastPendingJson = "[]";
+  #uploadingId: string | undefined;
   #loadError: string | undefined;
   #outputs: Outputs | null = null;
   #closed = false;
@@ -334,11 +406,13 @@ export class MeetingTasks {
     ctx: Ctx,
     ports: MeetingPorts,
     publish: (key: string, state: MeetingTaskState) => void,
-    locale: () => CommaLocale
+    locale: () => CommaLocale,
+    onPendingChanged?: (items: MeetingPendingSyncItem[]) => void
   ) {
     this.#ctx = ctx;
     this.#ports = ports;
     this.#publish = publish;
+    this.#onPendingChanged = onPendingChanged;
     this.#locale = locale;
     this.#scope = ctx.runner.child();
     ctx.runner.fork(
@@ -402,6 +476,69 @@ export class MeetingTasks {
    */
   retryPending(person = false): Effect.Effect<void, MeetingTaskError> {
     return this.#ask((reply) => ({ kind: "retry", person, reply }));
+  }
+
+  /** Drops one finalized recording from the pending sync queue; files in Drive/local disk stay intact. */
+  discardPending(occurrenceId: string): Effect.Effect<void, MeetingTaskError> {
+    return this.#ask((reply) => ({ kind: "discardPending", id: occurrenceId, reply }));
+  }
+
+  /** Snapshot of finalized local recordings still uploading, queued, or failed for the signed-in account. */
+  pendingSyncs(): MeetingPendingSyncItem[] {
+    const account = this.account();
+    if (!account || this.#closed) return [];
+    const items: MeetingPendingSyncItem[] = [];
+    for (const entry of this.#entries) {
+      if (entry.account !== account || !entry.final) continue;
+      const id = entry.entry.occurrence_id;
+      const versionPending =
+        entry.action === "finalize" &&
+        (entry.receipt?.meeting.version ?? -1) < entry.version;
+      const archiveError = this.#pendingErrors.get(id);
+      const isUploading = this.#uploadingId === id;
+      if (!versionPending && !isUploading && !archiveError) continue;
+      const totalParts =
+        entry.upload && entry.file && entry.file.size > 0
+          ? Math.max(1, Math.ceil(entry.file.size / entry.upload.partSize))
+          : undefined;
+      const uploadProgress =
+        entry.upload && totalParts !== undefined
+          ? {
+              uploadedParts: Math.min(entry.upload.etags.length, totalParts),
+              totalParts,
+            }
+          : undefined;
+      const status: MeetingPendingSyncItem["status"] = isUploading
+        ? "uploading"
+        : archiveError
+          ? "error"
+          : "pending";
+      const task = taskReference(entry);
+      const candidate: MeetingPendingSyncItem = {
+        occurrenceId: id,
+        title: entry.entry.name,
+        archiveDate: entry.entry.archive_date,
+        startedAt: entry.entry.started_at,
+        status,
+        ...(archiveError ? { error: archiveError } : {}),
+        ...(uploadProgress ? { uploadProgress } : {}),
+        recording: entry.final.recording,
+        ...(task ? { task } : {}),
+      };
+      const json = JSON.stringify(candidate);
+      const cached = this.#lastPendingById.get(id);
+      if (cached && cached.json === json) {
+        items.push(cached.item);
+      } else {
+        this.#lastPendingById.set(id, { json, item: candidate });
+        items.push(candidate);
+      }
+    }
+    const activeIds = new Set(items.map((item) => item.occurrenceId));
+    for (const id of this.#lastPendingById.keys()) {
+      if (!activeIds.has(id)) this.#lastPendingById.delete(id);
+    }
+    return items.toSorted((a, b) => b.startedAt - a.startedAt);
   }
 
   /**
@@ -471,6 +608,7 @@ export class MeetingTasks {
       this.#entries = entries.value;
       // Main's journal is carried over once: from now on the device keeps it.
       if (legacy) yield* Effect.ignore(this.#persist());
+      this.#notifyPending();
     });
   }
 
@@ -518,6 +656,8 @@ export class MeetingTasks {
         );
       case "retry":
         return answer(command.reply, this.#retryPending(command.person));
+      case "discardPending":
+        return answer(command.reply, this.#discardPending(command.id));
       case "resend":
         return answer(
           command.reply,
@@ -573,9 +713,43 @@ export class MeetingTasks {
           });
           if (shown) delete entry.archiveFailureShown;
           else if (end !== "done") entry.archiveFailureShown = true;
+          if (end === "done") this.#pendingErrors.delete(job.id);
+          else this.#pendingErrors.set(job.id, `Archive ${end}`);
           if (shown || end !== "done") yield* Effect.ignore(this.#persist());
+          this.#notifyPending();
         });
     }
+  }
+
+  #notifyPending(): void {
+    if (this.#closed || !this.#onPendingChanged) return;
+    const items = this.pendingSyncs();
+    const json = JSON.stringify(items);
+    if (json === this.#lastPendingJson) return;
+    this.#lastPendingJson = json;
+    this.#onPendingChanged(items);
+  }
+
+  #discardPending(occurrenceId: string): Effect.Effect<void, unknown> {
+    return Effect.gen({ self: this }, function* () {
+      const retry = this.#retries.get(occurrenceId);
+      if (retry) {
+        this.#ctx.runner.interrupt(retry);
+        this.#retries.delete(occurrenceId);
+      }
+      this.#pendingErrors.delete(occurrenceId);
+      const before = this.#entries.length;
+      this.#entries = this.#entries.filter(
+        (e) => e.entry.occurrence_id !== occurrenceId
+      );
+      if (this.#entries.length !== before) {
+        for (const [k, id] of this.#current) {
+          if (id === occurrenceId) this.#current.delete(k);
+        }
+        yield* this.#persist();
+      }
+      this.#notifyPending();
+    });
   }
 
   /** Why the lane cannot take a meeting now, if it cannot. */
@@ -1020,6 +1194,9 @@ export class MeetingTasks {
         yield* this.#persist();
       }
       // A resend reuses the saved command and its idempotency identifiers.
+      let recoveredMissingUpload = false;
+      let fallbackToLegacyRef = false;
+      let resnapshotted = false;
       while (
         !closedWithoutAudio(entry) &&
         (entry.receipt.meeting.version < entry.version ||
@@ -1038,28 +1215,86 @@ export class MeetingTasks {
             yield* this.#persist();
           }
           const file: MeetingLocalFile = entry.file;
-          stage = "register";
-          yield* meetingCommand(this.#ports, "register", {
-            lease: current,
-            workspaceId: workspace.id,
-            file,
-          });
-          command = {
-            action: "finalize",
-            version,
-            smart_summary: smartSummary,
-            recording: {
-              recording_id: recordingId,
-              durationMs: recording.durationMs,
-              driveFile: recording.driveFile,
-            },
-            file: {
-              localFileRef: file.localFileRef,
-              name: file.name,
-              mediaType: file.mediaType,
-              size: file.size,
-            },
-          };
+          if (
+            !fallbackToLegacyRef &&
+            ctx.host.uploadsLocalFiles &&
+            ctx.host.readLocalFile
+          ) {
+            if (
+              entry.uploaded &&
+              (entry.uploaded.groupId !== workspace.group_id ||
+                entry.uploaded.localFileRef !== file.localFileRef ||
+                entry.uploaded.size !== file.size)
+            ) {
+              entry.uploaded = undefined;
+              yield* this.#persist();
+            }
+            if (!entry.uploaded) {
+              stage = "upload";
+              const uploadExit = yield* Effect.exit(
+                this.#uploadRecording(account, workspace.group_id, entry, file)
+              );
+              if (Exit.isFailure(uploadExit)) {
+                const uploadError = Option.getOrUndefined(
+                  Cause.findErrorOption(uploadExit.cause)
+                );
+                if (
+                  !resnapshotted &&
+                  sourcePath &&
+                  uploadError instanceof HostError &&
+                  !NON_RESNAPSHOT_HOST_ERRORS.has(uploadError.message)
+                ) {
+                  resnapshotted = true;
+                  entry.file = undefined;
+                  entry.upload = undefined;
+                  entry.uploaded = undefined;
+                  yield* this.#persist();
+                  continue;
+                }
+                return yield* Effect.failCause(uploadExit.cause);
+              }
+            }
+            const uploaded = entry.uploaded!;
+            command = {
+              action: "finalize",
+              version,
+              smart_summary: smartSummary,
+              recording: {
+                recording_id: recordingId,
+                durationMs: recording.durationMs,
+                driveFile: recording.driveFile,
+              },
+              file: {
+                uploadedPath: uploaded.path,
+                name: file.name,
+                mediaType: file.mediaType,
+                size: file.size,
+              },
+            };
+          } else {
+            stage = "register";
+            yield* meetingCommand(this.#ports, "register", {
+              lease: current,
+              workspaceId: workspace.id,
+              file,
+            });
+            command = {
+              action: "finalize",
+              version,
+              smart_summary: smartSummary,
+              recording: {
+                recording_id: recordingId,
+                durationMs: recording.durationMs,
+                driveFile: recording.driveFile,
+              },
+              file: {
+                localFileRef: file.localFileRef,
+                name: file.name,
+                mediaType: file.mediaType,
+                size: file.size,
+              },
+            };
+          }
         } else {
           command = {
             action: entry.action as "recording" | "paused" | "dismiss" | "discard",
@@ -1067,24 +1302,59 @@ export class MeetingTasks {
           };
         }
         stage = "submit";
-        entry.receipt = yield* ctx.api.request(
-          account,
-          "POST",
-          route`/v1/comma/groups/${workspace.group_id}/meeting-tasks/${id}`,
-          meetingTaskReceiptSchema,
-          command
+        const submitResult = yield* Effect.exit(
+          ctx.api.request(
+            account,
+            "POST",
+            route`/v1/comma/groups/${workspace.group_id}/meeting-tasks/${id}`,
+            meetingTaskReceiptSchema,
+            command
+          )
         );
+        if (Exit.isFailure(submitResult)) {
+          const submitError = Option.getOrUndefined(
+            Cause.findErrorOption(submitResult.cause)
+          );
+          if (
+            command.action === "finalize" &&
+            "uploadedPath" in command.file &&
+            !recoveredMissingUpload &&
+            submitError instanceof CoreError &&
+            submitError.code === "task_upload_unavailable"
+          ) {
+            recoveredMissingUpload = true;
+            entry.uploaded = undefined;
+            entry.upload = undefined;
+            yield* this.#persist();
+            continue;
+          }
+          if (
+            command.action === "finalize" &&
+            "uploadedPath" in command.file &&
+            !fallbackToLegacyRef &&
+            submitError instanceof CoreError &&
+            submitError.status === 400
+          ) {
+            fallbackToLegacyRef = true;
+            continue;
+          }
+          return yield* Effect.failCause(submitResult.cause);
+        }
+        entry.receipt = submitResult.value;
         stage = "confirm";
         yield* this.#persist();
-        if (command.action === "finalize")
+        if (command.action === "finalize" && "localFileRef" in command.file)
           yield* Effect.ignore(
             meetingCommand(this.#ports, "markBound", {
               localFileRef: command.file.localFileRef,
             })
           );
       }
+      if (this.#uploadingId === id) this.#uploadingId = undefined;
+      this.#pendingErrors.delete(id);
       this.#show(entry, "synced");
       this.#watchOutputs(entry);
+      this.#notifyPending();
       return {
         groupId: entry.receipt.group_id,
         taskId: entry.receipt.task_id,
@@ -1094,11 +1364,16 @@ export class MeetingTasks {
     return send.pipe(
       Effect.catch((error: unknown) =>
         Effect.suspend(() => {
+          if (this.#uploadingId === id) this.#uploadingId = undefined;
           const message = meetingSubmissionError(stage, error, this.#locale());
           const retryable =
             Boolean(entry.final && lease) && canRetryMeetingSubmission(stage, error);
+          if (entry.final) {
+            this.#pendingErrors.set(id, message);
+          }
           this.#show(entry, "error", message);
           this.#report(entry, stage, message);
+          this.#notifyPending();
           const failure = new MeetingTaskError(message, retryable);
           if (options.schedule && retryable && lease)
             this.#scheduleRetry(entry, lease, failure);
@@ -1108,32 +1383,236 @@ export class MeetingTasks {
     );
   }
 
+  /**
+   * Uploads a meeting recording in resumable parts via `Comma.GroupFiles` multipart endpoints,
+   * persisting progress in the journal after each part so restarts and sleep resume where they
+   * left off. An expired server upload (HTTP 404) is discarded and restarted once automatically.
+   */
+  #uploadRecording(
+    account: Account,
+    groupId: string,
+    entry: Entry,
+    file: MeetingLocalFile
+  ): Effect.Effect<void, CoreError | HostError> {
+    const ctx = this.#ctx;
+    const id = entry.entry.occurrence_id;
+    const persist = () => this.#persist();
+    const setUploading = (active: boolean) => {
+      this.#uploadingId = active
+        ? id
+        : this.#uploadingId === id
+          ? undefined
+          : this.#uploadingId;
+      if (active) this.#pendingErrors.delete(id);
+      this.#notifyPending();
+    };
+    const notifyProgress = () => this.#notifyPending();
+    return Effect.gen(function* () {
+      const readLocalFile = ctx.host.readLocalFile;
+      if (!readLocalFile)
+        return yield* new HostError("Local file reader is unavailable.");
+      if (!Number.isInteger(file.size) || file.size <= 0)
+        return yield* new HostError("Local recording file is empty.");
+      setUploading(true);
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (
+          entry.upload &&
+          (entry.upload.groupId !== groupId ||
+            entry.upload.localFileRef !== file.localFileRef ||
+            entry.upload.partSize <= 0 ||
+            entry.upload.etags.length > Math.ceil(file.size / entry.upload.partSize))
+        ) {
+          entry.upload = undefined;
+          yield* persist();
+        }
+        const resumed = Boolean(entry.upload);
+        if (!entry.upload) {
+          const started = yield* ctx.api.request(
+            account,
+            "POST",
+            route`/v1/comma/groups/${groupId}/uploads`,
+            uploadStartSchema,
+            { size: file.size }
+          );
+          entry.upload = {
+            groupId,
+            localFileRef: file.localFileRef,
+            uploadId: started.upload_id,
+            partSize: started.part_size,
+            etags: [],
+          };
+          yield* persist();
+          notifyProgress();
+        }
+        const upload = entry.upload;
+        const basePath = route`/v1/comma/groups/${groupId}/uploads/${upload.uploadId}`;
+        const totalParts = Math.ceil(file.size / upload.partSize);
+        let expired = false;
+
+        for (let part = upload.etags.length + 1; part <= totalParts; part++) {
+          const offset = (part - 1) * upload.partSize;
+          const expectedLength = Math.min(upload.partSize, file.size - offset);
+          const body = yield* readLocalFile.call(
+            ctx.host,
+            file.localFileRef,
+            offset,
+            expectedLength
+          );
+          if (body.byteLength !== expectedLength)
+            return yield* new HostError(
+              "Local recording slice was shorter than expected."
+            );
+          const partExit = yield* Effect.exit(
+            ctx.api.raw(account, "PUT", `${basePath}/parts/${part}`, {
+              headers: [["content-type", "application/octet-stream"]],
+              body,
+              timeoutMs:
+                REQUEST_TIMEOUT_MS + Math.ceil(body.byteLength / 8_192) * 1_000,
+            })
+          );
+          if (Exit.isFailure(partExit)) {
+            const err = Option.getOrUndefined(Cause.findErrorOption(partExit.cause));
+            if (
+              resumed &&
+              attempt === 0 &&
+              err instanceof CoreError &&
+              (err.status === 404 || err.status === 400)
+            ) {
+              entry.upload = undefined;
+              yield* persist();
+              expired = true;
+              break;
+            }
+            return yield* Effect.failCause(partExit.cause);
+          }
+          const parsedPart = yield* parseUploadJson(
+            uploadPartSchema,
+            partExit.value.body
+          );
+          upload.etags.push(parsedPart.etag);
+          yield* persist();
+          notifyProgress();
+        }
+        if (expired) continue;
+
+        const doneExit = yield* Effect.exit(
+          ctx.api.raw(account, "POST", `${basePath}/complete`, {
+            headers: [["content-type", "application/json"]],
+            body: utf8(JSON.stringify({ name: file.name, etags: upload.etags })),
+            timeoutMs: REQUEST_TIMEOUT_MS + Math.ceil(file.size / 8_388_608) * 1_000,
+          })
+        );
+        if (Exit.isFailure(doneExit)) {
+          const err = Option.getOrUndefined(Cause.findErrorOption(doneExit.cause));
+          if (
+            resumed &&
+            attempt === 0 &&
+            err instanceof CoreError &&
+            (err.status === 404 || err.status === 400)
+          ) {
+            entry.upload = undefined;
+            yield* persist();
+            continue;
+          }
+          return yield* Effect.failCause(doneExit.cause);
+        }
+        const done = yield* parseUploadJson(uploadCompleteSchema, doneExit.value.body);
+        if (done.size !== file.size) {
+          entry.upload = undefined;
+          yield* persist();
+          return yield* Effect.fail(
+            new CoreError("invalid_response", "Uploaded recording size mismatch.")
+          );
+        }
+        entry.uploaded = {
+          groupId,
+          localFileRef: file.localFileRef,
+          path: done.path,
+          name: done.name,
+          size: done.size,
+        };
+        entry.upload = undefined;
+        yield* persist();
+        setUploading(false);
+        return;
+      }
+    });
+  }
+
   /** Tries the failed finalize again on the retry schedule, while the session it failed in is the current one. */
   #scheduleRetry(entry: Entry, lease: SessionLease, failure: MeetingTaskError): void {
     const id = entry.entry.occurrence_id;
-    let first = true;
-    const resend = Effect.suspend(() => {
-      if (first) {
-        first = false;
-        return Effect.fail(failure);
-      }
-      return this.#ask<MeetingTaskReference>((reply) => ({
+    const useUploadBudget = Boolean(
+      this.#ctx.host.uploadsLocalFiles && this.#ctx.host.readLocalFile
+    );
+    if (!useUploadBudget) {
+      let first = true;
+      const resend = Effect.suspend(() => {
+        if (first) {
+          first = false;
+          return Effect.fail(failure);
+        }
+        return this.#ask<MeetingTaskReference>((reply) => ({
+          kind: "resend",
+          id,
+          lease,
+          reply,
+        }));
+      });
+      const fiber = this.#ctx.runner.fork(
+        Effect.ignore(
+          Effect.retry(resend, {
+            ...RETRY,
+            while: (error: MeetingTaskError) =>
+              error.retryable &&
+              !this.#closed &&
+              sameLease(lease, this.#ctx.session.lease()),
+          })
+        ),
+        this.#scope
+      );
+      this.#retries.set(id, fiber as Fiber.Fiber<unknown, unknown>);
+      return;
+    }
+
+    const progressKey = () =>
+      `${entry.upload?.uploadId ?? ""}:${entry.upload?.etags.length ?? 0}:${entry.uploaded?.path ?? ""}`;
+    const isAlive = () => !this.#closed && sameLease(lease, this.#ctx.session.lease());
+    const resendOnce = () =>
+      this.#ask<MeetingTaskReference>((reply) => ({
         kind: "resend",
         id,
         lease,
         reply,
       }));
-    });
     const fiber = this.#ctx.runner.fork(
-      Effect.ignore(
-        Effect.retry(resend, {
-          ...RETRY,
-          while: (error: MeetingTaskError) =>
-            error.retryable &&
-            !this.#closed &&
-            sameLease(lease, this.#ctx.session.lease()),
-        })
-      ),
+      Effect.gen(function* () {
+        let lastProgress = progressKey();
+        let stalls = 0;
+        let lastError: MeetingTaskError = failure;
+        while (
+          lastError.retryable &&
+          isAlive() &&
+          stalls < UPLOAD_RETRY_DELAYS_MS.length
+        ) {
+          const delayMs = UPLOAD_RETRY_DELAYS_MS[stalls]!;
+          yield* Effect.sleep(Duration.millis(delayMs));
+          if (!isAlive()) return;
+          const attempt = yield* Effect.exit(resendOnce());
+          if (Exit.isSuccess(attempt)) return;
+          const err = Option.getOrUndefined(Cause.findErrorOption(attempt.cause));
+          if (!(err instanceof MeetingTaskError) || !err.retryable) return;
+          lastError = err;
+          const currentProgress = progressKey();
+          if (currentProgress !== lastProgress) {
+            lastProgress = currentProgress;
+            stalls = 0;
+          } else {
+            stalls += 1;
+          }
+        }
+      }),
       this.#scope
     );
     this.#retries.set(id, fiber as Fiber.Fiber<unknown, unknown>);

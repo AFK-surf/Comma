@@ -40,8 +40,10 @@ import type { ConfigFile } from "../ops/config.ts";
 import { type Lang, stationLang, tr } from "../ops/i18n.ts";
 import { log } from "../ops/log.ts";
 import { platform as machine } from "../platform/index.ts";
+import { copilotSdkVersion, findCopilotSdkSync, sdkPrefix as copilotPrefix } from "../agents/copilot.ts";
+import { cursorSdkVersion, findCursorSdkSync, sdkPrefix as cursorPrefix } from "../agents/cursor.ts";
 import {
-  type Env, type How, type Kind, KINDS, NotFinished, RUNTIMES, Unable, findCommand, howToInstall, howToUpdate, kindCommand,
+  type Env, type How, type Kind, KINDS, NotFinished, RUNTIMES, Unable, findCommand, howToInstall, howToInstallSdk, howToUpdate, kindCommand,
   kindName, kindPackage, pinNpmVersion, run, runLines,
 } from "./runtimes.ts";
 import {
@@ -194,7 +196,7 @@ export class Updates {
   private timing: Timing;
   /// The channel the running release came from: as it says (CHANNEL), else the channel it started on.
   readonly installed: Channel;
-  private items: Record<Kind, Item> = { station: empty(), claude: empty(), codex: empty() };
+  private items: Record<Kind, Item> = { station: empty(), claude: empty(), codex: empty(), cursor: empty(), copilot: empty() };
   private checkedAt: number | null = null;
   private checking: Promise<void> | null = null;
   private listeners = new Set<() => void>();
@@ -407,10 +409,11 @@ export class Updates {
   }
 
   private async read() {
-    let [station, claude, codex] = await Promise.all([this.readStation(this.channel()), this.readRuntime("claude"), this.readRuntime("codex")]);
+    let [station, ...runtimes] = await Promise.all([this.readStation(this.channel()), ...RUNTIMES.map((k) => this.readRuntime(k))]);
     // Put on another channel while it was read: read from that one.
     while (station.channel !== this.channel()) station = await this.readStation(this.channel());
-    for (const [kind, read] of [["station", station], ["claude", claude], ["codex", codex]] as const) {
+    const entries: Array<[Kind, Item]> = [["station", station], ...RUNTIMES.map((k, idx): [Kind, Item] => [k, runtimes[idx]!])];
+    for (const [kind, read] of entries) {
       const item = this.items[kind];
       // One that is updating keeps what it was until it is done; but one not yet read (an update this process took
       // over following) is read.
@@ -446,6 +449,8 @@ export class Updates {
   }
 
   private async readRuntime(kind: Kind): Promise<Item> {
+    if (kind === "cursor") return this.readSdk("cursor", cursorPrefix(this.data));
+    if (kind === "copilot") return this.readSdk("copilot", copilotPrefix(this.data));
     const found = findCommand(kindCommand(kind), this.env);
     let version: string | null = null;
     if (found) {
@@ -465,6 +470,28 @@ export class Updates {
     return {
       ...empty(),
       installed: found !== null,
+      version,
+      latest,
+      how: how instanceof Unable ? null : how,
+      note: how instanceof Unable ? { key: how.key, args: how.args } : null,
+    };
+  }
+
+  /// Cursor's or Copilot's SDK, kept in the station's own npm prefix (`<data>/runtimes/{cursor,copilot}`).
+  private async readSdk(kind: "cursor" | "copilot", prefix: string): Promise<Item> {
+    const dir = kind === "cursor" ? findCursorSdkSync(this.data, this.env) : findCopilotSdkSync(this.data, this.env);
+    const version = dir === null ? null : kind === "cursor" ? cursorSdkVersion(dir) : copilotSdkVersion(dir);
+    let latest: string | null = null;
+    try {
+      const said = await fetchJson(`${this.registry}/${kindPackage(kind)}/latest`);
+      latest = typeof said?.version === "string" ? said.version : null;
+    } catch (e) {
+      log.warn("updates", "the runtime's latest version not read", { runtime: kind, error: (e as Error).message });
+    }
+    const how = howToInstallSdk(kind, prefix, this.env);
+    return {
+      ...empty(),
+      installed: dir !== null,
       version,
       latest,
       how: how instanceof Unable ? null : how,
@@ -589,6 +616,8 @@ export class Updates {
     log.info("updates", "updating or installing a runtime", { runtime: kind, program: how.program, args: how.args });
     let failed: Words | null = null;
     try {
+      if (kind === "cursor") mkdirSync(cursorPrefix(this.data), { recursive: true });
+      else if (kind === "copilot") mkdirSync(copilotPrefix(this.data), { recursive: true });
       const [ok, said] = await this.install(kind, how);
       if (!ok) failed = { text: tail(said, stationLang()) };
     } catch (e) {
@@ -598,9 +627,10 @@ export class Updates {
     const read = await this.readRuntime(kind);
     // Done without an error but not there, or not newer: installed somewhere the station's PATH does not find.
     if (failed === null) {
-      if (!read.installed) failed = { key: "station.updates.notOnPath", args: { program: how.program, command: kindCommand(kind) } };
+      const target = kind === "cursor" || kind === "copilot" ? kindPackage(kind) : kindCommand(kind);
+      if (!read.installed) failed = { key: "station.updates.notOnPath", args: { program: how.program, command: target } };
       else if (read.version !== null && read.latest !== null && newer(read.version, read.latest)) {
-        failed = { key: "station.updates.notNewer", args: { program: how.program, command: kindCommand(kind), version: read.version, latest: read.latest } };
+        failed = { key: "station.updates.notNewer", args: { program: how.program, command: target, version: read.version, latest: read.latest } };
       }
     }
     this.set(kind, (i) => Object.assign(i, read, { failed }));

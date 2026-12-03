@@ -269,8 +269,10 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
       |> Enum.map(fn event ->
         others = outlook_other_attendees(event, mailbox)
         summary = others |> Enum.join(", ") |> String.slice(0, 240)
+        clean_body = SalixMeet.CalendarPreparation.strip_legacy_block(event["bodyPreview"])
 
         event
+        |> Map.put("bodyPreview", clean_body)
         |> Map.put("webUrl", event["webLink"])
         |> Map.put("attendeeCount", length(others))
         |> then(&if(summary != "", do: Map.put(&1, "attendeesSummary", summary), else: &1))
@@ -278,7 +280,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
         |> Map.take(~w(id subject start end webUrl attendeeCount attendeesSummary context))
         |> RecommendationSourceQuote.put(
           title: event["subject"],
-          body: {:plain, event["bodyPreview"]}
+          body: {:plain, clean_body}
         )
       end)
 

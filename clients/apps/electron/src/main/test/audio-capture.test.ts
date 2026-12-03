@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
-import { copyFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -616,7 +616,7 @@ describe("AudioCaptureService", () => {
     await expect(admitted.stop()).resolves.toMatchObject({ status: "ready" });
   });
 
-  it("drops an in-flight recording when Main closes", async () => {
+  it("preserves an in-flight recording as a finalized WAV when Main closes", async () => {
     const { native, recordingsDir, service } = createService();
 
     await service.start({ source: { kind: "system" } });
@@ -624,7 +624,46 @@ describe("AudioCaptureService", () => {
     await service.close();
 
     expect(native.taps[0]?.stopped).toBe(true);
-    await expect(readdir(recordingsDir)).resolves.toEqual([]);
+    const files = (await readdir(recordingsDir)).filter((name) =>
+      name.endsWith(".wav")
+    );
+    expect(files).toHaveLength(1);
+    const wav = await readFile(join(recordingsDir, files[0]!));
+    expect(wav.toString("ascii", 0, 4)).toBe("RIFF");
+    expect(wav.readUInt32LE(40)).toBeGreaterThan(0);
+    expect(wav.readUInt32LE(40)).toBe(wav.byteLength - 44);
+  });
+
+  it("openRecordingsFolder repairs crash-interrupted WAV headers and opens the folder", async () => {
+    const openPath = vi.fn(async () => "");
+    const { recordingsDir, service } = createService({ openPath });
+    await mkdir(recordingsDir, { recursive: true });
+    // Simulate a WAV file left behind by a hard crash (header dataSize still 0, PCM bytes appended).
+    const crashedPath = join(recordingsDir, "crashed-call.wav");
+    const header = Buffer.alloc(44);
+    header.write("RIFF", 0, "ascii");
+    header.writeUInt32LE(36, 4);
+    header.write("WAVE", 8, "ascii");
+    header.write("fmt ", 12, "ascii");
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(16_000, 24);
+    header.writeUInt32LE(32_000, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
+    header.write("data", 36, "ascii");
+    header.writeUInt32LE(0, 40);
+    const pcm = Buffer.alloc(640, 1);
+    await writeFile(crashedPath, Buffer.concat([header, pcm]));
+
+    const result = await service.openRecordingsFolder();
+    expect(result).toEqual({ opened: true, repairedCount: 1 });
+    expect(openPath).toHaveBeenCalledWith(recordingsDir);
+
+    const repaired = await readFile(crashedPath);
+    expect(repaired.readUInt32LE(40)).toBe(640);
+    expect(repaired.readUInt32LE(4)).toBe(36 + 640);
   });
 });
 
@@ -941,6 +980,7 @@ function createService({
   microphone,
   nativeAvailable = true,
   openExternalUrl,
+  openPath,
   screenAccessStatus,
   onSaved,
 }: {
@@ -952,6 +992,7 @@ function createService({
   microphone?: MicrophoneCapture;
   nativeAvailable?: boolean;
   openExternalUrl?: (url: string) => Promise<void>;
+  openPath?: (path: string) => Promise<string>;
   screenAccessStatus?: () => "granted" | "unknown";
 } = {}) {
   const native = createFakeNative();
@@ -990,6 +1031,7 @@ function createService({
     encoder,
     ...(logger ? { logger } : {}),
     ...(onSaved ? { onSaved } : {}),
+    ...(openPath ? { openPath } : {}),
     loadNative: async () => (nativeAvailable ? native : undefined),
     ...(microphone ? { microphone } : {}),
     onStateChanged: (state) => published.push(state),
@@ -1043,6 +1085,7 @@ function createAdmittedService(service: AudioCaptureService, userId = "user-capt
           })
         ),
       pause: service.pause.bind(service),
+      openRecordingsFolder: service.openRecordingsFolder.bind(service),
       resume: service.resume.bind(service),
       cancel: service.cancel.bind(service),
       close: service.close.bind(service),

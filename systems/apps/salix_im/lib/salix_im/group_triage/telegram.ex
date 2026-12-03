@@ -141,7 +141,6 @@ defmodule SalixIM.GroupTriage.Telegram do
   @spec handoff(map(), map(), map(), keyword()) :: {:ok, term()} | {:error, term()}
   def handoff(batch, connect, decision, opts \\ []) do
     target = target_message(batch)
-    chat = observed_chat(batch)
     sender = text(target["sender_name"])
     sender_id = text(target["sender_id"])
     from = if sender != "", do: "#{sender} (#{sender_id})", else: sender_id
@@ -156,25 +155,7 @@ defmodule SalixIM.GroupTriage.Telegram do
         "\nAnswer it as a reply to this message when your tools or knowledge settle it. " <>
         "If they do not, send nothing."
 
-    metadata =
-      %{
-        "provider" => "telegram",
-        "connect_id" => batch.connect_id,
-        "chat_id" => batch.chat_id,
-        "chat_type" => text(chat["chat_type"]),
-        "chat_title" => text(chat["title"]) |> default(batch.chat_name),
-        "chat_username" => text(chat["username"]),
-        "message_thread_id" => batch.thread_key,
-        "message_id" => batch.target_message_id,
-        "source_sent_at_ms" => target["sent_at_ms"],
-        "from_user_id" => sender_id,
-        "from_is_bot" => false,
-        "event_id" => "triage:" <> batch.id
-      }
-      |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
-      |> Map.new()
-      |> ProviderRecipientIdentity.put(connect)
-
+    metadata = router_metadata(batch, connect)
     source_id = "im_provider:telegram:#{batch.connect_id}:triage:#{batch.id}"
 
     case Keyword.get(opts, :router_handoff) do
@@ -194,6 +175,39 @@ defmodule SalixIM.GroupTriage.Telegram do
     exception ->
       Logger.warning("group_triage_telegram_handoff_failed #{inspect(exception.__struct__)}")
       {:error, :handoff_failed}
+  end
+
+  @impl true
+  def router_allowed?(batch, connect), do: Provider.chat_allowed?(connect, batch.chat_id)
+
+  # The Router's Telegram tools send messages; they set no reaction.
+  @impl true
+  def router_reacts?, do: false
+
+  @doc "The Router input metadata of the batch's newest message, as a Telegram ingress sends."
+  @impl true
+  def router_metadata(batch, connect) do
+    target = target_message(batch)
+    chat = observed_chat(batch)
+    sender_id = text(target["sender_id"])
+
+    %{
+      "provider" => "telegram",
+      "connect_id" => batch.connect_id,
+      "chat_id" => batch.chat_id,
+      "chat_type" => text(chat["chat_type"]),
+      "chat_title" => text(chat["title"]) |> default(batch.chat_name),
+      "chat_username" => text(chat["username"]),
+      "message_thread_id" => batch.thread_key,
+      "message_id" => batch.target_message_id,
+      "source_sent_at_ms" => target["sent_at_ms"],
+      "from_user_id" => sender_id,
+      "from_is_bot" => false,
+      "event_id" => "triage:" <> batch.id
+    }
+    |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+    |> Map.new()
+    |> ProviderRecipientIdentity.put(connect)
   end
 
   defp call(batch, connect, operation, params, opts) do

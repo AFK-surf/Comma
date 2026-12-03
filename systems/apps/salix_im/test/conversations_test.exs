@@ -2159,6 +2159,88 @@ defmodule SalixIM.ConversationsTest do
     refute Map.has_key?(message, "mentions")
   end
 
+  test "sandbox_notice stages to the Router with no_wake: true while cloud_vm_notice stays wakeable",
+       %{
+         group_id: group_id,
+         router_id: router_id,
+         worker_id: worker_id
+       } do
+    {conversation_id, _session_id, _watch} =
+      start_watched_plain_task(group_id, router_id, worker_id, "sandbox-notice-no-wake")
+
+    assert {:ok, %{"participants" => participants}} =
+             Conversations.list_group_conversation_participants(group_id, conversation_id)
+
+    worker_pid =
+      Enum.find_value(participants, fn
+        %{"agent_id" => ^worker_id, "participant_id" => pid} -> pid
+        _ -> nil
+      end)
+
+    assert is_binary(worker_pid)
+
+    sandbox_notice_attrs = %{
+      "kind" => "message",
+      "actor_type" => "agent",
+      "agent_id" => worker_id,
+      "participant_id" => worker_pid,
+      "content" => "The sandbox could not keep running.",
+      "client_request_id" => "sandbox-notice:test-1",
+      "metadata" => %{"kind" => "sandbox_notice"}
+    }
+
+    assert {:ok, %{"message_id" => sandbox_msg_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               sandbox_notice_attrs
+             )
+
+    settle_receive({:captured_agent_delivery, ^router_id, sandbox_payload, sandbox_opts})
+    assert sandbox_payload.content =~ "could not keep running"
+    assert sandbox_opts[:no_wake] == true
+
+    # Persisted notice metadata stays unchanged (no context_only mutation), and
+    # replaying the exact same client_request_id returns the same message ID
+    # without issuing a second delivery.
+    assert {:ok, persisted} =
+             Conversations.get_group_conversation_message(
+               group_id,
+               conversation_id,
+               sandbox_msg_id
+             )
+
+    assert persisted["metadata"] == %{"kind" => "sandbox_notice"}
+
+    assert {:ok, %{"message_id" => ^sandbox_msg_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               sandbox_notice_attrs
+             )
+
+    settle_refute_receive({:captured_agent_delivery, ^router_id, _, _}, 100)
+
+    assert {:ok, _cloud_msg} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "actor_type" => "agent",
+                 "agent_id" => worker_id,
+                 "participant_id" => worker_pid,
+                 "content" => "Your Cloud VM was cut over.",
+                 "client_request_id" => "sandbox-notice:cloud-vm-1",
+                 "metadata" => %{"kind" => "cloud_vm_notice"}
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^router_id, cloud_payload, cloud_opts})
+    assert cloud_payload.content =~ "Cloud VM was cut over"
+    refute cloud_opts[:no_wake] == true
+  end
+
   test "TaskWorkerWatch reminds a silent stopped Worker once, then tells the Router", %{
     group_id: group_id,
     router_id: router_id,
@@ -3831,6 +3913,124 @@ defmodule SalixIM.ConversationsTest do
              ConversationServer.update_group_conversation(group_id, id, %{
                "title" => "Still running"
              })
+  end
+
+  test "a Task carries the text of its latest Agent Message, the Router's or the Worker's", %{
+    group_id: group_id,
+    router_id: router_id,
+    worker_id: worker_id
+  } do
+    # A person's Task: its owner may write in it.
+    assert {:ok, %{"conversation_id" => parent_id}} =
+             SalixIM.ConversationInput.create_group_conversation(group_id, %{
+               "kind" => "user_chat",
+               "title" => "Home",
+               "owner_user_id" => "owner-user-1"
+             })
+
+    assert {:ok, %{"conversation_id" => id}} =
+             create_task_conversation(group_id, router_id, worker_id, %{
+               "title" => "Plans",
+               "content" => "Compare the three plans.",
+               "client_request_id" => "latest-text",
+               "source_refs" => %{"parent_conversation_id" => parent_id}
+             })
+
+    assert {:ok, %{"latest_agent_text" => "Compare the three plans."}} =
+             Conversations.get_group_conversation(group_id, id)
+
+    assert {:ok, _reply} =
+             append_task_result_message(
+               group_id,
+               id,
+               worker_id,
+               "latest-text-reply",
+               "## Result\n\n**Team** is the [cheapest](https://example.com/plans), see `plan_price`.\n" <>
+                 "```comma:state\n{\"hidden\": true}\n```\n[[comma-protocol]]\nmodel-only tail"
+             )
+
+    assert {:ok, %{"data" => listed}} =
+             Conversations.list_group_conversations(group_id, limit: 20)
+
+    assert %{"latest_agent_text" => "Result Team is the cheapest, see plan_price."} =
+             Enum.find(listed, &(&1["conversation_id"] == id))
+
+    # A Message without text keeps the text before it, and a person's Message is not Agent text.
+    assert {:ok, _milestone} =
+             append_task_result_message(group_id, id, worker_id, "latest-text-milestone", [
+               %{"type" => "milestone", "title" => "Checked the prices"}
+             ])
+
+    assert {:ok, _message} =
+             ConversationServer.append_group_conversation_message(group_id, id, %{
+               "actor_type" => "user",
+               "user_id" => "owner-user-1",
+               "content" => "And the yearly price?",
+               "client_request_id" => "latest-text-person"
+             })
+
+    assert {:ok, %{"latest_agent_text" => "Result Team is the cheapest, see plan_price."}} =
+             Conversations.get_group_conversation(group_id, id)
+
+    assert {:ok, _request} =
+             append_task_result_message(
+               group_id,
+               id,
+               router_id,
+               "latest-text-request",
+               "Add the yearly price."
+             )
+
+    assert {:ok, %{"latest_agent_text" => "Add the yearly price."}} =
+             Conversations.get_group_conversation(group_id, id)
+  end
+
+  test "a Task from before Salix kept the latest Agent text shows its Task Feed reply, and keeps it",
+       %{
+         group_id: group_id,
+         router_id: router_id,
+         worker_id: worker_id
+       } do
+    # A person's Task: its owner may write in it.
+    assert {:ok, %{"conversation_id" => parent_id}} =
+             SalixIM.ConversationInput.create_group_conversation(group_id, %{
+               "kind" => "user_chat",
+               "title" => "Home",
+               "owner_user_id" => "owner-user-1"
+             })
+
+    assert {:ok, %{"conversation_id" => id}} =
+             create_task_conversation(group_id, router_id, worker_id, %{
+               "content" => "Compare the three plans.",
+               "client_request_id" => "latest-text-old",
+               "source_refs" => %{"parent_conversation_id" => parent_id}
+             })
+
+    assert {:ok, _reply} =
+             append_task_result_message(group_id, id, worker_id, "latest-text-old-reply", "Done.")
+
+    scope = ConversationPGStore.new(group_id, id)
+    assert {:ok, _record, revision} = ConversationPGStore.read(scope)
+
+    assert {:ok, _previous, _updated, _next} =
+             ConversationPGStore.update(scope, revision, &Map.delete(&1, "latest_agent_text"))
+
+    assert {:ok, %{"latest_agent_text" => "Done."} = task} =
+             Conversations.get_group_conversation(group_id, id)
+
+    refute Map.has_key?(task, "_task_feed_cluster")
+
+    # The person's next Message starts a new Task Feed round. The reply stays.
+    assert {:ok, _question} =
+             ConversationServer.append_group_conversation_message(group_id, id, %{
+               "actor_type" => "user",
+               "user_id" => "owner-user-1",
+               "content" => "And the yearly price?",
+               "client_request_id" => "latest-text-old-question"
+             })
+
+    assert {:ok, %{"latest_agent_text" => "Done."}} =
+             Conversations.get_group_conversation(group_id, id)
   end
 
   test "Task archive survives owner restart and rejects stale mutations", %{

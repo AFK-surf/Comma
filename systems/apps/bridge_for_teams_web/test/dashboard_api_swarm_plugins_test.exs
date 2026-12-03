@@ -145,7 +145,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmPluginsTest do
       ]
     end
 
-    def start_oauth_authorization(_tenant_id, _group_id, "linear", params) do
+    def start_oauth_authorization(_tenant_id, _group_id, "linear", params, _opts) do
       notify({:start_linear_oauth, params})
       {:ok, %{"authorization_url" => "https://linear.app/oauth/authorize", "state" => "state"}}
     end
@@ -1075,6 +1075,64 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmPluginsTest do
       settle_refute_receive({:create_group_plugin, _})
       settle_refute_receive({:update_group_plugin, _, _})
       settle_refute_receive({:prepare_group_plugin_setup, _, _})
+    end
+
+    # The audit trail hides a plugin row by the Swarm in its `metadata.project_id`:
+    # a `cxo` Swarm's from an org admin, and, under strict Swarm governance, a
+    # Swarm's the admin holds no grant on.
+    test "an org admin's audit trail hides plugin rows of Swarms they may not see", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      {:ok, cxo} =
+        BridgeForTeams.TestSupport.CanonicalAgentClient.create_provisioned_project(
+          org.id,
+          %{"name" => "Board", "slug" => "board"},
+          kind: "cxo"
+        )
+
+      for swarm <- [project, cxo] do
+        conn
+        |> put(plugins_path(org, swarm, "/group.release/enablement"), %{"enabled" => true})
+        |> json_response(200)
+      end
+
+      assert [_, _] =
+               rows =
+               Observability.list_audit_logs(org.id,
+                 action: "plugin.group_enablement.enabled",
+                 result: "ok"
+               )
+
+      assert rows |> Enum.map(& &1.metadata["project_id"]) |> Enum.sort() ==
+               Enum.sort([project.id, cxo.id])
+
+      admin = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+      admin_conn = log_in_user(build_conn(), admin)
+
+      swarms = fn conn ->
+        %{"data" => %{"entries" => entries}} =
+          conn |> get("/dashboard/api/v1/orgs/#{org.slug}/audit") |> json_response(200)
+
+        for %{"action" => "plugin.group_enablement.enabled"} = entry <- entries,
+            do: entry["id"]
+      end
+
+      by_swarm = Map.new(rows, &{&1.id, &1.metadata["project_id"]})
+      visible = fn conn -> conn |> swarms.() |> Enum.map(&by_swarm[&1]) |> Enum.sort() end
+
+      assert visible.(admin_conn) == [project.id]
+
+      conn
+      |> put("/dashboard/api/v1/orgs/#{org.slug}/settings/swarm-governance", %{
+        "strict_swarm_governance" => true
+      })
+      |> json_response(200)
+
+      assert visible.(admin_conn) == []
+      assert visible.(conn) == Enum.sort([project.id, cxo.id])
     end
 
     test "writes need the page's CSRF token", %{conn: conn, org: org, project: project} do

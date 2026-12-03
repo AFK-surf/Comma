@@ -6,8 +6,26 @@ enum class CallResult {
     Ended, CredentialsExpired, KeyLimit, Busy, Unavailable, Disabled, Interrupted;
 }
 
+/** Playback counters for `client.metrics`; no audio, text or identifiers. */
+data class PlaybackMetrics(val underruns: Int, val bufferMillis: Int)
+
 sealed interface VoiceMessage {
-    data class Started(val callId: String, val audioFormat: String, val maxDurationSeconds: Int) : VoiceMessage
+    /**
+     * The server's `session.started`. The resume fields are optional: an older server sends neither. [resumeToken]
+     * is a secret that lets this client reattach to the call after a drop; it is never logged.
+     */
+    class Started(
+        val callId: String,
+        val audioFormat: String,
+        val maxDurationSeconds: Int,
+        val resumeToken: String? = null,
+        val resumed: Boolean = false,
+    ) : VoiceMessage {
+        override fun equals(other: Any?) = other is Started && other.callId == callId && other.audioFormat == audioFormat &&
+            other.maxDurationSeconds == maxDurationSeconds && other.resumeToken == resumeToken && other.resumed == resumed
+        override fun hashCode() = listOf(callId, audioFormat, maxDurationSeconds, resumeToken, resumed).hashCode()
+        override fun toString() = "Started(resumed=$resumed)"
+    }
     data object Clear : VoiceMessage
     data class Mark(val name: String) : VoiceMessage
     class Transcript(val role: String, val text: String, val final: Boolean) : VoiceMessage {
@@ -39,6 +57,39 @@ object VoiceProtocol {
 
     fun played(name: String): String = JSONObject().put("type", "output.played").put("name", name).toString()
     fun end(): String = "{\"type\":\"session.end\"}"
+
+    /** The first frame of a reconnect, instead of `session.start`, within the server's grace window. */
+    fun resume(token: String, versionName: String): String {
+        val client = "comma-android/$versionName"
+        require(token.isNotEmpty() && token.length <= 1024 && versionName.isNotBlank() && client.toByteArray().size <= 128) {
+            "Invalid resume"
+        }
+        return JSONObject().put("type", "session.resume").put("resume_token", token).put("audio_format", AUDIO_FORMAT)
+            .put("client", client).toString()
+    }
+
+    /** Counts only; jitter and RTT are left out when not measured. */
+    fun metrics(underruns: Int, bufferMillis: Int, jitterMillis: Int?, rttMillis: Int? = null): String =
+        JSONObject().put("type", "client.metrics").put("underruns", underruns.coerceAtLeast(0))
+            .put("buffer_ms", bufferMillis.coerceAtLeast(0)).apply {
+                jitterMillis?.let { put("jitter_ms", it.coerceAtLeast(0)) }
+                rttMillis?.let { put("rtt_ms", it.coerceAtLeast(0)) }
+            }.toString()
+
+    /** A close after which no resume is attempted: refused credentials, busy, unavailable, or an expired resume. */
+    fun fatalClose(code: Int?): Boolean = code in setOf(1000, 4401, 4404, 4409, 4503)
+
+    /**
+     * A reason the server gives when it ends the call itself; such a close is never resumed. A close for a stalled
+     * connection (no pong, or playback too far behind) leaves the call waiting for a resume, so it is not one.
+     */
+    fun isEndReason(reason: String): Boolean = reason in END_REASONS && reason !in STALLED_REASONS
+
+    /**
+     * An `error` code that may precede a close for a stalled connection. The close's reason tells whether the call
+     * waits for a resume: 4408 is also the code of the timeouts that end the call.
+     */
+    fun mayPrecedeResumableClose(code: Int): Boolean = code == 4408 || code == 4410
     fun validAudio(size: Int): Boolean = size in 0..MAX_FRAME_BYTES && size % 2 == 0
 
     /** Unknown types/fields and malformed messages do not become application events. */
@@ -48,7 +99,8 @@ object VoiceProtocol {
             val json = JSONObject(text)
             when (json.getString("type")) {
                 "session.started" -> VoiceMessage.Started(json.getString("call_id"),
-                    json.getString("audio_format"), json.getInt("max_duration_s"))
+                    json.getString("audio_format"), json.getInt("max_duration_s"),
+                    resumeToken = optional(json, "resume_token"), resumed = json.optBoolean("resumed"))
                 "output.clear" -> VoiceMessage.Clear
                 "output.mark" -> VoiceMessage.Mark(json.getString("name"))
                 "transcript" -> VoiceMessage.Transcript(json.getString("role"), json.getString("text"), json.getBoolean("final"))
@@ -59,6 +111,9 @@ object VoiceProtocol {
             }
         } catch (_: Exception) { null }
     }
+
+    private fun optional(json: JSONObject, key: String): String? =
+        if (json.isNull(key)) null else (json.opt(key) as? String)?.trim()?.takeIf(String::isNotEmpty)
 
     fun result(code: Int?, reason: String? = null): CallResult = when (code) {
         1000 -> CallResult.Ended
@@ -94,4 +149,5 @@ object VoiceProtocol {
         "disabled", "draining", "model_error", "unavailable", "node_full", "not_configured", "bad_frame", "too_fast",
         "start_timeout", "idle_timeout", "pong_timeout", "slow_reader", "carrier_error", "attach_timeout",
         "billing_unavailable", "other")
+    private val STALLED_REASONS = setOf("pong_timeout", "slow_reader")
 }

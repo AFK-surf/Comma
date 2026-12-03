@@ -338,6 +338,7 @@ function parse(p: unknown): {
     parsed.data.source.source === "recipient-avatar" ||
     parsed.data.source.source === "target-avatar" ||
     parsed.data.source.source === "grant-avatar" ||
+    parsed.data.source.source === "colleague-avatar" ||
     parsed.data.source.source === "collaboration-avatar" ||
     parsed.data.source.source === "link-preview-avatar" ||
     parsed.data.source.source === "team-icon" ||
@@ -365,6 +366,7 @@ function readTopicSource(topic: Topic): FileSource | null {
       parsed.data.source !== "recipient-avatar" &&
       parsed.data.source !== "target-avatar" &&
       parsed.data.source !== "grant-avatar" &&
+      parsed.data.source !== "colleague-avatar" &&
       parsed.data.source !== "collaboration-avatar" &&
       parsed.data.source !== "link-preview-avatar" &&
       parsed.data.source !== "team-icon" &&
@@ -393,6 +395,8 @@ export function fileKey(source: FileSource): string {
       return `t${hash(`${source.grant}\n${source.revision}`)}`;
     case "grant-avatar":
       return `g${hash(`${source.workspace}\n${source.grant}\n${source.revision}`)}`;
+    case "colleague-avatar":
+      return `k${hash(`${source.workspace}\n${source.colleague}\n${source.revision}`)}`;
     case "collaboration-avatar":
       return `c${hash(`${source.group}\n${source.task}\n${source.user}\n${source.revision}`)}`;
     case "recipient-avatar":

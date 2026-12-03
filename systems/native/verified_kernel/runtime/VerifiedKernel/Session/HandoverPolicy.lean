@@ -25,7 +25,7 @@ namespace VerifiedKernel.Session.HandoverPolicy
 
 /-- Why a generation starts. -/
 inductive Reason where
-  | manual | clear | overflow | window | contextCap | switch | coldCache
+  | manual | clear | overflow | window | contextCap | switch | coldCache | external
   deriving DecidableEq, Repr, Inhabited
 
 /-- The wire name of a reason. -/
@@ -37,6 +37,7 @@ def Reason.name : Reason → String
   | .contextCap => "context_cap"
   | .switch => "model_or_profile_switch"
   | .coldCache => "cold_cache"
+  | .external => "external_runtime"
 
 /-- An automatic reason: one that the Session's own model calls cause. -/
 def Reason.automatic : Reason → Bool

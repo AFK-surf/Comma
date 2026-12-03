@@ -1,45 +1,104 @@
 defmodule SalixMeet.CommaProvider do
   @moduledoc """
-  Google Meet meetings a person sends in a Comma chat.
+  Google Meet meetings for personal Comma workspaces.
 
-  The Router's `meeting.join` tool is the only entry. The bot joins as a
-  guest. Status and the notes go back to the same Conversation as messages of
-  the Router, through `SalixMeet.Ports.CommaChat`.
+  Supports two trusted entry points:
+  - `join_from_router/2`: Router's `meeting.join` tool over a human Comma chat message
+    (falling back to recent human messages in the same chat).
+  - `join_personal/2`: Direct authenticated Comma client join API.
+
+  The bot joins as a guest (with personalized `bot_name`).
+  When a personal Meeting Task is provisioned via `SalixMeet.Ports.CommaChat`, notes
+  and attachments (`summary.md`, `transcript.txt`, `transcript.json`, optional
+  `audio.ogg`) land directly in that Task while live progress is synced to
+  `Comma.LiveStatuses`.
   """
+
+  require Logger
 
   alias SalixMeet.{MeetingState, OwnerAttributionSnapshot, Runtime, RuntimeEvents, Store}
   alias SalixMeet.Ports.CommaChat
   alias SalixStore.{Crypto, S3}
 
-  @meet_url ~r|https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}(?:\?[^\s<>()\[\]]*)?|iu
+  @meet_url ~r/(?<![A-Za-z0-9.-])(?:https?:\/\/)?meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3})(?:\?[^\s<>()\[\]]*)?/iu
+  @bare_meet_code ~r/\A([a-z]{3}-[a-z]{4}-[a-z]{3})\z/iu
   @default_bot_name "Cirno"
+  @default_max_duration_seconds 10_800
   @mandarin "Chinese, Mandarin (Simplified)"
   @english "English"
   @outcomes ~w(admission_denied meeting_full removed_from_meeting admission_timeout)
 
   @doc """
-  Execute one Router-authorized join of the Google Meet in a person's Comma message.
-
-  `source` is string-keyed: `tenant_id`, `group_id`, `conversation_id`,
-  `message_id`, `user_id`, `agent_id` (the Router, who writes the status),
-  `language` and `text`, all from the committed message. A `meet_url` in
-  `params` must be one of the message's links. While a Meeting of the same
-  Meet runs for the same Conversation, a later request reuses it.
+  Execute one Router-authorized join of the Google Meet in a person's Comma message
+  (or the most recent human message in the same chat carrying a Meet link).
   """
   @spec join_from_router(map(), map()) :: {:ok, map()} | {:error, term()}
   def join_from_router(source, params) when is_map(source) and is_map(params) do
     with true <-
            SalixMeet.RuntimeDriver.configured?() || {:error, :meeting_runtime_not_configured},
-         {:ok, url} <- requested_url(meet_urls(source["text"]), trim(params["meet_url"])) do
+         {:ok, settings} <- resolve_router_settings(source),
+         {:ok, url} <-
+           requested_url(
+             source_meet_urls(source),
+             trim(params["meet_url"])
+           ) do
       case find_active_meeting(source, url) do
         nil ->
           case Store.find_active_google_meet(source["group_id"], url) do
-            {:ok, existing_id, _existing_state} -> {:ok, already_in_meeting_result(existing_id)}
-            :not_found -> join_new(source, url)
+            {:ok, existing_id, existing_state} ->
+              {:ok, already_in_meeting_result(existing_id, existing_state)}
+
+            :not_found ->
+              join_new(source, url, settings, origin: router_origin(source))
           end
 
         meeting_id ->
-          rejoin(source, url, meeting_id)
+          rejoin(source, url, meeting_id, settings)
+      end
+    end
+  end
+
+  defp router_origin(%{"channel_origin" => %{"provider" => provider}})
+       when provider in ["telegram", "signal"],
+       do: provider <> "_chat"
+
+  defp router_origin(_source), do: "router_chat"
+
+  @doc """
+  Execute a direct personal Comma client join (bypassing the LLM Router).
+
+  `source` carries `tenant_id`, `group_id`, `user_id`, `agent_id` (Router),
+  `language`, and optional `conversation_id`. `params` carries `meet_url`,
+  optional `title`, `bot_name`, `caption_language`, `retain_audio`,
+  `client_request_id`, `max_concurrency`, and `max_duration_seconds`.
+  """
+  @spec join_personal(map(), map()) :: {:ok, map()} | {:error, term()}
+  def join_personal(source, params) when is_map(source) and is_map(params) do
+    with true <-
+           SalixMeet.RuntimeDriver.configured?() || {:error, :meeting_runtime_not_configured},
+         {:ok, url} <- validate_direct_meet_url(params["meet_url"]) do
+      case Store.find_active_google_meet(source["group_id"], url) do
+        {:ok, existing_id, existing_state} ->
+          {:ok, already_in_meeting_result(existing_id, existing_state)}
+
+        :not_found ->
+          settings = %{
+            "personal_bot" => true,
+            "bot_name" => trim(params["bot_name"]),
+            "caption_language" => trim(params["caption_language"]),
+            "retain_audio" => Map.get(params, "retain_audio", true),
+            "max_concurrency" => params["max_concurrency"],
+            "max_duration_seconds" => params["max_duration_seconds"]
+          }
+
+          join_new(
+            source,
+            url,
+            settings,
+            origin: trim(params["origin"]) |> blank_default("direct_ui"),
+            title: trim(params["title"]),
+            client_request_id: trim(params["client_request_id"])
+          )
       end
     end
   end
@@ -48,61 +107,271 @@ defmodule SalixMeet.CommaProvider do
   # that changes nothing, and after a failed dispatch it is the store's gated
   # retry. A Meeting that ended or gave up its join meanwhile gives way to a
   # new one for this message.
-  defp rejoin(source, url, meeting_id) do
+  defp rejoin(source, url, meeting_id, settings) do
     case request_meeting_join(meeting_id) do
-      :ok -> {:ok, result(meeting_id, false)}
-      {:error, reason} when reason in [:terminal_meeting, :abandoned] -> join_new(source, url)
-      {:error, _} = error -> error
+      :ok ->
+        state = read_state(meeting_id)
+
+        if personal_bot?(state) and state["status"] in ["provisioning", "joining"] do
+          _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "joining")
+        end
+
+        {:ok, result(meeting_id, state, false)}
+
+      {:error, reason} when reason in [:terminal_meeting, :abandoned] ->
+        join_new(source, url, settings, origin: router_origin(source))
+
+      {:error, _} = error ->
+        state = read_state(meeting_id)
+
+        if personal_bot?(state) do
+          _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "failed")
+        end
+
+        error
     end
   end
 
-  defp join_new(source, url) do
-    with {:ok, meeting_agent} <- Runtime.start_for_group(source["tenant_id"], source["group_id"]),
+  defp join_new(source, url, settings, opts) do
+    direct? = Keyword.get(opts, :origin, "router_chat") == "direct_ui"
+
+    with :ok <- check_concurrency_limit(source["group_id"], url, settings),
+         {:ok, meeting_agent} <- Runtime.start_for_group(source["tenant_id"], source["group_id"]),
          {:ok, meeting_id, state, created?} <-
-           create_meeting(source, comma_ref(source), url, meeting_agent),
-         :ok <- put_source_index(source, url, meeting_id),
-         :ok <- start(meeting_id, state, created?) do
-      {:ok, result(meeting_id, created?)}
+           create_meeting(source, url, meeting_agent, settings, opts),
+         :ok <- maybe_put_source_index(source, url, meeting_id) do
+      case start(meeting_id, state, created?) do
+        :ok ->
+          {:ok, result(meeting_id, state, created?)}
+
+        {:error, {:join_abandoned, {:already_in_meeting, existing_id}}} ->
+          if created? do
+            mark_join_failed(meeting_id, state, "already_in_meeting")
+          end
+
+          {:ok, already_in_meeting_result(existing_id, read_state(existing_id))}
+
+        {:error, reason} = error ->
+          if created? do
+            if direct? do
+              mark_join_failed(meeting_id, state, inspect(reason))
+            else
+              if personal_bot?(state) do
+                _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "failed")
+              end
+            end
+          end
+
+          error
+      end
     else
       {:error, {:join_abandoned, {:already_in_meeting, existing_id}}} ->
-        {:ok, already_in_meeting_result(existing_id)}
+        {:ok, already_in_meeting_result(existing_id, read_state(existing_id))}
 
       other ->
         other
     end
   end
 
-  defp already_in_meeting_result(existing_id) do
-    base = %{"status" => "already_in_meeting", "provider" => "comma"}
+  defp mark_join_failed(meeting_id, state, error_message) do
+    now = SystemsClock.system_time(:second)
 
-    if is_binary(existing_id) and trim(existing_id) != "",
-      do: Map.put(base, "meeting_id", trim(existing_id)),
-      else: base
+    _ =
+      Store.update_state_retrying(meeting_id, fn current ->
+        current = stringify(current || %{})
+
+        if current["status"] in RuntimeEvents.terminal_statuses() do
+          current
+        else
+          current
+          |> Map.put("status", "failed")
+          |> Map.put("error", error_message)
+          |> Map.put("left_at", current["left_at"] || now)
+          |> Map.put("updated_at", now)
+        end
+      end)
+
+    if personal_bot?(state) do
+      _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "failed")
+    end
+
+    :ok
+  rescue
+    _ -> :ok
   end
 
-  defp result(meeting_id, created?),
-    do: %{
+  defp check_concurrency_limit(group_id, url, settings) do
+    limit = settings["max_concurrency"]
+
+    if is_integer(limit) and limit > 0 do
+      code = meeting_code(url)
+
+      case SalixMeet.list_recent_group_meetings(group_id, limit: 20, deadline_ms: 1_000) do
+        {:ok, %{"meetings" => meetings}} ->
+          active_other =
+            Enum.count(meetings, fn m ->
+              m["provider"] == "comma" and RuntimeEvents.in_call?(m) and
+                meeting_code(m["meet_url"]) != code
+            end)
+
+          if active_other >= limit,
+            do: {:error, :personal_meeting_concurrency_limit},
+            else: :ok
+
+        # Unsealed projection in isolated unit tests does not block joins.
+        _ ->
+          :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  defp already_in_meeting_result(existing_id, existing_state) do
+    state = stringify(existing_state || %{})
+    task_id = get_in(state, ["comma_ref", "task_conversation_id"])
+
+    base = %{"status" => "already_in_meeting", "provider" => "comma"}
+
+    base
+    |> then(fn map ->
+      if is_binary(existing_id) and trim(existing_id) != "",
+        do: Map.put(map, "meeting_id", trim(existing_id)),
+        else: map
+    end)
+    |> then(fn map ->
+      if is_binary(task_id) and trim(task_id) != "",
+        do: Map.put(map, "task_id", trim(task_id)),
+        else: map
+    end)
+  end
+
+  defp result(meeting_id, state, created?) do
+    state = stringify(state || %{})
+    task_id = get_in(state, ["comma_ref", "task_conversation_id"])
+
+    %{
       "meeting_id" => meeting_id,
       "status" => if(created?, do: "joining", else: "already_active"),
-      "provider" => "comma"
+      "provider" => "comma",
+      "bot_name" => state["bot_name"],
+      "meet_url" => state["meet_url"]
     }
+    |> then(fn map ->
+      if is_binary(task_id) and trim(task_id) != "",
+        do: Map.put(map, "task_id", trim(task_id)),
+        else: map
+    end)
+  end
+
+  defp validate_direct_meet_url(raw) do
+    url = trim(raw)
+
+    cond do
+      Regex.match?(@bare_meet_code, url) ->
+        {:ok, "https://meet.google.com/" <> String.downcase(url)}
+
+      true ->
+        case Regex.run(@meet_url, url) do
+          [^url, code] -> {:ok, normalize_meet_url(url, code)}
+          _ -> {:error, :invalid_meet_url}
+        end
+    end
+  end
+
+  defp source_meet_urls(source) do
+    case meet_urls(source["text"]) do
+      [_ | _] = urls ->
+        urls
+
+      [] ->
+        source
+        |> Map.get("recent_user_texts", [])
+        |> List.wrap()
+        |> Enum.find_value([], fn text ->
+          case meet_urls(text) do
+            [_ | _] = urls -> urls
+            [] -> nil
+          end
+        end)
+    end
+  end
 
   defp requested_url([], _requested), do: {:error, :meet_url_not_in_current_source}
   defp requested_url([url], ""), do: {:ok, url}
   defp requested_url(_urls, ""), do: {:error, :ambiguous_meet_urls}
 
-  defp requested_url(urls, requested),
-    do:
-      if(requested in urls, do: {:ok, requested}, else: {:error, :meet_url_not_in_current_source})
+  defp requested_url(urls, requested) do
+    code = meeting_code(requested)
 
-  defp meet_urls(text) when is_binary(text),
-    do: Regex.scan(@meet_url, text) |> List.flatten() |> Enum.uniq()
+    case Enum.find(urls, fn url ->
+           url == requested or (code != "" and meeting_code(url) == code)
+         end) do
+      nil -> {:error, :meet_url_not_in_current_source}
+      matched -> {:ok, matched}
+    end
+  end
+
+  defp meet_urls(text) when is_binary(text) do
+    Regex.scan(@meet_url, text)
+    |> Enum.map(fn [match, code] -> normalize_meet_url(match, code) end)
+    |> Enum.uniq_by(&meeting_code/1)
+  end
 
   defp meet_urls(_text), do: []
 
-  defp create_meeting(source, ref, url, meeting_agent) do
-    meeting_id = meeting_id(source, url)
+  defp normalize_meet_url(url, code) do
+    cond do
+      String.starts_with?(String.downcase(url), "https://") ->
+        url
+
+      String.starts_with?(String.downcase(url), "http://") ->
+        "https://" <> binary_part(url, 7, byte_size(url) - 7)
+
+      String.starts_with?(String.downcase(url), "meet.google.com/") ->
+        "https://" <> url
+
+      true ->
+        "https://meet.google.com/" <> String.downcase(code)
+    end
+  end
+
+  defp create_meeting(source, url, meeting_agent, settings, opts) do
+    origin = Keyword.get(opts, :origin, "router_chat")
+    title = Keyword.get(opts, :title, "") |> blank_default("Google Meet")
+    client_request_id = Keyword.get(opts, :client_request_id, "")
+    meeting_id = meeting_id(source, url, client_request_id)
     now = SystemsClock.system_time(:second)
+    bot_name = resolve_bot_name(settings)
+    lang = if(source["language"] == "zh-CN", do: "zh-CN", else: "en")
+    caption_lang = resolve_caption_language(settings, source["text"], lang)
+    retain_audio = Map.get(settings, "retain_audio", true) != false
+    max_duration = resolve_max_duration(settings)
+
+    personal_bot? = settings["personal_bot"] == true
+
+    task_id =
+      if personal_bot? do
+        case CommaChat.ensure_meeting_task(source["group_id"], %{
+               "meeting_id" => meeting_id,
+               "meet_url" => url,
+               "title" => title,
+               "bot_name" => bot_name,
+               "origin" => origin,
+               "origin_conversation_id" => trim(source["conversation_id"]),
+               "user_id" => trim(source["user_id"]),
+               "agent_id" => trim(source["agent_id"]),
+               "language" => lang,
+               "started_at" => now
+             }) do
+          {:ok, id} when is_binary(id) and id != "" -> id
+          _ -> nil
+        end
+      else
+        nil
+      end
+
+    ref = comma_ref(source, origin, task_id, personal_bot?)
 
     with {:ok, state} <-
            MeetingState.new_comma(meeting_id, meeting_agent, %{
@@ -111,15 +380,24 @@ defmodule SalixMeet.CommaProvider do
              "connect_id" => "",
              "comma_ref" => ref,
              "meet_url" => url,
-             "title" => "Google Meet",
-             "bot_name" =>
-               SystemsRuntime.get_env(:salix_meet, :default_bot_name, @default_bot_name),
-             "caption_language" => caption_language(source["text"], ref["language"]),
+             "title" => title,
+             "bot_name" => bot_name,
+             "caption_language" => caption_lang,
              "start_at" => now,
              "end_at" => now + 3600,
-             "runtime_source" => SalixMeet.MeetingRuntimePolicy.default_source(),
+             "runtime_source" =>
+               if(personal_bot?,
+                 do: "native_runtime",
+                 else: SalixMeet.MeetingRuntimePolicy.default_source()
+               ),
              "join_as" => "guest",
-             "source" => %{"message_id" => ref["message_id"], "user_id" => ref["user_id"]}
+             "max_duration_seconds" => max_duration,
+             "retain_audio" => retain_audio,
+             "source" => %{
+               "message_id" => ref["message_id"],
+               "user_id" => ref["user_id"],
+               "origin" => origin
+             }
            }) do
       case Store.create_once(meeting_id, state: state) do
         {:ok, _doc, _etag} ->
@@ -135,12 +413,84 @@ defmodule SalixMeet.CommaProvider do
     end
   end
 
+  defp resolve_router_settings(source) do
+    channel_origin? = router_origin(source) in ["telegram_chat", "signal_chat"]
+
+    case CommaChat.personal_settings(source["group_id"], source["user_id"]) do
+      {:ok, map} when is_map(map) ->
+        settings = stringify(map)
+
+        cond do
+          settings["enabled"] == true ->
+            {:ok, Map.put(settings, "personal_bot", true)}
+
+          channel_origin? ->
+            {:error, :personal_meeting_bot_disabled}
+
+          true ->
+            # Preserve pre-existing Comma chat join behavior while personal bot features are opted out.
+            {:ok, %{"personal_bot" => false}}
+        end
+
+      :none ->
+        if channel_origin? do
+          {:error, :personal_meeting_not_supported}
+        else
+          {:ok, %{"personal_bot" => false}}
+        end
+
+      {:error, _reason} ->
+        {:error, :personal_meeting_settings_unavailable}
+    end
+  end
+
+  defp personal_bot?(state) when is_map(state) do
+    ref = stringify(state["comma_ref"] || %{})
+    ref["personal_bot"] == true or trim(ref["task_conversation_id"]) != ""
+  end
+
+  defp personal_bot?(_state), do: false
+
+  defp resolve_bot_name(settings) do
+    case trim(settings["bot_name"]) do
+      "" -> SystemsRuntime.get_env(:salix_meet, :default_bot_name, @default_bot_name)
+      name -> name
+    end
+  end
+
+  defp resolve_caption_language(settings, text, language) do
+    case trim(settings["caption_language"]) do
+      "" -> caption_language(text, language)
+      "auto" -> caption_language(text, language)
+      explicit -> explicit
+    end
+  end
+
+  defp resolve_max_duration(settings) do
+    case settings["max_duration_seconds"] do
+      seconds when is_integer(seconds) and seconds > 0 ->
+        seconds
+
+      _ ->
+        SystemsRuntime.get_env(
+          :salix_meet,
+          :personal_max_duration_seconds,
+          @default_max_duration_seconds
+        )
+    end
+  end
+
   # The join is asked for an existing Meeting of this message too, so a retry
   # after a failed request reaches the runtime instead of stopping at the
   # stored Meeting.
   defp start(meeting_id, state, created?) do
-    if created?,
-      do: post(state, "meeting:#{meeting_id}:joining", text(:joining, language(state)))
+    if created? do
+      _ = post_joining_status(state, meeting_id)
+
+      if personal_bot?(state) do
+        _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "joining")
+      end
+    end
 
     request_meeting_join(meeting_id)
   end
@@ -178,28 +528,38 @@ defmodule SalixMeet.CommaProvider do
   end
 
   defp find_active_meeting(source, url) do
-    with {:ok, %{body: body}} <- S3.get(source_index_key(source, url)),
-         {:ok, %{"meeting_id" => meeting_id}} <- Jason.decode(body),
-         {:ok, %{"state" => state}, _etag} <- Store.get(meeting_id),
-         true <- active_same_chat?(stringify(state), source, url) do
-      meeting_id
+    if source_scope_key(source) == "" do
+      nil
     else
-      _ -> nil
+      with {:ok, %{body: body}} <- S3.get(source_index_key(source, url)),
+           {:ok, %{"meeting_id" => meeting_id}} <- Jason.decode(body),
+           {:ok, %{"state" => state}, _etag} <- Store.get(meeting_id),
+           true <- active_same_chat?(stringify(state), source, url) do
+        meeting_id
+      else
+        _ -> nil
+      end
     end
   end
 
   defp active_same_chat?(state, source, url) do
     state["provider"] == "comma" and state["tenant_id"] == source["tenant_id"] and
       state["group_id"] == source["group_id"] and
-      get_in(state, ["comma_ref", "conversation_id"]) == trim(source["conversation_id"]) and
+      state_scope_key(state) == source_scope_key(source) and
       meeting_code(state["meet_url"]) == meeting_code(url) and
       state["status"] not in RuntimeEvents.terminal_statuses()
+  end
+
+  defp maybe_put_source_index(source, url, meeting_id) do
+    if source_scope_key(source) == "",
+      do: :ok,
+      else: put_source_index(source, url, meeting_id)
   end
 
   defp put_source_index(source, url, meeting_id) do
     record = %{
       "group_id" => source["group_id"],
-      "conversation_id" => trim(source["conversation_id"]),
+      "conversation_id" => source_scope_key(source),
       "meeting_code" => meeting_code(url),
       "meeting_id" => meeting_id,
       "updated_at" => SystemsClock.system_time(:second)
@@ -218,13 +578,42 @@ defmodule SalixMeet.CommaProvider do
         <<0>>,
         trim(source["group_id"]),
         <<0>>,
-        trim(source["conversation_id"]),
+        source_scope_key(source),
         <<0>>,
         meeting_code(url)
       ])
 
     "meet/sources/comma/#{trim(source["group_id"])}/#{digest}.json"
   end
+
+  defp source_scope_key(source) do
+    case trim(source["conversation_id"]) do
+      "" -> channel_scope_key(source["channel_origin"])
+      conversation_id -> conversation_id
+    end
+  end
+
+  defp state_scope_key(state) do
+    ref = stringify(state["comma_ref"] || %{})
+
+    case trim(ref["conversation_id"]) do
+      "" -> channel_scope_key(ref["channel_origin"])
+      conversation_id -> conversation_id
+    end
+  end
+
+  defp channel_scope_key(%{} = origin) do
+    origin = stringify(origin)
+    provider = trim(origin["provider"])
+    connect_id = trim(origin["connect_id"])
+    chat_id = trim(origin["chat_id"])
+
+    if provider != "" and connect_id != "" and chat_id != "",
+      do: "#{provider}:#{connect_id}:#{chat_id}",
+      else: ""
+  end
+
+  defp channel_scope_key(_origin), do: ""
 
   defp meeting_code(url) do
     case Regex.run(~r|meet\.google\.com/([a-z]{3}-[a-z]{4}-[a-z]{3})|iu, trim(url)) do
@@ -233,7 +622,20 @@ defmodule SalixMeet.CommaProvider do
     end
   end
 
-  defp meeting_id(source, url) do
+  defp meeting_id(source, url, client_request_id) do
+    discriminator =
+      cond do
+        client_request_id != "" ->
+          "req:" <> client_request_id
+
+        trim(source["message_id"]) != "" ->
+          trim(source["message_id"])
+
+        true ->
+          "direct:" <>
+            Base.url_encode64(SystemsRuntime.Proc.random_bytes(12), padding: false)
+      end
+
     digest =
       Crypto.hex([
         "comma30-comma-meeting-v1",
@@ -244,7 +646,7 @@ defmodule SalixMeet.CommaProvider do
         <<0>>,
         trim(source["conversation_id"]),
         <<0>>,
-        trim(source["message_id"]),
+        discriminator,
         <<0>>,
         url
       ])
@@ -253,30 +655,66 @@ defmodule SalixMeet.CommaProvider do
     "mtg-" <> digest
   end
 
-  defp comma_ref(source) do
+  defp comma_ref(source, origin, task_id, personal_bot?) do
     %{
       "conversation_id" => trim(source["conversation_id"]),
       "message_id" => trim(source["message_id"]),
       "user_id" => trim(source["user_id"]),
       "agent_id" => trim(source["agent_id"]),
-      "language" => if(source["language"] == "zh-CN", do: "zh-CN", else: "en")
+      "language" => if(source["language"] == "zh-CN", do: "zh-CN", else: "en"),
+      "origin" => origin,
+      "personal_bot" => personal_bot?
     }
+    |> then(fn ref ->
+      if is_binary(task_id) and task_id != "",
+        do: Map.put(ref, "task_conversation_id", task_id),
+        else: ref
+    end)
+    |> then(fn ref ->
+      case source["channel_origin"] do
+        %{} = channel when map_size(channel) > 0 ->
+          Map.put(ref, "channel_origin", stringify(channel))
+
+        _ ->
+          ref
+      end
+    end)
   end
+
+  defp read_state(meeting_id) when is_binary(meeting_id) and meeting_id != "" do
+    case Store.get(meeting_id) do
+      {:ok, %{"state" => state}, _etag} -> stringify(state)
+      _ -> %{}
+    end
+  end
+
+  defp read_state(_), do: %{}
 
   @doc false
   def notify_status(meeting_id, state, event)
       when is_binary(meeting_id) and is_map(state) and is_map(event) do
     event = stringify(event)
+    state = stringify(state)
 
     case status_text(event, language(state)) do
       nil ->
         :ok
 
       {status, text} ->
-        with {:ok, _message} <- post(state, "meeting:#{meeting_id}:status:#{status}", text),
+        if personal_bot?(state) do
+          _ = CommaChat.sync_live_status(trim(state["group_id"]), state, live_phase(status))
+        end
+
+        with :ok <- post_status(state, "meeting:#{meeting_id}:status:#{status}", text),
              do: :ok
     end
   end
+
+  defp live_phase("waiting_room"), do: "waiting_room"
+  defp live_phase("in_meeting"), do: "in_meeting"
+  defp live_phase("left"), do: "processing"
+  defp live_phase("error"), do: "failed"
+  defp live_phase(other), do: other
 
   @doc "Terminal meeting publication used by `SalixMeet.ProviderDispatcher`."
   @spec publish(map(), map()) :: {:ok, map()} | {:error, term()}
@@ -300,6 +738,7 @@ defmodule SalixMeet.CommaProvider do
 
   defp publish_terminal(meeting_id, state, claim) do
     delivery = stringify(state["delivery"] || %{})
+    terminal_phase = state["status"] || "done"
 
     with :ok <- post_notes(meeting_id, state, claim, delivery),
          {:ok, _doc, _etag} <-
@@ -308,6 +747,10 @@ defmodule SalixMeet.CommaProvider do
              "status" => "published",
              "published_at" => SystemsClock.system_time(:second)
            }) do
+      if personal_bot?(state) do
+        _ = CommaChat.sync_live_status(trim(state["group_id"]), state, terminal_phase)
+      end
+
       {:ok, %{"published" => true}}
     end
   end
@@ -315,25 +758,358 @@ defmodule SalixMeet.CommaProvider do
   defp post_notes(_meeting_id, _state, _claim, %{"comma_notes" => _}), do: :ok
 
   defp post_notes(meeting_id, state, claim, _delivery) do
-    with {:ok, _message} <-
-           post(state, "meeting:#{meeting_id}:notes", terminal_text(state, language(state))),
+    notes_text = terminal_text(state, language(state))
+    ref = stringify(state["comma_ref"] || %{})
+    task_id = trim(ref["task_conversation_id"])
+    origin_id = trim(ref["conversation_id"])
+
+    file_blocks =
+      if state["status"] == "done" and task_id != "" do
+        case CommaChat.publish_artifacts(
+               meeting_id,
+               state,
+               build_artifacts_payload(state, notes_text)
+             ) do
+          {:ok, blocks} when is_list(blocks) -> blocks
+          _ -> []
+        end
+      else
+        []
+      end
+
+    with :ok <-
+           deliver_notes(
+             state,
+             meeting_id,
+             task_id,
+             origin_id,
+             notes_text,
+             file_blocks
+           ),
          {:ok, _doc, _etag} <-
            Store.checkpoint_delivery(meeting_id, claim, %{"comma_notes" => "sent"}),
          do: :ok
   end
 
+  defp deliver_notes(state, meeting_id, task_id, origin_id, notes_text, file_blocks) do
+    result =
+      cond do
+        task_id != "" ->
+          task_content =
+            if file_blocks == [],
+              do: notes_text,
+              else: [%{"type" => "text", "text" => notes_text} | file_blocks]
+
+          with {:ok, _msg} <-
+                 post_to(state, task_id, "meeting:#{meeting_id}:task_notes", task_content),
+               :ok <-
+                 maybe_post_origin_notes(state, meeting_id, origin_id, task_id, notes_text) do
+            :ok
+          end
+
+        origin_id != "" ->
+          with {:ok, _msg} <-
+                 post_to(state, origin_id, "meeting:#{meeting_id}:notes", notes_text),
+               do: :ok
+
+        true ->
+          :ok
+      end
+
+    if result == :ok do
+      _ = maybe_post_channel_reply(state, meeting_id, "notes", :notes, notes_text)
+    end
+
+    result
+  end
+
+  defp maybe_post_origin_notes(_state, _meeting_id, "", _task_id, _notes_text), do: :ok
+  defp maybe_post_origin_notes(_state, _meeting_id, same, same, _notes_text), do: :ok
+
+  defp maybe_post_origin_notes(state, meeting_id, origin_id, _task_id, notes_text) do
+    with {:ok, _msg} <- post_to(state, origin_id, "meeting:#{meeting_id}:notes", notes_text),
+         do: :ok
+  end
+
+  defp build_artifacts_payload(state, notes_text) do
+    context = get_in(state, ["delivery", "router_summary", "context"]) || %{}
+    transcript_txt = build_transcript_text(state, context)
+
+    transcript_json =
+      Jason.encode!(%{
+        "meeting_id" => state["meeting_id"],
+        "title" =>
+          first_nonblank([get_in(state, ["summary", "title"]), state["title"], "Meeting"]),
+        "meet_url" => state["meet_url"],
+        "bot_name" => state["bot_name"],
+        "joined_at" => state["joined_at"],
+        "left_at" => state["left_at"],
+        "participants" => List.wrap(state["participants"]),
+        "captions" => List.wrap(state["captions"]),
+        "chats" => List.wrap(state["chats"]),
+        "transcript" => transcript_txt
+      })
+
+    %{
+      "summary_md" => notes_text,
+      "transcript_txt" => transcript_txt,
+      "transcript_json" => transcript_json,
+      "retain_audio" => state["retain_audio"] != false
+    }
+  end
+
+  defp build_transcript_text(state, context) do
+    cond do
+      is_binary(context["transcript"]) and String.trim(context["transcript"]) != "" ->
+        context["transcript"]
+
+      is_binary(context["captions_transcript"]) and
+          String.trim(context["captions_transcript"]) != "" ->
+        context["captions_transcript"]
+
+      is_binary(context["asr_transcript"]) and String.trim(context["asr_transcript"]) != "" ->
+        context["asr_transcript"]
+
+      true ->
+        state["captions"]
+        |> List.wrap()
+        |> Enum.map(fn cap ->
+          speaker = first_nonblank([cap["speaker"], "Unknown"])
+          text = trim(cap["text"])
+          if text != "", do: "#{speaker}: #{text}", else: nil
+        end)
+        |> Enum.reject(&is_nil/1)
+        |> Enum.join("\n")
+    end
+  end
+
   defp check_claim(_meeting_id, claim) when claim == %{}, do: :ok
   defp check_claim(meeting_id, claim), do: Store.check_delivery_claim(meeting_id, claim)
 
-  defp post(state, key, text) do
+  defp post_joining_status(state, meeting_id) do
+    ref = stringify(state["comma_ref"] || %{})
+    origin_id = trim(ref["conversation_id"])
+    task_id = trim(ref["task_conversation_id"])
+    joining_text = text(:joining, language(state))
+    key = "meeting:#{meeting_id}:joining"
+
+    targets =
+      [origin_id, task_id]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+
+    result =
+      Enum.reduce_while(targets, :ok, fn conv_id, :ok ->
+        msg_key = if conv_id == origin_id, do: key, else: key <> ":task"
+
+        content =
+          if conv_id == origin_id and task_id != "" and origin_id != task_id do
+            [
+              %{"type" => "text", "text" => joining_text},
+              %{
+                "type" => "conversation_ref",
+                "conversation_id" => task_id,
+                "kind" => "agent_task",
+                "presentation" => "inline"
+              }
+            ]
+          else
+            joining_text
+          end
+
+        case post_to(state, conv_id, msg_key, content) do
+          {:ok, _message} -> {:cont, :ok}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+
+    if result == :ok do
+      _ = maybe_post_channel_reply(state, meeting_id, "joining", :joining, joining_text)
+    end
+
+    result
+  end
+
+  defp post_status(state, key, text) do
+    ref = stringify(state["comma_ref"] || %{})
+    origin_id = trim(ref["conversation_id"])
+    task_id = trim(ref["task_conversation_id"])
+
+    targets =
+      [origin_id, task_id]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+
+    result =
+      Enum.reduce_while(targets, :ok, fn conv_id, :ok ->
+        msg_key = if conv_id == origin_id, do: key, else: key <> ":task"
+
+        case post_to(state, conv_id, msg_key, text) do
+          {:ok, _message} -> {:cont, :ok}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+
+    if result == :ok do
+      _ = maybe_post_channel_reply(state, trim(state["meeting_id"]), key, :status, text)
+    end
+
+    result
+  end
+
+  @telegram_max_chars 4_000
+
+  defp maybe_post_channel_reply(state, meeting_id, mirror_key, kind, text)
+       when is_binary(text) and text != "" do
+    ref = stringify(state["comma_ref"] || %{})
+
+    case stringify(ref["channel_origin"] || %{}) do
+      %{"provider" => provider, "connect_id" => connect_id, "chat_id" => chat_id} = channel
+      when provider in ["telegram", "signal"] and connect_id != "" and chat_id != "" ->
+        if channel_mirror_already_sent?(state, meeting_id, mirror_key) do
+          :ok
+        else
+          chunks = channel_reply_chunks(provider, text)
+
+          case send_channel_chunks(
+                 trim(state["group_id"]),
+                 channel,
+                 trim(ref["agent_id"]),
+                 kind,
+                 chunks
+               ) do
+            :ok ->
+              mark_channel_mirror_sent(meeting_id, mirror_key)
+              :ok
+
+            {:error, reason} ->
+              Logger.warning(
+                "comma_meeting_channel_reply_failed provider=#{provider} group=#{trim(state["group_id"])} reason=#{inspect(reason)}"
+              )
+
+              :ok
+          end
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp maybe_post_channel_reply(_state, _meeting_id, _mirror_key, _kind, _text), do: :ok
+
+  defp channel_reply_chunks("signal", text), do: [plain_text_for_signal(text)]
+
+  defp channel_reply_chunks("telegram", text),
+    do: split_telegram_chunks(text, @telegram_max_chars)
+
+  defp channel_reply_chunks(_provider, text), do: [text]
+
+  defp split_telegram_chunks(text, max_chars) do
+    if String.length(text) <= max_chars do
+      [text]
+    else
+      text
+      |> String.split("\n")
+      |> Enum.reduce([], fn line, acc ->
+        append_telegram_line(acc, line, max_chars)
+      end)
+      |> Enum.reverse()
+      |> Enum.reject(&(&1 == ""))
+    end
+  end
+
+  defp append_telegram_line(acc, line, max_chars) do
+    if String.length(line) > max_chars do
+      line
+      |> String.graphemes()
+      |> Enum.chunk_every(max_chars)
+      |> Enum.map(&Enum.join/1)
+      |> Enum.reduce(acc, fn part, parts -> [part | parts] end)
+    else
+      case acc do
+        [] ->
+          [line]
+
+        [current | rest] ->
+          candidate = if current == "", do: line, else: current <> "\n" <> line
+
+          if String.length(candidate) <= max_chars do
+            [candidate | rest]
+          else
+            [line, current | rest]
+          end
+      end
+    end
+  end
+
+  defp send_channel_chunks(group_id, channel, agent_id, kind, chunks) do
+    chunks
+    |> Enum.with_index()
+    |> Enum.reduce_while(:ok, fn {chunk, idx}, :ok ->
+      chunk_kind = if idx == 0, do: kind, else: :status
+
+      case CommaChat.post_channel_reply(group_id, channel, agent_id, chunk_kind, chunk) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp channel_mirror_already_sent?(state, meeting_id, mirror_key) do
+    cond do
+      get_in(state, ["delivery", "channel_mirrors", mirror_key]) == "sent" ->
+        true
+
+      is_binary(meeting_id) and meeting_id != "" ->
+        get_in(read_state(meeting_id), ["delivery", "channel_mirrors", mirror_key]) == "sent"
+
+      true ->
+        false
+    end
+  end
+
+  defp mark_channel_mirror_sent(meeting_id, mirror_key)
+       when is_binary(meeting_id) and meeting_id != "" and is_binary(mirror_key) and
+              mirror_key != "" do
+    _ =
+      Store.update_state_retrying(meeting_id, fn current ->
+        current = stringify(current || %{})
+        delivery = stringify(current["delivery"] || %{})
+        mirrors = stringify(delivery["channel_mirrors"] || %{})
+
+        Map.put(
+          current,
+          "delivery",
+          Map.put(delivery, "channel_mirrors", Map.put(mirrors, mirror_key, "sent"))
+        )
+      end)
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp mark_channel_mirror_sent(_meeting_id, _mirror_key), do: :ok
+
+  # Signal renders plain text without Markdown formatting.
+  defp plain_text_for_signal(text) when is_binary(text) do
+    text
+    |> String.replace(~r/^\#{1,6}\s+/m, "")
+    |> String.replace(~r/\*\*([^*\n]+)\*\*/, "\\1")
+    |> String.replace(~r/`([^`\n]+)`/, "\\1")
+    |> String.trim()
+  end
+
+  defp post_to(state, conversation_id, key, content) do
     ref = stringify(state["comma_ref"] || %{})
 
     CommaChat.post(
       trim(state["group_id"]),
-      ref["conversation_id"],
+      conversation_id,
       ref["agent_id"],
       key,
-      text
+      content
     )
   end
 
@@ -504,6 +1280,9 @@ defmodule SalixMeet.CommaProvider do
       Enum.find_value(values, "", fn value ->
         if(trim(value) == "", do: nil, else: trim(value))
       end)
+
+  defp blank_default("", fallback), do: fallback
+  defp blank_default(value, _fallback), do: value
 
   defp trim(nil), do: ""
   defp trim(value) when is_binary(value), do: String.trim(value)

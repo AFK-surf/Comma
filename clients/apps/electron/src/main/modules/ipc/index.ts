@@ -77,6 +77,9 @@ interface IpcMainLike {
     listener: (event: unknown, input: unknown) => Promise<NativeCommandResult<unknown>>
   ): void;
   removeHandler(channel: string): void;
+  /** For one-way (`ipc-send`) commands. */
+  on(channel: string, listener: (event: unknown, input: unknown) => void): void;
+  removeAllListeners(channel: string): void;
 }
 
 interface SenderPolicy {
@@ -643,170 +646,200 @@ export class IpcGateway {
   /** The channels this gateway answers, until it closes. */
   readonly #channels = new Set<string>();
 
+  /** The one-way channels this gateway takes, until it closes. */
+  readonly #sendChannels = new Set<string>();
+
   /** Stops answering every channel it registered: another gateway may register them. */
   close() {
     for (const channel of this.#channels) this.#ipcMain.removeHandler(channel);
     this.#channels.clear();
+    for (const channel of this.#sendChannels) this.#ipcMain.removeAllListeners(channel);
+    this.#sendChannels.clear();
   }
 
+  /**
+   * Answers `contract`'s channel with `handler`, after the sender, permission and input checks. A one-way
+   * (`ipc-send`) command gets the same checks; its result, or why it failed, is observed and logged but not sent back.
+   */
   register<Input, Output>(
     contract: NativeCommandContract<Input, Output>,
     handler: (input: Input) => Promise<Output> | Output
   ) {
-    this.#channels.add(contract.channel);
-    this.#ipcMain.handle(contract.channel, async (event, rawInput) => {
-      const caller = this.#resolveCallerContext(event);
-      const capabilityId = contract.id ?? contract.channel;
-      const startedAt = this.#clock.now();
-      const trace = createNativeObservationTrace({
-        flowId: "native-command",
-        source: `renderer:${caller.windowId}`,
-        stepId: capabilityId,
-        target: `main:${capabilityId}`,
+    if (contract.transport === "ipc-send") {
+      if (this.#sendChannels.has(contract.channel))
+        throw new Error(`second listener for ${contract.channel}`);
+      this.#sendChannels.add(contract.channel);
+      this.#ipcMain.on(contract.channel, (event, rawInput) => {
+        this.#answer(contract, handler, event, rawInput).catch((error: unknown) =>
+          this.#logger.error("Native one-way command failed.", {
+            channel: contract.channel,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        );
       });
-      const observe = (
-        status: NativeCommandObservationStatus,
-        extras: Partial<
-          Extract<NativeObservationEvent, { kind: "native-command" }>
-        > = {}
-      ) => {
-        this.#observability.record({
-          caller,
-          capabilityId,
-          channel: contract.channel,
-          durationMs: this.#clock.now() - startedAt,
-          kind: "native-command",
-          payloadClass: contract.payloadClass ?? "control",
-          ...(contract.permission ? { permission: contract.permission } : {}),
-          status,
-          timestamp: new Date(this.#clock.now()).toISOString(),
-          trace,
-          transport: contract.transport ?? "ipc-rpc",
-          ...extras,
-        });
-      };
+      return;
+    }
+    this.#channels.add(contract.channel);
+    this.#ipcMain.handle(contract.channel, (event, rawInput) =>
+      this.#answer(contract, handler, event, rawInput)
+    );
+  }
 
-      if (
-        !this.#senderPolicy.allow({
-          caller,
-          channel: contract.channel,
-          event,
-        })
-      ) {
-        this.#logger.warn("Native command sender rejected.", {
-          caller,
-          channel: contract.channel,
-        });
-        observe("sender-rejected");
-        return errorEnvelope({
-          code: "FORBIDDEN",
-          message: "IPC sender is not allowed.",
-        });
-      }
+  async #answer<Input, Output>(
+    contract: NativeCommandContract<Input, Output>,
+    handler: (input: Input) => Promise<Output> | Output,
+    event: unknown,
+    rawInput: unknown
+  ): Promise<NativeCommandResult<Output>> {
+    const caller = this.#resolveCallerContext(event);
+    const capabilityId = contract.id ?? contract.channel;
+    const startedAt = this.#clock.now();
+    const trace = createNativeObservationTrace({
+      flowId: "native-command",
+      source: `renderer:${caller.windowId}`,
+      stepId: capabilityId,
+      target: `main:${capabilityId}`,
+    });
+    const observe = (
+      status: NativeCommandObservationStatus,
+      extras: Partial<Extract<NativeObservationEvent, { kind: "native-command" }>> = {}
+    ) => {
+      this.#observability.record({
+        caller,
+        capabilityId,
+        channel: contract.channel,
+        durationMs: this.#clock.now() - startedAt,
+        kind: "native-command",
+        payloadClass: contract.payloadClass ?? "control",
+        ...(contract.permission ? { permission: contract.permission } : {}),
+        status,
+        timestamp: new Date(this.#clock.now()).toISOString(),
+        trace,
+        transport: contract.transport ?? "ipc-rpc",
+        ...extras,
+      });
+    };
 
-      if (
-        contract.permission &&
-        !this.#permissionPolicy.allow({
-          caller,
-          channel: contract.channel,
-          event,
-          permission: contract.permission,
-        })
-      ) {
-        this.#logger.warn("Native command permission denied.", {
-          caller,
-          channel: contract.channel,
-          permission: contract.permission,
-        });
-        observe("permission-denied");
-        return errorEnvelope({
-          code: "FORBIDDEN",
-          message: "Native command permission denied.",
-        });
-      }
+    if (
+      !this.#senderPolicy.allow({
+        caller,
+        channel: contract.channel,
+        event,
+      })
+    ) {
+      this.#logger.warn("Native command sender rejected.", {
+        caller,
+        channel: contract.channel,
+      });
+      observe("sender-rejected");
+      return errorEnvelope({
+        code: "FORBIDDEN",
+        message: "IPC sender is not allowed.",
+      });
+    }
 
-      const inputResult = contract.input.safeParse(rawInput);
-      if (!inputResult.success) {
-        this.#logger.warn("Native command input validation failed.", {
-          caller,
-          channel: contract.channel,
-          issues: inputResult.error.issues,
-        });
-        observe("bad-request", {
-          issueCount: inputResult.error.issues.length,
-        });
-        return errorEnvelope({
-          code: "BAD_REQUEST",
-          message: `Invalid input for ${contract.channel}.`,
-        });
-      }
+    if (
+      contract.permission &&
+      !this.#permissionPolicy.allow({
+        caller,
+        channel: contract.channel,
+        event,
+        permission: contract.permission,
+      })
+    ) {
+      this.#logger.warn("Native command permission denied.", {
+        caller,
+        channel: contract.channel,
+        permission: contract.permission,
+      });
+      observe("permission-denied");
+      return errorEnvelope({
+        code: "FORBIDDEN",
+        message: "Native command permission denied.",
+      });
+    }
 
-      return nativeCallerContextStorage.run(caller, async () => {
-        try {
-          const output = await handler(inputResult.data);
-          const outputResult = contract.output.safeParse(output);
+    const inputResult = contract.input.safeParse(rawInput);
+    if (!inputResult.success) {
+      this.#logger.warn("Native command input validation failed.", {
+        caller,
+        channel: contract.channel,
+        issues: inputResult.error.issues,
+      });
+      observe("bad-request", {
+        issueCount: inputResult.error.issues.length,
+      });
+      return errorEnvelope({
+        code: "BAD_REQUEST",
+        message: `Invalid input for ${contract.channel}.`,
+      });
+    }
 
-          if (!outputResult.success) {
-            this.#logger.error("Native command output validation failed.", {
-              caller,
-              channel: contract.channel,
-              issues: outputResult.error.issues,
-            });
-            observe("output-invalid", {
-              issueCount: outputResult.error.issues.length,
-            });
-            return errorEnvelope({
-              code: "INTERNAL_ERROR",
-              message: `Invalid output for ${contract.channel}.`,
-            });
-          }
+    return nativeCallerContextStorage.run(caller, async () => {
+      try {
+        const output = await handler(inputResult.data);
+        const outputResult = contract.output.safeParse(output);
 
-          observe("ok");
-          return {
-            ok: true,
-            value: outputResult.data,
-          } satisfies NativeCommandResult<Output>;
-        } catch (error) {
-          if (error instanceof NativeOperationError) {
-            observe("handler-error", { error });
-            return errorEnvelope({ code: error.code, message: error.message });
-          }
-          if (error instanceof NativeSessionAdmissionError) {
-            this.#logger.warn("Native command Session admission denied.", {
-              caller,
-              channel: contract.channel,
-              recovery: error.admission.recovery,
-            });
-            observe("session-admission-denied", { error });
-            return errorEnvelope({
-              admission: error.admission,
-              code: "SESSION_ADMISSION_FAILED",
-              message: error.message,
-            });
-          }
-          if (error instanceof NativeCallerBindingError) {
-            this.#logger.warn("Native command caller binding rejected.", {
-              caller,
-              channel: contract.channel,
-            });
-            observe("permission-denied", { error });
-            return errorEnvelope({
-              code: "FORBIDDEN",
-              message: "Native command caller binding rejected.",
-            });
-          }
-          this.#logger.error("Native command handler failed.", {
+        if (!outputResult.success) {
+          this.#logger.error("Native command output validation failed.", {
             caller,
             channel: contract.channel,
-            error,
+            issues: outputResult.error.issues,
           });
-          observe("handler-error", { error });
+          observe("output-invalid", {
+            issueCount: outputResult.error.issues.length,
+          });
           return errorEnvelope({
             code: "INTERNAL_ERROR",
-            message: "Native command failed.",
+            message: `Invalid output for ${contract.channel}.`,
           });
         }
-      });
+
+        observe("ok");
+        return {
+          ok: true,
+          value: outputResult.data,
+        } satisfies NativeCommandResult<Output>;
+      } catch (error) {
+        if (error instanceof NativeOperationError) {
+          observe("handler-error", { error });
+          return errorEnvelope({ code: error.code, message: error.message });
+        }
+        if (error instanceof NativeSessionAdmissionError) {
+          this.#logger.warn("Native command Session admission denied.", {
+            caller,
+            channel: contract.channel,
+            recovery: error.admission.recovery,
+          });
+          observe("session-admission-denied", { error });
+          return errorEnvelope({
+            admission: error.admission,
+            code: "SESSION_ADMISSION_FAILED",
+            message: error.message,
+          });
+        }
+        if (error instanceof NativeCallerBindingError) {
+          this.#logger.warn("Native command caller binding rejected.", {
+            caller,
+            channel: contract.channel,
+          });
+          observe("permission-denied", { error });
+          return errorEnvelope({
+            code: "FORBIDDEN",
+            message: "Native command caller binding rejected.",
+          });
+        }
+        this.#logger.error("Native command handler failed.", {
+          caller,
+          channel: contract.channel,
+          error,
+        });
+        observe("handler-error", { error });
+        return errorEnvelope({
+          code: "INTERNAL_ERROR",
+          message: "Native command failed.",
+        });
+      }
     });
   }
 }

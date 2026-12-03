@@ -202,3 +202,7 @@ export const makeConfirmation = Effect.gen(function* () {
 /** Whether `confirmation` has a command under way (views lock what it guards). */
 export const confirmationBusy = (state: ConfirmationState | undefined) =>
   state?.busy ?? false;
+
+/** Whether `confirmation` is currently open (drawers lock Escape/backdrop dismissal). */
+export const confirmationOpen = (state: ConfirmationState | undefined) =>
+  state?.open ?? false;

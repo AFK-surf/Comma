@@ -139,9 +139,10 @@ describe("shared meeting recorder surfaces", () => {
       ).toEqual(["start", "pause", "resume", "stop"])
     );
     await h.show({ phase: "saving" });
-    expect(block()).toBeNull();
+    expect(block()).toHaveAttribute("data-phase", "saving");
     expect(h.saved).not.toHaveBeenCalled();
     await h.show({ phase: "idle", meeting: null, saved: { receiptId: 1, recording } });
+    expect(block()).toBeNull();
     await waitFor(() => expect(h.saved).toHaveBeenCalledOnce());
     expect(screen.queryByTestId("desktop-meeting-recorder")).toBeNull();
     await waitFor(() =>

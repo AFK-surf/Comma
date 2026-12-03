@@ -13,8 +13,9 @@ defmodule SalixAgent.ModelChoice do
       effort, whether pay-per-use Profiles may serve it, and an optional pinned
       Profile. It names no endpoint or credential; each request picks a Profile
       (`SalixAgent.AccountPool`).
-    * `runtime`: a model and effort that a Codex or Claude Code station runs
-      with its own login (`SalixAgent.StationBinding`).
+    * `runtime`: a model and effort that a station runtime (Codex, Claude Code,
+      or station-local ACP runtimes) runs with its own login
+      (`SalixAgent.StationBinding`).
     * `platform`: the platform model of a tier (`SalixAgent.PlatformModels`),
       which members see only by name. The platform decides what serves it
       and pays for it. A `worker` choice may also name the `model` the
@@ -36,7 +37,12 @@ defmodule SalixAgent.ModelChoice do
 
   @catalog_keys ~w(kind model reasoning_effort allow_paid profile_id)
   @runtime_keys ~w(kind provider model reasoning_effort)
-  @runtime_providers ~w(codex claude)
+  @station_only_providers ~w(agy grok devin hermes kiro dsh pi cursor copilot)
+  @runtime_providers ~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot)
+  # The thinking levels station-local runtimes accept.
+  @station_runtime_efforts ~w(none minimal low medium high xhigh max)
+  @grok_efforts ~w(low medium high xhigh max)
+  @dsh_efforts ~w(low medium high max)
 
   @doc """
   Check a requested choice against the tenant and answer the value to store.
@@ -44,8 +50,10 @@ defmodule SalixAgent.ModelChoice do
   A catalog request is `%{"kind" => "catalog", "model" => id}` with optional
   `reasoning_effort`, `allow_paid` and `profile_id`, as `agent.create_worker`
   takes it. A runtime request is `%{"kind" => "runtime", "provider" => "codex"
-  | "claude", "model" => id}` with an optional `reasoning_effort`. A platform
-  request is `%{"kind" => "platform", "tier" => tier}` for an Agent tier.
+  | "claude" | "agy" | "grok" | "devin" | "hermes" | "kiro" | "dsh" | "pi" |
+  "cursor" | "copilot", "model" => id}` with an optional `reasoning_effort`. A
+  platform request is `%{"kind" => "platform", "tier" => tier}` for an Agent
+  tier.
 
   With `served: true`, a catalog choice that pins no Profile is stored only
   when an enabled Profile of the Tenant can serve it as asked
@@ -397,6 +405,46 @@ defmodule SalixAgent.ModelChoice do
     end
   end
 
+  # Station-local runtimes run what the computer's own CLI offers: ids the catalog
+  # may not list. The station refuses a model its CLI does not offer; the catalog
+  # only names the model where it knows it.
+  defp runtime_record(provider, model_id, effort, tenant_id)
+       when provider in @station_only_providers and is_binary(model_id) and
+              byte_size(model_id) in 1..256 do
+    with :ok <- validate_tenant(tenant_id),
+         true <- is_nil(effort) or effort in station_runtime_efforts(provider) do
+      model =
+        case SalixAgent.Models.get(model_id) do
+          {:ok, model} -> model
+          :error -> %{}
+        end
+
+      name = model["name"] || model_id
+      vendor = model["vendor"] || default_vendor(provider)
+
+      {:ok,
+       %{
+         "name" => Enum.join([name, effort || "default"], " · "),
+         "model" => model_id,
+         "model_display_name" => name,
+         "model_vendor" => vendor,
+         "provider" => vendor,
+         "provider_config" => %{
+           "runtime_provider" => provider,
+           "runtime_model" => model_id,
+           "reasoning_effort" => effort
+         },
+         "max_tokens" => min(model["max_tokens"] || 32_000, 128_000),
+         "context_tokens" => model["context_tokens"] || 0,
+         "supports_images" => model["images"] == true,
+         "tenant_id" => tenant_id
+       }}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_model_configuration}
+    end
+  end
+
   defp runtime_record(runtime_provider, model_id, effort, tenant_id)
        when runtime_provider in @runtime_providers and is_binary(model_id) do
     with :ok <- validate_tenant(tenant_id),
@@ -469,6 +517,20 @@ defmodule SalixAgent.ModelChoice do
 
   defp optional_text?(nil), do: true
   defp optional_text?(value), do: is_binary(value) and value != ""
+
+  defp station_runtime_efforts("grok"), do: @grok_efforts
+  defp station_runtime_efforts("dsh"), do: @dsh_efforts
+  defp station_runtime_efforts(_provider), do: @station_runtime_efforts
+
+  defp default_vendor("agy"), do: "google"
+  defp default_vendor("grok"), do: "xai"
+  defp default_vendor("devin"), do: "cognition"
+  defp default_vendor("hermes"), do: "hermes"
+  defp default_vendor("kiro"), do: "kiro"
+  defp default_vendor("dsh"), do: "deepseek"
+  defp default_vendor("pi"), do: "pi"
+  defp default_vendor("cursor"), do: "cursor"
+  defp default_vendor("copilot"), do: "github"
 
   defp compact(map), do: Map.reject(map, fn {_key, value} -> is_nil(value) end)
 end

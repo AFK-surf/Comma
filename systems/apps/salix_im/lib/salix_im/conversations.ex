@@ -168,7 +168,7 @@ defmodule SalixIM.Conversations do
     with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id),
          projected = project_conversation(conversation),
          {:ok, messages} <- list_messages(conversation, opts),
-         presented = present(conversation, messages),
+         presented = present_for_transcript(conversation, messages, opts),
          {:ok, final_id} <- resolve_final_message_id(conversation, presented, opts) do
       {:ok,
        %{
@@ -245,6 +245,12 @@ defmodule SalixIM.Conversations do
   defp present(conversation, messages),
     do: SalixIM.PlatformMessage.project_all(conversation["agent_group_id"], messages)
 
+  defp present_for_transcript(conversation, messages, opts) do
+    conversation
+    |> present(messages)
+    |> SalixIM.ReplyPreview.attach(conversation, opts)
+  end
+
   def list_group_conversation_participants(group_id, conversation_id, opts \\ []) do
     with {:ok, _conversation} <- get_group_conversation_record(group_id, conversation_id),
          {:ok, page} <- participant_page(group_id, conversation_id, opts) do
@@ -310,9 +316,47 @@ defmodule SalixIM.Conversations do
 
   def collaboration_task?(_conversation), do: false
 
+  @doc """
+  Whether `conversation` is the Task of one chat of a `privacy` Group
+  (`SalixIM.PrivacyCftRouter`). Only that chat's own Worker reads it.
+  """
+  def privacy_task?(%{"metadata" => %{"privacy_cft" => %{} = chat}}), do: map_size(chat) > 0
+  def privacy_task?(_conversation), do: false
+
+  @doc """
+  Whether `conversation` is the Task of a cross-Swarm ask: another Swarm's
+  question that this Group answers (`SalixIM.TaskPlacement.create_cross_swarm_ask_task_conversation/4`).
+  Its Router is its delegator in name only and receives nothing of it; only
+  its Worker's last result leaves the Group (`SalixIM.CrossSwarmAskTask`).
+  """
+  def cross_swarm_ask_task?(%{"metadata" => %{"cross_swarm_ask" => %{"ask_id" => id}}})
+      when is_binary(id),
+      do: id != ""
+
+  def cross_swarm_ask_task?(_conversation), do: false
+
+  @doc """
+  Whether `conversation` is the Task of one offline Dreaming run of a
+  `"cxo"` Group (`SalixIM.TaskPlacement.create_cxo_dreaming_task_conversation/4`).
+  Its Router is its delegator in name only and receives nothing of it: its
+  Worker read the organization's Tasks, and nothing of that reaches the
+  Router's Session.
+  """
+  def cxo_dreaming_task?(%{"metadata" => %{"cxo_dreaming" => %{"run_id" => id}}})
+      when is_binary(id),
+      do: id != ""
+
+  def cxo_dreaming_task?(_conversation), do: false
+
   # The Group's Agents search the Group's Conversations; a Task together's
-  # words are its people's alone.
-  defp searchable(conversations), do: Enum.reject(conversations, &collaboration_task?/1)
+  # words are its people's alone, a privacy chat's are that chat's, and a
+  # cross-Swarm ask's Task reaches its Worker alone.
+  defp searchable(conversations),
+    do:
+      Enum.reject(
+        conversations,
+        &(collaboration_task?(&1) or privacy_task?(&1) or cross_swarm_ask_task?(&1))
+      )
 
   @doc "Bounded Task-only search DTO used by the Comma public facade."
   def search_group_tasks(group_id, query, opts \\ []) do
@@ -391,21 +435,21 @@ defmodule SalixIM.Conversations do
     with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id),
          {:ok, position} <- message_page_position(opts),
          {:ok, limit} <- message_page_limit(opts[:limit]) do
-      read_message_page(conversation, position, limit, opts[:require_contiguous])
+      read_message_page(conversation, position, limit, opts)
     end
   end
 
-  defp read_message_page(conversation, position, limit, require_contiguous) do
+  defp read_message_page(conversation, position, limit, opts) do
     head_seq = conversation_head_seq(conversation)
     tail_seq = conversation_tail_seq(conversation)
     bounds = if tail_seq > 0, do: %{"head_seq" => head_seq, "tail_seq" => tail_seq}
 
     with {:ok, {first_seq, last_seq}} <- message_page_range(head_seq, tail_seq, position, limit),
          {:ok, messages, covered} <-
-           collect_message_page(conversation, first_seq, last_seq, require_contiguous) do
+           collect_message_page(conversation, first_seq, last_seq, opts[:require_contiguous]) do
       {:ok,
        %{
-         "messages" => present(conversation, messages),
+         "messages" => present_for_transcript(conversation, messages, opts),
          "covered" => covered,
          "has_older" => tail_seq > 0 and min(first_seq, last_seq + 1) > head_seq,
          "has_newer" => tail_seq > 0 and max(last_seq, first_seq - 1) < tail_seq,
@@ -1569,7 +1613,11 @@ defmodule SalixIM.Conversations do
   # Validation and projection helpers.
 
   defp project_conversation(conversation),
-    do: conversation |> SalixIM.TaskArchive.project() |> Map.drop(@internal_conversation_fields)
+    do:
+      conversation
+      |> SalixIM.TaskArchive.project()
+      |> SalixIM.TaskLatestText.put()
+      |> Map.drop(@internal_conversation_fields)
 
   defp conversation_tail_seq(conversation),
     do: conversation["message_tail_seq"] || conversation["message_count"] || 0

@@ -53,15 +53,37 @@ defmodule SalixMeetNative.Runtime do
 
   @impl true
   def init(opts) do
-    case Keyword.get(opts, :code_name) do
-      {:global, key} ->
-        case CodeClaim.claim(key, self()) do
-          {:ok, claim} -> start(Keyword.put(opts, :code_claim, claim))
-          {:taken, owner} -> {:stop, {:already_started, owner}}
-        end
+    claim_keys =
+      case {Keyword.get(opts, :code_names), Keyword.get(opts, :code_name)} do
+        {list, _} when is_list(list) ->
+          for {:global, key} <- list, do: key
 
-      _ ->
-        start(opts)
+        {_, {:global, key}} ->
+          [key]
+
+        _ ->
+          []
+      end
+
+    case claim_all(claim_keys, []) do
+      {:ok, claims} ->
+        start(Keyword.put(opts, :code_claims, claims))
+
+      {:taken, owner} ->
+        {:stop, {:already_started, owner}}
+    end
+  end
+
+  defp claim_all([], acc), do: {:ok, Enum.reverse(acc)}
+
+  defp claim_all([key | rest], acc) do
+    case CodeClaim.claim(key, self()) do
+      {:ok, claim} ->
+        claim_all(rest, [claim | acc])
+
+      {:taken, owner} ->
+        Enum.each(acc, fn claim -> safe(fn -> CodeClaim.release(claim) end) end)
+        {:taken, owner}
     end
   end
 
@@ -87,12 +109,14 @@ defmodule SalixMeetNative.Runtime do
     state = %{
       meeting_id: meeting_id,
       name: Keyword.get(opts, :name),
-      code_claim: Keyword.get(opts, :code_claim),
+      code_claims: Keyword.get(opts, :code_claims, []),
       on_finished: Keyword.get(opts, :on_finished, fn -> :ok end),
       deliver: Keyword.fetch!(opts, :deliver),
       session_module: session_module,
       empty_grace_ms: Keyword.get(opts, :empty_grace_ms, @empty_grace_ms),
       alone_timeout_ms: Keyword.get(opts, :alone_timeout_ms, @alone_timeout_ms),
+      max_duration_ms: resolve_max_duration_ms(request, opts),
+      max_duration_timer: nil,
       recording_dir: Keyword.get(opts, :recording_dir),
       session: session,
       base_session_opts: base_session_opts,
@@ -119,6 +143,19 @@ defmodule SalixMeetNative.Runtime do
     }
 
     {:ok, if(Keyword.get(opts, :guest_fallback), do: guest_notice(state), else: state)}
+  end
+
+  defp resolve_max_duration_ms(request, opts) do
+    case Keyword.get(opts, :max_duration_ms) do
+      ms when is_integer(ms) and ms > 0 ->
+        ms
+
+      _ ->
+        case request["max_duration_seconds"] do
+          seconds when is_integer(seconds) and seconds > 0 -> seconds * 1_000
+          _ -> nil
+        end
+    end
   end
 
   @impl true
@@ -162,6 +199,15 @@ defmodule SalixMeetNative.Runtime do
     if online_others(state) == 0, do: request_leave(state)
     {:noreply, state}
   end
+
+  def handle_info(:max_duration_reached, %{finished?: false} = state) do
+    Logger.info("meet native runtime: max duration reached for #{state.meeting_id}, leaving")
+    request_leave(state)
+    {:noreply, %{state | max_duration_timer: nil}}
+  end
+
+  def handle_info(:max_duration_reached, state),
+    do: {:noreply, %{state | max_duration_timer: nil}}
 
   def handle_info(:flush, %{retry: {:flush, _}} = state),
     do: {:noreply, pump(%{state | retry: nil})}
@@ -251,6 +297,7 @@ defmodule SalixMeetNative.Runtime do
       state
       |> enqueue_joiner(joiner)
       |> start_alone_timer()
+      |> start_max_duration_timer()
     end
   end
 
@@ -401,9 +448,9 @@ defmodule SalixMeetNative.Runtime do
   defp finish(%{finished?: true} = state, _outcome), do: state
 
   defp finish(state, outcome) do
-    state = stop_grace(%{state | finished?: true})
+    state = state |> stop_grace() |> stop_max_duration_timer() |> Map.put(:finished?, true)
     release_name(state.name)
-    if state.code_claim, do: safe(fn -> CodeClaim.release(state.code_claim) end)
+    Enum.each(state.code_claims, fn claim -> safe(fn -> CodeClaim.release(claim) end) end)
     safe(state.on_finished)
     reason = reason_code(outcome)
 
@@ -809,6 +856,22 @@ defmodule SalixMeetNative.Runtime do
   defp stop_grace(state) do
     SystemsClock.cancel_timer(state.grace)
     %{state | grace: nil}
+  end
+
+  defp start_max_duration_timer(
+         %{reported_self: "in_meeting", max_duration_ms: ms, max_duration_timer: nil} = state
+       )
+       when is_integer(ms) and ms > 0 do
+    %{state | max_duration_timer: SystemsClock.send_after(self(), :max_duration_reached, ms)}
+  end
+
+  defp start_max_duration_timer(state), do: state
+
+  defp stop_max_duration_timer(%{max_duration_timer: nil} = state), do: state
+
+  defp stop_max_duration_timer(state) do
+    SystemsClock.cancel_timer(state.max_duration_timer)
+    %{state | max_duration_timer: nil}
   end
 
   @spec display_name(%Event{}, map()) :: String.t()

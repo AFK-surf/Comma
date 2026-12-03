@@ -1434,6 +1434,7 @@ export async function createElectronMainContext(
       meetingRecorder?.captureChanged(state);
     },
     openExternalUrl: deps.openExternalUrl,
+    openPath: deps.openDownloadedFilePath,
     recordingsDir,
     microphone: deps.microphoneHostPath
       ? new HelperMicrophoneCapture({ clock, executablePath: deps.microphoneHostPath })

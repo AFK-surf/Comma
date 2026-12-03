@@ -26,6 +26,7 @@ import {
   audioCaptureCancelCapability,
   audioCaptureMicrophonesCapability,
   audioCaptureOpenPermissionSettingsCapability,
+  audioCaptureOpenRecordingsFolderCapability,
   audioCaptureOpenSavedCapability,
   audioCapturePauseCapability,
   audioCaptureResumeCapability,
@@ -325,6 +326,7 @@ export const generatedNativeCapabilityContracts = {
   audioCaptureResume: audioCaptureResumeCapability.contract,
   audioCaptureOpenPermissionSettings:
     audioCaptureOpenPermissionSettingsCapability.contract,
+  audioCaptureOpenRecordingsFolder: audioCaptureOpenRecordingsFolderCapability.contract,
   meetingPresenceState: meetingPresenceStateCapability.contract,
   meetingPresenceIcon: meetingPresenceIconCapability.contract,
   meetingRecorderSetInteractive: meetingRecorderSetInteractiveCapability.contract,
@@ -487,6 +489,8 @@ export const generatedNativeWebFallbacks = {
   audioCaptureResume: audioCaptureResumeCapability.webFallback,
   audioCaptureOpenPermissionSettings:
     audioCaptureOpenPermissionSettingsCapability.webFallback,
+  audioCaptureOpenRecordingsFolder:
+    audioCaptureOpenRecordingsFolderCapability.webFallback,
   meetingPresenceState: meetingPresenceStateCapability.webFallback,
   meetingPresenceIcon: meetingPresenceIconCapability.webFallback,
   meetingRecorderSetInteractive: meetingRecorderSetInteractiveCapability.webFallback,
@@ -693,6 +697,7 @@ export const generatedNativePreloadBindings = {
     pause: audioCapturePauseCapability.contract,
     resume: audioCaptureResumeCapability.contract,
     openPermissionSettings: audioCaptureOpenPermissionSettingsCapability.contract,
+    openRecordingsFolder: audioCaptureOpenRecordingsFolderCapability.contract,
   },
   voiceCall: {
     microphone: voiceCallMicrophoneCapability.contract,
@@ -1854,6 +1859,15 @@ export const generatedNativeMainBindingsById = {
     sessionAdmission: audioCaptureOpenPermissionSettingsCapability.sessionAdmission,
     sessionAdmissionRationale:
       audioCaptureOpenPermissionSettingsCapability.sessionAdmissionRationale,
+  },
+  "audioCapture.openRecordingsFolder": {
+    contract: audioCaptureOpenRecordingsFolderCapability.contract,
+    id: audioCaptureOpenRecordingsFolderCapability.id,
+    method: "openRecordingsFolder",
+    provider: "audioCapture",
+    sessionAdmission: audioCaptureOpenRecordingsFolderCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      audioCaptureOpenRecordingsFolderCapability.sessionAdmissionRationale,
   },
   "meetingPresence.state": {
     contract: meetingPresenceStateCapability.contract,
@@ -3336,6 +3350,17 @@ export const generatedNativeCapabilityManifest = [
     sessionAdmissionRationale:
       audioCaptureOpenPermissionSettingsCapability.sessionAdmissionRationale,
     transport: audioCaptureOpenPermissionSettingsCapability.transport,
+  },
+  {
+    bridge: audioCaptureOpenRecordingsFolderCapability.bridge,
+    channel: audioCaptureOpenRecordingsFolderCapability.channel,
+    id: audioCaptureOpenRecordingsFolderCapability.id,
+    payloadClass: audioCaptureOpenRecordingsFolderCapability.payloadClass,
+    permission: audioCaptureOpenRecordingsFolderCapability.permission,
+    sessionAdmission: audioCaptureOpenRecordingsFolderCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      audioCaptureOpenRecordingsFolderCapability.sessionAdmissionRationale,
+    transport: audioCaptureOpenRecordingsFolderCapability.transport,
   },
   {
     bridge: meetingPresenceStateCapability.bridge,
@@ -6486,6 +6511,30 @@ export const generatedNativeCapabilityIndex = {
       audioCaptureOpenPermissionSettingsCapability.sessionAdmissionRationale,
     transport: audioCaptureOpenPermissionSettingsCapability.transport,
   },
+  "audioCapture.openRecordingsFolder": {
+    artifacts: {
+      contract: "audioCaptureOpenRecordingsFolderContract",
+      handlerType:
+        'NativeCapabilityHandlerTypeMap["audioCapture.openRecordingsFolder"]',
+      leaf: "audioCaptureOpenRecordingsFolderCapability",
+      mainBinding:
+        'generatedNativeMainBindingsById["audioCapture.openRecordingsFolder"]',
+      mock: "audioCaptureOpenRecordingsFolderCapability.mock",
+      preloadBinding:
+        "generatedNativePreloadBindings.audioCapture.openRecordingsFolder",
+      webFallback: "generatedNativeWebFallbacks.audioCaptureOpenRecordingsFolder",
+    },
+    bridge: audioCaptureOpenRecordingsFolderCapability.bridge,
+    channel: audioCaptureOpenRecordingsFolderCapability.channel,
+    handler: audioCaptureOpenRecordingsFolderCapability.handler,
+    id: audioCaptureOpenRecordingsFolderCapability.id,
+    payloadClass: audioCaptureOpenRecordingsFolderCapability.payloadClass,
+    permission: audioCaptureOpenRecordingsFolderCapability.permission,
+    sessionAdmission: audioCaptureOpenRecordingsFolderCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      audioCaptureOpenRecordingsFolderCapability.sessionAdmissionRationale,
+    transport: audioCaptureOpenRecordingsFolderCapability.transport,
+  },
   "meetingPresence.state": {
     artifacts: {
       contract: "meetingPresenceStateContract",
@@ -8009,6 +8058,8 @@ export const audioCaptureResumeContract =
   generatedNativeCapabilityContracts.audioCaptureResume;
 export const audioCaptureOpenPermissionSettingsContract =
   generatedNativeCapabilityContracts.audioCaptureOpenPermissionSettings;
+export const audioCaptureOpenRecordingsFolderContract =
+  generatedNativeCapabilityContracts.audioCaptureOpenRecordingsFolder;
 export const meetingPresenceStateContract =
   generatedNativeCapabilityContracts.meetingPresenceState;
 export const meetingPresenceIconContract =
@@ -8187,6 +8238,7 @@ export type NativeCapabilityTypeMap = {
   "audioCapture.pause": typeof audioCapturePauseCapability;
   "audioCapture.resume": typeof audioCaptureResumeCapability;
   "audioCapture.openPermissionSettings": typeof audioCaptureOpenPermissionSettingsCapability;
+  "audioCapture.openRecordingsFolder": typeof audioCaptureOpenRecordingsFolderCapability;
   "meetingPresence.state": typeof meetingPresenceStateCapability;
   "meetingPresence.icon": typeof meetingPresenceIconCapability;
   "meetingRecorder.setInteractive": typeof meetingRecorderSetInteractiveCapability;
@@ -8606,6 +8658,9 @@ export type GeneratedNativeBridge = {
     openPermissionSettings: GeneratedNativeCommandBridgeMethod<
       typeof audioCaptureOpenPermissionSettingsCapability
     >;
+    openRecordingsFolder: GeneratedNativeCommandBridgeMethod<
+      typeof audioCaptureOpenRecordingsFolderCapability
+    >;
     state: GeneratedNativeStateBridgeMethod<typeof audioCaptureStateLeaf>;
     onTranscriptionFailed: GeneratedNativeEventBridgeMethod<
       typeof audioCaptureTranscriptionFailedEvent
@@ -8710,6 +8765,11 @@ export interface GeneratedNativePreloadBridgeHelpers {
     contract: NativeCommandContract<Input, Output>,
     input: Input
   ): Promise<Output>;
+  /** A one-way (ipc-send) command: sent without waiting for Main. */
+  send<Input>(
+    contract: NativeCommandContract<Input, void>,
+    input: Input
+  ): Promise<void>;
   state<GetInput, Snapshot>(binding: {
     get: NativeCommandContract<GetInput, Snapshot>;
     subscribe: NativeEventLeaf<Snapshot>;
@@ -9094,7 +9154,7 @@ export function createGeneratedNativePreloadBridge(
     voiceCall: {
       microphone: (
         input: GeneratedNativeCommandInput<typeof voiceCallMicrophoneCapability>
-      ) => helpers.invoke(voiceCallMicrophoneCapability.contract, input),
+      ) => helpers.send(voiceCallMicrophoneCapability.contract, input),
       played: (input: GeneratedNativeCommandInput<typeof voiceCallPlayedCapability>) =>
         helpers.invoke(voiceCallPlayedCapability.contract, input),
       onAudio: (listener) => helpers.subscribe(voiceCallAudioEvent, listener),
@@ -9123,6 +9183,8 @@ export function createGeneratedNativePreloadBridge(
           audioCaptureOpenPermissionSettingsCapability.contract,
           undefined
         ),
+      openRecordingsFolder: () =>
+        helpers.invoke(audioCaptureOpenRecordingsFolderCapability.contract, undefined),
       state: helpers.state({
         get: audioCaptureStateCapability.contract,
         subscribe: audioCaptureStateChangedEvent,
@@ -9606,6 +9668,8 @@ export function createGeneratedNativeWebBridge(): GeneratedNativeBridge {
       resume: async () => audioCaptureResumeCapability.webFallback,
       openPermissionSettings: async () =>
         audioCaptureOpenPermissionSettingsCapability.webFallback,
+      openRecordingsFolder: async () =>
+        audioCaptureOpenRecordingsFolderCapability.webFallback,
       state: createGeneratedWebStateBridge<
         GeneratedNativeStateSnapshot<typeof audioCaptureStateLeaf>,
         GeneratedNativeStateGetInput<typeof audioCaptureStateLeaf>
@@ -10241,6 +10305,9 @@ export function createGeneratedNativeBridgeMock(
       resume: helpers.command(async () => audioCaptureResumeCapability.mock),
       openPermissionSettings: helpers.command(
         async () => audioCaptureOpenPermissionSettingsCapability.mock
+      ),
+      openRecordingsFolder: helpers.command(
+        async () => audioCaptureOpenRecordingsFolderCapability.mock
       ),
       state: helpers.state(
         (_input: GeneratedNativeStateGetInput<typeof audioCaptureStateLeaf>) =>

@@ -85,12 +85,20 @@ defmodule SalixVerifiedKernel.AgentLoopTest do
     completion = %{"type" => "async_tool_call_completed", "tool_call_id" => "a"}
     events = [completion, notice]
 
-    assert Kernel.completion_wake(nil, [], events) == {events, true, true}
-    assert Kernel.completion_wake(nil, ["direct_poll"], events) == {events, true, true}
+    assert Kernel.completion_wake(nil, [], events, false) == {events, true, true}
+    assert Kernel.completion_wake(nil, ["direct_poll"], events, false) == {events, true, true}
 
-    assert Kernel.completion_wake(nil, ["direct_poll", nil], events) ==
+    assert Kernel.completion_wake(nil, ["direct_poll", nil], events, false) ==
              {[completion, %{notice | "wake" => false}], true, false}
 
-    assert Kernel.completion_wake("direct_poll", [], events) == {events, false, false}
+    assert Kernel.completion_wake("direct_poll", [], events, false) == {events, false, false}
+  end
+
+  test "in a wait the first result wakes while its sibling still runs" do
+    notice = %{"type" => "queue_append", "kind" => "runtime_message", "wake" => true}
+    completion = %{"type" => "async_tool_call_completed", "tool_call_id" => "a"}
+    events = [completion, notice]
+
+    assert Kernel.completion_wake(nil, [nil], events, true) == {events, true, false}
   end
 end

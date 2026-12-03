@@ -1387,6 +1387,23 @@ defmodule SalixWeb.StationTasksTest do
       refute_received {:billing_asked, _}
     end
 
+    test "a Salix start wakes no archived VM whose station had all of the Task", context do
+      vm!(context.group, &Map.put(&1, "status", "ready"))
+      run_id = connect!(context.view)
+      assert :ok = StationTasks.joined(context.row)
+      settle_receive({:asked, ^run_id, "task.put", %{"through" => 2}})
+      assert_sent(context.row, 2)
+
+      # The VM is archived and its station goes.
+      {:ok, _device} = Registry.mark_disconnected(run_id)
+      vm!(context.group, &Map.merge(&1, %{"status" => "archived", "archived_at" => 1}))
+
+      # Salix starts: the station has nothing to take, so its VM is not woken.
+      assert :ok = StationTasks.give_all()
+      settle_refute_receive({:billing_asked, _}, @no_retry_ms)
+      refute Map.has_key?(vm(context.group), "wake_requested_at")
+    end
+
     test "where the Cloud VM is retired, a Message for it wakes its archived VM no more, and no VM is made for a Group without one",
          context do
       retire_cloud_vm!()

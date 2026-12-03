@@ -48,6 +48,27 @@ defmodule Comma.MemberSourceItems do
   # `changed` or clearing `baseline`/`attention`.
   @fingerprint_version "v2:"
 
+  # Priority tiers for `pending/2` so high-volume background noise (CI failures,
+  # Drive file edits, Notion edits, junk mail) cannot starve direct human DMs,
+  # mentions, direct emails, PR review requests, or issue assignments.
+  @high_priority_relationships ~w(
+    direct_message_to_you
+    mentioned_you
+    awaiting_your_reply
+    review_requested_from_you
+    assigned_to_you
+    assigned_or_mentioned_you
+    your_recent_inbox_and_upcoming_events
+    invited_you
+  )
+  @low_priority_relationships ~w(
+    failed_in_your_repo
+    authored_by_you
+    your_recently_changed_file
+    edited_by_you
+    in_your_junk_folder
+  )
+
   def retention_days, do: @retention_days
   def judge_attempts, do: @judge_attempts
   def rechecks, do: @rechecks
@@ -587,27 +608,51 @@ defmodule Comma.MemberSourceItems do
   @doc "Whether the profile has items no consumer outcome covers yet."
   def pending?(profile_id), do: Repo.exists?(pending_items(profile_id))
 
-  @doc "Up to `limit` arrived or changed items without an outcome, taken from the sources in turn."
+  @doc "Up to `limit` arrived or changed items without an outcome, prioritized by relationship tier and taken from sources in turn."
   def pending(profile_id, limit) do
-    # Items retried after an unusable judgment come after new arrivals.
+    # Items retried after an unusable judgment come after new arrivals; within
+    # each arrival class, direct human/actionable relationships come ahead of
+    # watched channels and bulk background noise so CI or Drive bursts cannot
+    # starve fresh DMs, mentions, or direct mail.
     from(i in pending_items(profile_id),
       order_by: [
         asc: not is_nil(fragment("?->>'outcome'", i.attention)),
+        asc:
+          fragment(
+            "CASE WHEN ? = ANY(?) THEN 0 WHEN ? = ANY(?) THEN 2 ELSE 1 END",
+            i.relationship,
+            ^@high_priority_relationships,
+            i.relationship,
+            ^@low_priority_relationships
+          ),
         asc: i.changed_at,
         asc: i.id
       ],
       limit: ^(limit * 3)
     )
     |> Repo.all()
-    |> Enum.group_by(& &1.source_id)
-    |> Map.values()
-    |> Enum.flat_map(&Enum.with_index/1)
-    |> Enum.sort_by(fn {item, index} ->
-      {index, DateTime.to_unix(item.changed_at, :microsecond)}
+    |> Enum.group_by(fn item ->
+      {retried_rank(item), relationship_priority(item.relationship), item.source_id}
     end)
-    |> Enum.map(&elem(&1, 0))
+    |> Enum.flat_map(fn {{retried, tier, _source_id}, items} ->
+      items
+      |> Enum.with_index()
+      |> Enum.map(fn {item, index} ->
+        {{retried, tier, index, DateTime.to_unix(item.changed_at, :microsecond)}, item}
+      end)
+    end)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(&elem(&1, 1))
     |> Enum.take(limit)
   end
+
+  defp retried_rank(%{attention: %{"outcome" => outcome}}) when not is_nil(outcome), do: 1
+  defp retried_rank(_item), do: 0
+
+  @doc false
+  def relationship_priority(rel) when rel in @high_priority_relationships, do: 0
+  def relationship_priority(rel) when rel in @low_priority_relationships, do: 2
+  def relationship_priority(_rel), do: 1
 
   @doc """
   Runs `fun` only while the item still waits, unchanged since the consumer

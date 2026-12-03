@@ -371,49 +371,4 @@ describe("RightSidebarBrowserToolbar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open in default browser" }));
     expect(props.onOpenExternal).toHaveBeenCalledTimes(2);
   });
-
-  it("renders a workspace badge when workspaceBadge is provided and hides it when omitted", () => {
-    const props = {
-      address: "https://example.com",
-      canGoBack: false,
-      canGoForward: false,
-      onAddressChange: vi.fn(),
-      onAddressSubmit: vi.fn(),
-      onBack: vi.fn(),
-      onForward: vi.fn(),
-      onReload: vi.fn(),
-    };
-    const { rerender } = render(<RightSidebarBrowserToolbar {...props} />);
-    expect(
-      document.querySelector('[data-slot="browser-workspace-badge"]')
-    ).not.toBeInTheDocument();
-
-    rerender(
-      <RightSidebarBrowserToolbar
-        {...props}
-        workspaceBadge={{
-          ariaLabel: "Browser session: Acme Corp",
-          kind: "team",
-          label: "Acme Corp",
-        }}
-      />
-    );
-    const teamBadge = document.querySelector('[data-slot="browser-workspace-badge"]');
-    expect(teamBadge).toBeInTheDocument();
-    expect(teamBadge).toHaveTextContent("Acme Corp");
-    expect(teamBadge).toHaveAttribute("data-workspace-kind", "team");
-    expect(teamBadge).toHaveAttribute("aria-label", "Browser session: Acme Corp");
-
-    rerender(
-      <RightSidebarBrowserToolbar
-        {...props}
-        workspaceBadge={{ kind: "standard", label: "Personal" }}
-      />
-    );
-    const personalBadge = document.querySelector(
-      '[data-slot="browser-workspace-badge"]'
-    );
-    expect(personalBadge).toHaveTextContent("Personal");
-    expect(personalBadge).toHaveAttribute("data-workspace-kind", "standard");
-  });
 });

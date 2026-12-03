@@ -30,7 +30,7 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
     with {:ok, cfg} <- config_fun.(),
          :ok <- validate_agent_id(agent_id),
          :ok <- validate_path(path),
-         {:ok, stream, size} <- stream_fun.(%{agent_id: agent_id}, path),
+         {:ok, stream, size} <- open_audio_stream(stream_fun, agent_id, path),
          :ok <- validate_audio_stream_size(size, max_audio_bytes),
          {:ok, result} <-
            transcriber.transcribe_audio_stream_with_metadata(
@@ -42,6 +42,36 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
              transcribe_opts
            ) do
       {:ok, correct_transcript(result, corrections)}
+    end
+  end
+
+  defp open_audio_stream(stream_fun, agent_id, path) do
+    case stream_fun.(%{agent_id: agent_id}, path) do
+      {:ok, stream, size} ->
+        {:ok, stream, size}
+
+      {:error, :too_large} ->
+        {:error, :asr_audio_too_large}
+
+      {:error, reason} when is_binary(reason) ->
+        {:error, classify_stream_message(path, reason)}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp classify_stream_message(path, message) do
+    if DriveMount.matches?(path) do
+      cond do
+        String.contains?(message, "temporarily unavailable") -> :drive_temporarily_unavailable
+        String.contains?(message, "no Drive replica") -> :drive_no_device_attached
+        String.contains?(message, "hosted replica is not attached") -> :drive_no_cloud_attached
+        String.contains?(message, "refused this agent's credential") -> :drive_auth
+        true -> :drive_read_failed
+      end
+    else
+      :source_read_failed
     end
   end
 

@@ -80,6 +80,7 @@ import {
   useProvideCommandPaletteFilePreview,
 } from "./search/CommandPaletteContext";
 import { NewTaskDialogProvider } from "./tasks/station/NewTaskDialogContext";
+import { PersonalMeetingJoinProvider } from "./meetings/PersonalMeetingJoinContext";
 import {
   CommaCenterStatusOwner,
   CommaCenterStatusProvider,
@@ -188,25 +189,27 @@ function CommaAuthenticatedSession() {
         <LegacyActiveWorkspace />
         {/* Outside the palette, which offers New Task beside its other commands. */}
         <NewTaskDialogProvider>
-          <CommandPaletteProvider>
-            <CommaCenterStatusProvider>
-              <TaskStepsProvider>
-                <InboxFiltersProvider>
-                  {/* A guest Session has only its Router chat: no AirDrop owner.
-                    AirDrop toasts are the window's own: each shows the
-                    transfers sent to it. */}
-                  {isGuest ? null : (
-                    <ChatConsumerBoundary>
-                      <AirDropToasts />
-                    </ChatConsumerBoundary>
-                  )}
-                  {/* Someone nearby asked to connect, over AirDrop. */}
-                  {isGuest ? null : <NearbyInvites />}
-                  <Outlet />
-                </InboxFiltersProvider>
-              </TaskStepsProvider>
-            </CommaCenterStatusProvider>
-          </CommandPaletteProvider>
+          <PersonalMeetingJoinProvider>
+            <CommandPaletteProvider>
+              <CommaCenterStatusProvider>
+                <TaskStepsProvider>
+                  <InboxFiltersProvider>
+                    {/* A guest Session has only its Router chat: no AirDrop owner.
+                      AirDrop toasts are the window's own: each shows the
+                      transfers sent to it. */}
+                    {isGuest ? null : (
+                      <ChatConsumerBoundary>
+                        <AirDropToasts />
+                      </ChatConsumerBoundary>
+                    )}
+                    {/* Someone nearby asked to connect, over AirDrop. */}
+                    {isGuest ? null : <NearbyInvites />}
+                    <Outlet />
+                  </InboxFiltersProvider>
+                </TaskStepsProvider>
+              </CommaCenterStatusProvider>
+            </CommandPaletteProvider>
+          </PersonalMeetingJoinProvider>
         </NewTaskDialogProvider>
         <LostWorkspaceDialog />
       </RouterIdentityProvider>
@@ -609,7 +612,7 @@ function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
         {/* Native browser views paint above DOM. Keep client controls in the route
           area; Main still owns capture across projection remounts. */}
         {isGuest ? null : <MeetingRecorderHost containment={recorderArea} />}
-        {isGuest ? null : <DesktopCallAudio />}
+        {isGuest ? null : <DesktopCallAudio containment={recorderArea} />}
         <ChatConsumerBoundary>
           <ChatSidebarSlot
             appSidebarFloor={collapsed ? 0 : commaSidebarRailWidth}

@@ -3,7 +3,7 @@ import UIKit
 import CommaCore
 @preconcurrency import ActivityKit
 
-enum SettingsRoute: Hashable { case profile, workspace, apps, notifications, labels, devices, myDevices, deleteAccount, changeEmail, plugins, models, router, routines, usage, drive, requests, shares, voice, channels, routerKeys, compute }
+enum SettingsRoute: Hashable { case profile, workspace, apps, notifications, labels, devices, myDevices, deleteAccount, changeEmail, plugins, models, router, routines, usage, drive, requests, shares, voice, channels, routerKeys, compute, meetings, debug }
 
 /// Settings follows the desktop groups. Comma holds desktop navigation entries without a phone tab.
 /// Selecting this tab again returns to the top of the list.
@@ -17,6 +17,8 @@ struct SettingsView: View {
     @State private var archivedOpen = false
     /// The hidden backend switch: Version tapped seven times shows it, in TestFlight and development builds.
     @AppStorage("comma.backend-switch-shown") private var backendSwitchShown = false
+    /// Debug feature flag for the personal cloud meeting bot, off by default.
+    @AppStorage(DebugFeatureFlags.personalMeetingBotKey) private var personalMeetingBotEnabled = false
     @State private var versionTaps = 0
     @State private var choosingBackend = false
     @State private var perfShareFile: SharedPerfLog?
@@ -217,6 +219,12 @@ struct SettingsView: View {
                 link(.channels, id: "openChannels") {
                     SettingsRow(Text("Channels"), icon: "central-chain-link-4") { SettingsChevron() }
                 }
+                // The cloud meeting bot is gated behind Settings › Advanced › Debug and is personal-workspace only.
+                if personalMeetingBotEnabled, store.workspace?.offersPersonalMeetingBot == true {
+                    link(.meetings, id: "openMeetings") {
+                        SettingsRow(Text("Meetings"), icon: "central-calendar-days") { SettingsChevron() }
+                    }
+                }
                 link(.labels, id: "openTaskLabels") {
                     SettingsRow(Text("Task labels"), icon: "icon-tag") { SettingsChevron() }
                 }
@@ -290,6 +298,9 @@ struct SettingsView: View {
             }
             link(.devices, id: "openSignedInDevices") {
                 SettingsRow(Text("Signed-in devices"), icon: "icon-devices") { SettingsChevron() }
+            }
+            link(.debug, id: "openDebug") {
+                SettingsRow(Text("Debug"), icon: "central-console-simple") { SettingsChevron() }
             }
         }
     }
@@ -459,6 +470,13 @@ struct SettingsView: View {
                 PhoneRouterSettingsView(model: PhoneRouterSettingsModel(store: store, workspace: workspace))
                     .id("router-\(store.boundaryToken)-\(workspace.id)")
             }
+        case .meetings:
+            if let workspace = store.workspace {
+                PhoneMeetingsSettingsView(model: PhonePersonalMeetingsModel(store: store, workspace: workspace))
+                    .id("meetings-\(store.boundaryToken)-\(workspace.id)")
+            }
+        case .debug:
+            PhoneDebugSettingsView(store: store)
         }
     }
 
@@ -521,4 +539,37 @@ private struct PerfLogShareSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: [url], applicationActivities: nil)
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+enum DebugFeatureFlags {
+    static let personalMeetingBotKey = "comma.debug.personal-meeting-bot"
+}
+
+/// Settings › Advanced › Debug: device-local feature flags, matching desktop Settings › Debug. Off by default.
+struct PhoneDebugSettingsView: View {
+    let store: CommaStore
+    @AppStorage(DebugFeatureFlags.personalMeetingBotKey) private var personalMeetingBotEnabled = false
+
+    var body: some View {
+        SettingsPage {
+            SettingsSection(
+                Text("Cloud meeting bot"),
+                footer: Text("Shows personal cloud meeting bot settings and the active bot bar on Home. Off by default.")
+            ) {
+                SettingsToggle(title: Text("Enable cloud meeting bot"), isOn: $personalMeetingBotEnabled)
+                    .accessibilityIdentifier("debugPersonalMeetingBotToggle")
+            }
+        }
+        .pageTitle("Debug")
+        .onChange(of: personalMeetingBotEnabled) { _, nextEnabled in
+            guard let workspace = store.workspace, workspace.offersPersonalMeetingBot else { return }
+            let groupID = workspace.groupID
+            Task {
+                _ = try? await store.core.call(
+                    "personalMeetings.updateSettings",
+                    ["groupId": groupID, "enabled": nextEnabled]
+                )
+            }
+        }
+    }
 }

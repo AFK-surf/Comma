@@ -53,6 +53,8 @@ defmodule SalixIM.TaskPlacement do
   alias SalixIM.GroupDirectory
   alias SalixIM.Ports.TaskCreate
 
+  @station_only_providers ~w(agy grok devin hermes kiro dsh pi cursor copilot)
+
   @typedoc """
   Why a place or model was refused. `source` says where the place came from:
   `:requested` (named), `:binding` (the Worker's station binding), `:default`
@@ -291,11 +293,15 @@ defmodule SalixIM.TaskPlacement do
            })
            |> put_present(:account_id, account_id(attrs["account_id"])),
          {:ok, worker} <- task_worker(scope),
+         placement_params =
+           attrs
+           |> Map.take(["runs_on", "model", "repo", "mini_app"])
+           |> pin_triage_runs_on(attrs),
          {:ok, placement} <-
            resolve(
              scope,
              worker,
-             Map.take(attrs, ["runs_on", "model", "repo", "mini_app"]),
+             placement_params,
              false
            ) do
       placed = SystemsClock.monotonic_time(:millisecond)
@@ -305,7 +311,10 @@ defmodule SalixIM.TaskPlacement do
           group_id,
           router_agent_id,
           worker,
-          placement_attrs(attrs, placement)
+          placement_attrs(
+            product_requester(attrs, scope_context[:requester_user_id]),
+            placement
+          )
         )
 
       # Where a product's Task create spends its time: placing it, then making it.
@@ -323,12 +332,34 @@ defmodule SalixIM.TaskPlacement do
     end
   end
 
+  # Triage investigation Tasks always run inside Salix: never inherit a Group's
+  # default sandbox, Cloud VM, or station place.
+  defp pin_triage_runs_on(placement_params, %{"source_refs" => %{"triage_investigation" => %{}}}),
+    do: Map.put(placement_params, "runs_on", %{"kind" => "salix"})
+
+  defp pin_triage_runs_on(placement_params, _attrs), do: placement_params
+
+  defp product_requester(attrs, user) when is_binary(user) and user != "" do
+    principal = SalixAgent.Principal.encode!({:comma_user, user})
+
+    Map.update(
+      attrs,
+      "source_refs",
+      %{"ifc_requester" => principal},
+      &Map.put(&1, "ifc_requester", principal)
+    )
+  end
+
+  defp product_requester(attrs, _user), do: attrs
+
   @doc """
   Create a Collaborative Task in Group `group_id`: a Task its owner hosts and
   shares with people outside the Group. Its own Worker `worker_agent_id` runs
   it (never the Group's Task agent), inside Salix whatever the Group's default
-  place, on Comma's built-in model. The Group's Router `router_agent_id` stays
-  its delegator only as the Task's origin and receives nothing of it
+  place, on Comma's built-in model unless `attrs["session_model"]` names the
+  org's default Task model of a Team Workspace's Task. The Group's Router
+  `router_agent_id` stays its delegator only as the Task's origin and
+  receives nothing of it
   (`SalixIM.TaskConversationInput`). `attrs["collaboration"]` names the host
   and the members it was started with; it is kept in the Task's metadata.
   """
@@ -354,10 +385,12 @@ defmodule SalixIM.TaskPlacement do
          },
          {:ok, placement} <-
            resolve(scope, worker_agent_id, %{"runs_on" => %{"kind" => "salix"}}, false) do
+      session_model = collaboration_session_model(scope, worker_agent_id, attrs["session_model"])
+
       task =
         attrs
         # A Loop Task together runs as any Loop Task does, on its host's credits.
-        |> Map.drop(["collaboration", "runs_on", "model", "repo", "mini_app"])
+        |> Map.drop(["collaboration", "runs_on", "model", "repo", "mini_app", "session_model"])
         |> Map.update(
           "conversation_metadata",
           %{"collaboration" => collaboration},
@@ -366,20 +399,216 @@ defmodule SalixIM.TaskPlacement do
 
       # Comma's built-in model, whatever the Group's default Task model: the
       # Task serves people other than its host, never on the host's own
-      # subscription account.
+      # subscription account. A Team Workspace's Task starts on its org's
+      # default Task model instead (`attrs["session_model"]`, set by Comma
+      # from `Comma.TeamModelPolicy`), which runs on platform keys and which
+      # the org's policy governs again on each round.
       TaskCreate.create_task_conversation(
         group_id,
         router_agent_id,
         worker_agent_id,
         task
         |> placement_attrs(placement)
-        |> Map.put("session_model", SalixIM.TaskModelSelection.builtin())
+        |> Map.put("session_model", session_model)
       )
     else
       true -> {:error, :task_agent_not_isolated}
       {:error, _} = error -> error
       _ -> {:error, :invalid_collaboration}
     end
+  end
+
+  # The org's default Task model of a Team Workspace's Task when the product
+  # serves it (`SalixIM.Ports.TaskCreate.session_model/2`, the check a Task's
+  # own model choice takes), else Comma's built-in model, which every org
+  # policy allows.
+  defp collaboration_session_model(scope, worker_agent_id, model) when is_map(model) do
+    case session_model(scope, worker_agent_id, %{"model" => model}, nil) do
+      {:ok, %{} = served} -> served
+      _refused -> SalixIM.TaskModelSelection.builtin()
+    end
+  end
+
+  defp collaboration_session_model(_scope, _worker_agent_id, _model),
+    do: SalixIM.TaskModelSelection.builtin()
+
+  @doc """
+  Create the Task of one chat of a `privacy` Group (`SalixIM.PrivacyCftRouter`).
+  Its own Worker `worker_agent_id` runs it inside Salix on the Group's default
+  Task model. The Group's Router `router_agent_id` is its delegator in name
+  only: it receives no message and no status of it (`SalixIM.TaskConversationInput`)
+  and writes nothing into it (`SalixIM.ConversationActor`).
+  `attrs["conversation_metadata"]["privacy_cft"]` names the chat.
+  """
+  @spec create_privacy_task_conversation(String.t(), String.t(), String.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def create_privacy_task_conversation(group_id, router_agent_id, worker_agent_id, attrs)
+      when is_map(attrs) do
+    attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
+
+    with %{} = chat when map_size(chat) > 0 <-
+           get_in(attrs, ["conversation_metadata", "privacy_cft"]),
+         {:ok, %{"project_kind" => "privacy"} = group} <- group(group_id),
+         :ok <- router(group, router_agent_id),
+         false <- worker_agent_id == group["task_agent_id"],
+         scope = %{
+           tenant_id: group["tenant_id"],
+           group_id: group_id,
+           task_request_identity: attrs["client_request_id"]
+         },
+         {:ok, placement} <-
+           resolve(scope, worker_agent_id, %{"runs_on" => %{"kind" => "salix"}}, false) do
+      TaskCreate.create_task_conversation(
+        group_id,
+        router_agent_id,
+        worker_agent_id,
+        attrs
+        |> Map.drop(["runs_on", "model", "repo", "mini_app", "loop", "schedule"])
+        |> placement_attrs(placement)
+      )
+    else
+      true -> {:error, :task_agent_not_isolated}
+      {:ok, _group} -> {:error, :not_a_privacy_group}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_privacy_task}
+    end
+  end
+
+  @doc """
+  Create the Task of one cross-Swarm ask (`BridgeForTeams.CrossSwarmAsks`) in
+  the target Group `group_id`, a `"standard"` Group (no `project_kind`). The
+  Group's read-only ask Worker (`purpose` `cross_swarm_ask_worker`,
+  `SalixAgent.CrossSwarmAskPolicy`, made on first use, never the Group's Task
+  agent) runs it inside Salix. The Group's Router `router_agent_id` is its delegator
+  in name only: it receives no message and no status of it
+  (`SalixIM.TaskConversationInput`), writes nothing into it
+  (`SalixIM.ConversationActor`), and is told nothing when its Worker stops
+  (`SalixIM.TaskWorkerWatch`). The Task goes into review by itself once its
+  Worker published a result, and that result settles the ask
+  (`SalixIM.CrossSwarmAskTask`).
+
+  Only `title`, `content` and `conversation_metadata.cross_swarm_ask` (which
+  must name `context.ask_id`) are taken from `attrs`. The request identity is
+  `cross-swarm-ask:<ask_id>`, so a create asked again is the same Task.
+  """
+  @spec create_cross_swarm_ask_task_conversation(String.t(), String.t(), map(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def create_cross_swarm_ask_task_conversation(group_id, router_agent_id, attrs, %{
+        ask_id: ask_id
+      })
+      when is_map(attrs) and is_binary(ask_id) and byte_size(ask_id) in 1..64 do
+    attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
+
+    with %{"ask_id" => ^ask_id} = ask <-
+           get_in(attrs, ["conversation_metadata", "cross_swarm_ask"]),
+         {:ok, group} <- group(group_id),
+         true <- group["project_kind"] in [nil, "standard"],
+         :ok <- router(group, router_agent_id),
+         scope = %{
+           tenant_id: group["tenant_id"],
+           group_id: group_id,
+           task_request_identity: "cross-swarm-ask:" <> ask_id
+         },
+         worker = cross_swarm_ask_worker_id(group_id),
+         false <- worker == group["task_agent_id"],
+         {:ok, _agent} <-
+           SalixIM.Ports.CrossSwarmAsks.ensure_worker(group["tenant_id"], group_id, worker),
+         {:ok, placement} <-
+           resolve(scope, worker, %{"runs_on" => %{"kind" => "salix"}}, false) do
+      task =
+        attrs
+        |> Map.take(["title", "content"])
+        |> Map.put("client_request_id", "cross-swarm-ask:" <> ask_id)
+        |> Map.put("conversation_metadata", %{
+          "cross_swarm_ask" => Map.take(ask, ["ask_id", "source_project_id", "source_group_id"])
+        })
+        |> placement_attrs(placement)
+
+      TaskCreate.create_task_conversation(group_id, router_agent_id, worker, task)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_cross_swarm_ask}
+    end
+  end
+
+  def create_cross_swarm_ask_task_conversation(_group, _router, _attrs, _context),
+    do: {:error, :invalid_cross_swarm_ask}
+
+  @doc """
+  Create the Task of one offline Dreaming run (`BridgeForTeams.DreamingDistillation`)
+  in the `"cxo"` Group `group_id`. The Group's Dreaming Worker (`purpose`
+  `cxo_dreaming_worker`, `SalixAgent.CxoDreamingPolicy`, made on first use
+  and hidden, never the Group's Task agent) runs it inside Salix, with only
+  the CXO global read and Dreaming proposal tools. The Group's Router
+  `router_agent_id` is its delegator in name only
+  (`conversation_metadata.cxo_dreaming`, `SalixIM.Conversations.cxo_dreaming_task?/1`):
+  it receives no message and no status of it (`SalixIM.TaskConversationInput`),
+  writes nothing into it but its opening (`SalixIM.ConversationActor`), and
+  is told nothing when its Worker stops (`SalixIM.TaskWorkerWatch`). The Task
+  goes into review by itself once its Worker published a result.
+
+  Only `title` and `content` are taken from `attrs`. The request identity is
+  `cxo-dreaming:<run_id>`, so a create asked again is the same Task.
+  """
+  @spec create_cxo_dreaming_task_conversation(String.t(), String.t(), map(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def create_cxo_dreaming_task_conversation(group_id, router_agent_id, attrs, %{
+        run_id: run_id
+      })
+      when is_map(attrs) and is_binary(run_id) and byte_size(run_id) in 1..64 do
+    attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
+
+    with {:ok, group} <- group(group_id),
+         true <- group["project_kind"] == "cxo",
+         :ok <- router(group, router_agent_id),
+         scope = %{
+           tenant_id: group["tenant_id"],
+           group_id: group_id,
+           task_request_identity: "cxo-dreaming:" <> run_id
+         },
+         worker = cxo_dreaming_worker_id(group_id),
+         false <- worker == group["task_agent_id"],
+         {:ok, _agent} <-
+           SalixIM.Ports.CxoDreaming.ensure_worker(group["tenant_id"], group_id, worker),
+         {:ok, placement} <-
+           resolve(scope, worker, %{"runs_on" => %{"kind" => "salix"}}, false) do
+      task =
+        attrs
+        |> Map.take(["title", "content"])
+        |> Map.put("client_request_id", "cxo-dreaming:" <> run_id)
+        |> Map.put("conversation_metadata", %{"cxo_dreaming" => %{"run_id" => run_id}})
+        |> placement_attrs(placement)
+
+      TaskCreate.create_task_conversation(group_id, router_agent_id, worker, task)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_cxo_dreaming_task}
+    end
+  end
+
+  def create_cxo_dreaming_task_conversation(_group, _router, _attrs, _context),
+    do: {:error, :invalid_cxo_dreaming_task}
+
+  # The `"cxo"` Group's one Dreaming Worker, its ID derived from the Group.
+  defp cxo_dreaming_worker_id(group_id) do
+    <<number::unsigned-64, _::binary>> = :crypto.hash(:sha256, "cxo-dreaming:" <> group_id)
+
+    body =
+      "7" <>
+        String.pad_leading(Integer.to_string(rem(number, 1_000_000_000_000_000_000)), 18, "0")
+
+    SalixStore.Ids.agent_id_prefix_for_group!(group_id) <> body
+  end
+
+  # The Group's one read-only ask Worker, its ID derived from the Group.
+  defp cross_swarm_ask_worker_id(group_id) do
+    <<number::unsigned-64, _::binary>> = :crypto.hash(:sha256, "cross-swarm-ask:" <> group_id)
+
+    body =
+      "8" <>
+        String.pad_leading(Integer.to_string(rem(number, 1_000_000_000_000_000_000)), 18, "0")
+
+    SalixStore.Ids.agent_id_prefix_for_group!(group_id) <> body
   end
 
   # The one account a product's Task selected (a coding Task's, from Comma);
@@ -613,6 +842,7 @@ defmodule SalixIM.TaskPlacement do
   defp sandbox(scope, target_agent_id, request, source) do
     product_scope =
       %{tenant_id: scope.tenant_id, group_id: scope.group_id, agent_id: target_agent_id}
+      |> Map.merge(Map.take(scope, [:requester_user_id, :account_id]))
       |> then(fn product_scope ->
         case scope[:reserved_conversation_id] do
           id when is_binary(id) -> Map.put(product_scope, :reserved_conversation_id, id)
@@ -660,7 +890,8 @@ defmodule SalixIM.TaskPlacement do
         {:ok, nil}
 
       %{"kind" => "runtime", "provider" => provider} = choice
-      when map_size(choice) == 2 and is_supported(provider) ->
+      when map_size(choice) == 2 and
+             (is_supported(provider) or provider in @station_only_providers) ->
         with :ok <- model_fits_runs_on(choice, runs_on),
              :ok <- station_runs_runtime(scope, runs_on, choice),
              do: {:ok, choice}
@@ -792,8 +1023,8 @@ defmodule SalixIM.TaskPlacement do
   defp runs_on_refusal(:cloud_vm_retired, :default),
     do:
       "the Group's default place to run Tasks is its Cloud VM, which is retired here: " <>
-        "sandboxes have taken its place. Give runs_on {kind: sandbox} for a sandbox of the " <>
-        "Task's own (with repo {owner, name} to work in a repository), or {kind: station, " <>
+        "sandboxes have taken its place. Give runs_on {kind: sandbox} for a " <>
+        "managed sandbox (with repo {owner, name} to work in a repository), or {kind: station, " <>
         "device_id} for a connected computer, not {kind: default}; ask the user to change the " <>
         "default place in the product's settings. The Task was not made."
 
@@ -817,7 +1048,7 @@ defmodule SalixIM.TaskPlacement do
   defp runs_on_refusal(:team_workspace_cloud_only, _source),
     do:
       "this is a Team Workspace, which runs only in the cloud and never on a member's own " <>
-        "computer or the Cloud VM: give runs_on {kind: sandbox} for a sandbox of the Task's own " <>
+        "computer or the Cloud VM: give runs_on {kind: sandbox} for a managed sandbox " <>
         "(with repo {owner, name} to work in a repository), or {kind: salix}. The Task was not made."
 
   defp runs_on_refusal(:device_offline, _source),
@@ -949,7 +1180,7 @@ defmodule SalixIM.TaskPlacement do
   defp runs_on_refusal(:cloud_vm_retired, _source),
     do:
       "the Group's Cloud VM is retired here: sandboxes have taken its place. Give runs_on " <>
-        "{kind: sandbox} for a sandbox of the Task's own (with repo {owner, name} to work in a " <>
+        "{kind: sandbox} for a managed sandbox (with repo {owner, name} to work in a " <>
         "repository), or {kind: default}. The Task was not made."
 
   defp runs_on_refusal(reason, _source), do: "runs_on is not usable here: #{inspect(reason)}"

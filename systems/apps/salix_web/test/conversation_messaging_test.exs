@@ -1467,6 +1467,27 @@ defmodule SalixWeb.ConversationMessagingTest do
       settle_receive({:decision_request, _, _, _})
     end
 
+    # A billing refusal keeps the Team scope for HTTP endpoints.
+    DecideFixture.put_env(:decide_test_deny, %{
+      reason: "insufficient_credits",
+      exhaustion_scope: :team_member_cap
+    })
+
+    assert {:error, {:task_model_selection_failed, billing}} =
+             SalixIM.TaskPlacement.create_task_conversation(
+               group_id,
+               router_id,
+               attrs
+               |> Map.put("content", "billing")
+               |> Map.put("client_request_id", "failed-routing-billing")
+             )
+
+    assert {:billing_unavailable, "insufficient_credits", "team_member_cap"} =
+             Salix.Bindings.AgentConversations.classify_selection_error(billing)
+
+    settle_refute_receive({:decision_request, _, _, _})
+    DecideFixture.put_env(:decide_test_deny, false)
+
     assert {:ok, page} = SalixIM.Conversations.list_group_conversations(group_id, limit: 100)
     refute Enum.any?(page["data"], &(&1["kind"] == "agent_task"))
 

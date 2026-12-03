@@ -15,6 +15,7 @@ defmodule SalixWeb.CodingSandboxesTest do
   alias SalixStore.CodingSandboxes, as: Store
   alias SalixStore.{Compute.WorkloadCredential, StationTaskSessions}
   alias SalixWeb.{CodingSandboxes, StationTasks}
+  alias SalixWeb.CodingSandboxes.Keepalive
   alias SalixWeb.Migrations.LostSandboxNotices
 
   @start [:salix_web, :sandbox, :start]
@@ -90,7 +91,14 @@ defmodule SalixWeb.CodingSandboxesTest do
 
   defmodule BillingOutage do
     @moduledoc "A fee control that does not answer."
-    def authorize_vm(_attrs), do: {:error, :timeout}
+    def authorize_vm(attrs) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:salix_web, :coding_test_pid),
+        {:billing_timeout, attrs}
+      )
+
+      {:error, :timeout}
+    end
   end
 
   defmodule Metering do
@@ -102,6 +110,45 @@ defmodule SalixWeb.CodingSandboxesTest do
       )
 
       {:ok, :metered}
+    end
+  end
+
+  defmodule LedgerMetering do
+    @moduledoc """
+    A ledger that keeps each interval once by its billing account and source
+    key, as the charge store does. It fails before writing as often as `:coding_test_meter_fails`
+    says, and writes but answers an error as often as
+    `:coding_test_meter_lost_acks` says (an answer lost on its way).
+    """
+    def meter_vm_interval(attrs) do
+      if take(:coding_test_meter_fails) do
+        {:error, :unavailable}
+      else
+        ledger = SystemsRuntime.get_env(:salix_web, :coding_test_ledger, MapSet.new())
+        key = {attrs.owner_snapshot["billing_account_id"], attrs.source_key}
+
+        if not MapSet.member?(ledger, key) do
+          SystemsRuntime.put_env(:salix_web, :coding_test_ledger, MapSet.put(ledger, key))
+
+          SystemsRuntime.Proc.send(
+            SystemsRuntime.fetch_env!(:salix_web, :coding_test_pid),
+            {:metered, attrs}
+          )
+        end
+
+        if take(:coding_test_meter_lost_acks), do: {:error, :timeout}, else: {:ok, :metered}
+      end
+    end
+
+    defp take(key) do
+      case SystemsRuntime.get_env(:salix_web, key, 0) do
+        n when n > 0 ->
+          SystemsRuntime.put_env(:salix_web, key, n - 1)
+          true
+
+        _ ->
+          false
+      end
     end
   end
 
@@ -119,6 +166,9 @@ defmodule SalixWeb.CodingSandboxesTest do
     def messages, do: SystemsRuntime.Agent.get(__MODULE__, & &1.messages)
     def set_status(status), do: SystemsRuntime.Agent.update(__MODULE__, &%{&1 | status: status})
 
+    def set_status(conversation, status),
+      do: SystemsRuntime.Agent.update(__MODULE__, &Map.put(&1, {:status, conversation}, status))
+
     def refuse_appends(reason),
       do: SystemsRuntime.Agent.update(__MODULE__, &Map.put(&1, :refuse, reason))
 
@@ -127,17 +177,18 @@ defmodule SalixWeb.CodingSandboxesTest do
     def task(_group, _conversation),
       do: {:ok, %{"created_by_agent_id" => "agt_router"}}
 
-    def status(_group, _conversation) do
+    def status(_group, conversation) do
       case SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, :unreadable)) do
         nil ->
-          status = SystemsRuntime.Agent.get(__MODULE__, & &1.status)
+          status =
+            SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, {:status, conversation}, &1.status))
 
           case SystemsRuntime.Agent.get_and_update(__MODULE__, &Map.pop(&1, :after_status)) do
             nil -> :ok
             fun -> fun.()
           end
 
-          {:ok, status}
+          if match?({:error, _}, status), do: status, else: {:ok, status}
 
         reason ->
           {:error, reason}
@@ -221,6 +272,21 @@ defmodule SalixWeb.CodingSandboxesTest do
       end)
     end
 
+    def create_volume(path, attrs) do
+      key = {:volume, path <> "/" <> attrs["name"]}
+
+      SystemsRuntime.Agent.get_and_update(__MODULE__, fn state ->
+        if Map.has_key?(state, key) do
+          {{409, %{"error" => "A volume named #{attrs["name"]} already exists."}}, state}
+        else
+          volume = Map.merge(attrs, %{"volume_id" => "volume-id", "state" => "new"})
+          {{201, volume}, Map.put(state, key, volume)}
+        end
+      end)
+    end
+
+    def volume(path), do: SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, {:volume, path}))
+
     def sandbox(path), do: SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, {:sandbox, path}))
 
     def save_sandbox(path, attrs) do
@@ -232,14 +298,105 @@ defmodule SalixWeb.CodingSandboxesTest do
 
     def delete_sandbox(path),
       do: SystemsRuntime.Agent.update(__MODULE__, &Map.delete(&1, {:sandbox, path}))
+
+    # The L4ES workspace's lifecycle: active at epoch 0 until a test or a
+    # lifecycle request changes it.
+    def workspace(path),
+      do:
+        SystemsRuntime.Agent.get(
+          __MODULE__,
+          &Map.get(&1, {:workspace, path}, %{"comma_state" => "active", "comma_epoch" => 0})
+        )
+
+    def put_workspace(path, attrs) do
+      merged = Map.merge(workspace(path), attrs)
+      SystemsRuntime.Agent.update(__MODULE__, &Map.put(&1, {:workspace, path}, merged))
+    end
+
+    # As L4ES applies a lifecycle action to the workspace and its sandboxes:
+    # `{status, json}`.
+    def lifecycle(path, %{"action" => action} = body) do
+      %{"comma_state" => state, "comma_epoch" => epoch} = ws = workspace(path)
+      applied = ws["comma_binding_version"] || 0
+      version = body["binding_version"]
+
+      cond do
+        is_integer(version) and version < applied ->
+          {409,
+           %{
+             "code" => "stale_binding_version",
+             "comma_epoch" => epoch,
+             "comma_binding_version" => applied
+           }}
+
+        action == "suspend" and state == "retiring" ->
+          {409,
+           %{
+             "code" => "workspace_retired",
+             "state" => "retiring",
+             "settled" => false,
+             "pending_sandboxes" => 1
+           }}
+
+        true ->
+          {200, apply_lifecycle(path, action, state, epoch, max(version || 0, applied), applied)}
+      end
+    end
+
+    defp apply_lifecycle(path, action, state, epoch, version, applied) do
+      {next, epoch} =
+        case {action, state} do
+          {"suspend", "active"} -> {"suspended", epoch + 1}
+          {"resume", "suspended"} -> {"active", epoch + 1}
+          # A newer binding resumed while active: its suspension never came.
+          {"resume", "active"} when version > applied -> {"active", epoch + 1}
+          {"retire", s} when s not in ["retiring", "retired"] -> {"retired", epoch + 1}
+          {_action, s} -> {s, epoch}
+        end
+
+      stops? = action == "suspend" or (action == "resume" and version > applied)
+
+      SystemsRuntime.Agent.update(__MODULE__, fn st ->
+        st
+        |> Map.put({:workspace, path}, %{
+          "comma_state" => next,
+          "comma_epoch" => epoch,
+          "comma_binding_version" => version
+        })
+        |> Map.new(fn
+          {{:sandbox, p} = k, saved} when stops? ->
+            if String.starts_with?(p, path <> "/"),
+              do: {k, Map.put(saved, "state", "stopped")},
+              else: {k, saved}
+
+          other ->
+            other
+        end)
+        |> Map.reject(fn
+          {{:sandbox, p}, _saved} -> action == "retire" and String.starts_with?(p, path <> "/")
+          _other -> false
+        end)
+      end)
+
+      %{"state" => next, "comma_epoch" => epoch, "fenced" => stops?, "settled" => true}
+    end
   end
 
   defmodule Station do
     @moduledoc "The sandbox's station: what it is asked, and how it answers `task.status` (`status/1`)."
     use Agent
 
-    def start_link(_), do: SystemsRuntime.Agent.start_link(fn -> nil end, name: __MODULE__)
-    def status(answer), do: SystemsRuntime.Agent.update(__MODULE__, fn _ -> answer end)
+    def start_link(_), do: SystemsRuntime.Agent.start_link(fn -> %{} end, name: __MODULE__)
+    def status(answer), do: status(:default, answer)
+
+    def status(task, answer),
+      do: SystemsRuntime.Agent.update(__MODULE__, &Map.put(&1, task, answer))
+
+    def leave_answer(answer),
+      do: SystemsRuntime.Agent.update(__MODULE__, &Map.put(&1, :leave_answer, answer))
+
+    def distinct_sessions,
+      do: SystemsRuntime.Agent.update(__MODULE__, &Map.put(&1, :distinct_sessions, true))
 
     def request(_run_id, method, params, _opts) do
       SystemsRuntime.Proc.send(
@@ -252,14 +409,27 @@ defmodule SalixWeb.CodingSandboxesTest do
           SystemsRuntime.get_env(
             :salix_web,
             :coding_invite_result,
-            {:ok, %{"session" => "ember:c-1"}}
+            {:ok,
+             %{
+               "session" =>
+                 if(SystemsRuntime.Agent.get(__MODULE__, & &1[:distinct_sessions]),
+                   do: "ember:" <> params["task"],
+                   else: "ember:c-1"
+                 )
+             }}
           )
 
         "task.put" ->
           {:ok, %{"through" => params["through"]}}
 
+        "task.leave" ->
+          answer =
+            if params["release_worktree"], do: %{"worktree_released" => true}, else: %{}
+
+          SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, :leave_answer, {:ok, answer}))
+
         "task.status" ->
-          {:ok, SystemsRuntime.Agent.get(__MODULE__, & &1)}
+          {:ok, SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, params["task"], &1[:default]))}
 
         "task.history" ->
           {:ok,
@@ -342,12 +512,39 @@ defmodule SalixWeb.CodingSandboxesTest do
          if(body == "", do: nil, else: Jason.decode!(body))}
       )
 
+      workspace = List.first(Regex.run(~r{^/api/workspaces/[^/]+}, conn.request_path) || [])
+      epoch = Plug.Conn.get_req_header(conn, "x-comma-epoch")
+
+      if epoch != [],
+        do: SystemsRuntime.Proc.send(test_pid, {:l4es_epoch, method, conn.request_path, epoch})
+
       # A GET's answer is its path's: the create asks L4ES several things at once,
       # and an answer for one must not reach another.
+      if method == "GET" and SystemsRuntime.get_env(:salix_web, :observe_repo_checkout) do
+        SystemsRuntime.Proc.send(test_pid, {:repo_checked_out, SalixStore.Repo.checked_out?()})
+      end
+
       case Answers.take({method, conn.request_path}) ||
              if(method != "GET", do: Answers.take(method)) do
-        {status, json} -> Req.Test.json(Plug.Conn.put_status(conn, status), json)
-        nil -> default_answer(conn, if(body == "", do: %{}, else: Jason.decode!(body)))
+        {200, json} when method == "PATCH" ->
+          Answers.save_sandbox(conn.request_path, Map.merge(Jason.decode!(body), json))
+          Req.Test.json(conn, json)
+
+        {status, json} ->
+          Req.Test.json(Plug.Conn.put_status(conn, status), json)
+
+        nil ->
+          write? = method != "GET" and not String.ends_with?(conn.request_path, "/lifecycle")
+
+          case if(workspace && write?, do: fenced(Answers.workspace(workspace), epoch)) do
+            nil ->
+              default_answer(conn, if(body == "", do: %{}, else: Jason.decode!(body)))
+
+            code ->
+              %{"comma_epoch" => current} = Answers.workspace(workspace)
+              json = %{"code" => code, "comma_epoch" => current}
+              Req.Test.json(Plug.Conn.put_status(conn, 409), json)
+          end
       end
     end)
 
@@ -381,6 +578,9 @@ defmodule SalixWeb.CodingSandboxesTest do
             :station_tasks,
             :coding_git_author,
             :coding_members,
+            :coding_test_meter_fails,
+            :coding_test_meter_lost_acks,
+            :coding_test_ledger,
             :vm_authorization_mod
           ],
           do: SystemsRuntime.delete_env(:salix_web, key)
@@ -414,7 +614,56 @@ defmodule SalixWeb.CodingSandboxesTest do
     {:ok, reservation: reservation}
   end
 
+  # As L4ES answers a write naming an epoch (`x-comma-epoch`): one that names
+  # none is refused once the workspace has had a lifecycle change.
+  defp fenced(%{"comma_epoch" => 0}, []), do: nil
+  defp fenced(%{"comma_epoch" => _}, []), do: "workspace_epoch_mismatch"
+
+  defp fenced(%{"comma_state" => state, "comma_epoch" => current}, [epoch]) do
+    cond do
+      state in ["retiring", "retired"] -> "workspace_retired"
+      state == "suspended" -> "workspace_suspended"
+      String.to_integer(epoch) != current -> "workspace_epoch_mismatch"
+      true -> nil
+    end
+  end
+
+  defp default_answer(
+         %Plug.Conn{method: "POST", path_info: ["api", "workspaces", _, "volumes"]} = conn,
+         body
+       ) do
+    {status, volume} = Answers.create_volume(conn.request_path, body)
+    Req.Test.json(Plug.Conn.put_status(conn, status), volume)
+  end
+
+  defp default_answer(
+         %Plug.Conn{method: "GET", path_info: ["api", "workspaces", _, "volumes", _]} = conn,
+         _body
+       ) do
+    case Answers.volume(conn.request_path) do
+      nil -> Req.Test.json(Plug.Conn.put_status(conn, 404), %{})
+      volume -> Req.Test.json(conn, volume)
+    end
+  end
+
   defp default_answer(conn, body) do
+    workspace? = Regex.match?(~r{^/api/workspaces/[^/]+$}, conn.request_path)
+
+    cond do
+      workspace? and conn.method == "GET" ->
+        Req.Test.json(conn, Answers.workspace(conn.request_path))
+
+      String.ends_with?(conn.request_path, "/lifecycle") ->
+        path = String.replace_suffix(conn.request_path, "/lifecycle", "")
+        {status, json} = Answers.lifecycle(path, body)
+        Req.Test.json(Plug.Conn.put_status(conn, status), json)
+
+      true ->
+        default_sandbox_answer(conn, body)
+    end
+  end
+
+  defp default_sandbox_answer(conn, body) do
     case if(String.ends_with?(conn.request_path, "/stop"), do: "STOP", else: conn.method) do
       "POST" ->
         # As L4ES answers: 201 for a sandbox made now, 200 for one that
@@ -433,19 +682,28 @@ defmodule SalixWeb.CodingSandboxesTest do
 
       "GET" ->
         case Answers.sandbox(conn.request_path) do
-          nil -> Req.Test.json(Plug.Conn.put_status(conn, 404), %{})
-          saved -> Req.Test.json(conn, Map.put(saved, "state", "running"))
+          nil ->
+            Req.Test.json(Plug.Conn.put_status(conn, 404), %{})
+
+          saved ->
+            Req.Test.json(
+              conn,
+              saved |> Map.put("state", "running") |> Map.put_new("github_pending", false)
+            )
         end
 
       "PATCH" ->
-        Req.Test.json(conn, Answers.save_sandbox(conn.request_path, body))
+        Req.Test.json(
+          conn,
+          Answers.save_sandbox(conn.request_path, Map.put_new(body, "github_pending", false))
+        )
 
       "DELETE" ->
         Answers.delete_sandbox(conn.request_path)
-        Req.Test.json(conn, %{})
+        Req.Test.json(conn, %{"github_pending" => false})
 
       method when method in ["PUT", "STOP"] ->
-        Req.Test.json(conn, %{})
+        Req.Test.json(conn, %{"github_pending" => false})
     end
   end
 
@@ -487,6 +745,7 @@ defmodule SalixWeb.CodingSandboxesTest do
   end
 
   defp due!(r) do
+    _ = if pid = Process.whereis(CodingSandboxes), do: :sys.get_state(pid)
     w = workload(r)
     {:ok, _} = Store.update(w.id, fn w -> {:ok, Map.put(w.spec, "next_check_at", "0")} end)
     CodingSandboxes.check_due()
@@ -499,13 +758,14 @@ defmodule SalixWeb.CodingSandboxesTest do
   # Its connection is registered, as the socket registers it before the station
   # is sent its accounts and the Workload is marked ready.
   defp register!(r, task_models \\ nil) do
-    transport = Store.transport_id(r.conversation_id)
+    spec = workload(r).spec
+    transport = spec["transport_id"]
 
     meta = %{
       "tenant_id" => r.tenant_id,
       "group_id" => r.group_id,
       "device_id" => r.device_id,
-      "connector_id" => Store.connector_id(r.conversation_id),
+      "connector_id" => spec["connector_id"],
       "workload_id" => workload(r).id,
       "workload_generation" => workload(r).generation,
       "name" => "Coding sandbox"
@@ -569,6 +829,1288 @@ defmodule SalixWeb.CodingSandboxesTest do
       "connect_id" => "internal",
       "params" => %{"conversation_id" => r.conversation_id, "github" => github}
     })
+  end
+
+  defmodule SharedMembers do
+    @moduledoc false
+    def role(_tenant, _group, "usr_member"), do: {:ok, "member"}
+    def role(_tenant, _group, "usr_viewer"), do: {:ok, "viewer"}
+    def role(_tenant, _group, _user), do: :none
+    def read_only_role?(role), do: role == "viewer"
+
+    def personal_sandbox_owner?(tenant, group, user) do
+      SystemsRuntime.get_env(:salix_web, :coding_test_owner_admitted, true) and
+        role(tenant, group, user) == {:ok, "member"}
+    end
+  end
+
+  defp shared_member!(r) do
+    previous = SystemsRuntime.get_env(:salix_store, :station_members, [])
+    SystemsRuntime.put_env(:salix_store, :station_members, [SharedMembers])
+    on_exit(fn -> SystemsRuntime.put_env(:salix_store, :station_members, previous) end)
+
+    %{
+      r
+      | device_id: Store.device_id(Store.member_key(r.group_id, "usr_member"))
+    }
+    |> Map.put(:member_user_id, "usr_member")
+  end
+
+  defp shared_repo(r, conversation, name, branch) do
+    repo = %{"owner" => "acme", "name" => name, "base_ref" => "main", "branch" => branch}
+    %{r | conversation_id: conversation, repo: repo, start: Map.put(r.start, "repo", repo)}
+  end
+
+  test "a plain Task starts an empty proxy and two coding Tasks hot attach with isolated grants and facts",
+       %{reservation: r} do
+    Station.distinct_sessions()
+    plain_id = SalixStore.Ids.new_conversation_id()
+    a_id = SalixStore.Ids.new_conversation_id()
+    b_id = SalixStore.Ids.new_conversation_id()
+
+    plain =
+      shared_member!(%{
+        r
+        | conversation_id: plain_id,
+          repo: nil,
+          start: Map.delete(r.start, "repo")
+      })
+
+    a = shared_repo(plain, a_id, "api", "comma/a")
+    b = shared_repo(plain, b_id, "web", "comma/b")
+    assert :ok = CodingSandboxes.reserve(plain)
+    assert %{generation: 1} = first = due!(plain)
+
+    path = sandbox_path(plain)
+
+    assert %{
+             "github" => %{"repos" => %{}, "push_refs" => []},
+             "metadata" => %{"comma_owner_user_id" => "usr_member"}
+           } = Answers.sandbox(path)
+
+    assert :ok = connect!(plain)
+    due!(plain)
+    assert_received {:asked, "task.invite", %{"task" => ^plain_id}}
+
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    assert_received {:l4es, "PUT", _, _, %{"token" => "ghu_group_token"}}
+    assert_received {:asked, "task.invite", %{"task" => ^a_id}}
+    empty = %{"repos" => %{}, "push_refs" => []}
+    assert_received {:l4es, "PATCH", ^path, _, %{"github" => ^empty}}
+
+    assert_received {:l4es, "PATCH", ^path, _,
+                     %{"github" => %{"repo_push_refs" => %{"acme/api" => _}}}}
+
+    assert :ok = CodingSandboxes.reserve(b)
+    Answers.push("PATCH", 200, %{"github_pending" => true})
+    due!(b)
+    assert_received {:l4es, "PATCH", ^path, _, %{"github" => both_grants}}
+    refute_received {:asked, "task.invite", %{"task" => ^b_id}}
+
+    assert {:error, :sandbox_github_pending} =
+             StationTasks.invite_with_run(%{
+               tenant_id: b.tenant_id,
+               group_id: b.group_id,
+               device_id: b.device_id,
+               conversation_id: b_id,
+               start: b.start
+             })
+
+    refute_received {:asked, "task.invite", %{"task" => ^b_id}}
+    Answers.save_sandbox(path, %{"github" => both_grants, "github_pending" => false})
+
+    assert {:ok, _} =
+             Store.update(Store.task_ref(workload(b)), fn w ->
+               {:ok, Map.put(w.spec, "next_check_at", "0")}
+             end)
+
+    due!(b)
+    assert_received {:asked, "task.invite", %{"task" => ^b_id}}
+
+    for task <- [plain, a, b] do
+      assert %{id: id, generation: 1, allocation_id: allocation_id} = workload(task)
+      assert {id, allocation_id} == {first.id, first.allocation_id}
+    end
+
+    assert Answers.sandbox(path)["github"] == %{
+             "repos" => %{"acme/api" => "write", "acme/web" => "write"},
+             "push_refs" => [],
+             "repo_push_refs" => %{
+               "acme/api" => ["refs/heads/comma/a"],
+               "acme/web" => ["refs/heads/comma/b"]
+             }
+           }
+
+    at = SystemsClock.utc_now()
+
+    :ok =
+      CodingSandboxes.remember(
+        a.tenant_id,
+        a.conversation_id,
+        %{"changes" => {:ok, %{"additions" => 7}}},
+        at
+      )
+
+    :ok =
+      CodingSandboxes.remember(
+        b.tenant_id,
+        b.conversation_id,
+        %{"changes" => {:ok, %{"additions" => 4}}},
+        at
+      )
+
+    assert get_in(workload(a).spec, ["facts", "changes", "value", "additions"]) == 7
+    assert get_in(workload(b).spec, ["facts", "changes", "value", "additions"]) == 4
+
+    Task.set_status(a.conversation_id, "cancelled")
+    assert :ok = CodingSandboxes.task_status(a.group_id, a.conversation_id, "cancelled")
+    due!(b)
+    assert workload(a).spec["state"] == "ended"
+    assert workload(b).spec["state"] == "ready"
+
+    assert Answers.sandbox(path)["github"]["repo_push_refs"] == %{
+             "acme/web" => ["refs/heads/comma/b"]
+           }
+
+    refute_received {:l4es, "STOP", _, _, _}
+  end
+
+  test "the shared GitHub grant removes remote refs even if Cue missed the previous PATCH receipt",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    a = shared_repo(plain, plain.conversation_id, "api", "feature/a")
+    b = shared_repo(plain, SalixStore.Ids.new_conversation_id(), "api", "feature/b")
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+    assert :ok = CodingSandboxes.reserve(b)
+
+    path = sandbox_path(a)
+    local = workload(a).spec["github_grant"]
+
+    changed =
+      put_in(local, ["repo_push_refs", "acme/api"], [
+        "refs/heads/feature/a",
+        "refs/heads/feature/b"
+      ])
+
+    Answers.save_sandbox(path, %{"github" => changed, "github_pending" => false})
+    Task.set_status(b.conversation_id, "cancelled")
+    CodingSandboxes.task_status(b.group_id, b.conversation_id, "cancelled")
+    assert due!(b).spec["attachment_status"] == "ended"
+    assert workload(a).spec["github_grant"] == local
+    assert Answers.sandbox(path)["github"] == local
+  end
+
+  test "a rejected shared GitHub ACL fails and notifies the Task once",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(plain)
+    due!(plain)
+    connect!(plain)
+    due!(plain)
+
+    id = SalixStore.Ids.new_conversation_id()
+    a = shared_repo(plain, id, "api", "comma/a")
+    assert :ok = CodingSandboxes.reserve(a)
+
+    path = sandbox_path(plain)
+    Answers.push({"PATCH", path}, 400, %{"error" => "Invalid GitHub ACL."})
+
+    assert due!(a).spec["attachment_status"] == "failed"
+    refute_received {:asked, "task.invite", %{"task" => ^id}}
+    due!(plain)
+
+    assert [_notice] =
+             Enum.filter(Task.messages(), &String.contains?(&1["content"], "HTTP 400"))
+
+    assert workload(plain).spec["state"] == "ready"
+  end
+
+  test "pending GitHub permissions expire without disturbing the other shared Task",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(plain)
+    due!(plain)
+    connect!(plain)
+    due!(plain)
+
+    id = SalixStore.Ids.new_conversation_id()
+    a = shared_repo(plain, id, "api", "comma/a")
+    assert :ok = CodingSandboxes.reserve(a)
+    path = sandbox_path(plain)
+    Answers.push({"PATCH", path}, 200, %{"github_pending" => true})
+    assert due!(a).spec["attachment_status"] == "active"
+    assert is_binary(workload(a).spec["github_wait_at"])
+
+    SystemsClock.advance(301_000)
+    assert {:ok, _} = Registry.heartbeat(workload(plain).spec["connector_run_id"])
+    Answers.save_sandbox(path, %{"github_pending" => true})
+    # Token refresh also reports the outstanding proxy update.
+    Answers.push("PUT", 200, %{"github_pending" => true})
+    assert due!(a).spec["attachment_status"] == "failed"
+    refute_received {:asked, "task.invite", %{"task" => ^id}}
+
+    assert [_notice] =
+             Enum.filter(Task.messages(), &String.contains?(&1["content"], "start deadline"))
+
+    assert workload(plain).spec["state"] == "ready"
+  end
+
+  test "a shared check does not hold a DB connection while calling L4ES", %{reservation: r} do
+    a = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+
+    SystemsRuntime.put_env(:salix_web, :observe_repo_checkout, true)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :observe_repo_checkout) end)
+
+    assert due!(a).spec["invited"] == true
+    assert_received {:repo_checked_out, false}
+    refute_received {:repo_checked_out, true}
+  end
+
+  test "only authenticated product creates reuse a member sandbox at the workspace limit",
+       %{reservation: r} do
+    %{r: r, router: router} = worker_in_task!(r)
+    a = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    assert {:ok, _} = SalixWeb.L4ES.put_sandbox_limit(r.tenant_id, 1)
+    on_exit(fn -> SalixWeb.L4ES.put_sandbox_limit(r.tenant_id, nil) end)
+
+    attrs = %{
+      "content" => "Run a build",
+      "client_request_id" => "at-capacity",
+      "runs_on" => %{"kind" => "sandbox"},
+      "owner_user_id" => "usr_member"
+    }
+
+    assert {:error, _} = SalixIM.TaskPlacement.create_task_conversation(r.group_id, router, attrs)
+
+    assert {:ok, %{"conversation_id" => id}} =
+             SalixIM.TaskPlacement.create_task_conversation(r.group_id, router, attrs, %{
+               requester_user_id: "usr_member"
+             })
+
+    assert %{id: carrier} = workload(%{a | conversation_id: id})
+    assert carrier == workload(a).id
+    assert Store.live_count(r.tenant_id, r.group_id) == 1
+
+    assert {:ok, _} = SalixWeb.L4ES.put_sandbox_limit(r.tenant_id, 2)
+
+    assert {:ok, %{"conversation_id" => isolated_id}} =
+             SalixIM.TaskPlacement.create_task_conversation(
+               r.group_id,
+               router,
+               Map.put(attrs, "client_request_id", "without-creator")
+             )
+
+    assert %{kind: "coding_sandbox"} = workload(%{a | conversation_id: isolated_id})
+  end
+
+  test "shared terminal links are returned only to the sandbox owner", %{reservation: r} do
+    a = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    task = a.conversation_id
+    assert %{^task => _url} = CodingSandboxes.terminal_urls(r.group_id, [task], "usr_member")
+    assert %{} == CodingSandboxes.terminal_urls(r.group_id, [task], "usr_other")
+    assert %{} == CodingSandboxes.terminal_urls(r.group_id, [task])
+  end
+
+  test "an interrupted station detach keeps ending and revokes GitHub before it retries",
+       %{reservation: r} do
+    a = plain_shared!(r)
+    id = SalixStore.Ids.new_conversation_id()
+    b = shared_repo(a, id, "api", "comma/ending")
+    assert :ok = CodingSandboxes.reserve(a)
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+    connect!(a)
+    due!(a)
+
+    Task.set_status(id, "cancelled")
+    Station.leave_answer({:error, :timeout})
+    CodingSandboxes.task_status(b.group_id, id, "cancelled")
+    assert due!(b).spec["attachment_status"] == "ending"
+    assert {:ok, [_]} = SalixStore.StationTaskSessions.of_task(b.group_id, id)
+    assert get_in(Answers.sandbox(sandbox_path(a)), ["github", "repos"]) == %{}
+
+    Station.leave_answer({:ok, %{"worktree_released" => true}})
+    SystemsClock.advance(30_001)
+    assert %{spec: %{"attachment_status" => "ended", "worktree_released" => true}} = due!(b)
+    assert {:ok, []} = SalixStore.StationTaskSessions.of_task(b.group_id, id)
+    assert workload(a).spec["state"] == "ready"
+    next = SalixStore.Ids.new_conversation_id()
+    assert Store.task_device(a.tenant_id, a.group_id, next, "usr_member", b.repo) == a.device_id
+  end
+
+  test "a Station leave without confirmed branch release isolates the next Task",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(plain)
+    due!(plain)
+    connect!(plain)
+    due!(plain)
+
+    for {reply, index} <- Enum.with_index([%{}, %{"worktree_released" => false}]) do
+      id = SalixStore.Ids.new_conversation_id()
+      a = shared_repo(plain, id, "api", "feature/unconfirmed-#{index}")
+      assert :ok = CodingSandboxes.reserve(a)
+      due!(a)
+      assert_received {:asked, "task.invite", %{"task" => ^id}}
+
+      Station.leave_answer({:ok, reply})
+      Task.set_status(id, "completed")
+      CodingSandboxes.task_status(a.group_id, id, "completed")
+      assert due!(a).spec["attachment_status"] == "ended"
+      next = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+      assert {:ok, reserved} = CodingSandboxes.reserve(Map.put(next, :return_device, true))
+      assert reserved != a.device_id
+      assert workload(a).spec["worktree_released"] == false
+
+      assert_received {:asked, "task.leave",
+                       %{"task" => ^id, "release_worktree" => true, "repo" => repo}}
+
+      assert repo == Map.take(a.repo, ~w(owner name branch))
+    end
+  end
+
+  test "completion while a shared machine is stopped leaves the old branch unconfirmed",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    id = plain.conversation_id
+    a = shared_repo(plain, id, "api", "feature/retained")
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+    assert_received {:asked, "task.invite", %{"task" => ^id}}
+
+    Task.set_status(id, "ready_for_review")
+    Station.status(id, %{"state" => "idle", "pending" => 0, "for_ms" => 180_000})
+    CodingSandboxes.task_status(a.group_id, id, "ready_for_review")
+    assert %{spec: %{"state" => "stopped", "disk" => disk}} = stopped = due!(a)
+    assert {:ok, _} = Registry.mark_disconnected(stopped.spec["connector_run_id"])
+
+    Task.set_status(id, "completed")
+    CodingSandboxes.task_status(a.group_id, id, "completed")
+    assert %{spec: %{"attachment_status" => "ended"}} = due!(a)
+    refute_received {:asked, "task.leave", _}
+
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert {:ok, reserved} = CodingSandboxes.reserve(Map.put(b, :return_device, true))
+    assert reserved != a.device_id
+    assert workload(a).spec["worktree_released"] == false
+    assert workload(b).kind == "coding_sandbox"
+
+    c = shared_repo(a, SalixStore.Ids.new_conversation_id(), "api", "feature/other")
+    assert {:ok, reused} = CodingSandboxes.reserve(Map.put(c, :return_device, true))
+    assert reused == a.device_id
+
+    # Remake records the new disk name after L4ES accepts deletion of the old disk.
+    assert {:ok, _} =
+             Store.update(stopped.id, &{:ok, Map.put(&1.spec, "disk", disk <> "-replacement")})
+
+    next = SalixStore.Ids.new_conversation_id()
+    assert Store.task_device(a.tenant_id, a.group_id, next, "usr_member", a.repo) == a.device_id
+  end
+
+  test "five online Station leave errors end the attachment without reusing its branch", %{
+    reservation: r
+  } do
+    plain = plain_shared!(r)
+    id = plain.conversation_id
+    a = shared_repo(plain, id, "api", "feature/unreleased")
+    c = shared_repo(plain, SalixStore.Ids.new_conversation_id(), "web", "feature/other")
+    assert :ok = CodingSandboxes.reserve(a)
+    assert :ok = CodingSandboxes.reserve(c)
+    due!(a)
+    connect!(a)
+    due!(a)
+
+    Task.set_status(id, "cancelled")
+    Station.leave_answer({:error, :timeout})
+    CodingSandboxes.task_status(a.group_id, id, "cancelled")
+
+    for _ <- 1..4 do
+      assert due!(a).spec["attachment_status"] == "ending"
+      SystemsClock.advance(30_001)
+    end
+
+    assert %{spec: %{"attachment_status" => "ended"}} = due!(a)
+    assert {:ok, []} = SalixStore.StationTaskSessions.of_task(a.group_id, id)
+
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert {:ok, reserved} = CodingSandboxes.reserve(Map.put(b, :return_device, true))
+    assert reserved != a.device_id
+    assert workload(a).spec["worktree_released"] == false
+    assert workload(c).spec["state"] == "ready"
+    assert Answers.sandbox(sandbox_path(c))["github"]["repos"] == %{"acme/web" => "write"}
+  end
+
+  test "shared ACL merging preserves exact exceptions to wildcard access" do
+    alias SalixStore.CodingSandboxes.GitHubACL, as: ACL
+
+    grant = fn acl ->
+      assert {:ok, validated} = ACL.validate(acl)
+      validated
+    end
+
+    read_all = grant.(%{"repos" => %{"acme/*" => "read"}})
+    api = grant.(%{"repos" => %{"acme/api" => "write"}, "push_refs" => ["refs/heads/a"]})
+
+    assert ACL.merge([read_all, api]) == %{
+             "repos" => %{"acme/*" => "read", "acme/api" => "write"},
+             "push_refs" => [],
+             "repo_push_refs" => %{"acme/api" => ["refs/heads/a"]}
+           }
+
+    wildcard =
+      grant.(%{
+        "repos" => %{"acme/*" => "write", "acme/secret" => "read"},
+        "repo_push_refs" => %{"acme/api" => []}
+      })
+
+    web = grant.(%{"repos" => %{"acme/web" => "write"}, "push_refs" => ["refs/heads/b"]})
+    merged = ACL.merge([wildcard, web])
+    assert merged["repos"]["acme/secret"] == "read"
+    assert merged["repo_push_refs"]["acme/api"] == []
+    assert merged["repo_push_refs"]["acme/*"] == ["refs/**"]
+
+    refute ACL.includes?(ACL.merge([api]), grant.(%{"repos" => %{"acme/api" => "write"}}))
+    assert ACL.includes?(ACL.merge([api]), grant.(%{"repos" => %{"acme/api" => "read"}}))
+  end
+
+  test "an expired shared claim cannot renew or release its successor", %{reservation: r} do
+    a = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    id = workload(a).id
+
+    {:ok, [first]} = Store.claim_due(1, 120_000)
+    assert first.id == id
+    SystemsClock.advance(121_000)
+
+    {:ok, [second]} = Store.claim_due(1, 120_000)
+    assert second.id == id
+    assert second.spec["check_claim"] != first.spec["check_claim"]
+    assert {:error, :stale_check} = Store.renew_check(first, 120_000)
+    assert {:error, :stale_check} = Store.release_check(first)
+    assert {:ok, live} = Store.get(id)
+    assert live.spec["check_claim"] == second.spec["check_claim"]
+    assert {:ok, _} = Store.release_check(second)
+  end
+
+  test "a shared Task can replace its GitHub fragment without changing another Task's grant",
+       %{reservation: r} do
+    {router, r} = router_task!(r)
+    a = shared_member!(r)
+    b = shared_repo(a, SalixStore.Ids.new_conversation_id(), "other", "comma/b")
+    assert :ok = CodingSandboxes.reserve(a)
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+    connect!(a)
+    due!(a)
+
+    grant = %{
+      "repos" => %{"ACME/docs" => "write", "acme/other" => "read"},
+      "graphql" => "all",
+      "anonymous" => false,
+      "user" => true
+    }
+
+    assert {:ok, %{"github" => ^grant, "next_action" => receipt}} =
+             update_github(router, a, grant)
+
+    assert receipt =~ "queues the merged ACL"
+    due!(a)
+
+    assert %{
+             "repos" => %{"acme/docs" => "write", "acme/other" => "write"},
+             "push_refs" => [],
+             "repo_push_refs" => %{
+               "acme/docs" => ["refs/**"],
+               "acme/other" => ["refs/heads/comma/b"]
+             },
+             "graphql" => "all",
+             "user" => true
+           } = Answers.sandbox(sandbox_path(a))["github"]
+
+    assert {:ok, %{"github" => false}} = update_github(router, a, false)
+    due!(a)
+    assert Answers.sandbox(sandbox_path(a))["github"]["repos"] == %{"acme/other" => "write"}
+  end
+
+  test "a task in review cannot stop a shared carrier with an active attachment",
+       %{reservation: r} do
+    Station.distinct_sessions()
+
+    a =
+      shared_member!(%{
+        r
+        | conversation_id: SalixStore.Ids.new_conversation_id(),
+          repo: nil,
+          start: Map.delete(r.start, "repo")
+      })
+
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    Answers.put_workspace(workspace_path(a), %{"comma_epoch" => 2})
+    assert :ok = CodingSandboxes.reserve(a)
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+    connect!(a)
+    due!(a)
+    path = sandbox_path(a)
+    sandboxes = "/api/workspaces/comma:#{a.group_id}/sandboxes"
+    assert_received {:l4es, "POST", ^sandboxes, _, %{"name" => _}}
+    refute_received {:l4es, "POST", ^sandboxes, _, %{"name" => _}}
+
+    Task.set_status(a.conversation_id, "ready_for_review")
+    Station.status(a.conversation_id, %{"state" => "idle", "pending" => 0, "for_ms" => 180_000})
+    Station.status(b.conversation_id, %{"state" => "idle", "pending" => 0, "for_ms" => 180_000})
+
+    for task <- [a, b],
+        do: CodingSandboxes.task_status(task.group_id, task.conversation_id, "ready_for_review")
+
+    due!(a)
+    assert workload(a).spec["attachment_status"] == "idle"
+    assert workload(b).spec["attachment_status"] == "active"
+    refute_received {:l4es, "STOP", _, _, _}
+
+    Station.status(b.conversation_id, %{"state" => "idle", "pending" => 0, "for_ms" => 7_200_000})
+    CodingSandboxes.task_status(b.group_id, b.conversation_id, "ready_for_review")
+    Answers.push("STOP", 503, %{"error" => "retry"})
+    assert %{"state" => "stopped", "leftover" => [%{"epoch" => 2}]} = due!(b).spec
+    assert_received {:l4es, "STOP", stop_path, _, _}
+    assert stop_path == path <> "/stop"
+    assert_received {:l4es_epoch, "STOP", ^stop_path, ["2"]}
+    assert due!(b).spec["leftover"] == []
+    assert_received {:l4es_epoch, "STOP", ^stop_path, ["2"]}
+  end
+
+  test "a lost shared carrier informs each active Task once",
+       %{reservation: r} do
+    Station.distinct_sessions()
+
+    a =
+      shared_member!(%{
+        r
+        | conversation_id: SalixStore.Ids.new_conversation_id(),
+          repo: nil,
+          start: Map.delete(r.start, "repo")
+      })
+
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert :ok = CodingSandboxes.reserve(a)
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+    connect!(a)
+    due!(a)
+
+    path = sandbox_path(a)
+    Answers.push({"GET", path}, 200, %{"state" => "lost"})
+    assert due!(a).spec["state"] == "lost"
+    due!(a)
+    due!(b)
+
+    notices =
+      Enum.filter(Task.messages(), &String.contains?(&1["content"], "stopped unexpectedly"))
+
+    assert length(notices) == 2
+    assert Enum.uniq_by(notices, & &1["client_request_id"]) == notices
+    assert workload(a).spec["state"] == "lost"
+    assert workload(b).spec["state"] == "lost"
+  end
+
+  test "giving a Task with nothing new does not wake a lost shared carrier before its notice",
+       %{reservation: r} do
+    Station.distinct_sessions()
+
+    a =
+      shared_member!(%{
+        r
+        | conversation_id: SalixStore.Ids.new_conversation_id(),
+          repo: nil,
+          start: Map.delete(r.start, "repo")
+      })
+
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert :ok = CodingSandboxes.reserve(a)
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+    connect!(a)
+    due!(a)
+    settle()
+
+    path = sandbox_path(a)
+    Answers.push({"GET", path}, 200, %{"state" => "lost"})
+    assert due!(a).spec["state"] == "lost"
+
+    :ok = StationTasks.give(a.group_id, a.conversation_id, a.device_id)
+    settle()
+
+    due!(a)
+    due!(b)
+
+    notices =
+      Enum.filter(Task.messages(), &String.contains?(&1["content"], "stopped unexpectedly"))
+
+    assert length(notices) == 2
+    assert workload(a).generation == 1
+    assert workload(a).spec["state"] == "lost"
+    assert workload(b).spec["state"] == "lost"
+  end
+
+  test "a Salix start wakes no stopped shared sandbox whose station had all of the Task",
+       %{reservation: r} do
+    a = plain_shared!(r)
+    id = a.conversation_id
+    sandboxes = "/api/workspaces/comma:#{a.group_id}/sandboxes"
+
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    run_id = workload(a).spec["connector_run_id"]
+    due!(a)
+    settle()
+    assert_received {:l4es, "POST", ^sandboxes, _, _}
+
+    reply!(a, "Make the API faster")
+    :ok = StationTasks.appended(a.group_id, id)
+    settle()
+    assert_received {:asked, "task.put", %{"through" => 1}}
+
+    view = %{tenant_id: a.tenant_id, group_id: a.group_id, device_id: a.device_id}
+
+    assert {:ok, %{"seq" => 2}} =
+             StationTasks.post(view, %{
+               "task" => id,
+               "session" => "ember:" <> id,
+               "text" => "Made the API faster.",
+               "key" => "k1",
+               "declared" => "all_done"
+             })
+
+    :ok = StationTasks.appended(a.group_id, id)
+    settle()
+    assert_received {:asked, "task.put", %{"through" => 2}}
+
+    Task.set_status(id, "ready_for_review")
+    Station.status(id, %{"state" => "idle", "pending" => 0, "for_ms" => 180_000})
+    SystemsClock.advance(180_000)
+    CodingSandboxes.task_status(a.group_id, id, "ready_for_review")
+    assert due!(a).spec["state"] == "stopped"
+    {:ok, _device} = Registry.mark_disconnected(run_id)
+
+    forget_other_groups_sessions!(a.group_id)
+    :ok = StationTasks.give_all()
+    settle()
+    due!(a)
+    assert workload(a).generation == 1
+    assert workload(a).spec["state"] == "stopped"
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+
+    Task.set_status(id, "active")
+    reply!(a, "Now the docs")
+    :ok = StationTasks.give_all()
+    settle()
+    due!(a)
+    assert workload(a).generation == 2
+  end
+
+  # `StationTasks.give_all/0` gives every station Session in the database.
+  # Tests do not empty the database between them, so it would also start a
+  # giver for each Session that earlier tests left. With enough of them they
+  # use up the shared sandbox connection and this test's giver fails to check
+  # it out. Only this test's Group is kept.
+  defp forget_other_groups_sessions!(group) do
+    SalixStore.Repo.query!("DELETE FROM station_task_sessions WHERE group_id <> $1", [group])
+  end
+
+  defp plain_shared!(r) do
+    Station.distinct_sessions()
+
+    shared_member!(%{
+      r
+      | conversation_id: SalixStore.Ids.new_conversation_id(),
+        repo: nil,
+        start: Map.delete(r.start, "repo")
+    })
+  end
+
+  test "an idle member sandbox wakes with its existing volume", %{reservation: r} do
+    a = plain_shared!(r)
+    id = a.conversation_id
+    volumes = "/api/workspaces/comma:#{a.group_id}/volumes"
+    sandboxes = "/api/workspaces/comma:#{a.group_id}/sandboxes"
+    Answers.put_workspace(workspace_path(a), %{"comma_epoch" => 7})
+
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    assert_received {:l4es, "POST", ^volumes, _, %{"name" => volume}}
+    assert_received {:l4es, "POST", ^sandboxes, _, %{"name" => name, "volume" => ^volume}}
+    assert_received {:l4es_epoch, "POST", ^volumes, ["7"]}
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["7"]}
+    volume_path = volumes <> "/" <> volume
+    connect!(a)
+    due!(a)
+
+    Station.status(id, %{"state" => "idle", "pending" => 0, "for_ms" => 7_200_000})
+    CodingSandboxes.task_status(a.group_id, id, "ready_for_review")
+    assert due!(a).spec["state"] == "stopped"
+
+    reply!(a)
+    assert :ok = CodingSandboxes.wake(a.group_id, a.device_id, id)
+    assert due!(a).generation == 2
+    due!(a)
+    assert_received {:l4es, "POST", ^volumes, _, %{"name" => ^volume}}
+    assert_received {:l4es, "GET", ^volume_path, _, nil}
+    assert_received {:l4es, "POST", ^sandboxes, _, %{"name" => ^name, "volume" => ^volume}}
+    assert_received {:l4es_epoch, "POST", ^volumes, ["7"]}
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["7"]}
+    refute_received {:l4es, "DELETE", _, _, _}
+    connect!(a)
+    assert due!(a).spec["state"] == "ready"
+  end
+
+  test "a volume conflict requires a matching live volume and respects workspace fences",
+       %{reservation: r} do
+    name = "persist-test"
+    volumes = "/api/workspaces/comma:#{r.group_id}/volumes"
+    volume_path = volumes <> "/" <> name
+    opts = [mount_path: "/persist", size_limit_gib: 20]
+    conflict = "A volume named #{name} already exists."
+
+    Answers.push({"POST", volumes}, 409, %{"error" => conflict})
+
+    assert {:error, {:refused, 409, ^conflict}} =
+             SalixWeb.L4ES.ensure_volume(r.group_id, name, opts)
+
+    assert_received {:l4es, "GET", ^volume_path, _, nil}
+
+    assert {:ok, _} =
+             SalixWeb.L4ES.ensure_volume(r.group_id, name, Keyword.put(opts, :size_limit_gib, 10))
+
+    assert {:error, {:refused, 409, ^conflict}} =
+             SalixWeb.L4ES.ensure_volume(r.group_id, name, opts)
+
+    assert_received {:l4es, "GET", ^volume_path, _, nil}
+
+    Answers.push({"GET", volume_path}, 200, %{
+      "mount_path" => "/persist",
+      "size_limit_gib" => 20,
+      "state" => "deleting"
+    })
+
+    assert {:error, {:refused, 409, ^conflict}} =
+             SalixWeb.L4ES.ensure_volume(r.group_id, name, opts)
+
+    assert_received {:l4es, "GET", ^volume_path, _, nil}
+
+    Answers.push({"POST", volumes}, 409, %{
+      "code" => "workspace_epoch_mismatch",
+      "comma_epoch" => 8
+    })
+
+    assert {:error, {:workspace_epoch_mismatch, 8}} =
+             SalixWeb.L4ES.ensure_volume(r.group_id, name, opts)
+
+    refute_received {:l4es, "GET", ^volume_path, _, nil}
+  end
+
+  test "volume creation honors suspension and retirement without creating a sandbox",
+       %{reservation: r} do
+    a = plain_shared!(r)
+    workspace = workspace_path(a)
+    volumes = workspace <> "/volumes"
+    sandboxes = workspace <> "/sandboxes"
+    tenant = a.tenant_id
+    group = a.group_id
+
+    SystemsRuntime.put_env(:salix_web, :sandbox_admission, __MODULE__.ResumeFenced)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :sandbox_admission) end)
+    assert {:ok, 0} = SalixWeb.L4ES.workspace_epoch(group)
+    Answers.put_workspace(workspace, %{"comma_state" => "suspended", "comma_epoch" => 1})
+    assert :ok = CodingSandboxes.reserve(a)
+
+    assert due!(a).spec["reason"] =~ "workspace_suspended"
+    assert_received {:l4es_epoch, "POST", ^volumes, ["0"]}
+    assert_received {:resume_fenced, ^tenant, ^group}
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+
+    Answers.put_workspace(workspace, %{"comma_state" => "retired", "comma_epoch" => 2})
+    assert due!(a).spec["reason"] =~ "workspace_retired"
+    assert_received {:l4es_epoch, "POST", ^volumes, ["2"]}
+    refute_received {:resume_fenced, ^tenant, ^group}
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+    refute_received {:l4es, "DELETE", _, _, _}
+  end
+
+  test "a stale volume write fences a decided run and retries at the current epoch",
+       %{reservation: r} do
+    a = plain_shared!(r)
+    workspace = workspace_path(a)
+    volumes = workspace <> "/volumes"
+    sandboxes = workspace <> "/sandboxes"
+    Answers.put_workspace(workspace, %{"comma_epoch" => 7})
+    Answers.push({"POST", sandboxes}, 503, %{"error" => "temporarily unavailable"})
+    assert :ok = CodingSandboxes.reserve(a)
+    stale = due!(a)
+    assert stale.spec["l4es_epoch"] == 7
+    assert stale.spec["created"] == false
+    assert_received {:l4es_epoch, "POST", ^volumes, ["7"]}
+    assert_received {:l4es, "POST", ^sandboxes, _, %{"name" => name, "volume" => volume}}
+    {:ok, credential} = WorkloadCredential.issue_connect(stale.id, stale.generation)
+
+    Answers.put_workspace(workspace, %{"comma_epoch" => 8})
+    assert due!(a).generation == stale.generation + 1
+    assert_received {:l4es_epoch, "POST", ^volumes, ["7"]}
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+    assert {:error, :invalid_workload_credential} = WorkloadCredential.verify_connect(credential)
+
+    assert due!(a).spec["created"] == true
+    assert_received {:l4es_epoch, "POST", ^volumes, ["8"]}
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["8"]}
+    assert_received {:l4es, "POST", ^sandboxes, _, %{"name" => ^name, "volume" => ^volume}}
+  end
+
+  test "a member sandbox keeps its name when another sandbox holds its volume",
+       %{reservation: r} do
+    a = plain_shared!(r)
+    sandboxes = "/api/workspaces/comma:#{a.group_id}/sandboxes"
+    error = "The sandbox's persistent volume is attached to active sandbox old-holder."
+    Answers.push({"POST", sandboxes}, 409, %{"error" => error})
+
+    assert :ok = CodingSandboxes.reserve(a)
+    first = due!(a)
+    assert first.spec["state"] == "starting"
+    assert first.spec["reason"] == error
+    assert_received {:l4es, "POST", ^sandboxes, _, %{"name" => name, "volume" => volume}}
+    assert first.spec["disk"] == name
+
+    assert due!(a).spec["created"] == true
+    assert_received {:l4es, "POST", ^sandboxes, _, %{"name" => ^name, "volume" => ^volume}}
+    refute_received {:l4es, "DELETE", _, _, _}
+  end
+
+  test "members get a volume and bypass returns to the same volume and sandbox", %{reservation: r} do
+    a = plain_shared!(r)
+    volume_path = "/api/workspaces/comma:#{a.group_id}/volumes"
+    sandbox_path = "/api/workspaces/comma:#{a.group_id}/sandboxes"
+
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    assert_received {:l4es, "POST", ^volume_path, [_], volume_request}
+    volume = volume_request["name"]
+    assert volume =~ ~r/^[a-z][a-z0-9-]{0,30}$/
+    assert volume_request["mount_path"] == "/persist"
+    assert volume_request["size_limit_gib"] == 20
+
+    assert_received {:l4es, "POST", ^sandbox_path, [_], mounted}
+    main = mounted["name"]
+    assert mounted["volume"] == volume
+    assert mounted["semi_persistent"] == true
+    assert mounted["env"]["COMMA_PERSIST_DIR"] == "/persist"
+    connect!(a)
+    due!(a)
+
+    settings = SystemsRuntime.fetch_env!(:salix_web, :l4es)
+    SystemsRuntime.put_env(:salix_web, :l4es, Keyword.put(settings, :persist_bypass, true))
+    lose_and_wake_shared!(a)
+    due!(a)
+
+    assert_received {:l4es, "POST", ^sandbox_path, [_], bypass}
+    assert bypass["name"] != main
+    refute Map.has_key?(bypass, "volume")
+    refute Map.has_key?(bypass["env"], "COMMA_PERSIST_DIR")
+    refute_received {:l4es, "POST", ^volume_path, _, _}
+    connect!(a)
+    due!(a)
+
+    SystemsRuntime.put_env(:salix_web, :l4es, settings)
+    lose_and_wake_shared!(a)
+    due!(a)
+
+    existing_volume = volume_path <> "/" <> volume
+    assert_received {:l4es, "POST", ^volume_path, [_], %{"name" => ^volume}}
+    assert_received {:l4es, "GET", ^existing_volume, [_], nil}
+    assert_received {:l4es, "POST", ^sandbox_path, [_], %{"name" => ^main, "volume" => ^volume}}
+    refute_received {:l4es, "DELETE", _, _, _}
+  end
+
+  defp lose_and_wake_shared!(r) do
+    Answers.push({"GET", sandbox_path(r)}, 200, %{"state" => "lost"})
+    assert due!(r).spec["state"] == "lost"
+    due!(r)
+    reply!(r)
+    CodingSandboxes.wake(r.group_id, r.device_id, r.conversation_id)
+    assert due!(r).spec["state"] == "starting"
+  end
+
+  test "a parked checkout still holds the branch when its Task finishes on bypass",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    id = plain.conversation_id
+    a = shared_repo(plain, id, "api", "feature/parked-active")
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+    assert_received {:asked, "task.invite", %{"task" => ^id}}
+    original = workload(a).spec["disk"]
+
+    settings = SystemsRuntime.fetch_env!(:salix_web, :l4es)
+    SystemsRuntime.put_env(:salix_web, :l4es, Keyword.put(settings, :persist_bypass, true))
+    assert :ok = SalixStore.StationTaskSessions.leave(a.group_id, id, a.device_id)
+    lose_and_wake_shared!(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+    assert_received {:asked, "task.invite", %{"task" => ^id}}
+    assert workload(a).spec["disk"] != original
+    assert get_in(workload(a).spec, ["persist_standby_disk", "disk"]) == original
+
+    Station.leave_answer({:ok, %{"worktree_released" => true}})
+    Task.set_status(id, "completed")
+    CodingSandboxes.task_status(a.group_id, id, "completed")
+    assert %{spec: %{"attachment_status" => "ended"}} = due!(a)
+    SystemsRuntime.put_env(:salix_web, :l4es, settings)
+    next = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert {:ok, reserved} = CodingSandboxes.reserve(Map.put(next, :return_device, true))
+    assert reserved == Store.device_id(next.conversation_id)
+    assert workload(next).kind == "coding_sandbox"
+
+    other = shared_repo(a, SalixStore.Ids.new_conversation_id(), "api", "feature/other")
+    assert {:ok, shared} = CodingSandboxes.reserve(Map.put(other, :return_device, true))
+    assert shared == a.device_id
+    assert due!(other).spec["state"] == "starting"
+    assert due!(other).spec["disk"] == original
+  end
+
+  test "a branch held on the parked persistent disk cannot attach before switching back",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(plain)
+    due!(plain)
+    connect!(plain)
+    due!(plain)
+
+    id = SalixStore.Ids.new_conversation_id()
+    a = shared_repo(plain, id, "api", "feature/parked")
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    assert_received {:asked, "task.invite", %{"task" => ^id}}
+    volume_disk = workload(a).spec["disk"]
+
+    Station.leave_answer({:ok, %{"worktree_released" => false}})
+    Task.set_status(id, "completed")
+    CodingSandboxes.task_status(a.group_id, id, "completed")
+    assert %{spec: %{"attachment_status" => "ended", "worktree_released" => false}} = due!(a)
+
+    # Older attachments record their outstanding checkout as a scalar.
+    assert {:ok, _} =
+             Store.update(Store.task_ref(workload(a)), fn task ->
+               {:ok, Map.delete(task.spec, "worktree_sandboxes")}
+             end)
+
+    settings = SystemsRuntime.fetch_env!(:salix_web, :l4es)
+    SystemsRuntime.put_env(:salix_web, :l4es, Keyword.put(settings, :persist_bypass, true))
+    lose_and_wake_shared!(plain)
+    assert due!(plain).spec["disk"] != volume_disk
+    connect!(plain)
+    due!(plain)
+
+    SystemsRuntime.put_env(:salix_web, :l4es, settings)
+    lose_and_wake_shared!(plain)
+
+    next = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert {:ok, reserved} = CodingSandboxes.reserve(Map.put(next, :return_device, true))
+    assert reserved == Store.device_id(next.conversation_id)
+    assert workload(next).kind == "coding_sandbox"
+
+    other = shared_repo(plain, SalixStore.Ids.new_conversation_id(), "api", "feature/other")
+    assert {:ok, shared} = CodingSandboxes.reserve(Map.put(other, :return_device, true))
+    assert shared == plain.device_id
+    assert due!(plain).spec["disk"] == volume_disk
+  end
+
+  test "a shared Task is reinvited and told once when its local disk is reset", %{reservation: r} do
+    a = plain_shared!(r)
+    id = a.conversation_id
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+    assert_received {:asked, "task.invite", %{"task" => ^id}}
+    assert workload(a).spec["invited"] == true
+
+    assert :ok = SalixStore.StationTaskSessions.leave(a.group_id, id, a.device_id)
+    lose_and_wake_shared!(a)
+    assert workload(a).generation == 2
+
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    new_id = b.conversation_id
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+    connect!(a)
+
+    reset = %{
+      "state" => "running",
+      "volume_id" => "volume-id",
+      "data_status" => "retained",
+      "data_reused" => false,
+      "data_reset" => true,
+      "github_pending" => false
+    }
+
+    Answers.push({"GET", sandbox_path(a)}, 503, %{"error" => "temporarily unavailable"})
+    due!(a)
+    assert_received {:asked, "task.invite", %{"task" => ^id}}
+    assert_received {:asked, "task.invite", %{"task" => ^new_id}}
+    assert {:ok, [_]} = SalixStore.StationTaskSessions.of_task(a.group_id, id)
+    assert cold_disk_notices() == []
+
+    Store.mark_tasks_due(workload(a))
+    Answers.push({"GET", sandbox_path(a)}, 200, reset)
+    due!(a)
+    assert workload(a).spec["cold_disk_generation"] == 2
+    assert is_nil(workload(b).spec["cold_disk_generation"])
+
+    Store.mark_tasks_due(workload(a))
+    Answers.push({"GET", sandbox_path(a)}, 200, reset)
+    due!(a)
+    assert [notice] = cold_disk_notices()
+    assert notice["content"] =~ "restored /persist volume"
+    assert notice["content"] =~ "background processes"
+    assert notice["content"] =~ "$HOME"
+
+    lose_and_wake_shared!(a)
+    due!(a)
+    connect!(a)
+
+    retained = %{reset | "data_reused" => true, "data_reset" => false}
+    Answers.push({"GET", sandbox_path(a)}, 200, retained)
+    due!(a)
+    assert cold_disk_notices() == [notice]
+  end
+
+  test "a carried Task gets the cold-disk notice when it becomes active after reinvite",
+       %{reservation: r} do
+    a = plain_shared!(r)
+    id = a.conversation_id
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+    assert_received {:asked, "task.invite", %{"task" => ^id}}
+
+    assert :ok = SalixStore.StationTaskSessions.leave(a.group_id, id, a.device_id)
+    lose_and_wake_shared!(a)
+    due!(a)
+    connect!(a)
+    Task.set_status(id, "ready_for_review")
+    path = sandbox_path(a)
+
+    reset = %{
+      "state" => "running",
+      "volume_id" => "volume-id",
+      "data_reused" => false,
+      "github_pending" => false
+    }
+
+    Answers.push({"GET", path}, 200, reset)
+    due!(a)
+    assert_received {:asked, "task.invite", %{"task" => ^id}}
+    assert workload(a).spec["invited_generation"] == 2
+    assert cold_disk_notices() == []
+
+    reply!(a)
+    Task.set_status(id, "active")
+    Store.mark_tasks_due(workload(a))
+    Answers.push({"GET", path}, 200, reset)
+    due!(a)
+    assert [_notice] = cold_disk_notices()
+    refute_received {:asked, "task.invite", %{"task" => ^id}}
+  end
+
+  defp cold_disk_notices do
+    Enum.filter(Task.messages(), &String.contains?(&1["content"], "fresh local disk"))
+  end
+
+  test "a stopped shared sandbox cannot wake after its member loses write access", %{
+    reservation: r
+  } do
+    a = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+
+    assert {:ok, _} =
+             Store.update(workload(a).id, fn w ->
+               {:ok, Map.merge(w.spec, %{"state" => "stopped", "sandbox" => nil})}
+             end)
+
+    SystemsRuntime.put_env(:salix_web, :coding_test_owner_admitted, false)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :coding_test_owner_admitted) end)
+    sandboxes = "/api/workspaces/comma:#{a.group_id}/sandboxes"
+    volumes = "/api/workspaces/comma:#{a.group_id}/volumes"
+    assert_received {:l4es, "POST", ^sandboxes, _, %{"name" => _}}
+    assert_received {:l4es, "POST", ^volumes, _, %{"name" => _}}
+    reply!(a)
+    CodingSandboxes.wake(a.group_id, a.device_id, a.conversation_id)
+    due!(a)
+    due!(a)
+    assert workload(a).generation == 1
+    assert workload(a).spec["attachment_status"] == "failed"
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+    refute_received {:l4es, "POST", ^volumes, _, _}
+  end
+
+  test "a stopped shared sandbox retries a billing timeout but settles a refusal",
+       %{reservation: r} do
+    a = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+    # The previous run's asynchronous delivery must finish before we stop it.
+    settle()
+
+    assert {:ok, _} =
+             Store.update(workload(a).id, fn w ->
+               {:ok, Map.merge(w.spec, %{"state" => "stopped", "sandbox" => nil})}
+             end)
+
+    assert {:ok, _} =
+             Salix.Control.Groups.update(
+               a.group_id,
+               %{
+                 "billing_owner" => %{"billing_account_id" => "ba_sandbox", "surface" => "comma"}
+               },
+               a.tenant_id
+             )
+
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, BillingOutage)
+    reply!(a)
+    CodingSandboxes.wake(a.group_id, a.device_id, a.conversation_id)
+    assert due!(a).spec["attachment_status"] == "active"
+    group = a.group_id
+    assert_received {:billing_timeout, %{group_id: ^group}}
+    assert workload(a).generation == 1
+    assert {:ok, until, _} = DateTime.from_iso8601(workload(a).spec["next_check_at"])
+    assert DateTime.compare(until, SystemsClock.utc_now()) == :gt
+
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+
+    SystemsClock.advance(DateTime.diff(until, SystemsClock.utc_now(), :millisecond))
+    CodingSandboxes.check_due()
+    assert workload(a).spec["attachment_status"] == "failed"
+    assert workload(a).generation == 1
+    assert Enum.any?(Task.messages(), &String.contains?(&1["content"], "Not enough credits"))
+  end
+
+  test "a new reservation survives a publication gap on an older ready sandbox", %{reservation: r} do
+    a = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+
+    ten_minutes_ago =
+      SystemsClock.utc_now() |> DateTime.add(-600, :second) |> DateTime.to_iso8601()
+
+    assert {:ok, _} =
+             Store.update(workload(a).id, &{:ok, Map.put(&1.spec, "state_at", ten_minutes_ago)})
+
+    id = SalixStore.Ids.new_conversation_id()
+    b = %{a | conversation_id: id}
+    Task.set_status(id, {:error, :not_found})
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(b)
+    assert workload(b).spec["attachment_status"] == "active"
+    refute_received {:asked, "task.invite", %{"task" => ^id}}
+
+    Task.set_status(id, "active")
+    CodingSandboxes.appended(b.group_id, id)
+    assert due!(b).generation == 1
+    assert_received {:asked, "task.invite", %{"task" => ^id}}
+  end
+
+  test "more than four Tasks hot attach and a failed notice cannot block healthy work", %{
+    reservation: r
+  } do
+    a = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+
+    tasks =
+      for _ <- 1..6 do
+        task = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+        assert :ok = CodingSandboxes.reserve(task)
+        task
+      end
+
+    due!(a)
+
+    for task <- tasks do
+      id = task.conversation_id
+      assert_received {:asked, "task.invite", %{"task" => ^id}}
+      assert workload(task).generation == 1
+    end
+
+    {unreadable, [healthy]} = Enum.split(tasks, 5)
+
+    for task <- [a | unreadable],
+        do: Task.set_status(task.conversation_id, {:error, :unavailable})
+
+    Answers.push({"GET", sandbox_path(a)}, 200, %{"state" => "lost"})
+    assert due!(a).spec["state"] == "lost"
+    due!(a)
+    assert [%{"content" => text}] = Task.messages()
+    assert text =~ "stopped unexpectedly"
+
+    reply!(healthy)
+    CodingSandboxes.wake(healthy.group_id, healthy.device_id, healthy.conversation_id)
+    assert due!(healthy).generation == 2
+  end
+
+  test "a second Task on the same repository branch uses a separate sandbox", %{reservation: r} do
+    a = shared_member!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    id = SalixStore.Ids.new_conversation_id()
+    repo = Map.put(a.repo, "owner", "ACME")
+    b = %{a | conversation_id: id, repo: repo}
+    isolated = Store.device_id(id)
+
+    assert Store.task_device(b.tenant_id, b.group_id, id, b.member_user_id, repo) == isolated
+    assert {:ok, ^isolated} = CodingSandboxes.reserve(Map.put(b, :return_device, true))
+    refute Store.shared?(workload(b))
+    assert workload(a).id != workload(b).id
+  end
+
+  test "only the active writable member with a default account qualifies for shared placement",
+       %{reservation: r} do
+    shared = shared_member!(r)
+    group = %{"tenant_id" => r.tenant_id, "group_id" => r.group_id, "purpose" => "workspace"}
+    member = Store.member(group, "usr_member", nil)
+
+    assert member == "usr_member"
+    assert Store.member(group, "usr_viewer", nil) == nil
+    assert Store.member(group, nil, nil) == nil
+    assert Store.member(Map.put(group, "purpose", "collaboration"), member, nil) == nil
+    assert Store.member(group, member, "account_pin") == nil
+
+    assert :ok = CodingSandboxes.reserve(r)
+    legacy = workload(r)
+    assert Store.task_device(r.tenant_id, r.group_id, r.conversation_id, member) == r.device_id
+    assert :ok = CodingSandboxes.reserve(%{shared | device_id: r.device_id})
+    assert workload(r).id == legacy.id
+    refute Store.shared?(workload(r))
   end
 
   test "a Router-created coding Task with no branch grants write access to its generated branch",
@@ -1670,6 +3212,10 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert body["name"] == name
     assert body["keep"] == true
     assert body["semi_persistent"] == true
+    refute Map.has_key?(body, "volume")
+    refute Map.has_key?(body["env"], "COMMA_PERSIST_DIR")
+    volume_path = "/api/workspaces/comma:#{group}/volumes"
+    refute_received {:l4es, "POST", ^volume_path, _, _}
     assert body["image"] == "comma-coding"
     # The token goes to L4ES's proxy, not into the sandbox: the Task's
     # repository, pushes to its branch only.
@@ -1810,6 +3356,45 @@ defmodule SalixWeb.CodingSandboxesTest do
     refute_received {:l4es, "POST", ^images, _, _}
   end
 
+  test "an image refused for a stale remembered epoch before the generation decided one is asked again",
+       %{reservation: r} do
+    manifest =
+      "https://cue-release.test/coding-sandbox/inputs/#{SystemsRuntime.Proc.unique_integer([:positive])}.json"
+
+    config = SystemsRuntime.get_env(:salix_web, :l4es)
+    SystemsRuntime.put_env(:salix_web, :l4es, Keyword.put(config, :image_manifest, manifest))
+    sha = String.duplicate("34", 32)
+    images = workspace_path(r) <> "/images"
+    sandboxes = workspace_path(r) <> "/sandboxes"
+
+    Answers.push({"GET", URI.parse(manifest).path}, 200, %{
+      "rootfs_sha256" => sha,
+      "verity" => %{
+        "root_hash" => String.duplicate("cd", 32),
+        "salt" => String.duplicate("ef", 32),
+        "data_blocks" => 6
+      }
+    })
+
+    for _ <- 1..2, do: Answers.push({"GET", images}, 200, %{"images" => []})
+    # Another node suspended and resumed the workspace; this one remembers epoch 0.
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 2})
+    SalixWeb.L4ESRecent.remember({:epoch, r.group_id, :current}, 0)
+    :ok = CodingSandboxes.reserve(r)
+    before = workload(r)
+
+    w = capture_log(fn -> due!(r) end) && workload(r)
+    assert_received {:l4es_epoch, "POST", ^images, ["0"]}
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+    assert w.generation == before.generation
+    assert w.spec["state"] == "starting"
+
+    w = due!(r)
+    assert_received {:l4es_epoch, "POST", ^images, ["2"]}
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["2"]}
+    assert w.spec["l4es_epoch"] == 2
+  end
+
   test "an image removed in L4ES since this node remembered it is added again, and the Task does not fail",
        %{reservation: r} do
     manifest =
@@ -1891,14 +3476,14 @@ defmodule SalixWeb.CodingSandboxesTest do
     # The same members, synced lately: nothing is asked again; others are synced.
     assert_received {:l4es, "GET", ^members, _, _}
     {:ok, same} = Members.members(nil, nil)
-    assert :ok = SalixWeb.L4ES.set_members(r.group_id, Enum.reverse(same))
+    assert :ok = SalixWeb.L4ES.set_members(r.group_id, Enum.reverse(same), epoch: 0)
     refute_received {:l4es, "GET", ^members, _, _}
 
     Answers.push({"GET", members}, 200, %{
       "members" => [%{"provider" => "comma", "subject" => "usr_kept"}]
     })
 
-    assert :ok = SalixWeb.L4ES.set_members(r.group_id, [%{subject: "usr_kept"}])
+    assert :ok = SalixWeb.L4ES.set_members(r.group_id, [%{subject: "usr_kept"}], epoch: 0)
     assert_received {:l4es, "GET", ^members, _, _}
 
     # Returning to a previous set must restore it, not reuse that set's old cache entry.
@@ -1906,7 +3491,7 @@ defmodule SalixWeb.CodingSandboxesTest do
       "members" => [%{"provider" => "comma", "subject" => "usr_kept"}]
     })
 
-    assert :ok = SalixWeb.L4ES.set_members(r.group_id, same)
+    assert :ok = SalixWeb.L4ES.set_members(r.group_id, same, epoch: 0)
     assert_received {:l4es, "GET", ^members, _, _}
     assert_received {:l4es, "POST", ^members, _, %{"subject" => "usr_new"}}
   end
@@ -1922,6 +3507,831 @@ defmodule SalixWeb.CodingSandboxesTest do
     w = due!(r)
     assert_received {:l4es, "POST", "/api/workspaces/comma:" <> _, _, %{"name" => _}}
     assert w.spec["created"] == true
+  end
+
+  defp workspace_path(r), do: "/api/workspaces/comma:#{r.group_id}"
+  defp lifecycle_path(r), do: workspace_path(r) <> "/lifecycle"
+
+  test "Workspace suspension fences the member's run and new work resumes its disk", %{
+    reservation: r
+  } do
+    a = plain_shared!(r)
+    b = shared_repo(a, SalixStore.Ids.new_conversation_id(), "api", "comma/after-resume")
+    assert :ok = CodingSandboxes.reserve(a)
+    starting = due!(a)
+    name = starting.spec["disk"]
+    path = sandbox_path(a)
+    connect!(a)
+    assert :ok = CodingSandboxes.reserve(b)
+    assert due!(b).spec["state"] == "ready"
+    assert workload(b).id == starting.id
+
+    assert_received {:l4es, "POST", _, _,
+                     %{"name" => ^name, "secrets" => %{"SALIX_WORKLOAD_CREDENTIAL" => credential}}}
+
+    assert :ok = CodingSandboxes.suspend_group(a.tenant_id, a.group_id)
+    assert %{"state" => "stopped"} = Answers.sandbox(path)
+    stopped = workload(a)
+    assert stopped.generation == starting.generation + 1
+    assert %{"state" => "stopped", "disk" => ^name} = stopped.spec
+    assert workload(b).generation == stopped.generation
+    assert {:error, :invalid_workload_credential} = WorkloadCredential.verify_connect(credential)
+
+    assert :ok = CodingSandboxes.resume_group(a.tenant_id, a.group_id)
+    assert due!(a).spec["state"] == "stopped"
+    sandboxes = workspace_path(a) <> "/sandboxes"
+    refute_received {:l4es_epoch, "POST", ^sandboxes, ["2"]}
+
+    reply!(a)
+    assert :ok = CodingSandboxes.wake(a.group_id, a.device_id, a.conversation_id)
+    assert due!(a).generation == stopped.generation + 1
+    assert %{"disk" => ^name, "l4es_epoch" => 2} = due!(a).spec
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["2"]}
+    connect!(a)
+    due!(a)
+    assert_received {:l4es_epoch, "PUT", _, ["2"]}
+    assert_received {:l4es_epoch, "PATCH", ^path, ["2"]}
+  end
+
+  test "Workspace retirement fences a shared run and refuses another attachment", %{
+    reservation: r
+  } do
+    a = plain_shared!(r)
+    b = shared_repo(a, SalixStore.Ids.new_conversation_id(), "api", "comma/b")
+    assert :ok = CodingSandboxes.reserve(a)
+    assert :ok = CodingSandboxes.reserve(b)
+    starting = due!(a)
+
+    Answers.push({"POST", lifecycle_path(a)}, 200, %{
+      "state" => "retiring",
+      "settled" => false,
+      "pending_sandboxes" => 1
+    })
+
+    assert {:error, {:sandbox_unavailable, {:not_settled, 1}}} =
+             CodingSandboxes.retire_group(a.tenant_id, a.group_id)
+
+    retiring = workload(a)
+    assert %{"retiring" => true, "state" => "ended"} = retiring.spec
+    assert retiring.generation == starting.generation + 1
+    assert %{"retiring" => true} = workload(b).spec
+
+    new_task = shared_repo(a, SalixStore.Ids.new_conversation_id(), "api", "comma/c")
+    assert {:error, :retired} = CodingSandboxes.reserve(new_task)
+    assert :ok = CodingSandboxes.retire_group(a.tenant_id, a.group_id)
+    assert %{"retired" => true, "disk" => nil} = workload(a).spec
+    assert %{"retired" => true} = workload(b).spec
+    assert {:error, :retired} = CodingSandboxes.reserve(new_task)
+    assert {:error, :retired} = Store.advance(starting.id)
+
+    reply!(b)
+    assert :ok = CodingSandboxes.wake(b.group_id, b.device_id, b.conversation_id)
+    assert due!(b).generation == retiring.generation
+    sandboxes = workspace_path(a) <> "/sandboxes"
+    assert_received {:l4es, "POST", ^sandboxes, _, _}
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+  end
+
+  test "an unanswered shared create at an older Workspace epoch fences its run and keeps attachments",
+       %{reservation: r} do
+    a = plain_shared!(r)
+    b = shared_repo(a, SalixStore.Ids.new_conversation_id(), "api", "comma/b")
+    assert :ok = CodingSandboxes.reserve(a)
+    assert :ok = CodingSandboxes.reserve(b)
+    before = due!(a)
+    name = before.spec["disk"]
+    assert {:ok, credential} = WorkloadCredential.issue_connect(before.id, before.generation)
+    assert {:ok, _} = WorkloadCredential.verify_connect(credential)
+
+    assert {:ok, _} = Store.update(before.id, &{:ok, Map.put(&1.spec, "created", false)})
+    Answers.put_workspace(workspace_path(a), %{"comma_epoch" => 2})
+
+    capture_log(fn -> due!(a) end)
+    next = workload(a)
+    assert %{"state" => "starting", "disk" => ^name, "l4es_epoch" => nil} = next.spec
+    assert next.generation == before.generation + 1
+    assert next.allocation_id != before.allocation_id
+    assert {:error, :invalid_workload_credential} = WorkloadCredential.verify_connect(credential)
+    assert workload(b).id == before.id
+    assert workload(b).generation == next.generation
+
+    assert %{"disk" => ^name, "l4es_epoch" => 2} = due!(a).spec
+    sandboxes = workspace_path(a) <> "/sandboxes"
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["2"]}
+  end
+
+  test "a suspension has L4ES fence the workspace, then fences the run and its credential",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    started = due!(r)
+    connect!(r)
+
+    assert_received {:l4es, "POST", "/api/workspaces/comma:" <> _, _,
+                     %{"name" => name, "secrets" => %{"SALIX_WORKLOAD_CREDENTIAL" => credential}}}
+
+    lifecycle = lifecycle_path(r)
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+    assert_received {:l4es, "POST", ^lifecycle, _, %{"action" => "suspend"}}
+    assert Answers.workspace(workspace_path(r))["comma_state"] == "suspended"
+    assert Answers.sandbox(workspace_path(r) <> "/sandboxes/" <> name)["state"] == "stopped"
+
+    w = workload(r)
+    assert w.spec["state"] == "stopped"
+    assert w.spec["disk"] == name
+    assert w.generation == started.generation + 1
+    assert {:error, :invalid_workload_credential} = WorkloadCredential.verify_connect(credential)
+
+    # Run again by its job: L4ES answers it settled, and the run is not fenced again.
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+    assert workload(r).generation == w.generation
+  end
+
+  test "a suspension L4ES has not settled is run again", %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+
+    Answers.push({"POST", lifecycle_path(r)}, 200, %{
+      "state" => "suspended",
+      "settled" => false,
+      "pending_sandboxes" => 1
+    })
+
+    assert {:error, {:sandbox_unavailable, {:not_settled, 1}}} =
+             CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+  end
+
+  test "a suspension fences the credential of a sandbox that already stopped, and keeps its state",
+       %{reservation: r} do
+    ended = ended!(r)
+    {:ok, credential} = WorkloadCredential.issue_connect(ended.id, ended.generation)
+    assert {:ok, _} = WorkloadCredential.verify_connect(credential)
+
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+    w = workload(r)
+    assert w.spec["state"] == "ended"
+    assert w.generation == ended.generation + 1
+    assert {:error, :invalid_workload_credential} = WorkloadCredential.verify_connect(credential)
+  end
+
+  test "a create that read the epoch before L4ES fenced the workspace is refused, and deletes nothing",
+       %{reservation: r} do
+    SystemsRuntime.put_env(:salix_web, :coding_members, Members)
+    :ok = CodingSandboxes.reserve(r)
+    # This node read epoch 0; another suspended the workspace in L4ES since.
+    assert {:ok, 0} = SalixWeb.L4ES.workspace_epoch(r.group_id)
+    Answers.put_workspace(workspace_path(r), %{"comma_state" => "suspended", "comma_epoch" => 1})
+
+    w = capture_log(fn -> due!(r) end) && workload(r)
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    members = workspace_path(r) <> "/members"
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["0"]}
+    refute_received {:l4es, "DELETE", _, _, _}
+    refute_received {:l4es, "POST", ^members, _, _}
+    assert w.spec["state"] == "starting"
+    assert w.spec["created"] == false
+    assert w.spec["reason"] =~ "workspace_suspended"
+
+    # Asked again at the epoch its run was decided at, and nothing resumes
+    # the workspace.
+    capture_log(fn -> due!(r) end)
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["0"]}
+    refute_received {:l4es, "POST", "/api/workspaces/" <> _, _, %{"action" => _}}
+  end
+
+  defmodule ResumeFenced do
+    @moduledoc "A Workspace admitted here, told when L4ES holds its workspace suspended."
+    def admitted?(_tenant, _group), do: true
+
+    def resume_fenced(tenant, group) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.get_env(:salix_web, :coding_test_pid),
+        {:resume_fenced, tenant, group}
+      )
+
+      :ok
+    end
+  end
+
+  test "a create L4ES refuses as suspended in a Workspace admitted here asks for its resumption",
+       %{reservation: r} do
+    SystemsRuntime.put_env(:salix_web, :sandbox_admission, ResumeFenced)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :sandbox_admission) end)
+    :ok = CodingSandboxes.reserve(r)
+    assert {:ok, 0} = SalixWeb.L4ES.workspace_epoch(r.group_id)
+    Answers.put_workspace(workspace_path(r), %{"comma_state" => "suspended", "comma_epoch" => 1})
+
+    w = capture_log(fn -> due!(r) end) && workload(r)
+    tenant = r.tenant_id
+    group = r.group_id
+    assert_received {:resume_fenced, ^tenant, ^group}
+    assert w.spec["state"] == "starting"
+    refute_received {:l4es, "DELETE", _, _, _}
+  end
+
+  test "a remake deletes only under the epoch it read", %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    w = due!(r)
+    sandbox = sandbox_path(r)
+
+    Answers.push("POST", 409, %{
+      "error" =>
+        "disk_gib is fixed for this sandbox; create a new sandbox to change its disk layout."
+    })
+
+    {:ok, _} = Store.update(w.id, fn w -> {:ok, Map.merge(w.spec, %{"created" => false})} end)
+
+    capture_log(fn -> due!(r) end)
+    assert_received {:l4es_epoch, "DELETE", ^sandbox, ["0"]}
+  end
+
+  test "a check of a generation a suspension fenced asks L4ES for no sandbox", %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    stale = workload(r)
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+    assert workload(r).spec["state"] == "stopped"
+
+    capture_log(fn -> CodingSandboxes.check(stale) end)
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+    assert workload(r).spec["sandbox"] == nil
+  end
+
+  defmodule Refused do
+    @moduledoc "A Workspace that may run no sandbox."
+    def admitted?(_tenant, _group), do: false
+  end
+
+  test "a Workspace suspended after its sandbox was placed gets none made", %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    SystemsRuntime.put_env(:salix_web, :sandbox_admission, Refused)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :sandbox_admission) end)
+
+    w = due!(r)
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+    assert w.spec["state"] == "failed"
+  end
+
+  test "with sandboxes off here, a suspension still fences the runs and answers that L4ES is owed",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    before = workload(r)
+    SystemsRuntime.put_env(:salix_web, :l4es, [])
+
+    assert {:error, {:sandbox_unavailable, :l4es_disabled}} =
+             CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+
+    assert workload(r).generation == before.generation + 1
+    refute_received {:l4es, _, _, _, _}
+  end
+
+  test "a retirement has L4ES retire the workspace, then retires each Workload, and no wake restarts one",
+       %{reservation: r} do
+    ended = ended!(r)
+
+    Answers.push({"POST", lifecycle_path(r)}, 200, %{
+      "state" => "retiring",
+      "settled" => false,
+      "pending_sandboxes" => 1
+    })
+
+    assert {:error, {:sandbox_unavailable, {:not_settled, 1}}} =
+             CodingSandboxes.retire_group(r.tenant_id, r.group_id)
+
+    w = workload(r)
+    assert w.spec["state"] == "ended"
+    assert w.spec["retiring"] == true
+    refute w.spec["retired"]
+    assert w.generation == ended.generation + 1
+
+    assert :ok = CodingSandboxes.retire_group(r.tenant_id, r.group_id)
+    lifecycle = lifecycle_path(r)
+    assert_received {:l4es, "POST", ^lifecycle, _, %{"action" => "retire"}}
+    w = workload(r)
+    assert w.spec["retired"] == true
+    refute Map.has_key?(w.spec, "retiring")
+    assert w.spec["disk"] == nil
+    assert w.generation == ended.generation + 1
+
+    # The Task taken up again, with a reply: no next run of a retired Workload.
+    Task.set_status("active")
+    reply!(r)
+    capture_log(fn -> :ok = CodingSandboxes.wake(r.group_id, r.device_id) end)
+    assert workload(r).generation == w.generation
+  end
+
+  test "a reactivated Workspace's L4ES workspace is resumed at its binding version",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id, binding_version: 2)
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id, binding_version: 3)
+    lifecycle = lifecycle_path(r)
+
+    assert_received {:l4es, "POST", ^lifecycle, _,
+                     %{"action" => "suspend", "binding_version" => 2}}
+
+    assert_received {:l4es, "POST", ^lifecycle, _,
+                     %{"action" => "resume", "binding_version" => 3}}
+
+    assert %{"comma_state" => "active", "comma_epoch" => 2} =
+             Answers.workspace(workspace_path(r))
+  end
+
+  test "a suspension older than a resumption L4ES applied is done, and fences no run",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id, binding_version: 4)
+    before = workload(r)
+
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id, binding_version: 3)
+    assert Answers.workspace(workspace_path(r))["comma_state"] == "active"
+    assert workload(r).generation == before.generation
+  end
+
+  test "a suspension has L4ES fence a workspace this node has no Workload of",
+       %{reservation: r} do
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+    lifecycle = lifecycle_path(r)
+    assert_received {:l4es, "POST", ^lifecycle, _, %{"action" => "suspend"}}
+    assert Answers.workspace(workspace_path(r))["comma_state"] == "suspended"
+  end
+
+  test "a suspension of a workspace L4ES is still retiring is not settled", %{reservation: r} do
+    Answers.put_workspace(workspace_path(r), %{"comma_state" => "retiring", "comma_epoch" => 1})
+
+    assert {:error, {:sandbox_unavailable, {:not_settled, 1}}} =
+             CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+  end
+
+  test "a create refused while its sandbox stops deletes no disk, even once it stopped",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    w = due!(r)
+    sandbox = sandbox_path(r)
+    {:ok, _} = Store.update(w.id, fn w -> {:ok, Map.merge(w.spec, %{"created" => false})} end)
+
+    Answers.push("POST", 409, %{
+      "error" => "The sandbox is still stopping; retry start after it has stopped."
+    })
+
+    # Stopped between the refusal and the read.
+    Answers.push({"GET", sandbox}, 200, %{"state" => "stopped"})
+
+    w = capture_log(fn -> due!(r) end) && workload(r)
+    refute_received {:l4es, "DELETE", _, _, _}
+    assert w.spec["disk"] == CodingSandboxes.sandbox_name("cnv_code", 1)
+    assert w.spec["reason"] =~ "still stopping"
+
+    # The next check starts it from its kept disk.
+    assert due!(r).spec["created"] == true
+    refute_received {:l4es, "DELETE", _, _, _}
+  end
+
+  test "a stop L4ES refuses for a fenced workspace leaves nothing to stop again",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    # Another node suspended the workspace in L4ES, which stopped the sandbox.
+    Answers.put_workspace(workspace_path(r), %{"comma_state" => "suspended", "comma_epoch" => 1})
+
+    Task.set_status("completed")
+    :ok = CodingSandboxes.task_status(r.group_id, "cnv_code", "completed")
+    w = due!(r)
+    name = CodingSandboxes.sandbox_name("cnv_code", 1)
+    stop = workspace_path(r) <> "/sandboxes/" <> name <> "/stop"
+    assert_received {:l4es_epoch, "STOP", ^stop, ["0"]}
+    assert w.spec["state"] == "ended"
+    assert w.spec["leftover"] == []
+  end
+
+  # A Task's sandbox, made at the workspace's epoch `epoch`, runs; the Task ends.
+  defp ended_at_epoch!(r, epoch, after_start) do
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => epoch})
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    after_start.()
+    Task.set_status("completed")
+    :ok = CodingSandboxes.task_status(r.group_id, "cnv_code", "completed")
+    capture_log(fn -> due!(r) end) && workload(r)
+  end
+
+  test "a stop refused for an epoch after its run's is done, and never sent at that epoch",
+       %{reservation: r} do
+    # Another node suspended and resumed the workspace since the run was made
+    # at epoch 1: L4ES stopped that run, and the sandbox may run for another.
+    w =
+      ended_at_epoch!(r, 1, fn ->
+        Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 3})
+      end)
+
+    stop = sandbox_path(r) <> "/stop"
+    assert_received {:l4es_epoch, "STOP", ^stop, ["1"]}
+    refute_received {:l4es_epoch, "STOP", ^stop, ["3"]}
+    assert w.spec["state"] == "ended"
+    assert w.spec["leftover"] == []
+  end
+
+  test "a stop of a run recorded without its epoch is sent at epoch 0, never at a later one",
+       %{reservation: r} do
+    # A run from before runs kept their epoch ran at 0. The workspace was
+    # suspended and resumed since, to epoch 2: L4ES stopped that run, and the
+    # same sandbox may run for a later one.
+    w =
+      ended_at_epoch!(r, 0, fn ->
+        {:ok, _} = Store.update(workload(r).id, &{:ok, Map.delete(&1.spec, "l4es_epoch")})
+        Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 2})
+      end)
+
+    name = CodingSandboxes.sandbox_name("cnv_code", 1)
+    stop = workspace_path(r) <> "/sandboxes/" <> name <> "/stop"
+    assert_received {:l4es_epoch, "STOP", ^stop, ["0"]}
+    refute_received {:l4es_epoch, "STOP", ^stop, ["2"]}
+    assert w.spec["leftover"] == []
+  end
+
+  test "a run made at epoch 2 is stopped at 2, whatever epoch this node remembers",
+       %{reservation: r} do
+    w =
+      ended_at_epoch!(r, 2, fn ->
+        # Made by another node; this one still remembers epoch 0.
+        SalixWeb.L4ESRecent.remember({:epoch, r.group_id, :current}, 0)
+      end)
+
+    stop = sandbox_path(r) <> "/stop"
+    assert_received {:l4es_epoch, "STOP", ^stop, ["2"]}
+    assert w.spec["leftover"] == []
+  end
+
+  test "a create asked again after a suspension and resumption starts the next generation",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    before = due!(r)
+    assert before.spec["l4es_epoch"] == 0
+    # Its create was never answered; the workspace was suspended and resumed
+    # since. The Task's last Message is a status a wake would not start for.
+    {:ok, _} = Store.update(before.id, &{:ok, Map.put(&1.spec, "created", false)})
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 2})
+    system_message!(r, "provider status")
+
+    capture_log(fn -> due!(r) end)
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["0"]}
+    w = workload(r)
+    assert w.generation > before.generation
+    assert w.spec["state"] == "starting"
+    assert w.spec["l4es_epoch"] == nil
+
+    # The next generation is decided at the workspace's epoch now.
+    assert due!(r).spec["l4es_epoch"] == 2
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["2"]}
+  end
+
+  test "a create recorded before runs kept their epoch is asked again at 0",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    before = due!(r)
+
+    {:ok, _} =
+      Store.update(before.id, fn w ->
+        {:ok, w.spec |> Map.delete("l4es_epoch") |> Map.put("created", false)}
+      end)
+
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 2})
+
+    capture_log(fn -> due!(r) end)
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["0"]}
+    refute_received {:l4es_epoch, "POST", ^sandboxes, ["2"]}
+    assert workload(r).generation > before.generation
+    assert due!(r).spec["l4es_epoch"] == 2
+  end
+
+  test "a check that read an older epoch writes nothing over the epoch another decided",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    stale = workload(r)
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 1})
+    made = due!(r)
+    assert made.spec["l4es_epoch"] == 1
+
+    # A slower check of the same generation read epoch 0 before.
+    SalixWeb.L4ESRecent.remember({:epoch, r.group_id, :current}, 0)
+    capture_log(fn -> CodingSandboxes.check(stale) end)
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    refute_received {:l4es_epoch, "POST", ^sandboxes, ["0"]}
+    w = workload(r)
+    assert w.spec["l4es_epoch"] == 1
+    assert w.spec["sandbox"] == made.spec["sandbox"]
+    assert w.generation == made.generation
+  end
+
+  test "a check that read the disk before a remake writes nothing over the new one",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    stale = workload(r)
+    made = due!(r)
+    name = made.spec["sandbox"]
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    assert_received {:l4es, "POST", ^sandboxes, _, %{"name" => ^name}}
+
+    # Remade on a new disk in the same generation and epoch.
+    {:ok, _} =
+      Store.update(made.id, fn w ->
+        {:ok, Map.merge(w.spec, %{"disk" => name <> "-r1", "created" => false})}
+      end)
+
+    capture_log(fn -> CodingSandboxes.check(stale) end)
+    refute_received {:l4es, "POST", ^sandboxes, _, %{"name" => ^name}}
+    assert workload(r).spec["disk"] == name <> "-r1"
+  end
+
+  # A Workload whose create, made at epoch 0, was never answered; the
+  # workspace was suspended and resumed since, to epoch 2.
+  defp unanswered_across_epochs!(r) do
+    :ok = CodingSandboxes.reserve(r)
+    before = due!(r)
+    {:ok, _} = Store.update(before.id, &{:ok, Map.put(&1.spec, "created", false)})
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 2})
+    workload(r)
+  end
+
+  test "a next generation started for a later epoch is fenced by a suspension, and no resumption starts it",
+       %{reservation: r} do
+    before = unanswered_across_epochs!(r)
+    capture_log(fn -> due!(r) end)
+    assert workload(r).generation > before.generation
+
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+    assert workload(r).spec["state"] == "stopped"
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id)
+
+    assert %{"comma_epoch" => 4} = Answers.workspace(workspace_path(r))
+    capture_log(fn -> due!(r) end)
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    refute_received {:l4es_epoch, "POST", ^sandboxes, ["4"]}
+    assert workload(r).spec["state"] == "stopped"
+  end
+
+  test "a next generation started for a later epoch keeps no start budget of its remade run",
+       %{reservation: r} do
+    before = unanswered_across_epochs!(r)
+    # Remade 290 s ago, within its start budget.
+    remade = DateTime.add(SystemsClock.utc_now(), -290, :second) |> DateTime.to_iso8601()
+    {:ok, _} = Store.update(before.id, &{:ok, Map.put(&1.spec, "remade_at", remade)})
+    capture_log(fn -> due!(r) end)
+    w = workload(r)
+    assert w.generation > before.generation
+    assert w.spec["remade_at"] == nil
+
+    # Past the remade run's budget, within the next generation's.
+    SystemsClock.advance(20_000)
+    w = due!(r)
+    assert w.spec["state"] == "starting"
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["2"]}
+  end
+
+  test "two checks of the same generation refused for a later epoch start one next generation",
+       %{reservation: r} do
+    stale = unanswered_across_epochs!(r)
+    capture_log(fn -> CodingSandboxes.check(stale) end)
+    next = workload(r)
+    assert next.generation > stale.generation
+
+    capture_log(fn -> CodingSandboxes.check(stale) end)
+    assert workload(r).generation == next.generation
+  end
+
+  test "a resumption fences a stopped run recorded before runs kept their epoch",
+       %{reservation: r} do
+    stopped = idle_stopped!(r)
+    {:ok, _} = Store.update(stopped.id, &{:ok, Map.delete(&1.spec, "l4es_epoch")})
+    {:ok, credential} = WorkloadCredential.issue_connect(stopped.id, stopped.generation)
+
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id, binding_version: 5)
+    assert workload(r).generation == stopped.generation + 1
+    assert {:error, :invalid_workload_credential} = WorkloadCredential.verify_connect(credential)
+  end
+
+  test "a stopped disk's ACL is written at the workspace's epoch now, a running one's at its run's",
+       %{reservation: r} do
+    acl = %{"repos" => %{"acme/api" => "read"}}
+    stopped = idle_stopped!(r)
+    path = workspace_path(r) <> "/sandboxes/" <> stopped.spec["disk"]
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id)
+
+    assert {:ok, _} = CodingSandboxes.update_github(r.group_id, r.conversation_id, acl)
+    assert_received {:l4es_epoch, "PATCH", ^path, ["2"]}
+  end
+
+  test "a running sandbox's ACL names its run's epoch, and a later one's sandbox gets none",
+       %{reservation: r} do
+    acl = %{"repos" => %{"acme/api" => "read"}}
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    path = sandbox_path(r)
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 2})
+
+    assert {:error, {:workspace_epoch_mismatch, 2}} =
+             CodingSandboxes.update_github(r.group_id, r.conversation_id, acl)
+
+    assert_received {:l4es_epoch, "PATCH", ^path, ["0"]}
+    refute_received {:l4es_epoch, "PATCH", ^path, ["2"]}
+  end
+
+  test "a token replaced late names its run's epoch, and no later run's sandbox gets it",
+       %{reservation: r} do
+    expires = SystemsClock.system_time(:millisecond) + 180_000
+    SystemsRuntime.put_env(:salix_web, :coding_test_github_token, {"ghu_group_token", expires})
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 1})
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    path = sandbox_path(r) <> "/github_token"
+    # The workspace was suspended and resumed since, at epoch 3.
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 3})
+
+    SystemsRuntime.put_env(:salix_web, :coding_test_github_token, {"ghu_next", expires + 1})
+    SystemsClock.advance(135_000)
+    capture_log(fn -> CodingSandboxes.check_due() end)
+    assert_received {:l4es_epoch, "PUT", ^path, ["1"]}
+    refute_received {:l4es_epoch, "PUT", ^path, ["3"]}
+    assert workload(r).spec["github_expires_at"] == expires
+  end
+
+  test "a create refused until its sandbox stops to change its image keeps its disk",
+       %{reservation: r} do
+    stopped!(r)
+
+    Answers.push("POST", 409, %{
+      "error" => "Stop the sandbox before changing image, CPU, env, labels, or required_secrets."
+    })
+
+    w = capture_log(fn -> due!(r) end) && workload(r)
+    refute_received {:l4es, "DELETE", _, _, _}
+    assert w.spec["disk"] == CodingSandboxes.sandbox_name("cnv_code", 1)
+    assert due!(r).spec["created"] == true
+  end
+
+  test "a resumption whose answer was lost fences the runs of before when asked again",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    before = due!(r)
+    connect!(r)
+    # L4ES fenced the workspace for the newer binding; its answer never came.
+    Answers.lifecycle(workspace_path(r), %{"action" => "resume", "binding_version" => 5})
+
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id, binding_version: 5)
+    w = workload(r)
+    assert w.generation == before.generation + 1
+    assert w.spec["state"] == "stopped"
+  end
+
+  test "a resumption asked again fences no run made at the resumed epoch since",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id, binding_version: 5)
+
+    reply!(r)
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    made = due!(r)
+    assert made.spec["l4es_epoch"] == 1
+
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id, binding_version: 5)
+    w = workload(r)
+    assert w.generation == made.generation
+    assert w.spec["sandbox"] == made.spec["sandbox"]
+  end
+
+  # Fable seat, R7: a check on another node makes the second Workload's
+  # sandbox at the next epoch while the resumption fences the first here.
+  test "a sandbox made at the next epoch during a fenced resumption keeps its Workload",
+       %{reservation: r} do
+    other = %{r | conversation_id: "cnv_other", device_id: Store.device_id("cnv_other")}
+    :ok = CodingSandboxes.reserve(r)
+    :ok = CodingSandboxes.reserve(other)
+
+    # Fenced in id order: the first has a sandbox, so its fence counts an end
+    # (the hook); the second is still starting, with none.
+    [first, second] = Enum.sort_by([r, other], &workload(&1).id)
+
+    {:ok, _} =
+      Store.update(workload(second).id, fn w ->
+        {:ok, Map.put(w.spec, "next_check_at", "9999-12-31T00:00:00Z")}
+      end)
+
+    assert is_binary(due!(first).spec["sandbox"])
+    stale = workload(second)
+    assert stale.spec["state"] == "starting"
+    assert is_nil(stale.spec["sandbox"])
+
+    fired = :counters.new(1, [])
+    handler = "race-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix_web, :sandbox, :end],
+        fn _event, _measurements, _metadata, _config ->
+          if :counters.get(fired, 1) == 0 do
+            :counters.add(fired, 1, 1)
+            CodingSandboxes.check(stale)
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    {result, _log} =
+      with_log(fn ->
+        CodingSandboxes.resume_group(r.tenant_id, r.group_id, binding_version: 5)
+      end)
+
+    assert result == :ok
+    assert :counters.get(fired, 1) == 1
+    assert %{"comma_state" => "active", "comma_epoch" => 1} = Answers.workspace(workspace_path(r))
+
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    name = CodingSandboxes.sandbox_name(second.conversation_id, stale.generation)
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["1"]}
+    assert Answers.sandbox(sandboxes <> "/" <> name)["state"] != "stopped"
+
+    # Made at the resumed epoch, it is not fenced: its Workload still holds it.
+    w = workload(second)
+    assert w.spec["sandbox"] == name
+    assert w.generation == stale.generation
+  end
+
+  test "a newer binding resumed while L4ES held the workspace active fences each run here",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    before = due!(r)
+    connect!(r)
+
+    # Its suspension reached neither node: L4ES fences it in a next epoch.
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id, binding_version: 5)
+    assert %{"comma_state" => "active", "comma_epoch" => 1} = Answers.workspace(workspace_path(r))
+    w = workload(r)
+    assert w.generation == before.generation + 1
+    assert w.spec["state"] == "stopped"
+
+    # Run again, it fences nothing more.
+    assert :ok = CodingSandboxes.resume_group(r.tenant_id, r.group_id, binding_version: 5)
+    assert workload(r).generation == w.generation
+  end
+
+  test "with sandboxes off here, a resumption of a Group with Workloads is retried",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    SystemsRuntime.put_env(:salix_web, :l4es, [])
+
+    assert {:error, {:sandbox_unavailable, :l4es_disabled}} =
+             CodingSandboxes.resume_group(r.tenant_id, r.group_id)
+  end
+
+  # Fable seat, R8: the workspace is active at epoch 2 after a suspension and
+  # resumption on another node, and this node still remembers epoch 0. The
+  # Task's last Message is an event (its status, published when it was made
+  # active again), which wakes nothing.
+  test "a first create refused for a stale remembered epoch still gets the Task its sandbox",
+       %{reservation: r} do
+    Answers.put_workspace(workspace_path(r), %{"comma_epoch" => 2})
+    SalixWeb.L4ESRecent.remember({:epoch, r.group_id, :current}, 0)
+
+    {:ok, _} =
+      Task.append(r.group_id, r.conversation_id, nil, %{
+        "kind" => "app_event",
+        "actor_type" => "system",
+        "content" => "active",
+        "client_request_id" => "status-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      })
+
+    :ok = CodingSandboxes.reserve(r)
+    before = workload(r)
+    assert before.spec["state"] == "starting"
+
+    capture_log(fn -> due!(r) end)
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    # The create named the remembered epoch, and L4ES refused it.
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["0"]}
+
+    # The Task still has a sandbox on its way, in a next generation...
+    w = workload(r)
+    assert w.spec["state"] == "starting"
+    assert w.generation > before.generation
+
+    # ...made at the workspace's epoch now.
+    capture_log(fn -> due!(r) end)
+    assert_received {:l4es_epoch, "POST", ^sandboxes, ["2"]}
   end
 
   test "a coding Task's terminal link names the sandbox its creates make", %{reservation: r} do
@@ -2455,6 +4865,54 @@ defmodule SalixWeb.CodingSandboxesTest do
     settle()
     assert workload(r).spec["state"] == "ready"
     assert_received {:asked, "task.put", %{"messages" => [%{"text" => "Second"}]}}
+  end
+
+  test "a Salix start wakes no stopped sandbox whose station took the Task's last Message: its own result",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    assert_received {:l4es, "POST", _, _, _}
+
+    reply!(r, "Make the API faster")
+    :ok = StationTasks.appended(r.group_id, "cnv_code")
+    settle()
+    assert_received {:asked, "task.put", %{"through" => 1}}
+
+    # The Worker posts its result, and its station is given it back.
+    view = %{tenant_id: r.tenant_id, group_id: r.group_id, device_id: r.device_id}
+
+    assert {:ok, %{"seq" => 2}} =
+             StationTasks.post(view, %{
+               "task" => "cnv_code",
+               "session" => "ember:c-1",
+               "text" => "Made the API faster.",
+               "key" => "k1",
+               "declared" => "all_done"
+             })
+
+    :ok = StationTasks.appended(r.group_id, "cnv_code")
+    settle()
+    assert_received {:asked, "task.put", %{"through" => 2}}
+
+    # Idle, the sandbox stops and its station goes.
+    Station.status(%{"state" => "idle", "pending" => 0, "for_ms" => 3 * 3_600_000})
+    assert due!(r).spec["state"] == "stopped"
+    {:ok, _device} = Registry.mark_disconnected(workload(r).spec["connector_run_id"])
+
+    # Salix starts again: the station has had all of the Task, so no sandbox starts.
+    forget_other_groups_sessions!(r.group_id)
+    :ok = StationTasks.give_all()
+    settle()
+    assert workload(r).generation == 1
+    assert workload(r).spec["state"] == "stopped"
+    refute_received {:l4es, "POST", _, _, _}
+
+    # A person's next Message, which the station has not had, wakes it.
+    reply!(r, "Now the docs")
+    :ok = StationTasks.appended(r.group_id, "cnv_code")
+    settle()
+    assert workload(r).generation == 2
   end
 
   test "a woken sandbox's run is timed from its station's connection and metered when it stops, as the first was",
@@ -3002,7 +5460,8 @@ defmodule SalixWeb.CodingSandboxesTest do
     held = reopen!(r)
     assert held.generation == ended.generation
     assert held.spec["reopened"] == true
-    assert held.spec["leftover"] == ["t-old"]
+    # Recorded before runs kept their epoch: its run was at 0.
+    assert [%{"name" => "t-old", "epoch" => 0}] = held.spec["leftover"]
   end
 
   test "a refused start for a reopened Task stays as it is and tells the Task", %{reservation: r} do
@@ -3213,6 +5672,88 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert ready_after?(r, 29_000)
     refute ready_after?(r, 2_000)
     assert_received {:l4es, "STOP", _, _, _}
+  end
+
+  test "real check_due stops a ready sandbox that reconnects every 45s without heartbeats while a healthy sandbox stays ready",
+       %{reservation: r} do
+    healthy = %{
+      r
+      | conversation_id: "cnv_code_healthy",
+        device_id: Store.device_id("cnv_code_healthy")
+    }
+
+    :ok = CodingSandboxes.reserve(r)
+    :ok = CodingSandboxes.reserve(healthy)
+    due!(r)
+    due!(healthy)
+    connect!(r)
+    connect!(healthy)
+    {:ok, _} = Registry.heartbeat(workload(r).spec["connector_run_id"])
+    {:ok, _} = Registry.heartbeat(workload(healthy).spec["connector_run_id"])
+
+    initial_next_check = workload(r).spec["next_check_at"]
+    assert is_binary(initial_next_check)
+
+    # Flapping sandbox reconnects every 45 s without answering heartbeats;
+    # real check_due/0 (without due!/1) must still claim and stop it once >300 s elapses.
+    for round <- 1..6 do
+      {:ok, _} = Registry.mark_disconnected(workload(r).spec["connector_run_id"])
+      SystemsClock.advance(45_000)
+      connect!(r)
+      {:ok, _} = Registry.heartbeat(workload(healthy).spec["connector_run_id"])
+
+      assert workload(r).spec["next_check_at"] <= initial_next_check,
+             "round #{round} reconnect pushed next_check_at forward"
+
+      CodingSandboxes.check_due()
+      assert workload(r).spec["state"] == "ready"
+      assert workload(healthy).spec["state"] == "ready"
+    end
+
+    # At 299 s (270 s + 29 s): still before the 300 s liveness deadline.
+    SystemsClock.advance(29_000)
+    {:ok, _} = Registry.heartbeat(workload(healthy).spec["connector_run_id"])
+    CodingSandboxes.check_due()
+    assert workload(r).spec["state"] == "ready"
+    assert workload(healthy).spec["state"] == "ready"
+    refute_received {:l4es, "STOP", _, _, _}
+
+    # At 301 s (just past the 300 s silence window and initial next_check_at):
+    # real check_due/0 immediately claims and stops only the silent sandbox once
+    # and writes one sandbox_notice, while the healthy sandbox stays ready.
+    SystemsClock.advance(2_000)
+    Answers.push({"GET", sandbox_path(r)}, 200, %{"state" => "running"})
+    Answers.push({"GET", sandbox_path(healthy)}, 200, %{"state" => "running"})
+    {:ok, _} = Registry.heartbeat(workload(healthy).spec["connector_run_id"])
+    CodingSandboxes.check_due()
+
+    assert workload(r).spec["state"] == "failed"
+    assert workload(healthy).spec["state"] == "ready"
+    expected_stop_path = sandbox_path(r) <> "/stop"
+    assert_received {:l4es, "STOP", ^expected_stop_path, _, _}
+    refute_received {:l4es, "STOP", _, _, _}
+
+    assert Enum.count(Task.messages(), fn m ->
+             get_in(m, ["metadata", "kind"]) == "sandbox_notice"
+           end) == 1
+  end
+
+  test "reconnecting a ready sandbox preserves an earlier scheduled next_check_at",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+
+    earlier =
+      SystemsClock.utc_now() |> DateTime.add(60_000, :millisecond) |> DateTime.to_iso8601()
+
+    {:ok, _} =
+      Store.update(workload(r).id, fn w ->
+        {:ok, Map.put(w.spec, "next_check_at", earlier)}
+      end)
+
+    connect!(r)
+    assert workload(r).spec["next_check_at"] == earlier
   end
 
   test "a ready sandbox whose station answers heartbeats stays ready", %{reservation: r} do
@@ -3471,7 +6012,7 @@ defmodule SalixWeb.CodingSandboxesTest do
 
     w = workload(r)
     assert w.spec["state"] == "ended"
-    assert w.spec["leftover"] == [name]
+    assert w.spec["leftover"] == [%{"name" => name, "epoch" => 0}]
     assert w.spec["next_check_at"]
     assert_received {:l4es, "STOP", _, _, _}
 
@@ -3563,7 +6104,7 @@ defmodule SalixWeb.CodingSandboxesTest do
     # Earlier tests' sandboxes left in starting would be the oldest here.
     SalixStore.Repo.update_all(
       from(w in SalixStore.Compute.Workload,
-        where: w.kind == ^Store.kind(),
+        where: w.kind in ^Store.kinds(),
         update: [set: [spec: fragment("jsonb_set(?, '{state}', '\"stopped\"')", w.spec)]]
       ),
       []
@@ -3952,5 +6493,826 @@ defmodule SalixWeb.CodingSandboxesTest do
     Station.status(%{"state" => "idle", "pending" => 0, "for_ms" => 180_000})
     assert due!(r).spec["state"] == "stopped"
     assert_received {:l4es, "STOP", _, _, _}
+  end
+
+  # --- Runtime keepalive and segmented metering (SalixWeb.CodingSandboxes.Keepalive)
+
+  defp alive_due!(r, ms) do
+    SystemsClock.advance(ms)
+    {:ok, _} = Registry.heartbeat(workload(r).spec["connector_run_id"])
+    Store.mark_tasks_due(workload(r))
+    due!(r)
+  end
+
+  defp running_shared!(r) do
+    a = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+    assert workload(a).spec["state"] == "ready"
+    a
+  end
+
+  # The intervals metered since the last call, as `{source_key, ms}`.
+  defp metered_segments(acc \\ []) do
+    receive do
+      {:metered, %{source_key: key, interval_start_ms: s, interval_end_ms: e}} ->
+        metered_segments([{key, e - s} | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  defp keepalive_notices do
+    Enum.filter(Task.messages(), &String.contains?(&1["content"], "renew the keepalive"))
+  end
+
+  test "a Task's keepalive holds the shared sandbox past its idle limit, reminds once, and only it renews",
+       %{reservation: r} do
+    a = running_shared!(r)
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+
+    assert {:ok, %{"keepalive_until" => iso}} =
+             Keepalive.set(a.group_id, a.conversation_id, 30)
+
+    until = workload(a).spec["keepalive_until"]
+    {:ok, at, _} = DateTime.from_iso8601(iso)
+    assert DateTime.to_unix(at, :millisecond) == until
+
+    idle = %{"state" => "idle", "pending" => 0, "for_ms" => 3 * 3_600_000}
+    Station.status(a.conversation_id, idle)
+    Station.status(b.conversation_id, idle)
+    alive_due!(a, 1_000)
+
+    assert workload(b).spec["attachment_status"] == "idle"
+    assert workload(a).spec["attachment_status"] == "active"
+    assert workload(a).spec["state"] == "ready"
+    refute_received {:l4es, "STOP", _, _, _}
+
+    # Another Task's work renews no lease.
+    reply!(b)
+    CodingSandboxes.appended(b.group_id, b.conversation_id)
+    assert workload(a).spec["keepalive_until"] == until
+
+    # Less than 72 hours before it expires: one notice for this lease.
+    alive_due!(a, 27 * 86_400_000 - 60_000)
+    assert keepalive_notices() == []
+    alive_due!(a, 60_000)
+    assert [_] = keepalive_notices()
+    alive_due!(a, 300_000)
+    assert [_] = keepalive_notices()
+    assert workload(a).spec["state"] == "ready"
+
+    # The owner releases every lease: the usual idle limit stops the sandbox.
+    assert {:ok, 1} = Keepalive.release_all(a.tenant_id, a.group_id, "usr_member")
+    assert Keepalive.status(a.tenant_id, a.group_id, "usr_member").active == false
+    assert due!(a).spec["state"] == "stopped"
+    assert_received {:l4es, "STOP", _, _, _}
+  end
+
+  test "an ended Task loses its lease, and an expired lease stops the sandbox by its idle limit",
+       %{reservation: r} do
+    a = running_shared!(r)
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 1)
+    assert {:ok, _} = Keepalive.set(b.group_id, b.conversation_id, 30)
+
+    Task.set_status(b.conversation_id, "completed")
+    CodingSandboxes.task_status(b.group_id, b.conversation_id, "completed")
+    due!(a)
+    assert workload(b).spec["attachment_status"] == "ended"
+    assert workload(b).spec["keepalive_until"] == nil
+    assert {:error, :task_detached} = Keepalive.set(b.group_id, b.conversation_id, 30)
+
+    idle = %{"state" => "idle", "pending" => 0, "for_ms" => 3 * 3_600_000}
+    Station.status(a.conversation_id, idle)
+    assert alive_due!(a, 3_600_000).spec["state"] == "ready"
+    assert Keepalive.status(a.tenant_id, a.group_id, "usr_member").active
+
+    assert alive_due!(a, 86_400_000).spec["state"] == "stopped"
+    assert_received {:l4es, "STOP", _, _, _}
+  end
+
+  test "a Worker sets and releases only its own Task's keepalive", %{reservation: r} do
+    %{r: r, home: home, parent: parent} = worker_in_task!(r)
+
+    keepalive = fn params, task ->
+      SalixIM.Provider.call_api(r.agent_id, "internal", "internal.task.keepalive", %{
+        "connect_id" => "internal",
+        "params" => params,
+        "tool_context" => %{"task_conversation_id" => task}
+      })
+    end
+
+    # Its Task does not run on a member sandbox yet.
+    assert {:error, "Only a Task on a member's shared sandbox" <> _} =
+             keepalive.(%{"keepalive" => true}, parent)
+
+    m = shared_member!(%{r | conversation_id: parent})
+    {:ok, _} = Store.create(Map.put(m, :workspace, "comma:" <> r.group_id))
+
+    assert {:ok, %{"keepalive_until" => until, "conversation_id" => ^parent}} =
+             keepalive.(%{"keepalive" => true, "days" => 3}, parent)
+
+    assert is_binary(until)
+    assert is_integer(workload(m).spec["keepalive_until"])
+
+    assert {:error, "pass keepalive" <> _} =
+             keepalive.(%{"keepalive" => true, "days" => 31}, parent)
+
+    # A Task it is not the Worker of is not its own.
+    assert {:error, _} = keepalive.(%{"keepalive" => true}, home)
+
+    assert {:ok, %{"keepalive_until" => nil}} = keepalive.(%{"keepalive" => false}, parent)
+    assert workload(m).spec["keepalive_until"] == nil
+  end
+
+  test "an isolated sandbox holds no keepalive", %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    assert {:error, :not_member_sandbox} = Keepalive.set(r.group_id, r.conversation_id, 30)
+    assert {:error, :invalid_days} = Keepalive.set(r.group_id, r.conversation_id, 31)
+  end
+
+  test "a shared Session that only waits stops at 2 hours of one wait unless it holds a keepalive",
+       %{reservation: r} do
+    a = running_shared!(r)
+
+    waiting = fn ms ->
+      Station.status(a.conversation_id, %{"state" => "waiting", "pending" => 0, "for_ms" => ms})
+    end
+
+    waiting.(3 * 3_600_000)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    assert alive_due!(a, 60_000).spec["state"] == "ready"
+
+    assert {:ok, %{"keepalive_until" => nil}} =
+             Keepalive.set(a.group_id, a.conversation_id, false)
+
+    # The station counts each wait; a turn ends one, so the next counts from zero.
+    waiting.(110 * 60_000)
+    assert alive_due!(a, 1_000).spec["state"] == "ready"
+    Station.status(a.conversation_id, %{"state" => "running", "pending" => 0, "for_ms" => 0})
+    assert alive_due!(a, 5 * 60_000).spec["state"] == "ready"
+    waiting.(10 * 60_000)
+    assert alive_due!(a, 10 * 60_000).spec["state"] == "ready"
+    refute_received {:l4es, "STOP", _, _, _}
+
+    waiting.(2 * 3_600_000)
+    assert alive_due!(a, 60_000).spec["state"] == "stopped"
+    assert_received {:l4es, "STOP", _, _, _}
+  end
+
+  test "an isolated Session that waits again after a turn, or after a wake, is not stopped early",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    Station.status(%{"state" => "waiting", "pending" => 0, "for_ms" => 110 * 60_000})
+    assert alive_due!(r, 60_000).spec["state"] == "ready"
+
+    reply!(r, "one more thing")
+    CodingSandboxes.appended(r.group_id, r.conversation_id)
+    Station.status(%{"state" => "running", "pending" => 0, "for_ms" => 0})
+    assert alive_due!(r, 5 * 60_000).spec["state"] == "ready"
+    Station.status(%{"state" => "waiting", "pending" => 0, "for_ms" => 10 * 60_000})
+    assert alive_due!(r, 10 * 60_000).spec["state"] == "ready"
+
+    Station.status(%{"state" => "waiting", "pending" => 0, "for_ms" => 121 * 60_000})
+    assert alive_due!(r, 60_000).spec["state"] == "stopped"
+
+    # A reply wakes it; its Session waits on its watch again.
+    reply!(r, "start the watch again")
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert due!(r).generation == 2
+    connect!(r)
+    Station.status(%{"state" => "waiting", "pending" => 0, "for_ms" => 30_000})
+    assert alive_due!(r, 60_000).spec["state"] == "ready"
+  end
+
+  test "a lease of 3 days or less gets no expiry notice, and its renewals none either",
+       %{reservation: r} do
+    a = running_shared!(r)
+    Station.status(a.conversation_id, %{"state" => "waiting", "pending" => 0, "for_ms" => 0})
+
+    for days <- [1, 1, 3] do
+      assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, days)
+      alive_due!(a, 1_000)
+    end
+
+    assert keepalive_notices() == []
+  end
+
+  test "a release counts only the leases it released", %{reservation: r} do
+    a = running_shared!(r)
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    assert {:ok, _} = Keepalive.set(b.group_id, b.conversation_id, 30)
+    assert {:ok, _} = Keepalive.set(b.group_id, b.conversation_id, false)
+
+    assert {1, [_]} =
+             Store.keepalive_leases(workload(a), SystemsClock.system_time(:millisecond))
+
+    assert {:ok, 1} = Keepalive.release_all(a.tenant_id, a.group_id, "usr_member")
+    assert {:ok, 0} = Keepalive.release_all(a.tenant_id, a.group_id, "usr_member")
+  end
+
+  test "a lease set on an idle attachment makes it active and holds the sandbox",
+       %{reservation: r} do
+    a = running_shared!(r)
+    b = %{a | conversation_id: SalixStore.Ids.new_conversation_id()}
+    assert :ok = CodingSandboxes.reserve(b)
+    due!(a)
+    idle = %{"state" => "idle", "pending" => 0, "for_ms" => 3 * 3_600_000}
+    Station.status(a.conversation_id, idle)
+    Station.status(b.conversation_id, %{"state" => "running", "pending" => 0, "for_ms" => 0})
+    alive_due!(a, 1_000)
+    assert workload(a).spec["attachment_status"] == "idle"
+
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    assert workload(a).spec["attachment_status"] == "active"
+
+    Station.status(b.conversation_id, idle)
+    assert alive_due!(b, 1_000).spec["state"] == "ready"
+    assert workload(a).spec["attachment_status"] == "active"
+    assert workload(b).spec["attachment_status"] == "idle"
+    assert Keepalive.status(a.tenant_id, a.group_id, "usr_member").active
+  end
+
+  test "a lost run loses every lease on the sandbox", %{reservation: r} do
+    a = running_shared!(r)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    Answers.push({"GET", sandbox_path(a)}, 200, %{"state" => "lost"})
+    assert due!(a).spec["state"] == "lost"
+    assert workload(a).spec["keepalive_until"] == nil
+    refute Keepalive.status(a.tenant_id, a.group_id, "usr_member").active
+    assert {:error, :sandbox_not_running} = Keepalive.set(a.group_id, a.conversation_id, 30)
+  end
+
+  defp ledger!(fails \\ 0, lost_acks \\ 0) do
+    SystemsRuntime.put_env(:salix_web, :vm_metering_mod, LedgerMetering)
+    SystemsRuntime.put_env(:salix_web, :coding_test_ledger, MapSet.new())
+    SystemsRuntime.put_env(:salix_web, :coding_test_meter_fails, fails)
+    SystemsRuntime.put_env(:salix_web, :coding_test_meter_lost_acks, lost_acks)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :vm_metering_mod) end)
+  end
+
+  defp running!(r) do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    Station.status(%{"state" => "running", "pending" => 0, "for_ms" => 0})
+    workload(r).spec["ready_at"]
+  end
+
+  defp idle_stop!(r, ms) do
+    SystemsClock.advance(ms)
+    Station.status(%{"state" => "idle", "pending" => 0, "for_ms" => 3 * 3_600_000})
+    {:ok, _} = Registry.heartbeat(workload(r).spec["connector_run_id"])
+    assert due!(r).spec["state"] == "stopped"
+  end
+
+  @min 60_000
+
+  test "a running sandbox is metered in fixed 15-minute segments, each charged to the owner at its start",
+       %{reservation: r} do
+    ledger!()
+
+    owner = fn account ->
+      {:ok, _} =
+        Salix.Control.Groups.update(
+          r.group_id,
+          %{"billing_owner" => %{"billing_account_id" => account, "surface" => "comma"}},
+          r.tenant_id
+        )
+    end
+
+    owner.("ba_first")
+    ready = running!(r)
+
+    alive_due!(r, 10 * @min)
+    assert [] = metered_segments()
+
+    alive_due!(r, 6 * @min)
+    first_end = ready + 15 * @min
+
+    assert_received {:metered,
+                     %{
+                       interval_start_ms: ^ready,
+                       interval_end_ms: ^first_end,
+                       duration_seconds: 900,
+                       owner_snapshot: %{"billing_account_id" => "ba_first"}
+                     }}
+
+    # The Workspace is billed to another account from now: the open segment
+    # stays with the owner at its start.
+    owner.("ba_second")
+    alive_due!(r, 15 * @min)
+    second_end = ready + 30 * @min
+
+    assert_received {:metered,
+                     %{
+                       interval_start_ms: ^first_end,
+                       interval_end_ms: ^second_end,
+                       owner_snapshot: %{"billing_account_id" => "ba_first"}
+                     }}
+
+    idle_stop!(r, 5 * @min)
+
+    assert_received {:metered,
+                     %{
+                       interval_start_ms: ^second_end,
+                       duration_seconds: 360,
+                       owner_snapshot: %{"billing_account_id" => "ba_second"}
+                     }}
+
+    assert [] = metered_segments()
+    assert workload(r).spec["meter_cursor_ms"] == nil
+  end
+
+  test "a segment the ledger took but whose answer was lost is charged once, and the next is not cut",
+       %{reservation: r} do
+    ledger!(0, 1)
+    ready = running!(r)
+
+    # The segment is queued with the cursor's move, and stays queued while
+    # the meter's answer is lost.
+    alive_due!(r, 16 * @min)
+    assert workload(r).spec["meter_cursor_ms"] == ready + 15 * @min
+    assert [%{"from" => ^ready}] = workload(r).spec["pending_meters"]
+
+    alive_due!(r, 5 * @min)
+    assert workload(r).spec["pending_meters"] == nil
+
+    alive_due!(r, 15 * @min)
+    assert workload(r).spec["meter_cursor_ms"] == ready + 30 * @min
+
+    assert [{key_a, 900_000}, {key_b, 900_000}] = metered_segments()
+    assert String.ends_with?(key_a, ":#{ready}:#{ready + 15 * @min}")
+    assert String.ends_with?(key_b, ":#{ready + 15 * @min}:#{ready + 30 * @min}")
+  end
+
+  test "a segment the meter did not take is metered at the next check, and a backlog closes in order",
+       %{reservation: r} do
+    ledger!(1)
+    ready = running!(r)
+
+    alive_due!(r, 16 * @min)
+    assert [] = metered_segments()
+    assert [_] = workload(r).spec["pending_meters"]
+
+    # A check after a long gap closes each segment due, one after another.
+    alive_due!(r, 20 * @min)
+    assert [{_, 900_000}, {_, 900_000}] = metered_segments()
+    assert workload(r).spec["meter_cursor_ms"] == ready + 30 * @min
+
+    idle_stop!(r, @min)
+    assert [{_, 420_000}] = metered_segments()
+  end
+
+  test "the fee control is asked every 15 minutes even while the meter fails, and its refusal stops the sandbox",
+       %{reservation: r} do
+    ledger!(1_000)
+
+    {:ok, _} =
+      Salix.Control.Groups.update(
+        r.group_id,
+        %{"billing_owner" => %{"billing_account_id" => "ba_sandbox", "surface" => "comma"}},
+        r.tenant_id
+      )
+
+    running!(r)
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+    assert alive_due!(r, 16 * @min).spec["state"] == "failed"
+    assert_received {:authorized, %{entrypoint: "sandbox_keepalive"}}
+    assert_received {:l4es, "STOP", _, _, _}
+    assert [] = metered_segments()
+  end
+
+  test "a stop's last segment the meter did not take is metered at a later check",
+       %{reservation: r} do
+    ledger!()
+    ready = running!(r)
+    SystemsRuntime.put_env(:salix_web, :coding_test_meter_fails, 2)
+    idle_stop!(r, 10 * @min)
+    assert [] = metered_segments()
+    assert [%{"from" => ^ready, "to" => to}] = workload(r).spec["pending_meters"]
+    assert to == ready + 10 * @min
+
+    SystemsClock.advance(31_000)
+    CodingSandboxes.check_due()
+    assert [{key, 600_000}] = metered_segments()
+    assert String.ends_with?(key, ":#{ready}:#{to}")
+    assert workload(r).spec["pending_meters"] == nil
+  end
+
+  test "a segment the fee control refuses releases every keepalive and stops the sandbox; an outage does not",
+       %{reservation: r} do
+    {:ok, _} =
+      Salix.Control.Groups.update(
+        r.group_id,
+        %{"billing_owner" => %{"billing_account_id" => "ba_sandbox", "surface" => "comma"}},
+        r.tenant_id
+      )
+
+    ledger!()
+    a = running_shared!(r)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    Station.status(a.conversation_id, %{"state" => "idle", "pending" => 0, "for_ms" => 0})
+
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, BillingOutage)
+    assert alive_due!(a, 16 * @min).spec["state"] == "ready"
+    assert is_integer(workload(a).spec["keepalive_until"])
+    assert [{_, 900_000}] = metered_segments()
+
+    # The refused segment is metered once; the stop meters from its end.
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+    assert alive_due!(a, 16 * @min).spec["state"] == "failed"
+    assert_received {:authorized, %{entrypoint: "sandbox_keepalive", provider: "l4es"}}
+    assert_received {:l4es, "STOP", _, _, _}
+    assert [{_, 900_000}, {_, 120_000}] = metered_segments()
+    assert workload(a).spec["keepalive_until"] == nil
+  end
+
+  defmodule BillingRaises do
+    @moduledoc "A fee control that raises."
+    def authorize_vm(_attrs), do: raise("fee control crashed")
+  end
+
+  defp billed!(r, account) do
+    {:ok, _} =
+      Salix.Control.Groups.update(
+        r.group_id,
+        %{"billing_owner" => %{"billing_account_id" => account, "surface" => "comma"}},
+        r.tenant_id
+      )
+  end
+
+  defp metered_ms, do: metered_segments() |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+
+  for {layout, lost} <- [{:shared, 0}, {:shared, 1}, {:isolated, 1}] do
+    test "a refusal at minute 16 meters 16 minutes, #{layout}, #{lost} lost answer",
+         %{reservation: r} do
+      ledger!(0, unquote(lost))
+      billed!(r, "ba_sandbox")
+
+      target =
+        case unquote(layout) do
+          :shared ->
+            running_shared!(r)
+
+          :isolated ->
+            running!(r)
+            r
+        end
+
+      SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+      assert alive_due!(target, 16 * @min).spec["state"] == "failed"
+      assert_received {:l4es, "STOP", _, _, _}
+      assert metered_ms() == 16 * @min
+    end
+  end
+
+  test "a fee control that raises leaves the queued segment as written: an idle stop meters 16 minutes",
+       %{reservation: r} do
+    ledger!()
+    billed!(r, "ba_sandbox")
+    running!(r)
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, BillingRaises)
+
+    capture_log(fn -> idle_stop!(r, 16 * @min) end)
+    assert metered_ms() == 16 * @min
+  end
+
+  test "a new billing account takes effect from the next check that moves the cursor",
+       %{reservation: r} do
+    ledger!()
+    billed!(r, "ba_first")
+    ready = running!(r)
+    SystemsClock.advance(18 * @min)
+    billed!(r, "ba_second")
+    alive_due!(r, 2 * @min)
+    alive_due!(r, 10 * @min)
+    boundary = ready + 15 * @min
+
+    assert_received {:metered,
+                     %{
+                       interval_start_ms: ^ready,
+                       owner_snapshot: %{"billing_account_id" => "ba_first"}
+                     }}
+
+    assert_received {:metered,
+                     %{
+                       interval_start_ms: ^boundary,
+                       owner_snapshot: %{"billing_account_id" => "ba_second"}
+                     }}
+  end
+
+  test "a sandbox lost before its check queued a full segment is still metered on the 15-minute grid",
+       %{reservation: r} do
+    ledger!()
+    ready = running!(r)
+    Answers.push({"GET", sandbox_path(r)}, 200, %{"state" => "lost"})
+    assert alive_due!(r, 16 * @min).spec["state"] == "lost"
+    assert [{key_a, 900_000}, {key_b, 60_000}] = metered_segments()
+    assert String.ends_with?(key_a, ":#{ready}:#{ready + 15 * @min}")
+    assert String.ends_with?(key_b, ":#{ready + 15 * @min}:#{ready + 16 * @min}")
+  end
+
+  defmodule WorkerShutdownDuringMeter do
+    @moduledoc "A meter call during which the checking process is shut down."
+    def meter_vm_interval(_attrs), do: exit(:shutdown)
+  end
+
+  for interrupt <- [false, true] do
+    test "a stopped sandbox delivers its queued metering after the meter recovers, interrupted=#{interrupt}",
+         %{reservation: r} do
+      ledger!(2)
+      ready = running!(r)
+      idle_stop!(r, 10 * @min)
+      assert [%{"from" => ^ready}] = workload(r).spec["pending_meters"]
+      assert [] = metered_segments()
+      SystemsClock.advance(31_000)
+
+      if unquote(interrupt) do
+        SystemsRuntime.put_env(:salix_web, :vm_metering_mod, WorkerShutdownDuringMeter)
+        assert catch_exit(CodingSandboxes.check_due()) == :shutdown
+        assert is_binary(workload(r).spec["next_check_at"])
+        SystemsRuntime.put_env(:salix_web, :vm_metering_mod, LedgerMetering)
+      end
+
+      for advance <- [0, 5 * @min, 24 * 60 * @min] do
+        SystemsClock.advance(advance)
+        CodingSandboxes.check_due()
+      end
+
+      assert [{_, 600_000}] = metered_segments()
+      assert workload(r).spec["pending_meters"] == nil
+    end
+  end
+
+  test "a Session that waits on one slot while another went idle a short while ago has waited that long" do
+    status = %{
+      state: :running,
+      pending: 0,
+      for_ms: 600_000,
+      slots: [
+        %{state: :waiting, pending: 0, for_ms: 3 * 3_600_000},
+        %{state: :idle, pending: 0, for_ms: 600_000}
+      ]
+    }
+
+    assert {:waiting, 600_000} = Keepalive.waiting(status)
+  end
+
+  test "a Workspace suspension meters the fenced run on the 15-minute grid, once",
+       %{reservation: r} do
+    ledger!()
+    ready = running!(r)
+    SystemsClock.advance(20 * @min)
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+
+    assert [{key_a, 900_000}, {key_b, 300_000}] = metered_segments()
+    assert String.ends_with?(key_a, ":#{ready}:#{ready + 15 * @min}")
+    assert String.ends_with?(key_b, ":#{ready + 15 * @min}:#{ready + 20 * @min}")
+    assert %{"state" => "stopped", "meter_cursor_ms" => nil} = workload(r).spec
+    assert workload(r).spec["pending_meters"] == nil
+
+    # Run again by its job: the run is not fenced or metered again.
+    assert :ok = CodingSandboxes.suspend_group(r.tenant_id, r.group_id)
+    assert [] = metered_segments()
+  end
+
+  test "a Workspace suspension releases the member sandbox's leases and meters its run",
+       %{reservation: r} do
+    ledger!()
+    a = running_shared!(r)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    SystemsClock.advance(16 * @min)
+    assert :ok = CodingSandboxes.suspend_group(a.tenant_id, a.group_id)
+
+    assert workload(a).spec["state"] == "stopped"
+    assert workload(a).spec["keepalive_until"] == nil
+    assert [{_, 900_000}, {_, 60_000}] = metered_segments()
+  end
+
+  test "a retirement keeps the fenced run's unmetered segments queued until the meter takes them",
+       %{reservation: r} do
+    ledger!(2)
+    a = running_shared!(r)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    SystemsClock.advance(16 * @min)
+    assert :ok = CodingSandboxes.retire_group(a.tenant_id, a.group_id)
+
+    retired = workload(a)
+    assert %{"retired" => true, "state" => "ended"} = retired.spec
+    assert retired.spec["keepalive_until"] == nil
+    assert [%{"to" => _}, %{"to" => _}] = retired.spec["pending_meters"]
+    assert is_binary(retired.spec["next_check_at"])
+    assert [] = metered_segments()
+
+    due!(a)
+    assert workload(a).spec["pending_meters"] == nil
+    assert [{_, 900_000}, {_, 60_000}] = metered_segments()
+  end
+
+  defp refuse_admission! do
+    SystemsRuntime.put_env(:salix_web, :sandbox_admission, Refused)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :sandbox_admission) end)
+  end
+
+  defp machine_spec(a) do
+    {:ok, w} = Store.get(workload(a).id)
+    w.spec
+  end
+
+  defp machine_check_at(a), do: machine_spec(a)["next_check_at"]
+
+  test "a stopped member sandbox of a Workspace that may run none is not checked again",
+       %{reservation: r} do
+    a = running_shared!(r)
+    assert :ok = CodingSandboxes.suspend_group(a.tenant_id, a.group_id)
+    refuse_admission!()
+
+    assert due!(a).spec["state"] == "stopped"
+    assert machine_check_at(a) == nil
+  end
+
+  test "a running member sandbox waits while its Workspace's admission reads no",
+       %{reservation: r} do
+    ledger!()
+    a = running_shared!(r)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    refuse_admission!()
+
+    assert due!(a).spec["state"] == "ready"
+    refute_received {:l4es, "STOP", _, _, _}
+    assert is_integer(workload(a).spec["keepalive_until"])
+    assert is_binary(machine_check_at(a))
+    assert [] = metered_segments()
+  end
+
+  test "a lost member sandbox of a Workspace that may run none tells its Task once, then rests",
+       %{reservation: r} do
+    a = running_shared!(r)
+    Answers.push({"GET", sandbox_path(a)}, 200, %{"state" => "lost"})
+    due!(a)
+    assert is_map(machine_spec(a)["lost_run"])
+    refuse_admission!()
+
+    # A notice not written keeps the check due; once written, it is not.
+    Task.unreadable(:timeout)
+    due!(a)
+    assert is_binary(machine_check_at(a))
+    Task.readable()
+
+    SystemsClock.advance(@min + 1_000)
+    due!(a)
+    assert Enum.any?(Task.messages(), &String.contains?(&1["content"], "stopped unexpectedly"))
+    assert machine_check_at(a) == nil
+  end
+
+  test "a resumption that fences an older epoch's run releases its leases, and only then",
+       %{reservation: r} do
+    a = running_shared!(r)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+
+    # Its suspension never came here: L4ES ended the run in a next epoch.
+    assert :ok = CodingSandboxes.resume_group(a.tenant_id, a.group_id, binding_version: 5)
+    assert workload(a).spec["state"] == "stopped"
+    assert workload(a).spec["keepalive_until"] == nil
+
+    # A new run at the new epoch holds a new lease, which running the
+    # resumption again keeps.
+    reply!(a)
+    assert :ok = CodingSandboxes.wake(a.group_id, a.device_id, a.conversation_id)
+    due!(a)
+    due!(a)
+    connect!(a)
+    assert due!(a).spec["state"] == "ready"
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+
+    assert :ok = CodingSandboxes.resume_group(a.tenant_id, a.group_id, binding_version: 5)
+    assert workload(a).spec["state"] == "ready"
+    assert is_integer(workload(a).spec["keepalive_until"])
+  end
+
+  defmodule AdmittedOnce do
+    @moduledoc "An admission read that answers yes once, then no, as a Group read that timed out."
+    def admitted?(_tenant, _group) do
+      n = SystemsRuntime.get_env(:salix_web, :coding_test_admissions, 0)
+      SystemsRuntime.put_env(:salix_web, :coding_test_admissions, n + 1)
+      n == 0
+    end
+  end
+
+  test "a segment's fee control does not read admission again: a failed second read keeps the run and its lease",
+       %{reservation: r} do
+    ledger!()
+    billed!(r, "ba_sandbox")
+    a = running_shared!(r)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+
+    SystemsRuntime.put_env(:salix_web, :coding_test_admissions, 0)
+    SystemsRuntime.put_env(:salix_web, :sandbox_admission, AdmittedOnce)
+
+    on_exit(fn ->
+      SystemsRuntime.delete_env(:salix_web, :sandbox_admission)
+      SystemsRuntime.delete_env(:salix_web, :coding_test_admissions)
+    end)
+
+    assert alive_due!(a, 16 * @min).spec["state"] == "ready"
+    refute_received {:l4es, "STOP", _, _, _}
+    assert is_integer(workload(a).spec["keepalive_until"])
+    assert [{_, 900_000}] = metered_segments()
+  end
+
+  test "a segment cut while the Group cannot be read is queued without an owner and charged to the right one later",
+       %{reservation: r} do
+    ledger!()
+    billed!(r, "ba_sandbox")
+    ready = running!(r)
+    SalixStore.S3.Fake.blackhole({:fail, 503, :get, SalixStore.Keys.ctl_group(r.group_id)})
+    on_exit(&SalixStore.S3.Fake.clear_blackhole/0)
+
+    # The first segment keeps the owner read at ready; nothing else is decided.
+    assert alive_due!(r, 16 * @min).spec["state"] == "ready"
+
+    assert_received {:metered,
+                     %{
+                       interval_start_ms: ^ready,
+                       owner_snapshot: %{"billing_account_id" => "ba_sandbox"}
+                     }}
+
+    assert workload(r).spec["meter_owner"] == nil
+    assert workload(r).spec["auth_checked_at"] == ready
+
+    # The next one is queued with no owner, and stays queued while unread.
+    assert alive_due!(r, 15 * @min).spec["state"] == "ready"
+    second = ready + 15 * @min
+    assert [%{"from" => ^second, "owner" => nil}] = workload(r).spec["pending_meters"]
+    assert [] = metered_segments()
+
+    SalixStore.S3.Fake.clear_blackhole()
+    alive_due!(r, @min)
+    second_end = ready + 30 * @min
+
+    assert_received {:metered,
+                     %{
+                       interval_start_ms: ^second,
+                       interval_end_ms: ^second_end,
+                       owner_snapshot: %{"billing_account_id" => "ba_sandbox"}
+                     }}
+
+    assert [] = metered_segments()
+    w = workload(r)
+    assert w.spec["pending_meters"] == nil
+
+    assert %{"from" => ^second_end, "owner" => %{"billing_account_id" => "ba_sandbox"}} =
+             w.spec["meter_owner"]
+
+    assert w.spec["auth_checked_at"] > ready
+  end
+
+  test "a segment whose owner was read after an outage is charged to that account, also when the Group changes before its retry",
+       %{reservation: r} do
+    ledger!()
+    billed!(r, "ba_first")
+    ready = running!(r)
+    SalixStore.S3.Fake.blackhole({:fail, 503, :get, SalixStore.Keys.ctl_group(r.group_id)})
+    on_exit(&SalixStore.S3.Fake.clear_blackhole/0)
+
+    alive_due!(r, 16 * @min)
+    alive_due!(r, 15 * @min)
+    second = ready + 15 * @min
+    assert [%{"from" => ^second, "owner" => nil}] = workload(r).spec["pending_meters"]
+
+    # Read again, the owner is written into the queue before the meter is
+    # asked; the ledger keeps the charge but its answer is lost.
+    SalixStore.S3.Fake.clear_blackhole()
+    SystemsRuntime.put_env(:salix_web, :coding_test_meter_lost_acks, 1)
+    alive_due!(r, @min)
+
+    assert [%{"from" => ^second, "owner" => %{"billing_account_id" => "ba_first"}}] =
+             workload(r).spec["pending_meters"]
+
+    billed!(r, "ba_second")
+    alive_due!(r, @min)
+    assert workload(r).spec["pending_meters"] == nil
+
+    assert_received {:metered,
+                     %{
+                       interval_start_ms: ^second,
+                       duration_seconds: 900,
+                       owner_snapshot: %{"billing_account_id" => "ba_first"}
+                     }}
+
+    refute_received {:metered, %{interval_start_ms: ^second}}
   end
 end

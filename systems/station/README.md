@@ -1,8 +1,8 @@
 # Comma station
 
 The station is the resident process on every machine that serves Comma: user devices, Cloud VMs and Compute
-workloads. It replaces the Go `salix-connect` connector. Conversations with external runtimes (Codex, Claude) are
-station-local chats, as in Comma. The station keeps each chat, its messages, its state and the native session.
+workloads. It replaces the Go `salix-connect` connector. Conversations with external runtimes (Codex, Claude Code,
+Antigravity CLI) are station-local chats, as in Comma. The station keeps each chat, its messages, its state and the native session.
 Salix hands a Worker's input to a chat and reads the chat's outcome.
 
 - The code is Comma's station (`AFK-surf/still.fail` `station/`, imported from `9c5146d9`), extended with what

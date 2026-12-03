@@ -81,6 +81,36 @@ const statusSchema = lazySchema(() =>
   z.enum(["pending", "accepted", "declined", "withdrawn", "expired"])
 );
 
+const cftSourceSchema = lazySchema(() =>
+  z.object({
+    kind: z.string(),
+    org_name: z.string().nullable(),
+    swarm_name: z.string().nullable(),
+    destination: z
+      .object({
+        provider: z.string(),
+        chat_id: z.string().nullable(),
+        thread_id: z.string().nullable(),
+      })
+      .nullable(),
+    reply: z
+      .object({
+        status: z.enum([
+          "pending_review",
+          "publishing",
+          "published",
+          "published_confirmed",
+          "suppressed",
+          "publish_uncertain",
+        ]),
+        draft: z.string().nullable(),
+        published_content: z.string().nullable(),
+        published_at: z.number().nullable(),
+      })
+      .nullable(),
+  })
+);
+
 const incomingSchema = lazySchema(() =>
   z
     .object({
@@ -96,8 +126,16 @@ const incomingSchema = lazySchema(() =>
         .nullable(),
       created_at: z.number().nullable(),
       expires_at: z.number().nullable(),
+      cft: cftSourceSchema.optional(),
     })
     .strip()
+);
+
+const incomingPageSchema = lazySchema(() =>
+  z.object({
+    data: z.array(incomingSchema),
+    next_cursor: z.string().nullable().optional(),
+  })
 );
 
 const targetSchema = lazySchema(() =>
@@ -132,6 +170,73 @@ const sentSchema = lazySchema(() =>
     .strip()
 );
 
+const personalLinkPath = "/v1/comma/me/cft-personal-links";
+
+/**
+ * A workspace still being set up (a new member's Team Workspace) answers its reads with 202 `workspace_provisioning`.
+ * A shown page then reads again after the server's `retry_after_seconds`, clamped to 1–10 s, until the workspace is
+ * ready: one read at a time per shown page, none once the page closes.
+ */
+const provisioningSchema = z
+  .object({
+    error: z.literal("workspace_provisioning"),
+    retry_after_seconds: z.number().optional(),
+  })
+  .strip();
+const PROVISIONING_WAIT_S = { min: 1, max: 10 };
+/**
+ * After a failed read (not a workspace being set up) a shown page reads again by itself after 5 s, doubling to at most
+ * 60 s while reads keep failing: at most one read a minute per shown page, none once it closes or a read succeeds.
+ */
+const FAILED_RETRY_S = { first: 5, max: 60 };
+
+/** A page's running read: the workspace it reads (null before one resolves), and whether it was asked for again. */
+type Reading = { target: string | null; again: { ask: boolean } | null };
+const personalLinkSchema = lazySchema(() =>
+  z.object({
+    org_id: z.string(),
+    org_name: z.string(),
+    linked_at: z.string().nullable(),
+  })
+);
+
+const swarmRequestSchema = lazySchema(() =>
+  z.object({
+    id: z.string(),
+    title: z.string(),
+    content: z.string(),
+    status: z.enum([
+      "pending",
+      "queued",
+      "running",
+      "completed",
+      "failed",
+      "cancelled",
+      "dispatch_uncertain",
+    ]),
+    report_content: z.string().nullable(),
+    created_at: z.number(),
+    recipient: z.object({
+      org_name: z.string(),
+      swarm_name: z.string(),
+      dashboard_url: z.string().nullable(),
+    }),
+  })
+);
+const swarmSentSchema = lazySchema(() =>
+  z.object({ data: z.array(swarmRequestSchema), next_cursor: z.string().nullable() })
+);
+const swarmTargetsSchema = lazySchema(() =>
+  z.object({
+    data: z.array(
+      z.object({
+        org_id: z.string(),
+        org_name: z.string(),
+        swarms: z.array(z.object({ swarm_id: z.string(), name: z.string() })),
+      })
+    ),
+  })
+);
 const linkSchema = lazySchema(() =>
   z
     .object({
@@ -364,15 +469,29 @@ export function contactsOf(
   );
 }
 
+/** The server's answer while Swarm requests are switched off for the deployment. */
+const SWARM_OFF = "swarm_task_requests_disabled";
+/** How long a workspace's Swarm lists are not asked for after the server said they are off. */
+const SWARM_OFF_RECHECK_MS = 10 * 60_000;
 export class TaskRequests {
   readonly #ctx: Ctx;
   readonly #workspaces: Workspaces;
   readonly #live: Live;
   /** What each shown page (`prefer`) has. */
   readonly #shown = new Map<string, Shown>();
+  readonly #incomingExtras = new Map<string, Map<string, TaskRequestIncoming>>();
   /** Monotonic per-prefer sequence so stale in-flight responses from a previous workspace never overwrite newer state. */
   readonly #loadSeq = new Map<string, number>();
+  /** The read running for a page (`prefer`), and whether it was asked for again meanwhile. */
+  readonly #reading = new Map<string, Reading>();
+  /** Failed reads in a row, by page (`prefer`): how long the next retry waits. */
+  readonly #failures = new Map<string, number>();
   #accountKey: string | null = null;
+  /**
+   * When the server last said Swarm requests are switched off (`503 swarm_task_requests_disabled`, a rollout flag),
+   * by workspace: its Swarm lists are not asked for again for `SWARM_OFF_RECHECK_MS`, instead of on every read.
+   */
+  readonly #swarmOffAt = new Map<string, number>();
 
   constructor(ctx: Ctx, workspaces: Workspaces) {
     this.#ctx = ctx;
@@ -383,7 +502,15 @@ export class TaskRequests {
       start: (topic) => this.#live.run(topic, this.#load(topic)),
       stop: (topic) => {
         this.#live.stop(topic);
-        this.#shown.delete(String(topic.prefer ?? ""));
+        const prefer = String(topic.prefer ?? "");
+        const workspace = this.#shown.get(prefer)?.workspace;
+        this.#shown.delete(prefer);
+        this.#failures.delete(prefer);
+        if (
+          workspace &&
+          ![...this.#shown.values()].some((shown) => shown.workspace === workspace)
+        )
+          this.#incomingExtras.delete(workspace);
       },
       compute: (topic): Value => ({
         ok: this.#shown.get(String(topic.prefer ?? "")) ?? empty,
@@ -393,7 +520,10 @@ export class TaskRequests {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
       this.#accountKey = key;
+      this.#failures.clear();
       this.#shown.clear();
+      this.#incomingExtras.clear();
+      this.#swarmOffAt.clear();
       for (const topic of this.#topics()) {
         this.#live.stop(topic);
         kernel.store.invalidate(topic);
@@ -434,9 +564,65 @@ export class TaskRequests {
         Effect.tap(() => this.#reread())
       );
 
+    const readOwner = <S extends z.ZodType>(
+      workspace: string,
+      path: string,
+      schema: S
+    ) =>
+      ctx.session
+        .account()
+        .pipe(
+          Effect.flatMap((account) =>
+            ctx.api.request(account, "GET", ownerPath(workspace, path), schema)
+          )
+        );
+
     kernel.calls({
       "taskRequests.refresh": {
         run: () => this.#reread().pipe(Effect.as(null)),
+      },
+      "taskRequests.moreIncoming": {
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const cursor = [...this.#shown.values()].find(
+            (shown) => shown.workspace === workspace && shown.incomingNextCursor
+          )?.incomingNextCursor;
+          if (!cursor) return Effect.succeed(null);
+          const key = this.#accountKey;
+          return readOwner(
+            workspace,
+            `/task-requests?status=all&cursor=${encodeURIComponent(cursor)}`,
+            incomingPageSchema
+          ).pipe(
+            Effect.map((batch) => {
+              if (key === this.#accountKey)
+                this.#updateIncoming(workspace, batch.data, {
+                  cursor,
+                  next: batch.next_cursor ?? null,
+                });
+              return null;
+            })
+          );
+        },
+      },
+      "taskRequests.getIncoming": {
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const request = params.string(p, "request");
+          const key = this.#accountKey;
+          return readOwner(
+            workspace,
+            route`/task-requests/${request}`,
+            incomingSchema
+          ).pipe(
+            Effect.flatMap((row) => {
+              if (key !== this.#accountKey)
+                return Effect.fail(CoreError.invalid("account changed"));
+              this.#updateIncoming(workspace, [row]);
+              return Effect.succeed(row);
+            })
+          );
+        },
       },
       "taskRequests.createInvite": {
         doing: true,
@@ -505,7 +691,63 @@ export class TaskRequests {
               ...(content === undefined ? {} : { content }),
               ...(run ? placement(run, personalBilling) : {}),
             }
-          ).pipe(Effect.map((accepted) => ({ task: accepted.task })));
+          ).pipe(
+            Effect.map((accepted) => {
+              if (this.#incomingExtras.get(workspace)?.has(accepted.id))
+                this.#updateIncoming(workspace, [accepted]);
+              return { task: accepted.task };
+            })
+          );
+        },
+      },
+      "taskRequests.cftReply": {
+        doing: true,
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const request = params.string(p, "request");
+          const action = (p as { action?: unknown } | null)?.action;
+          const content = (p as { content?: unknown } | null)?.content;
+          if (action !== "publish" && action !== "suppress" && action !== "confirm")
+            throw CoreError.invalid("invalid reply action");
+          if (
+            content !== undefined &&
+            (action !== "publish" || typeof content !== "string")
+          )
+            throw CoreError.invalid("invalid reply content");
+          const endpoint = action === "suppress" ? "suppress" : "publish";
+          return change(
+            "POST",
+            ownerPath(
+              workspace,
+              route`/task-requests/${request}/cft-reply/${endpoint}`
+            ),
+            incomingSchema,
+            action === "confirm"
+              ? { confirm_posted: true }
+              : content === undefined
+                ? {}
+                : { content }
+          ).pipe(
+            Effect.tapError(() =>
+              this.#incomingExtras.get(workspace)?.has(request)
+                ? readOwner(
+                    workspace,
+                    route`/task-requests/${request}`,
+                    incomingSchema
+                  ).pipe(
+                    Effect.tap((row) =>
+                      Effect.sync(() => this.#updateIncoming(workspace, [row]))
+                    ),
+                    Effect.ignore
+                  )
+                : this.#reread()
+            ),
+            Effect.map((row) => {
+              if (this.#incomingExtras.get(workspace)?.has(row.id))
+                this.#updateIncoming(workspace, [row]);
+              return null;
+            })
+          );
         },
       },
       "taskRequests.decline": {
@@ -519,7 +761,13 @@ export class TaskRequests {
             ownerPath(workspace, route`/task-requests/${request}/decline`),
             incomingSchema,
             reason === undefined ? {} : { reason }
-          ).pipe(Effect.as(null));
+          ).pipe(
+            Effect.map((row) => {
+              if (this.#incomingExtras.get(workspace)?.has(row.id))
+                this.#updateIncoming(workspace, [row]);
+              return null;
+            })
+          );
         },
       },
       "taskRequests.invitePreview": {
@@ -600,6 +848,64 @@ export class TaskRequests {
             }
           ).pipe(Effect.map((sent) => ({ status: sent.status })));
         },
+      },
+      "taskRequests.startCftLink": {
+        run: (p) =>
+          change(
+            "POST",
+            `${personalLinkPath}/requests`,
+            z.object({ request: z.string() }),
+            { code_challenge: params.string(p, "challenge", 43) }
+          ),
+      },
+      "taskRequests.completeCftLink": {
+        doing: true,
+        run: (p) =>
+          change("POST", personalLinkPath, z.object({ link: personalLinkSchema }), {
+            grant: params.string(p, "grant", 4096),
+            code_verifier: params.string(p, "verifier", 128),
+          }),
+      },
+      "taskRequests.unlinkCft": {
+        doing: true,
+        run: (p) =>
+          change(
+            "DELETE",
+            route`/v1/comma/me/cft-personal-links/${params.string(p, "org")}`,
+            z.object({ status: z.literal("unlinked") })
+          ).pipe(Effect.as(null)),
+      },
+      "taskRequests.sendSwarm": {
+        doing: true,
+        run: (p) =>
+          change(
+            "POST",
+            ownerPath(params.string(p, "workspace"), "/swarm-requests"),
+            swarmRequestSchema,
+            {
+              org_id: params.string(p, "org"),
+              project_id: params.string(p, "swarm"),
+              title: params.string(p, "title", 800),
+              content: params.string(p, "content", 64_000),
+              client_request_id: params.string(p, "key", 128),
+            }
+          ).pipe(Effect.map(({ id }) => ({ id }))),
+      },
+      "taskRequests.swarmDetail": {
+        run: (p) =>
+          readOwner(
+            params.string(p, "workspace"),
+            route`/swarm-requests/${params.string(p, "request")}`,
+            swarmRequestSchema
+          ),
+      },
+      "taskRequests.moreSwarmSent": {
+        run: (p) =>
+          readOwner(
+            params.string(p, "workspace"),
+            `/swarm-requests?before=${encodeURIComponent(params.string(p, "before"))}`,
+            swarmSentSchema
+          ),
       },
       "taskRequests.linkPreview": {
         run: (p) => {
@@ -724,6 +1030,45 @@ export class TaskRequests {
     );
   }
 
+  #updateIncoming(
+    workspace: string,
+    rows: TaskRequestIncoming[],
+    pagination?: { cursor: string; next: string | null }
+  ): void {
+    for (const topic of this.#topics()) {
+      const prefer = String(topic.prefer ?? "");
+      const was = this.#shown.get(prefer);
+      if (
+        !was ||
+        was.workspace !== workspace ||
+        (pagination && was.incomingNextCursor !== pagination.cursor)
+      )
+        continue;
+      let extras = this.#incomingExtras.get(workspace);
+      if (!extras) this.#incomingExtras.set(workspace, (extras = new Map()));
+      const byId = new Map(was.received?.map((row) => [row.id, row]));
+      for (const row of rows) {
+        if (byId.has(row.id) && !extras.has(row.id)) {
+          if (pagination) continue;
+        } else {
+          extras.set(row.id, row);
+        }
+        byId.set(row.id, row);
+      }
+      const received = [...byId.values()];
+      this.#shown.set(
+        prefer,
+        share(was, {
+          ...was,
+          received,
+          incoming: received.filter((row) => row.status === "pending"),
+          ...(pagination ? { incomingNextCursor: pagination.next } : {}),
+        })
+      );
+      this.#ctx.kernel.store.invalidate(topic);
+    }
+  }
+
   #bumpSeq(prefer: string): number {
     const next = (this.#loadSeq.get(prefer) ?? 0) + 1;
     this.#loadSeq.set(prefer, next);
@@ -731,7 +1076,44 @@ export class TaskRequests {
   }
 
   /** The workspace a page prefers (the one it is in), else the first; then both sides' lists. */
+  /**
+   * One read per page at a time. Asked again while one runs (the task stream resyncs on every reconnect), it reads once
+   * more after it, instead of starting a newer read that discards the running one's answer: reads asked faster than
+   * they answer would otherwise never show anything.
+   */
   #load(topic: Topic, askWorkspaces = true): Effect.Effect<void> {
+    const prefer = String(topic.prefer ?? "");
+    return Effect.suspend(() => {
+      // The workspace the page reads now: a read of another one (the workspace switched) is not waited for.
+      const account = this.#ctx.session.current();
+      const target =
+        (account &&
+          this.#workspaces.resolveForAccount(
+            account,
+            prefer,
+            prefer ? { strict: true } : undefined
+          )?.id) ??
+        null;
+      const running = this.#reading.get(prefer);
+      if (running && running.target === target) {
+        running.again = { ask: (running.again?.ask ?? true) && askWorkspaces };
+        return Effect.void;
+      }
+      const reading: Reading = { target, again: null };
+      this.#reading.set(prefer, reading);
+      return this.#read(topic, askWorkspaces).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (this.#reading.get(prefer) === reading) this.#reading.delete(prefer);
+            if (reading.again && this.#live.live(topic))
+              this.#live.run(topic, this.#load(topic, reading.again.ask));
+          })
+        )
+      );
+    });
+  }
+
+  #read(topic: Topic, askWorkspaces: boolean): Effect.Effect<void> {
     const prefer = String(topic.prefer ?? "");
     const seq = this.#bumpSeq(prefer);
     return Effect.gen({ self: this }, function* () {
@@ -742,12 +1124,19 @@ export class TaskRequests {
       if (askWorkspaces && !known?.some((w) => w.id === prefer))
         yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
       if (this.#loadSeq.get(prefer) !== seq) return;
-      const workspace =
-        this.#workspaces.resolveForAccount(
-          account.value,
-          prefer,
-          prefer ? { strict: true } : undefined
-        )?.id ?? null;
+      const resolved = this.#workspaces.resolveForAccount(
+        account.value,
+        prefer,
+        prefer ? { strict: true } : undefined
+      );
+      const workspace = resolved?.id ?? null;
+      const swarmEnabled =
+        workspace !== null &&
+        getWorkspaceCapabilities(resolved).has("cftSwarmRequests");
+      const swarmOffAt = workspace ? this.#swarmOffAt.get(workspace) : undefined;
+      const swarmTargetsAsked =
+        swarmEnabled &&
+        (swarmOffAt === undefined || ctx.now() - swarmOffAt >= SWARM_OFF_RECHECK_MS);
       if (prefer && !workspace) {
         if (this.#loadSeq.get(prefer) !== seq) return;
         this.#shown.set(prefer, { ...empty, workspace: null });
@@ -755,16 +1144,48 @@ export class TaskRequests {
         return;
       }
       const wsQuery = workspace ? `?workspace_id=${encodeURIComponent(workspace)}` : "";
+      // Seconds until a workspace still being set up is asked again; null when no read said so.
+      let provisioningWait: number | null = null;
       const get = <S extends z.ZodType>(path: string, schema: S) =>
-        ctx.api.request(account.value, "GET", path, schema).pipe(Effect.option);
-      const [incoming, grants, targets, sent, links, own] = yield* Effect.all(
+        ctx.api
+          .request(account.value, "GET", path, z.union([provisioningSchema, schema]))
+          .pipe(
+            Effect.flatMap((answer) => {
+              const provisioning = provisioningSchema.safeParse(answer);
+              if (!provisioning.success) return Effect.succeed(answer as z.output<S>);
+              const wait = Math.min(
+                Math.max(
+                  provisioning.data.retry_after_seconds ?? PROVISIONING_WAIT_S.min,
+                  PROVISIONING_WAIT_S.min
+                ),
+                PROVISIONING_WAIT_S.max
+              );
+              provisioningWait = Math.max(provisioningWait ?? 0, wait);
+              return Effect.fail(
+                new CoreError(
+                  "workspace_provisioning",
+                  "the workspace is being set up",
+                  202
+                )
+              );
+            }),
+            Effect.option
+          );
+      const [
+        incoming,
+        grants,
+        targets,
+        sent,
+        links,
+        own,
+        swarmSent,
+        swarmTargets,
+        cftPersonalLinks,
+      ] = yield* Effect.all(
         [
           workspace
             ? // Every status: a person's page keeps what they asked after it is answered.
-              get(
-                ownerPath(workspace, "/task-requests?status=all"),
-                page(incomingSchema)
-              )
+              get(ownerPath(workspace, "/task-requests?status=all"), incomingPageSchema)
             : Effect.succeedNone,
           workspace
             ? get(ownerPath(workspace, "/task-request-grants"), z.array(grantSchema))
@@ -775,13 +1196,46 @@ export class TaskRequests {
           workspace
             ? get(ownerPath(workspace, "/task-request-own"), ownSchema)
             : Effect.succeedNone,
+          swarmEnabled
+            ? get(ownerPath(workspace, "/swarm-requests"), swarmSentSchema)
+            : Effect.succeedNone,
+          swarmTargetsAsked
+            ? ctx.api
+                .request(
+                  account.value,
+                  "GET",
+                  ownerPath(workspace, "/cft-swarm-targets"),
+                  swarmTargetsSchema
+                )
+                .pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => this.#swarmOffAt.delete(workspace))
+                  ),
+                  Effect.tapError((error) =>
+                    Effect.sync(() => {
+                      if (error.code === SWARM_OFF)
+                        this.#swarmOffAt.set(workspace, ctx.now());
+                    })
+                  ),
+                  Effect.option
+                )
+            : Effect.succeedNone,
+          resolved?.kind === "standard"
+            ? get(personalLinkPath, z.object({ links: z.array(personalLinkSchema) }))
+            : Effect.succeedNone,
         ],
         { concurrency: "unbounded" }
       );
       if (this.#loadSeq.get(prefer) !== seq) return;
       const was = this.#shown.get(prefer) ?? empty;
       const shownReceived = value(
-        Option.map(incoming, (p) => p.data as TaskRequestIncoming[]),
+        Option.map(incoming, ({ data }) => {
+          const extras = workspace ? this.#incomingExtras.get(workspace) : undefined;
+          if (!extras?.size) return data;
+          const ids = new Set(data.map((row) => row.id));
+          for (const id of ids) extras.delete(id);
+          return [...data, ...extras.values()];
+        }),
         was.received
       );
       const shownIncoming =
@@ -806,9 +1260,22 @@ export class TaskRequests {
           workspace,
           incoming: shownIncoming,
           received: shownReceived,
+          incomingNextCursor: Option.isSome(incoming)
+            ? (incoming.value.next_cursor ?? null)
+            : was.incomingNextCursor,
+          incomingPageCount: Option.isSome(incoming)
+            ? incoming.value.data.filter((row) => row.status === "pending").length
+            : was.incomingPageCount,
           grants: shownGrants,
           targets: shownTargets,
           sent: shownSent,
+          ...(Option.isSome(swarmSent) ? { swarmSent: swarmSent.value } : {}),
+          ...(Option.isSome(swarmTargets)
+            ? { swarmTargets: swarmTargets.value.data }
+            : {}),
+          ...(Option.isSome(cftPersonalLinks)
+            ? { cftPersonalLinks: cftPersonalLinks.value.links }
+            : {}),
           // Without a workspace there are no grants: its people are those it may send to.
           people:
             shownTargets && (shownGrants || !workspace)
@@ -829,15 +1296,35 @@ export class TaskRequests {
             was.own
           ),
           error:
+            // A workspace still being set up is not a failure: the page waits and reads again.
+            provisioningWait === null &&
             // The own-request mode is not among them: a server without it leaves the switch out.
-            (workspace !== null &&
+            ((workspace !== null &&
               (Option.isNone(incoming) || Option.isNone(grants))) ||
-            Option.isNone(targets) ||
-            Option.isNone(sent) ||
-            Option.isNone(links),
+              Option.isNone(targets) ||
+              Option.isNone(sent) ||
+              Option.isNone(links)),
         })
       );
       ctx.kernel.store.invalidate(topic);
+      let wait: number | null = provisioningWait;
+      if (this.#shown.get(prefer)?.error) {
+        const failures = (this.#failures.get(prefer) ?? 0) + 1;
+        this.#failures.set(prefer, failures);
+        wait = Math.min(FAILED_RETRY_S.first * 2 ** (failures - 1), FAILED_RETRY_S.max);
+      } else this.#failures.delete(prefer);
+      if (wait !== null && this.#live.live(topic))
+        this.#live.run(
+          topic,
+          Effect.sleep(wait * 1000).pipe(
+            Effect.andThen(
+              Effect.suspend(() =>
+                // Another read started meanwhile: it asks again itself if it must.
+                this.#loadSeq.get(prefer) === seq ? this.#load(topic) : Effect.void
+              )
+            )
+          )
+        );
     });
   }
 }

@@ -288,7 +288,7 @@ defmodule SalixIM.Provider.WeCom do
   defp chat_parts("group:" <> chatid), do: {2, chatid}
 
   defp origin(connect) do
-    case SalixIM.Provider.current_tool_context()["trusted_origin"] do
+    case SalixIM.Provider.reply_origin() do
       %{"provider" => "wecom", "provider_context" => %{} = context} = origin ->
         if context["connect_id"] == connect["connect_id"], do: origin, else: %{}
 

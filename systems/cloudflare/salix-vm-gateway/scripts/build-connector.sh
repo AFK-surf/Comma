@@ -6,6 +6,8 @@ OUT="$ROOT/cloudflare/salix-vm-gateway/.build"
 mkdir -p "$OUT"
 cp "$ROOT/runtime-images/runtime-dependencies.lock.json" "$OUT/runtime-dependencies.lock.json"
 cp "$ROOT/cloudflare/salix-vm-gateway/scripts/install-harnesses.mjs" "$OUT/install-harnesses.mjs"
+rm -rf "$OUT/npm-tar"
+cp -R "$ROOT/runtime-images/station/npm-tar" "$OUT/npm-tar"
 cp "$ROOT/runtime-images/station/silk2wav" "$OUT/silk2wav"
 cp "$ROOT/runtime-images/station/file-tools-packages" "$ROOT/runtime-images/station/file-tools-requirements.txt" "$OUT/"
 node -e '

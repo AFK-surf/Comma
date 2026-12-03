@@ -30,6 +30,10 @@ const isRequest = (entry: InboxListEntry): entry is InboxRequestEntry =>
     entry.kind === "people_joined");
 import { isInboxItemUnread, type InboxUnreadMarks } from "./inboxDeletion";
 
+/** A Task's row is two lines high when it has the latest Agent text to show. */
+const hasSubtitle = (entry: InboxListEntry) =>
+  !isRequest(entry) && Boolean(entry.latestAgentText);
+
 export function InboxList({
   groups,
   renderRequest,
@@ -62,6 +66,8 @@ export function InboxList({
   >(undefined);
   const [probe, setProbe] = useState<HTMLDivElement | null>(null);
   const [rowHeight, setRowHeight] = useState(36);
+  // What a Task's second line, its latest Agent text, adds to its row.
+  const [subtitleHeight, setSubtitleHeight] = useState(20);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const rows = useMemo(
     () =>
@@ -85,7 +91,12 @@ export function InboxList({
         width: element.clientWidth,
         height: element.clientHeight,
       });
-    if (probe) setRowHeight(probe.getBoundingClientRect().height);
+    if (probe) {
+      const row = probe.getBoundingClientRect().height;
+      if (row) setRowHeight(row);
+      const subtitle = probe.firstElementChild?.getBoundingClientRect().height;
+      if (subtitle) setSubtitleHeight(subtitle);
+    }
   }, [probe]);
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -93,6 +104,7 @@ export function InboxList({
     getItemKey: useCallback((index) => rows[index]!.item.id, [rows]),
     estimateSize: (index) =>
       rowHeight +
+      (hasSubtitle(rows[index]!.item) ? subtitleHeight : 0) +
       (rows[index]!.heading ? rowHeight - 8 : 0) +
       (index === rows.length - 1 ? 0 : rows[index]!.last ? 12 : 2),
     overscan: 5,
@@ -128,7 +140,10 @@ export function InboxList({
       [focusedIndex, rows.length]
     ),
   });
-  useLayoutEffect(() => virtualizer.measure(), [rowHeight, virtualizer]);
+  useLayoutEffect(
+    () => virtualizer.measure(),
+    [rowHeight, subtitleHeight, virtualizer]
+  );
   const minute = Math.floor(uiClock.now() / 60_000);
   return (
     <ScrollArea
@@ -153,7 +168,11 @@ export function InboxList({
           height: "calc(var(--text-sm--line-height) + var(--spacing-md) * 2)",
           width: 1,
         }}
-      />
+      >
+        <div
+          style={{ height: "calc(var(--text-xs--line-height) + var(--spacing-xxs))" }}
+        />
+      </div>
       <ul
         className="m-0 list-none p-0"
         aria-label={label}
@@ -199,6 +218,7 @@ export function InboxList({
                   groupId={item.groupId}
                   workspaceId={item.workspaceId}
                   title={item.title}
+                  latestAgentText={item.latestAgentText}
                   status={item.status}
                   updatedAt={item.updatedAt}
                   loop={item.loop}

@@ -4,11 +4,15 @@ defmodule BridgeForTeams.BillingAudit do
 
   Billing and Bridge can use separate databases. The ledger scopes, filters,
   and aggregates charges. Bridge supplies display fields for the resulting IDs.
+
+  Totals count every charge of the organization. Only Swarms of a kind the
+  viewer's org role sees (`Memberships.visible_kinds/1`) get a name or may be
+  a filter: another one's rows keep their amounts without a Swarm.
   """
 
   import Ecto.Query
 
-  alias BridgeForTeams.{Projects, Repo}
+  alias BridgeForTeams.{Memberships, Projects, Repo}
   alias BridgeForTeams.Schema.{Project, User}
 
   @text_filters ~w(provider model resource_kind)
@@ -95,15 +99,20 @@ defmodule BridgeForTeams.BillingAudit do
                    )
                    """
 
-  @doc "Validate filters and resolve any Swarm filter in the current organization."
-  def prepare(org, params) do
+  @doc """
+  Validate filters and resolve any Swarm filter in the current organization,
+  for a viewer with `org_role` (`nil` sees only `"standard"` Swarms).
+  """
+  def prepare(org, params, org_role \\ nil) do
+    kinds = Memberships.visible_kinds(org_role)
+
     with {:ok, cursor} <- parse_cursor(params["cursor"]),
          {:ok, from, to} <- time_window(params, cursor),
          {:ok, limit} <- parse_limit(params["limit"]),
          {:ok, source} <- parse_source(params["source"]),
          {:ok, member_id} <- parse_uuid(params["member_user_id"], "member_user_id"),
          {:ok, project_id} <- parse_uuid(params["project_id"], "project_id"),
-         {:ok, group_id} <- project_group(org.id, project_id),
+         {:ok, group_id} <- project_group(org.id, project_id, kinds),
          {:ok, text_filters} <- text_filters(params) do
       filters =
         Map.merge(text_filters, %{
@@ -119,7 +128,14 @@ defmodule BridgeForTeams.BillingAudit do
         [org.id, org.billing_account_id, from, to, member_id, group_id] ++
           Enum.map(@text_filters, &filters[&1]) ++ [source]
 
-      {:ok, %{org_id: org.id, args: args, filters: filters, cursor: cursor && cursor.position}}
+      {:ok,
+       %{
+         org_id: org.id,
+         kinds: kinds,
+         args: args,
+         filters: filters,
+         cursor: cursor && cursor.position
+       }}
     end
   end
 
@@ -149,7 +165,7 @@ defmodule BridgeForTeams.BillingAudit do
         {at, id}
       end
 
-    metadata = load_metadata(query.org_id, rows)
+    metadata = load_metadata(query, rows)
 
     {Enum.map(rows, &detail(&1, metadata)), position}
   end
@@ -205,7 +221,7 @@ defmodule BridgeForTeams.BillingAudit do
     {members, extra_members} = Enum.split(Map.get(buckets, "member", []), @summary_limit)
     {swarms, extra_swarms} = Enum.split(Map.get(buckets, "swarm", []), @summary_limit)
     {models, extra_models} = Enum.split(Map.get(buckets, "model", []), @summary_limit)
-    metadata = load_metadata(query.org_id, members ++ swarms)
+    metadata = load_metadata(query, members ++ swarms)
 
     %{
       total: totals(total),
@@ -227,7 +243,9 @@ defmodule BridgeForTeams.BillingAudit do
     Enum.map(rows, &Map.new(Enum.zip(keys, &1)))
   end
 
-  defp load_metadata(org_id, rows) do
+  defp load_metadata(%{org_id: org_id} = query, rows) do
+    kinds = Map.get(query, :kinds, ["standard"])
+
     member_ids =
       rows
       |> Enum.flat_map(fn row ->
@@ -254,7 +272,7 @@ defmodule BridgeForTeams.BillingAudit do
         %{}
       else
         from(p in Project,
-          where: p.org_id == ^org_id and p.salix_group_id in ^group_ids,
+          where: p.org_id == ^org_id and p.salix_group_id in ^group_ids and p.kind in ^kinds,
           select: {p.salix_group_id, {p.id, p.name}}
         )
         |> Repo.all()
@@ -295,12 +313,13 @@ defmodule BridgeForTeams.BillingAudit do
     %{project_id: id, swarm_name: name}
   end
 
-  defp project_group(_org_id, nil), do: {:ok, nil}
+  defp project_group(_org_id, nil, _kinds), do: {:ok, nil}
 
-  defp project_group(org_id, project_id) do
+  defp project_group(org_id, project_id, kinds) do
     case Projects.get_project(project_id) do
-      {:ok, %{org_id: ^org_id, salix_group_id: group_id}} when is_binary(group_id) ->
-        {:ok, group_id}
+      {:ok, %{org_id: ^org_id, salix_group_id: group_id, kind: kind}}
+      when is_binary(group_id) ->
+        if kind in kinds, do: {:ok, group_id}, else: {:error, :not_found}
 
       _ ->
         {:error, :not_found}

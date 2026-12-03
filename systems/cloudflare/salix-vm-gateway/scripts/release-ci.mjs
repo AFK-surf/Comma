@@ -38,6 +38,7 @@ export function inferWorkerReleaseKind(event, fallback = "gateway_only") {
       file === "systems/cloudflare/salix-vm-gateway/scripts/install-harnesses.mjs" ||
       file === "systems/runtime-images/runtime-dependencies.lock.json" ||
       file === "systems/runtime-images/station/silk2wav" ||
+      file.startsWith("systems/runtime-images/station/npm-tar/") ||
       file === "systems/runtime-images/station/file-tools-packages" ||
       file === "systems/runtime-images/station/file-tools-requirements.txt" ||
       file.endsWith("/Dockerfile"),
@@ -303,6 +304,7 @@ const SANDBOX_RUNTIME_PATHS = [
   ":(top)systems/cloudflare/salix-vm-gateway/scripts/install-harnesses.mjs",
   ":(top)systems/runtime-images/runtime-dependencies.lock.json",
   ":(top)systems/runtime-images/station/silk2wav",
+  ":(top)systems/runtime-images/station/npm-tar",
   ":(top)systems/runtime-images/station/file-tools-packages",
   ":(top)systems/runtime-images/station/file-tools-requirements.txt",
 ];

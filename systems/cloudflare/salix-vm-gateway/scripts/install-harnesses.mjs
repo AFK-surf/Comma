@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, readFileSync, mkdtempSync, mkdirSync, rmSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Build-time dependencies use the existing release lock and its npm integrity.
 // This script does not run during VM wake or archive.
@@ -41,6 +42,15 @@ try {
   if (run("npm", ["--version"]) !== lock.npm.version) throw new Error("Locked npm version did not install");
   const npmRoot = join(run("npm", ["root", "--global"]), "npm");
   for (const { dependency, path } of patches) {
+    if (dependency.package === "tar") {
+      // npm 11 needs the tar 7 API; the adapter runs it on the locked tar 8.
+      run("sh", [join(dirname(fileURLToPath(import.meta.url)), "npm-tar", "install.sh"), npmRoot, path]);
+      const installed = join(npmRoot, "node_modules", "tar", "node_modules", "tar", "package.json");
+      if (JSON.parse(readFileSync(installed, "utf8")).version !== dependency.version) {
+        throw new Error("Locked npm patch did not install: tar");
+      }
+      continue;
+    }
     const target = join(npmRoot, "node_modules", dependency.package);
     const unpacked = join(staging, dependency.package);
     mkdirSync(unpacked);

@@ -88,8 +88,14 @@ export function useMachineAccounts(workspace: string | undefined) {
     }
   };
 
-  const accounts: Record<LocalStationRuntime, LocalStationRuntimeAccounts> | undefined =
-    view?.workspaces.find((entry) => entry.workspaceId === workspace)?.runtimes;
+  // Antigravity CLI's only where the station reports it.
+  const accounts:
+    | (Record<"codex" | "claude", LocalStationRuntimeAccounts> & {
+        agy?: LocalStationRuntimeAccounts | undefined;
+      })
+    | undefined = view?.workspaces.find(
+    (entry) => entry.workspaceId === workspace
+  )?.runtimes;
 
   const change = (runtime: LocalStationRuntime, source: LocalStationAccountSource) =>
     void write(() =>

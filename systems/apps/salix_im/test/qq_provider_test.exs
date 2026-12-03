@@ -594,6 +594,15 @@ defmodule SalixIM.QQProviderTest do
     })
   end
 
+  # A send of a call that bound the acting person apart (`"reply_origin"`).
+  defp bound_send(ctx, params, person, reply) do
+    Provider.call_api(ctx.router_id, "qq", "qq.send_message", %{
+      "connect_id" => ctx.connect["connect_id"],
+      "params" => params,
+      "tool_context" => %{"trusted_origin" => person, "reply_origin" => reply}
+    })
+  end
+
   # A callback of a group that is not a message.
   defp group_event(type, fields) do
     %{
@@ -763,6 +772,32 @@ defmodule SalixIM.QQProviderTest do
              end),
              "missing #{direction} phase #{phase}"
     end
+  end
+
+  test "a call that binds the acting person apart sends by default where its reply sources point, never to the person's chat",
+       ctx do
+    person = origin(ctx, "c2c:" <> @user, "msg_person")
+    reply_chat = "c2c:REPLYUSER0000000000000000000001"
+    reply = origin(ctx, reply_chat, "msg_reply")
+    drain()
+
+    # The reply sources name one chat: the send goes there, whoever the
+    # person is (or nobody).
+    for acting <- [person, nil] do
+      assert {:ok, %{"chat_id" => ^reply_chat}} =
+               bound_send(ctx, %{"text" => "Done."}, acting, reply)
+
+      assert_received {:qq_api, "POST", "/v2/users/REPLYUSER0000000000000000000001/messages", _,
+                       _}
+
+      drain()
+    end
+
+    # They name two chats: no default, and nothing goes out.
+    assert {:error, "chat_id is required outside a QQ source"} =
+             bound_send(ctx, %{"text" => "Done."}, person, nil)
+
+    refute_received {:qq_api, "POST", _path, _body, _authorization}
   end
 
   test "a signed QQ request creates a Task and publishes its card without a model send call",

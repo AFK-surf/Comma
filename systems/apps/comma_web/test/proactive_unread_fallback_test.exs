@@ -156,6 +156,55 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
     refute Enum.any?(messages, &(get_in(&1, ["metadata", "event_type"]) == "provider.message"))
   end
 
+  test "still delivers fallback when Router posts Home reminder before calling proactive.act notify",
+       c do
+    group = c.workspace["default_group_id"]
+    router = c.workspace["router_agent_id"]
+    key = MailInteraction.key("slack", "out-of-order-1")
+
+    assert {:ok, presented} =
+             ConversationServer.mail_interaction(group, c.home, c.user["id"], router, %{
+               "action" => "present",
+               "automatic" => true,
+               "pool" => "reserve",
+               "assessment" => %{
+                 "role" => "act",
+                 "cost" => "Teammate waiting now",
+                 "reversible" => false,
+                 "code" => false,
+                 "signal" => false
+               },
+               "key" => key,
+               "request_id" => "present-out-of-order-1",
+               "text" => "Background handoff",
+               "subject" => "Out-of-order notify",
+               "account_id" => "slack",
+               "thread_id" => "out-of-order-1",
+               "message_id" => "v1",
+               "source_url" => ""
+             })
+
+    # Router posts its visible Home message BEFORE calling proactive.act(notify)
+    # (for example, when ProactiveHandoffGuard refuses end_turn).
+    reminder_text = "Alex asked in #infra whether we can cut the hotfix now."
+    _reminder = append_router_reply!(c, reminder_text)
+
+    assert {:ok, _notified} =
+             HomeMail.action(c.user, %{}, group, %{
+               "action" => "notify",
+               "key" => key,
+               "generation" => presented["generation"],
+               "request_id" => "notify-out-of-order-1",
+               "reason" => "Action needed now"
+             })
+
+    assert [job] = fallback_jobs()
+    assert :ok = ProactiveUnreadFallback.perform(job)
+
+    settle_receive({:telegram_sent, %{"chat_id" => "42001", "text" => sent_text}})
+    assert sent_text == reminder_text
+  end
+
   test "skips fallback when the owner read past the reminder via RouterNotifications.read", c do
     {_key, _notify_req, _} = present_and_notify!(c, "read-check-1")
     [job] = fallback_jobs()

@@ -123,4 +123,4 @@ Plan, credits balance, buying credits and redeeming codes. User only. Never buy 
 | Devices (设备) | Rename or delete a device, local compute. | User |
 | Devices › Allow operations (设备 › 允许操作) | Lets Comma act through the device. Off keeps it read-only. | User turns it on. You (desktop) can only turn it off: `devices set-access`. |
 | Tailscale | The Group's connection to the user's tailnet. | Tool: `tailnet.*`, with the `tailscale` skill |
-| Debug (调试) | Session history, computer use screen, Condensed Workspace settings, voice labs, People. | You (desktop): `client-settings` `sessionHistoryEnabled`, `computerUseScreenEnabled`, `condensedWorkspaceSettingsVisible`, `voiceLabsEnabled`, `peopleEnabled` |
+| Debug (调试) | Session history, computer use screen, Condensed Workspace settings, People. | You (desktop): `client-settings` `sessionHistoryEnabled`, `computerUseScreenEnabled`, `condensedWorkspaceSettingsVisible`, `peopleEnabled` |

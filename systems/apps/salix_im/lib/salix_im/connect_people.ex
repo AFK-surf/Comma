@@ -104,10 +104,15 @@ defmodule SalixIM.ConnectPeople do
   def describe(_connect, _ids), do: %{}
 
   @doc false
+  # `:connect_not_found` only when the connect is gone, disabled or of
+  # another tenant; a read that failed is its own error, so a caller can tell
+  # "no such connect" from "storage did not answer".
   def connect(tenant_id, group_id, connect_id) when is_binary(connect_id) do
     case ProviderConnects.get_active_connect_by_id(group_id, connect_id) do
       {:ok, %{"tenant_id" => ^tenant_id} = connect} -> {:ok, connect}
-      _ -> {:error, :connect_not_found}
+      {:ok, _other_tenant} -> {:error, :connect_not_found}
+      {:error, :not_found} -> {:error, :connect_not_found}
+      {:error, reason} -> {:error, {:connect_unavailable, reason}}
     end
   end
 
@@ -118,7 +123,7 @@ defmodule SalixIM.ConnectPeople do
   defp find_people(%{"provider" => provider} = connect, query)
        when provider in ["feishu", "lark"] do
     cond do
-      email?(query) -> {:ok, lark_by_email(connect, query), true}
+      email?(query) -> lark_by_email(connect, query)
       String.starts_with?(query, "ou_") -> {:ok, List.wrap(lark_person(connect, query)), true}
       true -> lark_by_name(connect, query)
     end
@@ -213,19 +218,27 @@ defmodule SalixIM.ConnectPeople do
   end
 
   # The directory names an open_id for an email; the person's name comes from
-  # a read of that id.
+  # a read of that id. A failed read is not "nobody": `search/4` answers
+  # `:directory_incomplete`, so a caller that replaces a list from the answer
+  # (`BridgeForTeams.InboundPrincipals`) does not drop the person.
   defp lark_by_email(connect, email) do
     api = if connect["provider"] == "lark", do: Lark.API, else: Feishu.API
 
     case api.post(connect, "/contact/v3/users/batch_get_id?user_id_type=open_id", %{
            "emails" => [email]
          }) do
-      {:ok, %{"user_list" => users}} ->
-        for %{"user_id" => "ou_" <> _ = open_id} <- users,
-            do: lark_person(connect, open_id) || entry(open_id, nil, email)
+      {:ok, %{"user_list" => users}} when is_list(users) ->
+        people =
+          for %{"user_id" => "ou_" <> _ = open_id} <- users,
+              do: lark_person(connect, open_id) || entry(open_id, nil, email)
 
-      _ ->
-        []
+        {:ok, people, true}
+
+      {:ok, _no_user_list} ->
+        {:ok, [], true}
+
+      _failed ->
+        {:ok, [], false}
     end
   end
 

@@ -305,10 +305,14 @@ defmodule SalixIM.FeishuChecks do
   # Reproduce `derive_router_agent_from_connect_group/1`'s 0/1/many handling: pick
   # the single router agent for the connect's group; on many, pick the most
   # recently updated; on none, fail closed `:router_not_configured`.
+  #
+  # A `privacy` Group's connect has no Router to smoke-test: its messages go to
+  # per-chat Workers (`SalixIM.PrivacyCftRouter`), never to a Router session.
+  # It fails closed before the Group's Agents are listed.
   defp resolve_router_agent(connect) do
     group_id = trim(connect["group_id"])
 
-    if group_id == "" do
+    if group_id == "" or SalixIM.LarkSuiteInboundGate.privacy_connect?(connect) do
       {:error, :router_not_configured}
     else
       group_id

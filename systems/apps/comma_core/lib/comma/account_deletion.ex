@@ -81,7 +81,8 @@ defmodule Comma.AccountDeletion do
     {"comma_provider_user_links", :user_id},
     {"comma_task_panel_dismissals", :user_id},
     {"comma_assistant_chat_bindings", :user_id},
-    {"comma_admin_access_overrides", :user_id}
+    {"comma_admin_access_overrides", :user_id},
+    {"comma_personal_meeting_settings", :user_id}
   ]
 
   def operation_type, do: @operation_type
@@ -457,6 +458,13 @@ defmodule Comma.AccountDeletion do
       Enum.uniq(personal_guest_collaborator_ids ++ team_guest_collaborator_ids)
 
     delete_personal_domain_rows!(user_id)
+
+    # Revoked auth sessions remain to fence old tokens; clear their
+    # `login_identity_id` before deleting `comma_user_identities` (`ON DELETE RESTRICT`).
+    from(s in "comma_auth_sessions",
+      where: s.user_id == ^user_id and not is_nil(s.login_identity_id)
+    )
+    |> Repo.update_all(set: [login_identity_id: nil])
 
     for {table, column} <- @owned_rows do
       from(r in table, where: field(r, ^column) == ^user_id) |> Repo.delete_all()

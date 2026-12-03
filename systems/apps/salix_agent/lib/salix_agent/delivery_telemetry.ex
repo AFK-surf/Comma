@@ -5,7 +5,7 @@ defmodule SalixAgent.DeliveryTelemetry do
 
   @table __MODULE__.Buffer
   @capacity 256
-  @events ~w(admission_attempt admission_deferred retry_exhausted revision_conflict admission_committed archive_published model_started queue_wait conversation_committed slack_reply)a
+  @events ~w(admission_attempt admission_deferred retry_exhausted revision_conflict admission_committed archive_published model_started queue_wait conversation_committed slack_reply cmft_prepare cmft_forward cmft_commit)a
   @numbers ~w(attempt cached_revision current_revision archived_from archived_through conversation_seq queue_age_ms source_created_at_ms source_sent_at_ms reply_at_ms)a
 
   def create_table do

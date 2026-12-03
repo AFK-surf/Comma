@@ -508,10 +508,14 @@ defmodule BillingCore.FeeControl do
       |> normalize_entitlement_mode()
       |> settle(settlement(attrs))
 
+    # An org spend cap limits spend only. A call estimated at 0 credits (a
+    # confirmed free Router call) spends nothing, so a used-up cap lets it
+    # through. `reason/4` still rejects an inactive account first.
     cap_exceeded =
-      if account_status == "active" and entitlement_mode != :unlimited_metered do
+      if account_status == "active" and entitlement_mode != :unlimited_metered and
+           estimated_credits > 0 do
         Enum.find(Map.get(snapshot, :org_spend_caps, []), fn {_period, remaining} ->
-          remaining == 0 or estimated_credits > remaining
+          estimated_credits > remaining
         end)
       end
 

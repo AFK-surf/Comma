@@ -24,6 +24,29 @@ defmodule CommaWeb.CmftMcpToken do
   workspace or a refused role gets 403. The machine never chooses the
   identity.
 
+  The token also signs the `source_message_ids` of the input its dispatch
+  carried. Threat: a machine cannot name an input Comma never delivered to
+  its Session, but among the Session's unacknowledged inputs (several people's,
+  in a Router's continuous Session) it could pick another person's message,
+  and act with that person's credentials and sign-ins or send Task requests
+  for them. Comma's dispatch is the only authority for these ids:
+  `CommaWeb.StationMcp` takes the person a tool acts for, the catalog, and
+  the source of `task_request.targets`/`task_request.send` only from the ids
+  the token signs that the call also names (all signed ids when it names
+  none). A token without the claim, a station call without a token, or no
+  common id binds no input: no person, and `cmft_source_binding_required` for
+  those two tools.
+
+  A token minted for a Swarm Task Request's own thread also signs `srq_id`
+  and `thread_key` (`cft_req:<srq_id>`). Threat: `task_request.report`
+  publishes a result to the requester and ends their request; without this
+  claim any chat of the Swarm's machine (the Router's continuous thread, or a
+  replayed transcript) could publish for a request it never got. Comma's
+  dispatch (`CommaWeb.CmftSwarmRequests`) is the only authority for it;
+  `CommaWeb.StationMcp` accepts a report only for the signed request, and
+  only while Comma's stored thread mapping still names this token's machine
+  and Project. A token without the claim reports no CMFT request.
+
   The signing key is derived from the Comma auth secret under its own purpose.
   The TTL is 24 hours so a long Worker turn never fails mid-way; revocation
   does not wait for it, because binding, mode and role are checked live on
@@ -37,6 +60,8 @@ defmodule CommaWeb.CmftMcpToken do
   @roles ["router", "worker"]
   @claims ~w(tenant_id group_id project_id agent_id cft_session_id role)a
   @targets ~w(device_id station_id)a
+  @max_source_ids 50
+  @max_source_id_bytes 256
 
   @type claims :: %{
           tenant_id: String.t(),
@@ -46,10 +71,16 @@ defmodule CommaWeb.CmftMcpToken do
           cft_session_id: String.t(),
           role: String.t(),
           device_id: String.t() | nil,
-          station_id: String.t() | nil
+          station_id: String.t() | nil,
+          source_message_ids: [String.t()] | nil,
+          srq_id: String.t() | nil,
+          thread_key: String.t() | nil
         }
 
-  @doc "Signs `claims`; `{:ok, token, expires_at_unix_seconds}`."
+  @doc """
+  Signs `claims`; `{:ok, token, expires_at_unix_seconds}`. `source_message_ids`
+  (the dispatched input's ids, at most 50) defaults to none.
+  """
   @spec sign(claims(), keyword()) :: {:ok, String.t(), integer()} | {:error, term()}
   def sign(claims, opts \\ []) when is_map(claims) do
     ttl = Keyword.get(opts, :ttl_seconds, ttl_seconds())
@@ -57,7 +88,7 @@ defmodule CommaWeb.CmftMcpToken do
     exp = now + ttl
 
     with {:ok, key} <- key(),
-         {:ok, payload} <- payload(claims) do
+         {:ok, payload} <- payload(claims, []) do
       token =
         Plug.Crypto.sign(key, @salt, Map.put(payload, :exp, exp),
           signed_at: now * 1000,
@@ -68,14 +99,18 @@ defmodule CommaWeb.CmftMcpToken do
     end
   end
 
-  @doc "Verifies a bearer token; `{:ok, claims}` or `{:error, :invalid_token}`."
+  @doc """
+  Verifies a bearer token; `{:ok, claims}` or `{:error, :invalid_token}`. A
+  token signed before the `source_message_ids` claim existed verifies with
+  `source_message_ids: nil` (bound to no input).
+  """
   @spec verify(String.t()) :: {:ok, claims()} | {:error, :invalid_token | :not_configured}
   def verify(token) when is_binary(token) and byte_size(token) <= @max_token_bytes do
     with {:ok, key} <- key(),
          {:ok, %{exp: exp} = data} when is_integer(exp) <-
            Plug.Crypto.verify(key, @salt, token, max_age: :infinity),
          true <- exp > SystemsClock.system_time(:second),
-         {:ok, claims} <- payload(Map.delete(data, :exp)) do
+         {:ok, claims} <- payload(Map.delete(data, :exp), nil) do
       {:ok, claims}
     else
       {:error, :not_configured} -> {:error, :not_configured}
@@ -93,9 +128,15 @@ defmodule CommaWeb.CmftMcpToken do
     end
   end
 
-  defp payload(claims) do
+  defp payload(claims, sources_default) do
     fetch = &(Map.get(claims, &1) || Map.get(claims, Atom.to_string(&1)))
     values = Map.new(@claims, &{&1, fetch.(&1)})
+
+    sources =
+      case fetch.(:source_message_ids) do
+        nil -> sources_default
+        ids -> ids
+      end
 
     targets =
       Map.new(@targets, fn key ->
@@ -105,7 +146,12 @@ defmodule CommaWeb.CmftMcpToken do
         end
       end)
 
+    request = {fetch.(:srq_id), fetch.(:thread_key)}
+
     cond do
+      not valid_request?(request) ->
+        {:error, :invalid_claims}
+
       not Enum.all?(values, fn {_k, v} -> is_binary(v) and v != "" end) ->
         {:error, :invalid_claims}
 
@@ -115,10 +161,35 @@ defmodule CommaWeb.CmftMcpToken do
       Enum.count(targets, fn {_k, v} -> not is_nil(v) end) != 1 ->
         {:error, :invalid_claims}
 
+      not valid_sources?(sources) ->
+        {:error, :invalid_claims}
+
       true ->
-        {:ok, Map.merge(values, targets)}
+        {:ok,
+         values
+         |> Map.merge(targets)
+         |> Map.merge(%{
+           source_message_ids: sources,
+           srq_id: elem(request, 0),
+           thread_key: elem(request, 1)
+         })}
     end
   end
+
+  defp valid_request?({nil, nil}), do: true
+
+  defp valid_request?({"srq_" <> _ = id, "cft_req:" <> key_id})
+       when byte_size(id) <= @max_source_id_bytes,
+       do: key_id == id
+
+  defp valid_request?(_request), do: false
+
+  defp valid_sources?(nil), do: true
+
+  defp valid_sources?(ids) when is_list(ids) and length(ids) <= @max_source_ids,
+    do: Enum.all?(ids, &(is_binary(&1) and &1 != "" and byte_size(&1) <= @max_source_id_bytes))
+
+  defp valid_sources?(_ids), do: false
 
   defp key do
     case SystemsRuntime.get_env(:comma_core, :auth, [])[:secret] do

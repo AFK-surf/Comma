@@ -455,6 +455,13 @@ defmodule SalixIM.Triage.Ledger do
       |> Map.put("source_refs_sha256", source_refs_sha256)
 
     case evaluator do
+      %{"schema" => "comma.triage-intake-gate.v1"} = proof ->
+        run
+        |> Map.put("provider", proof["provider"])
+        |> Map.put("model", proof["model"])
+        |> Map.put("model_request_count", 1)
+        |> maybe_put_review_artifact(proof)
+
       %{"schema" => "comma.triage-worker-assignment.v1"} = proof ->
         run |> Map.put("model_request_count", 0) |> maybe_put_review_artifact(proof)
 

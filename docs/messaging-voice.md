@@ -41,10 +41,11 @@ It verifies raw bytes locally (the Elixir reference library re-encodes JSON). A 
 A send with no answer, 408, 502, 503, 504 or key in progress repeats under its idempotency key: three requests, 20 s. A 4xx returns `imessage_send_rejected`, `delivery_status=not_sent`, with diagnostics; else no Message ID returns `imessage_delivery_unknown`. Unknown text returns `resend_token`: for 24 h a resend sends only if Photon lists no such text.
 An image or file is an upload and one attachment send; an upload failure sends nothing.
 `imessage.send_file` streams up to 100 MiB, else `imessage_file_too_large` before a request (stage error `size_limit`). The relay refuses files.
-Agent discovery exposes text, image, and file sends, with `reply_to_message_id`. Spectrum SDK features do not prove v2 REST support. Existing callers can call `imessage.react`. Targets must belong to the bound Space.
-Only HTTP 409 `SPACE_NOT_SENDABLE` with detail `Replies are not supported for this Space` permits one ordinary send without the parent, under a new key; success includes `reply_fallback=ordinary_message`.
-For reactions, that refusal or 422 `UNSUPPORTED_CONTENT` returns `imessage_reaction_unsupported`. A removal returns it with no request. Nothing else falls back.
-An inbound parent ID adds `[Replying to message <id> by …]`, at most 500 characters; a missing original stays explicit. Without one, input marks the target unavailable and the Agent asks for quoted text.
+Agent discovery exposes text, image, and file sends with `reply_to_message_id`. Existing callers can call `imessage.react`. Targets must belong to the bound Space.
+Untargeted Photon sends answering an inbound message with a parent ID reply inline to it, except `resend_token` retries.
+Only 409 `SPACE_NOT_SENDABLE` (`Replies are not supported for this Space`) permits one plain resend under a new key (`reply_fallback=ordinary_message`).
+For reactions, that refusal or 422 `UNSUPPORTED_CONTENT` returns `imessage_reaction_unsupported`; removals return it with no request. Nothing else falls back.
+An inbound parent ID adds `[Replying to message <id> by …]` (≤500 chars); missing originals stay explicit. Without one, input marks it unavailable and the Agent asks for quoted text.
 While the Agent works, Comma repeats the typing indicator every 10 s per chat, within Photon's five requests per second.
 
 A bound person's Messages within 2 s of each other (media and its text) form one Router input, sent 2 s after the last is seen, at most 10 s. A waiting burst is not checkpointed; a crash replays it.
@@ -96,114 +97,102 @@ References use Telegram IDs, never Salix or guessed ones. Comma never retries an
 
 ## Voice calls
 
-Twilio and `comma.voice.v1` calls enter `salix_voice`. GPT-Live delegates to the Group's Router.
-A Team Workspace has no voice calls: Comma's voice routes answer it 403.
+Twilio and `comma.voice.v1` calls enter `salix_voice`; GPT-Live delegates to the Router. Team Workspace voice routes answer 403.
 
-- **CallActor.** `SalixVoice.CallActor` owns the call's profile, model, carrier, transcript, delegations, deadline, and charge, not durably. Once model and carrier are up, it greets and sends the Router `voice.call_started`; `voice.call_ended` gives the reason and open delegations.
-- **Router tools.** `im_api.voice.say` speaks and answers any delegation. `voice.note` adds quiet context. `voice.hang_up` says an optional farewell, ending the call in 10 s. Text is up to 16,000 bytes, for a call of the tool's Group and connect. An ended call returns `voice_call_ended`. Do not retry.
-- **Authority.** A call is private: `voice.say` reaches only that call. A phone caller is a provider user of the voice connect; a WebSocket caller is its key's principal.
+- **CallActor.** `SalixVoice.CallActor` keeps call state in memory. It greets without waking the Router. Delegations carry the last 6 turns (3 KB); `voice.call_ended`, reason and open ones.
+- **Router tools.** `im_api.voice.say` speaks, `voice.note` adds quiet context; both take `task_id`, `task_title` (256 B). A `say` answers the turn's pending request or, naming a Task, hands it over (`progress`); else all the Task's. `voice.hang_up` ends it 10 s after any farewell. Text ≤ 16,000 B, to its Group and connect's call; ended: `voice_call_ended`, no retry.
+- **Authority.** `voice.say` reaches only its call. Callers: phone, voice connect provider users; WebSocket, the key's principal.
 
 ### Limits, drain and billing
 
-- `max_calls_per_node` calls per node, else `node_full`. `max_call_seconds` ends a call after a spoken notice.
-- The carrier attaches within 20 s (Twilio) or 5 s (WebSocket), and GPT-Live starts within 15 s of the [profile](#voice-profile), or the call ends.
-- Pod pre-stop runs `SalixVoice.Drain.drain/0` once readiness is withdrawn. New calls get `draining`. Live calls hear a notice, end in 5 s; at 8 s drain ends all.
+- Over `max_calls_per_node`: `node_full`. `max_call_seconds` ends calls after a notice.
+- The carrier attaches in 20 s (Twilio) or 5 s (WebSocket), and GPT-Live within 15 s of the [profile](#voice-profile), or the call ends.
+- Pod pre-stop runs `SalixVoice.Drain.drain/0` after readiness is withdrawn: new calls get `draining`, live ones a notice and an end in 5 s, all by 8 s.
 
-`BillingCore.VoiceMetering` authorizes at admission and before model start; a financial refusal starts no model. Ended calls charge the Group billing owner (`resource_kind: "voice"`, key `voice:<carrier>:<carrier call ID>`, model and carrier seconds). Transport loss bills at least elapsed model time.
-No voice prices are seeded: charges stay pending until backfilled. A Group without a billing owner pays nothing.
+`BillingCore.VoiceMetering` authorizes at admission and model start; refused, no model starts. Ended calls charge the Group's billing owner (`resource_kind: "voice"`, key `voice:<carrier>:<carrier call ID>`, model and carrier seconds). Transport loss bills at least model time.
+No voice prices are seeded; charges pend until backfilled. A Group without billing owner pays nothing.
 `salix.voice.*` metrics label only `transport`, `reason`, `outcome`.
 
 ## Twilio admission
 
-1. `POST /v1/voice/twilio/{incoming,pin,status}` checks `X-Twilio-Signature` over the public URL and exact POST parameters. Failure: 403, no TwiML. Bodies over 16 KB return 413.
-2. `To` must be a platform line, and `From` a number bound on it.
-3. Full STIR/SHAKEN attestation (`TN-Validation-Passed-A`) passes. Other callers enter the number's PIN at `POST /v1/voice/twilio/pin`; a number without a PIN is refused.
-4. `SalixVoice.admit/1` checks drain, enablement, the OpenAI key, capacity, and the Group's call.
+1. `POST /v1/voice/twilio/{incoming,pin,status}` checks `X-Twilio-Signature` over public URL and exact POST parameters: else 403, no TwiML. Over 16 KB: 413.
+2. `To` is a platform line, `From` a number bound on it.
+3. Full STIR/SHAKEN attestation (`TN-Validation-Passed-A`) passes. Others enter the number's PIN at `POST /v1/voice/twilio/pin`; no PIN, no call.
+4. `SalixVoice.admit/1` checks drain, enablement, OpenAI key, capacity, the Group's call.
 5. Salix answers `<Connect><Stream>` to `/v1/voice/twilio/stream/<token>`.
 
-Past the signature check, Salix speaks a refusal and hangs up.
-A PIN has 4 to 8 digits, kept as a salted PBKDF2-SHA256 hash. `pin_max_failures` failures lock the number for `pin_lockout_seconds`. Success or a new PIN clears the count.
+Past the signature check, refusals are spoken, then hung up.
+PINs (4 to 8 digits) are salted PBKDF2-SHA256 hashes. `pin_max_failures` failures lock the number for `pin_lockout_seconds`; success or a new PIN resets.
 
-The stream token is an HMAC-SHA256 over call, connect, Group, `CallSid` and a 60 s expiry, keyed from the deployment credential root; an invalid one gets 404 before the upgrade.
-At Twilio's `start` frame, the actor refuses a wrong or missing `callSid` and a second socket. The end sends a best-effort Calls API hangup.
+Stream tokens are HMAC-SHA256 of call, connect, Group, `CallSid` and a 60 s expiry, keyed by the deployment credential root; invalid: 404 before the upgrade.
+At Twilio's `start` frame the actor refuses a wrong or missing `callSid` and a second socket. The end sends a best-effort Calls API hangup.
 
 | Check | Threat | Authority | Verifier | Failure |
 | --- | --- | --- | --- | --- |
 | Twilio signature | Forged webhook starts paid calls, skips caller checks | Twilio auth token | `TwilioWebhook` | 403 |
-| Stream token | Stream URL holder takes over or hears a call | Signed webhook, the sole minter | `StreamToken`, `CallActor` | 404 or no attach |
+| Stream token | Stream URL holder takes over or hears a call | Signed webhook (sole minter) | `StreamToken`, `CallActor` | 404 or no attach |
 | Voice key kind | Leaked inbound key opens paid sessions | Group API key store | `SalixWeb.Auth` | 401 |
+| Resume token | Another socket takes over a call | `session.started` of the call | `CallActor` | 4404 |
 
 Twilio and OpenAI have no Elixir SDK: `Carrier.Twilio`, `TwilioClient`, `Model.GptLive`, `OpenAIVoices` isolate them.
 
 ## Caller numbers
 
-Each voice Group has one `voice` IM Connect, elected by the `ProviderIdentity` reservation `voice:group:<group_id>`. It lists up to 20 verified numbers and delivers every call, WebSocket too.
+Each voice Group has one `voice` IM Connect (`ProviderIdentity` reservation `voice:group:<group_id>`) listing up to 20 verified numbers; it delivers all calls.
 
-A number binds once Twilio Verify approves an SMS code (10 codes per Group, 5 per number, an hour).
-Each binding reserves `voice:<carrier>:<line>:<e164>`, so a number on a line routes to one connect. A number held by another Group gets 409 `voice_number_in_use`.
-Removal ends its live call (`revoked`). A holder that drops the number routes nothing; another Group may take it 60 s later.
-Comma exposes `/v1/comma/workspaces/:workspace_id/integrations/voice` for the default Group, without the connect, PIN hash or custom voice ID; `call_readiness` needs no line.
+A number binds once Twilio Verify approves an SMS code (hourly 10 a Group, 5 a number).
+Each binding reserves `voice:<carrier>:<line>:<e164>`: one connect per number and line. Another Group's number gets 409 `voice_number_in_use`.
+Removal ends its live call (`revoked`). A dropped number routes nothing; another Group may take it 60 s later.
+Comma's `/v1/comma/workspaces/:workspace_id/integrations/voice` shows the default Group, no connect, PIN hash or custom voice ID; `call_readiness` needs no line.
 
 ## WebSocket voice API
 
-`GET /v1/agent-groups/{group_id}/voice` returns readiness, `busy`, formats, limits, and `sessions_url`. `GET .../voice/sessions` upgrades to one session with subprotocol `comma.voice.v1`.
-Both need `Authorization: Bearer salix_vk_...` for the path Group, never a URL key. Before the upgrade: 401 for a bad key, 400 without the subprotocol, 503 when draining.
-Text frames are JSON objects of at most 16 KB, named by `type`. Both sides ignore unknown fields and types. Breaking changes ship as `comma.voice.v2`.
+`GET /v1/agent-groups/{group_id}/voice` gives readiness, `busy`, formats, limits, `sessions_url`. `GET .../voice/sessions` upgrades to a `comma.voice.v1` session.
+Both need `Authorization: Bearer salix_vk_...` of the path Group, never a URL key. Pre-upgrade: 401 bad key, 400 no subprotocol, 503 draining.
+Text frames: JSON objects ≤16 KB, named by `type`. Both sides ignore unknown fields and types. Breaking changes ship as `comma.voice.v2`.
+`state`: `listening` `speaking` `thinking` `working`; `status`: `started` `progress` `done` `failed`.
 
 | From | Message |
 | --- | --- |
-| Client | `session.start {audio_format, client, display_name?}`, first, within 10 s. Format `pcmu_8k` or `pcm16_24k` (little-endian mono). `client` is `name/version` |
-| Salix | `session.started {call_id, audio_format, max_duration_s}` |
-| Both | Binary audio, at most 16 KB per frame |
-| Salix | `output.clear`: drop queued playback |
-| Salix | `output.mark {name}`; the client answers `output.played {name}` at playback |
-| Salix | `transcript {role, text, final}`, role `caller` or `agent` |
-| Client | `session.end` |
-| Salix | `session.ended {reason, duration_s}`, then the close |
-| Salix | `error {code, message}`, `code` the integer close code |
+| Client | `session.start {audio_format, client, display_name?}` first. Format `pcmu_8k`/`pcm16_24k` (LE mono); `client` is `name/version` |
+| Client | Or `session.resume {resume_token, audio_format, client}` |
+| Salix | `session.started {call_id, audio_format, max_duration_s, agent_name?, router_call?, resume_token, resumed}`, later `call.identity` |
+| Salix | `call.state {state}`, `delegation.updated {delegation_id, status, summary?, task_id?, task_title?}` |
+| Client | `client.metrics {underruns, jitter_ms, buffer_ms, rtt_ms}`, 5 s apart; `underruns` cumulative |
+| Both | Binary audio, ≤16 KB a frame |
+| Salix | `output.clear` drops queued playback; `output.mark {name}` gets `output.played {name}` once played |
+| Salix | `transcript {role, text, final}`, role `caller`/`agent` |
+| Both | Client `session.end`; Salix `session.ended {reason, duration_s}`, then the close |
+| Salix | `error {code, message}`, `code` the close code |
 
-| Close | Cause |
-| --- | --- |
-| 1000 | Normal end or the reason in `session.ended` |
-| 4400 | Bad frame or order, or caller audio over 1.25x real time past a 5 s burst |
-| 4401 | Key disabled, deleted or expired, or Group deleted |
-| 4408 | No `session.start` in 10 s, no audio for 60 s, or no pong for 45 s |
-| 4409 | The Group has an active call |
-| 4410 | Client playback more than 8 s behind |
-| 4503 | Draining, disabled, unconfigured, node full, or GPT-Live down |
+Closes: 1000 normal end (reason in `session.ended`); 4400 bad frame or order, or caller audio over 1.25x real time past a 5 s burst; 4401 key disabled, deleted or expired, or Group deleted; 4404 bad or expired resume token; 4408 no `session.start` in 10 s, audio in 60 s or pong in 45 s; 4409 Group busy; 4410 playback 10 s behind; 4503 draining, disabled, unconfigured, node full, GPT-Live down.
+A socket lost without `session.end` or close frame, or closed 4408 (pong)/4410, may resume on any node in 15 s, replaying open and 8 last requests; speech waits; a new Group call ends it.
 
 [`comma-voice`](../systems/voice/comma-voice/README.md) is the reference client and E2E driver. HTTPS uses the same session and CallActor ([routes and bounds](../clients/apps/apple/README.md#https-voice-transport)).
 
 ## Voice agent API keys
 
-A voice agent key is the `voice` kind of the Agent Group API Key record (`Salix.Control.GroupApiKeys`), with its hash-only storage, one-time plaintext, status, expiry, creator, and principal rules.
+A voice agent key is the `voice` kind of the Agent Group API Key record (`Salix.Control.GroupApiKeys`): hash-only storage, one-time plaintext, status, expiry, creator and principal rules.
 
-| Property | Inbound key | Voice agent key |
-| --- | --- | --- |
-| Prefix | `salix_gk_` | `salix_vk_` |
-| Opens | Router post-message, Loop events | Voice readiness and sessions only |
-| Minted by | Comma, Salix dashboard, tenant API, Router `inbound_api` tools | Comma, Salix dashboard, tenant API |
-| Cap per Group | 20 | 20, counted separately |
-
-The prefix selects the kind before the hash lookup; the stored kind must match. Routers cannot mint voice keys, so prompt injection gets no billable credential.
+A `salix_vk_` key opens only voice readiness and sessions (`salix_gk_` inbound: Router post-message, Loop events); 20 per Group, counted apart. The prefix selects the kind before the hash lookup; the stored kind must match. Comma, dashboard and tenant API mint both; Router `inbound_api` tools only inbound ones: prompt injection gets no billable credential.
 Rows default to `inbound`. Routes: Salix `/v1/runtime/agent-groups/:group_id/voice/api-keys`, Comma `/v1/comma/workspaces/:workspace_id/voice-api-keys`.
-Disable, delete, and Group deletion reach live calls via `:pg`: a notice, then close 4401. Key expiry ends calls. A session start sets `last_used_at`.
+Disable, delete and Group deletion reach live calls via `:pg`: a notice, then 4401; expiry ends calls. A session start sets `last_used_at`.
 
 ## Voice settings
 
-Platform settings are one JSON object at `ctl/system/voice.json`, managed at `/dash/voice` or admin `GET`/`PUT /v1/admin/voice/settings` (compare-and-swap). `openai_api_key` and `twilio_auth_token` are write-only: reads show `<field>_configured`, blank keeps the value, `clear_secrets` removes it.
+Platform settings: one JSON object at `ctl/system/voice.json`, managed at `/dash/voice` or admin `GET`/`PUT /v1/admin/voice/settings` (CAS). `openai_api_key` and `twilio_auth_token` are write-only: reads show `<field>_configured`; blank keeps, `clear_secrets` removes.
 
 ## Voice profile
 
-An answer counts at its uncalibrated field threshold (70% to 80% winning probability); its fixed sentence extends the instructions and sets the greeting language. No user or Jev text reaches GPT-Live. Nothing is stored.
+An answer counts at its uncalibrated field threshold (70-80% win probability); its fixed sentence extends the instructions and sets the greeting language. No user or Jev text reaches GPT-Live. Nothing is stored.
 
-`SalixAgent.RouterDecision` sends the newest 12 user and assistant texts of the Router session, 1,500 bytes each, within 12 KiB. Without text, it sends nothing.
-It runs when `decide` is configured, metered as `voice_profile`; after 2.5 s or a failure, the base instructions apply.
+`SalixAgent.RouterDecision` sends the Router session's newest 12 user and assistant texts, 1,500 bytes each, within 12 KiB.
+It runs when `decide` is configured, metered as `voice_profile`; after 2.5 s or failure, base instructions apply.
 
 ## Call preferences
 
-The voice connect's `voice_preferences` (`PUT .../voice/preferences`) hold `voice` (preset, `custom`, or null), `custom_voice`, and `router_calls`. `POST .../voice/custom-voice` makes a voice from a description, 5 per Group a day, and deletes the one it replaces: OpenAI keeps 100. `.../voice/preview` makes a WAV sample, kept by the client; 30 per Group an hour, custom ones billed.
-With `router_calls`, a one-to-one call (not a Signal group) speaks as the Router: its name, own instructions, user notes and newest texts (`RouterPersona`). `voice.call_ended` adds the transcript.
+The voice connect's `voice_preferences` (`PUT .../voice/preferences`) hold `voice` (preset, `custom` or null), `custom_voice`, `router_calls`. `POST .../voice/custom-voice` makes a voice from a description (5 per Group a day) and deletes the old one: OpenAI keeps 100. `.../voice/preview` makes a WAV sample the client keeps; 30 per Group an hour, custom ones billed.
+`router_calls` defaults on (stored `false` stays): one-to-one calls (not Signal groups) speak as the Router once its name and instructions load (`RouterPersona`), adding in the profile budget, each bounded and isolated: `/memory/semantic/{user,agent,people,glossary}.md`, today's episode tail, workspace facts, 5 open Tasks, 20 Router messages. 2+ turn calls are archived to `/memory/calls/<date>-<call_id>.md`, named in `voice.call_ended`.
 
 ## Signal
 

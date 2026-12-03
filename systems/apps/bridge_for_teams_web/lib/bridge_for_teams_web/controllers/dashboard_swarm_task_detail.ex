@@ -24,6 +24,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTaskDetail do
 
   alias BridgeForTeams.{Agents, Conversations}
   alias BridgeForTeamsWeb.Dashboard.SchedulePresentation
+  alias BridgeForTeamsWeb.DashboardSwarmTasks
 
   @message_page 50
   @participant_limit 100
@@ -41,11 +42,12 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTaskDetail do
         participants = participants(project, task_id)
         names = participant_names(participants)
         {schedule, conversation} = schedule(project, conversation)
+        origins = DashboardSwarmTasks.personal_origins(org, project, [conversation])
 
         {:ok,
          %{
            "project" => public_project(project, role),
-           "task" => header(conversation),
+           "task" => Map.put(header(conversation), "personal_comma_source", origins[task_id]),
            "schedule" => schedule,
            "participants" => public_participants(participants, project, org),
            "messages" => public_messages(messages, names, org, project, task_id),

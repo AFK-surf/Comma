@@ -30,6 +30,10 @@ defmodule BridgeForTeams.Schema.OrgMemberCommaBinding do
     field :bound_at, :utc_datetime_usec
     field :accepted_at, :utc_datetime_usec
     field :revoked_at, :utc_datetime_usec
+    # When the binding last became `active` (stamped by `changeset/2`); nil
+    # for a binding made active before the column. CXO global read shows the
+    # Team Workspace from then on, never earlier (`BridgeForTeams.CxoGlobalRead`).
+    field :activated_at, :utc_datetime_usec
     # Monthly credit cap chosen at invitation; applied when the workspace activates.
     field :initial_cap_credits, :integer
 
@@ -81,6 +85,8 @@ defmodule BridgeForTeams.Schema.OrgMemberCommaBinding do
     |> validate_inclusion(:status, @statuses)
     |> validate_number(:binding_version, greater_than_or_equal_to: 1)
     |> validate_number(:initial_cap_credits, greater_than_or_equal_to: 0)
+    |> stamp_activation()
+    |> prepare_changes(&BridgeForTeams.CxoGlobalRead.after_binding_change/1)
     |> unique_constraint([:org_id, :user_id],
       name: :org_member_comma_bindings_org_id_user_id_index
     )
@@ -90,6 +96,12 @@ defmodule BridgeForTeams.Schema.OrgMemberCommaBinding do
     |> unique_constraint([:org_id, :comma_email],
       name: :org_member_comma_bindings_org_comma_email_active_idx
     )
+  end
+
+  defp stamp_activation(changeset) do
+    if get_change(changeset, :status) == "active",
+      do: put_change(changeset, :activated_at, SystemsClock.timestamp(:utc_datetime_usec)),
+      else: changeset
   end
 
   defp blank_to_nil(value) when is_binary(value) do

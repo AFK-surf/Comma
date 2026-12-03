@@ -9,12 +9,23 @@ defmodule SalixMeet.RuntimeEvents do
   alias SalixStore.Crypto
 
   @terminal_statuses ~w(done failed cancelled)
+  @in_call_statuses ~w(provisioning joining waiting_room active)
   @max_streamed_artifacts 2
   @max_streamed_artifact_bytes 30 * 1024 * 1024
   @max_streamed_event_bytes 32 * 1024 * 1024
   @terminal_source_errors ~w(artifact_count_limit artifact_event_size_limit unavailable)
 
   def terminal_statuses, do: @terminal_statuses
+  def in_call_statuses, do: @in_call_statuses
+
+  @doc "True while the bot is still joining, waiting to be admitted, or actively in the call."
+  def in_call?(meeting) when is_map(meeting) do
+    status = meeting["status"] || meeting[:status]
+    left_at = meeting["left_at"] || meeting[:left_at]
+    status in @in_call_statuses and is_nil(left_at)
+  end
+
+  def in_call?(_), do: false
 
   @max_local_artifact_bytes 200 * 1024 * 1024
 
@@ -237,10 +248,23 @@ defmodule SalixMeet.RuntimeEvents do
 
   defp joiner_status_update(event) do
     case trim(event["status"]) do
-      "waiting_room" -> %{"join_requested_at" => now()}
-      "in_meeting" -> %{"status" => "active", "joined_at" => parse_timestamp(event["timestamp"])}
-      "left" -> %{"status" => "processing", "left_at" => parse_timestamp(event["timestamp"])}
-      "error" -> %{"status" => "failed", "error" => trim(event["message"])}
+      "waiting_room" -> %{"join_phase" => "waiting_room", "join_requested_at" => now()}
+      "in_meeting" ->
+        %{
+          "status" => "active",
+          "join_phase" => "in_meeting",
+          "joined_at" => parse_timestamp(event["timestamp"])
+        }
+
+      "left" ->
+        %{
+          "status" => "processing",
+          "join_phase" => "left",
+          "left_at" => parse_timestamp(event["timestamp"])
+        }
+
+      "error" ->
+        %{"status" => "failed", "join_phase" => "error", "error" => trim(event["message"])}
       "guest_fallback" -> %{"joined_as" => "guest"}
       # A Feishu/Lark meeting refused the bot for now (`SalixMeet.LarkBot`).
       "lark_join_blocked" -> %{"lark_join_blocked" => trim(event["lark_reason"])}
@@ -289,7 +313,7 @@ defmodule SalixMeet.RuntimeEvents do
     state
     |> merge_simple(
       update,
-      ~w(status error reason_code summary summary_status summary_error transcript_source artifact_root joined_at left_at joined_as participants)
+      ~w(status join_phase error reason_code summary summary_status summary_error transcript_source artifact_root joined_at left_at joined_as participants)
     )
     |> merge_artifacts(update["artifacts"])
     |> append_list("captions", update["captions"], event_key)

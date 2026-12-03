@@ -21,6 +21,7 @@ import { UserAvatar } from "../../../UserAvatar";
 import { usePeopleAvatars, usePersonName } from "../../../people/usePersonName";
 import { useAvatarUrl } from "../../../useProfileAvatarUrl";
 import { AssistantResponseRow } from "./assistant/AssistantResponseRow";
+import { MessageReplyPreview } from "./assistant/MessageReplyPreview";
 import { MessageBlockExtras } from "./MessageBlockExtras";
 import { MessageCopyAction } from "./MessageCopyAction";
 import { FailedDeliveryNotice } from "./user/FailedDeliveryNotice";
@@ -186,6 +187,22 @@ export const MessageRow = memo(function MessageRow({
     );
   }
 
+  const isQuestionAnswer =
+    Boolean(message.parts?.some((part) => part.kind === "question-answer")) ||
+    Boolean(
+      relationship.replyPreviewTarget?.parts?.some((part) => part.kind === "question")
+    );
+  const userReplyPreview = relationship.replyPreviewTargetId ? (
+    <MessageReplyPreview
+      preferQuestion={isQuestionAnswer}
+      preview={relationship.replyPreview}
+      sourceId={message.messageId}
+      target={relationship.replyPreviewTarget}
+      targetId={relationship.replyPreviewTargetId}
+      variant="user"
+    />
+  ) : null;
+
   return (
     <article
       ref={articleRef}
@@ -197,6 +214,7 @@ export const MessageRow = memo(function MessageRow({
       data-delivery={message.delivery}
       data-message-id={message.messageId}
       data-reply-chain-state={relationship.chainState}
+      data-reply-preview={userReplyPreview ? true : undefined}
       data-slot="chat-user-output"
       data-bubble-tail={
         defaultActorRole === "router" && relationship.bubbleTail ? "right" : undefined
@@ -237,9 +255,10 @@ export const MessageRow = memo(function MessageRow({
           ) : null}
         </>
       ) : null}
-      {/* iMessage-style stack: images, then quotes, then file pills and
+      {/* iMessage-style stack: card citation, images, then quotes, then file pills and
           conversation refs, with the bubble last so it lands nearest the
           composer it flew out of. */}
+      {userReplyPreview}
       <MessageBlockExtras
         groupId={groupId}
         message={messageForExtras}

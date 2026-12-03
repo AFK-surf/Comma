@@ -1,3 +1,4 @@
+import { personalCommaSourceLabel } from "./SwarmTasksPage";
 import { Dropdown } from "@comma/ui/components/dropdown";
 import { ScrollArea, ScrollAreaLoadMore } from "@comma/ui/components/scroll-area";
 import {
@@ -320,6 +321,9 @@ function LoadedTask({
           <div className="bft-page-meta bft-task-meta">
             <State value={header.status} />
             <span>{kindLabel(header.kind)}</span>
+            {data.task.personal_comma_source ? (
+              <span>{personalCommaSourceLabel(data.task.personal_comma_source)}</span>
+            ) : null}
             {header.scheduled ? (
               <span className="bft-tag">{t.scheduledTag}</span>
             ) : null}

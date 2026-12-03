@@ -3983,22 +3983,24 @@ defmodule CommaWeb.RouterTest do
 
     status = conn(:get, voice) |> auth.() |> call() |> expect_json(200)
 
+    # Calls speak as the Router by default.
     assert status["preferences"] == %{
              "voice" => nil,
              "custom_voice" => nil,
-             "router_calls" => false
+             "router_calls" => true
            }
 
     assert "quartz" in status["voices"]
 
-    # A preset voice and Router calls are kept separately.
-    assert %{"voice" => %{"kind" => "preset", "name" => "quartz"}, "router_calls" => false} =
+    # A preset voice and Router calls are kept separately; turning Router
+    # calls off is kept.
+    assert %{"voice" => %{"kind" => "preset", "name" => "quartz"}, "router_calls" => true} =
              put_prefs.(%{"voice" => %{"kind" => "preset", "name" => "quartz"}})
              |> expect_json(200)
              |> Map.fetch!("preferences")
 
-    assert %{"voice" => %{"name" => "quartz"}, "router_calls" => true} =
-             put_prefs.(%{"router_calls" => true})
+    assert %{"voice" => %{"name" => "quartz"}, "router_calls" => false} =
+             put_prefs.(%{"router_calls" => false})
              |> expect_json(200)
              |> Map.fetch!("preferences")
 
@@ -4027,7 +4029,7 @@ defmodule CommaWeb.RouterTest do
                "name" => "Warm",
                "description" => "A warm, calm voice speaking Mandarin Chinese."
              },
-             "router_calls" => true
+             "router_calls" => false
            } = expect_json(created, 200)["preferences"]
 
     warm_id = "voice_AwarmcalmvoicespeakingMandarinChinese"

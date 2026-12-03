@@ -457,6 +457,11 @@ describe("Electron main composition root", () => {
         handlers.set(channel, handler);
       },
       removeHandler: (channel: string) => void handlers.delete(channel),
+      on: (channel: string, listener: unknown) => {
+        if (handlers.has(channel)) throw new Error(`second listener for ${channel}`);
+        handlers.set(channel, listener);
+      },
+      removeAllListeners: (channel: string) => void handlers.delete(channel),
     };
     const paths = {
       appPreferencesFilePath: tempAppPreferencesPath(),
@@ -490,15 +495,24 @@ describe("Electron main composition root", () => {
 
   it("registers PR1 golden path handlers from a typed composition root", async () => {
     const handle = vi.fn();
+    const on = vi.fn();
     const app = await createTestElectronMainContext({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: { handle, removeHandler: vi.fn(), on, removeAllListeners: vi.fn() },
     });
 
     try {
       registerNativeBridgeHandlersFromContext(app);
 
+      // Every capability is answered once: a one-way (ipc-send) one by a listener, the rest by a handler.
       expect(handle.mock.calls.map(([channel]) => channel)).toEqual(
-        generatedNativeCapabilityManifest.map(({ channel }) => channel)
+        generatedNativeCapabilityManifest
+          .filter(({ transport }) => transport !== "ipc-send")
+          .map(({ channel }) => channel)
+      );
+      expect(on.mock.calls.map(([channel]) => channel)).toEqual(
+        generatedNativeCapabilityManifest
+          .filter(({ transport }) => transport === "ipc-send")
+          .map(({ channel }) => channel)
       );
     } finally {
       await app.close();
@@ -523,7 +537,12 @@ describe("Electron main composition root", () => {
     const reveal = vi.fn();
     const app = await createTestElectronMainContext({
       fileApplications,
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       openDownloadedFilePath: openDefault,
       resolveDownloadsDirectory: () => directory,
       revealDownloadedFilePath: reveal,
@@ -638,7 +657,12 @@ describe("Electron main composition root", () => {
     const ownerWindow = createBrowserSidebarOwnerWindow(31);
     const app = await createTestElectronMainContext({
       createBrowserSidebarView: createView,
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
     });
 
     try {
@@ -721,7 +745,12 @@ describe("Electron main composition root", () => {
     const app = await createTestElectronMainContext({
       createBrowserSidebarView: () => view,
       fetch: createSignedInFetch() as typeof fetch,
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
     });
 
     try {
@@ -788,7 +817,12 @@ describe("Electron main composition root", () => {
   it("denies golden path commands from callers without a registered role grant", async () => {
     const handle = vi.fn();
     const app = await createTestElectronMainContext({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
     });
 
     try {
@@ -822,7 +856,12 @@ describe("Electron main composition root", () => {
     const handle = vi.fn();
     const app = await createTestElectronMainContext({
       devServerUrl: "https://vite.comma.test",
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       isDevelopment: true,
     });
 
@@ -863,7 +902,12 @@ describe("Electron main composition root", () => {
   it("does not grant generated native permissions to dev workbench in production", async () => {
     const handle = vi.fn();
     const app = await createTestElectronMainContext({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
     });
 
     try {
@@ -902,7 +946,12 @@ describe("Electron main composition root", () => {
     const handle = vi.fn();
     const app = await createTestElectronMainContext({
       fetch: createSignedInFetch() as typeof fetch,
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
     });
     const target = {
       conversationId: "cnv_pick",
@@ -1100,7 +1149,12 @@ async function createTestElectronMainContext(
     authApiBaseUrl: "https://salix.test",
     devServerUrl: undefined,
     getOperatingSystem: () => "macos",
-    ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
+    ipcMain: {
+      handle: vi.fn(),
+      removeHandler: vi.fn(),
+      on: vi.fn(),
+      removeAllListeners: vi.fn(),
+    },
     isDevelopment: false,
     localFileIndexRoot: tempFileStorePath(),
     notch: createNotchProvider(),

@@ -21,34 +21,34 @@ defmodule SalixAgent.TriageReasoningFloorTest do
   }
 
   describe "apply_triage_reasoning_floor/2" do
-    test "upgrades gpt-6.1-terra low, nil, omitted, and medium effort to high in triage_investigation context" do
+    test "upgrades gpt-6.1-terra low, nil, and omitted effort to medium in triage_investigation context" do
       triage_ctx = %{trusted_origins: [@triage_origin]}
 
-      for current <- ["low", nil, "medium"] do
+      for current <- ["low", nil] do
         llm_opts = %{"catalog_model" => "gpt-6.1-terra", "reasoning_effort" => current}
         upgraded = LlmResolver.apply_triage_reasoning_floor(llm_opts, triage_ctx)
-        assert upgraded["reasoning_effort"] == "high"
+        assert upgraded["reasoning_effort"] == "medium"
         refute Map.has_key?(upgraded, :reasoning_effort)
       end
 
       omitted = %{"catalog_model" => "gpt-6.1-terra"}
 
       assert LlmResolver.apply_triage_reasoning_floor(omitted, triage_ctx)["reasoning_effort"] ==
-               "high"
+               "medium"
 
       atom_opts = %{model: "gpt-6.1-terra", reasoning_effort: "low"}
 
       atom_upgraded =
         LlmResolver.apply_triage_reasoning_floor(atom_opts, %{triage_investigation: true})
 
-      assert atom_upgraded.reasoning_effort == "high"
+      assert atom_upgraded.reasoning_effort == "medium"
       refute Map.has_key?(atom_upgraded, "reasoning_effort")
     end
 
-    test "preserves higher reasoning effort levels without downgrading" do
+    test "preserves medium and higher reasoning effort levels without upgrading or downgrading" do
       triage_ctx = %{trusted_origin: @triage_origin}
 
-      for higher <- ["xhigh", "max", "ultra"] do
+      for higher <- ["medium", "high", "xhigh", "max", "ultra"] do
         llm_opts = %{"catalog_model" => "gpt-6.1-terra", "reasoning_effort" => higher}
         assert LlmResolver.apply_triage_reasoning_floor(llm_opts, triage_ctx) == llm_opts
       end
@@ -112,7 +112,7 @@ defmodule SalixAgent.TriageReasoningFloorTest do
       assert LlmResolver.apply_triage_reasoning_floor(llm_opts, triage_session)[
                "reasoning_effort"
              ] ==
-               "high"
+               "medium"
 
       ordinary_session =
         InternalSession.open(%State{
@@ -181,7 +181,7 @@ defmodule SalixAgent.TriageReasoningFloorTest do
                  trusted_origins: [@triage_origin]
                })
 
-      assert triage_round.llm_opts["reasoning_effort"] == "high"
+      assert triage_round.llm_opts["reasoning_effort"] == "medium"
 
       assert {:ok, ordinary_round} =
                RoundConfig.materialize_round_snapshot("worker-1", snapshot, %{

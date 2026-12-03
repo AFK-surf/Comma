@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import { Button } from "../Button";
@@ -310,6 +311,18 @@ const settingsButtonClassName = selectRowHeightClassName.sm;
 export const settingsCompactButtonClassName = "h-auto px-lg py-xs text-xs";
 
 /**
+ * An icon-only row overflow trigger (`···`): 28px square matching compact row controls, with a translucent
+ * foreground hover wash that stays legible over both resting cards and hovered table rows in light and dark themes.
+ */
+const settingsIconMenuButtonClassName =
+  "h-[calc(var(--spacing-3xl)+var(--spacing-xs))] w-[calc(var(--spacing-3xl)+var(--spacing-xs))] aria-expanded:bg-[var(--comma-button-hover-bg)] aria-expanded:text-[var(--comma-button-hover-fg)]";
+
+const settingsIconMenuButtonStyle = {
+  "--comma-button-hover-bg":
+    "color-mix(in srgb, var(--color-fg-primary) 10%, transparent)",
+} as CSSProperties;
+
+/**
  * A compact panel: its buttons take the compact size and a row's status reads as coloured text, without a dot.
  */
 const SettingsCompactContext = createContext(false);
@@ -340,10 +353,12 @@ export const SettingsControlView = ({
         {control.icon ? (
           <Button
             aria-label={control.label}
+            className={settingsIconMenuButtonClassName}
             hierarchy="tertiary-gray"
             iconLeading={control.icon}
             iconOnly
-            size="md"
+            size="xs"
+            style={settingsIconMenuButtonStyle}
             {...definedProps({ disabled: control.disabled })}
           />
         ) : (

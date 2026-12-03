@@ -28,6 +28,7 @@ export type FrameSocket = {
   sendBinary?(data: Buffer): Effect.Effect<void, Error>;
   readonly receive: Effect.Effect<any, Error>;
   readonly close: Effect.Effect<void>;
+  readonly abort?: (reason?: Error) => Effect.Effect<void>;
 };
 
 export type ConnectionHost = {

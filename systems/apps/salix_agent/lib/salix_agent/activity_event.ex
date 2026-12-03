@@ -14,6 +14,8 @@ defmodule SalixAgent.ActivityEvent do
   authorized source activation additionally emits its exact
   `agent_group_id`, `conversation_id`, `participant_id`, `response_key`,
   and ordered `source_message_ids`; partial owner scopes are never projected.
+  An external runtime's activity (`external/3`) adds `runtime_kind:
+  "external"`.
 
   Execution `action` / `summary` text is an English fallback for consumers
   that cannot localize. Comma clients word tool activity in the reader's
@@ -63,21 +65,23 @@ defmodule SalixAgent.ActivityEvent do
   """
   @spec thinking(String.t(), String.t(), String.t() | nil, map() | nil) :: :ok
   def thinking(agent_id, session_id, public_summary \\ nil, activation_scope \\ nil) do
-    summary = reasoning_summary(public_summary)
-
     emit(
       agent_id,
       session_id,
-      %{
-        phase: "thinking",
-        action: "Thinking",
-        summary: summary || "Thinking",
-        summary_class: if(summary, do: @summary_class_public, else: @summary_class_generic),
-        status: "running",
-        display_strength: @strength_weak
-      },
+      thinking_attrs(reasoning_summary(public_summary)),
       activation_scope
     )
+  end
+
+  defp thinking_attrs(summary) do
+    %{
+      phase: "thinking",
+      action: "Thinking",
+      summary: summary || "Thinking",
+      summary_class: if(summary, do: @summary_class_public, else: @summary_class_generic),
+      status: "running",
+      display_strength: @strength_weak
+    }
   end
 
   # The tail of the reasoning stream, as one displayable line: last non-empty
@@ -148,20 +152,34 @@ defmodule SalixAgent.ActivityEvent do
   @doc "Agent is composing a visible reply."
   @spec typing(String.t(), String.t(), map() | nil) :: :ok
   def typing(agent_id, session_id, activation_scope \\ nil) do
-    emit(
-      agent_id,
-      session_id,
-      %{
-        phase: "messaging",
-        action: "Typing",
-        summary: "Typing",
-        summary_class: @summary_class_generic,
-        status: "running",
-        display_strength: @strength_strong
-      },
-      activation_scope
-    )
+    emit(agent_id, session_id, typing_attrs(), activation_scope)
   end
+
+  defp typing_attrs do
+    %{
+      phase: "messaging",
+      action: "Typing",
+      summary: "Typing",
+      summary_class: @summary_class_generic,
+      status: "running",
+      display_strength: @strength_strong
+    }
+  end
+
+  @doc """
+  An external runtime (a CMFT machine) is working on the Session: `:typing`
+  while it composes a visible reply, `:thinking` otherwise. The activity says
+  `"runtime_kind" => "external"`: no round of the Session's own owner made
+  it, so the owner's state does not describe it
+  (`SalixAgent.AgentActor.participant_realtime_snapshot/3`). It carries no
+  activation scope. `idle/3` clears it.
+  """
+  @spec external(String.t(), String.t(), :typing | :thinking) :: :ok
+  def external(agent_id, session_id, :typing),
+    do: emit(agent_id, session_id, Map.put(typing_attrs(), :runtime_kind, "external"), nil)
+
+  def external(agent_id, session_id, :thinking),
+    do: emit(agent_id, session_id, Map.put(thinking_attrs(nil), :runtime_kind, "external"), nil)
 
   @doc """
   Emit an "execution" running activity for each non-reply tool about to run.
@@ -283,6 +301,7 @@ defmodule SalixAgent.ActivityEvent do
         "display_strength" => normalize_strength(attrs[:display_strength]),
         "display_priority" => priority,
         "display_hold_ms" => hold_ms(priority),
+        "runtime_kind" => attrs[:runtime_kind],
         "producer_epoch" => producer_epoch,
         "sequence" => SystemsRuntime.Proc.unique_integer([:monotonic, :positive]),
         "updated_at" => SystemsClock.system_time(:millisecond) / 1000

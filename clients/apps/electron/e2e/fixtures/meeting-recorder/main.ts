@@ -164,6 +164,7 @@ void app.whenReady().then(async () => {
     microphone: "on" as const,
     durationMs: 26000,
     level: 0.4,
+    reason: undefined,
   };
   const meeting = {
     key: "zoom:fixture",

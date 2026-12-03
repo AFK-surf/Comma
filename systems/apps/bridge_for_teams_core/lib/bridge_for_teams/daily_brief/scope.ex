@@ -10,7 +10,8 @@ defmodule BridgeForTeams.DailyBrief.Scope do
       the member belongs to (`project_memberships`), and the Swarms the
       sending Swarm may search.
 
-  A Swarm alone, without grants or other Swarms, reads only its own.
+  A Swarm alone, without grants or other Swarms, reads only its own. A
+  `"cxo"` or `"privacy"` Swarm is never another Swarm's source.
   """
 
   import Ecto.Query
@@ -84,7 +85,7 @@ defmodule BridgeForTeams.DailyBrief.Scope do
         on: p.id == s.project_id and p.org_id == s.org_id,
         where:
           s.org_id == ^org_id and s.enabled and s.project_id != ^settings.project_id and
-            is_nil(p.archived_at),
+            is_nil(p.archived_at) and p.kind == "standard",
         order_by: [asc: s.created_at, asc: s.id],
         select: {s, p.salix_group_id}
       )

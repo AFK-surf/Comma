@@ -13,9 +13,10 @@ import { useCall, useTopic } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Dialog, DialogPanel, dialogComposeShell } from "@comma/ui/components/dialog";
 import { Button } from "@comma/ui/components/Button";
-import type { DropdownItem } from "@comma/ui/components/dropdown";
+import { Dropdown, type DropdownItem } from "@comma/ui/components/dropdown";
 import {
   BranchIcon,
+  ChevronRightSmallIcon,
   ExclamationTriangleIcon,
   CloudIcon,
   CodeIcon,
@@ -25,10 +26,18 @@ import {
   PaperclipIcon,
   XIcon,
 } from "@comma/ui/components/icons";
-import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/menu";
+import {
+  Menu,
+  MenuItem,
+  MenuPopover,
+  MenuTrigger,
+  SubmenuTrigger,
+} from "@comma/ui/components/menu";
+import { motionDuration, spacing } from "@comma/ui/tokens";
 import { ModelVendorIcon } from "@comma/ui/components/model-icons/ModelVendorIcon";
 import { StillfailProviderLogo } from "@comma/ui/components/provider-brand-logos";
 import { toast } from "@comma/ui/components/toast";
+import { TooltipBubble } from "@comma/ui/components/tooltip";
 import { cx, isImeKeyEvent } from "@comma/ui/components/utils";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -40,7 +49,11 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Button as AriaButton } from "react-aria-components";
+import {
+  Button as AriaButton,
+  Tooltip as AriaTooltip,
+  TooltipTriggerStateContext,
+} from "react-aria-components";
 import type { AiInputAttachment } from "@comma/ui/components/ai-input";
 import { AiInputAttachmentRow } from "@comma/ui/components/ai-input/attachments/AiInputAttachmentRow";
 import { AiInputImagePreview } from "@comma/ui/components/ai-input/attachments/AiInputImagePreview";
@@ -181,6 +194,92 @@ function propertyChipClass(raised: boolean) {
     : `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] px-md py-0 text-xs shadow-none`;
 }
 
+type PropertyChipItem = DropdownItem & {
+  /** Submenu choices for a collapsed model family; single-version families stay flat. */
+  children?: DropdownItem[];
+  /** One sentence on what the choice is for, shown beside its row while the pointer is over it. */
+  description?: string;
+};
+
+/**
+ * A model's name without its family's words, for the family's row: "5.5" of Opus 5.5 in Opus, "6.1" of GPT-6.1 Sol in
+ * GPT Sol. The whole name where nothing else is left of it.
+ */
+function shortSubmenuChoiceLabel(family: string, label: string): string {
+  const familyWords = new Set(family.toLowerCase().split(/[\s-]+/));
+  const rest = label
+    .split(/[\s-]+/)
+    .filter((word) => !familyWords.has(word.toLowerCase()))
+    .join(" ");
+  return rest || label;
+}
+
+/**
+ * Groups multi-version model families into submenu items while keeping single-version models and ungrouped items flat.
+ * Within a collapsed family, any pinned item (such as the workspace default) stays first and the rest appear newest-first
+ * (reverse catalog order).
+ */
+function groupModelFamilyItems(
+  entries: ReadonlyArray<{
+    item: DropdownItem;
+    family?: string | undefined;
+    groupKey?: string | undefined;
+    groupSubtitle?: string | undefined;
+    pinned?: boolean | undefined;
+  }>
+): PropertyChipItem[] {
+  const groups = new Map<
+    string,
+    {
+      id: string;
+      label: string;
+      leading: ReactNode;
+      subtitle?: string | undefined;
+      pinned: DropdownItem[];
+      rest: DropdownItem[];
+    }
+  >();
+  const slots: Array<
+    { kind: "item"; item: DropdownItem } | { kind: "group"; key: string }
+  > = [];
+
+  for (const entry of entries) {
+    if (!entry.family || !entry.groupKey) {
+      slots.push({ kind: "item", item: entry.item });
+      continue;
+    }
+    let group = groups.get(entry.groupKey);
+    if (!group) {
+      group = {
+        id: `family:${entry.groupKey}`,
+        label: entry.family,
+        leading: entry.item.leading,
+        ...(entry.groupSubtitle ? { subtitle: entry.groupSubtitle } : {}),
+        pinned: [],
+        rest: [],
+      };
+      groups.set(entry.groupKey, group);
+      slots.push({ kind: "group", key: entry.groupKey });
+    }
+    if (entry.pinned) group.pinned.push(entry.item);
+    else group.rest.push(entry.item);
+  }
+
+  return slots.map((slot): PropertyChipItem => {
+    if (slot.kind === "item") return slot.item;
+    const group = groups.get(slot.key)!;
+    const children = [...group.pinned, ...group.rest.toReversed()];
+    if (children.length === 1) return children[0]!;
+    return {
+      id: group.id,
+      label: group.label,
+      leading: group.leading,
+      ...(group.subtitle ? { subtitle: group.subtitle } : {}),
+      children,
+    };
+  });
+}
+
 /**
  * One property of the new Task as a chip, as Linear's New issue sets its own: the chip shows the choice and opens the
  * menu's single-selection pop-up, its checked row over the chip. While the choices load, the chip spins in place of its
@@ -196,7 +295,7 @@ function PropertyChip({
   value,
 }: {
   disabled?: boolean;
-  items: DropdownItem[];
+  items: PropertyChipItem[];
   label: string;
   loading?: boolean;
   onChange: (id: string) => void;
@@ -205,10 +304,46 @@ function PropertyChip({
   value: string | undefined;
 }) {
   const triggerRef = useRef<HTMLSpanElement>(null);
-  const shown = items.find((item) => item.id === value);
+  const shown =
+    items.find((item) => !item.children && item.id === value) ??
+    items.flatMap((item) => item.children ?? []).find((child) => child.id === value);
+  const hasSubmenus = items.some((item) => (item.children?.length ?? 0) > 0);
+  const selectedIndex = Math.max(
+    items.findIndex(
+      (item) => item.id === value || item.children?.some((child) => child.id === value)
+    ),
+    0
+  );
+  const leafSelected =
+    value !== undefined && items.some((item) => !item.children && item.id === value);
+  // The row the pointer is over, when it explains itself: its tooltip opens beside the menu, outside the row.
+  const [hinted, setHinted] = useState<PropertyChipItem | null>(null);
+  const hintedRowRef = useRef<Element | null>(null);
+  // React Aria's tooltip reads its open state from a trigger's context, even with `isOpen`; the hovered row is that
+  // trigger, and the tooltip closes with it (or when the menu scrolls it away).
+  const hintState = {
+    isOpen: true,
+    open: () => {},
+    close: () => setHinted(null),
+  };
+  const hintHandlers = (item: PropertyChipItem) =>
+    item.description
+      ? {
+          onHoverStart: (event: { target: Element }) => {
+            hintedRowRef.current = event.target;
+            setHinted(item);
+          },
+          onHoverEnd: () =>
+            setHinted((current) => (current?.id === item.id ? null : current)),
+        }
+      : {};
   return (
     <span className="inline-flex shrink-0" ref={triggerRef}>
-      <MenuTrigger>
+      <MenuTrigger
+        onOpenChange={(open) => {
+          if (!open) setHinted(null);
+        }}
+      >
         <Button
           aria-label={label}
           className={propertyChipClass(raised)}
@@ -226,12 +361,10 @@ function PropertyChip({
           {shown?.label ?? label}
         </Button>
         <MenuPopover
+          closeSubmenusOnPointerLeave={hasSubmenus}
           selectionAlign={{
             items,
-            selectedIndex: Math.max(
-              items.findIndex((item) => item.id === value),
-              0
-            ),
+            selectedIndex,
             triggerRef,
           }}
         >
@@ -241,27 +374,111 @@ function PropertyChip({
             onSelectionChange={(keys) => {
               if (keys === "all") return;
               const [key] = Array.from(keys);
-              if (key !== undefined) onChange(String(key));
+              if (key === undefined) return;
+              const next = String(key);
+              if (items.some((item) => !item.children && item.id === next))
+                onChange(next);
             }}
-            selectedKeys={value ? [value] : []}
+            selectedKeys={leafSelected ? [value] : []}
             selectionMode="single"
             variant="embedded"
           >
-            {items.map((item) => (
-              <MenuItem
-                icon={item.leading}
-                id={item.id}
-                isDisabled={item.disabled ?? false}
-                key={item.id}
-                // A row keeps one line, so the checked one opens over the chip.
-                note={item.subtitle}
-                selectionIndicator="check"
-                textValue={item.label}
-              >
-                <span className="text-primary">{item.label}</span>
-              </MenuItem>
-            ))}
+            {items.map((item) => {
+              if (item.children && item.children.length > 0) {
+                const selectedChild = item.children.find((child) => child.id === value);
+                return (
+                  <SubmenuTrigger delay={motionDuration.submenuOpenDelay} key={item.id}>
+                    <MenuItem
+                      icon={item.leading}
+                      id={item.id}
+                      isDisabled={item.disabled ?? false}
+                      note={item.subtitle}
+                      selected={!!selectedChild}
+                      selectionIndicator="check"
+                      shortcut={
+                        <span className="flex items-center gap-xs">
+                          {selectedChild ? (
+                            <span className="text-xs text-quaternary">
+                              {shortSubmenuChoiceLabel(item.label, selectedChild.label)}
+                            </span>
+                          ) : null}
+                          <ChevronRightSmallIcon className="size-4" />
+                        </span>
+                      }
+                      textValue={item.label}
+                    >
+                      <span className="text-primary">{item.label}</span>
+                    </MenuItem>
+                    <MenuPopover
+                      crossOffset={-spacing.xs}
+                      offset={spacing.xs}
+                      placement="right top"
+                    >
+                      <Menu
+                        aria-label={item.label}
+                        className="w-max min-w-44 max-w-[calc(100vw-(var(--spacing-lg)*2))] py-xs"
+                        disallowEmptySelection
+                        onSelectionChange={(keys) => {
+                          if (keys === "all") return;
+                          const [key] = Array.from(keys);
+                          if (key !== undefined) onChange(String(key));
+                        }}
+                        selectedKeys={selectedChild ? [selectedChild.id] : []}
+                        selectionMode="single"
+                      >
+                        {item.children.map((child) => (
+                          <MenuItem
+                            icon={child.leading}
+                            id={child.id}
+                            isDisabled={child.disabled ?? false}
+                            key={child.id}
+                            note={child.subtitle}
+                            selectionIndicator="check"
+                            textValue={child.label}
+                          >
+                            <span className="text-primary">{child.label}</span>
+                          </MenuItem>
+                        ))}
+                      </Menu>
+                    </MenuPopover>
+                  </SubmenuTrigger>
+                );
+              }
+              return (
+                <MenuItem
+                  icon={item.leading}
+                  id={item.id}
+                  isDisabled={item.disabled ?? false}
+                  key={item.id}
+                  // A row keeps one line, so the checked one opens over the chip.
+                  note={item.subtitle}
+                  {...hintHandlers(item)}
+                  selectionIndicator="check"
+                  textValue={item.label}
+                >
+                  <span className="text-primary">{item.label}</span>
+                </MenuItem>
+              );
+            })}
           </Menu>
+          {hinted?.description ? (
+            <TooltipTriggerStateContext.Provider value={hintState}>
+              <AriaTooltip
+                className="comma-tooltip outline-none"
+                data-side="right"
+                offset={spacing.lg}
+                placement="right"
+                triggerRef={hintedRowRef}
+              >
+                <TooltipBubble
+                  content={
+                    // A sentence, not a label: it wraps within the bubble.
+                    <span className="whitespace-normal">{hinted.description}</span>
+                  }
+                />
+              </AriaTooltip>
+            </TooltipTriggerStateContext.Provider>
+          ) : null}
         </MenuPopover>
       </MenuTrigger>
     </span>
@@ -401,6 +618,14 @@ export function NewStationTaskDialog({
     request ? null : { topic: "taskRequests", prefer: workspace }
   );
   const targets = targetsTopic.value?.targets ?? null;
+  const swarms = (targetsTopic.value?.swarmTargets ?? []).flatMap((org) =>
+    org.swarms.map((swarm) => ({
+      ...swarm,
+      org: org.org_id,
+      key: `swarm:${org.org_id}:${swarm.swarm_id}`,
+      group: messages.cft_swarm_group({ org: org.org_name }),
+    }))
+  );
   const peopleEnabled = usePeopleEnabled();
   const [kind, setKind] = useState<Kind>(requestTo ? "request" : "task");
   const asking = kind === "request";
@@ -443,7 +668,8 @@ export function NewStationTaskDialog({
   const [chosenId, setTarget] = useState(requestTo);
   const target = chosenId ?? targets?.find((t) => !targetFull(t))?.grant_id;
   const chosenTarget = targets?.find((t) => t.grant_id === target);
-  const canSend = !!chosenTarget && !targetFull(chosenTarget);
+  const chosenSwarm = swarms.find((swarm) => swarm.key === target);
+  const canSend = !!chosenSwarm || (!!chosenTarget && !targetFull(chosenTarget));
   // The first default holds: a later read of the list does not move the request to someone else.
   useEffect(() => {
     if (chosenId === undefined && target !== undefined) setTarget(target);
@@ -455,6 +681,7 @@ export function NewStationTaskDialog({
     return {
       id: t.grant_id,
       label,
+      ...(swarms.length ? { group: messages.cft_personal_group() } : {}),
       leading: <TargetAvatar target={t} />,
       subtitle: [
         twin ? t.workspace.name : null,
@@ -468,6 +695,14 @@ export function NewStationTaskDialog({
       disabled: targetFull(t),
     };
   });
+
+  targetItems.push(
+    ...swarms.map((swarm) => ({
+      id: swarm.key,
+      label: swarm.name,
+      group: swarm.group,
+    }))
+  );
 
   const reached = useMemo(
     () => stations.filter((s) => s.link.state === "online"),
@@ -742,15 +977,17 @@ export function NewStationTaskDialog({
   const runs = useMemo(() => runsOf(profiles ?? []), [profiles]);
   const profileCount = new Set(runs.map((r) => r.profile.id)).size;
   const chosenRun = runs.find((r) => runKey(r) === run) ?? runs[0];
-  const machineItems: DropdownItem[] = [
+  const machineItems: PropertyChipItem[] = [
     {
       id: SALIX,
       label: messages.station_task_cloud(),
+      description: messages.station_task_cloud_hint(),
       leading: <CloudIcon className="size-4" />,
     },
     {
       id: SANDBOX,
       label: messages.coding_sandbox(),
+      description: messages.station_task_code_hint(),
       leading: <CodeIcon className="size-4" />,
     },
     // A request's Task runs where its acceptance can name (`TaskRequestRun`): no plain sandbox.
@@ -759,6 +996,7 @@ export function NewStationTaskDialog({
           {
             id: PLAIN_SANDBOX,
             label: messages.station_task_sandbox(),
+            description: messages.station_task_sandbox_hint(),
             leading: <CodeIcon className="size-4" />,
           },
         ]
@@ -810,30 +1048,61 @@ export function NewStationTaskDialog({
     label: messages.coding_from_branch({ branch: b }),
     leading: <BranchIcon className="size-4" />,
   }));
-  const runItems: DropdownItem[] = inAnySandbox
-    ? sandboxRuns.map((r) => ({
-        id: sandboxRunKey(r),
-        // Its default model goes by the runtime's name.
-        label:
-          r.modelName ??
-          r.model ??
-          (r.runtime === "codex"
-            ? messages.coding_runtime_codex()
-            : messages.coding_runtime_claude()),
-        leading: <ModelVendorIcon vendor={VENDORS[r.runtime]!} />,
-        // The subscription it runs on, where the workspace has more than one.
-        ...(sandboxProfileCount > 1 && r.accountId ? { subtitle: r.accountName } : {}),
-      }))
+  const runItems: PropertyChipItem[] = inAnySandbox
+    ? groupModelFamilyItems(
+        sandboxRuns.map((r) => {
+          const accountSubtitle =
+            sandboxProfileCount > 1 && r.accountId ? r.accountName : undefined;
+          return {
+            item: {
+              id: sandboxRunKey(r),
+              // Its default model goes by the runtime's name.
+              label:
+                r.modelName ??
+                r.model ??
+                (r.runtime === "codex"
+                  ? messages.coding_runtime_codex()
+                  : messages.coding_runtime_claude()),
+              leading: <ModelVendorIcon vendor={VENDORS[r.runtime]!} />,
+              // The subscription it runs on, where the workspace has more than one.
+              ...(accountSubtitle ? { subtitle: accountSubtitle } : {}),
+            },
+            ...(r.model && r.modelFamily
+              ? {
+                  family: r.modelFamily,
+                  groupKey: `${r.runtime} ${r.accountId ?? ""} ${r.modelFamily}`,
+                  groupSubtitle: accountSubtitle,
+                }
+              : {}),
+          };
+        })
+      )
     : inCloud
-      ? cloudModels.map((m) => ({
-          id: cloudModelKey(m),
-          label: m.id === null ? messages.station_task_builtin_model() : m.name,
-          leading: <ModelVendorIcon vendor={m.id === null ? "comma" : m.vendor} />,
-          // The workspace's own choice is marked, as the station and sandbox lists mark theirs.
-          ...(isCloudWorkspaceDefault(m, cloudSelection)
-            ? { subtitle: messages.station_task_workspace_default() }
-            : {}),
-        }))
+      ? groupModelFamilyItems(
+          cloudModels.map((m) => {
+            const isDefault = isCloudWorkspaceDefault(m, cloudSelection);
+            return {
+              item: {
+                id: cloudModelKey(m),
+                label: m.id === null ? messages.station_task_builtin_model() : m.name,
+                leading: (
+                  <ModelVendorIcon vendor={m.id === null ? "comma" : m.vendor} />
+                ),
+                // The workspace's own choice is marked, as the station and sandbox lists mark theirs.
+                ...(isDefault
+                  ? { subtitle: messages.station_task_workspace_default() }
+                  : {}),
+              },
+              ...(m.id !== null && m.family
+                ? {
+                    family: m.family,
+                    groupKey: `${m.vendor} ${m.family}`,
+                    pinned: isDefault,
+                  }
+                : {}),
+            };
+          })
+        )
       : inStillfail
         ? stillfailRuns.map((r) =>
             r.provider === null
@@ -981,19 +1250,34 @@ export function NewStationTaskDialog({
     });
   };
   const send = async () => {
-    if (!chosenTarget || !canSend || body === "" || pending) return;
+    if ((!chosenTarget && !chosenSwarm) || !canSend || body === "" || pending) return;
     setPending(true);
     setError(undefined);
     try {
-      await call("taskRequests.send", {
-        grant: chosenTarget.grant_id,
-        content: body,
-        key,
-        workspace,
-      });
+      if (chosenSwarm) {
+        await call("taskRequests.sendSwarm", {
+          org: chosenSwarm.org,
+          swarm: chosenSwarm.swarm_id,
+          title: Array.from(body.split("\n", 1)[0] ?? body)
+            .slice(0, 200)
+            .join(""),
+          content: body,
+          key,
+          workspace,
+        });
+      } else if (chosenTarget) {
+        await call("taskRequests.send", {
+          grant: chosenTarget.grant_id,
+          content: body,
+          key,
+          workspace,
+        });
+      }
       onClose();
       toast.success(
-        messages.task_requests_sent_to({ name: targetLabel(chosenTarget) })
+        messages.task_requests_sent_to({
+          name: chosenSwarm?.name ?? (chosenTarget ? targetLabel(chosenTarget) : ""),
+        })
       );
     } catch (failure) {
       setError((failure as Error).message || messages.task_requests_failed());
@@ -1188,6 +1472,17 @@ export function NewStationTaskDialog({
       onChange={setPerson}
       value={person?.id}
     />
+  ) : asking && swarms.length > 0 ? (
+    <Dropdown
+      ariaLabel={messages.task_requests_recipient()}
+      disabled={pending}
+      items={targetItems}
+      onChange={setTarget}
+      placeholder={messages.task_requests_recipient()}
+      size="xs"
+      width="content"
+      value={target ?? ""}
+    />
   ) : asking ? (
     <PropertyChip
       disabled={pending || targetItems.length === 0}
@@ -1195,7 +1490,7 @@ export function NewStationTaskDialog({
       label={messages.task_requests_recipient()}
       loading={targets === null}
       onChange={setTarget}
-      value={chosenTarget?.grant_id}
+      value={target}
     />
   ) : (
     <PropertyChip
@@ -1213,6 +1508,7 @@ export function NewStationTaskDialog({
     (asking ||
       together ||
       (targets?.length ?? 0) > 0 ||
+      swarms.length > 0 ||
       (peopleEnabled && (people?.length ?? 0) > 0)) ? (
       <PropertyChip
         disabled={pending}
@@ -1318,6 +1614,16 @@ export function NewStationTaskDialog({
               : inSandbox
                 ? reposFailed
                 : profilesFailed}
+          </p>
+        ) : null}
+        {asking && chosenSwarm ? (
+          <p
+            className="m-0 min-w-0 break-words text-xs text-secondary"
+            data-testid="swarm-request-destination"
+          >
+            <span className="font-medium">{chosenSwarm.name}</span>
+            <br />
+            {chosenSwarm.group}
           </p>
         ) : null}
         {/* Its files and what runs it, beside the button that makes it. A request has neither: its owner picks what runs it. */}

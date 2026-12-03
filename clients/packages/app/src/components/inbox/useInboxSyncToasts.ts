@@ -21,6 +21,7 @@ export function useInboxSyncToasts(
   const messages = useCommaMessages();
   const source = result?.source;
   const syncErrorCode = result?.errorCode;
+  const syncErrorStatus = result?.errorStatus;
   const syncDegraded =
     source === "error" ||
     source === "unavailable" ||
@@ -32,7 +33,7 @@ export function useInboxSyncToasts(
       return undefined;
     }
     const detail = syncErrorCode
-      ? productInboxErrorMessage(syncErrorCode, locale)
+      ? productInboxErrorMessage(syncErrorCode, locale, syncErrorStatus)
       : undefined;
     const showSyncToast = source === "cache" ? toast.warning : toast.error;
     showSyncToast(
@@ -49,7 +50,7 @@ export function useInboxSyncToasts(
     return () => {
       toast.dismiss(INBOX_SYNC_TOAST_ID);
     };
-  }, [locale, messages, source, syncDegraded, syncErrorCode]);
+  }, [locale, messages, source, syncDegraded, syncErrorCode, syncErrorStatus]);
 
   useEffect(() => {
     if (!loadMoreError) {

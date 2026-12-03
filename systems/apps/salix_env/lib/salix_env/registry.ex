@@ -456,26 +456,59 @@ defmodule SalixEnv.Registry do
   @doc """
   Record that the current connector run answered a heartbeat (`heartbeat_at`):
   a connection that is admitted but never answers is not live.
+
+  Options:
+    * `:heartbeat_at` — receipt-time epoch milliseconds; persisted monotonically
+      via `max/2` while `updated_at` keeps commit time. Defaults to commit time.
   """
   @spec heartbeat(String.t(), keyword()) ::
           {:ok, device_record()} | {:error, :not_found} | {:error, term()}
   def heartbeat(connector_run_id, opts \\ []) do
     update_current_device(connector_run_id, opts, @cas_attempts, fn device, now ->
+      heartbeat_at =
+        case Keyword.get(opts, :heartbeat_at) do
+          at when is_integer(at) -> at
+          _ -> now
+        end
+
       device
-      |> Map.put("heartbeat_at", now)
+      |> put_heartbeat_at(heartbeat_at)
       |> Map.put("updated_at", now)
     end)
   end
 
-  @doc "Update current connector metadata through its run id."
+  @doc """
+  Update current connector metadata through its run id.
+
+  When `:heartbeat_at` (epoch milliseconds) is supplied in `opts` (e.g. a
+  heartbeat coalesced into the same control write), `heartbeat_at` is also
+  updated monotonically via `max/2`. Bare metadata writes omit `:heartbeat_at`
+  and leave `heartbeat_at` untouched.
+  """
   @spec update_meta(String.t(), (map() -> map()), keyword()) ::
           {:ok, device_record()} | {:error, :not_found} | {:error, term()}
   def update_meta(connector_run_id, fun, opts \\ []) when is_function(fun, 1) do
     update_current_device(connector_run_id, opts, @cas_attempts, fn device, now ->
-      device
-      |> Map.put("meta", stringify(fun.(device["meta"] || %{})))
-      |> Map.put("updated_at", now)
+      device =
+        device
+        |> Map.put("meta", stringify(fun.(device["meta"] || %{})))
+        |> Map.put("updated_at", now)
+
+      case Keyword.get(opts, :heartbeat_at) do
+        at when is_integer(at) -> put_heartbeat_at(device, at)
+        _ -> device
+      end
     end)
+  end
+
+  defp put_heartbeat_at(device, at) when is_integer(at) do
+    current =
+      case device["heartbeat_at"] do
+        value when is_integer(value) -> max(value, at)
+        _ -> at
+      end
+
+    Map.put(device, "heartbeat_at", current)
   end
 
   @doc """

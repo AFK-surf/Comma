@@ -5,6 +5,7 @@ import { lazySchema } from "@comma/chat-contract";
 import { CoreError, Priority, type Topic, type Value } from "@comma/core-kernel";
 import { Effect, Option } from "effect";
 import { z } from "zod";
+import type { Account } from "./account.ts";
 import { route } from "./api.ts";
 import { workspaceSchema } from "./comma/schemas.ts";
 import type {
@@ -97,6 +98,7 @@ const colleagueSchema = lazySchema(() =>
       workspace_id: z.string().nullable().optional(),
       name: z.string().nullable().optional(),
       email: z.string().nullable().optional(),
+      avatar_id: z.string().nullable().optional(),
       connected: z.boolean().optional(),
     })
     .strip()
@@ -109,6 +111,23 @@ const colleaguesResponseSchema = lazySchema(() =>
       data: z.array(colleagueSchema).optional(),
     })
     .strip()
+);
+
+/**
+ * A workspace still being set up (the account's own new Team Workspace) answers 202 `workspace_provisioning`: a shown
+ * colleagues page stays loading and reads again after `retry_after_seconds`, clamped to 1–10 s, one read at a time.
+ */
+const provisioningSchema = lazySchema(() =>
+  z
+    .object({
+      error: z.literal("workspace_provisioning"),
+      retry_after_seconds: z.number().optional(),
+    })
+    .strip()
+);
+const PROVISIONING_WAIT_S = { min: 1, max: 10 };
+const colleaguesAnswerSchema = lazySchema(() =>
+  z.union([provisioningSchema, colleaguesResponseSchema])
 );
 
 const connectColleagueResponseSchema = lazySchema(() => z.object({}).passthrough());
@@ -143,6 +162,8 @@ function requirePositiveInt(raw: unknown, name: string): number {
   return value;
 }
 
+/** A page whose colleagues are being read, waiting for the workspace list it asked for. */
+const READING_COLLEAGUES = "reading";
 export class TeamWorkspaces {
   readonly #ctx: Ctx;
   readonly #workspaces: Workspaces;
@@ -151,6 +172,7 @@ export class TeamWorkspaces {
   #invitations: TeamWorkspaceInvitationsValue = emptyInvitations;
   #lastInvitationsRefreshAt = Number.NEGATIVE_INFINITY;
   readonly #colleagues = new Map<string, TeamColleaguesValue>();
+  readonly #colleaguesReadFor = new Map<string, string>();
   #accountKey: string | null = null;
   #lastCreate: CreateAttempt | null = null;
 
@@ -172,6 +194,7 @@ export class TeamWorkspaces {
       stop: (topic) => {
         this.#live.stop(topic);
         this.#colleagues.delete(String(topic.workspace ?? ""));
+        this.#colleaguesReadFor.delete(String(topic.workspace ?? ""));
       },
       compute: (topic): Value => ({
         ok: this.#colleagues.get(String(topic.workspace ?? "")) ?? emptyColleagues,
@@ -186,6 +209,7 @@ export class TeamWorkspaces {
       this.#invitations = emptyInvitations;
       this.#lastInvitationsRefreshAt = Number.NEGATIVE_INFINITY;
       this.#colleagues.clear();
+      this.#colleaguesReadFor.clear();
       if (this.#live.live(INVITATIONS_TOPIC)) {
         this.#live.stop(INVITATIONS_TOPIC);
         kernel.store.invalidate(INVITATIONS_TOPIC);
@@ -198,8 +222,20 @@ export class TeamWorkspaces {
       }
     });
 
+    // The list changed: a shown page reads again only when the workspace it resolves to is another one (or it never
+    // resolved). Every session change also tells this listener, so reading on each would refetch the same list.
     workspaces.onChange(() => {
+      const account = ctx.session.current();
       for (const topic of this.#colleagueTopics()) {
+        const key = String(topic.workspace ?? "");
+        const read = this.#colleaguesReadFor.get(key);
+        if (
+          read === READING_COLLEAGUES ||
+          (read !== undefined &&
+            account &&
+            read === this.#colleaguesSource(account, key))
+        )
+          continue;
         this.#live.run(topic, this.#loadColleagues(topic));
       }
     });
@@ -406,11 +442,41 @@ export class TeamWorkspaces {
     });
   }
 
+  /**
+   * The workspace's task stream said a member of its org joined or left: each shown page of that workspace's
+   * colleagues reads them again (one read per shown page; nothing when People is not shown).
+   */
+  colleaguesChanged(workspaceId: string): void {
+    const account = this.#ctx.session.current();
+    if (!account) return;
+    for (const topic of this.#colleagueTopics()) {
+      const key = String(topic.workspace ?? "");
+      const resolved = this.#workspaces.resolveForAccount(account, key, {
+        strict: key !== "",
+      });
+      if (resolved?.id === workspaceId)
+        this.#live.run(topic, this.#loadColleagues(topic));
+    }
+  }
+
   /** A new create's idempotency key: 128 random bits, hex. */
   #idempotencyKey(): string {
     const bytes = new Uint8Array(16);
     this.#ctx.host.randomBytes(bytes);
     return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  /**
+   * Which workspace a page's colleagues were read for, and whether it has org settings: the list is read again only
+   * when that changes.
+   */
+  #colleaguesSource(account: Account, key: string): string {
+    const workspace = this.#workspaces.resolveForAccount(account, key, {
+      strict: key !== "",
+    });
+    return workspace
+      ? `${workspace.id}:${getWorkspaceCapabilities(workspace).has("orgSettings")}`
+      : "";
   }
 
   #colleagueTopics(): Topic[] {
@@ -466,11 +532,14 @@ export class TeamWorkspaces {
       const account = yield* this.#ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
       if (!this.#workspaces.list(account.value)) {
+        // The list this read asks for tells the listener too: it leaves this read to finish.
+        this.#colleaguesReadFor.set(key, READING_COLLEAGUES);
         yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
       }
       const workspace = this.#workspaces.resolveForAccount(account.value, key, {
         strict: key !== "",
       });
+      this.#colleaguesReadFor.set(key, this.#colleaguesSource(account.value, key));
       if (!workspace || !getWorkspaceCapabilities(workspace).has("orgSettings")) {
         this.#colleagues.set(key, {
           status: "ready",
@@ -480,14 +549,42 @@ export class TeamWorkspaces {
         this.#ctx.kernel.store.invalidate(topic);
         return;
       }
-      const result = yield* this.#ctx.api
+      const answer = yield* this.#ctx.api
         .request(
           account.value,
           "GET",
           route`/v1/comma/workspaces/${workspace.id}/team-colleagues`,
-          colleaguesResponseSchema
+          colleaguesAnswerSchema
         )
         .pipe(Effect.option);
+      const provisioning = Option.isSome(answer)
+        ? provisioningSchema.safeParse(answer.value)
+        : null;
+      if (provisioning?.success) {
+        const wait = Math.min(
+          Math.max(
+            provisioning.data.retry_after_seconds ?? PROVISIONING_WAIT_S.min,
+            PROVISIONING_WAIT_S.min
+          ),
+          PROVISIONING_WAIT_S.max
+        );
+        this.#colleagues.set(key, {
+          status: "loading",
+          workspaceId: workspace.id,
+          colleagues: this.#colleagues.get(key)?.colleagues ?? [],
+        });
+        this.#ctx.kernel.store.invalidate(topic);
+        if (this.#live.live(topic))
+          this.#live.run(
+            topic,
+            Effect.sleep(wait * 1000).pipe(Effect.andThen(this.#loadColleagues(topic)))
+          );
+        return;
+      }
+      const result = Option.map(
+        answer,
+        (value) => value as z.output<typeof colleaguesResponseSchema>
+      );
       if (Option.isSome(result)) {
         const rows = result.value.colleagues ?? result.value.data ?? [];
         const colleagues: TeamColleague[] = rows.map((row) => ({
@@ -496,6 +593,16 @@ export class TeamWorkspaces {
           workspaceId: row.workspace_id ?? null,
           name: row.name ?? null,
           email: row.email ?? null,
+          // Read through the colleague's workspace, so it shows before a connect.
+          avatar:
+            row.avatar_id && row.workspace_id
+              ? {
+                  source: "colleague-avatar",
+                  workspace: workspace.id,
+                  colleague: row.workspace_id,
+                  revision: row.avatar_id,
+                }
+              : null,
           connected: row.connected === true,
         }));
         this.#colleagues.set(key, {

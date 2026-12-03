@@ -485,6 +485,13 @@ defmodule SalixStore.Keys do
 
   def ctl_im_connects_prefix(group_id), do: "ctl/im_connects/#{group_id}/"
 
+  # A Feishu or Lark chat a non-lead brought the bot into under strict Swarm
+  # governance (`SalixIM.SwarmGovernance`): nothing from it reaches the Router.
+  def ctl_governance_blocked_chat(group_id, connect_id, chat_id),
+    do:
+      "ctl/governance_blocked_chats/#{group_id}/#{connect_id}/" <>
+        URI.encode_www_form(chat_id) <> ".json"
+
   def ctl_im_connects_all_prefix, do: "ctl/im_connects/"
 
   # The Lark and Feishu connects whose events come through a long connection.
@@ -660,6 +667,29 @@ defmodule SalixStore.Keys do
     identity = Enum.join([connect_id, chat_id, thread_id], ":")
     "ctl/im_lark_thread_bindings/#{group_id}/#{Crypto.hex(identity)}.json"
   end
+
+  # One Feishu or Lark person's request to join a `"standard"` Group's
+  # inbound whitelist through one connect (`SalixIM.LarkSuiteWhitelistRequests`).
+  # The slot is `whitelist_request_slot/2`; a card press names it.
+  def ctl_im_whitelist_request(group_id, slot),
+    do: "ctl/im_whitelist_requests/#{group_id}/#{slot}.json"
+
+  def whitelist_request_slot(connect_id, open_id), do: Crypto.hex(connect_id <> ":" <> open_id)
+
+  # The Worker and Task one Feishu or Lark chat of a `privacy` Group's connect
+  # talks to (`SalixStore.PrivacyCftBindings`).
+  def ctl_privacy_cft_binding(group_id, connect_id, chat_id) do
+    identity = Enum.join([connect_id, chat_id], ":")
+    "ctl/privacy_cft_bindings/#{group_id}/#{Crypto.hex(identity)}.json"
+  end
+
+  def ctl_privacy_cft_bindings_prefix(group_id), do: "ctl/privacy_cft_bindings/#{group_id}/"
+
+  # Where the idle sweep of a privacy Group's bindings goes on from.
+  def ctl_privacy_cft_sweep(group_id), do: "ctl/privacy_cft_sweeps/#{group_id}.json"
+
+  # The one chat a privacy Worker may read and answer (`SalixAgent.PrivacyCftPolicy`).
+  def ctl_privacy_cft_worker(agent_id), do: "ctl/privacy_cft_workers/#{agent_id}.json"
 
   def ctl_im_telegram_chat(connect_id, chat_id),
     do: "ctl/im_telegram_chats/#{connect_id}/#{Crypto.hex(chat_id)}.json"

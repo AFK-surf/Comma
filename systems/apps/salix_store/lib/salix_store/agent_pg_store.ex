@@ -15,6 +15,7 @@ defmodule SalixStore.AgentPGStore do
   @ttl_ms 60_000
   @claim_retries 5
   @cleanup_page_size 128
+  @create_kinds [:create, :begin_create, :create_published, :seed]
   @root_columns "agent_id, owner_node, owner_epoch, lease_until, root_revision, root_payload, config_revision"
 
   defmodule Pending do
@@ -41,6 +42,53 @@ defmodule SalixStore.AgentPGStore do
   @doc "Create the complete configuration and initial claimed root together."
   def create(agent_id, node_id, sm, record, opts \\ []),
     do: create_row(agent_id, node_id, sm, record, opts, 1)
+
+  @doc "Create a published, unclaimed Agent when no external materialization is needed."
+  def create_published(agent_id, sm, record) do
+    state = sm.init(agent_id)
+
+    head = %Head{
+      epoch: 1,
+      owner_node: nil,
+      commit_uuid: uuid(),
+      journal_tail: %{epoch: 1, seq: 0},
+      snapshot_seq: 0,
+      format_version: 2,
+      hot: StateMachine.hot(sm, state)
+    }
+
+    payload = encode_root(head, sm, state)
+
+    pending = %Pending{
+      kind: :create_published,
+      agent_id: agent_id,
+      expected_revision: 0,
+      epoch: 1,
+      node_id: nil,
+      payload: payload,
+      owned: %Owned{agent_id: agent_id, sm: sm},
+      sql: """
+      INSERT INTO salix_agents
+        (agent_id, tenant_id, group_id, role, archived_at, config_revision,
+         config_payload, owner_node, owner_epoch, lease_until, root_revision, root_payload, router_session_id)
+      VALUES ($1, $2, $3, $4, $5, 1, $6, NULL, 1, NULL, 1, $7, $8)
+      ON CONFLICT (agent_id) DO NOTHING
+      RETURNING #{@root_columns}
+      """,
+      params: [
+        agent_id,
+        Map.fetch!(record, "tenant_id"),
+        Map.fetch!(record, "group_id"),
+        Map.fetch!(record, "role"),
+        archived_at(record),
+        encode_config(agent_id, record),
+        payload,
+        record["router_session_id"]
+      ]
+    }
+
+    execute(pending)
+  end
 
   @doc "Reserve creation with complete configuration before external materialization."
   def begin_create(agent_id, node_id, sm, record, opts \\ []),
@@ -758,7 +806,7 @@ defmodule SalixStore.AgentPGStore do
           pending.kind == :begin_cleanup ->
             {:error, :fenced}
 
-          pending.kind in [:create, :begin_create, :seed] and root.payload != pending.payload ->
+          pending.kind in @create_kinds and root.payload != pending.payload ->
             {:error, :exists}
 
           pending.kind == :claim and root.revision == pending.expected_revision and
@@ -778,14 +826,14 @@ defmodule SalixStore.AgentPGStore do
           root.revision == pending.expected_revision ->
             execute(pending)
 
-          pending.kind in [:create, :begin_create, :seed] ->
+          pending.kind in @create_kinds ->
             {:error, :exists}
 
           true ->
             {:error, :precondition_failed}
         end
 
-      {:error, :not_found} when pending.kind in [:create, :begin_create, :seed] ->
+      {:error, :not_found} when pending.kind in @create_kinds ->
         execute(pending)
 
       {:error, :not_found} when pending.kind == :begin_cleanup ->
@@ -830,7 +878,7 @@ defmodule SalixStore.AgentPGStore do
       {:ok, %{rows: [row]}} ->
         finish(pending, decode_root(row))
 
-      {:ok, %{rows: []}} when pending.kind in [:create, :begin_create, :seed] ->
+      {:ok, %{rows: []}} when pending.kind in @create_kinds ->
         {:error, :exists}
 
       {:ok, %{rows: []}} when pending.kind in [:commit, :renew, :release, :publish] ->
@@ -871,7 +919,8 @@ defmodule SalixStore.AgentPGStore do
     end
   end
 
-  defp finish(%Pending{kind: kind}, _root) when kind in [:release, :publish], do: :ok
+  defp finish(%Pending{kind: kind}, _root) when kind in [:release, :publish, :create_published],
+    do: :ok
 
   defp finish(pending, root) do
     %Owned{} = owned = pending.owned

@@ -1,40 +1,43 @@
 import { Button } from "@comma/ui/components/Button";
 import { Checkbox } from "@comma/ui/components/checkbox";
 import { Dialog } from "@comma/ui/components/dialog";
-import { Toggle } from "@comma/ui/components/toggle";
-import { useEffect, useState } from "react";
-import type { BillingAutoTopup, BillingOverview } from "./billingApi";
+import { useEffect, useId, useState } from "react";
+import type {
+  BillingAutoTopup,
+  BillingAutoTopupSaved,
+  BillingOverview,
+} from "./billingApi";
 import {
   BillingResource,
   BillingStatus,
   BillingTable,
-  creditCount,
+  BillingTime,
+  cardName,
   creditsPerCent,
-  formatUsd,
   maxTopupCents,
   minTopupCents,
   parseUsd,
+  reasonText,
+  usdAmount,
+  usdCents,
   usdCredits,
   usdInput,
+  usdSign,
 } from "./billingView";
-import { DialogError } from "./dialogs";
-import { showFlash } from "./flash";
-import { formatDateTime } from "./format";
+import { ConfirmDialog, DialogError } from "./dialogs";
+import { showFlash, type FlashMessage } from "./flash";
 import { messages } from "./messages";
-import { MetricCards } from "./MetricCards";
 import { dataKey, useApi, useResource, useStateFor } from "./resource";
 import { SettingsBillingControls } from "./SettingsBillingControls";
 import { SettingsBillingAudit } from "./SettingsBillingAudit";
-import {
-  FormActions,
-  FormSection,
-  SaveButton,
-  SettingsPage,
-  TextField,
-  useWrite,
-} from "./settingsForm";
+import { FormSection, SettingsPage, TextField, useWrite } from "./settingsForm";
 
 const t = messages.billing;
+/** The automatic top-up section; its notices show at its top. */
+const autoSection = "auto-topup";
+const maxCredits = maxTopupCents * creditsPerCent;
+
+type Notice = Omit<FlashMessage, "section">;
 
 export function SettingsBillingPage({
   org,
@@ -46,7 +49,7 @@ export function SettingsBillingPage({
   redirect?: (url: string) => void;
 }) {
   const api = useApi();
-  const [overview, retry] = useResource(`billing:overview:${org}`, (signal) =>
+  const [overview, retry, refresh] = useResource(`billing:overview:${org}`, (signal) =>
     api.billingOverview(org, signal)
   );
   const [topup, setTopup] = useState(false);
@@ -55,18 +58,18 @@ export function SettingsBillingPage({
     const url = new URL(window.location.href);
     const topupResult = url.searchParams.get("topup");
     const cardResult = url.searchParams.get("card");
-    const notice =
+    const notice: FlashMessage | undefined =
       topupResult === "success"
-        ? t.topupConfirmed
+        ? { kind: "info", text: t.topupConfirmed }
         : topupResult === "cancel"
-          ? t.topupCanceled
+          ? { kind: "info", text: t.topupCanceled }
           : cardResult === "success"
-            ? t.cardConfirmed
+            ? { kind: "info", text: t.cardConfirmed, section: autoSection }
             : cardResult === "cancel"
-              ? t.cardCanceled
+              ? { kind: "info", text: t.cardCanceled, section: autoSection }
               : undefined;
     if (!notice) return;
-    showFlash({ kind: "info", text: notice }, url.pathname);
+    showFlash(notice, url.pathname);
     url.searchParams.delete("topup");
     url.searchParams.delete("card");
     window.history.replaceState(window.history.state, "", url);
@@ -74,7 +77,7 @@ export function SettingsBillingPage({
   return (
     <SettingsPage
       title={t.title}
-      description={t.description}
+      description={null}
       resource={{ state: "ready", data: null }}
       onRetry={retry}
       wide
@@ -87,13 +90,25 @@ export function SettingsBillingPage({
       {() => (
         <div className="bft-org-billing">
           <BillingResource resource={overview} retry={retry}>
-            {(data) => <PaymentOverview data={data} org={org} redirect={redirect} />}
+            {(data) => (
+              <PaymentOverview
+                data={data}
+                org={org}
+                redirect={redirect}
+                refresh={refresh}
+              />
+            )}
           </BillingResource>
           <SettingsBillingControls org={org} swarms={swarms} />
           <SettingsBillingAudit org={org} swarms={swarms} />
           {topup ? (
             <TopupDialog
               org={org}
+              // Saving a card here replaces the one automatic top-ups charge.
+              offerSaveCard={
+                overview.state === "ready" &&
+                !overview.data.payment_method.has_payment_method
+              }
               onClose={() => setTopup(false)}
               redirect={redirect}
             />
@@ -108,114 +123,75 @@ function PaymentOverview({
   data,
   org,
   redirect,
+  refresh,
 }: {
   data: BillingOverview;
   org: string;
   redirect: (url: string) => void;
+  refresh: () => void;
 }) {
-  const api = useApi();
-  const payment = useWrite();
   const [savedAuto, setSavedAuto] = useStateFor<BillingAutoTopup | undefined>(
     data.auto_topup,
     undefined
   );
-  const config = savedAuto ?? data.auto_topup;
-  const card = data.payment_method;
+  // Outlives the section, which starts over when the refreshed overview arrives.
+  const [notice, setNotice] = useState<Notice>();
+  const headingId = useId();
+  const balance = data.remaining_credits;
 
   return (
     <>
-      <div className="bft-billing-balance">
-        <MetricCards
-          cards={(
-            [
-              [t.balance, data.remaining_credits],
-              [t.expiring, data.expiring_credits],
-              [t.prepaid, data.prepaid_credits],
-            ] as const
-          ).map(([label, credits]) => ({
-            label,
-            value: usdCredits(credits),
-            detail: creditCount(credits),
-          }))}
-        />
-      </div>
-      <FormSection title={t.paymentMethod}>
-        <div className="bft-billing-row bft-billing-payment">
-          <div>
-            <p
-              className="bft-billing-card-name"
-              data-has-brand={card.has_payment_method && Boolean(card.brand)}
-            >
-              {card.has_payment_method
-                ? [card.brand, card.last4 ? `•••• ${card.last4}` : null]
-                    .filter(Boolean)
-                    .join(" ") || t.cardOnFile
-                : t.noCard}
-            </p>
-          </div>
-          <Button
-            hierarchy="secondary-gray"
-            isDisabled={payment.busy}
-            onPress={() =>
-              payment.run(
-                () =>
-                  card.has_payment_method
-                    ? api.teamsBillingPortal(org)
-                    : api.billingSetupCheckout(org),
-                ({ url }) => redirect(url)
-              )
-            }
-            size="sm"
-          >
-            {card.has_payment_method ? t.manageCard : t.addCard}
-          </Button>
-        </div>
-        <DialogError message={payment.error} />
-      </FormSection>
+      <section aria-labelledby={headingId} className="bft-billing-balance">
+        <h2 className="bft-billing-balance-label" id={headingId}>
+          {t.balance}
+        </h2>
+        <p
+          className="bft-billing-balance-value"
+          title={balance % creditsPerCent === 0 ? undefined : usdCredits(balance)}
+        >
+          {usdCents(balance)}
+        </p>
+        {data.expiring_credits > 0 ? (
+          <p className="bft-form-section-note">
+            {t.balanceExpiring(usdCents(data.expiring_credits))}
+          </p>
+        ) : null}
+      </section>
       <AutoTopup
-        config={config}
-        hasCard={card.has_payment_method}
+        balance={balance}
+        card={data.payment_method}
+        config={savedAuto ?? data.auto_topup}
+        history={data.recent_auto_topups}
         key={dataKey(data.auto_topup)}
-        onSave={setSavedAuto}
+        notice={notice}
+        onEdit={() => setNotice(undefined)}
+        onSave={({ triggered_topup: started, ...settings }) => {
+          setSavedAuto(settings);
+          setNotice(startedNotice(started));
+          // A save below the threshold charged the card: show the new balance and row.
+          if (started) refresh();
+        }}
         org={org}
+        redirect={redirect}
       />
-      <FormSection title={t.topupHistory} level={3}>
-        {data.recent_auto_topups.length ? (
-          <BillingTable
-            label={t.topupHistory}
-            columns={[t.eventTime, t.amount, t.status, t.details]}
-          >
-            {data.recent_auto_topups.map((row) => (
-              <tr key={row.id}>
-                <td>{formatDateTime(Date.parse(row.inserted_at))}</td>
-                <td>{usdCredits(row.amount_credits)}</td>
-                <td>
-                  <BillingStatus status={row.status} />
-                </td>
-                <td>{row.failure_code ?? t.noValue}</td>
-              </tr>
-            ))}
-          </BillingTable>
-        ) : (
-          <p className="bft-form-section-note">{t.noTopups}</p>
-        )}
-      </FormSection>
     </>
   );
 }
 
 function TopupDialog({
   org,
+  offerSaveCard,
   onClose,
   redirect,
 }: {
   org: string;
+  offerSaveCard: boolean;
   onClose: () => void;
   redirect: (url: string) => void;
 }) {
   const api = useApi();
   const write = useWrite();
-  const [amount, setAmount] = useState("");
+  const [amount, setAmount] = useState("100");
   const [saveCard, setSaveCard] = useState(false);
   const cents = parseUsd(amount, 2);
   const valid =
@@ -224,7 +200,6 @@ function TopupDialog({
   return (
     <Dialog
       title={t.topup}
-      description={t.topupDescription}
       isOpen
       isDismissable={!write.busy}
       onOpenChange={(open) => {
@@ -247,7 +222,7 @@ function TopupDialog({
                 () =>
                   api.billingTopupCheckout(org, {
                     amount_cents: cents,
-                    save_card: saveCard,
+                    save_card: offerSaveCard && saveCard,
                   }),
                 ({ url }) => redirect(url)
               );
@@ -259,6 +234,7 @@ function TopupDialog({
       <div className="bft-form">
         <TextField
           label={t.amount}
+          leadingText={usdSign}
           value={amount}
           onChange={setAmount}
           inputMode="decimal"
@@ -266,154 +242,390 @@ function TopupDialog({
           hint={t.topupRange}
           error={amount && !valid ? t.topupRange : undefined}
         />
-        <div className="bft-billing-actions">
+        <div className="bft-billing-presets">
           {[25, 50, 100, 250].map((dollars) => (
             <Button
               key={dollars}
-              aria-pressed={amount === String(dollars)}
               hierarchy="secondary-gray"
               onPress={() => setAmount(String(dollars))}
               isDisabled={write.busy}
               size="xs"
             >
-              {formatUsd(dollars)}
+              {usdAmount(dollars * 100 * creditsPerCent)}
             </Button>
           ))}
         </div>
-        <Checkbox
-          checked={saveCard}
-          disabled={write.busy}
-          label={t.saveCard}
-          onChange={(event) => setSaveCard(event.target.checked)}
-        />
+        {offerSaveCard ? (
+          <Checkbox
+            checked={saveCard}
+            disabled={write.busy}
+            label={t.saveCard}
+            onChange={(event) => setSaveCard(event.target.checked)}
+          />
+        ) : null}
         <DialogError message={write.error} />
       </div>
     </Dialog>
   );
 }
 
+function startedNotice(
+  job: BillingAutoTopupSaved["triggered_topup"]
+): Notice | undefined {
+  if (!job) return undefined;
+  const amount = usdAmount(job.amount_credits);
+  if (job.status === "succeeded") return { kind: "info", text: t.autoCharged(amount) };
+  if (job.status === "pending" || job.status === "processing")
+    return { kind: "info", text: t.autoChargeStarted(amount) };
+  if (job.status === "failed")
+    return { kind: "error", text: t.autoChargeFailed(amount) };
+  return { kind: "info", text: t.autoChargeSkipped(reasonText(job.failure_code)) };
+}
+
+const thisMonth = (iso: string) =>
+  iso.slice(0, 7) === new Date().toISOString().slice(0, 7);
+
+/**
+ * Whether saving enabled settings charges the card at once, as the server
+ * decides it: below the threshold, nothing in flight, and the month's
+ * successful top-ups leave room for one more.
+ */
+function chargesNow(
+  balance: number,
+  history: BillingOverview["recent_auto_topups"],
+  rule: { threshold: number; amount: number; cap: number }
+) {
+  if (balance >= rule.threshold) return false;
+  if (history.some((row) => row.status === "pending" || row.status === "processing"))
+    return false;
+  const spent = history
+    .filter((row) => row.status === "succeeded" && thisMonth(row.inserted_at))
+    .reduce((sum, row) => sum + row.amount_credits, 0);
+  return spent + rule.amount <= rule.cap;
+}
+
+/** "When the balance falls below $50, add $100, up to $500 a month." */
+function ruleText(config: BillingAutoTopup) {
+  const {
+    threshold_credits: below,
+    amount_credits: add,
+    monthly_cap_credits: cap,
+  } = config;
+  return below === null || add === null || cap === null
+    ? undefined
+    : t.autoRule(usdAmount(below), usdAmount(add), usdAmount(cap));
+}
+
 function AutoTopup({
+  balance,
+  card,
+  config,
+  history,
+  notice,
+  org,
+  onEdit,
+  onSave,
+  redirect,
+}: {
+  balance: number;
+  card: BillingOverview["payment_method"];
+  config: BillingAutoTopup;
+  history: BillingOverview["recent_auto_topups"];
+  /** What the last save did to the card. */
+  notice: Notice | undefined;
+  org: string;
+  onEdit: () => void;
+  onSave: (saved: BillingAutoTopupSaved) => void;
+  redirect: (url: string) => void;
+}) {
+  const api = useApi();
+  const portal = useWrite();
+  const setup = useWrite();
+  const [open, setOpen] = useState<"card" | "settings" | null>(null);
+  const hasCard = card.has_payment_method;
+  const on = config.enabled;
+  const rule = ruleText(config);
+  const paused = on ? undefined : config.paused_reason;
+
+  return (
+    <FormSection
+      id={autoSection}
+      title={t.autoTopup}
+      action={
+        <Button
+          hierarchy="secondary-gray"
+          // No card: turning on asks for one first instead of failing the save.
+          onPress={() => {
+            onEdit();
+            setOpen(on || hasCard ? "settings" : "card");
+          }}
+          size="sm"
+        >
+          {on ? messages.settings.edit : t.turnOn}
+        </Button>
+      }
+    >
+      {notice ? (
+        <output
+          className="bft-notice bft-billing-result"
+          data-kind={notice.kind}
+          role={notice.kind === "error" ? "alert" : "status"}
+        >
+          {notice.text}
+        </output>
+      ) : null}
+      {paused ? <p className="bft-notice">{t.autoPaused(reasonText(paused))}</p> : null}
+      {(on || paused) && rule ? (
+        <p className={on ? "bft-billing-rule" : "bft-form-section-note"}>{rule}</p>
+      ) : (
+        <p className="bft-form-section-note">{t.autoOff}</p>
+      )}
+      {hasCard ? (
+        <p className="bft-billing-card">
+          <span>{cardName(card)}</span>
+          <Button
+            hierarchy="link-color"
+            isDisabled={portal.busy}
+            onPress={() =>
+              portal.run(
+                () => api.teamsBillingPortal(org),
+                ({ url }) => redirect(url)
+              )
+            }
+            size="sm"
+          >
+            {t.changeCard}
+          </Button>
+        </p>
+      ) : null}
+      <DialogError message={portal.error} />
+      {history.length ? (
+        <BillingTable
+          label={t.topupHistory}
+          columns={[
+            { label: t.eventTime, className: "bft-billing-time" },
+            t.status,
+            { label: t.amount, className: "bft-billing-num" },
+          ]}
+        >
+          {history.map((row) => (
+            <tr key={row.id}>
+              <td className="bft-billing-time">
+                <BillingTime iso={row.inserted_at} />
+              </td>
+              <td>
+                <BillingStatus status={row.status} reason={row.failure_code} />
+              </td>
+              <td className="bft-billing-num">{usdCredits(row.amount_credits)}</td>
+            </tr>
+          ))}
+        </BillingTable>
+      ) : null}
+      {open === "card" ? (
+        <ConfirmDialog
+          title={t.cardRequired}
+          description={t.cardRequiredDescription}
+          confirmLabel={t.continueToStripe}
+          busy={setup.busy}
+          error={setup.error}
+          onClose={() => {
+            setup.reset();
+            setOpen(null);
+          }}
+          onConfirm={() =>
+            setup.run(
+              () => api.billingSetupCheckout(org),
+              ({ url }) => redirect(url)
+            )
+          }
+        />
+      ) : null}
+      {open === "settings" ? (
+        <AutoTopupDialog
+          balance={balance}
+          config={config}
+          hasCard={hasCard}
+          history={history}
+          onClose={() => setOpen(null)}
+          onSave={(saved) => {
+            setOpen(null);
+            onSave(saved);
+          }}
+          org={org}
+        />
+      ) : null}
+    </FormSection>
+  );
+}
+
+/**
+ * The rule's three amounts. Turning on (or saving while on) below the
+ * threshold charges the card at once, so the primary button says so.
+ */
+function AutoTopupDialog({
+  balance,
   config,
   hasCard,
-  org,
+  history,
+  onClose,
   onSave,
+  org,
 }: {
+  balance: number;
   config: BillingAutoTopup;
   hasCard: boolean;
+  history: BillingOverview["recent_auto_topups"];
+  onClose: () => void;
+  onSave: (saved: BillingAutoTopupSaved) => void;
   org: string;
-  onSave: (settings: BillingAutoTopup) => void;
 }) {
   const api = useApi();
   const write = useWrite();
-  const [enabled, setEnabled] = useState(config.enabled);
+  const turningOn = !config.enabled;
   const [threshold, setThreshold] = useState(usdInput(config.threshold_credits));
   const [amount, setAmount] = useState(usdInput(config.amount_credits));
   const [cap, setCap] = useState(usdInput(config.monthly_cap_credits));
-  const [invalid, setInvalid] = useState(false);
-  const save = (turnOn: boolean) => {
-    const thresholdCredits = parseUsd(threshold, 6);
-    const amountCents = parseUsd(amount, 2);
-    const capCredits = parseUsd(cap, 6);
-    const amountCredits =
-      typeof amountCents === "number" ? amountCents * creditsPerCent : null;
-    const max = maxTopupCents * creditsPerCent;
-    if (
-      thresholdCredits === undefined ||
-      amountCents === undefined ||
-      capCredits === undefined ||
-      (thresholdCredits !== null && thresholdCredits > max) ||
-      (amountCents !== null &&
-        (amountCents < minTopupCents || amountCents > maxTopupCents)) ||
-      (capCredits !== null && (capCredits < 1 || capCredits > max)) ||
-      (capCredits !== null && amountCredits !== null && amountCredits > capCredits) ||
-      (turnOn &&
-        (!hasCard ||
-          thresholdCredits === null ||
-          amountCredits === null ||
-          capCredits === null))
-    ) {
-      setInvalid(true);
-      return;
-    }
-    setInvalid(false);
+
+  const thresholdCredits = parseUsd(threshold, 6);
+  const amountCents = parseUsd(amount, 2);
+  const capCredits = parseUsd(cap, 6);
+  const amountCredits =
+    typeof amountCents === "number" ? amountCents * creditsPerCent : undefined;
+  const thresholdError =
+    thresholdCredits === undefined ||
+    (thresholdCredits !== null && thresholdCredits > maxCredits)
+      ? t.autoThresholdInvalid
+      : undefined;
+  const amountError =
+    amountCents === undefined ||
+    (amountCents !== null &&
+      (amountCents < minTopupCents || amountCents > maxTopupCents))
+      ? t.topupRange
+      : undefined;
+  const capError =
+    capCredits === undefined ||
+    (capCredits !== null &&
+      (capCredits < 1 ||
+        capCredits > maxCredits ||
+        (amountCredits !== undefined && amountCredits > capCredits)))
+      ? t.autoCapInvalid
+      : undefined;
+  const complete =
+    typeof thresholdCredits === "number" &&
+    typeof amountCredits === "number" &&
+    typeof capCredits === "number" &&
+    !thresholdError &&
+    !amountError &&
+    !capError;
+  const changed =
+    threshold !== usdInput(config.threshold_credits) ||
+    amount !== usdInput(config.amount_credits) ||
+    cap !== usdInput(config.monthly_cap_credits);
+  const charge =
+    complete &&
+    hasCard &&
+    chargesNow(balance, history, {
+      threshold: thresholdCredits,
+      amount: amountCredits,
+      cap: capCredits,
+    })
+      ? usdAmount(amountCredits)
+      : null;
+
+  const save = (enabled: boolean, values: BillingAutoTopup) =>
     write.run(
       () =>
         api.updateBillingAutoTopup(org, {
-          enabled: turnOn,
-          threshold_credits: thresholdCredits,
-          amount_credits: amountCredits,
-          monthly_cap_credits: capCredits,
+          enabled,
+          threshold_credits: values.threshold_credits,
+          amount_credits: values.amount_credits,
+          monthly_cap_credits: values.monthly_cap_credits,
         }),
-      (updated) => {
-        setEnabled(updated.enabled);
-        onSave(updated);
-      }
+      onSave
     );
-  };
+  const label = write.busy
+    ? messages.common.working
+    : turningOn
+      ? charge
+        ? t.turnOnAndCharge(charge)
+        : t.turnOn
+      : charge
+        ? t.saveAndCharge(charge)
+        : messages.settings.save;
 
   return (
-    <FormSection title={t.autoTopup} description={t.autoDescription}>
-      {config.paused_reason ? (
-        <div className="bft-billing-row bft-quiet-row">
-          <div className="bft-notice">
-            <output>{t.autoPaused}</output>
-            <p className="bft-form-section-note">{config.paused_reason}</p>
-          </div>
-          <Button
-            hierarchy="secondary-gray"
-            isDisabled={!hasCard || write.busy}
-            onPress={() => save(true)}
-            size="sm"
-          >
-            {t.resume}
-          </Button>
-        </div>
-      ) : null}
-      <Toggle
-        checked={enabled}
-        disabled={!hasCard || write.busy}
-        label={t.autoEnabled}
-        onChange={(event) => setEnabled(event.target.checked)}
-        size="sm"
-      />
-      {!hasCard ? <p className="bft-form-section-note">{t.autoNeedsCard}</p> : null}
-      <div className="bft-billing-fields">
+    <Dialog
+      title={turningOn ? t.turnOnTitle : t.editTitle}
+      isOpen
+      isDismissable={!write.busy}
+      onOpenChange={(isOpen) => {
+        if (!isOpen && !write.busy) onClose();
+      }}
+      actions={[
+        ...(turningOn
+          ? []
+          : [
+              {
+                label: t.turnOff,
+                hierarchy: "tertiary-gray" as const,
+                shortcut: false as const,
+                disabled: write.busy,
+                // Off keeps the saved amounts, not unsaved edits.
+                onPress: () => save(false, config),
+              },
+            ]),
+        {
+          label: messages.common.cancel,
+          hierarchy: "secondary-gray",
+          onPress: onClose,
+          disabled: write.busy,
+        },
+        {
+          label,
+          hierarchy: "primary",
+          disabled: write.busy || !complete || (!turningOn && !changed),
+          onPress: () => {
+            if (complete)
+              save(true, {
+                ...config,
+                threshold_credits: thresholdCredits,
+                amount_credits: amountCredits,
+                monthly_cap_credits: capCredits,
+              });
+          },
+        },
+      ]}
+    >
+      <div className="bft-form">
         <TextField
           label={t.autoThreshold}
+          leadingText={usdSign}
           value={threshold}
           onChange={setThreshold}
           inputMode="decimal"
           disabled={write.busy}
+          error={thresholdError}
         />
         <TextField
           label={t.autoAmount}
+          leadingText={usdSign}
           value={amount}
           onChange={setAmount}
           inputMode="decimal"
           disabled={write.busy}
+          error={amountError}
         />
         <TextField
           label={t.autoCap}
+          leadingText={usdSign}
           value={cap}
           onChange={setCap}
           inputMode="decimal"
           disabled={write.busy}
+          error={capError}
         />
+        <DialogError message={write.error} />
       </div>
-      <FormActions write={invalid ? { ...write, error: t.autoInvalid } : write}>
-        <SaveButton
-          busy={write.busy}
-          disabled={
-            (!hasCard && enabled) ||
-            (enabled === config.enabled &&
-              threshold === usdInput(config.threshold_credits) &&
-              amount === usdInput(config.amount_credits) &&
-              cap === usdInput(config.monthly_cap_credits))
-          }
-          onPress={() => save(enabled)}
-          label={t.saveAuto}
-        />
-      </FormActions>
-    </FormSection>
+    </Dialog>
   );
 }

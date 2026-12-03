@@ -20,7 +20,7 @@ defmodule BridgeForTeams.OwnerNotifications do
 
   import Ecto.Query
 
-  alias BridgeForTeams.Repo
+  alias BridgeForTeams.{Memberships, Repo}
 
   alias BridgeForTeams.Schema.{
     Agent,
@@ -71,25 +71,35 @@ defmodule BridgeForTeams.OwnerNotifications do
 
   @doc """
   The swarm's owner emails: explicit project admins plus the org's owners and
-  admins, without blanks or case duplicates.
+  admins, without blanks or case duplicates. A `"cxo"` or `"privacy"` swarm's
+  are the org owners' alone.
   """
   @spec owner_emails(Project.t()) :: [String.t()]
   def owner_emails(%Project{} = project) do
-    explicit =
-      from(m in ProjectMembership,
-        join: u in assoc(m, :user),
-        where: m.project_id == ^project.id and m.role == "admin",
-        select: u.email
-      )
+    if Memberships.restricted_kind?(project.kind) do
+      emails(Repo.all(org_emails(project, ["owner"])))
+    else
+      explicit =
+        from(m in ProjectMembership,
+          join: u in assoc(m, :user),
+          where: m.project_id == ^project.id and m.role == "admin",
+          select: u.email
+        )
 
-    derived =
-      from(m in OrgMembership,
-        join: u in assoc(m, :user),
-        where: m.org_id == ^project.org_id and m.role in ["owner", "admin"],
-        select: u.email
-      )
+      emails(Repo.all(explicit) ++ Repo.all(org_emails(project, ["owner", "admin"])))
+    end
+  end
 
-    (Repo.all(explicit) ++ Repo.all(derived))
+  defp org_emails(%Project{} = project, roles) do
+    from(m in OrgMembership,
+      join: u in assoc(m, :user),
+      where: m.org_id == ^project.org_id and m.role in ^roles,
+      select: u.email
+    )
+  end
+
+  defp emails(emails) do
+    emails
     |> Enum.filter(&is_binary/1)
     |> Enum.map(&String.trim/1)
     |> Enum.reject(&(&1 == ""))

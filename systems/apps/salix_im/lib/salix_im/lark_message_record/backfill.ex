@@ -67,8 +67,23 @@ defmodule SalixIM.LarkMessageRecord.Backfill do
     ledger = opts[:ledger] || LarkMirrorBackfillLedger
     budget = opts[:page_budget] || @default_page_budget
 
-    with {:ok, containers} <- containers(connect, scope, ledger, budget, opts) do
+    with :ok <- admitted(connect),
+         # Strict Swarm governance: a chat a non-lead brought the bot into is
+         # neither read nor kept (`SalixIM.SwarmGovernance`).
+         {:ok, blocked?} <- SalixIM.SwarmGovernance.backfill_blocked(connect),
+         opts = Keyword.put(opts, :blocked?, blocked?),
+         {:ok, containers} <- containers(connect, scope, ledger, budget, opts) do
       walk(connect, scope, containers, ledger, opts, {false, false})
+    end
+  end
+
+  # A connect whose Group admits nothing (`SalixIM.LarkSuiteInboundGate`)
+  # has none of its history read or kept.
+  defp admitted(connect) do
+    case SalixIM.LarkSuiteInboundGate.admit_connect(connect) do
+      :allow -> :ok
+      {:deny, reason} -> {:error, reason}
+      {:error, _reason} = error -> error
     end
   end
 
@@ -147,6 +162,21 @@ defmodule SalixIM.LarkMessageRecord.Backfill do
   end
 
   defp walk(connect, scope, [container | rest], ledger, opts, {failed?, unfinished?}) do
+    case opts[:blocked?].(container["chat_id"]) do
+      false ->
+        walk_container(connect, scope, container, rest, ledger, opts, {failed?, unfinished?})
+
+      true ->
+        _ = ledger.close_refused_container(scope, container, :governance_blocked)
+        walk(connect, scope, rest, ledger, opts, {failed?, unfinished?})
+
+      {:error, reason} ->
+        _ = ledger.fail_container(scope, container, reason)
+        walk(connect, scope, rest, ledger, opts, {true, true})
+    end
+  end
+
+  defp walk_container(connect, scope, container, rest, ledger, opts, {failed?, unfinished?}) do
     pace(opts)
     observed_us = SystemsClock.system_time(:microsecond)
 

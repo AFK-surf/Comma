@@ -10,11 +10,14 @@ defmodule SalixVoice.Telemetry do
       delegation to its first `voice.say`, with `outcome`
     * `[:salix, :voice, :profile, :stop]`: `%{duration: native}` from call
       start until the caller profile is decided or given up, with `outcome`
+    * `[:salix, :voice, :client, name]` for each field a client's playback
+      report holds (`underruns`, `jitter_ms`, `buffer_ms`, `rtt_ms`):
+      `%{value: n}` with `transport`
   """
 
   @transports ~w(twilio websocket)
   @reasons ~w(completed caller_hangup agent_hangup busy timeout model_error carrier_error revoked draining)
-  @profile_outcomes ~w(ok empty persona timeout not_configured no_evidence egress_denied rate_limited
+  @profile_outcomes ~w(ok empty persona persona_partial timeout not_configured no_evidence egress_denied rate_limited
     router_unavailable)
 
   @doc "Emit the end of a call."
@@ -31,7 +34,7 @@ defmodule SalixVoice.Telemetry do
     _ -> :ok
   end
 
-  @doc "Emit the end of a delegation (`answered`, `failed` or `abandoned`)."
+  @doc "Emit the end of a delegation (`answered`, `task` (handed to a Worker Task), `failed` or `abandoned`)."
   def delegation_stop(duration, outcome) do
     SystemsRuntime.Telemetry.execute(
       [:salix, :voice, :delegation, :stop],
@@ -58,6 +61,25 @@ defmodule SalixVoice.Telemetry do
         outcome: outcome
       }
     )
+  rescue
+    _ -> :ok
+  end
+
+  @doc """
+  Emit a client's playback metrics: `underruns` new since the call's previous
+  report, `jitter_ms`, `buffer_ms` and `rtt_ms`. Holds counts and milliseconds only.
+  """
+  def client_metrics(metrics, transport) when is_map(metrics) do
+    for {name, value} <- Map.take(metrics, [:underruns, :jitter_ms, :buffer_ms, :rtt_ms]),
+        is_integer(value) do
+      SystemsRuntime.Telemetry.execute(
+        [:salix, :voice, :client, name],
+        %{value: value},
+        %{transport: transport_tag(transport)}
+      )
+    end
+
+    :ok
   rescue
     _ -> :ok
   end

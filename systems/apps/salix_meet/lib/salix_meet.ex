@@ -85,6 +85,42 @@ defmodule SalixMeet do
   def list_group_meetings_bounded(_group_id, _opts), do: {:error, :invalid}
 
   @doc """
+  Read the most recent `limit` meetings for one Group via `MeetingGroupProjections.list_recent_group/2`,
+  newest projection first, without failing when historical meetings exceed `limit`.
+  """
+  @spec list_recent_group_meetings(String.t(), keyword()) ::
+          {:ok, map()}
+          | {:error, :invalid | :meeting_source_unsealed | :unavailable | :timeout}
+  def list_recent_group_meetings(group_id, opts \\ [])
+
+  def list_recent_group_meetings(group_id, opts)
+      when is_binary(group_id) and group_id != "" and is_list(opts) do
+    limit = Keyword.get(opts, :limit, 25)
+    deadline_ms = Keyword.get(opts, :deadline_ms, 1_500)
+
+    if is_integer(limit) and limit > 0 and limit <= 50 and is_integer(deadline_ms) and
+         deadline_ms >= 10 and deadline_ms <= 2_000 do
+      context = Context.capture()
+
+      task =
+        SystemsRuntime.TaskSupervisor.async_nolink(SalixMeet.TaskSupervisor, fn ->
+          Context.run(context, fn -> do_list_recent_group_meetings(group_id, limit) end)
+        end)
+
+      case SystemsRuntime.Task.yield(task, deadline_ms) ||
+             SystemsRuntime.Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        {:exit, _reason} -> {:error, :unavailable}
+        nil -> {:error, :timeout}
+      end
+    else
+      {:error, :invalid}
+    end
+  end
+
+  def list_recent_group_meetings(_group_id, _opts), do: {:error, :invalid}
+
+  @doc """
   Read one exact meeting through the sealed group projection without scanning.
   """
   @spec get_group_meeting_bounded(String.t(), String.t(), keyword()) ::
@@ -132,6 +168,25 @@ defmodule SalixMeet do
         {:error, :not_found} -> {:error, :not_found}
         {:error, _reason} -> {:error, :unavailable}
         _invalid -> {:error, :unavailable}
+      end
+    else
+      {:error, :meeting_source_unsealed}
+    end
+  end
+
+  defp do_list_recent_group_meetings(group_id, limit) do
+    if MeetingGroupProjectionReadiness.ready?() do
+      with {:ok, %{meeting_ids: meeting_ids, truncated: truncated}} <-
+             MeetingGroupProjections.list_recent_group(group_id, limit: limit),
+           {:ok, meetings} <- read_group_projected_meetings(meeting_ids, group_id) do
+        {:ok,
+         %{
+           "meetings" => Enum.sort_by(meetings, &(-(&1["start_at"] || &1["created_at"] || 0))),
+           "completeness" => if(truncated, do: "recent_page", else: "complete"),
+           "truncated" => truncated
+         }}
+      else
+        {:error, _reason} -> {:error, :unavailable}
       end
     else
       {:error, :meeting_source_unsealed}
@@ -207,18 +262,28 @@ defmodule SalixMeet do
     delivery = state["delivery"] || %{}
 
     if state["group_id"] == group_id do
+      status =
+        if state["status"] in ["provisioning", "joining"] and state["join_phase"] == "waiting_room",
+          do: "waiting_room",
+          else: state["status"]
+
       [
         %{
           "meeting_id" => doc["id"],
           "title" => state["title"],
-          "status" => state["status"],
+          "bot_name" => state["bot_name"],
+          "status" => status,
           "reason_code" => SalixMeet.Outcome.normalize(state["reason_code"]),
           "reason_message" => SalixMeet.Outcome.text(state["reason_code"]),
+          "error_reason" => meeting_error_reason(state),
           "provider" => state["provider"],
           "meet_url" => state["meet_url"],
           "start_at" => state["start_at"],
           "joined_at" => state["joined_at"],
+          "left_at" => state["left_at"],
           "caption_language" => state["caption_language"],
+          "task_id" => get_in(state, ["comma_ref", "task_conversation_id"]),
+          "origin" => get_in(state, ["comma_ref", "origin"]),
           "summary" => state["summary"],
           "delivery_status" => delivery["status"],
           "delivery_failure_kind" => delivery_failure_kind(delivery["failure_kind"]),
@@ -250,6 +315,50 @@ defmodule SalixMeet do
 
   defp delivery_failure_kind(kind) when kind in @delivery_failure_kinds, do: kind
   defp delivery_failure_kind(_kind), do: nil
+
+  defp meeting_error_reason(state) do
+    if get_in(state, ["watchdog", "reason"]) == "runtime_lost" do
+      "runtime_lost"
+    else
+      SalixMeet.Outcome.normalize(state["reason_code"]) ||
+        classify_public_error_reason(state["error"])
+    end
+  end
+
+  defp classify_public_error_reason(error) when is_binary(error) do
+    down = error |> String.trim() |> String.downcase()
+
+    cond do
+      down == "" ->
+        nil
+
+      down == "google_login_required" or String.contains?(down, "login required") ->
+        "google_login_required"
+
+      down == "meet-rejected" or
+        String.contains?(down, "refused to let the assistant join") or
+          String.contains?(down, "can't be joined as a guest") ->
+        "meet-rejected"
+
+      down == "timeout" or String.contains?(down, "timed out") ->
+        "timeout"
+
+      down == "token_factory_unreachable" or
+          String.contains?(down, "could not reach the meeting join service") ->
+        "token_factory_unreachable"
+
+      down == "runtime_lost" ->
+        "runtime_lost"
+
+      down in ["runtime_busy", "busy"] ->
+        "busy"
+
+      true ->
+        nil
+    end
+  end
+
+  defp classify_public_error_reason(_error), do: nil
 
   defp public_notes_delivery_status(state, delivery, meeting_id) do
     cond do

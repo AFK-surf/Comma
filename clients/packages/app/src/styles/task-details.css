@@ -43,6 +43,40 @@
   column-gap: 0px;
 }
 
+/* Answered requests keep their content readable when the Inbox pane is narrow. */
+.comma-inbox-answered-request {
+  container: inbox-answered-request / inline-size;
+}
+
+@container inbox-answered-request (max-width: 42rem) {
+  .comma-chat-body.comma-inbox-answered-request-body {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    gap: var(--spacing-lg);
+    overflow: auto;
+  }
+
+  .comma-inbox-answered-request-body > .comma-chat-thread {
+    min-height: 0;
+    flex: none;
+    padding-inline: var(--spacing-lg);
+  }
+
+  .comma-inbox-answered-request-body > .comma-task-panel {
+    flex: none;
+    overflow: visible;
+  }
+
+  .comma-inbox-answered-request-body
+    > .comma-task-panel[data-layout="column"]
+    .comma-task-panel-inner {
+    width: 100%;
+    height: auto;
+    padding: var(--spacing-lg);
+  }
+}
+
 /* Task & Inbox-opened Task: the details panel sits flush at the pane's trailing
    edge out of layout flow, so the thread and composer stay centered and never
    shift when the panel opens or collapses. */
@@ -185,7 +219,10 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
 }
 
 /* Popover layout (folded route): the menu surface sizes the box; the inner
-   column drops the route insets and scrolls inside the surface. */
+   column drops the route insets and scrolls inside the surface. Properties
+   rows and the Files toggle hang their hover fill outside the column (see
+   .comma-task-panel-pill), so the inset is wide enough that the fill keeps
+   clear of the surface edge instead of nearly touching it. */
 .comma-task-panel[data-layout="popover"] {
   width: var(--container-xxs);
   max-width: calc(100vw - 2 * var(--spacing-xl));
@@ -196,7 +233,7 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
   width: auto;
   height: auto;
   max-height: var(--container-md);
-  padding: var(--spacing-lg);
+  padding: var(--spacing-xl);
 }
 
 /* Properties rows hang outside the column (see .comma-task-panel-pill). The

@@ -12,7 +12,11 @@ import {
 } from "../ProviderBrandLogos";
 import { LarkProviderLogo } from "../LarkProviderLogo";
 import { SignalProviderMark } from "../SignalProviderLogo";
-import { resolveProviderBrandLogo } from "../providerBrandLogoResolver";
+import { MicrosoftTeamsProviderLogo } from "../MeetingPlatformLogos";
+import {
+  resolveMeetingPlatformLogo,
+  resolveProviderBrandLogo,
+} from "../providerBrandLogoResolver";
 
 describe("ProviderBrandLogos", () => {
   it.each([
@@ -60,6 +64,38 @@ describe("ProviderBrandLogos", () => {
       expectedLogo
     );
     expect(container.querySelector("svg")).not.toHaveAttribute("data-comma-icon");
+  });
+
+  it.each([
+    ["Google Meet", "google-meet", true],
+    ["Microsoft Teams", "microsoft-teams", true],
+    ["FaceTime", "facetime", false],
+    ["Slack", "slack", true],
+    ["Feishu", "feishu", true],
+    ["Zoom", undefined, false],
+  ])(
+    "resolves the detected meeting app %s to its mark on one app tile",
+    (app, expectedLogo, tiled) => {
+      const Logo = resolveMeetingPlatformLogo(app);
+      const { container } = render(Logo ? <Logo /> : null);
+      const svg = container.querySelector("svg");
+      expect(svg?.getAttribute("data-provider-logo")).toBe(expectedLogo);
+      // FaceTime's own artwork is its tile: it gets no second one.
+      expect(svg?.hasAttribute("data-app-tile") ?? false).toBe(tiled);
+      expect(container.querySelectorAll("[data-app-tile]").length).toBe(tiled ? 1 : 0);
+    }
+  );
+
+  it("keeps two Teams marks' gradients apart", () => {
+    const { container } = render(
+      <>
+        <MicrosoftTeamsProviderLogo />
+        <MicrosoftTeamsProviderLogo />
+      </>
+    );
+    const ids = [...container.querySelectorAll("[id]")].map((node) => node.id);
+    expect(ids).toHaveLength(24);
+    expect(new Set(ids).size).toBe(24);
   });
 
   it("renders the eight supplied provider marks as decorative 24px artwork", () => {

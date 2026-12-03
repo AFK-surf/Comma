@@ -331,7 +331,9 @@ defmodule CommaWeb.TaskRequestTest do
 
     assert_received {:sent_task_requests_changed, ^sender_id}
 
-    assert req(owner, :get, incoming) |> expect_status(200) == %{"data" => []}
+    assert %{"data" => [], "next_cursor" => nil} =
+             req(owner, :get, incoming) |> expect_status(200)
+
     send.(6) |> expect_status(404)
     req(sender, :get, "/v1/comma/task-request-targets") |> expect_status(200, %{"data" => []})
 
@@ -2416,9 +2418,13 @@ defmodule CommaWeb.TaskRequestTest do
   defmodule PersonalOrgBridge do
     def state, do: SystemsRuntime.get_env(:comma_web, :cft_personal)
 
-    def resolve_verified_member_binding(_params), do: {:error, :not_bound}
+    def resolve_verified_member_binding(params) do
+      record({:resolve_verified_member_binding, params})
+      {:error, :not_bound}
+    end
 
-    def resolve_personal_sender(_params) do
+    def resolve_personal_sender(params) do
+      record({:resolve_personal_sender, params})
       s = state()
       # The chat user's link changes while the organization answers.
       if rebind = s[:rebind_while_resolving], do: rebind.()
@@ -2445,12 +2451,15 @@ defmodule CommaWeb.TaskRequestTest do
        }}
     end
 
-    def verify_personal_recipient(%{
-          org_id: "org_home",
-          membership_id: "mem_alice",
-          personal_link_version: version,
-          comma_user_id: account
-        }) do
+    def verify_personal_recipient(
+          %{
+            org_id: "org_home",
+            membership_id: "mem_alice",
+            personal_link_version: version,
+            comma_user_id: account
+          } = params
+        ) do
+      record({:verify_personal_recipient, params})
       s = state()
 
       if s.member? and version == s.version and account == s.account,
@@ -2458,16 +2467,104 @@ defmodule CommaWeb.TaskRequestTest do
         else: {:error, :stale_personal_link}
     end
 
-    def personal_project_role("org_home", "prj_home", "bft_alice") do
+    # A colleague of Alice's (`:colleagues`, by personal Comma account).
+    def verify_personal_recipient(
+          %{
+            org_id: "org_home",
+            membership_id: membership,
+            personal_link_version: version,
+            comma_user_id: account
+          } = params
+        ) do
+      record({:verify_personal_recipient, params})
+      s = state()
+
+      case Enum.find(s[:colleagues] || %{}, fn {_account, m} -> m.membership == membership end) do
+        {^account, %{member?: true, version: ^version} = m} ->
+          {:ok, %{allow_cft_to_personal: s.allow, bft_user_id: m.bft}}
+
+        _gone_or_changed ->
+          {:error, :stale_personal_link}
+      end
+    end
+
+    # The organization's members with a personal link, in pages of one:
+    # Alice and her colleagues, nobody outside the organization.
+    def list_org_personal_link_members("org_home", cursor) do
+      record({:list_org_personal_link_members, cursor})
+      s = state()
+
+      alice =
+        if s.member?,
+          do: [
+            %{
+              comma_user_id: s.account,
+              bft_user_id: "bft_alice",
+              membership_id: "mem_alice",
+              personal_link_version: s.version,
+              name: "Alice"
+            }
+          ],
+          else: []
+
+      colleagues =
+        for {account, m} <- Enum.sort(s[:colleagues] || %{}), m.member? do
+          %{
+            comma_user_id: account,
+            bft_user_id: m.bft,
+            membership_id: m.membership,
+            personal_link_version: m.version,
+            name: m.name
+          }
+        end
+
+      members = alice ++ colleagues
+      at = if cursor, do: Enum.find_index(members, &(&1.membership_id == cursor)) + 1, else: 0
+
+      case Enum.drop(members, at) do
+        [member, _more | _] -> {:ok, %{members: [member], next: member.membership_id}}
+        page -> {:ok, %{members: page, next: nil}}
+      end
+    end
+
+    def personal_member_context("org_home", "bft_alice" = id) do
+      record({:personal_member_context, id})
+      s = state()
+
+      if s.member?,
+        do:
+          {:ok,
+           %{
+             membership_id: "mem_alice",
+             personal_comma_user_id: s.account,
+             personal_link_version: s.version
+           }},
+        else: {:error, :not_member}
+    end
+
+    # Every call's arguments, for the test to read what reached the organization.
+    defp record(call) do
+      calls = SystemsRuntime.get_env(:comma_web, :cft_calls) || []
+      SystemsRuntime.put_env(:comma_web, :cft_calls, calls ++ [call])
+    end
+
+    def personal_project_role("org_home", "prj_home", "bft_alice" = id) do
+      record({:personal_project_role, id})
+
       case state().role do
         nil -> {:error, :forbidden}
         role -> {:ok, role}
       end
     end
 
-    def personal_conversation_audience("org_home", %{group_id: _group, connect_id: connect})
-        when is_binary(connect),
-        do: state().audience
+    def personal_conversation_audience(
+          "org_home",
+          %{group_id: _group, connect_id: connect} = params
+        )
+        when is_binary(connect) do
+      record({:personal_conversation_audience, params})
+      state().audience
+    end
   end
 
   # A BridgeForTeams from before personal handoff: it knows no member's
@@ -2568,9 +2665,11 @@ defmodule CommaWeb.TaskRequestTest do
 
       for {app, key} <- [
             {:comma_web, :cft_personal},
+            {:comma_web, :cft_calls},
             {:comma_web, :slack_thread},
             {:comma_web, :lark_thread},
             {:comma_core, :cft_to_personal_handoff_enabled},
+            {:comma_core, :cft_to_personal_colleague_handoff_enabled},
             {:salix_im, :lark_direct_delivery_mod},
             {:salix_im, :slack_conversation_delivery_mod}
           ] do
@@ -2717,6 +2816,186 @@ defmodule CommaWeb.TaskRequestTest do
 
     defp reply_status(request),
       do: Comma.Repo.get!(Comma.Data.TaskRequest, request.id).cft_reply_status
+
+    defp insert_pending_backlog!(request, at, expires_at) do
+      rows =
+        for n <- 1..50 do
+          %{
+            id: "trq_backlog_#{n}",
+            workspace_id: request.workspace_id,
+            sender_user_id: request.sender_user_id,
+            client_request_id: "backlog-#{n}",
+            title: "Newer request #{n}",
+            content: "A newer task request",
+            status: "pending",
+            expires_at: expires_at,
+            inserted_at: at,
+            updated_at: at
+          }
+        end
+
+      assert {50, nil} = Comma.Repo.insert_all(Comma.Data.TaskRequest, rows)
+    end
+
+    test "a new reply draft keeps the oldest request in a full inbox page", c do
+      request = send_home!(c, "Review the older incident")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.me, :post, "#{c.incoming}/#{request.id}/accept") |> expect_status(200)
+
+      settle()
+      old = DateTime.add(SystemsClock.utc_now(), -120, :second)
+      newer = DateTime.add(old, 60, :second)
+
+      Comma.Repo.update_all(from(r in Comma.Data.TaskRequest, where: r.id == ^request.id),
+        set: [inserted_at: old]
+      )
+
+      insert_pending_backlog!(request, newer, request.expires_at)
+
+      assert {:ok, _reply} =
+               CommaWeb.TaskRequestReceipts.report(
+                 request.id,
+                 c.me.workspace["default_group_id"],
+                 %{"conversation_id" => task_id, "status" => "ready_for_review"},
+                 "The incident is resolved"
+               )
+
+      assert %{"data" => page} =
+               req(c.me, :get, "#{c.incoming}?status=all") |> expect_status(200)
+
+      assert length(page) == 50
+
+      id = request.id
+
+      assert %{"id" => ^id, "cft" => %{"reply" => %{"status" => "pending_review"}}} =
+               Enum.find(page, &(&1["id"] == id))
+    end
+
+    test "a reply awaiting review stays ahead of pending requests received after the draft", c do
+      draft = drafted!(c, "Review the earlier incident", "The incident is resolved")
+      later = DateTime.add(draft.updated_at, 1, :second)
+      insert_pending_backlog!(draft, later, draft.expires_at)
+
+      assert %{"data" => page} =
+               req(c.me, :get, "#{c.incoming}?status=all") |> expect_status(200)
+
+      id = draft.id
+      assert length(page) == 50
+      assert [%{"id" => ^id, "cft" => %{"reply" => %{"status" => "pending_review"}}} | _] = page
+    end
+
+    test "expired pending requests do not outrank a recent answered request", c do
+      recent = send_home!(c, "Review a recent incident")
+      expired_at = DateTime.add(recent.inserted_at, -60, :second)
+      older = DateTime.add(expired_at, -60, :second)
+      insert_pending_backlog!(recent, older, expired_at)
+
+      req(c.me, :post, "#{c.incoming}/#{recent.id}/decline") |> expect_status(200)
+
+      assert %{"data" => page} =
+               req(c.me, :get, "#{c.incoming}?status=all") |> expect_status(200)
+
+      id = recent.id
+      assert length(page) == 50
+      assert [%{"id" => ^id, "status" => "declined"} | _] = page
+    end
+
+    defp fill_open_reply_page!(draft, copies) do
+      fields =
+        draft
+        |> Map.take([
+          :workspace_id,
+          :sender_user_id,
+          :title,
+          :content,
+          :status,
+          :source,
+          :cft_reply_status,
+          :cft_reply_draft,
+          :expires_at,
+          :decided_at,
+          :inserted_at,
+          :updated_at
+        ])
+
+      rows =
+        for n <- 1..copies,
+            do:
+              Map.merge(fields, %{id: "zz_open_reply_#{n}", client_request_id: "open-reply-#{n}"})
+
+      assert {^copies, nil} = Comma.Repo.insert_all(Comma.Data.TaskRequest, rows)
+    end
+
+    test "a pending request behind 50 open replies can be paged to or opened directly", c do
+      draft = drafted!(c, "Review the first incident", "The incident is resolved")
+      fill_open_reply_page!(draft, 49)
+      sender = person("inbox-sender")
+      grants = "/v1/comma/workspaces/#{c.me.workspace["id"]}/task-request-grants"
+
+      assert %{"invite_url" => url} =
+               req(c.me, :post, grants, json: %{}) |> expect_status(201)
+
+      [_, token] = String.split(url, "&invite=")
+
+      assert %{"grant_id" => grant} =
+               req(sender, :post, "/v1/comma/task-request-invites/#{token}/accept")
+               |> expect_status(200)
+
+      assert %{"id" => id} =
+               req(sender, :post, "/v1/comma/task-request-targets/#{grant}/requests",
+                 json: %{
+                   "content" => "Review another incident",
+                   "client_request_id" => "inbox-new"
+                 }
+               )
+               |> expect_status(201)
+
+      assert %{"data" => first, "next_cursor" => cursor} =
+               req(c.me, :get, "#{c.incoming}?status=all") |> expect_status(200)
+
+      assert length(first) == 50
+
+      assert Enum.all?(
+               first,
+               &match?(%{"cft" => %{"reply" => %{"status" => "pending_review"}}}, &1)
+             )
+
+      assert is_binary(cursor) and cursor != ""
+
+      assert %{"data" => [%{"id" => ^id, "status" => "pending"}], "next_cursor" => nil} =
+               req(c.me, :get, "#{c.incoming}?status=all&cursor=#{cursor}") |> expect_status(200)
+
+      assert %{"id" => ^id, "status" => "pending"} =
+               req(c.me, :get, "#{c.incoming}/#{id}") |> expect_status(200)
+    end
+
+    test "the oldest of 51 open replies can be paged to and opened only by its owner", c do
+      draft = drafted!(c, "Review the earlier incident", "The incident is resolved")
+      fill_open_reply_page!(draft, 50)
+      id = draft.id
+
+      assert %{"data" => first, "next_cursor" => cursor} =
+               req(c.me, :get, "#{c.incoming}?status=all") |> expect_status(200)
+
+      assert length(first) == 50
+      refute Enum.any?(first, &(&1["id"] == id))
+
+      assert %{
+               "data" => [%{"id" => ^id, "cft" => %{"reply" => %{"status" => "pending_review"}}}],
+               "next_cursor" => nil
+             } =
+               req(c.me, :get, "#{c.incoming}?status=all&cursor=#{cursor}") |> expect_status(200)
+
+      assert %{"id" => ^id, "cft" => %{"reply" => %{"status" => "pending_review"}}} =
+               req(c.me, :get, "#{c.incoming}/#{id}") |> expect_status(200)
+
+      other = person("inbox-other", workspace: true)
+      assert req(other, :get, "#{c.incoming}/#{id}").status in [403, 404]
+
+      req(other, :get, "/v1/comma/workspaces/#{other.workspace["id"]}/task-requests/#{id}")
+      |> expect_status(404)
+    end
 
     test "it waits for the member's review, and only the reply they publish goes back to the thread",
          c do
@@ -3382,6 +3661,487 @@ defmodule CommaWeb.TaskRequestTest do
       end
 
       refute Comma.Repo.get_by(Comma.Data.TaskRequest, content: "Mixed target")
+    end
+
+    # Bob, a colleague in the organization, granted Alice's personal Comma
+    # (even to accept automatically); Mallory, a private friend outside it,
+    # did too.
+    defp colleague!(c) do
+      bob =
+        person("cft-colleague-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+          workspace: true
+        )
+
+      grant_credits!(bob.workspace)
+
+      %{grant_id: grant} =
+        grant!(bob, c.me, %{"mode" => "auto_accept", "daily_limit" => 200, "pending_limit" => 50})
+
+      org_says(%{
+        colleagues: %{
+          bob.user["id"] => %{
+            bft: "bft_bob",
+            membership: "mem_bob",
+            version: 7,
+            name: "Bob Chen",
+            member?: true
+          }
+        }
+      })
+
+      %{
+        bob: bob,
+        grant: grant,
+        ref: "personal_link_grant:" <> grant,
+        incoming: "/v1/comma/workspaces/#{bob.workspace["id"]}/task-requests"
+      }
+    end
+
+    # `n` more of the friend's grants to `grantee`, each from a Workspace of
+    # its own and newer than any colleague's.
+    defp crowd!(friend, grantee, n) do
+      base = Comma.Repo.get!(Comma.Data.Workspace, friend.workspace["id"])
+      later = DateTime.add(SystemsClock.utc_now(), 3_600, :second)
+
+      for i <- 1..n do
+        id = "#{base.id}_crowd_#{i}"
+
+        Comma.Repo.insert!(
+          Ecto.put_meta(
+            %{base | id: id, salix_group_id: "grp_" <> id, salix_tenant_id: "ten_" <> id},
+            state: :built
+          )
+        )
+
+        Comma.Repo.insert!(%Comma.Data.TaskRequestGrant{
+          id: "trg_" <> id,
+          workspace_id: id,
+          created_by: friend.user["id"],
+          grantee_user_id: grantee.user["id"],
+          status: "active",
+          mode: "auto_accept",
+          daily_limit: 20,
+          pending_limit: 10,
+          accepted_at: later
+        })
+      end
+    end
+
+    defp colleague_says(bob, change) do
+      s = SystemsRuntime.get_env(:comma_web, :cft_personal)
+      id = bob.user["id"]
+      org_says(%{colleagues: %{id => Map.merge(s.colleagues[id], change)}})
+    end
+
+    defp send_colleague!(c, b, content, ctx \\ nil) do
+      assert {:ok, %{"status" => "sent", "request_status" => "pending", "to" => "Bob Chen"}} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => b.ref, "kind" => "personal_link_grant", "content" => content},
+                 ctx || c.ctx
+               )
+
+      Comma.Repo.get_by!(Comma.Data.TaskRequest, content: content)
+    end
+
+    defp colleague_drafted!(c, b, content, draft, ctx \\ nil) do
+      request = send_colleague!(c, b, content, ctx)
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(b.bob, :post, "#{b.incoming}/#{request.id}/accept") |> expect_status(200)
+
+      settle()
+
+      assert {:ok, _drafted} =
+               CommaWeb.TaskRequestReceipts.report(
+                 request.id,
+                 b.bob.workspace["default_group_id"],
+                 %{"conversation_id" => task_id, "status" => "ready_for_review"},
+                 draft
+               )
+
+      Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+    end
+
+    defp revoke!(b),
+      do:
+        req(
+          b.bob,
+          :delete,
+          "/v1/comma/workspaces/#{b.bob.workspace["id"]}/task-request-grants/#{b.grant}"
+        )
+        |> expect_status(200)
+
+    test "a colleague's personal Comma, by their grant: only an organization colleague is listed, each request waits for their review, and only what they publish goes back",
+         c do
+      SystemsRuntime.put_env(:comma_web, :cft_calls, [])
+      b = colleague!(c)
+      friend = person("cft-friend", workspace: true)
+      %{grant_id: friend_grant} = grant!(friend, c.me, %{"mode" => "auto_accept"})
+      crowd!(friend, c.me, 101)
+
+      assert {:ok, %{"targets" => targets}} = CommaWeb.TaskRequestTools.targets(c.ctx)
+
+      assert [
+               %{"kind" => "personal_link"},
+               %{
+                 "kind" => "personal_link_grant",
+                 "target_ref" => ref,
+                 "person" => "Bob Chen",
+                 "workspace" => "Personal Comma",
+                 "pays" => "personal",
+                 "review" => _review
+               }
+             ] = targets
+
+      assert ref == b.ref
+      listed = Jason.encode!(targets)
+      refute listed =~ b.bob.user["email"]
+      refute listed =~ friend.user["email"]
+      refute listed =~ friend_grant
+
+      # The friend outside the organization is never sent to, by target_ref
+      # or by grant_id; nor is Bob's grant by grant_id.
+      for args <- [
+            %{"target_ref" => "personal_link_grant:" <> friend_grant, "content" => "Leak 1"},
+            %{"grant_id" => friend_grant, "content" => "Leak 2"},
+            %{"grant_id" => b.grant, "content" => "Leak 3"}
+          ] do
+        assert {:error, _refused} = CommaWeb.TaskRequestTools.send_request(args, c.ctx)
+        refute Comma.Repo.get_by(Comma.Data.TaskRequest, content: args["content"])
+      end
+
+      request = send_colleague!(c, b, "Draft the release note for the channel")
+
+      # Bob's personal Comma, through his grant, never accepted automatically.
+      assert %{org_id: nil, status: "pending", task_id: nil} = request
+      assert request.grant_id == b.grant
+      assert request.workspace_id == b.bob.workspace["id"]
+      assert request.sender_user_id == c.me.user["id"]
+
+      assert %{
+               "cft_origin" => true,
+               "cft_kind" => "personal_link_grant",
+               "cft_org_id" => "org_home",
+               "cft_sender_membership_id" => "mem_alice",
+               "cft_recipient_bft_user_id" => "bft_bob",
+               "cft_recipient_membership_id" => "mem_bob",
+               "cft_recipient_personal_link_version" => 7
+             } = request.source
+
+      assert request.source["cft_grant_id"] == b.grant
+
+      assert %{"data" => [%{"id" => id, "cft" => cft}]} =
+               req(b.bob, :get, b.incoming) |> expect_status(200)
+
+      assert id == request.id
+      assert %{"kind" => "personal_link_grant", "org_name" => "Acme", "reply" => nil} = cft
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(b.bob, :post, "#{b.incoming}/#{id}/accept") |> expect_status(200)
+
+      settle()
+      group = b.bob.workspace["default_group_id"]
+      task = %{"conversation_id" => task_id, "status" => "ready_for_review"}
+
+      # Bob's Router reports a draft: no task_reply, nothing told to anyone.
+      assert {:ok, _} = CommaWeb.TaskRequestReceipts.report(id, group, task, "Draft: v2 notes")
+      assert all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"tell" => true}) == []
+
+      assert :ok =
+               perform_job(CommaWeb.TaskRequestReceipts, %{"request_id" => id, "tell" => true})
+
+      assert chat_results(c.cft, c.cft_router) == []
+      refute_received {:thread_post, _, _, _, _, _}
+
+      assert %{task_reply: nil, cft_reply_status: "pending_review"} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, id)
+
+      # Alice's personal Comma lists it as sent, without the draft.
+      sent = req(c.me, :get, "/v1/comma/sent-task-requests") |> expect_status(200)
+      assert %{"reply" => nil} = Enum.find(sent["data"], &(&1["id"] == id))
+      refute Jason.encode!(sent) =~ "v2 notes"
+
+      # Bob publishes his edit: the words alone go to the thread.
+      assert %{"cft" => %{"reply" => %{"status" => "publishing"}}} =
+               req(b.bob, :post, "#{b.incoming}/#{id}/cft-reply/publish",
+                 json: %{"content" => "Release note is in the doc."}
+               )
+               |> expect_status(200)
+
+      run_replies()
+      operation_ref = "cft-personal-reply:" <> id
+
+      assert_received {:thread_post, "con_home", %{"root_message_id" => "om_ask"},
+                       "Release note is in the doc.", _mentions, ^operation_ref}
+
+      assert %{task_reply: nil, cft_reply_status: "published"} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, id)
+
+      settle()
+
+      assert {:ok, messages} =
+               SalixIM.Conversations.list_group_conversation_messages(c.cft, c.cft_router,
+                 limit: 50
+               )
+
+      assert [context] =
+               Enum.filter(messages, &(get_in(&1, ["metadata", "event_type"]) == "task_request"))
+
+      assert Jason.encode!(context["content"]) =~ "The colleague a member asked"
+      refute Jason.encode!(context) =~ b.bob.user["email"]
+
+      # Nothing of the private friend ever reached the organization.
+      calls = SystemsRuntime.get_env(:comma_web, :cft_calls)
+      assert Enum.any?(calls, &match?({:list_org_personal_link_members, _}, &1))
+      refute inspect(calls, limit: :infinity, printable_limit: :infinity) =~ friend.user["id"]
+    end
+
+    test "a colleague's request: a revoked grant refuses accepting and suppresses publishing; each live check refuses accepting and publishing",
+         c do
+      b = colleague!(c)
+
+      # Revoked before it is accepted: declined, and no new request goes.
+      pending = send_colleague!(c, b, "Before the revoke")
+      revoke!(b)
+
+      assert %{"error" => "task_request_closed"} =
+               req(b.bob, :post, "#{b.incoming}/#{pending.id}/accept") |> expect_status(409)
+
+      assert {:error, :not_found} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => b.ref, "content" => "After the revoke"},
+                 c.ctx
+               )
+
+      refute Comma.Repo.get_by(Comma.Data.TaskRequest, content: "After the revoke")
+
+      assert {:ok, %{"targets" => [%{"kind" => "personal_link"}]}} =
+               CommaWeb.TaskRequestTools.targets(c.ctx)
+
+      # Revoked once drafted: Bob's publish is refused and suppresses the
+      # reply; a reply queued before the revoke goes nowhere either.
+      b = colleague!(c)
+      drafted = colleague_drafted!(c, b, "Drafted before the revoke", "Draft A")
+      queued = colleague_drafted!(c, b, "Queued before the revoke", "Draft B")
+
+      req(b.bob, :post, "#{b.incoming}/#{queued.id}/cft-reply/publish") |> expect_status(200)
+      revoke!(b)
+
+      assert %{"error" => "grant_revoked"} =
+               req(b.bob, :post, "#{b.incoming}/#{drafted.id}/cft-reply/publish")
+               |> expect_status(403)
+
+      run_replies()
+      refute_received {:thread_post, _, _, _, _, _}
+      assert reply_status(drafted) == "suppressed"
+      assert reply_status(queued) == "suppressed"
+
+      # The colleague left or relinked, the organization turned it off, the
+      # asking member left, unlinked or lost the Agent Swarm, or the chat has
+      # outsiders: accepting and publishing are refused, nothing goes out.
+      b = colleague!(c)
+      allowed = SystemsRuntime.get_env(:comma_web, :cft_personal)
+
+      refusals = [
+        {fn -> colleague_says(b.bob, %{member?: false}) end, "stale_personal_link"},
+        {fn -> colleague_says(b.bob, %{version: 8}) end, "stale_personal_link"},
+        {fn -> org_says(%{allow: false}) end, "cft_to_personal_disabled"},
+        {fn -> org_says(%{member?: false}) end, "sender_inactive"},
+        {fn -> org_says(%{account: "cu_alice_other"}) end, "sender_inactive"},
+        # Alice unlinks and links the same account again.
+        {fn -> org_says(%{version: 4}) end, "sender_inactive"},
+        {fn -> org_says(%{role: nil}) end, "swarm_access_revoked"},
+        {fn -> org_says(%{audience: :external_or_mixed}) end, "external_audience_forbidden"}
+      ]
+
+      for {{change, error}, n} <- Enum.with_index(refusals) do
+        pending = send_colleague!(c, b, "Pending colleague #{n}")
+        change.()
+
+        assert %{"error" => ^error} =
+                 req(b.bob, :post, "#{b.incoming}/#{pending.id}/accept") |> expect_status(403)
+
+        assert %{status: "pending", task_id: nil} =
+                 Comma.Repo.get!(Comma.Data.TaskRequest, pending.id)
+
+        SystemsRuntime.put_env(:comma_web, :cft_personal, allowed)
+        drafted = colleague_drafted!(c, b, "Drafted colleague #{n}", "Draft #{n}")
+        change.()
+
+        assert %{"error" => ^error} =
+                 req(b.bob, :post, "#{b.incoming}/#{drafted.id}/cft-reply/publish")
+                 |> expect_status(403)
+
+        run_replies()
+        refute_received {:thread_post, _, _, _, _, _}
+        assert reply_status(drafted) == "pending_review"
+
+        # A delivery queued before the change: nothing goes out.
+        SystemsRuntime.put_env(:comma_web, :cft_personal, allowed)
+        req(b.bob, :post, "#{b.incoming}/#{drafted.id}/cft-reply/publish") |> expect_status(200)
+        change.()
+        run_replies()
+        refute_received {:thread_post, _, _, _, _, _}
+        assert reply_status(drafted) == "suppressed"
+
+        SystemsRuntime.put_env(:comma_web, :cft_personal, allowed)
+        req(b.bob, :post, "#{b.incoming}/#{pending.id}/decline") |> expect_status(200)
+      end
+
+      # Relinked, Alice asks again: the new request stands.
+      org_says(%{version: 4})
+      allowed = SystemsRuntime.get_env(:comma_web, :cft_personal)
+      relinked = send_colleague!(c, b, "After the relink")
+      assert %{"cft_sender_personal_link_version" => 4} = relinked.source
+      req(b.bob, :post, "#{b.incoming}/#{relinked.id}/accept") |> expect_status(200)
+      SystemsRuntime.put_env(:comma_web, :cft_personal, allowed)
+    end
+
+    test "a colleague's grant revoked once the delivery checked it: the write never begins, and a later Router append of a published reply checks again",
+         c do
+      b = colleague!(c)
+
+      # The delivery checked the request; the grant is revoked before its
+      # write begins: suppressed, nothing written.
+      publishing = colleague_drafted!(c, b, "Revoked mid-delivery", "Draft mid")
+      req(b.bob, :post, "#{b.incoming}/#{publishing.id}/cft-reply/publish") |> expect_status(200)
+      request = Comma.Repo.get!(Comma.Data.TaskRequest, publishing.id)
+      assert :ok = Comma.CftPersonalHandoff.verify_request(request)
+      revoke!(b)
+
+      assert {:error, :grant_revoked} = Comma.TaskRequests.begin_cft_reply_write(request)
+      assert reply_status(request) == "suppressed"
+      run_replies()
+      refute_received {:thread_post, _, _, _, _, _}
+
+      # Posted, its Router context lost: appended again while it stands,
+      # never once the grant is revoked, and it stays published.
+      b = colleague!(c)
+      standing = colleague_drafted!(c, b, "Posted and standing", "Draft standing")
+      revoked = colleague_drafted!(c, b, "Posted then revoked", "Draft revoked")
+
+      for r <- [standing, revoked] do
+        Comma.Repo.update_all(
+          from(t in Comma.Data.TaskRequest, where: t.id == ^r.id),
+          set: [
+            cft_reply_status: "published",
+            cft_reply_published_content: "Posted: " <> r.content
+          ]
+        )
+      end
+
+      assert :ok =
+               perform_job(CommaWeb.CftPersonalReplies, %{"request_id" => standing.id})
+
+      revoke!(b)
+
+      assert :ok =
+               perform_job(CommaWeb.CftPersonalReplies, %{"request_id" => revoked.id})
+
+      settle()
+      told = Jason.encode!(router_context(c))
+      assert told =~ "Posted: Posted and standing"
+      refute told =~ "Posted then revoked"
+      assert reply_status(revoked) == "published"
+    end
+
+    test "a colleague's grant revoked while the write is out: posted once, kept published, and nothing reaches the Agent Swarm's Router",
+         c do
+      b = colleague!(c)
+
+      # Standing: the confirmed post reaches the Router.
+      standing = colleague_drafted!(c, b, "Standing write", "Draft standing", c.slack_ctx)
+
+      req(b.bob, :post, "#{b.incoming}/#{standing.id}/cft-reply/publish",
+        json: %{"content" => "Words while standing"}
+      )
+      |> expect_status(200)
+
+      run_replies()
+      assert reply_status(standing) == "published"
+
+      # Revoked while the provider has the write: it answers, and the reply
+      # stays published without a word to the Router.
+      revoked = colleague_drafted!(c, b, "Revoked write", "Draft revoked", c.slack_ctx)
+
+      req(b.bob, :post, "#{b.incoming}/#{revoked.id}/cft-reply/publish",
+        json: %{"content" => "Words while revoked"}
+      )
+      |> expect_status(200)
+
+      slack_says(%{post: :block})
+
+      [job] =
+        all_enqueued(worker: CommaWeb.CftPersonalReplies, args: %{"request_id" => revoked.id})
+
+      writer = Task.async(fn -> perform_job(CommaWeb.CftPersonalReplies, job.args) end)
+
+      posting =
+        receive do
+          {:posting, pid} -> pid
+        end
+
+      revoke!(b)
+      send(posting, :release)
+      assert :ok = Task.await(writer, :infinity)
+      assert reply_status(revoked) == "published"
+
+      # Again later: nothing is posted again, nothing told.
+      assert :ok = perform_job(CommaWeb.CftPersonalReplies, job.args)
+
+      assert 1 ==
+               Enum.count(
+                 SystemsRuntime.get_env(:comma_web, :slack_thread).posted,
+                 &(elem(&1, 3) == "cft-personal-reply:" <> revoked.id)
+               )
+
+      settle()
+      told = Jason.encode!(router_context(c))
+      assert told =~ "Words while standing"
+      refute told =~ "Words while revoked"
+    end
+
+    test "a colleague's personal Comma waits for its own switch; the member's own does not",
+         c do
+      b = colleague!(c)
+      SystemsRuntime.put_env(:comma_core, :cft_to_personal_colleague_handoff_enabled, false)
+
+      assert {:ok, %{"targets" => [%{"kind" => "personal_link"}]}} =
+               CommaWeb.TaskRequestTools.targets(c.ctx)
+
+      assert {:error, :cft_to_personal_unavailable} =
+               CommaWeb.TaskRequestTools.send_request(
+                 %{"target_ref" => b.ref, "content" => "Switch off"},
+                 c.ctx
+               )
+
+      refute Comma.Repo.get_by(Comma.Data.TaskRequest, content: "Switch off")
+      send_home!(c, "Own personal Comma still")
+
+      # A rollback to a release without colleagues waits for theirs only.
+      SystemsRuntime.put_env(:comma_core, :cft_to_personal_colleague_handoff_enabled, true)
+      pending = send_colleague!(c, b, "Open colleague request")
+
+      assert {:error, :cft_to_personal_colleague_handoff_enabled} =
+               Comma.CftPersonalHandoff.colleague_rollback_check()
+
+      SystemsRuntime.put_env(:comma_core, :cft_to_personal_colleague_handoff_enabled, false)
+
+      assert {:error, {:unfinished_requests, 1}} =
+               Comma.CftPersonalHandoff.colleague_rollback_check()
+
+      req(b.bob, :post, "#{b.incoming}/#{pending.id}/decline") |> expect_status(200)
+      assert :ok = Comma.CftPersonalHandoff.colleague_rollback_check()
+    end
+
+    defp router_context(c) do
+      case SalixIM.Conversations.list_group_conversation_messages(c.cft, c.cft_router, limit: 50) do
+        {:ok, messages} ->
+          Enum.filter(messages, &(get_in(&1, ["metadata", "event_type"]) == "task_request"))
+
+        {:error, :not_found} ->
+          []
+      end
     end
 
     test "a BridgeForTeams from before fails closed for personal Comma and keeps the Team path",

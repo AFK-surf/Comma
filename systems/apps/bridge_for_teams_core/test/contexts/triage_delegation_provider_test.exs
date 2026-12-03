@@ -286,6 +286,77 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     assert Fixture.collected_slack_calls() == []
   end
 
+  test "a Router on CMFT creates the Triage Task without naming a Worker, after newer thread messages" do
+    authority = Fixture.seed_authority!()
+    project = Fixture.seed_project!(authority)
+    router_id = authority["inbound_agent_id"]
+    group_id = authority["group_id"]
+
+    router =
+      SalixAgent.TestSupport.create_control_agent!(router_id, %{
+        "role" => "router",
+        "runtime_config" => %{"kind" => "internal"}
+      })
+
+    project = Repo.update!(Ecto.Changeset.change(project, execution_mode: "cmft"))
+    {:ok, %{"agent_id" => task_agent_id}} = BridgeForTeams.TriageContext.task_agent(project)
+    {:ok, session_id} = RuntimeIds.persisted_router_session_id(router)
+    :ok = create_session_fixture!(router_id, session_id)
+    root_ts = Fixture.root_ts()
+    source = Fixture.mirrored_message(root_ts, "U_SOURCE", "Inspect the token-expired rollout.")
+    Fixture.put_thread([source])
+
+    original =
+      seed_original!(authority, project, root_ts, %{
+        "communication" => SalixIM.Triage.WorkerSelection.pending_communication(),
+        "ordinary_worker_assignment" => true,
+        "delegations" => [
+          %{
+            "task" => "Inspect the token-expired rollout",
+            "worker_ref" => "comma-agent://" <> task_agent_id,
+            "source_refs" => ["slack://T_ATLAS/C_ATLAS/#{root_ts}/#{root_ts}"]
+          }
+        ]
+      })
+
+    assert ProductObligation.ordinary_worker_assignment?(original.payload)
+    ref = "triage-delegation:#{original.obligation_id}:0"
+
+    # Triage hands the obligation to the CMFT Router instead of creating a Task.
+    assert {:ok, prepared} = TriageDelegation.prepare(original, original.delegation, ref)
+    assert {:ok, %{"disposition" => "routed"}} = TriageDelegation.commit(prepared)
+    context = handoff_context!(router_id, session_id, ref)
+    assert_no_task!(group_id, ref)
+
+    # A person writes in the thread again, as the @mention did on staging. The
+    # Router reads the thread itself, so the newer message does not stop it.
+    Fixture.put_thread([
+      source,
+      Fixture.mirrored_message(Fixture.ts(1), "U_SOURCE", "<@U_BOT> what does this mean?")
+    ])
+
+    params = %{
+      "runs_on" => %{"kind" => "default"},
+      "triage_delegation_ref" => ref,
+      "title" => "Inspect the rollout",
+      "content" => "Read the token-expired rollout evidence and report only supported findings."
+    }
+
+    assert {:ok, %{"conversation_id" => conversation_id, "message_id" => message_id}} =
+             create_task(router_id, params, context, "cmft-router-create")
+
+    assert_single_task!(
+      group_id,
+      conversation_id,
+      message_id,
+      original,
+      Map.put(params, "agent_id", task_agent_id)
+    )
+
+    refute_received :unexpected_model_call
+    assert Fixture.collected_slack_calls() == []
+  end
+
   test "generic Router updates cannot retarget product-owned investigation sources" do
     authority = Fixture.seed_authority!()
     project = Fixture.seed_project!(authority)
@@ -894,7 +965,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     })
   end
 
-  defp seed_original!(authority, project, root_ts \\ Fixture.root_ts()) do
+  defp seed_original!(authority, project, root_ts \\ Fixture.root_ts(), overrides \\ %{}) do
     run_id = "provider-delegation-" <> ULID.generate()
     namespace = "triage-delegation-provider-" <> run_id
     namespace_key = TriageKeys.namespace_key(namespace)
@@ -952,6 +1023,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
       ]
     }
 
+    base = Map.merge(base, overrides)
     {:ok, canonical_payload} = CanonicalJSON.encode(base)
     obligation_id = "triage-product-" <> CanonicalJSON.sha256(canonical_payload)
     payload = Map.put(base, "obligation_id", obligation_id)

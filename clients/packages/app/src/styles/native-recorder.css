@@ -14,6 +14,12 @@
 .comma-native-recorder .comma-recorder-motion {
   max-width: none;
 }
+/* The window fits the card (useNativeRecorderWindow), not the card the window. */
+.comma-native-recorder
+  .comma-recorder-motion:has(.comma-meeting-recorder[data-phase="detected"]) {
+  min-width: var(--meeting-recorder-width);
+  max-width: var(--meeting-recorder-detected-max-width);
+}
 .comma-native-recorder button {
   cursor: default;
 }

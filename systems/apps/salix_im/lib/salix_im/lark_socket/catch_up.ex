@@ -46,6 +46,14 @@ defmodule SalixIM.LarkSocket.CatchUp do
   """
   @spec run(map(), integer(), (map(), map() -> term()), keyword()) :: non_neg_integer()
   def run(connect, since_ms, handler, opts \\ []) do
+    # A `privacy` Group's connect reads no history back: what was said while
+    # the socket was down is not replayed (`SalixIM.PrivacyCftRouter`).
+    if match?({:ok, "privacy"}, SalixIM.LarkSuiteInboundGate.connect_kind(connect)),
+      do: 0,
+      else: do_run(connect, since_ms, handler, opts)
+  end
+
+  defp do_run(connect, since_ms, handler, opts) do
     {count, failed} =
       connect
       |> chats()

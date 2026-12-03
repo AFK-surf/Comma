@@ -9,6 +9,16 @@
 // minutes (in the background: the overview answers with the last one). Nothing on the machine says when someone signs
 // in or out in a terminal, so that age is what tells it to read again; who follows hears a reading that differs from
 // the last (`changes`).
+import { runtimeLabel, type RuntimeKind } from "../agents/runtime.ts";
+import { agySignedIn } from "../agents/agy.ts";
+import { copilotSignedIn, findCopilotSdkSync } from "../agents/copilot.ts";
+import { cursorSignedIn, findCursorSdkSync } from "../agents/cursor.ts";
+import { devinEmailIn } from "../agents/devin.ts";
+import { dshSignedIn } from "../agents/dsh.ts";
+import { grokMachineEmail } from "../agents/grok.ts";
+import { hermesSignedIn } from "../agents/hermes.ts";
+import { kiroWhoami } from "../agents/kiro.ts";
+import { piSignedIn } from "../agents/pi.ts";
 import type { Clock } from "effect";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -22,7 +32,7 @@ import { platform } from "../platform/index.ts";
 type Json = any;
 
 export type MachineLogin = {
-  runtime: "claude" | "codex";
+  runtime: RuntimeKind;
   /// Its command is on the station's PATH.
   installed: boolean;
   /// Signed in with an account (a subscription or a key).
@@ -37,19 +47,19 @@ export type MachineLogin = {
   text: string;
 };
 
-const RUNTIMES = ["claude", "codex"] as const;
+const RUNTIMES = ["claude", "codex", "agy", "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot"] as const;
 
 /// How long a reading serves before the next overview reads again.
 const FRESH_MS = 2 * 60_000;
 
-const label = (runtime: "claude" | "codex") => (runtime === "claude" ? "Claude Code" : "Codex");
+const label = (runtime: RuntimeKind) => runtimeLabel(runtime);
 
-const login = (runtime: "claude" | "codex", installed: boolean, loggedIn: boolean, text: string): MachineLogin => ({
+const login = (runtime: RuntimeKind, installed: boolean, loggedIn: boolean, text: string): MachineLogin => ({
   runtime, installed, loggedIn, email: null, plan: null, usable: false, quota: null, text,
 });
 
 /// How a login's allowance is read (quota.ts machineUsage).
-export type Usage = (runtime: "claude" | "codex", env: Env) => Promise<ProfileQuota | Json | null>;
+export type Usage = (runtime: RuntimeKind, env: Env) => Promise<ProfileQuota | Json | null>;
 
 export class MachineLogins {
   private logins: MachineLogin[] = [];
@@ -60,20 +70,22 @@ export class MachineLogins {
   readonly env: Env;
   private usage?: Usage;
   private lang: () => Lang;
+  private data?: string;
 
   private clock: Clock.Clock;
   /// Which runtimes' logins may be read (all, for a reader on its own).
-  private allowed: (runtime: "claude" | "codex") => boolean = () => true;
+  private allowed: (runtime: RuntimeKind) => boolean = () => true;
 
-  constructor(env: Env, usage?: Usage, lang: () => Lang = stationLang, clock: Clock.Clock = liveClock) {
+  constructor(env: Env, usage?: Usage, lang: () => Lang = stationLang, clock: Clock.Clock = liveClock, data?: string) {
     this.clock = clock;
     this.env = env;
     this.usage = usage;
     this.lang = lang;
+    this.data = data;
   }
 
   /// Limits what is read to the runtimes `allowed` says.
-  allow(allowed: (runtime: "claude" | "codex") => boolean) {
+  allow(allowed: (runtime: RuntimeKind) => boolean) {
     this.allowed = allowed;
   }
 
@@ -85,7 +97,7 @@ export class MachineLogins {
   }
 
   /// Whether a runtime's login was read (while allowed).
-  has(runtime: "claude" | "codex"): boolean {
+  has(runtime: RuntimeKind): boolean {
     return this.allowed(runtime) && this.logins.some((l) => l.runtime === runtime);
   }
 
@@ -110,7 +122,19 @@ export class MachineLogins {
 
   private async read() {
     const lang = this.lang();
-    const reads = { claude: claudeLogin, codex: codexLogin };
+    const reads = {
+      claude: claudeLogin,
+      codex: codexLogin,
+      agy: agyLogin,
+      grok: grokLogin,
+      devin: devinLogin,
+      hermes: hermesLogin,
+      kiro: kiroLogin,
+      dsh: dshLogin,
+      pi: piLogin,
+      cursor: (e: Env, l: Lang) => cursorLogin(e, l, this.data),
+      copilot: (e: Env, l: Lang) => copilotLogin(e, l, this.data),
+    };
     const logins = await Promise.all(RUNTIMES.filter((r) => this.allowed(r)).map((r) => reads[r](this.env, lang)));
     // Each one a profile could use, with its allowance: an account refused (suspended, say) shows before it is used.
     if (this.usage) {
@@ -184,6 +208,121 @@ async function codexLogin(env: Env, lang: Lang): Promise<MachineLogin> {
   const usable = existsSync(join(home, "auth.json"));
   const line = said(name, email, plan, lang);
   return { runtime: rt, installed: true, loggedIn: true, email, plan, usable, quota: null, text: usable ? line : tr(lang, "station.machine.inKeychain", { text: line }) };
+}
+
+/// The machine's own Antigravity CLI (`agy`), signed in as `agySignedIn` reads it (its sign-in file, else the OS keyring
+/// item it keeps it in). A profile on it runs `agy` as a terminal does, so it is usable once signed in.
+async function agyLogin(env: Env, lang: Lang): Promise<MachineLogin> {
+  const rt = "agy";
+  const name = label(rt);
+  const ran = await run("agy", ["--version"], env);
+  if (ran === undefined) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
+  if (ran instanceof Error) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  const signedIn = await agySignedIn(env);
+  if (signedIn === null) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
+  return { runtime: rt, installed: true, loggedIn: true, email: signedIn.email, plan: null, usable: true, quota: null, text: said(name, signedIn.email, null, lang) };
+}
+
+async function grokLogin(env: Env, lang: Lang): Promise<MachineLogin> {
+  const rt = "grok";
+  const name = label(rt);
+  const ran = await run(
+    "grok",
+    ["models"],
+    { ...machineEnv(env, ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_AUTH", "GROK_AUTH_PATH"]), GROK_DISABLE_AUTOUPDATER: "1" },
+  );
+  if (ran === undefined) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
+  if (ran instanceof Error) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  const text = `${ran.stdout}${ran.stderr}`;
+  if (/not authenticated|not logged in|sign in/i.test(text)) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
+  if (!ran.ok) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  const email = grokMachineEmail(env);
+  return { runtime: rt, installed: true, loggedIn: true, email, plan: null, usable: true, quota: null, text: said(name, email, null, lang) };
+}
+
+async function devinLogin(env: Env, lang: Lang): Promise<MachineLogin> {
+  const rt = "devin";
+  const name = label(rt);
+  const ran = await run("devin", ["auth", "status"], machineEnv(env, ["WINDSURF_API_KEY", "DEVIN_API_URL", "DEVIN_WEBAPP_URL"]));
+  if (ran === undefined) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
+  if (ran instanceof Error) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  const text = `${ran.stdout}${ran.stderr}`;
+  if (/not logged in|not authenticated|sign in/i.test(text)) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
+  if (!ran.ok) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  const email = devinEmailIn(text);
+  return { runtime: rt, installed: true, loggedIn: true, email, plan: null, usable: true, quota: null, text: said(name, email, null, lang) };
+}
+
+async function hermesLogin(env: Env, lang: Lang): Promise<MachineLogin> {
+  const rt = "hermes";
+  const name = label(rt);
+  const ran = await run("hermes", ["--version"], env);
+  if (ran === undefined) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
+  if (ran instanceof Error) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  const signedIn = hermesSignedIn(env);
+  if (signedIn === null) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
+  return { runtime: rt, installed: true, loggedIn: true, email: signedIn.email, plan: null, usable: true, quota: null, text: said(name, signedIn.email, null, lang) };
+}
+
+async function kiroLogin(env: Env, lang: Lang): Promise<MachineLogin> {
+  const rt = "kiro";
+  const name = label(rt);
+  const ran = await run("kiro-cli", ["whoami", "--format", "json"], { ...env, KIRO_NO_AUTO_UPDATE: "1", KIRO_DISABLE_TELEMETRY: "1" });
+  if (ran === undefined) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
+  if (ran instanceof Error) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  const parsed = kiroWhoami(ran.stdout);
+  if (!parsed.loggedIn) {
+    const text = `${ran.stdout}${ran.stderr}`;
+    if (ran.ok || /not logged in|not authenticated|sign in/i.test(text)) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
+    return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  }
+  return { runtime: rt, installed: true, loggedIn: true, email: parsed.email, plan: null, usable: true, quota: null, text: said(name, parsed.email, null, lang) };
+}
+
+async function dshLogin(env: Env, lang: Lang): Promise<MachineLogin> {
+  const rt = "dsh";
+  const name = label(rt);
+  const ran = await run("dsh", ["--version"], env);
+  if (ran === undefined) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
+  if (ran instanceof Error) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  const signedIn = dshSignedIn(env);
+  if (signedIn === null) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
+  return { runtime: rt, installed: true, loggedIn: true, email: signedIn.email, plan: null, usable: true, quota: null, text: said(name, signedIn.email, null, lang) };
+}
+
+async function piLogin(env: Env, lang: Lang): Promise<MachineLogin> {
+  const rt = "pi";
+  const name = label(rt);
+  const ran = await run("pi", ["--version"], env);
+  if (ran === undefined) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
+  if (ran instanceof Error) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
+  const signedIn = piSignedIn(env);
+  if (signedIn === null) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
+  return { runtime: rt, installed: true, loggedIn: true, email: signedIn.email, plan: null, usable: true, quota: null, text: said(name, signedIn.email, null, lang) };
+}
+
+async function cursorLogin(env: Env, lang: Lang, data?: string): Promise<MachineLogin> {
+  const rt = "cursor";
+  const name = label(rt);
+  if (findCursorSdkSync(data, env) === null) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
+  const signedIn = cursorSignedIn(env);
+  if (signedIn === null) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
+  return { runtime: rt, installed: true, loggedIn: true, email: signedIn.email, plan: null, usable: true, quota: null, text: said(name, signedIn.email, null, lang) };
+}
+
+async function copilotLogin(env: Env, lang: Lang, data?: string): Promise<MachineLogin> {
+  const rt = "copilot";
+  const name = label(rt);
+  if (findCopilotSdkSync(data, env) === null) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
+  const signedIn = copilotSignedIn(env);
+  if (signedIn !== null) {
+    return { runtime: rt, installed: true, loggedIn: true, email: signedIn.user, plan: null, usable: true, quota: null, text: said(name, signedIn.user, null, lang) };
+  }
+  const gh = await run("gh", ["auth", "token"], env);
+  if (gh !== undefined && !(gh instanceof Error) && gh.ok && gh.stdout.trim() !== "") {
+    return { runtime: rt, installed: true, loggedIn: true, email: null, plan: null, usable: true, quota: null, text: said(name, null, null, lang) };
+  }
+  return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
 }
 
 /// The claims of a Codex home's id token (auth.json), when it has one.

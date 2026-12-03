@@ -295,6 +295,32 @@ defmodule Comma.Phase4WorkspaceConvergenceTest do
     assert stored["status"] == "active"
   end
 
+  test "a new member's Team Workspace becoming ready tells its org's colleague lists, and only then" do
+    {:ok, user} = Comma.Accounts.create_user(%{"email" => "#{unique("member")}@comma.test"})
+    org_id = unique("org")
+    :ok = Comma.TeamWorkspaces.subscribe_colleagues(%{"kind" => "team", "org_id" => org_id})
+
+    {:ok, provisioned} =
+      Comma.TeamWorkspaces.provision_for_member(%{
+        org_id: org_id,
+        org_name: "Example Org",
+        org_salix_tenant_id: SalixStore.Ids.new_tenant_id(),
+        bft_user_id: unique("bft"),
+        comma_user_id: user["id"],
+        binding_id: unique("bnd"),
+        binding_version: 1
+      })
+
+    # Not listed while it provisions: nothing to tell yet.
+    assert provisioned["status"] == "provisioning"
+    refute_received {:team_colleagues_changed, _org_id}
+
+    operation = operation_for!(provisioned["id"], 1)
+    assert {:ok, _succeeded} = Comma.Workers.WorkspaceConvergence.run(operation.operation_id)
+    assert Comma.Repo.get!(Workspace, provisioned["id"]).status == "active"
+    assert_received {:team_colleagues_changed, ^org_id}
+  end
+
   test "VM recreate is a typed one-generation command and later desired VM clears it" do
     {:ok, user} = Comma.Accounts.create_user(%{"email" => "#{unique("vm")}@comma.test"})
     assert {:ok, workspace} = Comma.Workspaces.create_for_user(user["id"])

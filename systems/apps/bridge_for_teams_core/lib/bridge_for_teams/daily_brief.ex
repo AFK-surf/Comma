@@ -3,6 +3,10 @@ defmodule BridgeForTeams.DailyBrief do
   Storage for the daily brief: each Agent Swarm's settings, the members and
   their aliases, and the retention of its runs. A run keeps the brief it wrote
   (`Delivery`), so the next day's brief can tell what changed since.
+
+  A `"cxo"` or `"privacy"` Swarm (`Memberships.restricted_kinds/0`) has no
+  daily brief: its settings cannot be saved (`:project_not_found`) and no
+  other Swarm's brief reads its groups (`DailyBrief.Scope`).
   """
 
   import Ecto.Query
@@ -10,7 +14,15 @@ defmodule BridgeForTeams.DailyBrief do
   alias BridgeForTeams.DailyBrief.Members
   alias BridgeForTeams.Repo
   alias BridgeForTeams.Salix.Client, as: Salix
-  alias BridgeForTeams.Schema.{DailyBriefAlias, DailyBriefMember, DailyBriefSetting, User}
+  alias BridgeForTeams.Memberships
+
+  alias BridgeForTeams.Schema.{
+    DailyBriefAlias,
+    DailyBriefMember,
+    DailyBriefSetting,
+    Project,
+    User
+  }
 
   @default_retention_days 90
   @default_prune_limit 500
@@ -24,6 +36,24 @@ defmodule BridgeForTeams.DailyBrief do
   """
   @spec put_settings(Ecto.UUID.t(), map()) :: {:ok, DailyBriefSetting.t()} | {:error, term()}
   def put_settings(org_id, attrs) do
+    with :ok <- briefable(Map.get(attrs, :project_id) || Map.get(attrs, "project_id")) do
+      do_put_settings(org_id, attrs)
+    end
+  end
+
+  defp briefable(project_id) when is_binary(project_id) do
+    with {:ok, project_id} <- Ecto.UUID.cast(project_id),
+         %Project{kind: kind} <- Repo.get(Project, project_id),
+         true <- Memberships.restricted_kind?(kind) do
+      {:error, :project_not_found}
+    else
+      _standard_or_unknown -> :ok
+    end
+  end
+
+  defp briefable(_project_id), do: :ok
+
+  defp do_put_settings(org_id, attrs) do
     existing =
       case Map.get(attrs, :project_id) || Map.get(attrs, "project_id") do
         nil ->

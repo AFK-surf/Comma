@@ -125,12 +125,30 @@ defmodule SalixAgent.DecideTest do
     assert request["state"] == args["state"]
     settle_receive({:decision_meter_before, before})
     assert before.entrypoint == "task_model_selection"
+    assert before.settlement == "record"
 
     assert {:error, "input_too_large"} =
              Decide.task_model_selection_call(
                DecideFixture.args(String.duplicate("x", 65_536)),
                ctx
              )
+
+    settle_refute_receive({:decision_request, _, _, _})
+  end
+
+  test "Task routing refusal keeps the decision's exhaustion scope", %{ctx: ctx} do
+    DecideFixture.put_env(:decide_test_deny, %{
+      reason: "insufficient_credits",
+      exhaustion_scope: :team_pool_exhausted
+    })
+
+    assert {:error, {:billing_unavailable, "insufficient_credits", "team_pool_exhausted"}} =
+             Decide.task_model_selection_call(DecideFixture.args(), ctx)
+
+    DecideFixture.put_env(:decide_test_deny, %{reason: "account_inactive", exhaustion_scope: nil})
+
+    assert {:error, {:billing_unavailable, "account_inactive"}} =
+             Decide.task_model_selection_call(DecideFixture.args(), ctx)
 
     settle_refute_receive({:decision_request, _, _, _})
   end
@@ -157,6 +175,20 @@ defmodule SalixAgent.DecideTest do
     settle_receive({:decision_request, _, _, _})
     settle_receive({:decision_meter_before, before})
     assert before.entrypoint == "collaboration_wake_gate"
+    assert before.actor_type == "system"
+    assert before.settlement == "record"
+    assert before.billing_context["billing_account_id"] == "decision-account"
+  end
+
+  test "triage_intake_gate_call records settlement=record with slack_triage_gate attribution", %{
+    ctx: ctx
+  } do
+    args = DecideFixture.args()
+    deadline = SystemsClock.monotonic_time(:millisecond) + 3_000
+    assert {:ok, _} = Decide.triage_intake_gate_call(args, ctx, deadline)
+    settle_receive({:decision_request, _, _, _})
+    settle_receive({:decision_meter_before, before})
+    assert before.entrypoint == "slack_triage_gate"
     assert before.actor_type == "system"
     assert before.settlement == "record"
     assert before.billing_context["billing_account_id"] == "decision-account"

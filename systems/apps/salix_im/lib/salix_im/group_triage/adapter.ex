@@ -39,6 +39,20 @@ defmodule SalixIM.GroupTriage.Adapter do
   @callback escalate(batch(), connect(), map(), keyword()) ::
               {:ok, String.t()} | :ok | {:error, term()}
 
+  @doc """
+  The Router input metadata of the batch's newest message, as the platform's
+  ingress sends it, so the Router can answer that message with its own tools.
+  Group triage hands a batch to the Router this way when the Swarm's Router
+  runs on CMFT (`SalixIM.Ports.CmftVoice`).
+  """
+  @callback router_metadata(batch(), connect()) :: map()
+
+  @doc "Whether the Router may still answer in the batch's chat (a Telegram connect's allowed chats)."
+  @callback router_allowed?(batch(), connect()) :: boolean()
+
+  @doc "Whether the Router has a tool to react to a message on the platform."
+  @callback router_reacts?() :: boolean()
+
   @callback list_chats(connect()) ::
               {:ok, %{chats: [chat()], complete: boolean()}} | {:error, term()}
   @callback one_chat(connect(), String.t()) ::

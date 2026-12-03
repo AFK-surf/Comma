@@ -5,10 +5,11 @@ import assert from "node:assert/strict";
 import { type IncomingMessage, type Server, createServer as createHttpServer } from "node:http";
 import { type AddressInfo, type Socket, connect, createServer } from "node:net";
 import { test } from "node:test";
-import { Duration, Effect, Fiber } from "effect";
+import { Duration, Effect, Exit, Fiber } from "effect";
 import { WebSocketServer } from "ws";
 import { Sockets, liveSockets, makeLiveSockets } from "../../src/connector/sockets.ts";
 import { AuthError } from "../../src/connector/status.ts";
+import { settle } from "./support/memory-net.ts";
 
 // A dial left open never closes the peer: the test then waits until the suite's own timeout ends it.
 test("TestLiveDialInterruptedBeforeHandshakeClosesTheConnection", async () => {
@@ -150,6 +151,70 @@ test("Salix's refusal of the credential through the proxy stands: it is not aske
     assert.equal(server.upgrades.length, 1);
   } finally {
     through.close();
+    server.close();
+  }
+});
+
+test("socket.close wakes a pending receive immediately even when the peer stalls Close, rejects later sends, and is idempotent", async () => {
+  const server = createHttpServer();
+  const accept = new WebSocketServer({ noServer: true });
+  const peerSockets: Socket[] = [];
+  server.on("upgrade", (request, socket, head) => {
+    accept.handleUpgrade(request, socket, head, (ws) => {
+      const raw = (ws as unknown as { _socket?: Socket })._socket;
+      if (raw) {
+        peerSockets.push(raw);
+        // Pause reading on the server side so the peer never answers our WebSocket Close frame.
+        raw.pause();
+      }
+    });
+  });
+  const port = await listening(server);
+  try {
+    const socket = await Effect.runPromise(
+      Effect.gen(function* () {
+        const live = yield* Sockets;
+        return yield* live.dial(`ws://127.0.0.1:${port}/v1/connect`, {});
+      }).pipe(Effect.provide(liveSockets)),
+    );
+    const waiting = Effect.runFork(socket.receive);
+    await Effect.runPromise(settle);
+
+    await Effect.runPromise(socket.close);
+    // Calling close again is a safe no-op.
+    await Effect.runPromise(socket.close);
+    await Effect.runPromise(settle);
+    const exit = waiting.pollUnsafe();
+
+    assert.ok(exit && Exit.isFailure(exit), "pending receive did not fail immediately on local close");
+    const sendExit = await Effect.runPromiseExit(socket.send({ type: "late" }));
+    assert.ok(Exit.isFailure(sendExit), "send succeeded after socket.close");
+  } finally {
+    for (const raw of peerSockets) raw.destroy();
+    accept.close();
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("an interrupted receive removes its waiter so the next frame reaches the next reader", async () => {
+  const server = await salix();
+  try {
+    const socket = await Effect.runPromise(
+      Effect.gen(function* () {
+        const live = yield* Sockets;
+        return yield* live.dial(`ws://127.0.0.1:${server.port}/v1/connect`, {});
+      }).pipe(Effect.provide(liveSockets)),
+    );
+    const interrupted = Effect.runFork(socket.receive);
+    await Effect.runPromise(settle);
+    await Effect.runPromise(Fiber.interrupt(interrupted));
+
+    await Effect.runPromise(socket.send({ type: "after-interrupt" }));
+    const frame = await Effect.runPromise(socket.receive);
+    assert.deepEqual(frame, { type: "after-interrupt" });
+    await Effect.runPromise(socket.close);
+  } finally {
     server.close();
   }
 });

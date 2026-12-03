@@ -98,9 +98,12 @@ defmodule SalixAgent.OAuthCredentials do
   defp resolve_entries(agent_id, entries, opts) do
     with {:ok, refs} <- normalize_entries(entries),
          {:ok, %{tenant: tenant, group_id: group_id}} <- agent_context(agent_id),
-         {:ok, bindings} <- group_bindings(group_id) do
+         {:ok, bindings} <- group_bindings(group_id),
+         {:ok, governance} <- governance(refs, group_id, tenant) do
+      opts = opts |> Keyword.put(:group_id, group_id) |> Keyword.put(:governance, governance)
+
       Enum.reduce_while(refs, {:ok, []}, fn ref, {:ok, acc} ->
-        case resolve_one(ref, tenant, bindings, Keyword.put(opts, :group_id, group_id)) do
+        case resolve_one(ref, tenant, bindings, opts) do
           {:ok, value, secret} -> {:cont, {:ok, [{ref.env_var, value, secret} | acc]}}
           {:error, reason} -> {:halt, {:error, resolve_error(ref, reason)}}
         end
@@ -300,6 +303,7 @@ defmodule SalixAgent.OAuthCredentials do
     with :ok <- require_fields(ref),
          {:ok, binding} <- find_binding(bindings, ref),
          :ok <- check_owner(binding, opts),
+         :ok <- check_governance(ref, binding, opts[:governance]),
          :ok <- check_binding_enabled(binding),
          {:ok, conn_id} <- connection_id(binding),
          {:ok, conn} <- load_connection(conn_id),
@@ -383,6 +387,44 @@ defmodule SalixAgent.OAuthCredentials do
       else:
         {:error,
          "belongs to another person; the person this work is for connects their own account with oauth.request_authorization under another alias"}
+  end
+
+  # Under the CFT organization's strict Swarm governance
+  # (`SalixAgent.SwarmGovernance`) a Feishu or Lark account of the Group is
+  # used only while it is a current lead's, for every caller: a person who is
+  # no longer the lead loses it at once, with no revocation. The Group is read
+  # only when a Feishu or Lark credential is asked for.
+  defp governance(refs, group_id, tenant) do
+    if Enum.any?(refs, &SalixAgent.SwarmGovernance.governed_provider?(&1.provider)) do
+      case SalixAgent.SwarmGovernance.group(group_id, tenant) do
+        {:ok, group} ->
+          {:ok, if(SalixAgent.SwarmGovernance.strict?(group), do: group)}
+
+        {:error, reason} ->
+          {:error, "read who may use accounts here: #{format_reason(reason)}"}
+      end
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp check_governance(ref, binding, group) do
+    case SalixAgent.SwarmGovernance.authorize_credential(
+           group,
+           binding,
+           ref.provider,
+           binding
+         ) do
+      :ok ->
+        :ok
+
+      {:error, :provider_mismatch} ->
+        {:error, "is bound to another provider"}
+
+      {:error, _not_lead} ->
+        {:error,
+         "is not the Agent Swarm lead's: in this Agent Swarm only its lead's #{binding["provider"]} account is used, connected by the lead"}
+    end
   end
 
   defp check_binding_enabled(binding) do

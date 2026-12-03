@@ -84,7 +84,9 @@ defmodule SalixIM.StationTaskWatch do
       the Router then (`task_worker_stopped`, reason `vm_not_ready`): a Task
       made or given a Message while the VM slept is kept for it and the VM
       woken (`SalixWeb.StationTasks`), and nothing else says when the VM did
-      not come up in its wake budget; a coding sandbox says so itself.
+      not come up in its wake budget; a coding sandbox posts its own
+      `sandbox_notice` (staged without waking the Router; Home reporting is
+      tracked separately).
       `station_left` has no threshold: the port's
       `standing/2` finds no station in the Task any more (it answered `gone`
       to what it was given, its Sessions of the Task ended; or it never
@@ -1175,8 +1177,9 @@ defmodule SalixIM.StationTaskWatch do
   # was made or given the delegation did not bring it within the threshold.
   # The Router is told once, and the delegation checked on: the VM may still
   # come up, and its station answer. A coding sandbox that is not ready is
-  # waited out below: its own notices say what became of it, and one of them
-  # ends this wait (`SalixWeb.CodingSandboxes`, `failed` and `lost`).
+  # waited out below: its own `sandbox_notice` records what became of it and
+  # ends this wait (`SalixWeb.CodingSandboxes`, `failed` and `lost`) without
+  # waking the Router (Home reporting is handled in a follow-up).
   defp act(state, :vm_not_ready, %{place: :cloud_vm} = standing, session, messages, age) do
     cond do
       sent?(messages, state.pending.epoch, TaskWorkerWatch.notify_type()) ->

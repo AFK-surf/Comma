@@ -7,6 +7,7 @@ defmodule Salix.Telemetry do
   @llm [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600]
   @vm [0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600]
   @voice_call [1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600]
+  @voice_client_ms [10, 25, 50, 100, 200, 400, 800, 1600, 3200]
   @station_reply [1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200]
   # SalixIM.StationTaskWatch: why a station Task's delegation waits (phase),
   # what kind of station runs it (kind: the Group's Cloud VM, the Task's
@@ -64,8 +65,8 @@ defmodule Salix.Telemetry do
   @agent_message_invalid_reasons ~w(missing_source_time missing_receipt missing_correlation uncertain_correlation invalid_clock overflow expired other)
   @voice_transports ~w(twilio websocket other)
   @voice_call_reasons ~w(completed caller_hangup agent_hangup busy timeout model_error carrier_error revoked draining other)
-  @voice_delegation_outcomes ~w(answered failed abandoned other)
-  @voice_profile_outcomes ~w(ok empty persona timeout not_configured no_evidence egress_denied rate_limited error other)
+  @voice_delegation_outcomes ~w(answered task failed abandoned other)
+  @voice_profile_outcomes ~w(ok empty persona persona_partial timeout not_configured no_evidence egress_denied rate_limited error other)
   @actor_queue [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5]
   @outcomes ~w(ok partial ignored error failed timeout in_doubt dropped unavailable unroutable unattributed conflict rejected cancelled cleaned retained scan_error over_budget dispatched already skipped other)
   @component_operations %{
@@ -976,9 +977,42 @@ defmodule Salix.Telemetry do
         tags: [:outcome],
         tag_values: &voice_profile_tags/1,
         reporter_options: [buckets: @llm]
+      ),
+      # Client playback reports (`client.metrics`): underruns (new since the
+      # call's previous report), jitter, buffered audio and round trip. Rising
+      # underruns or jitter is the stutter signal.
+      sum("salix.voice.client.underruns.total",
+        event_name: [:salix, :voice, :client, :underruns],
+        measurement: :value,
+        tags: [:transport],
+        tag_values: &voice_client_tags/1
+      ),
+      distribution("salix.voice.client.jitter.milliseconds",
+        event_name: [:salix, :voice, :client, :jitter_ms],
+        measurement: :value,
+        tags: [:transport],
+        tag_values: &voice_client_tags/1,
+        reporter_options: [buckets: @voice_client_ms]
+      ),
+      distribution("salix.voice.client.buffer.milliseconds",
+        event_name: [:salix, :voice, :client, :buffer_ms],
+        measurement: :value,
+        tags: [:transport],
+        tag_values: &voice_client_tags/1,
+        reporter_options: [buckets: @voice_client_ms]
+      ),
+      distribution("salix.voice.client.rtt.milliseconds",
+        event_name: [:salix, :voice, :client, :rtt_ms],
+        measurement: :value,
+        tags: [:transport],
+        tag_values: &voice_client_tags/1,
+        reporter_options: [buckets: @voice_client_ms]
       )
     ]
   end
+
+  defp voice_client_tags(metadata),
+    do: %{transport: finite(metadata[:transport], @voice_transports)}
 
   defp voice_call_tags(metadata) do
     %{
@@ -1059,7 +1093,7 @@ defmodule Salix.Telemetry do
       phase:
         finite(
           metadata[:phase],
-          ~w(admission_attempt admission_deferred retry_exhausted revision_conflict admission_committed archive_published model_started queue_wait conversation_committed slack_reply other)
+          ~w(admission_attempt admission_deferred retry_exhausted revision_conflict admission_committed archive_published model_started queue_wait conversation_committed slack_reply cmft_prepare cmft_forward cmft_commit other)
         ),
       outcome:
         finite(
@@ -1069,7 +1103,7 @@ defmodule Salix.Telemetry do
       reason:
         finite(
           metadata[:reason],
-          ~w(none llm compaction session_retry pending_commit model_capacity ready other)
+          ~w(none llm compaction session_retry pending_commit model_capacity ready timeout other)
         )
     }
   end

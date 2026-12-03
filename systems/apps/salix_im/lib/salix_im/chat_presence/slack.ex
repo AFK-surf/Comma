@@ -261,6 +261,8 @@ defmodule SalixIM.ChatPresence.Slack do
   defp unknown_reason(_pending, _reason), do: :audit_pending
 
   defp row(connect, channel, boundary, basis) do
+    names_since = SystemsRuntime.get_env(:salix_im, :group_coverage_dashboard_names_since)
+
     {segment, scope} =
       if channel["is_ext_shared"] == true or channel["is_org_shared"] == true do
         {"shared", "global"}
@@ -273,6 +275,12 @@ defmodule SalixIM.ChatPresence.Slack do
       "dedupe_key" => "slack:#{segment}:#{channel["id"]}",
       "dedupe_scope" => scope,
       "name" => channel["name"],
+      "dashboard_name" =>
+        if(
+          not is_nil(names_since) and channel["is_channel"] == true and
+            channel["is_private"] == false,
+          do: channel["name"]
+        ),
       "observed_boundary" => boundary,
       "boundary_basis" => basis
     }
@@ -314,6 +322,22 @@ defmodule SalixIM.ChatPresence.Slack do
         apply_event(type, connect, scope, event, timestamp)
       end
     end)
+  end
+
+  def observe_event(
+        connect,
+        %{
+          "event" => %{
+            "type" => "message",
+            "subtype" => "channel_convert_to_private",
+            "channel" => id
+          }
+        },
+        timestamp
+      )
+      when is_binary(id) and id != "" and is_integer(timestamp) and timestamp > 0 do
+    chat = row(connect, %{"id" => id}, "unknown", "audit_pending")
+    ChatPresence.redact_dashboard_name(connect, chat, timestamp)
   end
 
   def observe_event(_connect, _envelope, _timestamp), do: :ok

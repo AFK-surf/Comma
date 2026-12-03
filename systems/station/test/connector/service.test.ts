@@ -2,12 +2,22 @@
 // a server and a credential, or a config file), the station's databases in a Workload archive, and a Workload's station
 // placed in its workspace by Salix.
 import assert from "node:assert/strict";
+import { createServer as createHttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
-import { Effect, Exit } from "effect";
+import { Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect";
 import { loadKey } from "../../src/cloud/key.ts";
 import { readState } from "../../src/cloud/state.ts";
-import { makeConnector } from "../../src/connector/connector.ts";
-import { connectorConfig, stationIdle, stationPlace } from "../../src/connector/service.ts";
+import { ConnectionWorkersStuck } from "../../src/connector/connection.ts";
+import { ConnectorFatal, makeConnector } from "../../src/connector/connector.ts";
+import { ConnectorLive, connectorConfig, runConnectorInScope, stationIdle, stationPlace } from "../../src/connector/service.ts";
+import { hearErrors } from "../../src/ops/log.ts";
+import { SalixRelay } from "../../src/mesh/salix-relay.ts";
+import { AndroidDevicesService } from "../../src/screens/devices.ts";
+import { ScreenHelpersService } from "../../src/screens/helper.ts";
+import { SimulatorsService } from "../../src/screens/simulator-agent.ts";
+import { Agents } from "../../src/sessions/agents.ts";
+import { Paths, Store as StoreService } from "../../src/services.ts";
 import { Store, newMessage } from "../../src/store/store.ts";
 import { tempDir } from "./support/temp.ts";
 
@@ -206,4 +216,105 @@ test("a station with a message no turn has taken yet is not idle: Salix may not 
   assert.ok(Exit.isSuccess(await quiesce("t2")), "not parked once the message was taken");
   await Effect.runPromise(c.close());
   store.close();
+});
+
+test("runConnectorInScope propagates only terminal internal errors, ignores scope interruption, and keeps desktop instances isolated", async () => {
+  for (const terminal of [new ConnectionWorkersStuck(), new ConnectorFatal(new Error("cleanup queue exhausted"))]) {
+    const ended = Deferred.makeUnsafe<Error>();
+    const main = Effect.gen(function* () {
+      yield* runConnectorInScope(Effect.fail(terminal), "https://salix.test", (error) => void Deferred.doneUnsafe(ended, Exit.succeed(error)));
+      return yield* Effect.fail(yield* Deferred.await(ended));
+    }).pipe(Effect.scoped);
+    const exit = await Effect.runPromiseExit(main);
+    assert.ok(Exit.isFailure(exit), `host stayed alive after ${terminal.name}`);
+    assert.match(String(exit.cause), new RegExp(terminal.message));
+  }
+
+  // Ordinary disconnects (e.g. --reconnect=false) end only the connector fiber, not the host station.
+  let nonTerminalEnded = false;
+  const nonTerminalScope = await Effect.runPromise(Scope.make());
+  try {
+    const fiber = await Effect.runPromise(
+      Scope.provide(nonTerminalScope)(
+        runConnectorInScope(Effect.fail(new Error("socket closed")), "https://salix.test", () => void (nonTerminalEnded = true)),
+      ),
+    );
+    await Effect.runPromise(Fiber.await(fiber));
+    assert.equal(nonTerminalEnded, false, "ordinary disconnect triggered host exit callback");
+  } finally {
+    await Effect.runPromise(Scope.close(nonTerminalScope, Exit.void));
+  }
+
+  // Normal stop / handover interrupts the scope: onEnded is not called.
+  let interruptedEnded = false;
+  const scope = await Effect.runPromise(Scope.make());
+  await Effect.runPromise(Scope.provide(scope)(runConnectorInScope(Effect.never, "https://salix.test", () => void (interruptedEnded = true))));
+  await Effect.runPromise(Scope.close(scope, Exit.void));
+  assert.equal(interruptedEnded, false, "normal scope close triggered onEnded");
+
+  // Desktop instances omit onEnded: a failing connection logs without taking down the host.
+  const instanceScope = await Effect.runPromise(Scope.make());
+  try {
+    const fiber = await Effect.runPromise(
+      Scope.provide(instanceScope)(runConnectorInScope(Effect.fail(new ConnectorFatal(new Error("instance failed"))), "https://salix.test")),
+    );
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    assert.ok(Exit.isSuccess(exit), "isolated instance fiber failed the host");
+  } finally {
+    await Effect.runPromise(Scope.close(instanceScope, Exit.void));
+  }
+});
+
+test("ConnectorLive does not fail the host fiber on an ordinary disconnect when reconnect is disabled", async () => {
+  const server = createHttpServer();
+  const socketClosed: Promise<void>[] = [];
+  server.on("upgrade", (_req, socket) => {
+    socket.on("error", () => {});
+    socketClosed.push(new Promise<void>((resolve) => socket.once("close", () => resolve())));
+    socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+  });
+  const port = await new Promise<number>((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
+  const data = tempDir();
+  const root = tempDir();
+  const store = Store.open(":memory:", null);
+  const stubLayers = Layer.mergeAll(
+    Layer.succeed(Paths)({ data, app: data }),
+    Layer.succeed(StoreService)(store),
+    Layer.succeed(Agents)({
+      config: { raw: () => ({}), update: () => {}, listen: () => () => {} },
+      tasks: { handle: async () => ({}), models: () => ({}), browsing: () => false, onBrowsing: () => () => {}, attachHost: () => {} },
+      sharing: { hostProfiles: () => {}, attachHost: () => {} },
+      accounts: { chooseLocalForHost: async () => ({}) },
+      joined: () => () => {},
+    } as never),
+    Layer.succeed(SalixRelay)({ endpointId: "", sign: () => Buffer.alloc(0), incoming: () => {}, attach: () => {} } as never),
+    Layer.succeed(ScreenHelpersService)({ attach: () => {} } as never),
+    Layer.succeed(AndroidDevicesService)({ agents: { call: async () => ({}) } } as never),
+    Layer.succeed(SimulatorsService)({ simulators: { here: () => false }, agents: { call: async () => ({}) } } as never),
+  );
+  const connectorEnded = Deferred.makeUnsafe<void>();
+  hearErrors((message) => {
+    if (message.startsWith("the connection to Salix ended")) Deferred.doneUnsafe(connectorEnded, Exit.void);
+  });
+  try {
+    let ownEndedCalled = false;
+    const layer = ConnectorLive(
+      ["run", "--", "--server", `http://127.0.0.1:${port}`, "--root", root, "--name", "sandbox", "--reconnect=false"],
+      "test-workload-credential",
+      () => void (ownEndedCalled = true),
+    ).pipe(Layer.provide(stubLayers));
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* Deferred.await(connectorEnded);
+        yield* Effect.yieldNow;
+      }).pipe(Effect.provide(layer)),
+    );
+    assert.equal(ownEndedCalled, false, "ConnectorLive exited host on non-terminal disconnect with --reconnect=false");
+  } finally {
+    hearErrors(null);
+    store.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await Promise.all(socketClosed);
+  }
 });

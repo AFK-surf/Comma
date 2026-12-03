@@ -1724,12 +1724,13 @@ defmodule SalixAgent.Round do
           })
 
         # A refused `end_turn` or premature send (`FollowupReplyGuard`,
-        # `UnansweredPersonGuard`) is recorded as the model made it; only
-        # dispatch runs its guidance.
+        # `UnansweredPersonGuard`, `ProactiveHandoffGuard`) is recorded as the
+        # model made it; only dispatch runs its guidance.
         spec =
           case spec["record_calls"] ||
                  SalixAgent.FollowupReplyGuard.model_calls(calls) ||
-                 SalixAgent.UnansweredPersonGuard.model_calls(calls) do
+                 SalixAgent.UnansweredPersonGuard.model_calls(calls) ||
+                 SalixAgent.ProactiveHandoffGuard.model_calls(calls) do
             nil -> spec
             recorded -> Map.put(spec, "record_calls", recorded)
           end
@@ -1809,6 +1810,9 @@ defmodule SalixAgent.Round do
       reply_source_scope: SalixAgent.TerminalReply.source_scope(session),
       trusted_origin: trusted_origin,
       trusted_origins: current_turn_trusted_origins(session, source_message_ids),
+      # Staged `no_wake` context that rode in with this activation: it asks
+      # nothing, so it names no requester (`SalixAgent.Tools.GroupSearch`).
+      context_only_source_message_ids: context_only_source_ids(session, source_message_ids),
       # Whether the current person still waits for a reply decides whether a
       # Task created now is theirs (`SalixAgent.Tools.TaskCard`).
       pending_reply_targets: SalixAgent.ProviderReplyObligation.pending(session),
@@ -3151,6 +3155,12 @@ defmodule SalixAgent.Round do
        do: InternalSession.query(session, :current_turn_trusted_origins, source_message_ids)
 
   defp current_turn_trusted_origins(_session, _source_message_ids), do: []
+
+  defp context_only_source_ids(session, source_message_ids)
+       when is_list(source_message_ids) and source_message_ids != [],
+       do: InternalSession.query(session, :context_only_source_ids, source_message_ids)
+
+  defp context_only_source_ids(_session, _source_message_ids), do: []
 
   defp fee_control_error_decision(context, reason) do
     %{

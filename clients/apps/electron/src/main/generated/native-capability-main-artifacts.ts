@@ -206,6 +206,7 @@ export type NativeCapabilityHandlerTypeMap = {
   "audioCapture.pause": AudioCaptureProvider["pause"];
   "audioCapture.resume": AudioCaptureProvider["resume"];
   "audioCapture.openPermissionSettings": AudioCaptureProvider["openPermissionSettings"];
+  "audioCapture.openRecordingsFolder": AudioCaptureProvider["openRecordingsFolder"];
   "meetingPresence.state": MeetingPresenceProvider["state"];
   "meetingPresence.icon": MeetingPresenceProvider["icon"];
   "meetingRecorder.setInteractive": MeetingRecorderWindowProvider["setInteractive"];
@@ -415,6 +416,8 @@ export function registerGeneratedNativeMainBindings({
     "audioCapture.resume": async (input) => providers.audioCapture.resume(input),
     "audioCapture.openPermissionSettings": async (input) =>
       providers.audioCapture.openPermissionSettings(input),
+    "audioCapture.openRecordingsFolder": async (input) =>
+      providers.audioCapture.openRecordingsFolder(input),
     "meetingPresence.state": async (input) => providers.meetingPresence.state(input),
     "meetingPresence.icon": async (input) => providers.meetingPresence.icon(input),
     "meetingRecorder.setInteractive": async (input) =>

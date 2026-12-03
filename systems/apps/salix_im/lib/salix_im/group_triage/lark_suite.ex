@@ -347,6 +347,37 @@ defmodule SalixIM.GroupTriage.LarkSuite do
     call(batch, connect, "send_message", params, opts)
   end
 
+  @doc "The Router input metadata of the batch's newest message, as a Feishu or Lark ingress sends."
+  @impl true
+  def router_metadata(batch, connect) do
+    target =
+      Enum.find(batch.messages_json, List.last(batch.messages_json) || %{}, fn message ->
+        message["message_id"] == batch.target_message_id
+      end)
+
+    %{
+      "provider" => batch.provider,
+      "connect_id" => batch.connect_id,
+      "app_name" => text(connect["app_name"]),
+      "chat_id" => batch.chat_id,
+      "chat_type" => "group",
+      "message_id" => batch.target_message_id,
+      "message_thread_id" => batch.thread_key,
+      "source_sent_at_ms" => target["sent_at_ms"],
+      "sender_open_id" => text(target["sender_id"]),
+      "event_id" => "triage:" <> batch.id
+    }
+    |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+    |> Map.new()
+    |> SalixIM.ProviderRecipientIdentity.put(connect)
+  end
+
+  @impl true
+  def router_allowed?(_batch, _connect), do: true
+
+  @impl true
+  def router_reacts?, do: true
+
   @impl true
   def escalate(batch, connect, decision, opts) do
     delegator = Keyword.get(opts, :task_delegator, __MODULE__.TaskDelegator)

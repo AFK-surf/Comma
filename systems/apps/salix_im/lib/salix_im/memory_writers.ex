@@ -1,8 +1,9 @@
 defmodule SalixIM.MemoryWriters do
   @moduledoc """
   The operator's view of who may make a Group's Router change its memory
-  (`memory_writers` on the Group record), for the Bridge For Teams Data policy
-  page.
+  (`memory_writers` on the Group record) and who may reach it through its
+  Feishu and Lark connects (`inbound_whitelist`, `lead_principals`), for the
+  Bridge For Teams Data policy page and the CFT inbound principal sync.
 
   The setting is written through the group control API
   (`Salix.Control.Groups`); this module reads it with the Group's chat
@@ -14,15 +15,24 @@ defmodule SalixIM.MemoryWriters do
 
   @doc "The Group's memory writers and its chat connects."
   @spec overview(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  #
+  # A connect list that cannot be read is an error, not an empty list: the CFT
+  # inbound principal sync replaces the Group's lists from the connects it
+  # names, and must never write them empty because storage failed.
   def overview(tenant_id, group_id) do
-    with {:ok, group} <- group(group_id, tenant_id) do
+    with {:ok, group} <- group(group_id, tenant_id),
+         {:ok, connects} <- ProviderConnects.list_group_im_connects(group_id) do
       {:ok,
        %{
          "group_id" => group_id,
          "tenant_id" => tenant_id,
          "memory_writers" => memory_writers_of(group),
          "supervisors" => supervisors_of(group),
-         "connects" => Enum.map(connects(group_id), &connect/1)
+         "inbound_whitelist" => inbound_whitelist_of(group),
+         "lead_principals" => keys(group["lead_principals"]),
+         "strict_governance" => group["strict_governance"] == true,
+         "lead_user_ids" => keys(group["lead_user_ids"]),
+         "connects" => Enum.map(connects, &connect/1)
        }}
     end
   end
@@ -49,6 +59,18 @@ defmodule SalixIM.MemoryWriters do
 
   def describe_people(_tenant_id, _group_id, _connect_id, _ids), do: {:error, :invalid_query}
 
+  # As `SalixIM.LarkSuiteInboundGate` reads it: a `"cxo"` Group is restricted
+  # even when its record lacks the field.
+  defp inbound_whitelist_of(group) do
+    %{
+      "restricted" => SalixIM.LarkSuiteInboundGate.whitelist_restricted?(group),
+      "members" => keys(get_in(group, ["inbound_whitelist", "members"]))
+    }
+  end
+
+  defp keys(list) when is_list(list), do: Enum.filter(list, &is_binary/1)
+  defp keys(_other), do: []
+
   # Stored as `ifc.supervisors`, the key's historical name.
   defp supervisors_of(%{"ifc" => %{"supervisors" => keys}}) when is_list(keys), do: keys
   defp supervisors_of(_group), do: []
@@ -59,13 +81,6 @@ defmodule SalixIM.MemoryWriters do
       "provider" => text(connect["provider"]),
       "name" => text(connect["name"] || connect["workspace_name"])
     }
-  end
-
-  defp connects(group_id) do
-    case ProviderConnects.list_group_im_connects(group_id) do
-      {:ok, connects} when is_list(connects) -> connects
-      _unavailable -> []
-    end
   end
 
   # Anyone may until `restricted`, then the principal keys in `writers`.

@@ -633,7 +633,15 @@ defmodule CommaWeb.CommaApiTest do
       |> expect_status(200)
       |> Map.fetch!(:body)
 
-    assert recent["messages"] == [assistant_message]
+    assert recent["messages"] == [
+             Map.put(assistant_message, "reply_preview", %{
+               "message_id" => user_message["message_id"],
+               "role" => "user",
+               "actor_type" => "user",
+               "user_id" => user_message["user_id"],
+               "text" => "hello"
+             })
+           ]
     assert recent["message_count"] == final["message_count"]
     assert recent["final_message_id"] == assistant_message["message_id"]
 

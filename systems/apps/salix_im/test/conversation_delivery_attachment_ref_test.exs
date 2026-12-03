@@ -120,12 +120,163 @@ defmodule SalixIM.ConversationDeliveryAttachmentRefTest do
     refute Map.has_key?(payload.trusted_origin, "default_worker_agent_id")
   end
 
-  test "a Worker's report names the Task's parent to its delegator, and nothing to the Worker" do
+  test "a Worker's report names the Task's safe parent reply target to its delegator, and nothing to the Worker" do
+    SalixAgent.TestSupport.stop_all_agents()
+    SalixIM.TestSupport.Fleet.stop_all!()
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+      SalixIM.TestSupport.Fleet.stop_all!()
+    end)
+
     tenant_id = SalixAgent.TestSupport.new_tenant_id()
     group_id = SalixStore.Ids.new_group_id(tenant_id)
-    router_id = SalixStore.Ids.new_agent_id(group_id)
-    worker_id = SalixStore.Ids.new_agent_id(group_id)
-    parent_id = SalixStore.Ids.new_conversation_id()
+    SalixAgent.TestSupport.create_control_group!(group_id, %{"name" => "Delivery Parent"})
+
+    router =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        "name" => "Router",
+        "role" => "router"
+      })
+
+    worker =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        "name" => "Worker",
+        "role" => "worker"
+      })
+
+    router_id = router["agent_id"]
+    worker_id = worker["agent_id"]
+
+    {:ok, _group} =
+      SalixStore.CasRecord.update(SalixStore.Keys.ctl_group(group_id), fn group ->
+        Map.put(group, "router_agent_id", router_id)
+      end)
+
+    {:ok, parent_conv} =
+      SalixIM.ConversationInput.create_group_conversation(group_id, %{
+        "kind" => "user_chat",
+        "title" => "Home",
+        "participants" => [
+          %{
+            "actor_type" => "user",
+            "user_id" => "usr1_owner",
+            "state" => "active",
+            "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+          },
+          %{
+            "actor_type" => "agent",
+            "agent_id" => router_id,
+            "state" => "active",
+            "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+          }
+        ]
+      })
+
+    parent_id = parent_conv["conversation_id"]
+
+    {:ok, %{"message_id" => parent_message_id}} =
+      SalixIM.ConversationServer.append_group_conversation_message(group_id, parent_id, %{
+        "actor_type" => "user",
+        "user_id" => "usr1_owner",
+        "client_request_id" => "delivery-origin-1",
+        "content" => "Draft the review notes",
+        "delivery_filter" => %{"participant_ids" => []}
+      })
+
+    {:ok, %{"message_id" => followup_message_id}} =
+      SalixIM.ConversationServer.append_group_conversation_message(group_id, parent_id, %{
+        "actor_type" => "user",
+        "user_id" => "usr1_owner",
+        "client_request_id" => "delivery-origin-2",
+        "content" => "Also include latency numbers",
+        "delivery_filter" => %{"participant_ids" => []}
+      })
+
+    {:ok, %{"message_id" => question_message_id}} =
+      SalixIM.ConversationServer.append_group_conversation_agent_message(
+        group_id,
+        parent_id,
+        router_id,
+        %{
+          "content" => "Internal station question",
+          "metadata" => %{"station_task_question" => %{"id" => "q1"}},
+          "delivery_filter" => %{"participant_ids" => []}
+        }
+      )
+
+    {:ok, task_conv} =
+      SalixIM.ConversationInput.create_group_conversation(group_id, %{
+        "kind" => "agent_task",
+        "title" => "Review Notes",
+        "source_refs" => %{
+          "parent_conversation_id" => parent_id,
+          "parent_message_id" => parent_message_id
+        },
+        "participants" => [
+          %{
+            "actor_type" => "agent",
+            "agent_id" => router_id,
+            "role_label" => "delegator",
+            "state" => "active",
+            "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+          },
+          %{
+            "actor_type" => "agent",
+            "agent_id" => worker_id,
+            "role_label" => "worker",
+            "state" => "active",
+            "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+          }
+        ]
+      })
+
+    task_id = task_conv["conversation_id"]
+
+    {:ok, %{"message_id" => followup_handin_id}} =
+      SalixIM.ConversationServer.append_group_conversation_agent_message(
+        group_id,
+        task_id,
+        router_id,
+        %{
+          "content" => "Add latency numbers",
+          "metadata" => %{
+            "task_request" => true,
+            "task_request_origin" => %{
+              "conversation_id" => parent_id,
+              "message_id" => followup_message_id
+            }
+          },
+          "delivery_filter" => %{"participant_ids" => []}
+        }
+      )
+
+    {:ok, %{"participants" => task_ptps}} =
+      SalixIM.Conversations.list_group_conversation_participants(group_id, task_id, limit: 10)
+
+    worker_session_id =
+      task_ptps
+      |> Enum.find(&(&1["agent_id"] == worker_id))
+      |> get_in(["payload", "session_id"])
+
+    assert {:ok, :created} =
+             SalixIM.ConversationServer.task_loop_wake(
+               group_id,
+               task_id,
+               %{
+                 "id" => "lop_delivery_1",
+                 "agent_id" => worker_id,
+                 "session_id" => worker_session_id
+               },
+               %{content: "Scheduled loop wake"},
+               "loop:lop_delivery_1:run-1"
+             )
+
+    {:ok, task_messages} =
+      SalixIM.Conversations.list_group_conversation_messages(group_id, task_id)
+
+    loop_wake = List.last(task_messages)
+    loop_wake_id = loop_wake["message_id"]
 
     report = %{
       "participant_actor_type" => "agent",
@@ -136,9 +287,12 @@ defmodule SalixIM.ConversationDeliveryAttachmentRefTest do
       "source_actor_type" => "agent",
       "source_agent_id" => worker_id,
       "source_role_label" => "worker",
-      "conversation_id" => SalixStore.Ids.new_conversation_id(),
+      "conversation_id" => task_id,
       "conversation_kind" => "agent_task",
-      "conversation_source_refs" => %{"parent_conversation_id" => parent_id},
+      "conversation_source_refs" => %{
+        "parent_conversation_id" => parent_id,
+        "parent_message_id" => parent_message_id
+      },
       "agent_group_id" => group_id,
       "message_id" => SalixStore.Ids.new_message_id(),
       "message_created_at" => 1,
@@ -147,8 +301,59 @@ defmodule SalixIM.ConversationDeliveryAttachmentRefTest do
 
     assert {:ok, ^router_id, payload, _opts} = ConversationDelivery.materialize_agent(report)
     assert [%{content: source_context}] = payload.pre_deliveries
-    assert source_context =~ "- conversation_id: #{report["conversation_id"]}"
+    assert source_context =~ "- conversation_id: #{task_id}"
     assert source_context =~ "- parent_conversation_id: #{parent_id}"
+    assert source_context =~ "- parent_reply_to_message_id: #{parent_message_id}"
+
+    # Follow-up reply resolves parent_reply_to_message_id to the follow-up Home message.
+    followup_report =
+      Map.merge(report, %{
+        "reply_to_message_id" => followup_handin_id,
+        "thread_root_message_id" => followup_handin_id
+      })
+
+    assert {:ok, ^router_id, followup_payload, _opts} =
+             ConversationDelivery.materialize_agent(followup_report)
+
+    assert [%{content: followup_ctx}] = followup_payload.pre_deliveries
+    assert followup_ctx =~ "- parent_reply_to_message_id: #{followup_message_id}"
+
+    # Loop wake suppresses parent_reply_to_message_id instead of falling back to creation origin.
+    loop_report =
+      Map.merge(report, %{
+        "reply_to_message_id" => loop_wake_id,
+        "thread_root_message_id" => loop_wake_id
+      })
+
+    assert {:ok, ^router_id, loop_payload, _opts} =
+             ConversationDelivery.materialize_agent(loop_report)
+
+    assert [%{content: loop_ctx}] = loop_payload.pre_deliveries
+    assert loop_ctx =~ "- parent_conversation_id: #{parent_id}"
+    refute loop_ctx =~ "parent_reply_to_message_id"
+
+    # Standalone report with answered_through_seq == tail_seq on a Loop wake also suppresses.
+    loop_standalone_report =
+      Map.put(report, "message_metadata", %{"answered_through_seq" => loop_wake["seq"]})
+
+    assert {:ok, ^router_id, loop_standalone_payload, _opts} =
+             ConversationDelivery.materialize_agent(loop_standalone_report)
+
+    assert [%{content: loop_standalone_ctx}] = loop_standalone_payload.pre_deliveries
+    assert loop_standalone_ctx =~ "- parent_conversation_id: #{parent_id}"
+    refute loop_standalone_ctx =~ "parent_reply_to_message_id"
+
+    # Missing or station_task_question parent target is suppressed in delivery context too.
+    for unsafe_id <- [SalixStore.Ids.new_message_id(), question_message_id] do
+      unsafe_report =
+        put_in(report, ["conversation_source_refs", "parent_message_id"], unsafe_id)
+
+      assert {:ok, ^router_id, unsafe_payload, _opts} =
+               ConversationDelivery.materialize_agent(unsafe_report)
+
+      assert [%{content: unsafe_ctx}] = unsafe_payload.pre_deliveries
+      refute unsafe_ctx =~ "parent_reply_to_message_id"
+    end
 
     # The Worker reports in its Task and sees nothing beyond it.
     command =
@@ -163,6 +368,7 @@ defmodule SalixIM.ConversationDeliveryAttachmentRefTest do
     assert {:ok, ^worker_id, payload, _opts} = ConversationDelivery.materialize_agent(command)
     assert [%{content: source_context}] = payload.pre_deliveries
     refute source_context =~ "parent_conversation_id"
+    refute source_context =~ "parent_reply_to_message_id"
   end
 
   # Stored Quick Chat Messages may still carry an inline Task reference.

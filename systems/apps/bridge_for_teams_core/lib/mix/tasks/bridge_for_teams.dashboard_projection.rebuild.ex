@@ -126,7 +126,7 @@ defmodule Mix.Tasks.BridgeForTeams.DashboardProjection.Rebuild do
 
   defp fetch_project_by_slug(%Organization{} = org, ref) do
     org.id
-    |> Projects.list_projects()
+    |> Projects.list_projects(kinds: :all)
     |> Enum.find(&(&1.slug == ref or &1.name == ref))
     |> case do
       nil -> {:error, :project_not_found}

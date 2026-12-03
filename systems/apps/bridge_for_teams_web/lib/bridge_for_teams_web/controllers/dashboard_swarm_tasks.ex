@@ -26,7 +26,11 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Agents, Conversations, Models, Observability, Projects, Schedules}
+  import Ecto.Query, only: [from: 2]
+
+  alias BridgeForTeams.{Agents, Conversations, Models, Observability, Projects, Repo, Schedules}
+  alias BridgeForTeams.Ports.CommaTeamWorkspace
+  alias BridgeForTeams.Schema.{OrgMembership, User}
   alias BridgeForTeamsWeb.Dashboard.SchedulePresentation
   alias BridgeForTeamsWeb.StationNotice
 
@@ -41,9 +45,11 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
 
     case Conversations.page_project_conversations(project, limit: @task_page, cursor: cursor) do
       {:ok, page} ->
+        origins = personal_origins(org, project, page.items)
+
         data = %{
           "project" => public_project(project, role),
-          "tasks" => Enum.map(page.items, &public_task(&1, org, project)),
+          "tasks" => Enum.map(page.items, &public_task(&1, org, project, origins)),
           "next_cursor" => page.next_cursor,
           "status" => "ok"
         }
@@ -410,7 +416,46 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
     end
   end
 
-  defp public_task(conversation, org, project) do
+  @doc "Personal Comma attribution projected only from the matched organization task."
+  def personal_origins(org, project, conversations) do
+    refs =
+      for %{
+            "conversation_id" => task,
+            "source_refs" => %{"task_request_id" => "srq_" <> _ = request}
+          } <-
+            Enum.take(conversations, @task_page),
+          do: {request, task}
+
+    adapter = CommaTeamWorkspace.impl()
+
+    with [_ | _] <- refs,
+         true <- Code.ensure_loaded?(adapter),
+         true <- function_exported?(adapter, :personal_dashboard_origins, 3),
+         {:ok, origins} when map_size(origins) > 0 <-
+           adapter.personal_dashboard_origins(org.id, project.id, refs) do
+      users = Map.values(origins)
+
+      names =
+        from(m in OrgMembership,
+          join: u in User,
+          on: u.id == m.user_id,
+          where: m.org_id == ^org.id and m.user_id in ^users,
+          select: {u.id, u.name}
+        )
+        |> Repo.all()
+        |> Map.new()
+
+      Map.new(origins, fn {task, user} ->
+        name = text(names[user])
+        safe_name = if name && !String.contains?(name, "@"), do: name
+        {task, %{"member_name" => safe_name}}
+      end)
+    else
+      _ -> %{}
+    end
+  end
+
+  defp public_task(conversation, org, project, origins) do
     id = conversation["conversation_id"]
 
     %{
@@ -422,6 +467,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
       "updated_at" => iso_timestamp(conversation["updated_at"]),
       "href" => task_href(org, project, id)
     }
+    |> put_present("personal_comma_source", origins[id])
   end
 
   defp scheduled?(%{"schedule" => %{"schedule_id" => id}}), do: not is_nil(text(id))

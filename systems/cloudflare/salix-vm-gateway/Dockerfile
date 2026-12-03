@@ -71,6 +71,7 @@ RUN ln -s /opt/python3.13/bin/python3.13 /usr/local/bin/python3 \
   && rm /tmp/file-tools-packages /tmp/file-tools-requirements.txt
 
 COPY .build/runtime-dependencies.lock.json .build/install-harnesses.mjs /tmp/salix-harness-build/
+COPY .build/npm-tar /tmp/salix-harness-build/npm-tar
 RUN node /tmp/salix-harness-build/install-harnesses.mjs /tmp/salix-harness-build/runtime-dependencies.lock.json \
   && rm -rf /tmp/salix-harness-build
 ENV DISABLE_AUTOUPDATER=1

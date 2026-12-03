@@ -13,15 +13,109 @@ defmodule SalixIM.ChatPresence.Aggregate do
   def aggregate(tenant_id, visible_group_ids, active_installations, opts) do
     budget = Keyword.get(opts, :row_budget, @max_rows)
 
-    if length(visible_group_ids) <= @max_groups and
-         length(active_installations) <= @max_installations and budget in 0..@max_rows do
-      run_query(tenant_id, visible_group_ids, active_installations, budget)
+    with {:ok, rows, status, now} <-
+           input(tenant_id, visible_group_ids, active_installations, budget, false) do
+      {:ok, summarize(rows, status, now)}
+    end
+  end
+
+  def chats(tenant_id, groups, active, filters) do
+    names_since = SystemsRuntime.get_env(:salix_im, :group_coverage_dashboard_names_since)
+
+    with {:ok, rows, status, now} <-
+           input(tenant_id, groups, active, @max_rows, true, names_since) do
+      matches =
+        rows
+        |> Enum.group_by(&{&1["provider"], &1["dedupe_key"]})
+        |> Enum.sort_by(fn {key, _rows} -> key end)
+        |> Enum.map(&chat/1)
+        |> Enum.filter(&matches?(&1, filters))
+
+      offset = filters.offset
+      {items, overflow} = matches |> Enum.drop(offset) |> Enum.split(50)
+
+      {:ok,
+       %{
+         items: items,
+         next_cursor: if(overflow != [], do: Integer.to_string(offset + length(items))),
+         previous_cursor: if(offset > 0, do: Integer.to_string(max(0, offset - 50))),
+         summary: filtered_summary(rows, status, now, filters.group_id)
+       }}
+    end
+  end
+
+  def connections(tenant_id, groups, active) do
+    with {:ok, rows, status, _now} <- input(tenant_id, groups, active, @max_rows, true) do
+      counts =
+        rows
+        |> Enum.uniq_by(&{&1["connect_id"], &1["dedupe_key"]})
+        |> Enum.frequencies_by(& &1["connect_id"])
+
+      unverified =
+        for %{"verified" => false, "connect_id" => id} <- rows, into: MapSet.new(), do: id
+
+      {:ok,
+       Map.new(status, fn connection ->
+         id = connection["connect_id"]
+
+         state =
+           cond do
+             connection["provider"] in ~w(qq telegram wecom) -> "observed_only"
+             connection["failed"] -> "failed"
+             is_nil(connection["complete_at"]) -> "pending"
+             not connection["fresh"] -> "stale"
+             MapSet.member?(unverified, id) -> "pending"
+             true -> "synced"
+           end
+
+         {id, %{count: Map.get(counts, id, 0), state: state, provider: connection["provider"]}}
+       end)}
+    end
+  end
+
+  defp chat({{provider, _key}, rows}) do
+    group_ids = rows |> Enum.map(& &1["group_id"]) |> Enum.uniq() |> Enum.sort()
+
+    name =
+      case rows |> Enum.map(& &1["dashboard_name"]) |> Enum.uniq() do
+        [name] -> name
+        _ -> nil
+      end
+
+    boundary =
+      if hd(rows)["dedupe_scope"] == "bot" do
+        "unknown"
+      else
+        rows
+        |> Enum.map(& &1["observed_boundary"])
+        |> Enum.max_by(&Map.fetch!(@boundary_rank, &1))
+      end
+
+    %{
+      provider: provider,
+      boundary: boundary,
+      name: name,
+      group_ids: group_ids,
+      overlap_count: length(group_ids)
+    }
+  end
+
+  defp matches?(chat, filters) do
+    (is_nil(filters.group_id) or filters.group_id in chat.group_ids) and
+      (is_nil(filters.provider) or filters.provider == chat.provider) and
+      (is_nil(filters.boundary) or filters.boundary == chat.boundary)
+  end
+
+  defp input(tenant_id, groups, active, budget, detail?, names_since \\ nil) do
+    if length(groups) <= @max_groups and
+         length(active) <= @max_installations and budget in 0..@max_rows do
+      run_query(tenant_id, groups, active, budget, detail?, names_since)
     else
       {:error, :budget_exceeded}
     end
   end
 
-  defp run_query(tenant_id, groups, active, budget) do
+  defp run_query(tenant_id, groups, active, budget, detail?, names_since) do
     active = Enum.uniq_by(active, &{&1["connect_id"], &1["installation_generation"]})
 
     now = SystemsClock.utc_now()
@@ -36,10 +130,12 @@ defmodule SalixIM.ChatPresence.Aggregate do
            active,
            cutoff,
            activity_cutoff,
-           budget
+           budget,
+           detail?,
+           if(names_since, do: DateTime.to_naive(names_since))
          ) do
       {:ok, %{rows: [[rows, status]]}} when length(rows) <= budget ->
-        {:ok, summarize(rows, status, now)}
+        {:ok, rows, status, now}
 
       {:ok, _} ->
         {:error, :budget_exceeded}
@@ -47,6 +143,16 @@ defmodule SalixIM.ChatPresence.Aggregate do
       {:error, _} = error ->
         error
     end
+  end
+
+  defp filtered_summary(rows, status, now, nil), do: summarize(rows, status, now)
+
+  defp filtered_summary(rows, status, now, group_id) do
+    summarize(
+      Enum.filter(rows, &(&1["group_id"] == group_id)),
+      Enum.filter(status, &(&1["group_id"] == group_id)),
+      now
+    )
   end
 
   defp summarize(rows, status, now) do

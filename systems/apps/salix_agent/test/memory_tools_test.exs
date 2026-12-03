@@ -297,7 +297,8 @@ defmodule SalixAgent.MemoryToolsTest do
            "group_id" => group_id,
            "tenant_id" => tenant_id,
            "memory_writers" => SystemsRuntime.get_env(:salix_agent, :memory_writers_stub)
-         }}
+         }
+         |> Map.merge(SystemsRuntime.get_env(:salix_agent, :memory_governance_stub, %{}))}
       end
     end
 
@@ -308,6 +309,7 @@ defmodule SalixAgent.MemoryToolsTest do
       on_exit(fn ->
         SystemsRuntime.put_env(:salix_agent, :group_context_mod, prev)
         SystemsRuntime.delete_env(:salix_agent, :memory_writers_stub)
+        SystemsRuntime.delete_env(:salix_agent, :memory_governance_stub)
       end)
     end
 
@@ -335,6 +337,23 @@ defmodule SalixAgent.MemoryToolsTest do
     test "anyone writes while the switch is off, even with people named", %{agent: a} do
       writers(false, ["provider_user|imc-lark|ou_boss"])
       refute write(a, person("ou_new")).error
+    end
+
+    # A governed or approved Swarm starts locked with nobody named, and its
+    # lead still writes, also after the organization turns strict Swarm
+    # governance off (the Group then holds `strict_governance: false`).
+    test "the lead writes while nobody is named, with governance on or off", %{agent: a} do
+      writers(true, [])
+
+      for governance <- [true, false] do
+        SystemsRuntime.put_env(:salix_agent, :memory_governance_stub, %{
+          "strict_governance" => governance,
+          "lead_principals" => ["provider_user|imc-lark|ou_lead"]
+        })
+
+        refute write(a, person("ou_lead")).error
+        assert write(a, person("ou_new")).error
+      end
     end
 
     test "with the switch on only a named person writes", %{agent: a} do

@@ -16,6 +16,7 @@ struct InboxView: View {
     @State private var sharing: TaskSummary?
     @State private var invitation: PeopleCollaboration?
     @State private var selectedRequest: RequestRoute?
+    @State private var directRequest: NSDictionary?
 
     private struct RequestRoute: Hashable, Identifiable {
         let id: String
@@ -64,7 +65,7 @@ struct InboxView: View {
                 .task(whileShowing: .inbox, id: store.workspace?.id) {
                     await inbox.people?.refresh()
                 }
-                .task(whileShowing: .inbox, id: store.pendingInboxRoute?.id) {
+                .task(whileShowing: .inbox, id: "\(store.workspace?.id ?? ""):\(store.pendingInboxRoute?.id ?? 0)") {
                     await openPendingInboxRoute()
                 }
                 .onChange(of: navigation.reselect[.inbox]) { _, _ in
@@ -95,6 +96,7 @@ struct InboxView: View {
         if route.incoming {
             return people.requests.rows("incoming").first { $0.string("id") == route.id }
                 ?? people.requests.rows("received").first { $0.string("id") == route.id }
+                ?? (directRequest?.string("id") == route.id ? directRequest : nil)
         }
         return people.requests.rows("sent").first { $0.string("id") == route.id }
     }
@@ -107,7 +109,21 @@ struct InboxView: View {
         switch pending.target {
         case .taskRequest(let id):
             let route = RequestRoute(id: id, incoming: true)
-            if rawRequest(route, from: people) != nil { selectedRequest = route }
+            directRequest = nil
+            do {
+                if rawRequest(route, from: people) == nil {
+                    let request = try await people.requests.getIncoming(id)
+                    guard !Task.isCancelled, store.workspace?.id == workspace.id,
+                          store.pendingInboxRoute?.id == pending.id else { return }
+                    directRequest = request
+                }
+                if rawRequest(route, from: people) != nil { selectedRequest = route }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, store.pendingInboxRoute?.id == pending.id else { return }
+                store.showError(error.localizedDescription)
+            }
         case .collaborationInvite(let id):
             if let collab = people.collaborations.first(where: { $0.id == id && $0.invited }) {
                 invitation = collab
@@ -139,14 +155,18 @@ struct InboxView: View {
     }
 
     private func incomingRequestRow(_ req: InboxIncomingRequest) -> some View {
-        let senderAvatar = inbox.people?.requests.rows("incoming")
-            .first { $0.string("id") == req.id }?.object("sender")?.object("avatar")
+        let pendingRequest = inbox.people?.requests.rows("incoming").first { $0.string("id") == req.id }
+        let request = pendingRequest ?? inbox.people?.requests.rows("received").first { $0.string("id") == req.id }
+        let senderAvatar = request?.object("sender")?.object("avatar")
             ?? req.senderID.flatMap { inbox.people?.person($0)?.avatar }
+        let pending = pendingRequest != nil
+        let reply = request?.object("cft")?.object("reply")?.string("status")
+        let needsAttention = pending || reply == "pending_review" || reply == "publish_uncertain"
         return Button {
             selectedRequest = RequestRoute(id: req.id, incoming: true)
         } label: {
             HStack(alignment: .center, spacing: 10) {
-                AttentionDot().frame(width: 8)
+                if needsAttention { AttentionDot().frame(width: 8) }
                 PersonAvatar(store: store, name: req.senderName.isEmpty ? req.title : req.senderName, source: senderAvatar, size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: req.title).font(.body).foregroundStyle(CommaTheme.textPrimary).lineLimit(2)
@@ -163,20 +183,24 @@ struct InboxView: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(TaskRowButtonStyle())
-        .accessibilityLabel(Text("Unread") + Text(verbatim: ", " + req.title))
+        .accessibilityLabel(needsAttention ? Text("Unread") + Text(verbatim: ", " + req.title) : Text(verbatim: req.title))
         .accessibilityIdentifier("inbox-request-" + req.id)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                declineRequest(req.id)
-            } label: {
-                Label("Decline", systemImage: "xmark")
+            if pending {
+                Button(role: .destructive) {
+                    declineRequest(req.id)
+                } label: {
+                    Label("Decline", systemImage: "xmark")
+                }
             }
         }
         .contextMenu {
-            Button(role: .destructive) {
-                declineRequest(req.id)
-            } label: {
-                Label { Text("Decline") } icon: { MenuIcon.destructive("icon-close") }
+            if pending {
+                Button(role: .destructive) {
+                    declineRequest(req.id)
+                } label: {
+                    Label { Text("Decline") } icon: { MenuIcon.destructive("icon-close") }
+                }
             }
         }
         .commaListRow(.task)
@@ -357,6 +381,18 @@ struct InboxView: View {
     /// While more Tasks exist it reads the next page; a page can hold no Inbox rows, so it keeps reading for
     /// as long as it shows on the Inbox on screen.
     @ViewBuilder private var footer: some View {
+        if let requests = inbox.people?.requests, requests.hasMoreIncoming {
+            Button("Load more requests") {
+                Task {
+                    await requests.moreIncoming()
+                    if let error = requests.scope.error { store.showError(error) }
+                }
+            }
+            .disabled(requests.scope.busy)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .commaListRow()
+        }
         if isLoading {
             ProgressView().frame(maxWidth: .infinity).padding(.vertical, 12)
                 .task(whileShowing: .inbox, id: store.tasks.count) {
@@ -368,7 +404,7 @@ struct InboxView: View {
 
     private var isLoading: Bool { store.hasMoreTasks || !store.tasksLoaded }
 
-    private func showsEmpty(_ entries: [InboxEntry]) -> Bool { entries.isEmpty && !isLoading }
+    private func showsEmpty(_ entries: [InboxEntry]) -> Bool { entries.isEmpty && !isLoading && inbox.people?.requests.hasMoreIncoming != true }
 
     /// Why there are no rows, and the way out: a list that could not be read says so, with the way to read it again.
     @ViewBuilder private var empty: some View {

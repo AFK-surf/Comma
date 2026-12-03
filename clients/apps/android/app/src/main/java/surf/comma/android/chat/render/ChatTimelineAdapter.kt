@@ -23,6 +23,7 @@ class ChatTimelineAdapter :
     var onLongPress: ((View, PreparedChatMessage) -> Unit)? = null
     var onCopyCode: ((String) -> Unit)? = null
     var onToggleBrief: ((Long) -> Unit)? = null
+    var onReplyPreviewClick: ((String?, String) -> Unit)? = null
     /** What question cards do on this page; null shows each card as its receipt. */
     internal var questionHost: QuestionCardHost? = null
     /** What an Agent's request cards do on this page; null leaves an open card without its actions. */
@@ -87,6 +88,7 @@ class ChatTimelineAdapter :
                 cell.onLongPress = { item -> onLongPress?.invoke(cell, item) }
                 cell.onCopyCode = { code -> onCopyCode?.invoke(code) }
                 cell.onToggleBrief = { messageId -> onToggleBrief?.invoke(messageId) }
+                cell.onReplyPreviewClick = { entryKey, targetId -> onReplyPreviewClick?.invoke(entryKey, targetId) }
             })
         }
     }

@@ -494,6 +494,8 @@ export interface GeneratedNativePreloadBridgeHelpers {
     contract: NativeCommandContract<Input, Output>,
     input: Input
   ): Promise<Output>;
+  /** A one-way (ipc-send) command: sent without waiting for Main. */
+  send<Input>(contract: NativeCommandContract<Input, void>, input: Input): Promise<void>;
   state<GetInput, Snapshot>(binding: {
     get: NativeCommandContract<GetInput, Snapshot>;
     subscribe: NativeEventLeaf<Snapshot>;
@@ -617,7 +619,9 @@ function renderGeneratedPreloadBridgeEntries({ commands, events, states }) {
           ? `helpers.stageLocalFile(${entry.exportName}.contract`
           : entry.preloadTransform === "chat-attachment-files"
             ? `helpers.prepareChatAttachments(${entry.exportName}.contract`
-            : `helpers.invoke(${entry.exportName}.contract`;
+            : entry.transport === "ipc-send"
+              ? `helpers.send(${entry.exportName}.contract`
+              : `helpers.invoke(${entry.exportName}.contract`;
 
       if (isVoidCommand(entry)) {
         return `${entry.bridge.method}: () => ${invocation}, undefined)`;

@@ -143,8 +143,12 @@ export class LocalStationAdmin implements LocalStationProvider {
     if (!view.success) throw unavailable();
     // The machine's own login is shown only while its source is `local` (RFC43 §3.3).
     for (const workspace of view.data.workspaces)
-      for (const runtime of [workspace.runtimes.codex, workspace.runtimes.claude])
-        if (runtime.source !== "local") runtime.local = null;
+      for (const runtime of [
+        workspace.runtimes.codex,
+        workspace.runtimes.claude,
+        workspace.runtimes.agy,
+      ])
+        if (runtime && runtime.source !== "local") runtime.local = null;
     return view.data;
   }
 

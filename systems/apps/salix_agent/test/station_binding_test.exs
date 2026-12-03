@@ -38,6 +38,55 @@ defmodule SalixAgent.StationBindingTest do
     assert StationBinding.runs_on(%{"kind" => "sandbox"}, nil) == {:ok, %{"kind" => "sandbox"}}
   end
 
+  test "a Worker on Antigravity CLI binds only to a person's computer" do
+    agy = %{"kind" => "runtime", "provider" => "agy"}
+
+    assert {:ok, %{"model" => ^agy}} =
+             StationBinding.normalize(
+               %{"runs_on" => %{"kind" => "station", "device_id" => "dev-1"}, "model" => agy},
+               "tenant-1",
+               nil,
+               1
+             )
+
+    assert {:error, {:bad_request, message}} =
+             StationBinding.normalize(
+               %{"runs_on" => %{"kind" => "sandbox"}, "model" => agy},
+               "tenant-1",
+               nil,
+               1
+             )
+
+    assert message =~ "runs only on a person's computer"
+  end
+
+  test "Workers on station-only runtimes bind only to a person's computer" do
+    for provider <- ~w(grok devin hermes kiro dsh pi cursor copilot) do
+      choice = %{"kind" => "runtime", "provider" => provider}
+
+      assert {:ok, %{"model" => ^choice}} =
+               StationBinding.normalize(
+                 %{
+                   "runs_on" => %{"kind" => "station", "device_id" => "dev-1"},
+                   "model" => choice
+                 },
+                 "tenant-1",
+                 nil,
+                 1
+               )
+
+      assert {:error, {:bad_request, message}} =
+               StationBinding.normalize(
+                 %{"runs_on" => %{"kind" => "sandbox"}, "model" => choice},
+                 "tenant-1",
+                 nil,
+                 1
+               )
+
+      assert message =~ "runs only on a person's computer"
+    end
+  end
+
   test "a Worker of a Group created where sandboxes are set up binds to no Cloud VM" do
     start_supervised!(SalixStore.S3.Fake)
     group = SalixStore.Ids.new_group_id(SalixAgent.TestSupport.new_tenant_id())

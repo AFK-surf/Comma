@@ -59,15 +59,30 @@ defmodule SalixVoice.TestStubs do
 
   defmodule Persona do
     @moduledoc false
-    # Stands in for `SalixVoice.RouterPersona.resolve/1`: reports the request
-    # and returns `:test_persona`.
-    def resolve(group_id) do
-      SystemsRuntime.Proc.send(
-        SystemsRuntime.fetch_env!(:salix_voice, :test_pid),
-        {:persona_resolve, group_id}
-      )
+    # Stands in for `SalixVoice.RouterPersona`. `resolve/2` reports the
+    # request, hands `:test_persona_identity` (if set) to `:on_identity`, waits
+    # `:test_persona_sleep_ms` (if set), then returns `:test_persona`.
+    # `archive_call/5` reports the write and returns `:test_archive_result`.
+    def resolve(group_id, opts) do
+      test = SystemsRuntime.fetch_env!(:salix_voice, :test_pid)
+      SystemsRuntime.Proc.send(test, {:persona_resolve, group_id})
+
+      if identity = SystemsRuntime.get_env(:salix_voice, :test_persona_identity),
+        do: opts[:on_identity].(identity)
+
+      if ms = SystemsRuntime.get_env(:salix_voice, :test_persona_sleep_ms),
+        do: SystemsClock.sleep(ms)
 
       SystemsRuntime.get_env(:salix_voice, :test_persona, {:error, "router_unavailable"})
+    end
+
+    def archive_call(agent_id, group_id, tenant_id, path, markdown) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:salix_voice, :test_pid),
+        {:archive_call, agent_id, group_id, tenant_id, path, markdown}
+      )
+
+      SystemsRuntime.get_env(:salix_voice, :test_archive_result, :ok)
     end
   end
 

@@ -3051,6 +3051,10 @@ defmodule CommaWeb.ProactiveMailTest do
              Enum.any?(m["content"], &String.contains?(&1["text"] || "", "Fresh source evidence"))
            end) == 1
 
+    # Salix writes that prompt, not an Agent: the Task keeps its latest Agent text.
+    assert {:ok, %{"latest_agent_text" => "Draft only"}} =
+             SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, id)
+
     {:ok, status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
     source = hd(status["sources"])
     assert source["state"] == "handled"
@@ -4410,6 +4414,122 @@ defmodule CommaWeb.ProactiveMailTest do
     assert CommaWeb.ProactiveWebRadar.seen?(profile.id, url_quiet)
   end
 
+  test "settling an upcoming fresh calendar item marks prep_start_ms so ProactiveMeetingPrep does not double-handoff",
+       f do
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+    start_at = DateTime.add(now, 25 * 60, :second)
+    end_at = DateTime.add(start_at, 30 * 60, :second)
+
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(f.ctx.group_id)
+
+    {:ok, conversation} =
+      SalixIM.Conversations.get_group_conversation_record(
+        f.ctx.group_id,
+        home["conversation_id"]
+      )
+
+    source = %{
+      "enabled" => true,
+      "connectionId" => "ca_gcal_dedup",
+      "appId" => "googlecalendar",
+      "toolkit" => "googlecalendar",
+      "appName" => "Google Calendar"
+    }
+
+    profile =
+      Comma.Repo.insert!(%Comma.Data.RecommendationProfile{
+        workspace_id: f.workspace.id,
+        user_id: f.user["id"],
+        relevance_mode: "member",
+        sources: [source],
+        source_revision: 1,
+        snapshot_source_revision: 1
+      })
+
+    {:ok, _} =
+      Comma.MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca_gcal_dedup" => %{
+              "toolkit" => "googlecalendar",
+              "app" => "Google Calendar",
+              "items" => []
+            }
+          },
+          failed: %{}
+        },
+        ["ca_gcal_dedup"],
+        DateTime.add(now, -60, :second)
+      )
+
+    {:ok, _} =
+      Comma.MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca_gcal_dedup" => %{
+              "toolkit" => "googlecalendar",
+              "app" => "Google Calendar",
+              "items" => [
+                %{
+                  "item_key" => "standup-dedup-1",
+                  "toolkit" => "googlecalendar",
+                  "app" => "Google Calendar",
+                  "url" => "https://calendar.google.com/event/standup-dedup-1",
+                  "title" => "Cue Team's Stand-up Meeting",
+                  "excerpt" => "Fresh prep notes",
+                  "context" => %{"status" => "confirmed", "text" => "Fresh prep notes"},
+                  "prompt_context" => "Cue Team's Stand-up Meeting",
+                  "relationship" => "your_upcoming_events",
+                  "facts" => %{
+                    "attendeeCount" => 12,
+                    "attendeesSummary" => "pengxiao@cue.surf, team@cue.surf",
+                    "start" => %{"dateTime" => DateTime.to_iso8601(start_at)},
+                    "end" => %{"dateTime" => DateTime.to_iso8601(end_at)}
+                  }
+                }
+              ]
+            }
+          },
+          failed: %{}
+        },
+        ["ca_gcal_dedup"],
+        now
+      )
+
+    [pending_record] = Comma.MemberSourceItems.pending(profile.id, 5)
+    fresh_view = CommaWeb.ProactiveCheck.view(pending_record)
+    prep_items = CommaWeb.ProactiveMeetingPrep.candidates(profile.id, now_ms)
+    assert length(prep_items) == 1
+
+    # Confirmed calendar items inside the prep window yield to their upcoming_meeting_prep
+    # candidate (signal-only) instead of double-screening or suppressing prep.
+    assert {[], [prep_matter], [covered_fresh]} =
+             CommaWeb.ProactiveCheck.reconcile_fresh_and_prep([fresh_view], prep_items)
+
+    assert covered_fresh["id"] == fresh_view["id"]
+
+    assert {:ok, :quiet} =
+             CommaWeb.ProactiveCheck.route_screened(
+               %{"id" => f.workspace.id},
+               f.ctx,
+               home["conversation_id"],
+               profile,
+               conversation,
+               [
+                 {prep_matter,
+                  {:ok,
+                   {:settle, "briefing",
+                    %{"role" => "calendar", "reason" => "Covered in briefing"}}}}
+               ],
+               now_ms
+             )
+
+    assert CommaWeb.ProactiveMeetingPrep.candidates(profile.id, now_ms) == []
+  end
+
   test "signal handoff forwards research and execution payloads into Home Router input", f do
     {:ok, home} = SalixIM.RouterConversationInput.ensure(f.ctx.group_id)
     key = SalixIM.MailInteraction.key("slack", "sig-exec-1")
@@ -4838,51 +4958,6 @@ defmodule CommaWeb.ProactiveMailTest do
     refute text =~ "slow-1.png"
     refute text =~ "slow-2.png"
     assert text =~ "[Image: slow-3.png]"
-  end
-
-  test "Home agent replies humanize raw Slack and Feishu IDs from mail_interactions display_names while preserving URLs",
-       f do
-    {:ok, _workspace, ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
-    url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1796190000000000"
-
-    assert {:ok, _} =
-             SalixIM.ConversationServer.mail_interaction(
-               f.ctx.group_id,
-               home,
-               f.user["id"],
-               ctx.agent_id,
-               %{
-                 "action" => "present",
-                 "automatic" => true,
-                 "urgency" => "high",
-                 "key" => SalixIM.MailInteraction.key("slack-egress", "t-egress"),
-                 "request_id" => "egress-dn-1",
-                 "account_id" => "slack-egress",
-                 "thread_id" => "t-egress",
-                 "message_id" => "m1",
-                 "source_url" => url,
-                 "channel" => "#comma-ios",
-                 "display_names" => %{
-                   "channels" => %{"C0BEVT4QPC7" => "comma-ios"},
-                   "users" => %{"U09KNU8QD1V" => "pengxiao"}
-                 },
-                 "text" => "Ping"
-               }
-             )
-
-    reply!(ctx, "<@U09KNU8QD1V> 在 #C0BEVT4QPC7 找你，原消息见 #{url}。", "egress-reply-1")
-
-    {:ok, messages} =
-      SalixIM.Conversations.list_group_conversation_messages(f.ctx.group_id, home, limit: 10)
-
-    committed =
-      Enum.find(messages, fn msg ->
-        msg["actor_type"] == "agent" and
-          Enum.any?(msg["content"] || [], &((&1["text"] || "") =~ url))
-      end)
-
-    assert [%{"type" => "text", "text" => body}] = committed["content"]
-    assert body == "@pengxiao 在 #comma-ios 找你，原消息见 #{url}。"
   end
 
   # The toolkit's one consent receipt, or nil.

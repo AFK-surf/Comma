@@ -92,7 +92,10 @@ defmodule SalixIM.TaskWorkerWatch do
       Router: a Worker result, once every Worker is idle, puts the Task in
       review itself (`SalixIM.ConversationActor.child_result_ready/2`, fenced
       by the Task's latest Message seq), and the Router notification goes to
-      the parent Task's Worker instead, keyed to the epoch.
+      the parent Task's Worker instead, keyed to the epoch. A cross-Swarm
+      ask's Task (`SalixIM.CrossSwarmAskTask`) goes into review the same way;
+      a Worker that stops without a result for a reason other than a
+      recoverable stall fails the ask instead of telling anyone.
     * A Worker result is the latest Worker-authored Message above the
       epoch. The status notification is keyed to its `seq`: at most one per
       result, idempotent across restarts. It waits for the Router session
@@ -302,18 +305,20 @@ defmodule SalixIM.TaskWorkerWatch do
              }}
           end)
 
-        report_to_parent? = SalixIM.ChildTaskReport.reports_to_parent?(conversation)
+        report_to_parent? = self_reviewing?(conversation)
 
         state =
           %{
             state
             | worker_agent_id: worker_agent_id,
               report_to_parent?: report_to_parent?,
-              # A Collaborative Task's Router, and the silent Router of a
-              # child Task that reports to its parent Task, are told nothing.
+              # A Collaborative Task's Router, the silent Router of a child
+              # Task that reports to its parent Task, and the Router of a
+              # privacy chat's Task are told nothing.
               delegator_agent_id:
                 if(
                   match?(%{"collaboration" => %{}}, conversation["metadata"]) or
+                    SalixIM.Conversations.privacy_task?(conversation) or
                     report_to_parent?,
                   do: nil,
                   else: conversation["created_by_agent_id"]
@@ -910,6 +915,18 @@ defmodule SalixIM.TaskWorkerWatch do
 
   # -- pending status ------------------------------------------------------------
 
+  @doc """
+  Whether Task `conversation` has a silent Router and goes into review by
+  itself once its Worker published a result: a Worker's child Task that
+  reports to its parent Task (`SalixIM.ChildTaskReport`), a cross-Swarm
+  ask's Task (`SalixIM.CrossSwarmAskTask`), or a Dreaming run's Task.
+  """
+  def self_reviewing?(conversation),
+    do:
+      SalixIM.ChildTaskReport.reports_to_parent?(conversation) or
+        SalixIM.Conversations.cross_swarm_ask_task?(conversation) or
+        SalixIM.Conversations.cxo_dreaming_task?(conversation)
+
   @doc false
   # Recurring Tasks stay active between runs, and legacy Workflow and Triage
   # Tasks have their status set by their own product flow, not the Router.
@@ -1230,7 +1247,8 @@ defmodule SalixIM.TaskWorkerWatch do
          _loop_result
        ) do
     with {:ok, conversation} <- ConversationActor.get_conversation(state.owner),
-         :ok <- SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, epoch) do
+         :ok <- SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, epoch),
+         :ok <- SalixIM.CrossSwarmAskTask.stopped(conversation, reason) do
       :ok
     else
       _error -> :error

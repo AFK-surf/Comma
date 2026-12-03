@@ -926,6 +926,65 @@ defmodule SalixAgent.CatalogDispatchTest do
       assert {:ok, opts} = AccountPool.dispatch(admitted, &{:ok, &1})
       assert opts["funding"] == %{"scope" => "platform", "billing" => "deduct"}
     end
+
+    test "the site proxy keeps what served a platform Router apart from the body and the usage",
+         %{tenant: tenant} do
+      assert {:ok, _} =
+               PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "record"})
+
+      previous = SystemsRuntime.fetch_env(:req, :default_options)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> SystemsRuntime.put_env(:req, :default_options, value)
+          :error -> SystemsRuntime.delete_env(:req, :default_options)
+        end
+      end)
+
+      # A provider that answers a completion with usage, and a stream that
+      # reports none.
+      Req.default_options(adapter: &platform_provider/1, retry: false)
+      route = marked_route(tenant, "gpt-5.6-sol")
+      req = %{messages: [%{"role" => "user", "content" => "hi"}]}
+      platform = %{"funding" => %{"scope" => "platform", "billing" => "record"}}
+
+      assert {:ok, resp, ^platform} = SalixLlm.SiteProxy.complete_served(route, req)
+      refute Map.has_key?(resp, "funding")
+      assert resp["usage"]["total_tokens"] == 3
+
+      # The plain API answers the body alone.
+      assert {:ok, ^resp} = SalixLlm.SiteProxy.complete(route, req)
+
+      assert {:ok, nil, ^platform} =
+               SalixLlm.SiteProxy.stream_served(route, req, fn _chunk -> :ok end)
+
+      assert {:ok, nil} = SalixLlm.SiteProxy.stream(route, req, fn _chunk -> :ok end)
+    end
+
+    test "in deduct billing a dispatch without a fee check never spends a platform key", %{
+      tenant: tenant
+    } do
+      assert {:ok, _} =
+               PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "deduct"})
+
+      unchecked = marked_route(tenant, "gpt-5.6-sol")
+      refute Map.has_key?(unchecked, "platform_admit")
+
+      no_platform_key = fn opts ->
+        if opts["credential_scope"] == "platform",
+          do: flunk("an unchecked deduct dispatch must not reach a platform key"),
+          else: {:ok, opts}
+      end
+
+      # Nothing of the tenant serves: the dispatch ends without a provider call.
+      assert {:error, error} = AccountPool.dispatch(unchecked, no_platform_key)
+      refute error["funding"]["scope"] == "platform"
+
+      # The tenant's own subscription stays a candidate, funded by the tenant.
+      subscription(tenant, "codex")
+      assert {:ok, opts} = AccountPool.dispatch(unchecked, no_platform_key)
+      assert opts["funding"] == %{"scope" => "tenant", "billing" => "deduct"}
+    end
   end
 
   test "pinning an API key is choosing to pay for it", %{tenant: tenant} do
@@ -937,6 +996,40 @@ defmodule SalixAgent.CatalogDispatchTest do
 
     {:ok, plan} = choose(tenant, "gpt-5.6-sol", nil, false, subscription["id"])
     assert plan["allow_paid"] == false
+  end
+
+  defp platform_provider(request) do
+    if is_function(request.into, 2) do
+      chunk =
+        "data: " <>
+          Jason.encode!(%{"choices" => [%{"index" => 0, "delta" => %{"content" => "hi"}}]}) <>
+          "\n\ndata: [DONE]\n\n"
+
+      response =
+        Req.Response.new(
+          status: 200,
+          body: "",
+          headers: %{"content-type" => ["text/event-stream"]}
+        )
+
+      {_, acc} = request.into.({:data, chunk}, {request, response})
+      acc
+    else
+      body = %{
+        "id" => "resp-platform",
+        "object" => "chat.completion",
+        "choices" => [
+          %{
+            "index" => 0,
+            "message" => %{"role" => "assistant", "content" => "hi"},
+            "finish_reason" => "stop"
+          }
+        ],
+        "usage" => %{"prompt_tokens" => 2, "completion_tokens" => 1, "total_tokens" => 3}
+      }
+
+      {request, Req.Response.new(status: 200, body: body)}
+    end
   end
 
   defp key(tenant, source, api_key, extra \\ %{}) do

@@ -297,6 +297,37 @@ defmodule CommaWeb.TeamWorkspaceAdminToolsTest do
     assert {:ok, %{"status" => "active"}} = Workspaces.get(member.ws["id"])
   end
 
+  test "only a live org owner's Router reads every Agent Swarm's usage and models", ctx do
+    %{org: org, owner: owner, admin: admin, member: member} = ctx
+
+    {:ok, cxo} =
+      BridgeForTeams.Projects.create_project(org.id, %{name: "Board", slug: "board"},
+        kind: "cxo",
+        creator_user_id: owner.bft_user.id
+      )
+
+    usage = Tools.swarm_usage(%{"limit" => 10}, turn(owner)) |> ok!()
+    assert [%{"swarm_id" => swarm_id, "kind" => "cxo"}] = usage["swarms"]
+    assert swarm_id == cxo.id
+
+    for who <- [admin, member] do
+      assert refused(Tools.swarm_usage(%{}, turn(who))) == "org_owner_required"
+
+      assert refused(Tools.swarm_models(%{"swarm_id" => cxo.id}, turn(who))) ==
+               "org_owner_required"
+
+      for write <- [&Tools.set_swarm_task_model/2, &Tools.set_swarm_agent_model/2] do
+        assert refused(write.(%{"swarm_id" => cxo.id, "model" => @opus}, turn(who))) ==
+                 "org_owner_required"
+      end
+    end
+
+    # A demotion in CFT refuses the very next call: keep another owner first.
+    {:ok, _} = BridgeForTeams.Memberships.put_org_member(org.id, admin.bft_user.id, "owner")
+    {:ok, _} = BridgeForTeams.Memberships.put_org_member(org.id, owner.bft_user.id, "admin")
+    assert refused(Tools.swarm_usage(%{}, turn(owner))) == "org_owner_required"
+  end
+
   test "outside the owner's active Team Workspace, or without CFT, every tool fails closed",
        ctx do
     %{owner: owner, member: member} = ctx

@@ -18,6 +18,11 @@ import CommaCore
     }
     func rows(_ key: String) -> [NSDictionary] { feed.value.object?.objects(key) ?? [] }
     func refresh() async { _ = await scope.perform("taskRequests.refresh", workspaceParameter: false) }
+    var hasMoreIncoming: Bool { feed.value.object?.string("incomingNextCursor") != nil }
+    func moreIncoming() async { _ = await scope.perform("taskRequests.moreIncoming") }
+    func getIncoming(_ id: String) async throws -> NSDictionary? {
+        try await scope.call("taskRequests.getIncoming", ["request": id]).object
+    }
     func invitePerson() async {
         let result = await scope.perform("taskRequests.createInvite", ["mode": "review"])
         invite = result?.object?.string("inviteUrl").flatMap(URL.init(string:))
@@ -62,6 +67,7 @@ struct PhoneTaskRequestsView: View {
     @State private var revoking: String?
     @State private var removingLink: String?
     @State private var deletingSent: String?
+    @State private var removingCftLink: String?
     @State private var acceptingInvitation = false
 
     var body: some View {
@@ -72,6 +78,7 @@ struct PhoneTaskRequestsView: View {
             targets
             sent
             linkedAccounts
+            cftLinks
             if let error = model.scope.error { InlineError(message: error, retry: { Task { await model.refresh() } }) }
         }
         .pageTitle("Task requests")
@@ -83,6 +90,14 @@ struct PhoneTaskRequestsView: View {
         } message: { Text("Waiting requests from this person will be declined.") }
         .confirmationDialog("Unlink this account?", isPresented: Binding(get: { removingLink != nil }, set: { if !$0 { removingLink = nil } }), titleVisibility: .visible) {
             if let id = removingLink { Button("Unlink account", role: .destructive) { Task { _ = await model.scope.perform("taskRequests.removeLink", ["id": id], workspaceParameter: false) }; removingLink = nil } }
+        }
+        .confirmationDialog("cft_link_remove_title", isPresented: Binding(get: { removingCftLink != nil }, set: { if !$0 { removingCftLink = nil } }), titleVisibility: .visible) {
+            if let org = removingCftLink {
+                Button("Unlink account", role: .destructive) {
+                    Task { _ = await model.scope.perform("taskRequests.unlinkCft", ["org": org], workspaceParameter: false) }
+                    removingCftLink = nil
+                }
+            }
         }
         .confirmationDialog("Delete this request?", isPresented: Binding(get: { deletingSent != nil }, set: { if !$0 { deletingSent = nil } }), titleVisibility: .visible) {
             if let id = deletingSent {
@@ -169,7 +184,21 @@ struct PhoneTaskRequestsView: View {
                     }.surfaceRowFrame()
                 }.buttonStyle(SurfaceRowButtonStyle())
             }
-            if model.feed.loaded, model.rows("targets").isEmpty { SettingsRow(Text("task_requests_targets_empty")) }
+            ForEach(model.rows("swarmTargets"), id: \.self) { org in
+                let orgName = org.string("org_name") ?? ""
+                Text("cft_swarm_group_organization \(orgName)").font(.footnote).foregroundStyle(CommaTheme.textTertiary).surfaceRowFrame()
+                ForEach(org.objects("swarms"), id: \.self) { swarm in
+                    NavigationLink {
+                        PhoneSendRequestView(model: model, target: swarm, org: org)
+                    } label: {
+                        description(swarm.string("name") ?? "", detail: String(localized: "cft_swarm_org_pays"))
+                            .surfaceRowFrame()
+                    }.buttonStyle(SurfaceRowButtonStyle())
+                }
+            }
+            if model.feed.loaded, model.rows("targets").isEmpty, model.rows("swarmTargets").isEmpty {
+                SettingsRow(Text("task_requests_targets_empty"))
+            }
         }
     }
 
@@ -190,7 +219,39 @@ struct PhoneTaskRequestsView: View {
                     }
                 }.surfaceRowFrame()
             }
-            if model.feed.loaded, model.rows("sent").isEmpty { SettingsRow(Text("task_requests_sent_empty")) }
+            let swarmRequests = model.feed.value.object?.object("swarmSent")?.objects("data") ?? []
+            ForEach(swarmRequests, id: \.self) { request in
+                NavigationLink {
+                    PhoneSwarmRequestDetail(model: model, initial: request)
+                } label: {
+                    description(request.string("title") ?? "", detail: phoneSwarmSummary(request))
+                        .surfaceRowFrame()
+                }.buttonStyle(SurfaceRowButtonStyle())
+            }
+            if model.feed.loaded, model.rows("sent").isEmpty, swarmRequests.isEmpty {
+                SettingsRow(Text("task_requests_sent_empty"))
+            }
+        }
+    }
+
+    @ViewBuilder private var cftLinks: some View {
+        if let links = model.feed.value.object?["cftPersonalLinks"] as? [NSDictionary] {
+            SettingsSection(Text("cft_link_organizations")) {
+                ForEach(links, id: \.self) { link in
+                    HStack {
+                        description(link.string("org_name") ?? "", detail: String(localized: "cft_link_linked"))
+                        Spacer()
+                        Button("Unlink", role: .destructive) { removingCftLink = link.string("org_id") }
+                    }.surfaceRowFrame()
+                }
+                if links.isEmpty { SettingsRow(Text("cft_link_empty")) }
+                if let host = MiniAppSharedLink.webHost(apiOrigin: model.scope.store.configuration.baseURL),
+                   let url = URL(string: "https://" + host + "/#/settings?category=task-requests") {
+                    Link(destination: url) {
+                        SettingsRow(Text("cft_link_browser"), role: .action) { SettingsChevron() }
+                    }.buttonStyle(SurfaceRowButtonStyle())
+                }
+            }
         }
     }
 
@@ -334,6 +395,7 @@ struct PhoneRequestDetail: View {
     @State private var content = ""
     @State private var reason = ""
     @State private var declining = false
+    @State private var editedCftReply: String?
     @State private var deleting = false
     @Environment(\.dismiss) private var dismiss
     private var id: String { request.string("id") ?? "" }
@@ -408,6 +470,78 @@ struct PhoneRequestDetail: View {
         .disabled(model.scope.busy || !model.scope.current)
     }
 
+    @ViewBuilder private var cftReview: some View {
+        if let source = current.object("cft") {
+            VStack(alignment: .leading, spacing: GroupedSurface.groupSpacing) {
+                Text("cft_review_source").font(.footnote).foregroundStyle(CommaTheme.textTertiary)
+                Text([source.string("org_name"), source.string("swarm_name")].compactMap { $0 }.joined(separator: " / "))
+                    .font(.subheadline.weight(.medium))
+                if let destination = source.object("destination"),
+                   let provider = destination.string("provider"),
+                   let chat = destination.string("chat_id"), let thread = destination.string("thread_id") {
+                    Text("cft_review_destination_ids \(provider) \(chat) \(thread)").font(.footnote)
+                        .foregroundStyle(CommaTheme.textTertiary)
+                }
+                if let reply = source.object("reply"), let status = reply.string("status") {
+                    cftReplyBody(reply, status: status)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private func cftReplyBody(_ reply: NSDictionary, status: String) -> some View {
+        let pending = status == "pending_review"
+        let frozen = reply.text("published_content")
+        let draft = editedCftReply ?? reply.text("draft") ?? ""
+        let editable = pending && frozen == nil
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let statusKeys = [
+            "pending_review": "cft_review_visibility",
+            "publishing": "cft_review_publishing",
+            "published": "cft_review_published",
+            "published_confirmed": "cft_review_published",
+            "suppressed": "cft_review_suppressed",
+            "publish_uncertain": "cft_review_uncertain",
+        ]
+        Text("cft_review_draft").font(.subheadline.weight(.medium))
+        if let statusKey = statusKeys[status] {
+            Text(LocalizedStringKey(statusKey)).font(.footnote).foregroundStyle(CommaTheme.textTertiary)
+        }
+        if let seconds = reply.double("published_at") {
+            Text(Date(timeIntervalSince1970: seconds).formatted(date: .abbreviated, time: .shortened)).font(.footnote)
+        }
+        if editable {
+            TextEditor(text: Binding(get: { draft }, set: { editedCftReply = $0 }))
+                .frame(minHeight: GroupedSurface.rowHeight * 3)
+                .accessibilityLabel(Text("cft_review_draft"))
+            if trimmed.count > 4_000 { Text("cft_review_limit").font(.footnote) }
+        } else if let text = frozen ?? reply.text("draft") {
+            Text(verbatim: text).font(.subheadline)
+        }
+        if pending {
+            Button("cft_review_publish") { sendCftReply("publish", content: editable ? draft : nil) }
+                .disabled(editable && (trimmed.isEmpty || trimmed.count > 4_000))
+            Button("cft_review_keep") { sendCftReply("suppress") }
+        } else if status == "publishing" {
+            Button("cft_review_retry") { sendCftReply("publish") }
+        } else if status == "publish_uncertain" {
+            Button("cft_review_confirm") { sendCftReply("confirm") }
+        }
+    }
+
+    private func sendCftReply(_ action: String, content: String? = nil) {
+        Task {
+            var params = ["request": id, "action": action]
+            if let content { params["content"] = content }
+            _ = await model.scope.perform("taskRequests.cftReply", params, handled: { error in
+                guard error.code == "cft_reply_in_flight" else { return false }
+                model.scope.error = String(localized: "cft_review_inflight")
+                return true
+            })
+        }
+    }
+
     private var statusBucket: TaskBucket? {
         let status = current.string("status")
         let taskStatus = incoming ? nil : current.string("task_status")
@@ -476,6 +610,8 @@ struct PhoneRequestDetail: View {
         let canAccept = !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                cftReview
+
                 if !senderName.isEmpty || !timestamp.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         if !senderName.isEmpty {
@@ -616,6 +752,8 @@ struct PhoneRequestDetail: View {
         let reply = (current.string("reply") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                cftReview.padding(.bottom, current.object("cft") == nil ? 0 : GroupedSurface.groupSpacing)
+
                 if !counterparty.isEmpty || !timestamp.isEmpty {
                     VStack(spacing: 6) {
                         if !counterparty.isEmpty {
@@ -772,9 +910,60 @@ struct PhoneRequestDetail: View {
     }
 }
 
+private func phoneSwarmStatus(_ status: String?) -> String {
+    switch status {
+    case "queued": String(localized: "cft_swarm_queued")
+    case "running": String(localized: "cft_swarm_running")
+    case "completed": String(localized: "cft_swarm_completed")
+    case "failed": String(localized: "cft_swarm_failed")
+    case "cancelled": String(localized: "cft_swarm_cancelled")
+    case "dispatch_uncertain": String(localized: "cft_swarm_uncertain")
+    default: String(localized: "task_requests_status_pending")
+    }
+}
+
+private func phoneSwarmSummary(_ request: NSDictionary) -> String {
+    let target = request.object("recipient")
+    return [target?.string("org_name"), target?.string("swarm_name"), phoneSwarmStatus(request.string("status"))]
+        .compactMap { $0 }.joined(separator: " / ")
+}
+
+private struct PhoneSwarmRequestDetail: View {
+    let model: PhoneTaskRequestsModel
+    let initial: NSDictionary
+    @State private var fresh: CoreJSON?
+    private var request: NSDictionary { fresh?.object ?? initial }
+    var body: some View {
+        SettingsPage {
+            SettingsSection(Text(verbatim: phoneSwarmSummary(request))) {
+                Text(verbatim: request.text("content") ?? "").surfaceRowFrame()
+                if request.string("status") == "dispatch_uncertain" {
+                    Text("cft_swarm_uncertain_detail").surfaceRowFrame()
+                }
+                if let raw = request.object("recipient")?.string("dashboard_url"),
+                   let url = URL(string: raw), url.scheme == "https" {
+                    Link("cft_swarm_open", destination: url).surfaceRowFrame()
+                }
+            }
+            if let report = request.text("report_content") {
+                SettingsSection(Text("cft_swarm_report")) {
+                    Text(verbatim: report).surfaceRowFrame()
+                }
+            }
+        }
+        .pageTitle(verbatim: request.string("title") ?? "")
+        .task {
+            if let id = initial.string("id") {
+                fresh = try? await model.scope.call("taskRequests.swarmDetail", ["request": id])
+            }
+        }
+    }
+}
+
 struct PhoneSendRequestView: View {
     let model: PhoneTaskRequestsModel
     let target: NSDictionary
+    var org: NSDictionary? = nil
     @State private var title = ""
     @State private var content = ""
     @State private var key = UUID().uuidString
@@ -782,16 +971,26 @@ struct PhoneSendRequestView: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         SettingsPage {
-            SettingsSection(Text(verbatim: target.object("workspace")?.string("name") ?? String(localized: "Workspace"))) {
+            SettingsSection(Text(verbatim: org != nil ? [org?.string("org_name"), target.string("name")].compactMap { $0 }.joined(separator: " / ") : target.object("workspace")?.string("name") ?? String(localized: "Workspace"))) {
                 TextField("Title", text: $title).surfaceRowFrame()
                 TextEditor(text: $content).frame(minHeight: GroupedSurface.rowHeight * 4).surfaceRowFrame().accessibilityLabel("Request content")
-                Text("\(target.int("sent_today") ?? 0) of \(target.int("daily_limit") ?? 0) sent today").font(.footnote).foregroundStyle(CommaTheme.textTertiary).surfaceRowFrame()
+                if org != nil { Text("cft_swarm_org_pays").font(.footnote).surfaceRowFrame() }
+                else { Text("\(target.int("sent_today") ?? 0) of \(target.int("daily_limit") ?? 0) sent today").font(.footnote).foregroundStyle(CommaTheme.textTertiary).surfaceRowFrame() }
                 Button("Send request") {
                     Task {
-                        guard let grant = target.string("grant_id") else { return }
-                        if await model.scope.perform("taskRequests.send", ["grant": grant, "title": title, "content": content, "key": key]) != nil { sent = true; dismiss() }
+                        var fields = ["title": title, "content": content, "key": key]
+                        let action: String
+                        if let orgID = org?.string("org_id"), let swarmID = target.string("swarm_id") {
+                            action = "taskRequests.sendSwarm"
+                            fields["org"] = orgID
+                            fields["swarm"] = swarmID
+                        } else if let grant = target.string("grant_id") {
+                            action = "taskRequests.send"
+                            fields["grant"] = grant
+                        } else { return }
+                        if await model.scope.perform(action, fields) != nil { sent = true; dismiss() }
                     }
-                }.surfaceRowFrame().disabled(sent || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || full)
+                }.surfaceRowFrame().disabled(sent || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (org == nil ? full : title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             }
             if let error = model.scope.error { InlineError(message: error, dismiss: { model.scope.error = nil }) }
         }.pageTitle("Send a request").disabled(model.scope.busy || !model.scope.current)

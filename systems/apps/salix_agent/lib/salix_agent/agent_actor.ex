@@ -84,14 +84,46 @@ defmodule SalixAgent.AgentActor do
   @doc false
   def participant_realtime_snapshot_local(agent_id, session_id, _opts \\ [])
       when is_binary(agent_id) and is_binary(session_id) do
-    with {:ok, canonical} <- SalixAgent.Runtime.get_session_activity(agent_id, session_id) do
-      {:ok,
-       %{
-         "canonical" => canonical,
-         "activity" => SalixAgent.ActivitySurface.get_session(agent_id, session_id),
-         "draft" => SalixAgent.DraftSurface.get(agent_id, session_id)
-       }}
+    activity = SalixAgent.ActivitySurface.get_session(agent_id, session_id)
+    draft = SalixAgent.DraftSurface.get(agent_id, session_id)
+
+    with {:ok, canonical} <- realtime_canonical(agent_id, session_id, activity) do
+      {:ok, %{"canonical" => canonical, "activity" => activity, "draft" => draft}}
     end
+  end
+
+  # An external runtime's turn (`ActivityEvent.external/3`) runs no round of
+  # the Session's owner, which keeps the Session idle meanwhile. A resident
+  # owner still answers. For a Session that is not resident, this read does
+  # not load it from storage on each of the turn's activity and draft updates:
+  # its canonical activity is the idle one. That holds for a Session without a
+  # stored row yet too (a new Worker Session), so the turn's activity and any
+  # draft already on the surface are not lost to `:not_found`. Any other
+  # activity reads the Session as before.
+  defp realtime_canonical(agent_id, session_id, %{"runtime_kind" => "external"}) do
+    if SalixStore.Ids.valid_session_id?(session_id) do
+      case SalixAgent.InternalSessionActor.activity_snapshot(agent_id, session_id) do
+        :not_resident -> {:ok, external_turn_canonical(session_id)}
+        result -> result
+      end
+    else
+      {:error, {:bad_request, "invalid session_id"}}
+    end
+  end
+
+  defp realtime_canonical(agent_id, session_id, _activity),
+    do: SalixAgent.Runtime.get_session_activity(agent_id, session_id)
+
+  # `SalixAgent.SessionActivity.project/1` of an idle Session: `stopped`, its
+  # update time unknown (0).
+  defp external_turn_canonical(session_id) do
+    %{
+      "session_id" => session_id,
+      "state" => "stopped",
+      "status" => "",
+      "updated_at" => 0,
+      "_active_source_message_ids" => []
+    }
   end
 
   # Private history overlay; distinct from Participant public status/draft.
@@ -130,6 +162,51 @@ defmodule SalixAgent.AgentActor do
     end)
   end
 
+  @doc """
+  `execute_session_tool/5` with the person the tool acts for bound apart:
+  `opts` must name `requester_source_message_ids` (the CMFT MCP gateway's
+  signed sources; none means no person), while `source_message_ids` still
+  place replies. It is its own owner RPC: an owner node of an older release,
+  which lacks it, answers `{:error, :session_owner_outdated}`. The call never
+  falls back to `execute_session_tool/5`, which would take the person from
+  `source_message_ids`.
+  """
+  @spec execute_bound_session_tool(String.t(), String.t(), String.t(), map(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(tool_name) and
+             is_map(attrs) and is_list(opts) do
+    case Keyword.fetch(opts, :requester_source_message_ids) do
+      {:ok, ids} when is_list(ids) ->
+        route_to_owner(
+          agent_id,
+          :execute_bound_session_tool_local,
+          [agent_id, session_id, tool_name, attrs, opts],
+          &call_bound_owner/4
+        )
+
+      _ ->
+        {:error, :requester_sources_required}
+    end
+  end
+
+  @doc false
+  def execute_bound_session_tool_local(agent_id, session_id, tool_name, attrs, opts) do
+    run_command(agent_id, opts, fn _agent ->
+      SessionCommand.execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
+    end)
+  end
+
+  @doc false
+  # The remote leg of a versioned owner RPC: an owner without `fun` (an older
+  # release during a rolling update) is outdated; nothing else is tried.
+  def call_bound_owner(owner_node, fun, args, timeout) do
+    :erpc.call(owner_node, __MODULE__, fun, args, timeout)
+  catch
+    :error, {:exception, :undef, [{__MODULE__, ^fun, _args, _loc} | _]} ->
+      {:error, :session_owner_outdated}
+  end
+
   @doc "Archives an external runtime's turn usage report (`SessionCommand`)."
   def record_external_usage(agent_id, session_id, usage)
       when is_binary(agent_id) and is_map(usage),
@@ -165,6 +242,26 @@ defmodule SalixAgent.AgentActor do
       when is_binary(agent_id) and is_binary(session_id) and is_binary(path) and
              is_binary(content),
       do: SessionCommand.external_file_write(agent_id, session_id, path, content, opts)
+
+  @doc "An external runtime's gateway-run tool call, archived (`SessionCommand`)."
+  def external_tool_call(agent_id, session_id, name, args, fun)
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(name) and is_map(args) and
+             is_function(fun, 0),
+      do: SessionCommand.external_tool_call(agent_id, session_id, name, args, fun)
+
+  @doc """
+  The Session's round context and the current-turn trusted origins of
+  `source_ids`, read on the agent owner from the Session owner's resident
+  revision (`SalixAgent.InternalSessionFleet.session_context/4`).
+  """
+  def session_context(agent_id, session_id, source_ids, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_list(source_ids) do
+    route_to_owner(agent_id, :session_context_local, [agent_id, session_id, source_ids, opts])
+  end
+
+  @doc false
+  def session_context_local(agent_id, session_id, source_ids, opts \\ []),
+    do: SalixAgent.InternalSessionFleet.session_context(agent_id, session_id, source_ids, opts)
 
   @doc "An external runtime's live Session state, applied on the agent owner."
   def external_activity(agent_id, session_id, status, preview, opts \\ [])
@@ -681,7 +778,7 @@ defmodule SalixAgent.AgentActor do
   defp require_role(%{"role" => role}, role), do: :ok
   defp require_role(agent, _role), do: {:error, {:unsupported_agent_role, agent["role"]}}
 
-  defp route_to_owner(agent_id, local_fun, args) do
+  defp route_to_owner(agent_id, local_fun, args, remote \\ &erpc_owner/4) do
     opts = List.last(args)
     timeout = if is_list(opts), do: Keyword.get(opts, :timeout, :infinity), else: :infinity
 
@@ -693,10 +790,13 @@ defmodule SalixAgent.AgentActor do
       if owner_node == SystemsRuntime.Proc.node() do
         apply(__MODULE__, local_fun, args)
       else
-        :erpc.call(owner_node, __MODULE__, local_fun, args, timeout)
+        remote.(owner_node, local_fun, args, timeout)
       end
     end
   end
+
+  defp erpc_owner(owner_node, fun, args, timeout),
+    do: :erpc.call(owner_node, __MODULE__, fun, args, timeout)
 
   # :create defaults to false: every pre-A2 route_to_owner caller reaches an
   # agent whose Server already exists. The RPC delivery ingress passes

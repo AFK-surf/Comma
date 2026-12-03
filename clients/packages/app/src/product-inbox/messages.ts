@@ -7,9 +7,11 @@ export function productInboxUnavailableResult(
   return { errorCode, items: [], source: "unavailable" };
 }
 
+/** What the person reads for a failed read of the list. `status` is the HTTP status the server refused it with. */
 export function productInboxErrorMessage(
   errorCode: ProductInboxListResult["errorCode"] | string,
-  locale: CommaLocale = baseLocale
+  locale: CommaLocale = baseLocale,
+  status?: number
 ): string {
   switch (errorCode) {
     case "network_unavailable":
@@ -21,6 +23,8 @@ export function productInboxErrorMessage(
     case "utility_unavailable":
       return messages.product_inbox_utility_unavailable({}, { locale });
     default:
-      return messages.product_inbox_unavailable({}, { locale });
+      return status === undefined
+        ? messages.product_inbox_unavailable({}, { locale })
+        : messages.product_inbox_unavailable_status({ status }, { locale });
   }
 }

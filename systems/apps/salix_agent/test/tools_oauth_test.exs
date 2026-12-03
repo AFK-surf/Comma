@@ -419,6 +419,74 @@ defmodule SalixAgent.Tools.OAuthTest do
     end
   end
 
+  # A Group under strict Swarm governance whose one lead is Ann
+  # (`SalixAgent.SwarmGovernance`).
+  defmodule GovernedGroup do
+    @moduledoc false
+    @behaviour SalixAgent.GroupContext
+
+    @impl true
+    def list(_tenant_id), do: []
+
+    @impl true
+    def get(_group_id, _tenant_id),
+      do: SystemsRuntime.get_env(:salix_agent, :governed_group_test, {:error, :not_found})
+  end
+
+  test "under strict Swarm governance only the lead starts an authorization", %{ctx: ctx} do
+    put_stub(configured_stub())
+    prev = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+    SystemsRuntime.put_env(:salix_agent, :group_context_mod, GovernedGroup)
+
+    on_exit(fn ->
+      SystemsRuntime.delete_env(:salix_agent, :governed_group_test)
+
+      if prev,
+        do: SystemsRuntime.put_env(:salix_agent, :group_context_mod, prev),
+        else: SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
+    end)
+
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :governed_group_test,
+      {:ok,
+       %{
+         "strict_governance" => true,
+         "lead_principals" => [SalixAgent.OAuthCredentials.acting_for(%{trusted_origin: @ann})]
+       }}
+    )
+
+    args = %{"provider" => "github", "alias" => "work", "reason" => "r"}
+
+    for {args, origin} <- [{args, @bob}, {Map.put(args, "shared", true), @bob}] do
+      assert_raise RuntimeError, ~r/only its lead may connect an account/, fn ->
+        OAuthTools.request_oauth_authorization(args, Map.put(ctx, :trusted_origin, origin))
+      end
+    end
+
+    assert_raise RuntimeError, ~r/only its lead/, fn ->
+      OAuthTools.request_oauth_authorization(Map.put(args, "shared", true), ctx)
+    end
+
+    assert {_content, _events} =
+             OAuthTools.request_oauth_authorization(args, Map.put(ctx, :trusted_origin, @ann))
+
+    # A Group that cannot be read refuses; one without governance is as before.
+    SystemsRuntime.put_env(:salix_agent, :governed_group_test, {:error, :timeout})
+
+    assert_raise RuntimeError, ~r/could not be read/, fn ->
+      OAuthTools.request_oauth_authorization(args, Map.put(ctx, :trusted_origin, @ann))
+    end
+
+    SystemsRuntime.put_env(:salix_agent, :governed_group_test, {:ok, %{}})
+
+    assert {_content, _events} =
+             OAuthTools.request_oauth_authorization(
+               Map.put(args, "alias", "bob"),
+               Map.put(ctx, :trusted_origin, @bob)
+             )
+  end
+
   test "a secret needs no app and opens Salix's own form", %{ctx: ctx} do
     SystemsRuntime.put_env(:salix_agent, :oauth_adapters_fn, fn "secret" ->
       {:ok, SalixStore.OAuth.Adapters.Secret}

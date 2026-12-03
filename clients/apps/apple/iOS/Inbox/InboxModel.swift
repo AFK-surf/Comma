@@ -71,10 +71,15 @@ final class InboxModel {
     /// Snapshot of waiting invitations, incoming/sent Task Requests and joined People for projection.
     var peopleData: InboxPeopleData {
         guard let people else { return .empty }
-        let incoming: [InboxIncomingRequest] = people.requests.rows("incoming").compactMap { raw in
+        let reviewable = people.requests.rows("incoming") + people.requests.rows("received").filter {
+            guard $0.string("status") != "pending",
+                  let status = $0.object("cft")?.object("reply")?.string("status") else { return false }
+            return status == "pending_review" || status == "publishing" || status == "publish_uncertain"
+        }
+        let incoming: [InboxIncomingRequest] = reviewable.compactMap { raw in
             guard let id = raw.string("id"), !id.isEmpty else { return nil }
             let sender = raw.object("sender")
-            let senderName = sender?.string("name") ?? sender?.string("email") ?? ""
+            let senderName = raw.object("cft")?.string("org_name") ?? sender?.string("name") ?? sender?.string("email") ?? ""
             let title = raw.text("title")?.trimmingCharacters(in: .whitespacesAndNewlines)
             return InboxIncomingRequest(
                 id: id,

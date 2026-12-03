@@ -227,6 +227,7 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
 
     case Orgs.update_org(org, attrs, audit_opts(user)) do
       {:ok, org} ->
+        BridgeForTeams.TeamWorkspaceProjection.settle_org(org.id)
         {:ok, general(org, user, mint_quote: false)}
 
       {:error, %Ecto.Changeset{} = changeset} ->
@@ -460,6 +461,7 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
 
       case Orgs.update_org(org, attrs, audit_opts(user)) do
         {:ok, org} ->
+          BridgeForTeams.TeamWorkspaceProjection.settle_org(org.id)
           {:ok, models(org, catalog_result, platform_router)}
 
         {:error, %Ecto.Changeset{} = changeset} ->

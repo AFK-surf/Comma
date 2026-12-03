@@ -5,8 +5,11 @@
 // once the server reports it, or a later version of the task.
 //
 // Bounds: one read per workspace in flight (the scheduler's key), each request given up after 5 s; one event stream per
-// shown workspace, reconnected after 1, 2, 4… up to 15 s; a failed read is tried again after 1, 2, 4… up to 15 s, except
-// one its stream asked for, which starts the stream again. No polling of a list that reads.
+// shown workspace, reconnected after 1, 2, 4… up to 15 s, starting again at 1 s only after a stream stayed up 30 s; a
+// failed read is tried again after 1, 2, 4… up to 15 s, except one its stream asked for, which starts the stream again.
+// No polling of a list that reads. A workspace still being set
+// up (a new team workspace answers 202 `workspace_provisioning`) is read again after the server's `retry_after_seconds`,
+// clamped to 1–10 s, while a UI shows it: one read per shown workspace at a time, and the list stays loading meanwhile.
 //
 // A list asked with `hosted` takes in the Tasks the workspace's stations host (station-tasks.ts keeps them, while such
 // a list is shown), each among the others by its last change: one list, whichever kept a Task.
@@ -19,6 +22,7 @@ import {
   type Value,
 } from "@comma/core-kernel";
 import { Effect, Option, Result } from "effect";
+import { z } from "zod";
 import type { Account } from "./account.ts";
 import { route } from "./api.ts";
 import {
@@ -36,11 +40,23 @@ import type {
 } from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
 import { readEvents } from "./sse.ts";
+import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 import { WORKSPACES_DOC, type Workspaces } from "./workspaces.ts";
 
 const LIMIT = 50;
 const TIMEOUT_MS = 5_000;
 const RETRY_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
+/** A stream that stayed up this long reconnects after the first wait again; one that ended sooner waits longer. */
+const STREAM_STEADY_MS = 30_000;
+/** What a workspace still being set up answers instead of its list. */
+const provisioningSchema = z
+  .object({
+    error: z.literal("workspace_provisioning"),
+    retry_after_seconds: z.number().optional(),
+  })
+  .strip();
+const PROVISIONING = "workspace_provisioning";
+const PROVISIONING_WAIT_S = { min: 1, max: 10 };
 
 /** One page of a list as read. */
 type Page = { items: ProductInboxItem[]; hasMore?: boolean; nextCursor?: string };
@@ -62,6 +78,10 @@ type State = {
   live: boolean;
   /** Why the last read failed. */
   error?: NonNullable<ProductInboxListResult["errorCode"]>;
+  /** The HTTP status the server refused the last read with, if it answered. */
+  errorStatus?: number;
+  /** The workspace is still being set up: its list is read again after a wait, and shows as loading meanwhile. */
+  provisioning?: boolean;
   /** The group whose event stream is open. */
   streaming?: string;
   retry: number;
@@ -138,6 +158,9 @@ export function taskItem(
     ...(conversation.created_at === undefined
       ? {}
       : { createdAt: epochMs(conversation.created_at) }),
+    ...(conversation.latest_agent_text
+      ? { latestAgentText: conversation.latest_agent_text }
+      : {}),
     source: "salix.conversation",
     status: conversation.status,
     title: conversation.title,
@@ -185,6 +208,22 @@ function errorCode(error: CoreError): NonNullable<ProductInboxListResult["errorC
   if (error.code === "bad_response") return "protocol_mismatch";
   if (error.code === "storage") return "utility_unavailable";
   return "unknown";
+}
+
+/** How long to wait before reading a workspace still being set up again: the server's `retry_after_seconds`, clamped. */
+function provisioningWaitMs(detail: unknown): number {
+  const seconds = Number(
+    (detail as { retry_after_seconds?: unknown } | undefined)?.retry_after_seconds ??
+      PROVISIONING_WAIT_S.min
+  );
+  const clamped = Math.min(
+    Math.max(
+      Number.isFinite(seconds) ? seconds : PROVISIONING_WAIT_S.min,
+      PROVISIONING_WAIT_S.min
+    ),
+    PROVISIONING_WAIT_S.max
+  );
+  return clamped * 1_000;
 }
 
 /**
@@ -257,6 +296,8 @@ export class Tasks {
   onStationTasksChanged: ((workspace: string) => void) | undefined;
   /** Told when a workspace's task stream says a request to it came or was withdrawn. */
   onTaskRequestsChanged: ((workspace: string) => void) | undefined;
+  /** Told when a team workspace's task stream says its org's members changed (one joined or left). */
+  onTeamColleaguesChanged: ((workspace: string) => void) | undefined;
   /** Told when the focused workspace changed (`tasks.focus`). */
   onFocusChanged: (() => void) | undefined;
   /** Told when a workspace's task list refreshed from the server. */
@@ -597,11 +638,18 @@ export class Tasks {
         return;
       }
       const path = `${route`/v1/comma/groups/${workspace.group_id}/conversations`}?archive=include&limit=${LIMIT}`;
-      const page = yield* this.#get(
+      const answer = yield* this.#get(
         account,
         path,
-        taskPageSchema(taskConversationSchema)
+        z.union([provisioningSchema, taskPageSchema(taskConversationSchema)])
       );
+      if ("error" in answer)
+        return yield* Effect.fail(
+          new CoreError(PROVISIONING, "the workspace is being set up", 202, {
+            retry_after_seconds: answer.retry_after_seconds,
+          })
+        );
+      const page = answer;
       let data = page.data;
       if (conversations.length > 0) {
         const exact = yield* this.#get(
@@ -636,6 +684,8 @@ export class Tasks {
       const state = this.#state(workspace.id);
       state.live = true;
       delete state.error;
+      delete state.errorStatus;
+      delete state.provisioning;
       state.retry = 0;
       this.#invalidate();
       const archivedIds = new Set<string>();
@@ -653,7 +703,21 @@ export class Tasks {
         Effect.sync(() => {
           if (account.closed) return;
           const state = this.#state(wanted);
+          if (error.code === PROVISIONING) {
+            // Not ready yet: the list stays loading and is read again after the server's wait.
+            delete state.error;
+            delete state.errorStatus;
+            state.provisioning = true;
+            this.#invalidate();
+            this.#later(wanted, provisioningWaitMs(error.detail));
+            return;
+          }
+          delete state.provisioning;
           state.error = errorCode(error);
+          // Only a refusal carries its status: a 2xx the core could not read is a protocol mismatch.
+          if (error.status !== undefined && error.status >= 400)
+            state.errorStatus = error.status;
+          else delete state.errorStatus;
           this.#invalidate();
           if (!streamed) {
             const delay = RETRY_MS[Math.min(state.retry, RETRY_MS.length - 1)]!;
@@ -786,17 +850,36 @@ export class Tasks {
     if (!this.#shown(account, workspace.id)) return;
     state.streaming = workspace.group_id;
     const ctx = this.#ctx;
-    // `with=`: the stream also says when the group's stations changed their Tasks (station-tasks.ts), and to the
-    // workspace's owner when a request to it came or was withdrawn (task-requests.ts).
-    const path = `${route`/v1/comma/groups/${workspace.group_id}/conversations/events`}?with=station_tasks,task_requests`;
+    // `with=`: the stream also says when the group's stations changed their Tasks (station-tasks.ts), to the
+    // workspace's owner when a request to it came or was withdrawn (task-requests.ts), and in a team workspace when its
+    // org profile or members changed (team-workspaces.ts).
+    const resolved = this.#workspaces.resolveForAccount(account, workspace.id, {
+      strict: true,
+    });
+    const capabilities = getWorkspaceCapabilities(resolved);
+    const swarm = capabilities.has("cftSwarmRequests");
+    const team = capabilities.has("orgSettings");
+    const path = `${route`/v1/comma/groups/${workspace.group_id}/conversations/events`}?with=station_tasks,task_requests${swarm ? ",swarm_task_requests" : ""}${team ? ",team_colleagues,team_org" : ""}`;
     let lastVersion: string | undefined;
     let backoff = 0;
+    /** When the stream open now opened: one that stayed up `STREAM_STEADY_MS` starts the wait over. */
+    let openedAt: number | undefined;
     const once = Effect.scoped(
       Effect.gen({ self: this }, function* () {
         const body = yield* ctx.api.stream(account, path);
-        backoff = 0;
+        openedAt = ctx.now();
         yield* readEvents(body, (value) =>
           Effect.gen({ self: this }, function* () {
+            if (
+              swarm &&
+              typeof value === "object" &&
+              value !== null &&
+              "type" in value &&
+              value.type === "swarm_task_requests_invalidated"
+            ) {
+              this.onTaskRequestsChanged?.(workspace.id);
+              return;
+            }
             const event = taskListEventSchema.safeParse(value);
             if (!event.success)
               return yield* Effect.fail(
@@ -814,10 +897,23 @@ export class Tasks {
               this.onTaskRequestsChanged?.(workspace.id);
               return;
             }
-            // A (re)connected stream starts with a resync: a request hint sent while it was down is lost, so the
-            // requests are read again too.
-            if (event.data.type === "conversation_list_resync_required")
+            if (event.data.type === "team_colleagues_invalidated") {
+              this.onTeamColleaguesChanged?.(workspace.id);
+              return;
+            }
+            if (event.data.type === "team_org_invalidated") {
+              this.#workspaces.orgChanged();
+              return;
+            }
+            // A (re)connected stream starts with a resync: a request, member, or org hint sent while it was down is
+            // lost, so they are read again too.
+            if (event.data.type === "conversation_list_resync_required") {
               this.onTaskRequestsChanged?.(workspace.id);
+              if (team) {
+                this.onTeamColleaguesChanged?.(workspace.id);
+                this.#workspaces.orgChanged();
+              }
+            }
             if (
               event.data.type !== "conversation_list_resync_required" &&
               event.data.version === lastVersion
@@ -841,6 +937,10 @@ export class Tasks {
           if (account.closed) return;
           // An end the server chose waits too: a stream that keeps ending at once must not spin.
           if (Result.isFailure(ended)) lastVersion = undefined;
+          // Each open says resync, which reads the list and the requests again: one that ends at once waits longer.
+          if (openedAt !== undefined && ctx.now() - openedAt >= STREAM_STEADY_MS)
+            backoff = 0;
+          openedAt = undefined;
           yield* Effect.sleep(RETRY_MS[Math.min(backoff, RETRY_MS.length - 1)]!);
           backoff++;
         }
@@ -868,9 +968,18 @@ export class Tasks {
       ...(workspace ? { activeWorkspaceId: workspace } : {}),
       ...(workspaces.length > 0 ? { workspaces } : {}),
     };
+    const failed = state.error
+      ? {
+          errorCode: state.error,
+          ...(state.errorStatus === undefined
+            ? {}
+            : { errorStatus: state.errorStatus }),
+        }
+      : {};
     if (!kept) {
-      if (state.error)
-        return { ...base, errorCode: state.error, items: [], source: "error" };
+      if (state.error) return { ...base, ...failed, items: [], source: "error" };
+      // A workspace still being set up has no list yet: loading, as before its first read.
+      if (state.provisioning) return null;
       if (state.live)
         return {
           ...base,
@@ -885,7 +994,7 @@ export class Tasks {
     const last = kept.pages.at(-1);
     return {
       ...base,
-      ...(state.error ? { errorCode: state.error } : {}),
+      ...failed,
       ...(last?.hasMore === undefined ? {} : { hasMore: last.hasMore }),
       items: among(this.#staged(kept.pages.flatMap((page) => page.items)), hosted).map(
         withStatus

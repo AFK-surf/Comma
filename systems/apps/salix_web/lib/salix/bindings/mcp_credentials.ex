@@ -198,6 +198,9 @@ defmodule Salix.Bindings.MCPCredentials do
          {:ok, conn} <- load_connection(conn_id),
          :ok <- ensure_connection_status(conn),
          :ok <- ensure_connection_scopes(conn, normalized.scopes),
+         # The stored binding's provider decides; a reference that names
+         # another one is refused (`SalixAgent.SwarmGovernance`).
+         :ok <- ensure_governed_lead(tenant_id, group_id, binding, normalized.provider, conn),
          provider <- nonblank(normalized.provider, binding["provider"]),
          {:ok, adapter} <- adapter(provider),
          :ok <- adapter.validate_credential_value(normalized.credential, conn["scopes"] || []),
@@ -268,6 +271,33 @@ defmodule Salix.Bindings.MCPCredentials do
 
       true ->
         :ok
+    end
+  end
+
+  # Under the CFT organization's strict Swarm governance a Feishu or Lark
+  # account of the Group is used only while it is a current lead's, as
+  # `SalixAgent.OAuthCredentials` rules for every other caller
+  # (`SalixAgent.SwarmGovernance.lead_binding?/2`: who owns or connected it).
+  defp ensure_governed_lead(tenant_id, group_id, binding, requested_provider, conn) do
+    case SalixAgent.SwarmGovernance.authorize_credential(
+           fn -> SalixAgent.SwarmGovernance.group(group_id, tenant_id) end,
+           binding,
+           requested_provider,
+           conn
+         ) do
+      :ok ->
+        :ok
+
+      {:error, :provider_mismatch} ->
+        {:error,
+         "OAuth binding #{binding["provider"]}/#{binding["alias"]} is not a #{requested_provider} binding"}
+
+      {:error, :not_lead} ->
+        {:error,
+         "OAuth binding is not the Agent Swarm lead's: in this Agent Swarm only its lead's #{binding["provider"]} account is used"}
+
+      {:error, :group_unavailable} ->
+        {:error, "Cannot read who may use accounts in this Agent Swarm. Retry the request."}
     end
   end
 

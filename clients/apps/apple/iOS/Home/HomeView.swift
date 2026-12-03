@@ -19,6 +19,9 @@ struct HomeView: View {
     @State private var pager = HomeTaskPager()
     /// `pager.emptyHeight`, kept here so the rows follow it; it changes with the screen, not with a scroll.
     @State private var emptyHeight: CGFloat = 0
+    /// The cloud meeting bot of this workspace, followed while Home shows; its session in progress floats over
+    /// the switcher.
+    @State private var meetings: PhonePersonalMeetingsModel?
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.homeTaskColumn) private var wide
     @Environment(\.usesVerticalToolbar) private var verticalBar
@@ -26,6 +29,8 @@ struct HomeView: View {
     private static let top = "home-top"
     /// The mock's 12pt between the status switcher and the tab bar.
     private static let switcherGap: CGFloat = 12
+    /// Between the cloud meeting bar and the status switcher under it.
+    private static let meetingGap: CGFloat = 8
     /// Back to the top after a re-tap: critically damped, so a long list glides home without overshooting.
     private static let scrollHome = Animation.spring(response: 0.4, dampingFraction: 1)
 
@@ -65,6 +70,7 @@ struct HomeView: View {
         .onChange(of: store.workspace?.id) { _, _ in navigation.newTaskOpen = false }
         .onChange(of: store.boundaryToken) { _, _ in navigation.newTaskOpen = false }
         .preTaskSheet($routineSheet, store: store)
+        .modifier(PhoneActiveMeetingFollow(store: store, model: $meetings))
         // A tapped status's rows wait beside the old ones for an update, then slide in.
         .onChange(of: pager.turns) { _, _ in pager.turn() }
         // The list takes the status the strip came to rest on, while nothing moves.
@@ -80,6 +86,10 @@ struct HomeView: View {
         // since the app card ends over it; a raised Task's sheet covers it. It steps aside while the keyboard is up.
         let switcherShown = !keyboardVisible
         let actionsInToolbar = wide || verticalBar
+        let activeMeeting = switcherShown ? meetings?.activeMeeting : nil
+        // The last rows scroll clear of the switcher, and of the meeting bar over it.
+        let footer = switcherShown ? TaskStatusSwitcher.height + Self.switcherGap
+            + (activeMeeting != nil ? PhoneActiveMeetingBar.height + Self.meetingGap : 0) : 0
         return NavigationStack {
             ScrollViewReader { scroller in
                 List {
@@ -113,12 +123,10 @@ struct HomeView: View {
                 .animation(pager.moving ? nil : CommaMotion.stateChange, value: query.filter)
                 .overlay { HomeTaskPages(store: store, query: query, pager: pager, emptyHeight: emptyHeight) }
                 .refreshable { await refresh() }
-                // The last rows scroll clear of the switcher.
-                .contentMargins(.bottom, switcherShown ? TaskStatusSwitcher.height + Self.switcherGap : 0)
+                .contentMargins(.bottom, footer)
                 // The content margin kept for the switcher is not among the scroll view's insets.
                 .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                    geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom
-                        - (switcherShown ? TaskStatusSwitcher.height + Self.switcherGap : 0)
+                    geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom - footer
                 } action: { _, height in
                     pager.visibleHeight = height
                     measureEmpty()
@@ -157,12 +165,19 @@ struct HomeView: View {
         }
         .overlay(alignment: .bottom) {
             if switcherShown {
-                HomeStatusSwitcher(query: query, pager: pager, choose: chooseStatus, scrub: scrub)
-                    .frame(maxWidth: sizeClass == .regular ? 420 : 360)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, Self.switcherGap)
-                    .frame(maxWidth: .infinity)
-                    .ignoresSafeArea(.keyboard)
+                VStack(spacing: Self.meetingGap) {
+                    if let meetings, let activeMeeting {
+                        PhoneActiveMeetingBar(model: meetings, meeting: activeMeeting)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: Self.meetingGap)))
+                    }
+                    HomeStatusSwitcher(query: query, pager: pager, choose: chooseStatus, scrub: scrub)
+                }
+                .animation(reduceMotion || meetings?.firstRead != false ? nil : CommaMotion.settle, value: activeMeeting?.id)
+                .frame(maxWidth: sizeClass == .regular ? 420 : 360)
+                .padding(.horizontal, 16)
+                .padding(.bottom, Self.switcherGap)
+                .frame(maxWidth: .infinity)
+                .ignoresSafeArea(.keyboard)
             }
         }
     }

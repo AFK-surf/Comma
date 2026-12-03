@@ -9,7 +9,7 @@ defmodule SalixStore.ComputeContract do
 
   @node_results ~w(not_set processing ready stopped action_required removed)
   @operation_outcomes ~w(pending succeeded failed unknown)
-  @workload_kinds ~w(shell meeting_runtime service coding_sandbox)
+  @workload_kinds ~w(shell meeting_runtime service coding_sandbox member_coding_sandbox)
   @capabilities ~w(runtime_exec runtime_process service_private service_public_http)
 
   @type node_result :: String.t()

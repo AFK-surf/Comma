@@ -33,6 +33,12 @@ defmodule SalixCluster.Application do
 
     SystemsRuntime.put_env(
       :salix_im,
+      :lark_suite_progress_card_placement,
+      SalixCluster.LarkSuiteProgressCardPlacement
+    )
+
+    SystemsRuntime.put_env(
+      :salix_im,
       :slack_router_status_placement,
       SalixCluster.SlackRouterStatusPlacement
     )

@@ -334,11 +334,14 @@ defmodule SalixAgent.TrajectoryEval.Judge do
   defp present(value) when is_binary(value) and value != "", do: value
   defp present(_value), do: nil
 
+  # The judge is an internal evaluation: `settlement: "record"` keeps it
+  # attributed in metering without spending the customer's pool or credits.
   defp metering_opts(opts, state, session_id) when is_list(opts) do
     opts
     |> Keyword.put(:billing_context, InternalSession.get(state, :billing_context) || %{})
     |> Keyword.put(:entrypoint, "trajectory_eval_judge")
     |> Keyword.put(:actor_type, "system")
+    |> Keyword.put(:settlement, "record")
     |> Keyword.put(:session_id, session_id)
     |> Keyword.put_new(:max_tokens, @max_tokens)
   end
@@ -348,6 +351,7 @@ defmodule SalixAgent.TrajectoryEval.Judge do
     |> Map.put("billing_context", InternalSession.get(state, :billing_context) || %{})
     |> Map.put("entrypoint", "trajectory_eval_judge")
     |> Map.put("actor_type", "system")
+    |> Map.put("settlement", "record")
     |> Map.put("session_id", session_id)
     |> Map.put_new("max_tokens", @max_tokens)
   end

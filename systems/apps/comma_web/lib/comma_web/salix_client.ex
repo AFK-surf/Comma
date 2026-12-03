@@ -1,4 +1,5 @@
 defmodule CommaWeb.SalixClient do
+  require Ecto.Query
   require SystemsRuntime.Proc
 
   @moduledoc false
@@ -843,7 +844,8 @@ defmodule CommaWeb.SalixClient do
   end
 
   # The Group's Cloud VM is retired with its IM connections: no Agent of a
-  # deleted Workspace starts one (`SalixAgent.CloudVM.allowed?/1`).
+  # deleted Workspace starts one (`SalixAgent.CloudVM.allowed?/1`). Its coding
+  # sandboxes are deleted with their disks.
   @impl true
   def retire_workspace_scope(workspace) when is_map(workspace) do
     tenant_id = workspace["salix_tenant_id"]
@@ -853,7 +855,11 @@ defmodule CommaWeb.SalixClient do
            connects_retired(
              SalixIM.ProviderConnects.delete_group_im_connects(tenant_id, group_id)
            ),
-         :ok <- cloud_vm_retired(Salix.Control.Groups.retire_cloud_vm(group_id, tenant_id)) do
+         :ok <- cloud_vm_retired(Salix.Control.Groups.retire_cloud_vm(group_id, tenant_id)),
+         :ok <-
+           SalixWeb.CodingSandboxes.retire_group(tenant_id, group_id,
+             binding_version: workspace["binding_version"]
+           ) do
       SalixAgent.Colab.Account.retire_tenant(tenant_id)
     end
   end
@@ -869,16 +875,54 @@ defmodule CommaWeb.SalixClient do
       # member's key must not keep writing into the retained workspace. The
       # caller holds the lifecycle lock, and the re-check above fences a
       # rebound workspace, so keys minted after reactivation are never touched.
+      # The coding sandboxes stop with the Cloud VM and keep their disks; the
+      # L4ES workspace loses its members, so no terminal opens.
       with :ok <- revoke_group_api_keys(group_id, tenant_id),
            :ok <-
              connects_retired(
                SalixIM.ProviderConnects.delete_group_im_connects(tenant_id, group_id)
              ),
            :ok <- SalixStore.Compute.request_group_stop(group_id) do
-        :ok
+        # The Collaborative Task Groups it hosts run sandboxes of their own.
+        [group_id | hosted_collaboration_groups(workspace)]
+        |> Enum.map(
+          &SalixWeb.CodingSandboxes.suspend_group(tenant_id, &1,
+            binding_version: workspace["binding_version"]
+          )
+        )
+        |> Enum.find(:ok, &(&1 != :ok))
       end
     end
   end
+
+  # A suspended Team Workspace made active again: the L4ES workspaces of its
+  # Group and the Collaborative Task Groups it hosts take writes again, at
+  # the Workspace's current binding version. The caller holds the lifecycle
+  # lock and has checked the reactivation.
+  def resume_workspace_scope(workspace) when is_map(workspace) do
+    tenant_id = workspace["salix_tenant_id"]
+
+    [workspace["default_group_id"] | hosted_collaboration_groups(workspace)]
+    |> Enum.map(
+      &SalixWeb.CodingSandboxes.resume_group(tenant_id, &1,
+        binding_version: workspace["binding_version"]
+      )
+    )
+    |> Enum.find(:ok, &(&1 != :ok))
+  end
+
+  defp hosted_collaboration_groups(%{"id" => ws_id, "default_group_id" => group_id})
+       when is_binary(ws_id) and is_binary(group_id) do
+    Comma.Repo.all(
+      Ecto.Query.from(c in Comma.Data.TaskCollaborator,
+        where: c.workspace_id == ^ws_id and c.group_id != ^group_id,
+        distinct: true,
+        select: c.group_id
+      )
+    )
+  end
+
+  defp hosted_collaboration_groups(_workspace), do: []
 
   defp workspace_reactivated?(%{"id" => ws_id, "binding_version" => job_version})
        when is_binary(ws_id) and is_integer(job_version) do
@@ -906,7 +950,9 @@ defmodule CommaWeb.SalixClient do
   @impl true
   def retire_collaboration_group(%{"salix_tenant_id" => tenant_id, "group_id" => group_id})
       when is_binary(tenant_id) and is_binary(group_id) do
-    with :ok <- archive_collaboration_group_agents(tenant_id, group_id, nil) do
+    # Its sandboxes go before the Group: their L4ES workspace is the Group's.
+    with :ok <- archive_collaboration_group_agents(tenant_id, group_id, nil),
+         :ok <- SalixWeb.CodingSandboxes.retire_group(tenant_id, group_id) do
       case Salix.Control.Groups.delete(group_id) do
         :ok -> :ok
         {:error, :not_found} -> :ok
@@ -1034,6 +1080,66 @@ defmodule CommaWeb.SalixClient do
   def update_meeting_task(workspace, user_id, occurrence_id, attrs),
     do: CommaWeb.MeetingTaskInput.update(workspace, user_id, occurrence_id, attrs)
 
+  @impl true
+  def join_personal_meeting(workspace, user, params) when is_map(workspace) and is_map(params) do
+    observe_salix(:salix_boundary, fn ->
+      source = %{
+        "tenant_id" => workspace["salix_tenant_id"],
+        "group_id" => workspace["default_group_id"],
+        "user_id" => user["id"],
+        "agent_id" => workspace["router_agent_id"],
+        "conversation_id" => params["conversation_id"] || "",
+        "language" => params["language"] || "en"
+      }
+
+      SalixMeet.CommaProvider.join_personal(source, params)
+    end)
+  end
+
+  @impl true
+  def leave_personal_meeting(workspace, meeting_id)
+      when is_map(workspace) and is_binary(meeting_id) do
+    observe_salix(:salix_boundary, fn ->
+      SalixMeet.Runtime.leave(workspace["default_group_id"], meeting_id)
+    end)
+  end
+
+  @impl true
+  def list_personal_meetings(workspace, opts) when is_map(workspace) and is_list(opts) do
+    observe_salix(:salix_boundary, fn ->
+      group_id = workspace["default_group_id"]
+      limit = Keyword.get(opts, :limit, 25)
+      status_filter = Keyword.get(opts, :status, "all")
+      terminal = SalixMeet.RuntimeEvents.terminal_statuses()
+
+      case SalixMeet.list_recent_group_meetings(group_id,
+             limit: min(limit, 25),
+             deadline_ms: 1_500
+           ) do
+        {:ok, %{"meetings" => meetings}} ->
+          filtered =
+            meetings
+            |> Enum.filter(&(&1["provider"] == "comma"))
+            |> Enum.filter(fn m ->
+              case status_filter do
+                "active" -> SalixMeet.RuntimeEvents.in_call?(m)
+                "past" -> m["status"] in terminal
+                _ -> true
+              end
+            end)
+            |> Enum.take(limit)
+
+          {:ok, %{"meetings" => filtered}}
+
+        {:error, :meeting_source_unsealed} ->
+          {:ok, %{"meetings" => []}}
+
+        {:error, _} = error ->
+          error
+      end
+    end)
+  end
+
   # A Task Request the owner accepted (`Comma.TaskRequests`) becomes a Task like
   # one the owner asked for: the Router delegates it, the Group's Task agent
   # runs it, and the first Message is the owner's. Its origin is the request,
@@ -1094,20 +1200,18 @@ defmodule CommaWeb.SalixClient do
       with {:ok, workspace} <- resolve_workspace_scope(workspace),
            {:ok, upload_source_agent_id} <-
              prepare_collaboration_upload_source(workspace, attrs),
+           terms = collaboration_terms(workspace),
            tenant_id = workspace["salix_tenant_id"],
            collab_group_id = collaboration_group_id(tenant_id, attrs["client_request_id"]),
-           billing_owner = %{
-             "surface" => "comma",
-             "vm_profile_key" => "cf-standard-1",
-             "product_owner_type" => "workspace",
-             "product_owner_id" => workspace["id"],
-             "billing_account_id" => workspace["billing_account_id"],
-             "salix_tenant_id" => tenant_id,
-             "salix_group_id" => collab_group_id,
-             "home_group_id" => workspace["default_group_id"],
-             "router_agent_id" => nil,
-             "charge_policy" => "platform_paid"
-           },
+           billing_owner =
+             Map.merge(terms.payer, %{
+               "salix_tenant_id" => tenant_id,
+               "salix_group_id" => collab_group_id,
+               "home_group_id" => workspace["default_group_id"],
+               "router_agent_id" => nil,
+               "charge_policy" => "platform_paid"
+             }),
+           :ok <- admit_collaboration(collab_group_id, billing_owner, attrs["client_request_id"]),
            {:ok, _group} <-
              Salix.Control.Groups.create_preallocated(
                %{
@@ -1126,9 +1230,9 @@ defmodule CommaWeb.SalixClient do
                  "group_id" => collab_group_id,
                  "role" => "worker",
                  "name" => "Task together",
-                 "purpose" => SalixAgent.CollaborationPolicy.purpose(),
+                 "purpose" => terms.purpose,
                  "management_purpose" => "Run one Collaborative Task",
-                 "management_creation_audit" => %{"kind" => "collaboration_worker"},
+                 "management_creation_audit" => %{"kind" => terms.purpose},
                  "runtime_config" => %{"kind" => "internal"}
                },
                tenant_id,
@@ -1148,6 +1252,11 @@ defmodule CommaWeb.SalixClient do
                if is_binary(upload_source_agent_id),
                  do: Map.put(map, "carry_uploads_from_agent_id", upload_source_agent_id),
                  else: map
+             end)
+             |> then(fn map ->
+               if terms.session_model,
+                 do: Map.put(map, "session_model", terms.session_model),
+                 else: map
              end),
            {:ok, created} <-
              SalixIM.TaskPlacement.create_collaborative_task_conversation(
@@ -1163,6 +1272,89 @@ defmodule CommaWeb.SalixClient do
       end
     end)
   end
+
+  defp collaboration_terms(workspace) do
+    payer = %{
+      "surface" => "comma",
+      "product_owner_type" => "workspace",
+      "product_owner_id" => workspace["id"],
+      "billing_account_id" => workspace["billing_account_id"]
+    }
+
+    if Comma.TeamModelPolicy.team?(workspace) do
+      %{
+        payer: payer,
+        purpose: SalixAgent.CollaborationPolicy.team_purpose(),
+        session_model: Comma.TeamModelPolicy.default_for(workspace["org_model_policy"], "worker")
+      }
+    else
+      %{
+        payer: Map.put(payer, "vm_profile_key", "cf-standard-1"),
+        purpose: SalixAgent.CollaborationPolicy.purpose(),
+        session_model: nil
+      }
+    end
+  end
+
+  defp admit_collaboration(group_id, owner, request_id) do
+    account = owner["billing_account_id"]
+
+    if BillingCore.TeamWorkspacePools.team_workspace_account?(account) do
+      case SalixIM.ConversationServer.lookup_task_create_request(group_id, request_id) do
+        {:ok, %{"disposition" => "created"}} ->
+          :ok
+
+        {:ok, %{"disposition" => disposition}}
+        when disposition in ["not_created", "reserved_task_unavailable"] ->
+          authorize_collaboration_fee(account)
+
+        {:error, :not_found} ->
+          authorize_collaboration_fee(account)
+
+        {:error, _} = error ->
+          error
+      end
+    else
+      :ok
+    end
+  end
+
+  defp authorize_collaboration_fee(account) do
+    case BillingCore.FeeControl.authorize(%{
+           billing_account_id: account,
+           resource_kind: :llm,
+           action: :start,
+           mode: :enforce,
+           force_refresh: true,
+           estimated_credits: 1,
+           source: "collaborative_task"
+         }) do
+      {:ok, %{allowed?: true}} -> :ok
+      {:ok, decision} -> {:error, {:billing_unavailable, decision}}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc """
+  Resolve the host Workspace from the Collaborative Task Group's billing owner.
+  Legacy organization-owned Groups record it in `host_workspace_id`.
+  """
+  def collaboration_host_workspace_id(%{"purpose" => "collaboration", "billing_owner" => owner}) do
+    case owner do
+      %{"surface" => "comma", "product_owner_type" => "workspace", "product_owner_id" => id}
+      when is_binary(id) and id != "" ->
+        {:ok, id}
+
+      %{"surface" => "bridge", "product_owner_type" => "organization", "host_workspace_id" => id}
+      when is_binary(id) and id != "" ->
+        {:ok, id}
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
+  def collaboration_host_workspace_id(_group), do: {:error, :not_found}
 
   defp collaboration_group_id(tenant_id, client_request_id) when is_binary(client_request_id) do
     <<number::unsigned-64, _::binary>> =
@@ -1376,10 +1568,8 @@ defmodule CommaWeb.SalixClient do
   @impl true
   def collaboration_group_workspace_id(group_id) when is_binary(group_id) do
     observe_salix(:salix_boundary, fn ->
-      with {:ok, %{"purpose" => "collaboration", "billing_owner" => owner}} <-
-             Salix.Control.Groups.get(group_id),
-           %{"product_owner_type" => "workspace", "product_owner_id" => workspace_id}
-           when is_binary(workspace_id) and workspace_id != "" <- owner do
+      with {:ok, group} <- Salix.Control.Groups.get(group_id),
+           {:ok, workspace_id} <- collaboration_host_workspace_id(group) do
         {:ok, workspace_id}
       else
         _ -> {:error, :not_found}
@@ -2524,7 +2714,7 @@ defmodule CommaWeb.SalixClient do
     %{"place" => place, "model" => nil}
   end
 
-  # A sandbox Task runs on its own sandbox (`SalixStore.CodingSandboxes`): the
+  # A sandbox Task runs on a managed sandbox (`SalixStore.CodingSandboxes`): the
   # place carries the sandbox's state and, for a coding Task, its repository
   # and session branch; a Task without a repository sends no `repo`. Its
   # model is what its station's Session was started with: the Session taking
@@ -2552,7 +2742,7 @@ defmodule CommaWeb.SalixClient do
       end
 
     repo = conversation["repo"] || sandbox["repo"] || %{}
-    device_id = SalixStore.CodingSandboxes.device_id(conversation["conversation_id"])
+    device_id = sandbox["device_id"] || get_in(conversation, ["runs_on", "device_id"])
 
     model =
       cond do
@@ -2618,8 +2808,17 @@ defmodule CommaWeb.SalixClient do
 
         models =
           case capabilities["task_models"] do
-            %{} = models -> %{"task_models" => Map.take(models, ~w(claude codex))}
-            _none -> %{}
+            %{} = models ->
+              %{
+                "task_models" =>
+                  Map.take(
+                    models,
+                    ~w(claude codex agy grok devin hermes kiro dsh pi cursor copilot)
+                  )
+              }
+
+            _none ->
+              %{}
           end
 
         cond do

@@ -4,6 +4,8 @@
     <string name="chat_task_unavailable">任务不可用</string>
     <string name="chat_interactive_unavailable">交互内容暂不可用</string>
     <string name="chat_file">文件</string>
+    <string name="chat_reply_attachment">附件</string>
+    <string name="chat_reply_load_earlier">加载更早的消息</string>
     <!-- Another person in a Task together whose name is not known yet. -->
     <string name="chat_someone">未命名成员</string>
     <string name="chat_send_not_ready">暂时无法发送，请稍后重试</string>

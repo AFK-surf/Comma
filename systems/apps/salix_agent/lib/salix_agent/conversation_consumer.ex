@@ -160,6 +160,12 @@ defmodule SalixAgent.ConversationConsumer do
       {:error, {:source_unready, _}} ->
         result
 
+      # Whether this agent runs on its Swarm's CMFT machine cannot be read
+      # now. The input must neither run in the cloud nor be rejected: its
+      # frontier stays, and the next drain asks again.
+      {:error, reason} when reason in [:cmft_identity_unavailable, :cft_unavailable] ->
+        result
+
       {:error, _, false} ->
         reject(adapter, agent, binding, message, result, owner, runtime, fields)
 

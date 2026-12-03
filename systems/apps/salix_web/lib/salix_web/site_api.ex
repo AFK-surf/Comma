@@ -5,11 +5,12 @@ defmodule SalixWeb.SiteAPI do
 
   Routing (from `SalixWeb.Endpoint`, on a site subdomain):
 
-    * `POST /_api/llm/chat` — LLM proxy (`SalixWeb.SiteLLM`)
     * `GET /_api/documents` — list documents (storage rule op `list`,
       matched against the `prefix` query param)
     * `GET|PUT|DELETE /_api/documents/{key}` — document CRUD
       (`SalixWeb.SiteDocuments`)
+    * `POST /_api/llm/chat` — disabled (`410`); web apps that need AI
+      capabilities use Mini Apps `ai.chat` instead
 
   Site APIs are disabled by default: the agent enables them by writing
   `/.salix/websites/{site}/_api.json` to its AgentWorkspace. The parsed config is
@@ -77,17 +78,8 @@ defmodule SalixWeb.SiteAPI do
     end
   end
 
-  defp route(conn, "/llm/chat", agent, agent_id, site_name, cfg) when conn.method == "POST" do
-    cond do
-      not cfg.llm.enabled ->
-        Site.site_error(conn, 404, "LLM API not enabled")
-
-      cfg.llm.require_auth and not site_auth?(conn, cfg) ->
-        Site.site_error(conn, 401, "Unauthorized")
-
-      true ->
-        SalixWeb.SiteLLM.serve(conn, agent, agent_id, site_name, cfg)
-    end
+  defp route(conn, "/llm/chat", _agent, _agent_id, _site_name, _cfg) do
+    Site.site_error(conn, 410, "Site LLM API is disabled; use Mini Apps ai.chat instead")
   end
 
   defp route(conn, "/documents", _agent, agent_id, site_name, cfg) when conn.method == "GET" do
@@ -238,7 +230,6 @@ defmodule SalixWeb.SiteAPI do
   def parse_config(raw) do
     auth = raw["auth"] || %{}
     storage = raw["storage"] || %{}
-    llm = raw["llm"] || %{}
 
     %{
       auth: %{bearer_tokens: List.wrap(auth["bearer_tokens"])},
@@ -253,90 +244,19 @@ defmodule SalixWeb.SiteAPI do
               max_value_size: rule["max_value_size"] || 0
             }
           end
-      },
-      llm: %{
-        enabled: llm["enabled"] == true,
-        require_auth: llm["require_auth"] == true,
-        rate_limit_rpm: llm["rate_limit_rpm"] || 0,
-        max_tokens: llm["max_tokens"] || 0
       }
     }
-  end
-
-  defmodule RateLimit do
-    @moduledoc """
-    Redis sliding-window limiter for SiteLLM requests.
-
-    The limiter is global across Salix pods. Redis unavailability denies the
-    request and emits bounded telemetry; no local fallback is permitted.
-    """
-
-    @prefix "salix:site-llm:v1"
-    @timeout 2_000
-
-    # Hammer supervises the Redis connection; the window is
-    # SalixStore.RedisLimit's, on the application's clock.
-    use Hammer, backend: Hammer.Redis, prefix: @prefix, timeout: @timeout
-
-    @window_ms 60_000
-
-    def allow?(agent_id, max_rpm) when is_binary(agent_id) do
-      limit = if is_integer(max_rpm) and max_rpm > 0, do: max_rpm, else: 60
-
-      case SalixStore.RedisLimit.sliding_window(
-             __MODULE__,
-             @prefix,
-             digest(agent_id),
-             @window_ms,
-             limit,
-             @timeout
-           ) do
-        {:allow, _count} ->
-          emit(:allow)
-          true
-
-        {:deny, _retry_after} ->
-          emit(:deny)
-          false
-      end
-    rescue
-      _error ->
-        emit(:unavailable)
-        false
-    catch
-      :exit, _reason ->
-        emit(:unavailable)
-        false
-    end
-
-    defp digest(agent_id),
-      do: :crypto.hash(:sha256, agent_id) |> Base.encode16(case: :lower)
-
-    defp emit(outcome) do
-      SystemsRuntime.Telemetry.execute(
-        [:salix, :site_llm, :rate_limit, :decision],
-        %{count: 1},
-        %{outcome: outcome}
-      )
-    end
   end
 
   defmodule State do
     @moduledoc """
     Owner of the node-local `_api.json` config cache.
-
-    SiteLLM rate limiting is delegated to the supervised Redis limiter and is
-    deliberately not stored in this ETS owner.
     """
 
     use SystemsRuntime.Server
 
     @prune_every_ms 5 * 60_000
     def start_link(_opts), do: SystemsRuntime.Server.start_link(__MODULE__, nil, name: __MODULE__)
-
-    @doc "Global Redis sliding-window rate limit for SiteLLM."
-    @spec allow?(String.t(), integer()) :: boolean()
-    def allow?(agent_id, max_rpm), do: SalixWeb.SiteAPI.RateLimit.allow?(agent_id, max_rpm)
 
     @impl true
     def init(nil) do

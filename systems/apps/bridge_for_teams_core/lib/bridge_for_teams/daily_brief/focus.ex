@@ -23,85 +23,6 @@ defmodule BridgeForTeams.DailyBrief.Focus do
   @min_cjk_substantive_chars 6
   @min_latin_substantive_chars 12
   @min_latin_substantive_words 3
-  @casual_acks MapSet.new([
-                 "ok",
-                 "okay",
-                 "k",
-                 "kk",
-                 "yes",
-                 "yep",
-                 "yup",
-                 "no",
-                 "nope",
-                 "thanks",
-                 "thank you",
-                 "thx",
-                 "ty",
-                 "lgtm",
-                 "sgtm",
-                 "ack",
-                 "np",
-                 "sure",
-                 "done",
-                 "agreed",
-                 "nice",
-                 "cool",
-                 "great",
-                 "awesome",
-                 "good",
-                 "morning",
-                 "good morning",
-                 "gm",
-                 "gn",
-                 "haha",
-                 "hahaha",
-                 "lol",
-                 "got it",
-                 "sounds good",
-                 "makes sense",
-                 "looks good",
-                 "happy friday",
-                 "早",
-                 "早安",
-                 "早上好",
-                 "晚安",
-                 "好",
-                 "好的",
-                 "好哒",
-                 "好滴",
-                 "好嘞",
-                 "行",
-                 "可以",
-                 "可以的",
-                 "没问题",
-                 "收到",
-                 "谢谢",
-                 "感谢",
-                 "赞",
-                 "赞同",
-                 "同意",
-                 "支持",
-                 "辛苦",
-                 "辛苦了",
-                 "辛苦啦",
-                 "哈哈",
-                 "哈哈哈",
-                 "哈哈早安",
-                 "哈哈收到",
-                 "嗯",
-                 "嗯嗯",
-                 "噢",
-                 "哦",
-                 "是的",
-                 "对",
-                 "对的",
-                 "确实",
-                 "厉害",
-                 "太棒了",
-                 "了解",
-                 "明白",
-                 "明白啦"
-               ])
 
   @kinds ~w(channel channel_bots channel_off)
 
@@ -227,14 +148,10 @@ defmodule BridgeForTeams.DailyBrief.Focus do
           |> String.replace(~r/\s+/u, " ")
           |> String.trim()
 
-        normalized = String.downcase(cleaned)
-        compact = String.replace(normalized, ~r/\s+/u, "")
+        compact = String.replace(cleaned, ~r/\s+/u, "")
 
         cond do
           cleaned == "" ->
-            false
-
-          MapSet.member?(@casual_acks, normalized) or MapSet.member?(@casual_acks, compact) ->
             false
 
           Regex.match?(~r/[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]/u, cleaned) ->

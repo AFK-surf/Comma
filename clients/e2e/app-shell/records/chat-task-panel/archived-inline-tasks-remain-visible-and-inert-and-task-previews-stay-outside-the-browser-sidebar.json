@@ -1307,6 +1307,27 @@
    "at": 100,
    "dir": "in",
    "data": {
+    "id": 20,
+    "delta": [
+     {
+      "path": [
+       "error"
+      ],
+      "set": true
+     },
+     {
+      "path": [
+       "workspace"
+      ],
+      "set": "ws-smoke"
+     }
+    ]
+   }
+  },
+  {
+   "at": 100,
+   "dir": "in",
+   "data": {
     "id": 26,
     "delta": [
      {
@@ -1440,27 +1461,6 @@
        "loading"
       ],
       "set": false
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 20,
-    "delta": [
-     {
-      "path": [
-       "error"
-      ],
-      "set": true
-     },
-     {
-      "path": [
-       "workspace"
-      ],
-      "set": "ws-smoke"
      }
     ]
    }

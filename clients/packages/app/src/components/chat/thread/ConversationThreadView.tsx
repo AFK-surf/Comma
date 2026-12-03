@@ -5,6 +5,8 @@ import { hidesRouterIdentity } from "./replies/messageRelationships";
 import { MessageReplyLines } from "./replies/MessageReplyLines";
 import { ReplyThreadOverlay } from "./replies/ReplyThreadOverlay";
 import { EmptyThread } from "./EmptyThread";
+import { normalizeMessageTimestamp } from "./layout/messageTimestamp";
+import { MessageRow } from "./rows/MessageRow";
 import { ThreadScrollViewport } from "./scroll/ThreadScrollViewport";
 import {
   ThreadDefaultActorRoleContext,
@@ -12,6 +14,7 @@ import {
   ThreadReplyActionsContext,
   ThreadUserAvatarContext,
 } from "./threadContexts";
+import { ConversationTimestamp } from "./turns/ConversationTimestamp";
 import { DefaultTurns } from "./turns/DefaultTurns";
 import type { ThreadTurnsProps } from "./turns/threadTurns";
 import type { ConversationThreadModel } from "./useConversationThread";
@@ -31,6 +34,7 @@ export function ConversationThreadView({
   layout,
   locale,
   newTimestampId,
+  origin,
   replies,
   replyThread,
   resize,
@@ -52,6 +56,9 @@ export function ConversationThreadView({
     newTimestampId === undefined
       ? undefined
       : replies.relationships.crossedByLine.get(newTimestampId);
+  const originTimestamp = origin?.messages[0]
+    ? normalizeMessageTimestamp(origin.messages[0].createdAt)
+    : undefined;
   const turns: ThreadTurnsProps = {
     afterMessages,
     anchoredTailsFor: layout.anchoredTailsFor,
@@ -71,6 +78,7 @@ export function ConversationThreadView({
     responseFeedback,
     rowRelationshipProps: replies.rowRelationshipProps,
     rows,
+    suppressFirstTimestamp: originTimestamp !== undefined,
     visibleTurns: turnWindow.visibleTurns,
   };
   return (
@@ -126,6 +134,39 @@ export function ConversationThreadView({
                     />
                     {turnWindow.olderAbove ? (
                       <div aria-hidden className="h-0" data-comma-load-older="" />
+                    ) : null}
+                    {origin ? (
+                      <ThreadFileSourceContext.Provider
+                        value={origin.fileSourceContext}
+                      >
+                        <div
+                          className="comma-chat-turn-shell"
+                          data-testid="chat-task-origin-message"
+                        >
+                          <div className="comma-chat-turn">
+                            {originTimestamp !== undefined ? (
+                              <ConversationTimestamp
+                                animate={false}
+                                createdAt={originTimestamp}
+                                isNew={false}
+                                locale={locale}
+                                messageId={origin.messages[0]!.messageId}
+                              />
+                            ) : null}
+                            {origin.messages.map((originMessage, index) => (
+                              <MessageRow
+                                {...rows}
+                                key={originMessage.messageId}
+                                bubbleTail={index === origin.messages.length - 1}
+                                chainState={undefined}
+                                message={originMessage}
+                                referenceMode="link"
+                                showActions={showMessageActions}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      </ThreadFileSourceContext.Provider>
                     ) : null}
                     {isEmpty ? <EmptyThread /> : null}
                     {/* Clearing this surface's transcript does not stop its Participant. */}

@@ -11,9 +11,12 @@ defmodule Comma.Workers.TeamWorkspaceSuspension do
        independently of IM/VM convergence so transient failures never delay revocation.
     3. Re-checks workspace state right before calling Salix so a newly reactivated
        higher-version binding is never torn down, then deletes the Group API keys
-       (`inbound` Router and `voice`), stops IM connections and requests
-       non-destructive Cloud VM stop via Salix.
-    4. Revokes any Comma-minted Synchronicity Drive API key for the workspace.
+       (`inbound` Router and `voice`), stops IM connections, requests
+       non-destructive Cloud VM stop, and stops the coding sandboxes of the
+       workspace's Group and the Collaborative Task Groups it hosts, removing
+       their L4ES members, via Salix.
+    4. Revokes any Comma-minted Synchronicity Drive API key for the workspace,
+       even when step 3 failed; the first error retries the job.
   """
 
   use Oban.Worker,
@@ -61,27 +64,43 @@ defmodule Comma.Workers.TeamWorkspaceSuspension do
           # Hold the per-workspace lifecycle advisory lock across the re-check,
           # Salix scope teardown, and Drive key revocation so concurrent reactivation
           # at a higher binding_version is strictly serialized against teardown.
-          case TeamWorkspaces.with_workspace_lifecycle_lock(workspace_id, fn ->
-                 case Repo.get(Workspace, workspace_id) do
-                   %Workspace{kind: "team", status: "suspended", binding_version: current_v} =
-                       locked_ws
-                   when current_v <= binding_version ->
-                     payload = %{
-                       "id" => locked_ws.id,
-                       "salix_tenant_id" => locked_ws.salix_tenant_id,
-                       "default_group_id" => locked_ws.salix_group_id,
-                       "binding_id" => binding_id,
-                       "binding_version" => binding_version
-                     }
+          # The teardown calls L4ES a few times per Group (the Workspace's and
+          # each Collaborative Task Group it hosts), each call bounded, so the
+          # lock's transaction has no overall timeout.
+          case TeamWorkspaces.with_workspace_lifecycle_lock(
+                 workspace_id,
+                 fn ->
+                   case Repo.get(Workspace, workspace_id) do
+                     %Workspace{kind: "team", status: "suspended", binding_version: current_v} =
+                         locked_ws
+                     when current_v <= binding_version ->
+                       payload = %{
+                         "id" => locked_ws.id,
+                         "salix_tenant_id" => locked_ws.salix_tenant_id,
+                         "default_group_id" => locked_ws.salix_group_id,
+                         "binding_id" => binding_id,
+                         "binding_version" => binding_version
+                       }
 
-                     with :ok <- suspend_salix_scope(payload) do
-                       revoke_drive_key(locked_ws, payload)
-                     end
+                       # The Drive key is revoked whatever the Salix teardown answered;
+                       # the first error is retried.
+                       case suspend_salix_scope(payload) do
+                         {:skip, :reactivated} = skip ->
+                           skip
 
-                   _reactivated_or_deleted ->
-                     {:skip, :reactivated}
-                 end
-               end) do
+                         salix ->
+                           case {salix, revoke_drive_key(locked_ws, payload)} do
+                             {:ok, drive} -> drive
+                             {error, _drive} -> error
+                           end
+                       end
+
+                     _reactivated_or_deleted ->
+                       {:skip, :reactivated}
+                   end
+                 end,
+                 timeout: :infinity
+               ) do
             {:ok, :ok} -> :ok
             {:ok, {:skip, :reactivated}} -> :ok
             {:ok, {:error, reason}} -> {:error, reason}

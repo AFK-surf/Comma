@@ -83,7 +83,9 @@ defmodule SalixMeet.MeetingState do
        |> maybe_put("callback_url", attrs)
        |> maybe_put("compute_environment_id", attrs)
        |> maybe_put("workload_id", attrs)
-       |> maybe_put("attempt", attrs)}
+       |> maybe_put("attempt", attrs)
+       |> maybe_put("max_duration_seconds", attrs)
+       |> maybe_put("retain_audio", attrs)}
     end
   end
 

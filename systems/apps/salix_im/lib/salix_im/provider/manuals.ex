@@ -114,6 +114,24 @@ defmodule SalixIM.Provider.Manuals do
       ],
       "apis" => [
         %{
+          "name" => "internal.task.keepalive",
+          "safety" => "write",
+          "roles" => ["worker"],
+          "description" =>
+            "Keep this Task's shared member sandbox running past its idle limits, or release that keepalive. Only this Task's own lease changes. A sandbox Session that only waits (a background service or watch with no turn running) is stopped 2 hours after its last work unless the Task holds a keepalive. Use keepalive true before you leave a service or watch running for longer. A lease lasts days (1 to 30, default 30) from this call and is billed while the sandbox runs. Renew it with another call; activity of other Tasks never renews it. A lease of 4 days or more gets one notice about 72 hours before it expires: check the service and renew, or let it expire. A lease of 1 to 3 days gets no notice. Pass keepalive false when the service is no longer needed. Ending the Task releases its lease. A sandbox that is lost, fails, is suspended or is refused by billing releases every lease: after you start the service again, set a new keepalive. Isolated sandboxes cannot hold a keepalive.",
+          "required_params" => ["keepalive"],
+          "example_params" => %{"connect_id" => "internal", "keepalive" => true, "days" => 30},
+          "input_schema" => %{
+            "type" => "object",
+            "additionalProperties" => false,
+            "required" => ["keepalive"],
+            "properties" => %{
+              "keepalive" => %{"type" => "boolean"},
+              "days" => %{"type" => "integer", "minimum" => 1, "maximum" => 30}
+            }
+          }
+        },
+        %{
           "name" => "internal.triage.read_memory",
           "safety" => "read",
           "roles" => ["worker"],
@@ -635,7 +653,7 @@ defmodule SalixIM.Provider.Manuals do
           "safety" => "write",
           "roles" => ["router"],
           "description" =>
-            "Update an existing Task. For a coding sandbox's GitHub access, pass github alone with conversation_id. It replaces the entire ACL, or false removes the grant. Include every repository and option to retain. Omitted options return to defaults: omitting push_refs removes branch restrictions. The proxy holds the token, which this operation does not change. L4ES saves the ACL and queues delivery without restarting the sandbox. This does not confirm proxy application, and requests in flight can finish under the previous ACL. A sandbox started without a grant needs another start to enable access. Do not pass command, schedule or loop with github. For a stored production command or future Schedule, omit schedule to change only the command. Pass a recurrence object to add or update the Schedule, or schedule=null to remove future triggers while preserving the Task and command. Schedule updates affect future windows only and do not run the production command immediately. To restart an ended Loop after a new user request, pass loop and command together. This sets the Task active, resets runs to zero, and delivers the new command to its Worker. It replaces all old cadence and limit values. Do not pass schedule with loop. An ordinary status change does not restart a Loop.",
+            "Update an existing Task. For a coding sandbox's GitHub access, pass github alone with conversation_id. On a shared member sandbox, it replaces this Task's fragment. Salix merges the fragments of active Tasks and queues the result for L4ES. On an isolated sandbox, it replaces the whole L4ES ACL. Pass false to remove the fragment or ACL, respectively. Include every option to retain. Omitting push_refs permits all refs unless a per-repository rule applies. Proxy application is asynchronous, and in-flight requests can finish under the previous ACL. An isolated sandbox started without a grant needs another start to enable access. Do not pass command, schedule or loop with github. For a stored production command or future Schedule, omit schedule to change only the command. Pass a recurrence object to add or update the Schedule, or schedule=null to remove future triggers while preserving the Task and command. Schedule updates affect future windows only and do not run the production command immediately. To restart an ended Loop after a new user request, pass loop and command together. This sets the Task active, resets runs to zero, and delivers the new command to its Worker. It replaces all old cadence and limit values. Do not pass schedule with loop. An ordinary status change does not restart a Loop.",
           "required_params" => ["conversation_id"],
           "example_params" => %{
             "connect_id" => "internal",
@@ -660,7 +678,7 @@ defmodule SalixIM.Provider.Manuals do
               "loop" => task_loop_schema(),
               "github" => %{
                 "description" =>
-                  "Complete L4ES GitHub ACL, at most 16 KiB, or false to remove the grant. An existing sandbox is required. L4ES retains this configuration across stop/start. A deleted sandbox starts with the Task's initial grant when rebuilt.",
+                  "Complete GitHub ACL for this Task on a shared sandbox, or for the entire isolated sandbox. Maximum 16 KiB. Use false to remove it. The shared fragment survives sandbox replacement. An isolated sandbox must already exist, and when it is deleted and rebuilt it starts with the initial grant.",
                 "anyOf" => [
                   %{"type" => "boolean", "enum" => [false]},
                   %{
@@ -683,6 +701,17 @@ defmodule SalixIM.Provider.Manuals do
                         "description" =>
                           "Allowed full ref globs for writes, such as refs/heads/comma/*. Reads remain repository-wide. Omit for unrestricted refs. An empty list blocks all pushes.",
                         "items" => %{"type" => "string", "maxLength" => 255}
+                      },
+                      "repo_push_refs" => %{
+                        "type" => "object",
+                        "maxProperties" => 64,
+                        "description" =>
+                          "Per-repository full ref globs, keyed by owner/name or owner/*. These override push_refs for that repository.",
+                        "additionalProperties" => %{
+                          "type" => "array",
+                          "maxItems" => 16,
+                          "items" => %{"type" => "string", "maxLength" => 255}
+                        }
                       },
                       "user" => %{"type" => "boolean", "default" => false},
                       "graphql" => %{
@@ -1354,7 +1383,7 @@ defmodule SalixIM.Provider.Manuals do
           "parameters" => %{
             "conversation_id" => "Required internal Comma group conversation ID.",
             "reply_to_message_id" =>
-              "Omit to reference the current accepted source Message when it belongs to this conversation. Supply a canonical message_id to select another target. The author can be a user, Router, or Worker. Set null for an independent update. This records a reply relationship and does not select delivery targets. Never use a source_message_id or request_id here.",
+              "Omit to reference the current accepted source Message when it belongs to this conversation, or the Task's resolved parent Message when a single Task wakes you and you reply in its user_chat. Supply a canonical message_id to select another target (such as a Task's parent_reply_to_message_id when one turn handles multiple sources). The author can be a user, Router, or Worker. Set null for an independent update. This records a reply relationship and does not select delivery targets. Never use a source_message_id or request_id here.",
             "delivery_filter" =>
               "Optional generic delivery target filter: {\"participant_ids\":[\"ptp1_...\"]}. Omit it for the normal non-sender broadcast. An empty list records the message on the timeline without notifying any participant. IDs must already belong to the conversation.",
             "mentions" =>
@@ -1366,7 +1395,7 @@ defmodule SalixIM.Provider.Manuals do
             "content" => %{
               "type" => "array",
               "description" =>
-                "Canonical Comma IM content blocks in visible sentence order. For interactive Comma UI, send the dynamic_ui block returned by ui.create unchanged, using the reader-local path from Task delivery. Only one dynamic_ui block is allowed per message. Include its summary as text for external providers. For updates, set reply_to_message_id to the previous card in this same Conversation. Use text blocks for visible prose and normal URLs. Whenever that prose semantically mentions a concrete Task whose unique conversation_id is known from trusted source context, a successful tool result, or a validated structured reference, replace each mention at that position with {\"type\":\"conversation_ref\",\"conversation_id\":\"cnv1_...\",\"kind\":\"agent_task\",\"presentation\":\"inline\"}; this includes the current Task, new Tasks, progress/completion, comparisons, and repeated mentions. Do not emit a ref for generic, quoted, code-example, ambiguous, or unresolved Task names, and never put raw IDs in text. Inline refs are committed rich blocks, not plain-text or draft marker syntax. To send an agent VFS file to conversation participants, include {\"type\":\"file\",\"path\":\"/path/in/workspace/report.pdf\",\"file_name\":\"report.pdf\",\"title\":\"optional display title\"}. To send an image read from VFS, include {\"type\":\"image\",\"file_ref\":{\"environment_id\":\"vfs\",\"path\":\"/path/image.png\"},\"file_name\":\"image.png\"}. file_name is the saved filename and must keep its extension; title is only shown to people. Workspace files are only delivered externally when referenced by one of these file/image blocks. To ask the user to choose, include one question block: {\"type\":\"question\",\"prompt\":\"...\",\"choices\":[{\"label\":\"...\",\"description\":\"optional consequence\",\"reply\":\"optional sentence sent for the user\",\"recommended\":true}],\"multi_select\":false,\"allow_other\":true}. It offers 2 to 6 choices, at most one recommended and listed first. The app shows it as a card; the user's answer is a new message that replies to it. Do not repeat the choices in text.",
+                "Canonical Comma IM content blocks in visible sentence order. For interactive Comma UI, send the dynamic_ui block returned by ui.create unchanged, using the reader-local path from Task delivery. Only one dynamic_ui block is allowed per message. Include its summary as text for external providers. For updates, set reply_to_message_id to the previous card in this same Conversation. Use text blocks for visible prose and normal URLs. Whenever that prose semantically mentions a concrete Task whose unique conversation_id is known from trusted source context, a successful tool result, or a validated structured reference, replace each mention at that position with {\"type\":\"conversation_ref\",\"conversation_id\":\"cnv1_...\",\"kind\":\"agent_task\",\"presentation\":\"inline\"}; this includes the current Task, new Tasks, progress/completion, comparisons, and repeated mentions. Do not emit a ref for generic, quoted, code-example, ambiguous, or unresolved Task names, and never put raw IDs in text. Inline refs are committed rich blocks, not plain-text or draft marker syntax. To send an agent VFS file to conversation participants, include {\"type\":\"file\",\"path\":\"/path/in/workspace/report.pdf\",\"file_name\":\"report.pdf\",\"title\":\"optional display title\"}. To send an image read from VFS, include {\"type\":\"image\",\"file_ref\":{\"environment_id\":\"vfs\",\"path\":\"/path/image.png\"},\"file_name\":\"image.png\"}. file_name is the saved filename and must keep its extension; title is only shown to people. Workspace files are only delivered externally when referenced by one of these file/image blocks. To ask the user to choose, include one question block: {\"type\":\"question\",\"prompt\":\"...\",\"choices\":[{\"label\":\"...\",\"description\":\"optional consequence\",\"reply\":\"optional sentence sent for the user\",\"action\":\"reply|close\",\"recommended\":true}],\"multi_select\":false,\"allow_other\":true}. It offers 2 to 6 choices, at most one recommended and listed first. Write each choice label as a short user action (never assistant voice like \"I'll ...\" or \"我来/帮你...\") and each optional description as a subjectless outcome without switching first/second-person pronouns (\"I\"/\"you\" or \"我\"/\"你\"). The app shows it as a card; the user's answer is a new message that replies to it. Do not repeat the choices in text.",
               "items" => %{
                 "type" => "object",
                 "description" =>
@@ -1448,7 +1477,10 @@ defmodule SalixIM.Provider.Manuals do
       "properties" => %{
         "kind" => %{"type" => "string", "enum" => ["catalog", "runtime", "platform"]},
         "tier" => %{"type" => "string", "enum" => ["worker"]},
-        "provider" => %{"type" => "string", "enum" => ["codex", "claude"]},
+        "provider" => %{
+          "type" => "string",
+          "enum" => ~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot)
+        },
         "model" => %{"type" => "string", "minLength" => 1, "maxLength" => 256},
         "reasoning_effort" => %{"type" => "string", "minLength" => 1, "maxLength" => 32},
         "allow_paid" => %{"type" => "boolean"},
@@ -1654,8 +1686,9 @@ defmodule SalixIM.Provider.Manuals do
           "Videos, audio and documents use imessage.send_file, up to 100 MiB. " <>
           imessage_send_outcome_manual() <>
           " No SMS or groups. Comma shows the typing indicator; do not send status messages.",
-        "Answer the latest message with an ordinary send. Set reply_to_message_id when the answer belongs to one message that " <>
-          "is not the latest, or when several messages are waiting and it answers one of them. " <>
+        "When the source context has reply_to_message_id, your reply stays in that iMessage reply thread by default. " <>
+          "Otherwise, answer the latest message with an ordinary send, and set reply_to_message_id when the answer belongs to " <>
+          "an earlier message or one of several waiting messages. " <>
           "Tapbacks are not advertised by this integration. " <>
           "If reply_fallback=ordinary_message appears, the message was sent without an inline reply. Do not send it again.",
         "When the reply target is not supplied, do not infer it from recent messages. " <>
@@ -1725,16 +1758,17 @@ defmodule SalixIM.Provider.Manuals do
         "connect_id" => "Use as the top-level connect_id argument.",
         "chat_id" => "The live call_id. Omit call_id to answer the call of the current source.",
         "message_id" =>
-          "The delegation_id of this request. Omit delegation_id to answer the current request. A voice.call_started source has none.",
+          "The delegation_id of this request. Omit delegation_id to answer the current request.",
         "from_user_id" =>
           "The caller identity: a phone number or a voice API key id. Context only; do not pass it."
       },
       "workflow" => [
-        "When a call starts, you get one voice.call_started source while the voice model greets the caller. Speak first with voice.say only when the caller should hear something now; otherwise send nothing.",
-        "Answer each delegated request with voice.say. Write short, plain spoken sentences: no Markdown, lists, tables, links or code. Say the answer once; the voice model speaks it.",
-        "For work that takes time, send one short voice.note so the voice model can tell the caller you are working, then send the answer with voice.say.",
+        "Each request the caller makes reaches you as a voice.delegation source with the newest part of the call. Answer it with voice.say. Write short, plain spoken sentences: no Markdown, lists, tables, links or code. Say the answer once; the voice model speaks it.",
+        "When the caller asks you to remember something or changes a preference, save it with memory.write before you answer; do not only say you will remember.",
+        "Work that takes more than 5 to 10 seconds blocks the caller's next request while you run it. Create a Worker Task for it at once, then call voice.say with its task_id and task_title to tell the caller it is running, and end your turn: the request now waits for that Task. When the Task finishes and the call is still live, report its result with voice.say (call_id, the same task_id, no delegation_id); it answers the request the Task was started for. Otherwise continue in the Comma conversation.",
+        "For shorter work, send one short voice.note so the voice model can tell the caller you are working, then send the answer with voice.say.",
         "Use voice.hang_up only when the caller asks to end the call or the conversation is complete.",
-        "If an operation returns voice_call_ended, or a voice.call_ended source arrives, the caller is gone. Do not use voice operations for that call. Record anything important in the Comma conversation instead."
+        "If an operation returns voice_call_ended, or a voice.call_ended source arrives, the caller is gone. Do not use voice operations for that call. Save lasting facts the caller shared to /memory/, and continue promised or unanswered work in the Comma conversation."
       ],
       "apis" => [
         %{
@@ -1747,7 +1781,10 @@ defmodule SalixIM.Provider.Manuals do
             "text" => "Required plain spoken text, at most 16000 bytes.",
             "call_id" => "Optional call_id. Defaults to the chat_id of the current voice source.",
             "delegation_id" =>
-              "Optional delegation_id. Defaults to the message_id of the current voice source."
+              "Optional delegation_id. Defaults to the message_id of the current voice source.",
+            "task_id" =>
+              "Optional id of the Worker Task doing this work, at most 256 bytes. The caller's app shows it.",
+            "task_title" => "Optional title of that Task, at most 256 bytes."
           }
         },
         %{
@@ -1760,7 +1797,9 @@ defmodule SalixIM.Provider.Manuals do
             "text" => "Required short progress note, at most 16000 bytes.",
             "call_id" => "Optional call_id. Defaults to the chat_id of the current voice source.",
             "delegation_id" =>
-              "Optional delegation_id. Defaults to the message_id of the current voice source."
+              "Optional delegation_id. Defaults to the message_id of the current voice source.",
+            "task_id" => "Optional id of the Worker Task doing this work, at most 256 bytes.",
+            "task_title" => "Optional title of that Task, at most 256 bytes."
           }
         },
         %{

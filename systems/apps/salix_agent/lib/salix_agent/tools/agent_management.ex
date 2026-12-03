@@ -61,7 +61,7 @@ defmodule SalixAgent.Tools.AgentManagement do
   end
 
   defp valid_model?(%{"kind" => "runtime", "provider" => provider} = choice)
-       when provider in ~w(codex claude) do
+       when provider in ~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot) do
     Enum.all?(Map.keys(choice), &(&1 in ~w(kind provider model reasoning_effort))) and
       optional?(choice["model"], &(is_binary(&1) and &1 != "" and byte_size(&1) <= 256)) and
       optional?(choice["reasoning_effort"], &(is_binary(&1) and &1 != "")) and
@@ -218,7 +218,7 @@ defmodule SalixAgent.Tools.AgentManagement do
       object(
         %{
           "kind" => enum(["runtime"]),
-          "provider" => enum(~w(codex claude)),
+          "provider" => enum(~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot)),
           "model" => string(),
           "reasoning_effort" => effort()
         },

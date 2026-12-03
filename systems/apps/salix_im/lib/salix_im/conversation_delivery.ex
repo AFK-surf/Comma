@@ -65,10 +65,15 @@ defmodule SalixIM.ConversationDelivery do
          {:ok, source_id} <- agent_delivery_source_id(rec),
          {:ok, local_file_content, local_file_attachment_refs} <-
            LocalFileImport.materialize_delivery(agent_id, rec),
+         {:ok, upload_content, user_upload_attachment_refs} <-
+           ConversationAttachments.materialize_user_uploads(
+             agent_id,
+             Map.put(rec, "message_content", local_file_content)
+           ),
          {:ok, message_content} <-
            ConversationAttachments.materialize_delivery(
              agent_id,
-             Map.put(rec, "message_content", local_file_content)
+             Map.put(rec, "message_content", upload_content)
            ),
          {:ok, multi_session_deliveries} <- multi_session_pre_deliveries(rec, source_id) do
       trusted_inline_task_ref_ids = trusted_inline_task_ref_ids(rec, message_content)
@@ -81,7 +86,7 @@ defmodule SalixIM.ConversationDelivery do
           trusted_attachment_refs:
             combined_agent_attachment_refs(
               Map.put(rec, "message_content", message_content),
-              local_file_attachment_refs
+              local_file_attachment_refs ++ user_upload_attachment_refs
             ),
           session_id: session_id,
           role: "user",
@@ -140,13 +145,14 @@ defmodule SalixIM.ConversationDelivery do
   defp attachment_retryable?(reason),
     do: reason in [:timeout, :closed, :econnrefused, :econnreset, :enetunreach, :stale_workspace]
 
-  # Meeting completion is provider-neutral durable context, not autonomous
-  # work authorization. Stage it without waking the model; the next ordinary
-  # human message supplies the wakeable input and materializes this context.
+  # Meeting completion and sandbox status notices are durable context, not
+  # autonomous work authorization. Stage them without waking the model; the
+  # next ordinary human message supplies the wakeable input and materializes
+  # this context.
   defp agent_delivery_opts(rec, source_id) do
     opts = [source_message_id: source_id]
 
-    if meeting_completed_context?(rec) or collaboration_context?(rec),
+    if meeting_completed_context?(rec) or collaboration_context?(rec) or sandbox_notice?(rec),
       do: Keyword.put(opts, :no_wake, true),
       else: opts
   end
@@ -155,6 +161,12 @@ defmodule SalixIM.ConversationDelivery do
   # for it, not a turn (`SalixIM.ConversationActor`, `context_only`).
   defp collaboration_context?(%{"message_metadata" => %{"context_only" => true}}), do: true
   defp collaboration_context?(_rec), do: false
+
+  # Sandbox lifecycle notices (`StationTasks.notice/6`, default kind
+  # `sandbox_notice`) are for the person and must not wake the Router;
+  # `cloud_vm_notice` stays wakeable for cutover handoff.
+  defp sandbox_notice?(%{"message_metadata" => %{"kind" => "sandbox_notice"}}), do: true
+  defp sandbox_notice?(_rec), do: false
 
   defp meeting_completed_context?(%{
          "source_actor_type" => "provider_system",
@@ -1565,9 +1577,9 @@ defmodule SalixIM.ConversationDelivery do
            "- message_id: #{rec["message_id"]}",
            "- agent_group_id: #{rec["agent_group_id"]}",
            source_context_line("participant_id", rec["participant_id"]),
-           source_context_line("participant_role_label", rec["participant_role_label"]),
-           task_parent_context_line(rec)
+           source_context_line("participant_role_label", rec["participant_role_label"])
          ] ++
+         task_parent_context_lines(rec) ++
          quick_chat_context_lines(rec) ++
          source_actor_context_lines_for_target(rec) ++
          client_device_context_lines(rec) ++
@@ -1817,16 +1829,22 @@ defmodule SalixIM.ConversationDelivery do
   # source facts so the delegator reads it from the report that wakes it, not
   # from a turn it remembers. It is a routing fact, not authorization: a send
   # to it passes the checks every send passes. The Worker sees only its Task.
-  defp task_parent_context_line(
+  defp task_parent_context_lines(
          %{"conversation_kind" => "agent_task", "participant_role_label" => "delegator"} = rec
        ) do
-    source_context_line(
-      "parent_conversation_id",
-      get_in(rec, ["conversation_source_refs", "parent_conversation_id"])
-    )
+    [
+      source_context_line(
+        "parent_conversation_id",
+        get_in(rec, ["conversation_source_refs", "parent_conversation_id"])
+      ),
+      source_context_line(
+        "parent_reply_to_message_id",
+        SalixIM.TaskParentReplyTarget.resolve_for_delivery(rec)
+      )
+    ]
   end
 
-  defp task_parent_context_line(_rec), do: nil
+  defp task_parent_context_lines(_rec), do: []
 
   # Input method only: Quick Chat has the same routing and authority as a
   # typed user Message. Historical Task references remain ordinary content.

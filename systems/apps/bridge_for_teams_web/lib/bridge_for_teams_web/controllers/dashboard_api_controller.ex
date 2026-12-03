@@ -18,6 +18,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     Analytics,
     DashboardProjection,
     Environments,
+    GroupCoverage,
     Memberships,
     Onboarding,
     Orgs,
@@ -42,6 +43,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     DashboardSwarmAgents,
     DashboardSwarmConnections,
     DashboardSwarmDevices,
+    DashboardProjectCreationRequests,
+    DashboardSwarmGovernance,
     DashboardSwarmPlugins,
     DashboardSwarmSettings,
     DashboardSwarmSkills,
@@ -49,6 +52,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     DashboardSwarmTaskDetail,
     DashboardSwarmTasks,
     DashboardLarkSuiteTriage,
+    DashboardCrossSwarmAsks,
+    DashboardDreamingSkills,
+    DashboardDreaming,
     DashboardTriage,
     JSON
   }
@@ -263,6 +269,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         "org" => %{"slug" => org.slug, "name" => org.name, "role" => role},
         "capabilities" => %{
           "operations" => admin?,
+          "group_coverage" => GroupCoverage.details_allowed?(org, user, role),
           "triage" => admin?,
           "data_policy" => admin?,
           "meetings" => admin?,
@@ -296,12 +303,46 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         "runners" => %{"total" => runners.total, "online" => runners.online},
         "projects" => projects,
         "attention" => attention(org, summary.project_usage_rows, runners.unhealthy),
-        "oauth_waiting" => oauth_waiting(org, role)
+        "oauth_waiting" => oauth_waiting(org, role),
+        "group_coverage" => GroupCoverage.org_summary(org, user, role)
       })
     else
       :not_found -> org_not_found(conn)
     end
   end
+
+  def group_coverage_chats(conn, %{"org" => slug} = params) do
+    org_action(conn, slug, 200, fn org, user, role ->
+      coverage_result(GroupCoverage.chats(org, user, role, params))
+    end)
+  end
+
+  def group_coverage_refresh(conn, %{"org" => slug}) do
+    request_id = conn |> get_resp_header("x-request-id") |> List.first()
+
+    org_action(conn, slug, 202, fn org, user, role ->
+      coverage_result(GroupCoverage.refresh(org, user, role, request_id))
+    end)
+  end
+
+  defp coverage_result({:ok, _} = result), do: result
+
+  defp coverage_result({:error, :forbidden}),
+    do: {:error, 403, "forbidden", gettext("Access denied."), %{}}
+
+  defp coverage_result({:error, :invalid_filter}),
+    do: {:error, 400, "invalid_filter", gettext("Invalid coverage filter."), %{}}
+
+  defp coverage_result({:error, {:cooldown, seconds}}),
+    do:
+      {:error, 429, "refresh_cooldown", gettext("Wait before you refresh coverage again."),
+       %{"retry_after_seconds" => seconds}}
+
+  defp coverage_result({:error, :refresh_unavailable}),
+    do: {:error, 503, "refresh_unavailable", gettext("Coverage refresh is unavailable."), %{}}
+
+  defp coverage_result({:error, _reason}),
+    do: {:error, 503, "coverage_unavailable", gettext("Group coverage is unavailable."), %{}}
 
   # ---- Quick setup checklist ----
   #
@@ -373,17 +414,19 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   end
 
   def health(conn, %{"org" => slug}) do
-    with {:ok, org} <- admin_org(slug, conn.assigns.current_user) do
-      send_ok(conn, DashboardHealth.health(org))
+    with {:ok, org, role} <- admin_org_role(slug, conn.assigns.current_user) do
+      send_ok(conn, DashboardHealth.health(org, role))
     else
       :not_found -> org_not_found(conn)
     end
   end
 
   def audit(conn, %{"org" => slug} = params) do
-    with {:ok, org} <- admin_org(slug, conn.assigns.current_user) do
+    user = conn.assigns.current_user
+
+    with {:ok, org, role} <- admin_org_role(slug, user) do
       cursor = if is_binary(params["cursor"]), do: params["cursor"]
-      send_ok(conn, DashboardHealth.audit_page(org, cursor))
+      send_ok(conn, DashboardHealth.audit_page(org, user, cursor, role))
     else
       :not_found -> org_not_found(conn)
     end
@@ -407,7 +450,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
          "usage" => project_usage(snapshot),
          "recent_conversations" => recent_conversations(org, project, snapshot),
          "connected_providers" => (snapshot && snapshot.connected_providers) || [],
-         "agents" => overview_agents(project)
+         "agents" => overview_agents(project),
+         "group_coverage" => GroupCoverage.project_summary(org, project)
        }}
     end)
   end
@@ -1232,24 +1276,78 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     end)
   end
 
-  def create_department(conn, %{"org" => slug} = params) do
+  # ---- Agent Swarm creation requests (strict Swarm governance) ----
+
+  def project_creation_requests(conn, %{"org" => slug} = params) do
+    org_action(conn, slug, 200, fn org, user, _role ->
+      DashboardProjectCreationRequests.index(org, user, params)
+    end)
+  end
+
+  def create_project_creation_request(conn, %{"org" => slug} = params) do
+    org_action(conn, slug, 201, fn org, user, _role ->
+      DashboardProjectCreationRequests.create(org, user, params)
+    end)
+  end
+
+  def project_creation_request(conn, %{"org" => slug, "id" => id}) do
+    org_action(conn, slug, 200, fn org, user, _role ->
+      DashboardProjectCreationRequests.show(org, user, id)
+    end)
+  end
+
+  def cancel_project_creation_request(conn, %{"org" => slug, "id" => id}) do
+    org_action(conn, slug, 200, fn org, user, _role ->
+      DashboardProjectCreationRequests.cancel(org, user, id)
+    end)
+  end
+
+  def approve_project_creation_request(conn, %{"org" => slug, "id" => id} = params) do
+    org_action(conn, slug, 200, fn org, user, _role ->
+      DashboardProjectCreationRequests.approve(org, user, id, params)
+    end)
+  end
+
+  def reject_project_creation_request(conn, %{"org" => slug, "id" => id} = params) do
+    org_action(conn, slug, 200, fn org, user, _role ->
+      DashboardProjectCreationRequests.reject(org, user, id, params)
+    end)
+  end
+
+  def create_department(conn, %{"org" => slug} = params),
+    do:
+      department_action(conn, slug, 201, &DashboardProjects.create_department(&1, &2, &3, params))
+
+  def update_department(conn, %{"org" => slug, "department_id" => dept_id} = params),
+    do:
+      department_action(
+        conn,
+        slug,
+        200,
+        &DashboardProjects.update_department(&1, &2, &3, dept_id, params)
+      )
+
+  def delete_department(conn, %{"org" => slug, "department_id" => dept_id} = params),
+    do:
+      department_action(
+        conn,
+        slug,
+        200,
+        &DashboardProjects.delete_department(&1, &2, &3, dept_id, params)
+      )
+
+  # Department writes: anyone but an org owner or admin gets the non-member
+  # 404; `DashboardProjects` refuses an admin under strict Swarm governance.
+  defp department_action(conn, slug, status, action) do
     user = conn.assigns.current_user
 
-    with {:ok, org} <- admin_org(slug, user),
-         {:ok, data} <- DashboardProjects.create_department(org, user, params) do
-      send_ok(conn, data, 201)
+    with {:ok, org, role} <- admin_org_role(slug, user),
+         {:ok, data} <- action.(org, user, role) do
+      send_ok(conn, data, status)
     else
       :not_found -> org_not_found(conn)
       {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
     end
-  end
-
-  def update_department(conn, %{"org" => slug, "department_id" => dept_id} = params) do
-    admin_action(conn, slug, &DashboardProjects.update_department(&1, &2, dept_id, params))
-  end
-
-  def delete_department(conn, %{"org" => slug, "department_id" => dept_id} = params) do
-    admin_action(conn, slug, &DashboardProjects.delete_department(&1, &2, dept_id, params))
   end
 
   # ---- Plugins ----
@@ -1280,128 +1378,328 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     do: admin_action(conn, slug, &DashboardMeetings.subscribe_calendar(&1, &2, id, params))
 
   def data_policy(conn, %{"org" => slug, "project_id" => id}),
-    do: admin_action(conn, slug, fn org, _user -> DashboardDataPolicy.overview(org, id) end)
+    do:
+      data_policy_action(conn, slug, fn org, user ->
+        DashboardDataPolicy.overview(org, user, id)
+      end)
 
   def data_policy_people(
         conn,
         %{"org" => slug, "project_id" => id, "connect_id" => connect_id} = params
       ),
       do:
-        admin_action(conn, slug, fn org, _user ->
-          DashboardDataPolicy.people(org, id, connect_id, params)
+        data_policy_action(conn, slug, fn org, user ->
+          DashboardDataPolicy.people(org, user, id, connect_id, params)
         end)
 
   def update_data_policy(conn, %{"org" => slug, "project_id" => id} = params) do
-    admin_action(conn, slug, fn org, _user ->
-      DashboardDataPolicy.change(org, id, params)
+    data_policy_action(conn, slug, fn org, user ->
+      DashboardDataPolicy.change(org, user, id, params)
     end)
+  end
+
+  # The Data policy is an owner/admin page. Under strict Swarm governance
+  # (`BridgeForTeams.SwarmGovernance`) a Swarm's lead who is an org member
+  # reaches it too: `DashboardDataPolicy` answers only the Swarm's admins
+  # (`Memberships.project_role/2`), which then excludes an org admin without
+  # a grant.
+  defp data_policy_action(conn, slug, action) do
+    user = conn.assigns.current_user
+
+    with {:ok, org, role} <- member_org(slug, user),
+         true <- role in @admin_roles or BridgeForTeams.SwarmGovernance.strict?(org),
+         {:ok, data} <- action.(org, user) do
+      send_ok(conn, data)
+    else
+      {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
+      _not_found -> org_not_found(conn)
+    end
   end
 
   # ---- Daily brief (owner/admin) ----
 
   def daily_brief(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, fn org, _user -> DashboardDailyBrief.overview(org, params) end)
+    do:
+      daily_brief_action(conn, slug, :settings, params, fn org, _user ->
+        DashboardDailyBrief.overview(org, params)
+      end)
 
   def daily_brief_channels(conn, %{"org" => slug} = params),
     do:
-      admin_action(conn, slug, fn org, _user ->
+      daily_brief_action(conn, slug, :settings, params, fn org, _user ->
         DashboardDailyBrief.channels(org, params)
       end)
 
   def save_daily_brief(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, fn org, _user -> DashboardDailyBrief.save(org, params) end)
-
-  def request_daily_brief(conn, %{"org" => slug, "member" => member_id}),
     do:
-      admin_action(conn, slug, fn org, _user ->
+      daily_brief_action(conn, slug, :settings, params, fn org, _user ->
+        DashboardDailyBrief.save(org, params)
+      end)
+
+  def request_daily_brief(conn, %{"org" => slug, "member" => member_id} = params),
+    do:
+      daily_brief_action(conn, slug, {:member, member_id}, params, fn org, _user ->
         DashboardDailyBrief.request_brief(org, member_id)
       end)
 
   def sync_daily_brief_members(conn, %{"org" => slug} = params),
     do:
-      admin_action(conn, slug, fn org, _user ->
+      daily_brief_action(conn, slug, :settings, params, fn org, _user ->
         DashboardDailyBrief.sync_members(org, params)
       end)
 
   def update_daily_brief_member(conn, %{"org" => slug, "member" => member_id} = params),
     do:
-      admin_action(conn, slug, fn org, _user ->
+      daily_brief_action(conn, slug, {:member, member_id}, params, fn org, _user ->
         DashboardDailyBrief.update_member(org, member_id, params)
       end)
+
+  # A daily brief belongs to one Swarm's bot. Under strict Swarm governance
+  # (`BridgeForTeams.SwarmGovernance`) an org admin who is not an owner acts
+  # only on Swarms they hold an explicit `"admin"` grant on; anyone else gets
+  # the non-member 404.
+  defp daily_brief_action(conn, slug, call, params, action) do
+    user = conn.assigns.current_user
+
+    with {:ok, org, role} <- admin_org_role(slug, user),
+         :ok <- daily_brief_swarms(org, user, role, DashboardDailyBrief.swarms(org, call, params)),
+         {:ok, data} <- action.(org, user) do
+      send_ok(conn, data)
+    else
+      :not_found -> org_not_found(conn)
+      {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
+    end
+  end
+
+  # ---- Dreaming Skill proposals (owners only; anyone else gets the non-member 404) ----
+
+  def dreaming_skills(conn, %{"org" => slug} = params),
+    do: owner_action(conn, slug, 200, &DashboardDreamingSkills.list(&1, &2, params))
+
+  def dreaming_skill(conn, %{"org" => slug, "id" => id}),
+    do: owner_action(conn, slug, 200, &DashboardDreamingSkills.show(&1, &2, id))
+
+  def create_dreaming_skill(conn, %{"org" => slug} = params),
+    do:
+      owner_action(
+        conn,
+        slug,
+        201,
+        &DashboardDreamingSkills.create(&1, &2, params, request_id(conn))
+      )
+
+  def approve_dreaming_skill(conn, %{"org" => slug, "id" => id}),
+    do: dreaming_skill_decision(conn, slug, id, "approve")
+
+  def reject_dreaming_skill(conn, %{"org" => slug, "id" => id}),
+    do: dreaming_skill_decision(conn, slug, id, "reject")
+
+  def revoke_dreaming_skill(conn, %{"org" => slug, "id" => id}),
+    do: dreaming_skill_decision(conn, slug, id, "revoke")
+
+  defp dreaming_skill_decision(conn, slug, id, decision),
+    do:
+      owner_action(
+        conn,
+        slug,
+        200,
+        &DashboardDreamingSkills.decide(&1, &2, id, decision, request_id(conn))
+      )
+
+  # ---- Offline Dreaming schedule (owners only; anyone else gets the non-member 404) ----
+
+  def dreaming(conn, %{"org" => slug}),
+    do: member_action(conn, slug, &DashboardDreaming.show(&1, &2))
+
+  def update_dreaming(conn, %{"org" => slug} = params),
+    do: member_action(conn, slug, &DashboardDreaming.update(&1, &2, params, request_id(conn)))
+
+  def trigger_dreaming(conn, %{"org" => slug}),
+    do: member_action(conn, slug, &DashboardDreaming.trigger(&1, &2, request_id(conn)))
+
+  # ---- Cross-Swarm asks (a Swarm's leads and org owners; anyone else gets project_not_found) ----
+
+  def cross_swarm_ask_settings(conn, %{"org" => slug, "project" => project}),
+    do: member_action(conn, slug, &DashboardCrossSwarmAsks.settings(&1, &2, project))
+
+  def update_cross_swarm_ask_settings(conn, %{"org" => slug, "project" => project} = params),
+    do:
+      member_action(
+        conn,
+        slug,
+        &DashboardCrossSwarmAsks.update_settings(&1, &2, project, params, request_id(conn))
+      )
+
+  def cross_swarm_asks(conn, %{"org" => slug, "project" => project} = params),
+    do: member_action(conn, slug, &DashboardCrossSwarmAsks.list(&1, &2, project, params))
+
+  def cross_swarm_ask(conn, %{"org" => slug, "project" => project, "id" => id}),
+    do: member_action(conn, slug, &DashboardCrossSwarmAsks.show(&1, &2, project, id))
+
+  def approve_cross_swarm_ask(conn, %{"org" => slug, "project" => project, "id" => id}),
+    do:
+      member_action(
+        conn,
+        slug,
+        &DashboardCrossSwarmAsks.decide(&1, &2, project, id, "approve", request_id(conn))
+      )
+
+  def reject_cross_swarm_ask(conn, %{"org" => slug, "project" => project, "id" => id}),
+    do:
+      member_action(
+        conn,
+        slug,
+        &DashboardCrossSwarmAsks.decide(&1, &2, project, id, "reject", request_id(conn))
+      )
+
+  # The authority is read inside the action (`CrossSwarmAsks`, `DreamingDistillation`).
+  defp member_action(conn, slug, action) do
+    user = conn.assigns.current_user
+
+    with {:ok, org, _role} <- member_org(slug, user),
+         {:ok, data} <- action.(org, user) do
+      send_ok(conn, data, 200)
+    else
+      :not_found -> org_not_found(conn)
+      {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
+    end
+  end
+
+  # The role is read again inside the action (`DreamingSkillProposals`); a
+  # non-owner gets the non-member 404 there as well as here.
+  defp owner_action(conn, slug, status, action) do
+    user = conn.assigns.current_user
+
+    with {:ok, org, "owner"} <- member_org(slug, user),
+         {:ok, data} <- action.(org, user) do
+      send_ok(conn, data, status)
+    else
+      {:ok, _org, _role} -> org_not_found(conn)
+      :not_found -> org_not_found(conn)
+      {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
+    end
+  end
+
+  defp daily_brief_swarms(_org, _user, "owner", _swarms), do: :ok
+
+  defp daily_brief_swarms(org, user, role, swarms) do
+    if BridgeForTeams.SwarmGovernance.strict?(org) do
+      swarms
+      |> Enum.reject(&is_nil/1)
+      |> Enum.all?(fn id ->
+        with {:ok, id} <- Ecto.UUID.cast(id),
+             %BridgeForTeams.Schema.Project{org_id: org_id} = project when org_id == org.id <-
+               BridgeForTeams.Repo.get(BridgeForTeams.Schema.Project, id) do
+          BridgeForTeams.SwarmGovernance.org_admin_manages?(project, user.id, role)
+        else
+          _unknown -> false
+        end
+      end)
+      |> if(do: :ok, else: :not_found)
+    else
+      :ok
+    end
+  end
+
+  defp request_id(conn), do: conn |> get_resp_header("x-request-id") |> List.first()
 
   # ---- Feishu / Lark triage (owner/admin; members get the non-member 404) ----
 
   def lark_triage(conn, %{"org" => slug}),
-    do: admin_action(conn, slug, fn org, _user -> DashboardLarkSuiteTriage.overview(org) end)
+    do: triage_action(conn, slug, fn org, _user -> DashboardLarkSuiteTriage.overview(org) end)
 
   def lark_triage_chats(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, fn org, _user -> DashboardLarkSuiteTriage.chats(org, params) end)
+    do:
+      triage_action(conn, slug, fn org, _user -> DashboardLarkSuiteTriage.chats(org, params) end)
 
   def set_lark_triage_source(conn, %{"org" => slug, "connect_id" => id} = params),
-    do: admin_action(conn, slug, &DashboardLarkSuiteTriage.set_source(&1, &2, id, params))
+    do: triage_action(conn, slug, &DashboardLarkSuiteTriage.set_source(&1, &2, id, params))
 
   def add_lark_triage_chats(conn, %{"org" => slug, "connect_id" => id} = params),
-    do: admin_action(conn, slug, &DashboardLarkSuiteTriage.add_chats(&1, &2, id, params))
+    do: triage_action(conn, slug, &DashboardLarkSuiteTriage.add_chats(&1, &2, id, params))
 
   def set_lark_triage_chat(
         conn,
         %{"org" => slug, "connect_id" => id, "chat_id" => chat} = params
       ),
-      do: admin_action(conn, slug, &DashboardLarkSuiteTriage.set_chat(&1, &2, id, chat, params))
+      do: triage_action(conn, slug, &DashboardLarkSuiteTriage.set_chat(&1, &2, id, chat, params))
 
   def lark_triage_activity(conn, %{"org" => slug} = params),
     do:
-      admin_action(conn, slug, fn org, _user -> DashboardLarkSuiteTriage.activity(org, params) end)
+      triage_action(conn, slug, fn org, _user ->
+        DashboardLarkSuiteTriage.activity(org, params)
+      end)
 
   def reveal_lark_triage_text(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, &DashboardLarkSuiteTriage.reveal(&1, &2, params))
+    do: triage_action(conn, slug, &DashboardLarkSuiteTriage.reveal(&1, &2, params))
 
   # ---- Slack triage (owner/admin; members get the non-member 404) ----
 
   def triage(conn, %{"org" => slug}),
-    do: admin_action(conn, slug, fn org, _user -> DashboardTriage.overview(org) end)
+    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.overview(org) end)
 
   def triage_evaluation(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, fn org, _user -> DashboardTriage.evaluation(org, params) end)
+    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.evaluation(org, params) end)
 
   def triage_channels(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, fn org, _user -> DashboardTriage.channels(org, params) end)
+    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.channels(org, params) end)
 
   def set_triage_source(conn, %{"org" => slug, "connect_id" => id} = params),
-    do: admin_action(conn, slug, &DashboardTriage.set_source(&1, &2, id, params))
+    do: triage_action(conn, slug, &DashboardTriage.set_source(&1, &2, id, params))
 
   def set_triage_channel(
         conn,
         %{"org" => slug, "connect_id" => id, "channel_id" => channel} = params
       ),
-      do: admin_action(conn, slug, &DashboardTriage.set_channel(&1, &2, id, channel, params))
+      do: triage_action(conn, slug, &DashboardTriage.set_channel(&1, &2, id, channel, params))
 
   def add_triage_channels(conn, %{"org" => slug, "connect_id" => id} = params),
-    do: admin_action(conn, slug, &DashboardTriage.add_channels(&1, &2, id, params))
+    do: triage_action(conn, slug, &DashboardTriage.add_channels(&1, &2, id, params))
 
   def triage_worker(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, &DashboardTriage.worker(&1, &2, params))
+    do: triage_action(conn, slug, &DashboardTriage.worker(&1, &2, params))
 
   def save_triage_worker(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, &DashboardTriage.save_worker(&1, &2, params))
+    do: triage_action(conn, slug, &DashboardTriage.save_worker(&1, &2, params))
 
   def triage_activity(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, fn org, _user -> DashboardTriage.activity(org, params) end)
+    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.activity(org, params) end)
 
   def reveal_triage_text(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, &DashboardTriage.reveal(&1, &2, params))
+    do: triage_action(conn, slug, &DashboardTriage.reveal(&1, &2, params))
 
   def triage_heatmap(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, fn org, _user -> DashboardTriage.heatmap(org, params) end)
+    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.heatmap(org, params) end)
 
   def triage_processing(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, fn org, _user -> DashboardTriage.processing(org, params) end)
+    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.processing(org, params) end)
 
   def triage_delegation(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, &DashboardTriage.delegation(&1, &2, params))
+    do: triage_action(conn, slug, &DashboardTriage.delegation(&1, &2, params))
 
   def triage_knowledge(conn, %{"org" => slug} = params),
-    do: admin_action(conn, slug, &DashboardTriage.knowledge(&1, &2, params))
+    do: triage_action(conn, slug, &DashboardTriage.knowledge(&1, &2, params))
+
+  # Triage manages the Swarms' chat connects from the organization. Under
+  # strict Swarm governance (`BridgeForTeams.SwarmGovernance`) an org admin
+  # who is not an owner manages no Swarm, so only an owner reaches it.
+  defp triage_action(conn, slug, action) do
+    user = conn.assigns.current_user
+
+    with {:ok, org, role} <- admin_org_role(slug, user),
+         :ok <- triage_role(org, role),
+         {:ok, data} <- action.(org, user) do
+      send_ok(conn, data)
+    else
+      :not_found -> org_not_found(conn)
+      {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
+    end
+  end
+
+  defp triage_role(_org, "owner"), do: :ok
+
+  defp triage_role(org, _admin),
+    do: if(BridgeForTeams.SwarmGovernance.strict?(org), do: :not_found, else: :ok)
 
   defp admin_action(conn, slug, action, render \\ &send_ok/2) do
     user = conn.assigns.current_user
@@ -1767,6 +2065,29 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     end)
   end
 
+  # ---- Strict Agent Swarm governance (read: owner/admin; write: owner) ----
+
+  def settings_swarm_governance(conn, %{"org" => slug}),
+    do: settings_read(conn, slug, fn org, _user -> DashboardSwarmGovernance.policy(org) end)
+
+  def update_settings_swarm_governance(conn, %{"org" => slug} = params) do
+    settings_write(conn, slug, "org.swarm_governance.updated", fn org, user ->
+      DashboardSwarmGovernance.update(org, user, params)
+    end)
+  end
+
+  # ---- CXO global read (read by owners and admins, changed by owners) ----
+
+  def settings_cxo_global_read(conn, %{"org" => slug}),
+    do:
+      settings_read(conn, slug, fn org, _user -> DashboardPersonalLinks.cxo_global_read(org) end)
+
+  def update_settings_cxo_global_read(conn, %{"org" => slug} = params) do
+    settings_write(conn, slug, "org.cxo_global_read.updated", fn org, user ->
+      DashboardPersonalLinks.update_cxo_global_read(org, user, params)
+    end)
+  end
+
   def personal_links(conn, _params),
     do: cli_login_reply(conn, DashboardPersonalLinks.list(conn.assigns.current_user))
 
@@ -1979,8 +2300,12 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
   # Owner/admin pages (Health, Meetings, Data policy, Slack triage): anyone else gets the non-member 404.
   defp admin_org(slug, user) do
+    with {:ok, org, _role} <- admin_org_role(slug, user), do: {:ok, org}
+  end
+
+  defp admin_org_role(slug, user) do
     case member_org(slug, user) do
-      {:ok, org, role} when role in @admin_roles -> {:ok, org}
+      {:ok, org, role} when role in @admin_roles -> {:ok, org, role}
       _ -> :not_found
     end
   end

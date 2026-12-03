@@ -631,6 +631,9 @@ defmodule SalixIM.ConversationServer do
   def desktop_meeting(group_id, conversation_id, owner_id, command, message \\ nil),
     do: call(group_id, conversation_id, {:desktop_meeting, owner_id, command, message})
 
+  def fail_desktop_meeting_delivery(group_id, conversation_id, message, reason),
+    do: call(group_id, conversation_id, {:fail_desktop_meeting_delivery, message, reason})
+
   def join_triage_investigation(group_id, conversation_id, source_id),
     do: call(group_id, conversation_id, {:join_triage_investigation, source_id})
 

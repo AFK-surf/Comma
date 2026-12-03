@@ -249,6 +249,121 @@ defmodule SalixAnalytics.LarkSuite.Reader do
   defp canonical_nonblank?(value),
     do: is_binary(value) and value != "" and value == String.trim(value)
 
+  ## CXO global read: every app of the targets in one query
+
+  @max_apps 500
+  @max_uint64 18_446_744_073_709_551_615
+
+  @doc """
+  One keyword search over many apps of one tenant, for the CXO global read
+  (`SalixIM.CxoImMirrorSearch`). `scope` is
+  `%{"tenant_id" => id, "apps" => %{app_id => floor_us}}` (at most
+  #{@max_apps} apps). The options are those of `search/3`.
+
+  Only group chats are read. A chat is one when one of its rows of these apps
+  has the chat type `group` or `topic_group`, and none has another non-empty
+  chat type (`p2p` and every other type). A chat with no such evidence is
+  left out. Each row also needs `create_time_us >= floor_us` of its app, so
+  the limit counts only rows the caller can show. The `(tenant_id, app_id)`
+  sorting-key prefix bounds the scan, as in `search/3`.
+  """
+  def search_group_chats(scope, opts \\ [], _region)
+
+  def search_group_chats(%{"tenant_id" => tenant_id, "apps" => apps}, opts, region)
+      when is_map(apps) and is_list(opts) do
+    with true <- canonical_nonblank?(tenant_id) or {:error, region.invalid_scope},
+         {:ok, app_ids, floors} <- validate_apps(apps, region),
+         {:ok, parsed} <- validate_options(opts, region),
+         {:ok, rows} <-
+           ClickHouseRead.run(
+             &group_chats_sql(&1, parsed, region),
+             group_chats_binds(tenant_id, app_ids, floors, parsed),
+             query: "feishu_mirror_search"
+           ),
+         :ok <- validate_group_chat_rows(rows, tenant_id, apps, parsed, region) do
+      page = Enum.take(rows, parsed.limit)
+      {:ok, %{messages: page, next_cursor: nil, has_more?: length(rows) > parsed.limit}}
+    end
+  end
+
+  def search_group_chats(_scope, _opts, region), do: {:error, region.invalid_scope}
+
+  defp validate_apps(apps, region) do
+    pairs = Enum.sort(apps)
+
+    if pairs != [] and length(pairs) <= @max_apps and
+         Enum.all?(pairs, fn {app_id, floor} -> id?(app_id) and valid_uint?(floor) end) do
+      {:ok, Enum.map(pairs, &elem(&1, 0)), Enum.map(pairs, &elem(&1, 1))}
+    else
+      {:error, region.invalid_scope}
+    end
+  end
+
+  # The chat-type evidence reads the same `(tenant_id, app_id)` prefix as the
+  # outer query, once per query (an uncorrelated `IN`).
+  defp group_chats_sql(database, parsed, region) do
+    compare = if(parsed.desc?, do: "<", else: ">")
+    order = if(parsed.desc?, do: "DESC", else: "ASC")
+
+    """
+    SELECT #{Enum.join(@row_keys, ", ")}
+    FROM #{database}.#{region.table} FINAL
+    WHERE tenant_id = {tenant_id:String}
+      AND app_id IN {app_ids:Array(String)}
+      AND deleted = false
+      AND create_time_us > 0
+      AND create_time_us >= transform(app_id, {app_ids:Array(String)}, {floors:Array(UInt64)},
+                                      toUInt64(#{@max_uint64}))
+      AND chat_id IN (
+        SELECT chat_id
+        FROM #{database}.#{region.table}
+        WHERE tenant_id = {tenant_id:String}
+          AND app_id IN {app_ids:Array(String)}
+          AND ({has_chat:UInt8} = 0 OR chat_id = {chat_id:String})
+        GROUP BY chat_id
+        HAVING countIf(chat_type IN ('group', 'topic_group')) > 0
+           AND countIf(chat_type NOT IN ('', 'group', 'topic_group')) = 0
+      )
+      AND ({has_chat:UInt8} = 0 OR chat_id = {chat_id:String})
+      AND ({has_thread:UInt8} = 0 OR thread_id = {thread_id:String})
+      AND ({has_actor:UInt8} = 0 OR actor_id = {actor_id:String})
+      AND ({has_file:UInt8} = 0 OR file_count > 0)
+      AND ({has_after:UInt8} = 0 OR create_time_us >= {after_us:UInt64})
+      AND ({has_before:UInt8} = 0 OR create_time_us < {before_us:UInt64})
+      AND #{term_predicates(parsed.groups, length(parsed.exclude_patterns))}
+      AND ({has_cursor:UInt8} = 0 OR
+           (create_time_us, message_id) #{compare}
+             ({cursor_ts_us:UInt64}, {cursor_message_id:String}))
+    ORDER BY create_time_us #{order}, message_id #{order}, app_id #{order}
+    LIMIT {limit:UInt32}
+    FORMAT JSONEachRow
+    """
+  end
+
+  defp group_chats_binds(tenant_id, app_ids, floors, parsed) do
+    [
+      app_ids: array(app_ids),
+      floors: "[" <> Enum.map_join(floors, ",", &Integer.to_string/1) <> "]"
+    ] ++ Keyword.delete(binds(%{"tenant_id" => tenant_id}, parsed), :app_id)
+  end
+
+  # As `validate_rows/4`: a row of another tenant or app, or older than its
+  # app's floor, fails the whole result.
+  defp validate_group_chat_rows(rows, tenant_id, apps, parsed, region) when is_list(rows) do
+    valid? =
+      Enum.all?(rows, fn row ->
+        is_map(row) and is_binary(row["app_id"]) and
+          valid_row?(row, %{"tenant_id" => tenant_id, "app_id" => row["app_id"]}, parsed) and
+          Map.has_key?(apps, row["app_id"]) and row["create_time_us"] > 0 and
+          row["create_time_us"] >= Map.fetch!(apps, row["app_id"])
+      end)
+
+    if valid?, do: :ok, else: {:error, region.invalid_row}
+  end
+
+  defp validate_group_chat_rows(_rows, _tenant_id, _apps, _parsed, region),
+    do: {:error, region.invalid_row}
+
   ## Daily brief reads
 
   @max_brief_ids 500

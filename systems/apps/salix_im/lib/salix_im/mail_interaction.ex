@@ -650,12 +650,6 @@ defmodule SalixIM.MailInteraction do
             cond do
               action in ~w(notify quiet) ->
                 %{"decision" => action, "reason" => command["reason"], "decided_at" => now}
-                |> then(
-                  &if(action == "quiet" and command["reason_kind"] == "new_evidence",
-                    do: Map.put(&1, "reason_kind", "new_evidence"),
-                    else: &1
-                  )
-                )
 
               action == "present" and is_map(command["direct_home"]) ->
                 %{
@@ -675,13 +669,9 @@ defmodule SalixIM.MailInteraction do
           "pending" => %{"command" => command, "old_schedule_id" => old_schedule}
         })
         |> maybe_put_entry_field("channel", command["channel"] || base["channel"])
-        |> maybe_put_entry_field(
-          "display_names",
-          if(action == "present" and is_map(command["display_names"]),
-            do: sanitize_display_names(command["display_names"]),
-            else: base["display_names"]
-          )
-        )
+        |> then(fn map ->
+          if action == "present", do: Map.delete(map, "presented_seq"), else: map
+        end)
 
       {:ok, next}
     else
@@ -922,217 +912,9 @@ defmodule SalixIM.MailInteraction do
   def public(value),
     do:
       value
-      |> Map.drop(~w(pending last_command display_names))
+      |> Map.drop(~w(pending last_command display_names presented_seq))
       |> Map.put("saving", not is_nil(value["pending"]))
-
-  @slack_id_re ~r/^[CDGWU][A-Z0-9]{7,}$/
-  @slack_user_mention_re ~r/<@([UW][A-Z0-9]+)(?:\|([^>]*))?>/
-  @slack_channel_mention_re ~r/<#([CG][A-Z0-9]+)(?:\|([^>]*))?>/
-  @slack_permalink_channel_re ~r</archives/([CG][A-Z0-9]+)/p\d+>
-  @lark_permalink_chat_re ~r/[?&]openChatId=(oc_[A-Za-z0-9_-]+)/
-  @protected_segment_re ~r/(```[\s\S]*?```|`[^`\n]+`|https?:\/\/[^\s<>\]\)"'）】，。；、|]+)/u
-
-  @doc """
-  Deterministically humanizes raw Slack/Feishu platform IDs in Home agent
-  content blocks using resolved display names already persisted on the Home
-  conversation's `mail_interactions` metadata, without altering URLs or code.
-  """
-  def humanize_home_content(content, conversation)
-      when is_list(content) and is_map(conversation) do
-    names = home_display_names(conversation)
-
-    Enum.map(content, fn
-      %{"type" => "text", "text" => text} = block when is_binary(text) ->
-        Map.put(block, "text", humanize_home_text(text, names))
-
-      %{"type" => "question"} = block ->
-        block
-        |> update_binary_key("prompt", &humanize_home_text(&1, names))
-        |> update_question_choices(&humanize_home_text(&1, names))
-
-      other ->
-        other
-    end)
-  end
-
-  def humanize_home_content(content, _conversation), do: content
 
   defp maybe_put_entry_field(map, _key, value) when value in [nil, "", %{}], do: map
   defp maybe_put_entry_field(map, key, value), do: Map.put(map, key, value)
-
-  defp sanitize_display_names(names) when is_map(names) do
-    for group <- ~w(channels users lark_chats),
-        entries when is_map(entries) <- [names[group]],
-        cleaned =
-          entries
-          |> Enum.filter(fn {k, v} ->
-            is_binary(k) and byte_size(k) in 1..80 and is_binary(v) and
-              String.trim(v) != "" and byte_size(v) <= 120
-          end)
-          |> Enum.take(16)
-          |> Map.new(fn {k, v} -> {k, String.trim(v)} end),
-        map_size(cleaned) > 0,
-        into: %{},
-        do: {group, cleaned}
-  end
-
-  defp sanitize_display_names(_other), do: nil
-
-  defp home_display_names(conversation) do
-    Enum.reduce(entries(conversation), %{channels: %{}, users: %{}, lark_chats: %{}}, fn
-      {_key, %{} = entry}, acc ->
-        stored = if is_map(entry["display_names"]), do: entry["display_names"], else: %{}
-
-        channels =
-          acc.channels
-          |> merge_display_map(stored["channels"])
-          |> maybe_put_url_channel(entry["source_url"], entry["channel"])
-
-        users = merge_display_map(acc.users, stored["users"])
-
-        lark_chats =
-          acc.lark_chats
-          |> merge_display_map(stored["lark_chats"])
-          |> maybe_put_url_lark_chat(entry["source_url"], entry["channel"])
-
-        %{channels: channels, users: users, lark_chats: lark_chats}
-
-      _other, acc ->
-        acc
-    end)
-  end
-
-  defp merge_display_map(acc, %{} = map) do
-    Enum.reduce(map, acc, fn {id, label}, inner ->
-      if is_binary(id) and usable_display_label?(id, label),
-        do: Map.put(inner, id, String.trim(label)),
-        else: inner
-    end)
-  end
-
-  defp merge_display_map(acc, _other), do: acc
-
-  defp maybe_put_url_channel(acc, url, channel) when is_binary(url) and is_binary(channel) do
-    name = channel |> String.trim() |> String.trim_leading("#")
-
-    with [_, channel_id] <- Regex.run(@slack_permalink_channel_re, url),
-         true <- usable_display_label?(channel_id, name) do
-      Map.put_new(acc, channel_id, name)
-    else
-      _ -> acc
-    end
-  end
-
-  defp maybe_put_url_channel(acc, _url, _channel), do: acc
-
-  defp maybe_put_url_lark_chat(acc, url, channel) when is_binary(url) and is_binary(channel) do
-    name = String.trim(channel)
-
-    with [_, chat_id] <- Regex.run(@lark_permalink_chat_re, url),
-         true <- name != "" and name != chat_id do
-      Map.put_new(acc, chat_id, name)
-    else
-      _ -> acc
-    end
-  end
-
-  defp maybe_put_url_lark_chat(acc, _url, _channel), do: acc
-
-  defp humanize_home_text(text, %{channels: channels, users: users, lark_chats: lark_chats})
-       when is_binary(text) do
-    @protected_segment_re
-    |> Regex.split(text, include_captures: true)
-    |> Enum.map_join(fn segment ->
-      if protected_segment?(segment) do
-        segment
-      else
-        segment
-        |> replace_slack_markup(users, channels)
-        |> replace_known_channels(channels)
-        |> replace_known_users(users)
-        |> replace_known_lark_chats(lark_chats)
-      end
-    end)
-  end
-
-  defp protected_segment?(segment) do
-    String.starts_with?(segment, ["```", "`", "http://", "https://"])
-  end
-
-  defp replace_slack_markup(text, users, channels) do
-    text
-    |> then(fn body ->
-      Regex.replace(@slack_user_mention_re, body, fn full, user_id, label ->
-        cond do
-          usable_display_label?(user_id, label) -> "@" <> String.trim(label)
-          is_binary(users[user_id]) -> "@" <> users[user_id]
-          true -> full
-        end
-      end)
-    end)
-    |> then(fn body ->
-      Regex.replace(@slack_channel_mention_re, body, fn full, channel_id, label ->
-        cond do
-          usable_display_label?(channel_id, label) -> "#" <> String.trim(label)
-          is_binary(channels[channel_id]) -> "#" <> channels[channel_id]
-          true -> full
-        end
-      end)
-    end)
-    |> String.replace(~r/<!(here|channel|everyone)(?:\|[^>]*)?>/, "@\\1")
-    |> String.replace(~r/<!subteam\^[^|>]+\|([^>]+)>/, "\\1")
-    |> String.replace(~r/<!date\^[^|>]+\|([^>]+)>/, "\\1")
-  end
-
-  defp replace_known_channels(text, channels) do
-    Enum.reduce(channels, text, fn {channel_id, channel_name}, acc ->
-      escaped = Regex.escape(channel_id)
-      String.replace(acc, ~r/(?<![A-Za-z0-9_\/])#?#{escaped}(?![A-Za-z0-9])/, "#" <> channel_name)
-    end)
-  end
-
-  defp replace_known_users(text, users) do
-    Enum.reduce(users, text, fn {user_id, user_name}, acc ->
-      escaped = Regex.escape(user_id)
-      String.replace(acc, ~r/(?<![A-Za-z0-9_\/])@#{escaped}(?![A-Za-z0-9])/, "@" <> user_name)
-    end)
-  end
-
-  defp replace_known_lark_chats(text, lark_chats) do
-    Enum.reduce(lark_chats, text, fn {chat_id, chat_name}, acc ->
-      escaped = Regex.escape(chat_id)
-      String.replace(acc, ~r/(?<![A-Za-z0-9_\/])#?#{escaped}(?![A-Za-z0-9_-])/, chat_name)
-    end)
-  end
-
-  defp usable_display_label?(id, label) when is_binary(label) do
-    trimmed = String.trim(label)
-    trimmed != "" and trimmed != id and not Regex.match?(@slack_id_re, trimmed)
-  end
-
-  defp usable_display_label?(_id, _label), do: false
-
-  defp update_binary_key(map, key, fun) do
-    case map[key] do
-      val when is_binary(val) -> Map.put(map, key, fun.(val))
-      _ -> map
-    end
-  end
-
-  defp update_question_choices(%{"choices" => choices} = block, fun) when is_list(choices) do
-    updated =
-      Enum.map(choices, fn
-        %{} = choice ->
-          choice
-          |> update_binary_key("label", fun)
-          |> update_binary_key("description", fun)
-
-        other ->
-          other
-      end)
-
-    Map.put(block, "choices", updated)
-  end
-
-  defp update_question_choices(block, _fun), do: block
 end

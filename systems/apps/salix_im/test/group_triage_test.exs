@@ -78,6 +78,17 @@ defmodule SalixIM.GroupTriageTest do
     end
   end
 
+  # The Swarm's Router runs on CMFT, or its CMFT mode cannot be read now.
+  defmodule RouterVoice do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:ok, :router}
+  end
+
+  defmodule UnreadableVoice do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:error, :cft_unavailable}
+  end
+
   defmodule NoWorker do
     @moduledoc false
     def delegate(_batch, _connect, _decision), do: {:error, :worker_unavailable}
@@ -326,6 +337,79 @@ defmodule SalixIM.GroupTriageTest do
       assert [{_id, "applied"}] = run()
       assert length(Platform.writes()) == writes
     end
+  end
+
+  for provider <- ~w(feishu lark) do
+    @provider provider
+
+    test "#{provider}: a Swarm whose Router runs on CMFT hands the batch to the Router without evaluating or writing",
+         %{connects: connects} do
+      connect = connects[@provider]
+      owner = SystemsRuntime.Proc.self()
+
+      decide(fn _request, _identity -> flunk("group triage does not evaluate a CMFT Swarm") end)
+
+      handoff = fn group_id, content, metadata, source_id ->
+        SystemsRuntime.Proc.send(owner, {:router_handoff, group_id, content, metadata, source_id})
+        {:ok, :queued}
+      end
+
+      assert {:ok, _ack} = deliver(@provider, connect, envelope("om_1"))
+      assert {:ok, _ack} = deliver(@provider, connect, envelope("om_2", text: "日志在这"))
+      writes = length(Platform.writes())
+
+      assert [{batch_id, "applied"}] =
+               run(voice_port: RouterVoice, router_handoff: handoff)
+
+      assert_received {:router_handoff, group_id, content, metadata, source_id}
+      assert group_id == connect["group_id"]
+      assert source_id == "im_provider:#{@provider}:#{connect["connect_id"]}:triage:#{batch_id}"
+      assert content =~ "部署失败了，谁知道原因？"
+      assert content =~ "日志在这"
+
+      assert %{"provider" => @provider, "chat_id" => @chat, "message_id" => "om_2"} = metadata
+
+      refute_received {:evaluated, _request, _identity}
+      assert length(Platform.writes()) == writes
+      assert [[_, _, "applied"]] = batches()
+    end
+  end
+
+  test "an unreadable CMFT mode keeps the batch for a later retry; a newer batch does not supersede it",
+       %{connects: connects} do
+    owner = SystemsRuntime.Proc.self()
+    decide(fn _request, _identity -> flunk("group triage does not evaluate without the mode") end)
+    assert {:ok, _ack} = deliver("lark", connects["lark"], envelope("om_1"))
+    writes = length(Platform.writes())
+
+    assert [{_batch_id, "retry"}] = run(voice_port: UnreadableVoice)
+
+    refute_received {:evaluated, _request, _identity}
+    assert length(Platform.writes()) == writes
+    assert [["lark", ["om_1"], "claimed"]] = batches()
+
+    # Someone writes again while the claim waits; once the mode reads, the
+    # Router gets both batches.
+    assert {:ok, _ack} = deliver("lark", connects["lark"], envelope("om_2", text: "还在吗"))
+
+    handoff = fn _group_id, content, _metadata, source_id ->
+      SystemsRuntime.Proc.send(owner, {:router_handoff, content, source_id})
+      {:ok, :queued}
+    end
+
+    past_lease = [now: DateTime.add(SystemsClock.utc_now(), 300, :second)]
+
+    assert [{_, "applied"}, {_, "applied"}] =
+             Worker.process_once(
+               past_lease ++
+                 [evaluator: Evaluator, voice_port: RouterVoice, router_handoff: handoff]
+             )
+
+    assert_received {:router_handoff, first, _}
+    assert_received {:router_handoff, second, _}
+    assert Enum.any?([first, second], &(&1 =~ "部署失败了"))
+    assert Enum.any?([first, second], &(&1 =~ "还在吗"))
+    assert length(Platform.writes()) == writes
   end
 
   test "a person writing again while the model thinks makes the batch stale", %{

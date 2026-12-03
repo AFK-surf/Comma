@@ -46,5 +46,7 @@ export type ThreadTurnsProps = {
   /** A row's place among its neighbours, by its message or draft. */
   rowRelationshipProps: (relationshipId: string | undefined) => RowRelationshipProps;
   rows: ThreadRowBindings;
+  /** Suppresses the first entry's timestamp when an origin message above already opened the timestamp. */
+  suppressFirstTimestamp?: boolean | undefined;
   visibleTurns: ConversationTurn[];
 };

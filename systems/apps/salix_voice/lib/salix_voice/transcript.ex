@@ -100,9 +100,55 @@ defmodule SalixVoice.Transcript do
     |> Enum.reverse()
     |> Enum.reduce_while({[], 0}, fn {_role, text} = turn, {kept, size} ->
       size = size + byte_size(text)
-      if size > max_bytes, do: {:halt, {kept, size}}, else: {:cont, {[turn | kept], size}}
+
+      if max_bytes != :infinity and size > max_bytes,
+        do: {:halt, {kept, size}},
+        else: {:cont, {[turn | kept], size}}
     end)
     |> elem(0)
+  end
+
+  @doc """
+  The newest turns of the call, oldest first: at most `max_turns`, within
+  `max_bytes` of text, without caller fragments no delegation has taken yet.
+  A newest turn longer than `max_bytes` keeps its end.
+  Each delegation carries this window, so the Router can resolve what the
+  caller refers to ("send that to him").
+  """
+  def recent_turns(%__MODULE__{} = ledger, max_turns \\ 6, max_bytes \\ 3_000) do
+    # Caller fragments not yet handed to a delegation belong to a later request.
+    pending = MapSet.new(ledger.pending_caller)
+
+    %{ledger | entries: Enum.reject(ledger.entries, &MapSet.member?(pending, &1))}
+    |> turns(:infinity)
+    |> Enum.reverse()
+    |> Enum.take(max_turns)
+    |> Enum.reduce_while({[], 0}, fn {role, text}, {kept, size} ->
+      cond do
+        size + byte_size(text) <= max_bytes ->
+          {:cont, {[{role, text} | kept], size + byte_size(text)}}
+
+        kept == [] ->
+          {:halt, {[{role, tail(text, max_bytes)}], max_bytes}}
+
+        true ->
+          {:halt, {kept, size}}
+      end
+    end)
+    |> elem(0)
+  end
+
+  # The end of `text` within `max_bytes`, on a grapheme boundary.
+  defp tail(text, max_bytes) do
+    text
+    |> String.graphemes()
+    |> Enum.reverse()
+    |> Enum.reduce_while({[], 0}, fn grapheme, {acc, size} ->
+      size = size + byte_size(grapheme)
+      if size > max_bytes - 3, do: {:halt, {acc, size}}, else: {:cont, {[grapheme | acc], size}}
+    end)
+    |> elem(0)
+    |> then(&("…" <> Enum.join(&1)))
   end
 
   @doc "Join fragments, adding a space only where neither side has one."

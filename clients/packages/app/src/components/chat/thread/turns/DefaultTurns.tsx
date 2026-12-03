@@ -44,6 +44,7 @@ export function DefaultTurns({
   },
   scrollEnabled,
   showMessageActions,
+  suppressFirstTimestamp = false,
   visibleTurns,
 }: ThreadTurnsProps & {
   anchoredTails: readonly AnchoredTail[] | undefined;
@@ -54,6 +55,9 @@ export function DefaultTurns({
   showMessageActions: boolean;
 }) {
   const messagesApi = useCommaMessages();
+  const firstEntryKey = suppressFirstTimestamp
+    ? visibleTurns[0]?.entries[0]?.key
+    : undefined;
   const renderEntry = useCallback(
     (entry: ConversationEntry, turn: ConversationTurn) => {
       const row =
@@ -107,7 +111,7 @@ export function DefaultTurns({
           </div>
         );
       }
-      if (entry.timestamp) {
+      if (entry.timestamp && entry.key !== firstEntryKey) {
         const isUser = entry.kind === "message" && entry.message.role === "user";
         const timedId =
           entry.kind === "message"
@@ -129,6 +133,7 @@ export function DefaultTurns({
       return [...precedingRows, keyedRow];
     },
     [
+      firstEntryKey,
       groupId,
       live,
       historyBoundaryMessageId,

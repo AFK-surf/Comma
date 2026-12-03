@@ -504,6 +504,7 @@ defmodule Salix.Control.OAuthBindings do
       "connection_id" => binding["connection_id"],
       "enabled" => enabled,
       "owner" => conn["owner"],
+      "authorized_by" => conn["authorized_by"],
       "provider_account_id" => conn["provider_account_id"] || "",
       "provider_account_name" => conn["provider_account_name"] || "",
       "scopes" => conn["scopes"] || [],

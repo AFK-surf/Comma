@@ -56,6 +56,7 @@ object ProviderMarks {
         "googlecalendar" to R.drawable.provider_googlecalendar,
         "googlecolab" to R.drawable.provider_googlecolab,
         "googledrive" to R.drawable.provider_googledrive,
+        "googlemeet" to R.drawable.provider_googlemeet,
         "hubspot" to R.drawable.provider_hubspot,
         "imessage" to R.drawable.provider_imessage,
         "lark" to R.drawable.provider_lark,

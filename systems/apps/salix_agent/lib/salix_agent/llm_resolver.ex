@@ -21,7 +21,7 @@ defmodule SalixAgent.LlmResolver do
   @callback resolve_record(agent_record :: map()) :: {:ok, map() | nil} | {:error, term()}
   @optional_callbacks resolve_record: 1
 
-  @triage_effort_floor_order ~w(high medium)
+  @triage_effort_floor_order ~w(medium)
   @effort_rank %{
     nil => 0,
     "" => 0,

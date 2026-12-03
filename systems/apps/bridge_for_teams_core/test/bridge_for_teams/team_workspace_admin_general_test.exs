@@ -81,12 +81,12 @@ defmodule BridgeForTeams.TeamWorkspaceAdminGeneralTest do
     )
   end
 
-  defp pending_projection_rows(org) do
+  defp projection_rows(org) do
     Repo.all(
       from(r in ReconcileOutbox,
         where:
           r.op == "team_workspace_projection" and r.aggregate_id == ^org.id and
-            r.status == "pending"
+            r.status in ["pending", "done"]
       )
     )
   end
@@ -131,7 +131,7 @@ defmodule BridgeForTeams.TeamWorkspaceAdminGeneralTest do
       assert org_id == org.id
       assert dto["icon_hash"] == :crypto.hash(:sha256, @icon) |> Base.encode16(case: :lower)
       refute Map.has_key?(dto, "icon")
-      assert [_] = pending_projection_rows(org)
+      assert [_] = projection_rows(org)
 
       assert [audit] = audits(org, "org.settings.updated")
       assert audit.result == "ok"
@@ -176,7 +176,7 @@ defmodule BridgeForTeams.TeamWorkspaceAdminGeneralTest do
       stored = Repo.get!(Organization, org.id)
       assert {stored.name, stored.slug, stored.status} == {org.name, org.slug, "active"}
       assert stored.team_projection_version == 0
-      assert pending_projection_rows(org) == []
+      assert projection_rows(org) == []
 
       # The taken slug hit the unique index inside the locked transaction; its
       # refusal row is written after the rollback, with the Comma source.
@@ -204,7 +204,7 @@ defmodule BridgeForTeams.TeamWorkspaceAdminGeneralTest do
                "team_projection_version" => 1
              } = dto
 
-      assert [_] = pending_projection_rows(org)
+      assert [_] = projection_rows(org)
 
       assert [audit] = audits(org, "org.model_settings.updated")
       assert audit.metadata["source"] == "comma_agent"

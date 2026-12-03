@@ -21,12 +21,14 @@ enum CallOutput: Equatable, Sendable {
 /// The call's audio session, microphone and speaker: one voice-processing `AVAudioEngine`, so the
 /// agent's voice is cancelled from the microphone. The call protocol lives in `VoiceSession`.
 ///
-/// Microphone frames go to `onFrame` as 20 ms of 24 kHz mono PCM16. The agent's audio is scheduled on
-/// one player node; a mark completes when every buffer before it has been played back by the hardware.
+/// Microphone frames go to `onFrame` as 20 ms of 24 kHz mono PCM16. The agent's audio goes into a
+/// `VoiceJitterBuffer` that one source node pulls from continuously: playback starts once enough audio is
+/// buffered, never stops between packets, and fades at every edge. A mark completes once the frames before it
+/// have been rendered.
 final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
-    /// The server writes at most ~0.6 s ahead and tolerates playback 8 s behind; this only caps memory.
-    private static let maxPendingFrames = 24_000 * 10
     private static let ringbackGap: TimeInterval = 3
+    /// About 23 level reports a second.
+    private static let levelFrames = 1024
 
     var onFrame: (@Sendable (Data) -> Void)?
     /// The agent's first audio reached the speaker.
@@ -41,22 +43,24 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
     var onFailure: (@Sendable (String) -> Void)?
 
     private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private let buffer = VoiceJitterBuffer()
+    private lazy var player: AVAudioSourceNode = AVAudioSourceNode(format: playbackFormat) { [weak self] silence, _, frames, list in
+        self?.render(silence, frames, list) ?? noErr
+    }
     private let ringer = AVAudioPlayerNode()
+    /// Owner callbacks leave the audio thread through this queue.
+    private let events = DispatchQueue(label: "surf.comma.call.playback", qos: .userInitiated)
     private let playbackFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: VoiceProtocol.sampleRate,
                                                channels: 1, interleaved: false)!
     private let uplinkFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: VoiceProtocol.sampleRate,
                                              channels: 1, interleaved: true)!
     private let lock = NSLock()
     private var running = false
-    private var epoch = 0
-    private var scheduled = 0
-    private var played = 0
-    private var pendingFrames = 0
-    private var marks: [(target: Int, callback: @Sendable () -> Void)] = []
     private var reportedPlayback = false
-    private var speaking = false
     private var ringing = false
+    /// Touched only on the render thread.
+    private var levelSum: Float = 0
+    private var levelFramesSoFar = 0
     /// The looping ringback buffer; an engine restart drops what the ringer had scheduled, so it is queued again.
     private var tone: AVAudioPCMBuffer?
     /// Touched only from the input tap's thread. Rebuilt whenever the tap's format changes, as it does when a
@@ -67,11 +71,12 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
 
     /// Playback accounting for local diagnostics; counts only.
     var progress: String {
-        let (epoch, scheduled, played, frames, marks) = lock.withLock { (epoch, scheduled, played, pendingFrames, marks.count) }
-        let time = player.lastRenderTime.flatMap { player.playerTime(forNodeTime: $0) }.map { String(Int($0.sampleTime)) } ?? "none"
-        return "epoch=\(epoch) scheduled=\(scheduled) played=\(played) pending_frames=\(frames) marks=\(marks) "
-            + "engine=\(engine.isRunning) player=\(player.isPlaying) player_time=\(time)"
+        let metrics = buffer.metrics
+        return "pending_frames=\(buffer.pendingFrames) target_ms=\(metrics.bufferMilliseconds) underruns=\(metrics.underruns) "
+            + "engine=\(engine.isRunning)"
     }
+
+    var playbackMetrics: VoicePlaybackMetrics? { buffer.metrics }
 
     // MARK: Lifetime
 
@@ -100,16 +105,11 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
             self.tone = tone
             engine.connect(ringer, to: engine.mainMixerNode, format: tone?.format ?? playbackFormat)
             try installInputTap()
-            // What the player renders, not what arrived: the level follows the voice as it is heard.
-            player.installTap(onBus: 0, bufferSize: 1024, format: playbackFormat) { [weak self] buffer, _ in
-                self?.measure(buffer)
-            }
             // Observed before the engine starts, so a configuration change during startup is not missed.
             observe(session)
+            lock.withLock { running = true }
             engine.prepare()
             try engine.start()
-            player.play()
-            lock.withLock { running = true }
             if let tone { startRinging(tone) }
             reportOutput()
         } catch {
@@ -119,12 +119,12 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
     }
 
     func stop() {
-        lock.withLock { running = false; ringing = false; marks.removeAll(); epoch += 1 }
+        lock.withLock { running = false; ringing = false }
+        buffer.clear()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
         engine.inputNode.removeTap(onBus: 0)
-        player.removeTap(onBus: 0)
-        player.stop(); ringer.stop()
+        ringer.stop()
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -190,86 +190,67 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
         }
     }
 
-    // MARK: Output level
+    // MARK: Levels
 
-    /// The buffer's loudness in decibels, mapped from -50 dB (0) to -10 dB (1). Touched only from the player tap's thread.
-    private func measure(_ buffer: AVAudioPCMBuffer) {
-        guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
-        var sum: Float = 0
-        for index in 0..<Int(buffer.frameLength) { sum += samples[index] * samples[index] }
-        let rms = (sum / Float(buffer.frameLength)).squareRoot()
-        let decibels = 20 * log10(max(rms, 1e-6))
-        onLevel?(Double(min(max((decibels + 50) / 40, 0), 1)))
+    /// Loudness in decibels, mapped from -50 dB (0) to -10 dB (1).
+    static func level(meanSquare: Float) -> Double {
+        let decibels = 10 * log10(max(meanSquare, 1e-12))
+        return Double(min(max((decibels + 50) / 40, 0), 1))
+    }
+
+    // MARK: Render
+
+    /// Runs on the audio device's thread: pulls from the jitter buffer and hands what changed to `events`.
+    private func render(_ silence: UnsafeMutablePointer<ObjCBool>, _ frames: AVAudioFrameCount,
+                        _ list: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
+        let buffers = UnsafeMutableAudioBufferListPointer(list)
+        guard let first = buffers.first, let data = first.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+        let count = Int(frames)
+        let rendered = buffer.render(into: data, frames: count)
+        for extra in buffers.dropFirst() {
+            extra.mData?.copyMemory(from: data, byteCount: Int(extra.mDataByteSize))
+        }
+        if rendered.meanSquare == 0 && rendered.speaking == nil && rendered.reached.isEmpty && !rendered.firstAudio {
+            silence.pointee = true
+        }
+        levelSum += rendered.meanSquare * Float(count)
+        levelFramesSoFar += count
+        let level: Double? = levelFramesSoFar >= Self.levelFrames ? Self.level(meanSquare: levelSum / Float(levelFramesSoFar)) : nil
+        if level != nil { levelSum = 0; levelFramesSoFar = 0 }
+        let reached = rendered.reached, firstAudio = rendered.firstAudio, speaking = rendered.speaking
+        guard level != nil || !reached.isEmpty || firstAudio || speaking != nil else { return noErr }
+        events.async { [weak self] in
+            reached.forEach { $0() }
+            guard let self else { return }
+            if firstAudio { self.firstPlayback() }
+            if let speaking { self.onSpeaking?(speaking) }
+            if let level { self.onLevel?(level) }
+        }
+        return noErr
+    }
+
+    private func firstPlayback() {
+        let first = lock.withLock { () -> Bool in defer { reportedPlayback = true }; return !reportedPlayback }
+        guard first else { return }
+        stopRinging()
+        onPlaybackStarted?()
     }
 
     // MARK: VoicePlaybackSink
 
     func play(_ pcm: Data) throws {
-        let frames = pcm.count / 2
-        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(frames)),
-              let channel = buffer.floatChannelData?[0] else { return }
-        buffer.frameLength = AVAudioFrameCount(frames)
-        pcm.withUnsafeBytes { raw in
-            for index in 0..<frames {
-                let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))
-                channel[index] = Float(sample) / 32_768
-            }
-        }
-        let (epoch, index, becameSpeaking) = try lock.withLock { () throws -> (Int, Int, Bool) in
-            guard running else { throw CommaError.invalidInput("Call audio stopped.") }
-            guard pendingFrames + frames <= Self.maxPendingFrames else { throw CommaError.invalidInput("Call playback is too far behind.") }
-            scheduled += 1
-            pendingFrames += frames
-            let became = !speaking
-            speaking = true
-            return (self.epoch, scheduled, became)
-        }
-        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            self?.playedBack(index, frames: frames, epoch: epoch)
-        }
-        if becameSpeaking { onSpeaking?(true) }
+        guard lock.withLock({ running }) else { throw CommaError.invalidInput("Call audio stopped.") }
+        try buffer.write(pcm)
     }
 
     func mark(_ onPlayed: @escaping @Sendable () -> Void) throws {
-        let now = try lock.withLock { () throws -> Bool in
-            guard running else { throw CommaError.invalidInput("Call audio stopped.") }
-            if scheduled <= played { return true }
-            marks.append((scheduled, onPlayed))
-            return false
-        }
-        if now { DispatchQueue.global(qos: .userInitiated).async(execute: onPlayed) }
+        guard lock.withLock({ running }) else { throw CommaError.invalidInput("Call audio stopped.") }
+        if buffer.mark(onPlayed) { events.async(execute: onPlayed) }
     }
 
+    /// Barge-in: the voice fades out over 10 ms rather than stopping mid-sample.
     func clear() {
-        let wasSpeaking = lock.withLock { () -> Bool in
-            epoch += 1
-            scheduled = 0; played = 0; pendingFrames = 0
-            marks.removeAll()
-            defer { speaking = false }
-            return speaking
-        }
-        // Outside the lock: stop() may call the dropped buffers' completions on this thread.
-        player.stop()
-        if lock.withLock({ running }) { player.play() }
-        if wasSpeaking { onSpeaking?(false) }
-    }
-
-    private func playedBack(_ index: Int, frames: Int, epoch: Int) {
-        let (reached, first, quiet) = lock.withLock { () -> ([@Sendable () -> Void], Bool, Bool) in
-            guard running, epoch == self.epoch else { return ([], false, false) }
-            played = max(played, index)
-            pendingFrames = max(0, pendingFrames - frames)
-            let reached = marks.filter { $0.target <= played }.map(\.callback)
-            marks.removeAll { $0.target <= played }
-            let first = !reportedPlayback
-            reportedPlayback = true
-            let quiet = speaking && played >= scheduled
-            if quiet { speaking = false }
-            return (reached, first, quiet)
-        }
-        reached.forEach { $0() }
-        if first { stopRinging(); onPlaybackStarted?() }
-        if quiet { onSpeaking?(false) }
+        if buffer.clear() { events.async { [weak self] in self?.onSpeaking?(false) } }
     }
 
     // MARK: Ringback
@@ -332,24 +313,16 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
 
     private static let log = Logger(subsystem: "surf.comma.ios", category: "voice-call")
 
-    /// A route change can stop the engine; resume it. Audio queued at that moment is lost, so its marks
-    /// complete now: the server paces from them and would otherwise see playback stall.
+    /// A route change can stop the engine; resume it. The jitter buffer keeps its audio and marks, and the source
+    /// node pulls from it again once the engine runs.
     private func restartAfterConfigurationChange() {
         guard lock.withLock({ running }), !engine.isRunning else { return }
         Self.log.info("Call audio: engine configuration changed; restarting")
-        let (dropped, wasSpeaking) = lock.withLock { () -> ([@Sendable () -> Void], Bool) in
-            defer { epoch += 1; scheduled = 0; played = 0; pendingFrames = 0; marks.removeAll(); speaking = false }
-            return (marks.map(\.callback), speaking)
-        }
-        player.stop()
-        dropped.forEach { $0() }
-        if wasSpeaking { onSpeaking?(false) }
         do {
             // The new route may record at another sample rate.
             engine.inputNode.removeTap(onBus: 0)
             try installInputTap()
             try engine.start()
-            player.play()
             if lock.withLock({ ringing }), let tone {
                 ringer.stop()
                 ringer.scheduleBuffer(tone, at: nil, options: .loops)

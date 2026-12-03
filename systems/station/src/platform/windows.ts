@@ -446,6 +446,7 @@ export const windows: Platform = {
   codexStandalone: false,
 
   hasKeychain: false,
+  hasSecretService: false,
   hasQuickLook: false,
   hasFolderPermissions: false,
   hasComputerUse: false,

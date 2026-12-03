@@ -86,8 +86,10 @@ function scriptedCore(
   incoming: unknown[],
   calls: string[],
   sent: unknown[] = [],
-  received: unknown[] = incoming
+  received: unknown[] = incoming,
+  more?: { row: ReturnType<typeof request>; cursor?: string }
 ) {
+  let incomingNextCursor = more?.cursor;
   // The Inbox's deleted marks, kept as the core keeps them: a mark never moves back.
   const deleted: Record<string, number> = {};
   const core = createScriptedCore({
@@ -101,6 +103,7 @@ function scriptedCore(
                 workspace: "w1",
                 incoming,
                 received,
+                incomingNextCursor,
                 grants: [],
                 targets: [],
                 sent,
@@ -134,6 +137,16 @@ function scriptedCore(
       calls.push(name);
       if (name === refused?.call)
         throw Object.assign(new Error(refused.code), { code: refused.code });
+      if (name === "taskRequests.getIncoming") {
+        if (more) return more.row;
+        throw Object.assign(new Error("Not found"), { code: "not_found" });
+      }
+      if (name === "taskRequests.moreIncoming" && more) {
+        incoming = [...incoming, more.row];
+        received = [...received, more.row];
+        incomingNextCursor = undefined;
+        queueMicrotask(() => core.changed("taskRequests"));
+      }
       if (name === "taskRequests.accept") return { task: { group_id: "g1", id: "c9" } };
       const { kind, entries = [] } = params as {
         kind?: string;
@@ -153,10 +166,11 @@ function renderInbox(
   incoming: unknown[],
   items: ProductInboxItem[],
   narrow?: { by: "platforms" | "requests"; keys: string[] },
-  sent: unknown[] = []
+  sent: unknown[] = [],
+  more?: { row: ReturnType<typeof request>; cursor?: string }
 ) {
   const calls: string[] = [];
-  const core = scriptedCore(incoming, calls, sent);
+  const core = scriptedCore(incoming, calls, sent, incoming, more);
   const root = createRootRoute({
     component: () =>
       core.wrap(
@@ -185,10 +199,17 @@ function renderInbox(
 function renderPane(
   incoming: unknown[],
   at = "/inbox",
-  received: unknown[] = incoming
+  received: unknown[] = incoming,
+  direct?: ReturnType<typeof request>
 ) {
   const calls: string[] = [];
-  const core = scriptedCore(incoming, calls, [], received);
+  const core = scriptedCore(
+    incoming,
+    calls,
+    [],
+    received,
+    direct ? { row: direct } : undefined
+  );
   const root = createRootRoute({
     component: () =>
       core.wrap(
@@ -395,6 +416,32 @@ it("says the Inbox is empty only without Tasks or requests", async () => {
   renderInbox([], []);
   await flush();
   expect(screen.getByTestId("inbox-empty")).toBeTruthy();
+});
+
+it("loads additional requests from the filtered Inbox footer", async () => {
+  const next = { ...request("trq_older", 1_000), title: "An older request" };
+  const { calls } = renderInbox([], [], { by: "requests", keys: ["from:u2"] }, [], {
+    row: next,
+    cursor: "page-2",
+  });
+
+  expect(screen.queryByText(next.title)).toBeNull();
+  await user().click(await screen.findByRole("button", { name: "Load more requests" }));
+  expect(await screen.findByText(next.title)).toBeVisible();
+  expect(calls).toContain("taskRequests.moreIncoming");
+  expect(screen.queryByRole("button", { name: "Load more requests" })).toBeNull();
+});
+
+it("looks up a deep-linked request outside the first page before opening its review", async () => {
+  const next = { ...request("trq_older", 1_000), title: "An older request" };
+  const { calls, router } = renderPane([], "/inbox/request/trq_older", [], next);
+
+  const pane = await screen.findByTestId("inbox-request-pane");
+  expect(
+    within(pane).getByRole("heading", { name: next.title, level: 1 })
+  ).toBeVisible();
+  expect(calls).toContain("taskRequests.getIncoming");
+  expect(router.state.location.pathname).toBe("/inbox/request/trq_older");
 });
 
 it("opens a request in the detail pane as a Task behind a blur, with its card where the message box would be", async () => {

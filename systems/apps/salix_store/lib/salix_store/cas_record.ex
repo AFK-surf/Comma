@@ -105,6 +105,11 @@ defmodule SalixStore.CasRecord do
     )
   end
 
+  @doc """
+  Updates a record with a conditional write. With `:return_previous`, a successful
+  result carries the previous record from the winning attempt and the new value.
+  An unchanged result carries the same value in both positions.
+  """
   def update(key, fun, opts \\ []), do: update(key, fun, opts, opts[:attempts] || @attempts)
   defp update(_key, _fun, _opts, 0), do: {:error, :conflict}
 
@@ -131,7 +136,7 @@ defmodule SalixStore.CasRecord do
   defp commit(key, current, etag, fun, opts, attempts) do
     case fun.(current) do
       {:unchanged, value} ->
-        {:ok, value}
+        committed(value, value, opts)
 
       {:error, _} = error ->
         error
@@ -142,14 +147,14 @@ defmodule SalixStore.CasRecord do
 
           case (opts[:store] || store(key)).put(key, Jason.encode!(value), condition) do
             {:ok, _} ->
-              {:ok, value}
+              committed(current, value, opts)
 
             {:error, :precondition_failed} ->
               update(key, fun, opts, attempts - 1)
 
             {:error, {:ambiguous, _}} ->
               case get(key, opts[:invalid] || :invalid_record, opts) do
-                {:ok, ^value} -> {:ok, value}
+                {:ok, ^value} -> committed(current, value, opts)
                 _ -> update(key, fun, opts, attempts - 1)
               end
 
@@ -161,6 +166,10 @@ defmodule SalixStore.CasRecord do
       _ ->
         {:error, opts[:invalid] || :invalid_record}
     end
+  end
+
+  defp committed(previous, value, opts) do
+    if opts[:return_previous], do: {:ok, {previous, value}}, else: {:ok, value}
   end
 
   defp read(key, invalid, opts) do

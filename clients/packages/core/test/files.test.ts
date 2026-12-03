@@ -108,14 +108,31 @@ describe("a chat file's bytes", () => {
     });
   });
 
-  it("reads a Team Workspace's org icon at the members' route", async () => {
+  it("reads a Team Workspace's org and admin icons at URLs of their revision", async () => {
+    // The org-icon answer is cached for a day (`cache-control: private, max-age=86400`): an icon changed back is read
+    // anew only when its URL changes with its revision, not from the HTTP cache of the one before.
     const t = setup();
-    t.api.on("GET", "/v1/comma/workspaces/ws%20team/org-icon", () =>
-      bytes(new Uint8Array([5]), "image/png")
-    );
+    const icon = "/v1/comma/workspaces/ws%20team/org-icon";
+    const teamIcon = "/v1/comma/workspaces/ws%20team/team-admin/icon";
+    t.api.on("GET", icon, (req) => {
+      const v = new URLSearchParams(req.path.split("?")[1]).get("v");
+      return bytes(new Uint8Array([v === "def" ? 9 : 5]), "image/png");
+    });
+    t.api.on("GET", teamIcon, () => bytes(new Uint8Array([7]), "image/png"));
     expect(
       await t.read({ source: "org-icon", workspace: "ws team", revision: "abc" })
     ).toEqual({ value: { bytes: new Uint8Array([5]), type: "image/png" } });
+    expect(
+      await t.read({ source: "org-icon", workspace: "ws team", revision: "def" })
+    ).toEqual({ value: { bytes: new Uint8Array([9]), type: "image/png" } });
+    expect(t.api.seen("GET", icon).map((r) => r.path)).toEqual([
+      `${icon}?v=abc`,
+      `${icon}?v=def`,
+    ]);
+    expect(
+      await t.read({ source: "team-icon", workspace: "ws team", revision: "rev 1" })
+    ).toEqual({ value: { bytes: new Uint8Array([7]), type: "image/png" } });
+    expect(t.api.requests.at(-1)!.path).toBe(`${teamIcon}?v=rev%201`);
   });
 
   it("asks for nothing it has no source for: a workspace path that is no uploaded image", async () => {

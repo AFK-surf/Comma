@@ -81,7 +81,7 @@ defmodule SalixAgent.ToolCallProvenance do
              not String.starts_with?(source, "triage-delegation:") and
              present?(value(context, :group_id)) and
              origin["agent_group_id"] == value(context, :group_id) and
-             source in source_ids(context) do
+             source in authority_ids(context) do
           {:ok, select_origin(context, origin, source)}
         else
           {:error, "task_source_invalid"}
@@ -98,8 +98,12 @@ defmodule SalixAgent.ToolCallProvenance do
     end
   end
 
+  # The selected source becomes the call's only source. The activation still
+  # holds its other sources, and a card or send of this call answers a mention
+  # among them (`SalixIM.MentionReplyLatency`).
   defp select_origin(context, origin, source) do
     context
+    |> Map.put_new(:activation_source_message_ids, source_ids(context))
     |> Map.put(:trusted_origin, origin)
     |> Map.put(:trusted_origins, [origin])
     |> Map.put(:source_message_id, source)
@@ -145,7 +149,7 @@ defmodule SalixAgent.ToolCallProvenance do
       present?(obligation_id) and index in [0, 1] and
       ref == "triage-delegation:#{obligation_id}:#{index}" and
       origin["source_actor_type"] == "provider_system" and
-      origin["source_message_id"] == ref and ref in source_ids(context) and
+      origin["source_message_id"] == ref and ref in authority_ids(context) and
       present?(group_id) and origin["agent_group_id"] == group_id and
       handoff["group_id"] == group_id and present?(router_agent_id) and
       handoff["router_agent_id"] == router_agent_id
@@ -174,6 +178,16 @@ defmodule SalixAgent.ToolCallProvenance do
     context
     |> value(:source_message_ids)
     |> normalize_ids()
+  end
+
+  # The sources a model-named locator may make the acting origin: the call's
+  # own, or, when its caller bound the person separately
+  # (`requester_source_message_ids`, the CMFT MCP gateway), those only.
+  defp authority_ids(context) do
+    case value(context, :requester_source_message_ids) do
+      ids when is_list(ids) -> Enum.filter(source_ids(context), &(&1 in ids))
+      _ -> source_ids(context)
+    end
   end
 
   @doc """

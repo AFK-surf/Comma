@@ -49,6 +49,24 @@ defmodule SalixWeb.LLMProxy do
     end
   end
 
+  @doc """
+  One proxied completion for an Agent. The fee check fails closed
+  (`SalixAgent.LLMMetering.admit/2`):
+
+    * `{:error, :billing_owner_missing}`: no billing owner pays for a call the
+      Tenant's own credentials do not serve (with `require_billing_owner:
+      true`, every owner field must be present).
+    * `{:error, {:billing_unavailable, decision}}`: the fee check refused,
+      before dispatch or before a platform key of a platform Router's
+      `deduct` route.
+    * `{:error, {:billing_check_unavailable, reason}}`: the fee check failed
+      or timed out. A call on the Tenant's own credentials goes on instead.
+
+  `skip_metering: true` (without `require_billing_owner`) sends the call
+  unmetered; a `deduct` platform Router's route then never spends a
+  platform key. `provider_deadline_ms` bounds the fee check and the call
+  together, and an expired deadline is `{:error, :provider_timeout}`.
+  """
   @spec complete(String.t(), map(), map(), map() | keyword()) ::
           {:ok, map()} | {:error, term()}
   def complete(agent_id, llm, req, opts \\ %{}) when is_map(llm) and is_map(req) do
@@ -58,10 +76,18 @@ defmodule SalixWeb.LLMProxy do
     # This closure runs after billing authorization. Recompute an absolute
     # deadline here so a slow metering preflight cannot start a provider call
     # with a stale full timeout.
-    call = fn -> provider_call(llm, proxy_req, opts) end
+    call = fn admit ->
+      case provider_call(llm, proxy_req, opts, admit) do
+        {:error, reason, meta} -> {:error, dispatch_error(reason), meta}
+        ok -> ok
+      end
+    end
 
     if opts[:skip_metering] == true and opts[:require_billing_owner] != true do
-      call.()
+      case call.(nil) do
+        {:ok, resp, _meta} -> {:ok, resp}
+        {:error, reason, _meta} -> {:error, reason}
+      end
     else
       complete_metered(agent_id, llm, opts, call)
     end
@@ -69,40 +95,38 @@ defmodule SalixWeb.LLMProxy do
 
   @doc false
   def metered(ctx, call) when is_map(ctx) and is_function(call, 0) do
-    case LLMMetering.before_llm_call(ctx) do
-      {:error, {:billing_unavailable, _decision}} = err ->
-        err
-
-      _ ->
-        finish_metered(ctx, call)
+    with {:ok, ctx} <- LLMMetering.admit(ctx) do
+      finish_metered(ctx, fn _admit -> served(call) end)
     end
   end
 
   defp complete_metered(agent_id, llm, opts, call) do
-    case {opts[:require_billing_owner], opts[:provider_deadline_ms]} do
-      {true, _} ->
-        ctx = meter_context(agent_id, llm, opts)
+    ctx = meter_context(agent_id, llm, opts)
+    tenant_funded? = LLMMetering.tenant_funded_route?(llm)
 
-        with :ok <- require_billing_owner(ctx) do
-          case LLMMetering.before_llm_call(ctx) do
-            :ok -> finish_metered(ctx, call)
-            {:ok, _} -> finish_metered(ctx, call)
-            {:error, _} = error -> error
-            _ -> {:error, :billing_authorization_failed}
-          end
-        end
-
-      {_, deadline} when is_integer(deadline) ->
-        with {:ok, ctx} <- metering_preflight_before_deadline(agent_id, llm, opts, deadline) do
-          finish_metered(ctx, call)
-        end
-
-      _ ->
-        metered(meter_context(agent_id, llm, opts), call)
+    with :ok <- require_billing_owner(ctx, opts),
+         {:ok, ctx} <- admit(ctx, tenant_funded?, opts[:provider_deadline_ms]) do
+      finish_metered(ctx, call)
     end
   end
 
-  defp require_billing_owner(ctx) do
+  defp admit(ctx, tenant_funded?, deadline) when is_integer(deadline) do
+    case deadline - SystemsClock.monotonic_time(:millisecond) do
+      remaining when remaining > 0 ->
+        run_provider_call(
+          fn -> LLMMetering.admit(ctx, tenant_funded: tenant_funded?) end,
+          remaining
+        )
+
+      _ ->
+        {:error, :provider_timeout}
+    end
+  end
+
+  defp admit(ctx, tenant_funded?, _deadline),
+    do: LLMMetering.admit(ctx, tenant_funded: tenant_funded?)
+
+  defp require_billing_owner(ctx, %{require_billing_owner: true}) do
     if Enum.all?(
          [
            :billing_account_id,
@@ -118,29 +142,18 @@ defmodule SalixWeb.LLMProxy do
        ), do: :ok, else: {:error, :billing_owner_missing}
   end
 
-  defp metering_preflight_before_deadline(agent_id, llm, opts, deadline) do
-    case deadline - SystemsClock.monotonic_time(:millisecond) do
-      remaining when remaining > 0 ->
-        run_provider_call(
-          fn ->
-            ctx = meter_context(agent_id, llm, opts)
-
-            case LLMMetering.before_llm_call(ctx) do
-              {:error, {:billing_unavailable, _decision}} = error -> error
-              _ -> {:ok, ctx}
-            end
-          end,
-          remaining
-        )
-
-      _ ->
-        {:error, :provider_timeout}
-    end
-  end
+  defp require_billing_owner(_ctx, _opts), do: :ok
 
   defp finish_metered(ctx, call) do
     started = SystemsClock.monotonic_time(:millisecond)
-    result = safe_provider_call(call)
+
+    {result, meta} =
+      case safe_provider_call(fn -> call.(LLMMetering.platform_admit_fun(ctx)) end) do
+        {:ok, resp, meta} -> {{:ok, resp}, meta}
+        {:error, reason, meta} -> {{:error, reason}, meta}
+        {:error, reason} -> {{:error, reason}, %{}}
+        other -> {other, %{}}
+      end
 
     {usage, status, reason} =
       case result do
@@ -150,9 +163,35 @@ defmodule SalixWeb.LLMProxy do
         _ -> {nil, "error", :unexpected_result}
       end
 
-    _ = LLMMetering.after_llm_call(meter_result(ctx, usage, started, status, reason))
+    _ =
+      LLMMetering.after_llm_call(
+        ctx
+        |> LLMMetering.served_by(meta)
+        |> meter_result(usage, started, status, reason)
+      )
+
     result
   end
+
+  # A legacy `metered/2` call answers `{:ok, resp}` or `{:error, reason}`;
+  # it names no dispatch meta.
+  defp served(call) do
+    case call.() do
+      {:ok, resp} -> {:ok, resp, %{}}
+      {:error, reason} -> {:error, reason, %{}}
+      other -> other
+    end
+  end
+
+  # A fee refusal before a platform key, with nothing else to serve, is a
+  # billing answer for the caller, not a provider failure.
+  defp dispatch_error(%{"error_class" => "billing_unavailable"} = error) do
+    if SalixAgent.BillingAvailability.denied?(error),
+      do: {:billing_unavailable, error},
+      else: {:billing_check_unavailable, error}
+  end
+
+  defp dispatch_error(reason), do: reason
 
   @doc false
   def run_provider_call(call, timeout_ms)
@@ -218,23 +257,27 @@ defmodule SalixWeb.LLMProxy do
 
   defp transport_timeout(_timeout_ms), do: nil
 
-  defp provider_call(llm, proxy_req, opts) do
+  defp provider_call(llm, proxy_req, opts, admit) do
     case provider_timeout(opts) do
       :expired ->
-        {:error, :provider_timeout}
+        {:error, :provider_timeout, %{}}
 
       timeout_ms ->
         raw_call = fn ->
-          SalixLlm.SiteProxy.complete(llm, proxy_req,
+          SalixLlm.SiteProxy.complete_served(llm, proxy_req,
             # The monitor below owns the provider deadline. Keep Req's
             # transport timer slightly outside it so a per-transport timeout
             # cannot win the race and expose a different boundary result.
             receive_timeout: transport_timeout(timeout_ms),
-            retry: Map.get(opts, :provider_retry, :transient)
+            retry: Map.get(opts, :provider_retry, :transient),
+            platform_admit: admit
           )
         end
 
-        run_provider_call(raw_call, timeout_ms)
+        case run_provider_call(raw_call, timeout_ms) do
+          {:error, reason} -> {:error, reason, %{}}
+          result -> result
+        end
     end
   end
 

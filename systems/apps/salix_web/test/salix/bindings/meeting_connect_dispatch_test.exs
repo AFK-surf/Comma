@@ -110,4 +110,52 @@ defmodule Salix.Bindings.MeetingConnectDispatchTest do
              _ -> false
            end)
   end
+
+  test "automatic placement routes guest personal meetings directly to native_runtime even when a connected meeting station exists" do
+    {:ok, tenant} = Tenants.create(%{"name" => "Guest Native Tenant"})
+    {:ok, group} = Groups.create(%{"name" => "Guest Native Group"}, tenant["tenant_id"])
+
+    {:ok, _run, _record} =
+      Registry.connect("station-node", %{
+        "tenant_id" => tenant["tenant_id"],
+        "group_id" => group["group_id"],
+        "device_id" => Ids.new_device_id(),
+        "connector_id" => "conn-station",
+        "connect_id" => "station-connect-1",
+        "capabilities" => %{"meeting_runtime" => true}
+      })
+
+    meeting_id = "mtg-guest-native-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, _doc, _etag} =
+      Store.create_once(meeting_id,
+        state: %{
+          "tenant_id" => tenant["tenant_id"],
+          "group_id" => group["group_id"],
+          "provider" => "comma",
+          "meet_url" => "https://meet.google.com/abc-defg-hij",
+          "comma_ref" => %{"personal_bot" => true},
+          "runtime_source" => "automatic",
+          "runtime_policy" => %{"source" => "automatic", "join_as" => "guest"},
+          "join_dispatch" => %{"status" => "dispatching", "generation" => "gen-guest-1"}
+        }
+      )
+
+    # Dispatching selects native_runtime before invoking SalixMeetNative (which fails without token_factory
+    # or succeeds in test), proving connected_runtime was bypassed.
+    _ =
+      MeetingConnectDispatch.join(%{
+        "meeting_id" => meeting_id,
+        "tenant_id" => tenant["tenant_id"],
+        "group_id" => group["group_id"],
+        "meet_url" => "https://meet.google.com/abc-defg-hij",
+        "comma_ref" => %{"personal_bot" => true},
+        "runtime_source" => "automatic",
+        "runtime_policy" => %{"source" => "automatic", "join_as" => "guest"},
+        "join_dispatch_generation" => "gen-guest-1"
+      })
+
+    assert {:ok, %{"state" => %{"runtime_target" => %{"source" => "native_runtime"}}}, _etag} =
+             Store.get(meeting_id)
+  end
 end

@@ -77,6 +77,19 @@ const shownCloudTaskModels = madeOnce(cloudTaskModels);
 const shownSandboxTaskRuns = madeOnce(sandboxTaskRuns);
 
 const CATALOG = "/v1/comma/model-catalog";
+/**
+ * A workspace still being set up (a new team workspace) answers its reads with 202 `workspace_provisioning`. A shown
+ * page then reads again after the server's `retry_after_seconds`, clamped to 1–10 s, until the workspace is ready: one
+ * read of three requests at a time per shown page.
+ */
+const provisioningSchema = z
+  .object({
+    error: z.literal("workspace_provisioning"),
+    retry_after_seconds: z.number().optional(),
+  })
+  .strip();
+const PROVISIONING_WAIT_S = { min: 1, max: 10 };
+const PROVISIONING = "workspace_provisioning";
 const profilesPath = (ws: string) =>
   route`/v1/comma/workspaces/${ws}/subscription-accounts`;
 const profilePath = (ws: string, id: string) =>
@@ -667,16 +680,40 @@ export class Models {
     });
   }
 
-  /** The Router and the default Task model. */
-  #readAgents(account: Account, workspace: string) {
+  /** A read of a workspace's own route: one still being set up fails with `workspace_provisioning`. */
+  #workspaceRead<S extends z.ZodType>(
+    account: Account,
+    path: string,
+    schema: S
+  ): Effect.Effect<z.output<S>, CoreError> {
     return this.#ctx.api
-      .request(account, "GET", agentModelsPath(workspace), agentModelsSchema)
+      .request(account, "GET", path, z.union([provisioningSchema, schema]))
       .pipe(
-        Effect.map((agents) => {
-          this.#routers.set(workspace, agents.agents.router.agent_id);
-          return agents as AgentModels;
+        Effect.flatMap((answer) => {
+          const provisioning = provisioningSchema.safeParse(answer);
+          return provisioning.success
+            ? Effect.fail(
+                new CoreError(PROVISIONING, "the workspace is being set up", 202, {
+                  retry_after_seconds: provisioning.data.retry_after_seconds,
+                })
+              )
+            : Effect.succeed(answer as z.output<S>);
         })
       );
+  }
+
+  /** The Router and the default Task model. */
+  #readAgents(account: Account, workspace: string) {
+    return this.#workspaceRead(
+      account,
+      agentModelsPath(workspace),
+      agentModelsSchema
+    ).pipe(
+      Effect.map((agents) => {
+        this.#routers.set(workspace, agents.agents.router.agent_id);
+        return agents as AgentModels;
+      })
+    );
   }
 
   /**
@@ -688,6 +725,7 @@ export class Models {
     const shown = this.#shown.get(key);
     if (!shown) return Effect.void;
     return Effect.gen({ self: this }, function* () {
+      let retryAfter: number | null = null;
       const reading = yield* Deferred.make<void>();
       if (shown.reading) return yield* Deferred.await(shown.reading);
       shown.reading = reading;
@@ -709,20 +747,33 @@ export class Models {
         const read = yield* Effect.all(
           [
             ctx.api.request(account.value, "GET", CATALOG, modelCatalogSchema),
-            ctx.api.request(
+            this.#workspaceRead(
               account.value,
-              "GET",
               `${profilesPath(workspace)}?view=profiles&after=`,
               profilePageSchema
             ),
             this.#readAgents(account.value, workspace),
           ],
           { concurrency: "unbounded" }
-        ).pipe(Effect.option);
+        ).pipe(Effect.result);
         if (this.#shown.get(key) !== shown) return;
-        if (Option.isNone(read)) shown.error = true;
-        else {
-          const [catalog, page, agents] = read.value;
+        if (Result.isFailure(read)) {
+          const failure = read.failure;
+          if (failure instanceof CoreError && failure.code === PROVISIONING) {
+            // Not ready yet: the page keeps loading and reads again.
+            const seconds = Number(
+              (failure.detail as { retry_after_seconds?: unknown } | undefined)
+                ?.retry_after_seconds ?? PROVISIONING_WAIT_S.min
+            );
+            retryAfter = Math.min(
+              Math.max(Number.isFinite(seconds) ? seconds : 1, PROVISIONING_WAIT_S.min),
+              PROVISIONING_WAIT_S.max
+            );
+            return;
+          }
+          shown.error = true;
+        } else {
+          const [catalog, page, agents] = read.success;
           Object.assign(shown, {
             catalog: catalog as ModelCatalog,
             profiles: page.accounts as ModelProfile[],
@@ -740,6 +791,9 @@ export class Models {
           })
         )
       );
+      if (retryAfter === null) return;
+      yield* Effect.sleep(retryAfter * 1000);
+      if (this.#shown.get(key) === shown) yield* this.#load(topic);
     });
   }
 

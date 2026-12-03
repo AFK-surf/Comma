@@ -69,6 +69,7 @@ import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
 import { useCommaUiThemeName } from "../commaUiTheme";
 import { LabelDot } from "./labelColor";
 import { RequestPeople, requestPersonKey, requestPersonOptions } from "./requestPeople";
+import { SandboxKeepaliveNotice } from "./SandboxKeepaliveNotice";
 import { TaskStepCards } from "./taskSteps";
 import {
   TASK_ORIGIN_KEYS,
@@ -980,6 +981,7 @@ export function TasksRoute() {
         filterSections={filterSections}
         hasMore={result?.hasMore === true}
         isDark={isDark}
+        notice={<SandboxKeepaliveNotice workspaceId={shownWorkspace} />}
         loadError={taskLoadError ?? taskSyncError}
         loadMoreError={loadMoreState.error}
         loadMorePending={loadMoreState.pending}

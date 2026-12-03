@@ -74,6 +74,20 @@ export class CommaApiError extends Error {
   }
 }
 
+/**
+ * The workspace is still being set up (`202 workspace_provisioning`): its group chat can be made after
+ * `retryAfterSeconds`. The server answers this while a new (team) workspace converges.
+ */
+export class WorkspaceProvisioningError extends Error {
+  readonly retryAfterSeconds: number;
+
+  constructor(retryAfterSeconds: number) {
+    super("workspace_provisioning");
+    this.name = "WorkspaceProvisioningError";
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
 /** A file on this device registered for a send (Electron): the server reads it through the device, not an upload. */
 export type CommaLocalFileRef = {
   displayName: string;

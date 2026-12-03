@@ -1171,25 +1171,31 @@ defmodule Comma.Release do
   @doc false
   def execute_authorized_schema_steps(ids, opts \\ []) do
     allow_local_seed = Keyword.get(opts, :allow_local_seed, false)
+    steps = Keyword.get(opts, :manifest, Comma.ReleaseManifestV2.manifest())["steps"]
 
     Enum.each(ids, fn
       "comma-local-seed" when allow_local_seed ->
         sync_billing_catalog(provider_sync: false)
 
-      "alert-router-" <> version ->
-        run_ecto_migration(AlertRouter.Repo, :alert_router, version)
+      "alert-router-" <> version = id ->
+        run_ecto_migration(AlertRouter.Repo, :alert_router, version, step_timeout_ms(steps, id))
 
-      "comma-" <> version ->
-        run_ecto_migration(Comma.Repo, :comma_core, version)
+      "comma-" <> version = id ->
+        run_ecto_migration(Comma.Repo, :comma_core, version, step_timeout_ms(steps, id))
 
-      "billing-" <> version ->
-        run_ecto_migration(BillingCore.Repo, :billing_core, version)
+      "billing-" <> version = id ->
+        run_ecto_migration(BillingCore.Repo, :billing_core, version, step_timeout_ms(steps, id))
 
-      "bridge-" <> version ->
-        run_ecto_migration(BridgeForTeams.Repo, :bridge_for_teams_core, version)
+      "bridge-" <> version = id ->
+        run_ecto_migration(
+          BridgeForTeams.Repo,
+          :bridge_for_teams_core,
+          version,
+          step_timeout_ms(steps, id)
+        )
 
-      "salix-" <> version ->
-        run_ecto_migration(SalixStore.Repo, :salix_store, version)
+      "salix-" <> version = id ->
+        run_ecto_migration(SalixStore.Repo, :salix_store, version, step_timeout_ms(steps, id))
 
       "analytics-" <> _ ->
         :ok
@@ -1229,7 +1235,7 @@ defmodule Comma.Release do
     :ok
   end
 
-  defp run_ecto_migration(repo, app, version_text) do
+  defp run_ecto_migration(repo, app, version_text, timeout_ms) do
     version = String.to_integer(version_text)
     source = SystemsRuntime.get_env(:comma, :release_ecto_sources, %{}) |> Map.get(app, [])
     repo = Keyword.get(source, :repo, repo)
@@ -1271,7 +1277,14 @@ defmodule Comma.Release do
           # checksums, pending drift, and the declared repair/postcondition
           # contract provide the fail-closed authorization and diagnosis
           # boundary instead.
-          apply(migrator, :up, [started, version, module, [strict_version_order: false]])
+          with_step_repo(started, timeout_ms, fn step_repo ->
+            apply(migrator, :up, [
+              started,
+              version,
+              module,
+              [strict_version_order: false, dynamic_repo: step_repo]
+            ])
+          end)
         end
       ])
 
@@ -1283,6 +1296,40 @@ defmodule Comma.Release do
     stop_salix_store_without_repo!()
 
     :ok
+  end
+
+  # The manifest's `execution.timeoutSeconds` is the deadline of each
+  # statement in the step. The step runs on its own pool started with that
+  # `:timeout`, so it also bounds a migration's direct `repo().query!` calls
+  # (Ecto's own DDL commands run with `:infinity`). The Repo default is shorter
+  # (120 s for Salix in a release Job): a concurrent index build that passes it
+  # is cancelled and leaves an invalid index. Only test plans name steps that
+  # are not in the compiled manifest; those keep the Repo default.
+  defp step_timeout_ms(steps, step_id) do
+    Enum.find_value(steps, fn
+      %{"id" => ^step_id, "execution" => %{"timeoutSeconds" => seconds}} -> seconds * 1_000
+      _step -> nil
+    end)
+  end
+
+  defp with_step_repo(repo, nil, fun), do: fun.(apply(repo, :get_dynamic_repo, []))
+
+  defp with_step_repo(repo, timeout_ms, fun) do
+    {:ok, step_repo} =
+      apply(repo, :start_link, [
+        [
+          name: nil,
+          pool: DBConnection.ConnectionPool,
+          pool_size: 2,
+          timeout: timeout_ms
+        ]
+      ])
+
+    try do
+      fun.(step_repo)
+    after
+      Supervisor.stop(step_repo)
+    end
   end
 
   @doc false

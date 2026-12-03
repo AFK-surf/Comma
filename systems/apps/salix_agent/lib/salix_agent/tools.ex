@@ -197,6 +197,12 @@ defmodule SalixAgent.Tools do
     composio.list_toolkits
     group.search_conversations
     group.read_conversation
+    cxo.search_tasks
+    cxo.read_task
+    cxo.list_tasks
+    cxo.search_im_messages
+    cxo.read_im_context
+    dreaming.list_proposals
     colab.status
   )
 
@@ -268,6 +274,9 @@ defmodule SalixAgent.Tools do
       requiring_workspace(SalixAgent.Tools.DeviceSecrets.defs(), :local_computers) ++
       SalixAgent.Tools.Tailnet.defs() ++
       SalixAgent.Tools.GroupSearch.defs() ++
+      SalixAgent.Tools.CrossSwarmAsk.defs() ++
+      SalixAgent.Tools.CxoTaskSearch.defs() ++
+      SalixAgent.Tools.CxoDreaming.defs() ++
       SalixAgent.Tools.LiveActivity.defs() ++
       SalixAgent.Tools.Colab.defs()
   end
@@ -1600,7 +1609,7 @@ defmodule SalixAgent.Tools do
 
   defp maybe_put_guidance_reason(call, reason)
        when reason in ~w(not_callable not_disclosed invalid_params envelope_misuse queued_person
-                         unanswered_person queued_followup),
+                         unanswered_person queued_followup unrecorded_proactive_handoff),
        do: Map.put(call, :guidance_reason, reason)
 
   defp maybe_put_guidance_reason(call, _reason), do: call
@@ -2248,9 +2257,9 @@ defmodule SalixAgent.Tools do
   defp guidance_next_step(@runtime_message_name, _reason), do: %{}
 
   # A refused `end_turn` or held send names its next steps itself
-  # (`UnansweredPersonGuard`, `FollowupReplyGuard`).
+  # (`UnansweredPersonGuard`, `FollowupReplyGuard`, `ProactiveHandoffGuard`).
   defp guidance_next_step(_tool, reason)
-       when reason in ["unanswered_person", "queued_followup"],
+       when reason in ["unanswered_person", "queued_followup", "unrecorded_proactive_handoff"],
        do: %{}
 
   defp guidance_next_step(tool, _reason) do

@@ -1,0 +1,39 @@
+/* A Team Workspace whose org pool or member cap is spent: one line above the
+   input that stays while it lasts. Chat with the Router still answers, so this
+   is what says why Tasks are refused. Same surface as the pull request prompt. */
+.comma-chat-credits-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-md);
+  margin-bottom: var(--spacing-md);
+  padding: var(--spacing-sm) var(--spacing-sm) var(--spacing-sm) var(--spacing-lg);
+  border: var(--border-width-default) solid var(--color-border-secondary);
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-primary);
+  box-shadow: var(--shadow-xs);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-chat-credits-notice-glyph {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+  flex-shrink: 0;
+  color: var(--color-fg-warning-primary);
+}
+
+.comma-chat-credits-notice-text {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+.comma-chat-credits-notice-title {
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-medium);
+}
+
+.comma-chat-credits-notice-detail {
+  color: var(--color-text-tertiary);
+}

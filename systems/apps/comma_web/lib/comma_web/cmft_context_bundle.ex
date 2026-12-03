@@ -84,8 +84,9 @@ defmodule CommaWeb.CmftContextBundle do
 
     base =
       with true <- is_binary(session_id),
-           {:ok, session} <- SalixAgent.InternalSessionStore.read(agent_id, session_id) do
-        SalixAgent.RoundConfig.round_session_context(session)
+           {:ok, context, _origins} <-
+             SalixAgent.session_context(agent_id, session_id, [], timeout: 2_000) do
+        context
       else
         _ -> %{}
       end

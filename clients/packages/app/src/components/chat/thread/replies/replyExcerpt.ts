@@ -59,8 +59,19 @@ function stripMarkdownForExcerpt(markdown: string) {
 /** One line that stands for a message wherever a reply points at it. */
 export function replyExcerpt(
   target: ChatMessage,
-  messagesApi: ReturnType<typeof useCommaMessages>
+  messagesApi: ReturnType<typeof useCommaMessages>,
+  options?: { preferQuestion?: boolean | undefined }
 ) {
+  if (options?.preferQuestion) {
+    const questionPart = target.parts?.find((part) => part.kind === "question");
+    if (questionPart?.kind === "question") {
+      const prompt = withoutScreenLinks(questionPart.prompt)
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 180);
+      if (prompt) return prompt;
+    }
+  }
   const labels = {
     task: messagesApi.chat_ref_task(),
     unavailableTask: messagesApi.chat_ref_task_unavailable(),

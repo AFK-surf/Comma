@@ -19,6 +19,7 @@ import {
 } from "./api";
 import { CliLoginPage } from "./CliLoginPage";
 import { DailyBriefPage } from "./DailyBriefPage";
+import { PersonalLinkPage } from "./PersonalLinkPage";
 import { DataPolicyPage } from "./DataPolicyPage";
 import { FlashNotice } from "./flash";
 import { HealthPage } from "./HealthPage";
@@ -29,6 +30,7 @@ import { MembersPage } from "./MembersPage";
 import { messages } from "./messages";
 import { orgHref, projectHref, settingsPaths } from "./navSpec";
 import { OnboardingWizard } from "./OnboardingWizard";
+import { GroupCoveragePage } from "./GroupCoveragePage";
 import { OverviewPage } from "./OverviewPage";
 import { PluginsPage } from "./PluginsPage";
 import { ProjectOverviewPage } from "./ProjectOverviewPage";
@@ -85,6 +87,8 @@ export function App() {
   switch (route.name) {
     case "root":
       return <RootRedirect pathname={pathname} />;
+    case "personal-link":
+      return <PersonalLinkPage />;
     case "cli-login":
       return (
         <CliLoginPage code={route.code} key={route.code ?? ""} pathname={pathname} />
@@ -102,7 +106,7 @@ export function App() {
 
 type OrgPageRoute = Exclude<
   BftRoute,
-  { name: "root" | "cli-login" | "onboarding" | "unknown" }
+  { name: "root" | "cli-login" | "onboarding" | "unknown" | "personal-link" }
 >;
 
 /** The page inside the organization's shell for `route`. */
@@ -110,6 +114,20 @@ function OrgPage({ route }: { route: OrgPageRoute }) {
   switch (route.name) {
     case "org-overview":
       return <OrgOverview org={route.org} />;
+    case "org-group-coverage":
+      return (
+        <OrgRoute title={messages.groupCoverage.title}>
+          {(context) =>
+            adminPage(context, "group_coverage", route.org, (ready) => (
+              <GroupCoveragePage
+                canRefresh={ready.org.role === "owner" || ready.org.role === "admin"}
+                key={route.org}
+                org={route.org}
+              />
+            ))
+          }
+        </OrgRoute>
+      );
     case "org-health":
       return <OrgHealth org={route.org} tab={route.tab} />;
     case "org-members":
@@ -434,6 +452,7 @@ function OrgOverview({ org }: { org: string }) {
   return (
     <PageArea unauthenticated={unauthenticated}>
       <OverviewPage
+        canViewCoverage={ready?.capabilities.group_coverage ?? false}
         canViewHealth={ready?.capabilities.operations ?? false}
         onRetry={retryOverview}
         org={org}

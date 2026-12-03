@@ -8,7 +8,7 @@ defmodule SalixStore.ConversationSearch do
   projection writes.
   """
 
-  alias SalixStore.{CutoverMarkers, Repo, SearchDocumentEnvelope}
+  alias SalixStore.{CutoverMarkers, Ids, Repo, SearchDocumentEnvelope}
 
   @marker_name "conversation_search_projection_v1"
   @max_limit 50
@@ -152,6 +152,191 @@ defmodule SalixStore.ConversationSearch do
   end
 
   def search_groups(_group_ids, _query, _opts), do: {:error, :invalid}
+
+  @max_cxo_candidates 200
+  @max_cxo_window_page 100
+
+  @doc """
+  Searches the indexed Task conversations of every CXO global read target of
+  `tenant_id` (`cxo_read_targets`) in one query, whatever the number of
+  targets. The caller checks the `"cxo"` Group's flag and its supervisors;
+  this reads only the target rows, so a Group without a row returns nothing.
+
+  `visible_from` of each target cuts every hit: a Message hit needs the
+  Message's `source_created_at` at or after it, and a title hit needs the
+  Task's creation time (`task_created_at` on the state) at or after it. The
+  title of an older Task is returned as `""`, and a title hit's content match
+  is only a visible Message. A state without `task_created_at` gives no title
+  hit.
+
+  Options: `:limit` (1..#{@max_limit}, default 20) and `:group_ids` (only
+  these targets). Hits are ranked across the tenant by title match first, then
+  the projection update time, newest first; at most
+  `min(limit * 4, #{@max_cxo_candidates})` are returned. Each hit carries
+  `group_id` and `updated_at_us`.
+  """
+  @spec search_cxo_targets(String.t(), String.t(), keyword()) ::
+          {:ok, [map()]} | {:error, :invalid | :unavailable}
+  def search_cxo_targets(tenant_id, query, opts \\ [])
+
+  def search_cxo_targets(tenant_id, query, opts)
+      when is_binary(tenant_id) and is_binary(query) and is_list(opts) do
+    limit = Keyword.get(opts, :limit, 20)
+
+    with {:ok, tenant_body} <- tenant_body(tenant_id),
+         true <- is_integer(limit) and limit in 1..@max_limit,
+         true <- Keyword.keys(opts) -- [:limit, :group_ids] == [],
+         {:ok, group_ids} <- optional_group_ids(Keyword.get(opts, :group_ids)),
+         {:ok, query_envelope} <- SearchDocumentEnvelope.query(String.trim(query)) do
+      case run_projection_query(search_cxo_targets_sql(), [
+             tenant_id,
+             tenant_body,
+             "%" <> escape_like(query_envelope.folded) <> "%",
+             min(limit * 2, 100),
+             min(limit * 4, @max_cxo_candidates),
+             query_envelope.short_grams,
+             min(limit * 4, @max_cxo_candidates),
+             group_ids
+           ]) do
+        {:ok, rows} ->
+          {:ok,
+           Enum.flat_map(rows, fn [group_id | rest] ->
+             {hit_row, [updated_at_us]} = Enum.split(rest, 10)
+
+             hit_row
+             |> project_hit(query_envelope)
+             |> Enum.map(
+               &Map.merge(&1, %{"group_id" => group_id, "updated_at_us" => updated_at_us})
+             )
+           end)}
+
+        {:error, _reason} ->
+          {:error, :unavailable}
+      end
+    else
+      _invalid -> {:error, :invalid}
+    end
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  def search_cxo_targets(_tenant_id, _query, _opts), do: {:error, :invalid}
+
+  @doc """
+  One page of the Tasks of `tenant_id`'s CXO global read targets that have an
+  indexed Message created in `[since_ms, until_ms)` and at or after the
+  target's `visible_from`, in `(group_id, conversation_id)` order.
+
+  Each entry: `group_id`, `conversation_id`, `target_kind`, `title` (`""` for
+  a Task created before `visible_from`), and `first_message_at_ms`,
+  `last_message_at_ms` and `message_count` of its visible Messages in the
+  window. Only Messages the projection still holds count (a Task's latest
+  `SearchDocumentEnvelope.message_slots/0`).
+
+  Options: `:limit` (1..#{@max_cxo_window_page}, default 50), `:after`
+  (`{group_id, conversation_id}` of the last entry of the page before) and
+  `:group_ids`. Answers `{:ok, %{entries: [...], next: after | nil}}`.
+  """
+  @spec cxo_window(String.t(), integer(), integer(), keyword()) ::
+          {:ok, %{entries: [map()], next: {String.t(), String.t()} | nil}}
+          | {:error, :invalid | :unavailable}
+  def cxo_window(tenant_id, since_ms, until_ms, opts \\ [])
+
+  def cxo_window(tenant_id, since_ms, until_ms, opts)
+      when is_binary(tenant_id) and is_integer(since_ms) and is_integer(until_ms) and
+             is_list(opts) do
+    limit = Keyword.get(opts, :limit, 50)
+
+    with {:ok, tenant_body} <- tenant_body(tenant_id),
+         true <- since_ms >= 0 and until_ms > since_ms,
+         true <- is_integer(limit) and limit in 1..@max_cxo_window_page,
+         true <- Keyword.keys(opts) -- [:limit, :after, :group_ids] == [],
+         {:ok, after_group, after_conversation} <- window_after(Keyword.get(opts, :after)),
+         {:ok, group_ids} <- optional_group_ids(Keyword.get(opts, :group_ids)) do
+      case run_projection_query(cxo_window_sql(), [
+             tenant_id,
+             tenant_body,
+             since_ms,
+             until_ms,
+             after_group,
+             after_conversation,
+             limit + 1,
+             group_ids
+           ]) do
+        {:ok, rows} ->
+          entries =
+            rows
+            |> Enum.take(limit)
+            |> Enum.map(fn [group_id, conversation_id, kind, title, first, last, count] ->
+              %{
+                "group_id" => group_id,
+                "conversation_id" => conversation_id,
+                "target_kind" => kind,
+                "title" => title,
+                "first_message_at_ms" => first,
+                "last_message_at_ms" => last,
+                "message_count" => count
+              }
+            end)
+
+          next =
+            if length(rows) > limit do
+              last = List.last(entries)
+              {last["group_id"], last["conversation_id"]}
+            end
+
+          {:ok, %{entries: entries, next: next}}
+
+        {:error, _reason} ->
+          {:error, :unavailable}
+      end
+    else
+      _invalid -> {:error, :invalid}
+    end
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  def cxo_window(_tenant_id, _since_ms, _until_ms, _opts), do: {:error, :invalid}
+
+  @doc """
+  A Conversation or Message time in Unix milliseconds, or nil. Salix writes
+  milliseconds; a record written in seconds or microseconds is read as such.
+  """
+  @spec epoch_ms(term()) :: pos_integer() | nil
+  def epoch_ms(value) when is_integer(value) and value > 10_000_000_000_000,
+    do: div(value, 1_000)
+
+  def epoch_ms(value) when is_integer(value) and value > 10_000_000_000, do: value
+  def epoch_ms(value) when is_integer(value) and value > 0, do: value * 1_000
+  def epoch_ms(_value), do: nil
+
+  defp tenant_body(tenant_id) do
+    if Ids.valid_tenant_id?(tenant_id),
+      do: {:ok, tenant_id |> String.split("_", parts: 2) |> List.last()},
+      else: :error
+  end
+
+  defp optional_group_ids(nil), do: {:ok, nil}
+
+  defp optional_group_ids(ids) when is_list(ids) and ids != [] and length(ids) <= 500 do
+    if Enum.all?(ids, &(is_binary(&1) and &1 != "")), do: {:ok, Enum.uniq(ids)}, else: :error
+  end
+
+  defp optional_group_ids(_ids), do: :error
+
+  defp window_after(nil), do: {:ok, nil, nil}
+
+  defp window_after({group_id, conversation_id})
+       when is_binary(group_id) and group_id != "" and is_binary(conversation_id) and
+              conversation_id != "",
+       do: {:ok, group_id, conversation_id}
+
+  defp window_after(_after), do: :error
 
   @doc """
   Every indexed Message of one Task whose text matches `query`, oldest first:
@@ -1189,8 +1374,9 @@ defmodule SalixStore.ConversationSearch do
       """
       INSERT INTO conversation_search_states
         (writer_generation, agent_group_id, conversation_id, conversation_kind, title,
-         source_version, message_head_seq, message_tail_seq, mail_account_id, mail_thread_id, updated_at)
-      VALUES ($1, $2, $3, 'agent_task', $4, $5, $6, $7, $8, $9, statement_timestamp())
+         source_version, message_head_seq, message_tail_seq, mail_account_id, mail_thread_id,
+         task_created_at, updated_at)
+      VALUES ($1, $2, $3, 'agent_task', $4, $5, $6, $7, $8, $9, $10, statement_timestamp())
       ON CONFLICT (writer_generation, agent_group_id, conversation_id)
       DO UPDATE SET conversation_kind = 'agent_task', title = EXCLUDED.title,
                     source_version = EXCLUDED.source_version,
@@ -1198,6 +1384,7 @@ defmodule SalixStore.ConversationSearch do
                     message_tail_seq = EXCLUDED.message_tail_seq,
                     mail_account_id = EXCLUDED.mail_account_id,
                     mail_thread_id = EXCLUDED.mail_thread_id,
+                    task_created_at = EXCLUDED.task_created_at,
                     updated_at = statement_timestamp()
       """,
       [
@@ -1209,7 +1396,8 @@ defmodule SalixStore.ConversationSearch do
         snapshot.message_head_seq,
         snapshot.message_tail_seq,
         snapshot[:mail_account_id],
-        snapshot[:mail_thread_id]
+        snapshot[:mail_thread_id],
+        task_created_at(snapshot)
       ]
     )
   end
@@ -1219,6 +1407,7 @@ defmodule SalixStore.ConversationSearch do
       """
       UPDATE conversation_search_states
       SET source_version = $4, message_head_seq = $5, message_tail_seq = $6,
+          task_created_at = COALESCE($7, task_created_at),
           updated_at = statement_timestamp()
       WHERE writer_generation = $1 AND agent_group_id = $2 AND conversation_id = $3
       """,
@@ -1228,10 +1417,13 @@ defmodule SalixStore.ConversationSearch do
         snapshot.conversation_id,
         snapshot.source_version,
         snapshot.message_head_seq,
-        snapshot.message_tail_seq
+        snapshot.message_tail_seq,
+        task_created_at(snapshot)
       ]
     )
   end
+
+  defp task_created_at(snapshot), do: epoch_ms(snapshot[:task_created_at])
 
   defp delete_documents(generation, snapshot) do
     Repo.query(
@@ -1583,6 +1775,150 @@ defmodule SalixStore.ConversationSearch do
     ORDER BY CASE selected.document_type WHEN 'title' THEN 0 ELSE 1 END,
              selected.updated_at_us DESC, selected.source_version DESC,
              selected.agent_group_id, selected.conversation_id
+    """
+  end
+
+  # The CXO global read targets of `$2` (tenant body `$3`, the expression of
+  # the tenant-leading indexes), optionally only those in `$9`, each with
+  # `visible_from` in microseconds.
+  @cxo_targets_cte """
+  target AS MATERIALIZED (
+    SELECT target.group_id, target.target_kind,
+           (extract(epoch FROM target.visible_from) * 1000000)::bigint AS visible_us
+    FROM cxo_read_targets AS target
+    WHERE target.tenant_id = $2
+      AND ($9::text[] IS NULL OR target.group_id = ANY($9::text[]))
+  )
+  """
+
+  # `$4` pattern, `$5`/`$6` title/message candidates, `$7` short grams, `$8`
+  # total candidates. Message times are milliseconds. Every LIMIT has a total
+  # ORDER BY.
+  defp search_cxo_targets_sql do
+    """
+    WITH #{@cxo_targets_cte}, title_documents AS MATERIALIZED (
+      SELECT document.agent_group_id, document.conversation_id, document.document_type,
+             document.content, document.source_id, document.source_seq, target.visible_us
+      FROM conversation_search_documents AS document
+      JOIN target ON target.group_id = document.agent_group_id
+      JOIN conversation_search_states AS state
+        ON state.writer_generation = $1
+       AND state.agent_group_id = document.agent_group_id
+       AND state.conversation_id = document.conversation_id
+      WHERE document.writer_generation = $1
+        AND split_part(document.agent_group_id, '_', 2) = $3
+        AND document.document_type = 'title'
+        AND document.short_grams @> $7::text[]
+        AND document.folded_content LIKE $4 ESCAPE E'\\\\'
+        AND state.task_created_at * 1000 >= target.visible_us
+      ORDER BY document.updated_at DESC, document.agent_group_id DESC,
+               document.conversation_id DESC
+      LIMIT $5
+    ), message_documents AS MATERIALIZED (
+      SELECT document.agent_group_id, document.conversation_id, document.document_type,
+             document.content, document.source_id, document.source_seq, target.visible_us
+      FROM conversation_search_documents AS document
+      JOIN target ON target.group_id = document.agent_group_id
+      WHERE document.writer_generation = $1
+        AND split_part(document.agent_group_id, '_', 2) = $3
+        AND document.document_type = 'message'
+        AND document.short_grams @> $7::text[]
+        AND document.folded_content LIKE $4 ESCAPE E'\\\\'
+        AND document.source_created_at * 1000 >= target.visible_us
+      ORDER BY document.source_created_at DESC, document.source_seq DESC,
+               document.agent_group_id DESC, document.conversation_id DESC,
+               document.document_id DESC
+      LIMIT $6
+    ), candidate_documents AS MATERIALIZED (
+      SELECT * FROM title_documents
+      UNION ALL
+      SELECT * FROM message_documents
+    ), candidates AS MATERIALIZED (
+      SELECT state.agent_group_id, state.conversation_id,
+             CASE WHEN state.task_created_at * 1000 >= document.visible_us
+                  THEN state.title ELSE '' END AS title,
+             document.document_type, document.content, document.source_id,
+             document.source_seq, state.source_version,
+             (extract(epoch FROM state.updated_at) * 1000000)::bigint AS updated_at_us,
+             document.visible_us
+      FROM candidate_documents AS document
+      JOIN conversation_search_states AS state
+        ON state.writer_generation = $1
+       AND state.agent_group_id = document.agent_group_id
+       AND state.conversation_id = document.conversation_id
+      WHERE state.conversation_kind = 'agent_task'
+    ), ranked AS (
+      SELECT candidates.*,
+             row_number() OVER (
+               PARTITION BY agent_group_id, conversation_id
+               ORDER BY CASE document_type WHEN 'title' THEN 0 ELSE 1 END,
+                        source_seq DESC NULLS LAST, source_id
+             ) AS hit_rank
+      FROM candidates
+    ), selected AS MATERIALIZED (
+      SELECT agent_group_id, conversation_id, title, document_type, content, source_id,
+             source_seq, source_version, updated_at_us, visible_us
+      FROM ranked
+      WHERE hit_rank = 1
+      ORDER BY CASE document_type WHEN 'title' THEN 0 ELSE 1 END,
+               updated_at_us DESC, source_version DESC, agent_group_id, conversation_id
+      LIMIT $8
+    )
+    SELECT selected.agent_group_id, selected.conversation_id, selected.title,
+           selected.document_type, selected.content, selected.source_id, selected.source_seq,
+           selected.source_version, content_match.content, content_match.source_id,
+           content_match.source_seq, selected.updated_at_us
+    FROM selected
+    LEFT JOIN LATERAL (
+      SELECT document.content, document.source_id, document.source_seq
+      FROM conversation_search_documents AS document
+      WHERE selected.document_type = 'title'
+        AND document.writer_generation = $1
+        AND document.agent_group_id = selected.agent_group_id
+        AND document.conversation_id = selected.conversation_id
+        AND document.document_type = 'message'
+        AND document.short_grams @> $7::text[]
+        AND document.folded_content LIKE $4 ESCAPE E'\\\\'
+        AND document.source_created_at * 1000 >= selected.visible_us
+      ORDER BY document.source_seq DESC
+      LIMIT 1
+    ) AS content_match ON TRUE
+    ORDER BY CASE selected.document_type WHEN 'title' THEN 0 ELSE 1 END,
+             selected.updated_at_us DESC, selected.source_version DESC,
+             selected.agent_group_id, selected.conversation_id
+    """
+  end
+
+  # `$4`/`$5` the window in milliseconds, `$6`/`$7` the last key of the page
+  # before, `$8` the page size plus one. The Task state is joined before the
+  # LIMIT, so only Task rows fill a page.
+  defp cxo_window_sql do
+    """
+    WITH #{@cxo_targets_cte}
+    SELECT document.agent_group_id, document.conversation_id, target.target_kind,
+           CASE WHEN state.task_created_at * 1000 >= target.visible_us
+                THEN state.title ELSE '' END,
+           min(document.source_created_at), max(document.source_created_at),
+           count(*)::integer
+    FROM conversation_search_documents AS document
+    JOIN target ON target.group_id = document.agent_group_id
+    JOIN conversation_search_states AS state
+      ON state.writer_generation = $1
+     AND state.agent_group_id = document.agent_group_id
+     AND state.conversation_id = document.conversation_id
+    WHERE document.writer_generation = $1
+      AND split_part(document.agent_group_id, '_', 2) = $3
+      AND document.document_type = 'message'
+      AND document.source_created_at >= $4 AND document.source_created_at < $5
+      AND document.source_created_at * 1000 >= target.visible_us
+      AND state.conversation_kind = 'agent_task'
+      AND ($6::text IS NULL OR
+           (document.agent_group_id COLLATE "C", document.conversation_id COLLATE "C") >
+           ($6::text COLLATE "C", $7::text COLLATE "C"))
+    GROUP BY document.agent_group_id, document.conversation_id, target.target_kind,
+             target.visible_us, state.task_created_at, state.title
+    ORDER BY document.agent_group_id COLLATE "C", document.conversation_id COLLATE "C"
+    LIMIT $8
     """
   end
 

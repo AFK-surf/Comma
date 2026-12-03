@@ -244,6 +244,13 @@ class ChatTimelineView @JvmOverloads constructor(
             timelineAdapter.onToggleBrief = value
         }
 
+    /** A reply preview pill above an assistant reply was tapped: loaded entry key (if any) and target message id. */
+    var onReplyPreviewClick: ((String?, String) -> Unit)?
+        get() = timelineAdapter.onReplyPreviewClick
+        set(value) {
+            timelineAdapter.onReplyPreviewClick = value
+        }
+
     /**
      * 底部还有多少内容会滑到 composer 底下去。0 表示已经到底，底边不再是一条边界。
      * 视图只报这个距离，渐隐画多深由 EdgeFeatherView 决定。

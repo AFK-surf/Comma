@@ -210,10 +210,16 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
     private fun peopleData(): InboxPeopleData {
         val model = people ?: return InboxPeopleData.EMPTY
         val fallbackTitle = activity.getString(R.string.ds_requests_request)
-        val incoming = model.requests.rows("incoming").mapNotNull { raw ->
+        val reviewable = model.requests.rows("incoming") + model.requests.rows("received").filter {
+            it.string("status") != "pending" && when (it.optJSONObject("cft")?.optJSONObject("reply")?.string("status")) {
+                "pending_review", "publishing", "publish_uncertain" -> true
+                else -> false
+            }
+        }
+        val incoming = reviewable.mapNotNull { raw ->
             val id = raw.string("id") ?: return@mapNotNull null
             val sender = raw.optJSONObject("sender")
-            val senderName = sender?.string("name") ?: sender?.string("email").orEmpty()
+            val senderName = raw.optJSONObject("cft")?.string("org_name") ?: sender?.string("name") ?: sender?.string("email").orEmpty()
             val title = raw.string("title")?.takeIf { it.isNotBlank() } ?: fallbackTitle
             InboxIncomingRequest(
                 id = id,
@@ -361,10 +367,28 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                 }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
             }
         })
+        val requests = people?.requests
+        if (requests?.hasMoreIncoming == true) {
+            out += Row("more-requests", TYPE_MORE, requests.scope.busy, create = {
+                FrameLayout(activity).apply {
+                    minimumHeight = activity.dp(60)
+                    addView(CapsuleButton(activity, activity.getString(R.string.inbox_load_more_requests)).apply {
+                        isEnabled = !requests.scope.busy
+                        setOnClickListener {
+                            requests.scope.work.launch {
+                                requests.moreIncoming()
+                                if (requests.scope.error != null)
+                                    store.showToast(activity.getString(R.string.ds_error_load_page), error = true)
+                            }
+                        }
+                    }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+                }
+            })
+        }
         adapter.show(out) { list.post { if (!list.canScrollVertically(1)) loadMore() } }
         filterCount.isVisible = appliedCount > 0
         filterCount.text = appliedCount.toString()
-        empty.isVisible = entries.isEmpty() && !loading && !state.hasMore
+        empty.isVisible = entries.isEmpty() && !loading && !state.hasMore && requests?.hasMoreIncoming != true
         if (empty.isVisible) bindEmpty(peopleData)
     }
 
@@ -377,7 +401,10 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
     private fun bindIncomingRequest(frame: FrameLayout, req: InboxIncomingRequest, age: String) {
         frame.removeAllViews()
         val model = people ?: return
-        val raw = model.requests.rows("incoming").firstOrNull { it.string("id") == req.id }
+        val pending = model.requests.rows("incoming").firstOrNull { it.string("id") == req.id }
+        val raw = pending ?: model.requests.rows("received").firstOrNull { it.string("id") == req.id }
+        val reply = raw?.optJSONObject("cft")?.optJSONObject("reply")?.string("status")
+        val needsAttention = pending != null || reply == "pending_review" || reply == "publish_uncertain"
         val avatarSource = raw?.optJSONObject("sender")?.optJSONObject("avatar")
             ?: req.senderId?.let(model::person)?.avatar
         val avatar = PersonAvatarView(activity, 28).apply {
@@ -385,11 +412,15 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
             layoutParams = LayoutParams(activity.dp(28), activity.dp(28))
         }
         val detail = req.senderName.takeIf { it.isNotBlank() }?.let { activity.getString(R.string.ds_requests_from_person, it) }
-        val row = activity.personRow(avatar, req.title, detail, waiting = true, trailing = age) {
+        val row = activity.personRow(avatar, req.title, detail, waiting = needsAttention, trailing = age) {
             val current = model.requests.rows("incoming").firstOrNull { it.string("id") == req.id }
                 ?: model.requests.rows("received").firstOrNull { it.string("id") == req.id }
                 ?: raw ?: return@personRow
             onOpenRequest?.invoke(model.requests, current, true)
+        }
+        if (pending == null) {
+            frame.addView(row)
+            return
         }
         row.setOnLongClickListener { anchor ->
             ActionMenu(activity)

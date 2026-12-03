@@ -41,6 +41,35 @@ defmodule SalixAgent.ProactiveHandoffProvenanceTest do
              ToolCallProvenance.select(named, context)
   end
 
+  test "a caller that binds the acting person apart admits only a named source among those" do
+    other = %{
+      @owner_message
+      | "participant_id" => "usr_other",
+        "source_message_id" => "msg_other"
+    }
+
+    context = %{
+      group_id: "grp_1",
+      trusted_origins: [@owner_message, other],
+      source_message_ids: ["msg_owner", "msg_other"],
+      requester_source_message_ids: ["msg_owner"]
+    }
+
+    named = fn source -> put_in(@task_create, [:args, "source_message_id"], source) end
+
+    assert {:ok, %{trusted_origin: %{"participant_id" => "usr_owner"}}} =
+             ToolCallProvenance.select(named.("msg_owner"), context)
+
+    assert {:error, "task_source_invalid"} =
+             ToolCallProvenance.select(named.("msg_other"), context)
+
+    assert {:error, "task_source_invalid"} =
+             ToolCallProvenance.select(
+               named.("msg_owner"),
+               %{context | requester_source_message_ids: []}
+             )
+  end
+
   test "a continuation of the handoff keeps its origin" do
     runtime = %{
       role: "runtime",

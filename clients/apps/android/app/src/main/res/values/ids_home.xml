@@ -26,4 +26,6 @@
     <item name="task_dock" type="id" />
     <item name="task_dock_grabber" type="id" />
     <item name="remote_image_job" type="id" />
+    <item name="home_meeting_bar" type="id" />
+    <item name="home_meeting_leave" type="id" />
 </resources>

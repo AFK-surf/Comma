@@ -11,9 +11,17 @@ defmodule SalixVoice do
 
     * socket to call: `{:voice_carrier, :audio, binary}`,
       `{:voice_carrier, :mark_played, name}`, `{:voice_carrier, :hangup, reason}`,
+      `{:voice_carrier, :hangup, reason, socket_pid}` (a WebSocket's hangup,
+      counted only from the attached socket),
+      `{:voice_carrier, :metrics, metrics, transport}` (client playback report),
+      `{:voice_carrier, :disconnected, socket_pid}` (closed without a hangup),
       `{:voice_carrier, :dtmf, digit}`
     * call to socket: `{:voice_call, :audio, binary}`, `{:voice_call, :clear}`,
       `{:voice_call, :mark, name}`, `{:voice_call, :transcript, role, text, final?}`,
+      `{:voice_call, :identity, agent_name, router_call?}`,
+      `{:voice_call, :state, :listening | :speaking | :thinking | :working}`,
+      `{:voice_call, :delegation, %{delegation_id, status, summary, task_id, task_title}}`,
+      `{:voice_call, :replaced}` (a resumed socket took the call over),
       `{:voice_call, :end, reason}`
 
   Each side monitors the other. The voice provider reaches a call with
@@ -412,6 +420,29 @@ defmodule SalixVoice do
     :exit, _ -> {:error, :call_not_found}
   end
 
+  @doc """
+  Attach `socket` to the live WebSocket call named by `resume_token` (from the
+  call's `session.started`), replacing a lost or stale socket. `opts` carry
+  the new socket's `group_id`, `key_id` and `audio_format`, which must be the
+  call's own. Any failure is `{:error, :resume_expired}`.
+  """
+  @spec resume(term(), pid(), keyword()) :: {:ok, pid(), map()} | {:error, :resume_expired}
+  def resume(resume_token, socket, opts)
+      when is_binary(resume_token) and byte_size(resume_token) <= 256 and
+             SystemsRuntime.Proc.is_process(socket) do
+    with [call_id, _secret] <- String.split(resume_token, ".", parts: 2),
+         pid when not is_nil(pid) <- whereis(call_id),
+         {:ok, pid, info} <- SystemsClock.call(pid, {:resume, socket, resume_token, opts}, 5_000) do
+      {:ok, pid, info}
+    else
+      _ -> {:error, :resume_expired}
+    end
+  catch
+    :exit, _ -> {:error, :resume_expired}
+  end
+
+  def resume(_resume_token, _socket, _opts), do: {:error, :resume_expired}
+
   @doc "The live `CallActor` pid of `call_id`, or nil."
   @spec whereis(String.t()) :: pid() | nil
   def whereis(call_id) when is_binary(call_id) do
@@ -434,8 +465,17 @@ defmodule SalixVoice do
     :exit, _ -> {:error, :call_not_found}
   end
 
-  @doc "True when the Group has a live call anywhere in the cluster."
+  @doc """
+  True when the Group has a live call anywhere in the cluster. A call waiting
+  for its lost WebSocket to resume does not count: a new call ends it.
+  """
   def group_busy?(group_id), do: :pg.get_members(@pg, {:group_call, group_id}) != []
+
+  # Every live call of the Group, a call waiting for a resume included.
+  defp group_calls(group_id),
+    do:
+      :pg.get_members(@pg, {:group_call, group_id}) ++
+        :pg.get_members(@pg, {:group_call_held, group_id})
 
   @doc """
   Ends an admitted call that no carrier socket has attached to, so its Group
@@ -456,7 +496,7 @@ defmodule SalixVoice do
   @spec abandon_carrier_call(String.t(), String.t(), atom()) :: :ok
   def abandon_carrier_call(group_id, carrier_call_id, reason)
       when is_binary(group_id) and is_binary(carrier_call_id) and is_atom(reason) do
-    for pid <- :pg.get_members(@pg, {:group_call, group_id}),
+    for pid <- group_calls(group_id),
         do: SystemsRuntime.Proc.send(pid, {:voice_abandon, carrier_call_id, reason})
 
     :ok
@@ -469,7 +509,7 @@ defmodule SalixVoice do
   @spec revoke_group(String.t()) :: :ok
   def revoke_group(group_id) when is_binary(group_id) do
     if SystemsRuntime.Proc.whereis(@pg) do
-      for pid <- :pg.get_members(@pg, {:group_call, group_id}),
+      for pid <- group_calls(group_id),
           do: SystemsRuntime.Proc.send(pid, {:voice_group_revoked, group_id})
     end
 
@@ -485,7 +525,7 @@ defmodule SalixVoice do
   @spec revoke_caller(String.t(), String.t()) :: :ok
   def revoke_caller(group_id, e164) when is_binary(group_id) and is_binary(e164) do
     if SystemsRuntime.Proc.whereis(@pg) do
-      for pid <- :pg.get_members(@pg, {:group_call, group_id}),
+      for pid <- group_calls(group_id),
           do: SystemsRuntime.Proc.send(pid, {:voice_caller_revoked, group_id, e164})
     end
 

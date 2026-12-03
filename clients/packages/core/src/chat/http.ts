@@ -34,8 +34,20 @@ import type { TaskRef } from "../task-ref.ts";
 import type { ClientLocation } from "../location-sharing.ts";
 import { header } from "../host.ts";
 import { readEvents } from "../sse.ts";
-import { type ChatApi, CommaApiError, type CommaApiErrorBody } from "./api.ts";
+import {
+  type ChatApi,
+  CommaApiError,
+  type CommaApiErrorBody,
+  WorkspaceProvisioningError,
+} from "./api.ts";
 import type { ChatEnv } from "./env.ts";
+
+const groupChatProvisioningSchema = z
+  .object({
+    error: z.literal("workspace_provisioning"),
+    retry_after_seconds: z.number().int().positive().optional(),
+  })
+  .strip();
 
 /** The error the engine expects for a core error. */
 function asApiError(error: unknown): Error {
@@ -252,12 +264,24 @@ export function createChatApi(
         Effect.map((page) => page.data)
       )
     ),
+    // A workspace still being set up answers 202 `workspace_provisioning` instead of the chat.
     ensureGroupChat: (groupId) =>
       json(
         "POST",
         route`/v1/comma/groups/${groupId}/assistant-chat`,
-        commaConversationSchema,
+        z.union([groupChatProvisioningSchema, commaConversationSchema]),
         {}
+      ).pipe(
+        Effect.flatMap((answer) => {
+          const provisioning = groupChatProvisioningSchema.safeParse(answer);
+          return provisioning.success
+            ? Effect.fail(
+                new WorkspaceProvisioningError(
+                  provisioning.data.retry_after_seconds ?? 1
+                )
+              )
+            : Effect.succeed(answer as z.output<typeof commaConversationSchema>);
+        })
       ),
     acceptTaskReview: (task, reviewVersion) =>
       json(

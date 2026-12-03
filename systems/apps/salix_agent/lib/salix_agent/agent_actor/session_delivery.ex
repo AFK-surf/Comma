@@ -37,6 +37,10 @@ defmodule SalixAgent.AgentActor.SessionDelivery do
                         "wait_timeout"
                       ])
 
+  # An external runtime's current turn: when more than `over` inputs are
+  # unacknowledged, all but the newest `keep` are acknowledged.
+  @cmft_turn %{keep: 32, over: 64}
+
   @spec stage(String.t(), map(), keyword()) :: result()
   def stage(agent_id, entry, opts \\ []) do
     # Archive boundary 1, at STAGE time — so deliveries later deduped, dropped
@@ -50,11 +54,14 @@ defmodule SalixAgent.AgentActor.SessionDelivery do
     # meeting runtime events enter a session.
     SalixAgent.EventArchive.Emit.delivery(agent_id, entry)
 
+    started = SystemsClock.monotonic_time(:millisecond)
+
     case maybe_intercept_cmft(agent_id, entry, opts) do
       :passthrough ->
         do_stage(agent_id, entry, opts)
 
       {:cmft_forward, forward_fun} when is_function(forward_fun, 0) ->
+        cmft_timing(:cmft_prepare, agent_id, entry, started, :ok)
         cmft_forward(agent_id, entry, opts, forward_fun)
 
       {:handled, result} ->
@@ -110,7 +117,13 @@ defmodule SalixAgent.AgentActor.SessionDelivery do
     # source_message_id, and trusted_attachment_refs provenance) while
     # marking activate_on_admission: false and no_wake: true so the cloud
     # LLM is never woken.
-    with {:ok, _ack} <- forward_fun.() do
+    forwarded = SystemsClock.monotonic_time(:millisecond)
+    forward = forward_fun.()
+    cmft_timing(:cmft_forward, agent_id, entry, forwarded, forward)
+
+    with {:ok, _ack} <- forward do
+      committing = SystemsClock.monotonic_time(:millisecond)
+
       cmft_entry =
         entry
         |> Map.put(:activate_on_admission, false)
@@ -118,29 +131,74 @@ defmodule SalixAgent.AgentActor.SessionDelivery do
           payload
           |> Map.put(:no_wake, true)
           |> Map.put(:cmft_handled, true)
+          |> Map.delete(:provider_reply_obligation)
+          |> Map.delete("provider_reply_obligation")
         end)
 
-      result = do_stage(agent_id, cmft_entry, opts)
-      if match?({:ok, :committed, _}, result), do: absorb_cmft_input(agent_id, cmft_entry)
+      result = do_stage(agent_id, cmft_entry, Keyword.put(opts, :external_bound, @cmft_turn))
+
+      if match?({:ok, :committed, _}, result) and control_entry?(cmft_entry),
+        do: absorb_cmft_input(agent_id, cmft_entry)
+
+      cmft_timing(:cmft_commit, agent_id, entry, committing, result)
       result
     end
   end
 
+  # How long each step of a CMFT delivery takes, from the stage of the input:
+  # preparing the frame, the station's ack, and committing the input to the
+  # Session (`SalixAgent.DeliveryTelemetry`, phases `cmft_prepare`,
+  # `cmft_forward` and `cmft_commit`).
+  defp cmft_timing(phase, agent_id, entry, started, result) do
+    payload = Map.get(entry, :payload) || %{}
+
+    SalixAgent.DeliveryTelemetry.emit(
+      phase,
+      cmft_outcome(result),
+      SystemsClock.monotonic_time(:millisecond) - started,
+      agent_id
+      |> SalixAgent.DeliveryTelemetry.identity(
+        payload[:session_id] || payload["session_id"],
+        Map.get(entry, :source_message_id)
+      )
+      |> Map.put(:source_sent_at_ms, payload[:source_sent_at_ms] || payload["source_sent_at_ms"])
+      |> Map.put(:error_class, cmft_error_class(result)),
+      cmft_reason(result)
+    )
+  end
+
+  defp cmft_outcome(:ok), do: :ok
+  defp cmft_outcome({:ok, _}), do: :ok
+  defp cmft_outcome({:ok, _, _}), do: :ok
+  defp cmft_outcome(_error), do: :error
+
+  defp cmft_reason({:error, :timeout}), do: :timeout
+  defp cmft_reason({:error, {:timeout, _}}), do: :timeout
+  defp cmft_reason({:error, _}), do: :other
+  defp cmft_reason(_ok), do: :none
+
+  # Atom tags only (`SalixAgent.DeliveryTelemetry.error_class/1`), e.g.
+  # `saturated` or `unavailable:session_probe`.
+  defp cmft_error_class({:error, _} = error), do: SalixAgent.DeliveryTelemetry.error_class(error)
+  defp cmft_error_class(_ok), do: nil
+
   # The external runtime's turn starts here: the input becomes transcript
   # (the current turn's trusted origins and visible-reply scope) instead of
   # waiting in the queue for a cloud activation that never comes, and the
-  # unacknowledged window stays bounded. Best effort: a failure leaves the
-  # input queued, and the next CMFT delivery absorbs it.
-  @cmft_turn_keep 32
-  @cmft_turn_over 64
+  # unacknowledged window stays bounded (`@cmft_turn`). The Session's owner
+  # does it in the call that commits a delivery (`external_bound:`). Best
+  # effort: a failure leaves the input queued, and the next CMFT delivery
+  # absorbs it.
+
+  # A control entry (a meeting `session_log`) commits through the plain
+  # control path, which absorbs nothing.
+  defp control_entry?(%{payload: payload}),
+    do: (payload[:kind] || payload["kind"]) == "session_log"
 
   defp absorb_cmft_input(agent_id, %{payload: payload}) do
     with {:ok, session_id} <- require_session_id(payload),
          {:ok, _} <- InternalSessionFleet.absorb_external_input(agent_id, session_id) do
-      InternalSessionFleet.ack_external_input(agent_id, session_id, %{
-        keep: @cmft_turn_keep,
-        over: @cmft_turn_over
-      })
+      InternalSessionFleet.ack_external_input(agent_id, session_id, @cmft_turn)
     end
 
     :ok

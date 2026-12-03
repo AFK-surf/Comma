@@ -12,22 +12,23 @@ defmodule SalixMeetNative do
         {:error, :missing_meeting_id}
 
       meeting_id ->
-        code = meeting_code(request["meet_url"])
+        request = Map.put(request, "meeting_id", meeting_id)
 
-        case code && :global.whereis_name(code_key(code)) do
-          claim when is_pid(claim) ->
-            case CodeClaim.owner(claim) do
+        case :global.whereis_name(key(meeting_id)) do
+          pid when is_pid(pid) ->
+            {:ok, pid, :reused}
+
+          :undefined ->
+            code = meeting_code(request["meet_url"])
+            keys = claim_keys(request, code, opts)
+
+            case existing_claim_owner(keys) do
               owner when is_pid(owner) ->
-                # One bot per Meet code. Its events belong to the Meeting that
-                # started it, so another Meeting cannot share it.
                 reused(owner, meeting_id)
 
-              :undefined ->
-                start(Map.put(request, "meeting_id", meeting_id), meeting_id, code, opts)
+              nil ->
+                start_checked(request, meeting_id, keys, opts)
             end
-
-          _ ->
-            start(Map.put(request, "meeting_id", meeting_id), meeting_id, code, opts)
         end
     end
   end
@@ -69,15 +70,8 @@ defmodule SalixMeetNative do
         do: meeting_id
   end
 
-  defp start(request, meeting_id, code, opts) do
-    case :global.whereis_name(key(meeting_id)) do
-      pid when is_pid(pid) -> {:ok, pid, :reused}
-      :undefined -> start_checked(request, meeting_id, code, opts)
-    end
-  end
-
-  defp start_checked(request, meeting_id, code, opts) do
-    names = [name: name(meeting_id), code_name: code && {:global, code_key(code)}]
+  defp start_checked(request, meeting_id, claim_keys, opts) do
+    names = [name: name(meeting_id), code_names: Enum.map(claim_keys, &{:global, &1})]
     spec = {Runtime, opts |> Keyword.merge(names) |> Keyword.put(:request, request)}
 
     case DynamicSupervisor.start_child(@supervisor, spec) do
@@ -87,13 +81,65 @@ defmodule SalixMeetNative do
     end
   end
 
-  # One bot per Meet code. Its events belong to the Meeting that started it,
-  # so another Meeting cannot share it.
+  # One bot per group+Meet code (and per authenticated Google profile+Meet code).
+  # Guest bots of different groups may join the same Google Meet concurrently.
   defp reused(pid, meeting_id) do
     if :global.whereis_name(key(meeting_id)) == pid,
       do: {:ok, pid, :reused},
       else: {:error, :meet_in_use}
   end
+
+  defp existing_claim_owner(keys) do
+    Enum.find_value(keys, fn claim_key ->
+      case :global.whereis_name(claim_key) do
+        claim when is_pid(claim) ->
+          case CodeClaim.owner(claim) do
+            owner when is_pid(owner) -> owner
+            :undefined -> nil
+          end
+
+        _ ->
+          nil
+      end
+    end)
+  end
+
+  defp claim_keys(_request, nil, _opts), do: []
+
+  defp claim_keys(request, code, opts) do
+    business_key =
+      case trim_opt(request["group_id"]) do
+        nil -> code_key(code)
+        group_id -> group_code_key(group_id, code)
+      end
+
+    case authenticated_profile(opts) do
+      nil -> [business_key]
+      profile -> [business_key, account_code_key(profile, code)]
+    end
+  end
+
+  defp authenticated_profile(opts) do
+    session_module = Keyword.get(opts, :session_module, SalixMeetNative.Session)
+
+    if session_module == SalixMeetNative.GuestSession do
+      nil
+    else
+      opts
+      |> Keyword.get(:session, [])
+      |> Keyword.get(:profile)
+      |> trim_opt()
+    end
+  end
+
+  defp trim_opt(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp trim_opt(_value), do: nil
 
   defp call(meeting_id, fun) do
     case :global.whereis_name(key(meeting_id)) do
@@ -116,4 +162,6 @@ defmodule SalixMeetNative do
   defp name(meeting_id), do: {:global, key(meeting_id)}
   defp key(meeting_id), do: {__MODULE__, meeting_id}
   defp code_key(code), do: {__MODULE__, :code, code}
+  defp group_code_key(group_id, code), do: {__MODULE__, :group_code, group_id, code}
+  defp account_code_key(profile, code), do: {__MODULE__, :account_code, profile, code}
 end

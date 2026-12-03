@@ -657,7 +657,7 @@ defmodule SalixIM.Provider.QQ do
   end
 
   defp origin_context(connect) do
-    case SalixIM.Provider.current_tool_context()["trusted_origin"] do
+    case SalixIM.Provider.reply_origin() do
       %{"provider" => "qq", "provider_context" => %{} = context} ->
         if context["connect_id"] == connect["connect_id"], do: context, else: %{}
 

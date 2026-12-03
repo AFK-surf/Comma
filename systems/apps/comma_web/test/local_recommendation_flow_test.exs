@@ -2960,8 +2960,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
               "state" => "quiet",
               "decision" => %{
                 "decision" => "quiet",
-                "reason" => "Already discussed",
-                "reason_kind" => "new_evidence"
+                "reason" => "Already discussed"
               }
             }} =
              CommaWeb.Proactive.act(
@@ -2969,8 +2968,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                  "action" => "quiet",
                  "key" => key.("review the notes"),
                  "request_id" => "decide-4",
-                 "reason" => "Already discussed",
-                 "reason_kind" => "new_evidence"
+                 "reason" => "Already discussed"
                },
                ctx
              )

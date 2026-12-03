@@ -17,7 +17,11 @@ defmodule SalixIM.LarkInbound do
     * `card.action.trigger`: a person pressed a button of a card. A press on
       a question card (`SalixIM.QuestionCard`) is the presser's message to the
       Router. The answer to the callback is the card that replaces the
-      question.
+      question. A press on a whitelist join request card is a lead's decision
+      (`SalixIM.LarkSuiteWhitelistRequests`), a press on a Dreaming Skill
+      approval card an owner's decision (`SalixIM.DreamingSkillCards`), and a
+      press on a cross-Swarm answer card a lead's decision
+      (`SalixIM.CrossSwarmAskCards`); none reaches the Router.
     * `im.chat.member.bot.added_v1`: the bot was added to a group chat. The
       Router decides whether to introduce itself there
       (`SalixIM.LarkChatJoin`).
@@ -98,6 +102,7 @@ defmodule SalixIM.LarkInbound do
   }
 
   alias SalixIM.Ports.LarkMeetingBot, as: LarkMeetingBotPort
+  alias SalixStore.ReadScope
   alias SalixIM.Provider.Lark.{Message, MeetingBot}
   alias SalixIM.Provider.LarkSuite.Addressee, as: LarkSuiteAddressee
 
@@ -112,6 +117,12 @@ defmodule SalixIM.LarkInbound do
   @spec handle_event(map(), term(), [{String.t(), String.t()}], binary()) ::
           {:ok, map()} | {:error, term()}
   def handle_event(connect, envelope, headers, raw_body) when is_map(connect) do
+    # The admission seam and the routes read the same Group and connect
+    # records; one read scope answers the repeats within this callback.
+    ReadScope.run(fn -> do_handle_event(connect, envelope, headers, raw_body) end)
+  end
+
+  defp do_handle_event(connect, envelope, headers, raw_body) do
     request_id = request_id(headers)
 
     # The diagnostic reads the verified envelope when there is one.
@@ -131,14 +142,17 @@ defmodule SalixIM.LarkInbound do
   sends it again.
   """
   @spec handle_socket_event(map(), map()) :: {:ok, map()} | {:error, term()}
-  def handle_socket_event(%{"events" => "socket"} = connect, envelope) when is_map(envelope) do
+  def handle_socket_event(%{"events" => "socket"} = connect, envelope) when is_map(envelope),
+    do: ReadScope.run(fn -> do_handle_socket_event(connect, envelope) end)
+
+  def handle_socket_event(_connect, _envelope), do: {:error, :invalid_envelope}
+
+  defp do_handle_socket_event(connect, envelope) do
     request_id = text(map(envelope["header"])["event_id"])
     outcome = verified(connect, envelope, request_id)
     emit_diagnostic(connect, envelope, request_id, outcome)
     answer(outcome)
   end
-
-  def handle_socket_event(_connect, _envelope), do: {:error, :invalid_envelope}
 
   defp verified(connect, decoded, request_id) do
     with :ok <- validate_shape(decoded) do
@@ -147,10 +161,58 @@ defmodule SalixIM.LarkInbound do
           {:ok, %{"challenge" => challenge}}
 
         :none ->
-          with :ok <- LarkMessageRecord.observe(connect, decoded) do
-            dispatch(connect, decoded, request_id)
+          # Admission comes before the message record and every route
+          # (`SalixIM.LarkSuiteInboundGate`). A `privacy` Group's event goes
+          # to its per-chat Worker and nowhere else (`SalixIM.PrivacyCftRouter`).
+          case admit(connect, decoded) do
+            :ok ->
+              with :ok <- LarkMessageRecord.observe(connect, decoded),
+                   do: dispatch(connect, decoded, request_id)
+
+            :privacy ->
+              SalixIM.PrivacyCftRouter.handle("lark", connect, decoded)
+
+            # A group message of somebody outside the Group's inbound
+            # whitelist is recorded only: no triage, no Router. Such a
+            # person adding the bot to a chat records the bot's presence.
+            {:observe_only, reason} ->
+              with :ok <- LarkMessageRecord.observe(connect, decoded) do
+                SalixIM.LarkSuiteInboundGate.observe_only("lark", connect, decoded)
+                # A group message that mentions the bot asks the Swarm's
+                # leads to let its sender in (`SalixIM.LarkSuiteWhitelistRequests`).
+                SalixIM.LarkSuiteWhitelistRequests.request("lark", connect, decoded)
+                {:ignored, reason}
+              end
+
+            other ->
+              other
           end
       end
+    end
+  end
+
+  defp admit(connect, decoded) do
+    case SalixIM.LarkSuiteInboundGate.admit("lark", connect, decoded) do
+      :allow ->
+        :ok
+
+      {:privacy, _category} ->
+        :privacy
+
+      {:observe_only, _reason} = observe ->
+        observe
+
+      {:deny, :not_in_inbound_whitelist = reason} ->
+        # A private message asks the Swarm's leads to let its sender in
+        # (`SalixIM.LarkSuiteWhitelistRequests`); nothing of it is kept.
+        SalixIM.LarkSuiteWhitelistRequests.request("lark", connect, decoded)
+        {:ignored, reason}
+
+      {:deny, reason} ->
+        {:ignored, reason}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -344,6 +406,24 @@ defmodule SalixIM.LarkInbound do
 
       QuestionCard.feishu_action?(envelope) ->
         answer_question(connect, envelope, request_id)
+
+      SalixIM.LarkSuiteWhitelistRequests.action?(envelope) ->
+        case SalixIM.LarkSuiteWhitelistRequests.decide("lark", connect, envelope) do
+          {:ok, response} -> {:card, response}
+          {:error, _reason} = error -> error
+        end
+
+      SalixIM.DreamingSkillCards.action?(envelope) ->
+        case SalixIM.DreamingSkillCards.decide("lark", connect, envelope) do
+          {:ok, response} -> {:card, response}
+          {:error, _reason} = error -> error
+        end
+
+      SalixIM.CrossSwarmAskCards.action?(envelope) ->
+        case SalixIM.CrossSwarmAskCards.decide("lark", connect, envelope) do
+          {:ok, response} -> {:card, response}
+          {:error, _reason} = error -> error
+        end
 
       true ->
         {:ignored, :event_not_routed}

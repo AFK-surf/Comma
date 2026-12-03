@@ -48,6 +48,45 @@ defmodule SalixStore.IMChatPresence do
     |> write_result()
   end
 
+  @doc "Marks a canonical Connect change for readers on every Salix node."
+  def touch_installation(scope, completeness, now) do
+    with :ok <- register(scope, completeness, now, false) do
+      Repo.query(
+        """
+        UPDATE im_chat_presence_connects
+        SET updated_at = GREATEST($6, updated_at + interval '1 microsecond')
+        WHERE tenant_id = $1 AND group_id = $2 AND provider = $3 AND connect_id = $4
+          AND installation_generation = $5
+        """,
+        scope_params(scope) ++ [now]
+      )
+      |> write_result()
+    end
+  end
+
+  @doc "Reads the committed projection versions for the authorized groups in one query."
+  def installation_versions(_tenant, []), do: {:ok, %{}}
+
+  def installation_versions(tenant, groups) do
+    # Every installation participates. A group-wide maximum could hide a change to
+    # a different installation, for example when claims on two nodes use different wall clocks.
+    case Repo.query(
+           """
+           SELECT group_id,
+                  jsonb_agg(jsonb_build_array(connect_id, xmin::text, updated_at, config_version)
+                            ORDER BY connect_id)
+           FROM im_chat_presence_connects
+           WHERE tenant_id = $1 AND group_id = ANY($2::text[])
+           GROUP BY group_id
+           """,
+           [tenant, groups],
+           timeout: 250
+         ) do
+      {:ok, %{rows: rows}} -> {:ok, Map.new(rows, fn [group, version] -> {group, version} end)}
+      {:error, _} = error -> error
+    end
+  end
+
   @doc false
   def list_installations(cursor, limit) do
     case Repo.query(
@@ -155,7 +194,7 @@ defmodule SalixStore.IMChatPresence do
       ON CONFLICT (tenant_id, connect_id, installation_generation, chat_id) DO UPDATE
       SET dedupe_key = CASE WHEN EXCLUDED.present THEN EXCLUDED.dedupe_key ELSE p.dedupe_key END,
           dedupe_scope = CASE WHEN EXCLUDED.present THEN EXCLUDED.dedupe_scope ELSE p.dedupe_scope END,
-          name = COALESCE(EXCLUDED.name, p.name),
+          name = COALESCE(EXCLUDED.name, p.name), dashboard_name = NULL, dashboard_name_verified_at = NULL,
           observed_boundary = EXCLUDED.observed_boundary, boundary_basis = EXCLUDED.boundary_basis,
           present = EXCLUDED.present, left_at = EXCLUDED.left_at, observed_at = EXCLUDED.observed_at,
           verified_at = NULL, last_event_ts = EXCLUDED.last_event_ts,
@@ -181,6 +220,49 @@ defmodule SalixStore.IMChatPresence do
     do: request_refresh(scope, now)
 
   defp refresh_after_event(_scope, _completeness, _present, _written, _now), do: :ok
+
+  @doc "Clears the public Slack name and fences snapshots that started before the privacy event."
+  def redact_dashboard_name(scope, chat, event_ts, now) do
+    Repo.transaction(fn ->
+      with :ok <- write_dashboard_name_redaction(scope, chat, event_ts, now),
+           :ok <- request_refresh(scope, now, true) do
+        :ok
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+    |> transaction_result()
+  end
+
+  defp write_dashboard_name_redaction(scope, chat, event_ts, now) do
+    Repo.query(
+      """
+      WITH current_connect AS MATERIALIZED (
+        SELECT connect_id
+        FROM im_chat_presence_connects
+        WHERE tenant_id = $1 AND group_id = $2 AND provider = $3
+          AND connect_id = $4 AND installation_generation = $5
+        FOR UPDATE
+      )
+      INSERT INTO im_chat_presence AS p
+        (tenant_id, group_id, provider, connect_id, installation_generation,
+         chat_id, dedupe_key, dedupe_scope, observed_boundary, boundary_basis,
+         present, observed_at, last_event_ts, inserted_at, updated_at)
+      SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'unknown', 'audit_pending',
+             false, $10, $9, $10, $10
+      FROM current_connect
+      ON CONFLICT (tenant_id, connect_id, installation_generation, chat_id) DO UPDATE
+      SET dashboard_name = NULL, dashboard_name_verified_at = NULL,
+          last_event_ts = GREATEST(p.last_event_ts, EXCLUDED.last_event_ts),
+          last_event_sequence = CASE WHEN p.last_event_ts > EXCLUDED.last_event_ts
+                                THEN p.last_event_sequence END,
+          updated_at = EXCLUDED.updated_at, revision = p.revision + 1
+      """,
+      scope_params(scope) ++
+        [chat["chat_id"], chat["dedupe_key"], chat["dedupe_scope"], event_ts, now]
+    )
+    |> write_result()
+  end
 
   def request_refresh(scope, now, invalidate_snapshot? \\ false) do
     due = NaiveDateTime.add(now, 5, :second)
@@ -275,7 +357,7 @@ defmodule SalixStore.IMChatPresence do
                  SELECT $1, $2, $3, $4, $5, $6, $6, 'global', 'unknown', 'chat_id_migrated',
                         false, $11, $11, $12, $13, $11, $11 FROM current_connect
                  ON CONFLICT (tenant_id, connect_id, installation_generation, chat_id) DO UPDATE
-                 SET name = NULL, dedupe_key = $6, dedupe_scope = 'global',
+                 SET name = NULL, dashboard_name = NULL, dashboard_name_verified_at = NULL, dedupe_key = $6, dedupe_scope = 'global',
                      observed_boundary = 'unknown', boundary_basis = 'chat_id_migrated',
                      present = false, left_at = $11, verified_at = NULL, last_event_ts = $12,
                      last_event_sequence = $13,
@@ -296,7 +378,7 @@ defmodule SalixStore.IMChatPresence do
                FROM retired r LEFT JOIN old_chat o ON r.chat_id = o.chat_id
                WHERE $7::text IS NOT NULL
                ON CONFLICT (tenant_id, connect_id, installation_generation, chat_id) DO UPDATE
-               SET name = COALESCE(EXCLUDED.name, p.name),
+               SET name = COALESCE(EXCLUDED.name, p.name), dashboard_name = NULL, dashboard_name_verified_at = NULL,
                    dedupe_key = EXCLUDED.dedupe_key, dedupe_scope = EXCLUDED.dedupe_scope,
                    observed_boundary = EXCLUDED.observed_boundary, boundary_basis = EXCLUDED.boundary_basis,
                    present = EXCLUDED.present, left_at = EXCLUDED.left_at,
@@ -461,19 +543,23 @@ defmodule SalixStore.IMChatPresence do
       """
       INSERT INTO im_chat_presence AS p
         (tenant_id, group_id, provider, connect_id, installation_generation,
-         chat_id, dedupe_key, dedupe_scope, name, observed_boundary, boundary_basis,
+         chat_id, dedupe_key, dedupe_scope, name, dashboard_name, dashboard_name_verified_at, observed_boundary, boundary_basis,
          verified_at, observed_at, last_event_ts, inserted_at, updated_at)
       SELECT $1, $2, $3, $4, $5,
-             chat_id, dedupe_key, dedupe_scope, name, observed_boundary, boundary_basis,
+             chat_id, dedupe_key, dedupe_scope, name, dashboard_name,
+             CASE WHEN dashboard_name IS NOT NULL THEN date_trunc('milliseconds', $7::timestamp) END,
+             observed_boundary, boundary_basis,
              $8, $7, $9, $8, $8
       FROM jsonb_to_recordset($6::jsonb) AS incoming(
         chat_id text, dedupe_key text, dedupe_scope text, name text,
-        observed_boundary text, boundary_basis text
+        dashboard_name text, observed_boundary text, boundary_basis text
       )
       ORDER BY chat_id
       ON CONFLICT (tenant_id, connect_id, installation_generation, chat_id) DO UPDATE
       SET dedupe_key = EXCLUDED.dedupe_key, dedupe_scope = EXCLUDED.dedupe_scope,
-          name = COALESCE(EXCLUDED.name, p.name), present = true, left_at = NULL,
+          name = COALESCE(EXCLUDED.name, p.name), dashboard_name = EXCLUDED.dashboard_name,
+          dashboard_name_verified_at = EXCLUDED.dashboard_name_verified_at,
+          present = true, left_at = NULL,
           observed_boundary = EXCLUDED.observed_boundary, boundary_basis = EXCLUDED.boundary_basis,
           verified_at = EXCLUDED.verified_at, observed_at = EXCLUDED.observed_at,
           last_event_ts = $9,
@@ -510,17 +596,28 @@ defmodule SalixStore.IMChatPresence do
     :ok
   end
 
-  def aggregate_input(tenant_id, group_ids, active, cutoff, activity_cutoff, budget) do
+  def aggregate_input(
+        tenant_id,
+        group_ids,
+        active,
+        cutoff,
+        activity_cutoff,
+        budget,
+        detail? \\ false,
+        names_since \\ nil
+      ) do
     Repo.query(
       """
       WITH active AS (
-        SELECT a.connect_id, a.installation_generation, COALESCE(c.provider, a.provider) AS provider,
+        SELECT a.connect_id, a.installation_generation, COALESCE(c.group_id, a.group_id) AS group_id,
+               COALESCE(c.provider, a.provider) AS provider,
                a.org_boundary_allowed, a.allowed_chat_ids, c.completeness, c.last_error,
+               c.last_complete_started_at,
                CASE WHEN c.config_version = a.config_version
                      AND c.org_boundary_trusted IS NOT DISTINCT FROM a.org_boundary_allowed
                     THEN c.last_complete_at END AS last_complete_at
         FROM jsonb_to_recordset($3::jsonb)
-           AS a(connect_id text, installation_generation text, provider text,
+           AS a(connect_id text, installation_generation text, provider text, group_id text,
                 config_version integer, org_boundary_allowed boolean, allowed_chat_ids text[])
         LEFT JOIN im_chat_presence_connects c
           ON c.connect_id = a.connect_id AND c.installation_generation = a.installation_generation
@@ -528,6 +625,13 @@ defmodule SalixStore.IMChatPresence do
       ),
       observed AS (
         SELECT p.provider, p.dedupe_key, p.dedupe_scope,
+               CASE WHEN $7 THEN p.group_id END AS group_id,
+               CASE WHEN $7 THEN p.connect_id END AS connect_id,
+               CASE WHEN $7 AND a.last_error IS NULL AND $8::timestamp IS NOT NULL
+                         AND a.last_complete_started_at >= GREATEST($4, $8::timestamp)
+                         AND p.verified_at = a.last_complete_at
+                         AND p.dashboard_name_verified_at = a.last_complete_started_at
+                    THEN p.dashboard_name END AS dashboard_name,
                CASE WHEN a.org_boundary_allowed IS FALSE
                      AND p.boundary_basis IN ('platform_flag_org_connect', 'member_audit_org_connect')
                     THEN 'unknown' ELSE p.observed_boundary END AS observed_boundary,
@@ -543,13 +647,15 @@ defmodule SalixStore.IMChatPresence do
         (SELECT COALESCE(jsonb_agg(observed), '[]'::jsonb) FROM observed),
         (SELECT COALESCE(jsonb_agg(jsonb_build_object(
                   'provider', provider, 'completeness', completeness,
+                  'connect_id', CASE WHEN $7 THEN connect_id END,
+                  'group_id', CASE WHEN $7 THEN group_id END,
                   'complete_at', (extract(epoch FROM last_complete_at) * 1000000)::bigint,
                   'fresh', COALESCE(last_complete_at >= $4, false),
                   'failed', last_error IS NOT NULL
                 )), '[]'::jsonb)
          FROM active)
       """,
-      [tenant_id, group_ids, active, cutoff, activity_cutoff, budget + 1],
+      [tenant_id, group_ids, active, cutoff, activity_cutoff, budget + 1, detail?, names_since],
       timeout: 900
     )
   end

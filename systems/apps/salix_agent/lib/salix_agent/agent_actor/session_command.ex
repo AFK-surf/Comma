@@ -14,6 +14,15 @@ defmodule SalixAgent.AgentActor.SessionCommand do
     end
   end
 
+  @doc "`execute_session_tool/5` with the acting person bound apart (`AgentActor`)."
+  def execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(tool_name) and
+             is_map(attrs) and is_list(opts) do
+    with :ok <- Control.ensure_not_stopped(agent_id) do
+      InternalSessionFleet.execute_bound_tool(agent_id, session_id, tool_name, attrs, opts)
+    end
+  end
+
   @doc """
   An external runtime's turn usage report (CMFT station): archived at this
   external-runtime seam as the turn's provider-response boundary.
@@ -67,6 +76,20 @@ defmodule SalixAgent.AgentActor.SessionCommand do
         commit_external_write(agent_id, path, event)
       end
     end)
+  end
+
+  @doc """
+  A tool an external runtime (CMFT) runs through a product gateway that
+  executes it outside the Session (`task_request.report` on a Swarm Task
+  Request's own thread): `fun` runs once, archived at this seam as a tool
+  call and its result.
+  """
+  def external_tool_call(agent_id, session_id, name, args, fun)
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(name) and is_map(args) and
+             is_function(fun, 0) do
+    agent_id
+    |> external_file_ctx(session_id, [])
+    |> archived(name, args, fun, "cmft-tool:")
   end
 
   defp commit_external_write(_agent_id, _path, nil), do: {:ok, :written}
@@ -124,8 +147,8 @@ defmodule SalixAgent.AgentActor.SessionCommand do
   defp stat_size(%{"size" => size}) when is_integer(size), do: size
   defp stat_size(_stat), do: nil
 
-  defp archived(ctx, name, args, fun) do
-    call = %{"id" => "cmft-vfs:" <> SystemsRuntime.Proc.uuid(), "name" => name, "args" => args}
+  defp archived(ctx, name, args, fun, id_prefix \\ "cmft-vfs:") do
+    call = %{"id" => id_prefix <> SystemsRuntime.Proc.uuid(), "name" => name, "args" => args}
     _ = SalixAgent.EventArchive.Emit.tool_calls(ctx, [call])
 
     result =
@@ -163,11 +186,11 @@ defmodule SalixAgent.AgentActor.SessionCommand do
         clear_external_draft(agent_id, session_id)
 
       "working" when is_binary(preview) and preview != "" ->
-        SalixAgent.ActivityEvent.typing(agent_id, session_id)
+        SalixAgent.ActivityEvent.external(agent_id, session_id, :typing)
         put_external_draft(agent_id, session_id, preview)
 
       "working" ->
-        SalixAgent.ActivityEvent.thinking(agent_id, session_id)
+        SalixAgent.ActivityEvent.external(agent_id, session_id, :thinking)
 
       _ ->
         :ok
@@ -177,13 +200,14 @@ defmodule SalixAgent.AgentActor.SessionCommand do
   end
 
   # The draft is shown where the Session's current user activation would show
-  # a cloud draft: its visible-reply scope. A Session with no such activation
-  # shows no draft text (the activity line still says it is composing).
+  # a cloud draft: its visible-reply scope, which the Session's owner reads
+  # from the revision it holds. A Session with no such activation shows no
+  # draft text (the activity line still says it is composing).
   defp put_external_draft(agent_id, session_id, preview) do
-    with {:ok, session} <- SalixAgent.InternalSessionStore.read(agent_id, session_id),
-         ids when is_list(ids) and ids != [] <-
-           SalixAgent.VisibleReplyScope.current_source_message_ids(session),
-         {:ok, scope} <- SalixAgent.VisibleReplyScope.derive(session, ids) do
+    with {:ok, ids, scope} <-
+           SalixAgent.InternalSessionFleet.external_reply_scope(agent_id, session_id,
+             timeout: 5_000
+           ) do
       # The cloud loop gives an activation a random response identity when it
       # installs it; an external turn installs none, so its draft is keyed by
       # one derived from the turn's exact inputs (same `rsp_` form).
@@ -202,6 +226,8 @@ defmodule SalixAgent.AgentActor.SessionCommand do
     :ok
   rescue
     _ -> :ok
+  catch
+    :exit, _ -> :ok
   end
 
   defp external_response_identity(agent_id, session_id, source_ids) do

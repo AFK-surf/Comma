@@ -710,6 +710,95 @@ defmodule CommaWeb.CommaEventsContractTest do
            |> sse_payloads("task_requests_invalidated") == []
   end
 
+  test "a team Workspace's task list stream that asks says when a member of its org joined or left" do
+    %{workspace: workspace, session: session} = create_fixture("team-colleagues@example.com")
+
+    group_id = workspace["default_group_id"]
+    org_id = "org_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+    workspace_id = workspace["id"]
+
+    import Ecto.Query
+
+    from(w in Comma.Data.Workspace, where: w.id == ^workspace_id)
+    |> Comma.Repo.update_all(set: [kind: "team", org_id: org_id, bft_user_id: "bft_events"])
+
+    events = fn query ->
+      SystemsRuntime.Task.async(fn ->
+        user_req(
+          session["token"],
+          :get,
+          "/v1/comma/groups/#{group_id}/conversations/events?wait=300" <> query
+        )
+      end)
+    end
+
+    with_colleagues = events.("&with=station_tasks,task_requests,team_colleagues")
+    plain = events.("&with=station_tasks,task_requests")
+
+    assert eventually(fn ->
+             length(Registry.lookup(CommaWeb.PubSub, "team_colleagues:" <> org_id)) == 1
+           end)
+
+    # Another org's member is not this stream's.
+    Comma.TeamWorkspaces.colleagues_changed("org_other")
+    Comma.TeamWorkspaces.colleagues_changed(org_id)
+
+    assert [%{"type" => "team_colleagues_invalidated", "group_id" => ^group_id}] =
+             with_colleagues
+             |> settled_await()
+             |> expect_status(200)
+             |> sse_payloads("team_colleagues_invalidated")
+
+    assert plain
+           |> settled_await()
+           |> expect_status(200)
+           |> sse_payloads("team_colleagues_invalidated") == []
+  end
+
+  test "team workspace task list stream emits team_org_invalidated when ?with=team_org is requested" do
+    %{workspace: workspace, session: session} = create_fixture("team-org-events@example.com")
+    group_id = workspace["default_group_id"]
+    workspace_id = workspace["id"]
+    org_id = "org_events_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    import Ecto.Query
+
+    from(w in Comma.Data.Workspace, where: w.id == ^workspace_id)
+    |> Comma.Repo.update_all(set: [kind: "team", org_id: org_id, bft_user_id: "bft_org_events"])
+
+    events = fn query ->
+      SystemsRuntime.Task.async(fn ->
+        user_req(
+          session["token"],
+          :get,
+          "/v1/comma/groups/#{group_id}/conversations/events?wait=300" <> query
+        )
+      end)
+    end
+
+    with_org = events.("&with=station_tasks,task_requests,team_org")
+    plain = events.("&with=station_tasks,task_requests")
+
+    assert eventually(fn ->
+             length(Registry.lookup(CommaWeb.PubSub, "team_org:" <> org_id)) == 1
+           end)
+
+    # Another org's change is not this stream's.
+    Comma.TeamWorkspaces.org_changed("org_other")
+    Comma.TeamWorkspaces.org_changed(org_id)
+
+    assert [%{"type" => "team_org_invalidated", "group_id" => ^group_id}] =
+             with_org
+             |> settled_await()
+             |> expect_status(200)
+             |> sse_payloads("team_org_invalidated")
+
+    assert plain
+           |> settled_await()
+           |> expect_status(200)
+           |> sse_payloads("team_org_invalidated") == []
+  end
+
   describe "the Group change feed (?changes=1)" do
     test "names each conversation that changed, its kind and a message's seq" do
       %{workspace: workspace, session: session, conversation: chat} =

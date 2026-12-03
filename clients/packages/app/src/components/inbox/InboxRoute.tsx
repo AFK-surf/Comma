@@ -82,7 +82,11 @@ export function InboxRoute() {
     } catch (error) {
       // The core says why with the list's own error code.
       setLoadMoreState({
-        error: productInboxErrorMessage((error as { code?: string }).code, locale),
+        error: productInboxErrorMessage(
+          (error as { code?: string }).code,
+          locale,
+          (error as { status?: number }).status
+        ),
         pending: false,
       });
     }

@@ -125,24 +125,19 @@ function readinessText(reason: string | null | undefined, m: Messages): string {
 }
 
 /**
- * Settings › Voice: the caller numbers verified for the workspace's voice line
- * (each proved by an SMS code, optionally guarded by a PIN), the voice agent
- * API keys that custom voice clients connect with, and whether voice calls are
- * available now (docs/messaging-voice.md).
- *
- * With `calls` (Settings › Debug › Voice labs) the category also shows the
- * call preferences: the voice, the custom voice made from a description, and
- * whether calls speak as the Router.
+ * Settings › Voice: first the calls with the Router (the voice, the custom
+ * voice made from a description, and whether calls speak as the Router), then
+ * the caller numbers verified for the workspace's voice line (each proved by an
+ * SMS code, optionally guarded by a PIN), the voice agent API keys that custom
+ * voice clients connect with, and whether voice calls are available now
+ * (docs/messaging-voice.md).
  *
  * The core reads them while the page shows; each change is one of its calls. A
  * freshly minted key's plaintext comes back to this hook only: it is never
  * written to storage, and it is gone once the person dismisses it or leaves
  * the category.
  */
-export function useVoiceSettingsCategory(
-  enabled: boolean,
-  calls = false
-): SettingsCategoryDefinition {
+export function useVoiceSettingsCategory(enabled: boolean): SettingsCategoryDefinition {
   const m = useCommaMessages();
   const routerName = useRouterDisplayName();
   const locale = useCommaLocale();
@@ -494,7 +489,7 @@ export function useVoiceSettingsCategory(
   }
 
   const callItems: SettingsPanelItem[] = [];
-  if (calls && integration) {
+  if (integration) {
     const prefs = integration.preferences;
     const custom = prefs.custom_voice;
     const setPreferences = (change: {
@@ -640,10 +635,16 @@ export function useVoiceSettingsCategory(
     label: m.settings_voice(),
     title: m.settings_voice(),
     sections: [
-      { id: "voice.numbers", title: m.settings_voice_numbers(), items: numberItems },
       ...(callItems.length > 0
-        ? [{ id: "voice.calls", title: m.settings_voice_calls(), items: callItems }]
+        ? [
+            {
+              id: "voice.calls",
+              title: m.settings_voice_calls({ name: routerName }),
+              items: callItems,
+            },
+          ]
         : []),
+      { id: "voice.numbers", title: m.settings_voice_numbers(), items: numberItems },
       { id: "voice.keys", title: m.settings_voice_keys(), items: keyItems },
       {
         id: "voice.readiness",

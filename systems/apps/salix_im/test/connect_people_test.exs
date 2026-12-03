@@ -93,6 +93,10 @@ defmodule SalixIM.ConnectPeopleTest do
            "data" => %{"user_list" => [%{"user_id" => "ou_bob", "email" => "bob@acme.test"}]}
          }
 
+    # An address nobody in the data range holds.
+    defp answer("POST", "/open-apis/contact/v3/users/batch_get_id", %{"emails" => [email]}),
+      do: %{"code" => 0, "data" => %{"user_list" => [%{"email" => email}]}}
+
     defp answer("POST", "/api/users.lookupByEmail", %{"email" => "cat@acme.test"}),
       do: %{"ok" => true, "user" => slack_user("U02CAT", "Cat Chen", "cat@acme.test")}
 
@@ -268,6 +272,37 @@ defmodule SalixIM.ConnectPeopleTest do
 
     assert {:error, :directory_incomplete} =
              MemoryWriters.people(ctx.tenant, ctx.group, "lark-broken", "孙宽")
+  end
+
+  test "an email lookup that failed, and a connect or list that could not be read, are no nobody",
+       ctx do
+    # The broken app's directory refuses `batch_get_id` itself.
+    connect(ctx.tenant, ctx.group, "lark-broken", %{
+      "provider" => "lark",
+      "app_id" => "cli_broken",
+      "app_secret" => "s"
+    })
+
+    assert {:error, :directory_incomplete} =
+             MemoryWriters.people(ctx.tenant, ctx.group, "lark-broken", "bob@acme.test")
+
+    # An address nobody holds, read in full, is nobody.
+    assert {:ok, []} =
+             MemoryWriters.people(ctx.tenant, ctx.group, "lark-people", "eve@acme.test")
+
+    # A connect record that storage did not return is not a missing connect.
+    SalixStore.S3.Fake.set_fault(
+      {:fail, 503, :get, Keys.ctl_im_connect(ctx.group, "lark-people")}
+    )
+
+    assert {:error, {:connect_unavailable, _reason}} =
+             MemoryWriters.people(ctx.tenant, ctx.group, "lark-people", "bob@acme.test")
+
+    # A connect list that storage did not return fails the overview, so the
+    # inbound principal sync never reads it as "no connects".
+    SalixStore.S3.Fake.set_fault({:fail, 503, :list, Keys.ctl_im_connects_prefix(ctx.group)})
+    assert {:error, _reason} = MemoryWriters.overview(ctx.tenant, ctx.group)
+    assert {:ok, %{"connects" => [_ | _]}} = MemoryWriters.overview(ctx.tenant, ctx.group)
   end
 
   test "a name in the stored directory is found without a directory walk", ctx do

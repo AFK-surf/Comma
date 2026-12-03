@@ -1,6 +1,16 @@
 // Whether a profile works, and what models it offers (the Rust station's profiles.rs: the checks, and which access kinds a
 // runtime takes). How an access kind reaches its models (the environment, Codex's overrides) is agents/profiles.ts's.
 // The providers' addresses can be pointed elsewhere (`Urls`): tests give fake servers.
+import { agyCatalog, agyProbe } from "../agents/agy.ts";
+import { copilotListModels, copilotMachineToken, findCopilotSdkSync, ghAuthToken } from "../agents/copilot.ts";
+import { cursorSignedIn, findCursorSdkSync } from "../agents/cursor.ts";
+import { devinCatalog, devinEmailIn } from "../agents/devin.ts";
+import { dshSignedIn } from "../agents/dsh.ts";
+import { grokMachineEmail, grokModels } from "../agents/grok.ts";
+import { hermesProbe } from "../agents/hermes.ts";
+import { kiroListedModels, kiroProbe, kiroWhoami } from "../agents/kiro.ts";
+import { piSignedIn } from "../agents/pi.ts";
+import { isLocalOnlyRuntime, runtimeLoginHint } from "../agents/runtime.ts";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { Env } from "../agents/machine-logins.ts";
@@ -65,6 +75,8 @@ export const URLS: Urls = {
 
 /// The access kinds each runtime can use.
 export function accessKinds(runtime: Runtime): AccessKind[] {
+  if (runtime === "agy") return ["subscription"];
+  if (isLocalOnlyRuntime(runtime)) return ["subscription", "env"];
   return runtime === "claude" ? ["subscription", "opencode-go", "anthropic-api", "api-provider", "env"] : ["subscription", "opencode-go", "api-provider", "env"];
 }
 
@@ -89,7 +101,16 @@ export function runtimesOf(kind: AccessKind, runtime: Runtime | undefined): Runt
 export const runtimesFor = (p: Json): Runtime[] => (p && typeof p === "object" && typeof p.id === "string" ? profileRuntimes(p) : []);
 
 /// The command to sign a subscription profile in, run on the station's machine.
-export const loginCommand = (runtime: Runtime, home: string) => (runtime === "claude" ? `CLAUDE_CONFIG_DIR=${home} claude auth login` : `CODEX_HOME=${home} codex login`);
+export const loginCommand = (runtime: Runtime, home: string) => {
+  switch (runtime) {
+    case "claude":
+      return `CLAUDE_CONFIG_DIR=${home} claude auth login`;
+    case "codex":
+      return `CODEX_HOME=${home} codex login`;
+    default:
+      return runtimeLoginHint(runtime);
+  }
+};
 
 /// What a check is given: the account and where it lives.
 export type CheckOptions = {
@@ -99,6 +120,8 @@ export type CheckOptions = {
   /// Of an API-provider profile: which provider and where.
   via: Via;
   home: string;
+  /// The station's data directory (for station-installed SDKs like Cursor/Copilot).
+  data?: string;
   /// The station's environment (where a machine login is read, and the CLIs found).
   env: Env;
   /// On the machine's own login.
@@ -203,6 +226,107 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     if (text.toLowerCase().includes("not logged in")) return check("login", t("station.profile.signedOut"), null);
     if (output.code !== 0) throw new Error(`Command failed: codex login status\n${text}`);
     return check("ok", text.split("\n")[0] || t("station.profile.signedIn"), null);
+  }
+  if (o.kind === "subscription" && o.runtime === "agy") {
+    // The machine's own sign-in, asked of a session opened on it: the models it offers, by their base names.
+    const probe = await agyProbe("agy", o.env);
+    if ("error" in probe) return probe.auth ? check("login", t("station.profile.signedOut"), null) : check("failed", t("station.profile.checkError", { error: probe.error }), null);
+    const catalog = agyCatalog(probe.available);
+    const found = check("ok", t("station.profile.works", { n: catalog.models.length }), catalog.models);
+    // Each model's thinking levels, as the CLI offers them (none where it offers one variant).
+    found.modelEfforts = { agy: catalog.efforts };
+    return found;
+  }
+  if (o.kind === "subscription" && o.runtime === "grok") {
+    const env: Env = { ...o.env, GROK_DISABLE_AUTOUPDATER: "1" };
+    const output = await statusOf("grok", ["models"], env);
+    const text = `${output.stdout}${output.stderr}`;
+    if (/not authenticated|not logged in|sign in/i.test(text)) return check("login", t("station.profile.signedOut"), null);
+    if (output.code !== 0) throw new Error(`Command failed: grok models\n${text.trim()}`);
+    const models = grokModels(text);
+    const email = grokMachineEmail(o.env);
+    return check("ok", [t("station.profile.signedIn"), email ?? ""].filter((s) => s !== "").join(t("station.list.comma")), models.length > 0 ? models : null);
+  }
+  if (o.kind === "subscription" && o.runtime === "devin") {
+    const env: Env = { ...o.env };
+    const status = await statusOf("devin", ["auth", "status"], env);
+    const text = `${status.stdout}${status.stderr}`;
+    if (/not logged in|not authenticated|sign in/i.test(text)) return check("login", t("station.profile.signedOut"), null);
+    if (status.code !== 0) throw new Error(`Command failed: devin auth status\n${text.trim()}`);
+    const listed = await statusOf("devin", ["models", "list", "--format", "json"], env);
+    let catalog: ReturnType<typeof devinCatalog> | null = null;
+    try {
+      catalog = devinCatalog(JSON.parse(listed.stdout));
+    } catch {}
+    const email = devinEmailIn(text);
+    const done = check(
+      "ok",
+      [t("station.profile.signedIn"), email ?? ""].filter((s) => s !== "").join(t("station.list.comma")),
+      catalog !== null && catalog.models.length > 0 ? catalog.models : null,
+    );
+    if (catalog !== null) done.modelEfforts = { devin: catalog.efforts };
+    return done;
+  }
+  if (o.kind === "subscription" && o.runtime === "hermes") {
+    const probe = await hermesProbe("hermes", o.env, o.home, true);
+    if ("error" in probe) return probe.auth ? check("login", t("station.profile.signedOut"), null) : check("failed", t("station.profile.checkError", { error: probe.error }), null);
+    return check("ok", t("station.profile.works", { n: probe.models.length }), probe.models);
+  }
+  if (o.kind === "subscription" && o.runtime === "kiro") {
+    const env: Env = { ...o.env, KIRO_NO_AUTO_UPDATE: "1", KIRO_DISABLE_TELEMETRY: "1" };
+    const who = await statusOf("kiro-cli", ["whoami", "--format", "json"], env);
+    const text = `${who.stdout}${who.stderr}`;
+    const parsed = kiroWhoami(who.stdout);
+    if (!parsed.loggedIn) {
+      if (who.code === 0 || /not logged in|not authenticated|sign in/i.test(text)) return check("login", t("station.profile.signedOut"), null);
+      throw new Error(`Command failed: kiro-cli whoami --format json\n${text.trim()}`);
+    }
+    let models: string[] = [];
+    let efforts: Record<string, string[]> | undefined;
+    try {
+      const listed = await statusOf("kiro-cli", ["chat", "--list-models", "--format", "json"], env);
+      if (listed.code === 0) models = kiroListedModels(JSON.parse(listed.stdout));
+    } catch {}
+    if (models.length === 0) {
+      const probe = await kiroProbe("kiro-cli", env);
+      if (!("error" in probe)) {
+        models = probe.models;
+        if (Object.keys(probe.efforts).length > 0) efforts = probe.efforts;
+      }
+    }
+    const done = check("ok", [t("station.profile.signedIn"), parsed.email ?? ""].filter((s) => s !== "").join(t("station.list.comma")), models.length > 0 ? models : null);
+    if (efforts !== undefined) done.modelEfforts = { kiro: efforts };
+    return done;
+  }
+  if (o.kind === "subscription" && o.runtime === "dsh") {
+    const signedIn = dshSignedIn(o.env);
+    if (signedIn === null) return check("login", t("station.profile.signedOut"), null);
+    return check("ok", [t("station.profile.signedIn"), signedIn.email ?? ""].filter((s) => s !== "").join(t("station.list.comma")), null);
+  }
+  if (o.kind === "subscription" && o.runtime === "pi") {
+    const signedIn = piSignedIn(o.env);
+    if (signedIn === null) return check("login", t("station.profile.signedOut"), null);
+    return check("ok", [t("station.profile.signedIn"), signedIn.email ?? ""].filter((s) => s !== "").join(t("station.list.comma")), null);
+  }
+  if (o.kind === "subscription" && o.runtime === "cursor") {
+    if (findCursorSdkSync(o.data, o.env) === null) return check("failed", t("station.machine.notInstalled", { name: "Cursor" }), null);
+    const signedIn = cursorSignedIn(o.env);
+    if (signedIn === null) return check("login", t("station.profile.signedOut"), null);
+    return check("ok", [t("station.profile.signedIn"), signedIn.email ?? ""].filter((s) => s !== "").join(t("station.list.comma")), null);
+  }
+  if (o.kind === "subscription" && o.runtime === "copilot") {
+    const sdk = findCopilotSdkSync(o.data, o.env);
+    if (sdk === null) return check("failed", t("station.machine.notInstalled", { name: "GitHub Copilot" }), null);
+    const direct = copilotMachineToken(o.env);
+    const token = direct?.token ?? (await ghAuthToken(o.env));
+    const user = direct?.user ?? null;
+    if (token === null) return check("login", t("station.profile.signedOut"), null);
+    const listed = await copilotListModels({ sdk, token, env: o.env });
+    if (listed.ok) {
+      return check("ok", [t("station.profile.signedIn"), user ?? ""].filter((s) => s !== "").join(t("station.list.comma")), listed.models.length > 0 ? listed.models : null);
+    }
+    if (listed.auth) return check("login", t("station.profile.signedOut"), null);
+    return check("ok", [t("station.profile.signedIn"), user ?? ""].filter((s) => s !== "").join(t("station.list.comma")), null);
   }
   return check("unknown", t("station.profile.envUnchecked"), null);
 }

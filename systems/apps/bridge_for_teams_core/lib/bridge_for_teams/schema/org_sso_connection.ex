@@ -53,6 +53,8 @@ defmodule BridgeForTeams.Schema.OrgSsoConnection do
     ])
     |> validate_required([:org_id, :provider, :client_id])
     |> validate_inclusion(:provider, @providers)
+    # Single sign-on never provisions an org owner.
+    |> validate_inclusion(:default_role, ~w(admin member))
     |> validate_provider_fields()
     |> unique_constraint(:org_id)
   end

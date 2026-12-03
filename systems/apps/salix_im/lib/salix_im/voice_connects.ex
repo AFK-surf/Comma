@@ -582,7 +582,8 @@ defmodule SalixIM.VoiceConnects do
     end
   end
 
-  defp default_preferences, do: %{"voice" => nil, "custom_voice" => nil, "router_calls" => false}
+  # A one-to-one call speaks as the Router unless the Group turned it off.
+  defp default_preferences, do: %{"voice" => nil, "custom_voice" => nil, "router_calls" => true}
 
   defp preferences(rec) do
     case validate_preferences(rec["voice_preferences"] || %{}) do
@@ -592,7 +593,7 @@ defmodule SalixIM.VoiceConnects do
   end
 
   defp validate_preferences(prefs) when is_map(prefs) do
-    with {:ok, router_calls} <- router_calls(Map.get(prefs, "router_calls", false)),
+    with {:ok, router_calls} <- router_calls(Map.get(prefs, "router_calls", true)),
          {:ok, custom} <- validate_custom(prefs["custom_voice"]),
          {:ok, voice} <- validate_voice(prefs["voice"], custom) do
       {:ok, %{"voice" => voice, "custom_voice" => custom, "router_calls" => router_calls}}

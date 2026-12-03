@@ -1,5 +1,6 @@
 import {
   CalendarIcon,
+  ChatBubbleIcon,
   DevicesIcon,
   GaugeIcon,
   HomeIcon,
@@ -17,6 +18,7 @@ import type { NavIconName } from "./navSpec";
 export const navIcons: Record<NavIconName, ComponentType<{ className?: string }>> = {
   overview: HomeIcon,
   swarms: SquareGridCircleIcon,
+  groupCoverage: ChatBubbleIcon,
   meetings: CalendarIcon,
   dailyBrief: SunIcon,
   triage: Filter2Icon,

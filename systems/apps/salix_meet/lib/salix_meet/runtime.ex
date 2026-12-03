@@ -161,6 +161,168 @@ defmodule SalixMeet.Runtime do
   end
 
   @doc """
+  Command the joined bot to leave an active meeting owned by `group_id`.
+
+  When the meeting is already terminal, answers `{:ok, %{"status" => "already_ended"}}`.
+  When the meeting has not yet been dispatched to a runtime, cancels its durable
+  state and abandons the join outbox.
+  """
+  @spec leave(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def leave(group_id, meeting_id)
+      when is_binary(group_id) and group_id != "" and is_binary(meeting_id) and meeting_id != "" do
+    case Store.get(meeting_id) do
+      {:ok, %{"state" => state}, _etag} when is_map(state) ->
+        state = stringify(state)
+
+        cond do
+          state["group_id"] != group_id ->
+            {:error, :not_found}
+
+          state["status"] in SalixMeet.RuntimeEvents.terminal_statuses() ->
+            {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
+
+          state["runtime_source"] == "lark_bot" ->
+            {:error, :unsupported_leave_runtime}
+
+          true ->
+            dispatch_leave(meeting_id, state)
+        end
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  def leave(_group_id, _meeting_id), do: {:error, :invalid_meeting_id}
+
+  defp dispatch_leave(meeting_id, state) do
+    has_target? =
+      is_map(state["runtime_target"]) or
+        state["runtime_source"] in ~w(native_runtime connected_runtime)
+
+    if has_target? do
+      payload = %{
+        "meeting_id" => meeting_id,
+        "tenant_id" => state["tenant_id"],
+        "group_id" => to_string(state["group_id"] || ""),
+        "connect_id" => state["connect_id"],
+        "runtime_source" => state["runtime_source"],
+        "runtime_policy" => state["runtime_policy"],
+        "runtime_target" => state["runtime_target"],
+        "native_node" => state["native_node"],
+        "compute_environment_id" => state["compute_environment_id"],
+        "workload_id" => state["workload_id"],
+        "attempt" => state["attempt"]
+      }
+
+      case MeetingDispatch.leave(payload) do
+        :ok ->
+          {:ok, %{"meeting_id" => meeting_id, "status" => "leaving"}}
+
+        {:ok, _result} ->
+          {:ok, %{"meeting_id" => meeting_id, "status" => "leaving"}}
+
+        {:error, :not_found} ->
+          if state["status"] in ["provisioning", "joining"] do
+            cancel_pre_dispatch(meeting_id)
+          else
+            {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
+          end
+
+        {:error, _} = error ->
+          error
+      end
+    else
+      cancel_pre_dispatch(meeting_id)
+    end
+  end
+
+  defp cancel_pre_dispatch(meeting_id) do
+    case Store.abandon_join_dispatch(meeting_id, :cancelled_by_user) do
+      {:error, :join_already_claimed} ->
+        # The runtime claimed the join concurrently: delegate to live leave instead of overwriting state.
+        case Store.get(meeting_id) do
+          {:ok, %{"state" => state}, _etag} ->
+            state = stringify(state || %{})
+            payload = %{
+              "meeting_id" => meeting_id,
+              "tenant_id" => state["tenant_id"],
+              "group_id" => to_string(state["group_id"] || ""),
+              "connect_id" => state["connect_id"],
+              "runtime_source" => state["runtime_source"],
+              "runtime_policy" => state["runtime_policy"],
+              "runtime_target" => state["runtime_target"],
+              "native_node" => state["native_node"],
+              "compute_environment_id" => state["compute_environment_id"],
+              "workload_id" => state["workload_id"],
+              "attempt" => state["attempt"]
+            }
+
+            case MeetingDispatch.leave(payload) do
+              :ok ->
+                {:ok, %{"meeting_id" => meeting_id, "status" => "leaving"}}
+
+              {:ok, _} ->
+                {:ok, %{"meeting_id" => meeting_id, "status" => "leaving"}}
+
+              {:error, :not_found} ->
+                if state["status"] in ["provisioning", "joining"] do
+                  mark_cancelled(meeting_id)
+                else
+                  {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
+                end
+
+              {:error, _} = error ->
+                error
+            end
+
+          {:error, _} = error ->
+            error
+        end
+
+      _abandoned ->
+        mark_cancelled(meeting_id)
+    end
+  end
+
+  defp mark_cancelled(meeting_id) do
+    case Store.update_state_retrying(meeting_id, fn current ->
+           current = stringify(current || %{})
+
+           if current["status"] in SalixMeet.RuntimeEvents.terminal_statuses() do
+             current
+           else
+             Map.merge(current, %{
+               "status" => "cancelled",
+               "left_at" => SystemsClock.system_time(:second)
+             })
+           end
+         end) do
+      {:ok, %{"state" => updated}, _etag} ->
+        updated = stringify(updated || %{})
+
+        if updated["status"] == "cancelled" do
+          if updated["provider"] == "comma" and
+               get_in(updated, ["comma_ref", "personal_bot"]) == true do
+            _ =
+              SalixMeet.Ports.CommaChat.sync_live_status(
+                to_string(updated["group_id"] || ""),
+                updated,
+                "cancelled"
+              )
+          end
+
+          {:ok, %{"meeting_id" => meeting_id, "status" => "cancelled"}}
+        else
+          {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc """
   Command the joined bot to post `text` into the live meeting chat (downlink).
 
   Reads the Meeting's persisted target and sends through its selected carrier.

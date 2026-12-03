@@ -44,7 +44,7 @@ defmodule SalixWeb.MixProject do
       # Compile the sourced-context processor contract without making Salix
       # start the BFT subsystem on Salix-only nodes.
       {:bridge_for_teams_core, in_umbrella: true, runtime: false},
-      # Site LLM proxy (SalixLlm.SiteProxy — willow serveSiteLLM).
+      # LLM proxy (SalixLlm.SiteProxy — LLMProxy and sourced-context processor).
       {:salix_llm, in_umbrella: true},
       # Trajectory-eval trend page reads ClickHouse aggregates
       # (SalixAnalytics.TrajectoryEvalQueries).

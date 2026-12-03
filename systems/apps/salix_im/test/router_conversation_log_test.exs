@@ -153,6 +153,17 @@ defmodule SalixIM.RouterConversationLogTest do
     def entry(binding, message), do: SalixIM.ConversationSource.entry(binding, message)
   end
 
+  # A CMFT ownership owner that cannot answer yet.
+  defmodule UnreadableCmftOwner do
+    def maybe_dispatch_staged_delivery(_agent_id, _entry, _opts) do
+      SystemsRuntime.Proc.send(SystemsRuntime.PersistentTerm.get({__MODULE__, :owner}), :asked)
+
+      if SystemsRuntime.PersistentTerm.get({__MODULE__, :ready}, false),
+        do: :passthrough,
+        else: {:error, :cmft_identity_unavailable}
+    end
+  end
+
   defmodule TelegramPhotoAPI do
     import Plug.Conn
     def init(opts), do: opts
@@ -631,6 +642,39 @@ defmodule SalixIM.RouterConversationLogTest do
     session = await_source(ctx, recording["seq"])
 
     assert admitted?(session, source_id(ctx, recording))
+    refute source_progress(session)["last_rejection"]
+  end
+
+  test "an input whose CMFT owner cannot be read keeps the frontier instead of running or being rejected",
+       ctx do
+    previous = SystemsRuntime.get_env(:salix_agent, :cmft_inbound_dispatcher)
+
+    on_exit(fn ->
+      SystemsRuntime.PersistentTerm.erase({UnreadableCmftOwner, :ready})
+      SystemsRuntime.PersistentTerm.erase({UnreadableCmftOwner, :owner})
+
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :cmft_inbound_dispatcher)
+    end)
+
+    SystemsRuntime.PersistentTerm.put({UnreadableCmftOwner, :owner}, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, UnreadableCmftOwner)
+    SystemsRuntime.put_env(:salix_agent, :conversation_source_mod, ConversationSource)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, SalixIM.TestSupport.AgentDelivery)
+
+    {:ok, message} =
+      RouterConversationInput.append_user_message(ctx.group, %{"content" => "during an outage"})
+
+    assert :ok = AgentActor.notify_conversation(ctx.agent["agent_id"], source_ref(ctx))
+
+    # More often than a drain's three attempts: a rejected input would not be asked again.
+    for _ <- 1..4, do: settle_receive(:asked)
+
+    SystemsRuntime.PersistentTerm.put({UnreadableCmftOwner, :ready}, true)
+    session = await_source(ctx, message["seq"])
+
+    assert admitted?(session, source_id(ctx, message))
     refute source_progress(session)["last_rejection"]
   end
 
@@ -1505,6 +1549,31 @@ defmodule SalixIM.RouterConversationLogTest do
     batched_reply = List.last(all_replies)
     assert batched_reply["reply_to_message_id"] == followup["message_id"]
     assert batched_reply["thread_root_message_id"] == input["message_id"]
+
+    # An untargeted send whose provider result carries the defaulted reply_to_message_id
+    # also presents as a reply to the threaded source and keeps the same thread root.
+    previous = Process.get(:salix_im_provider_tool_context)
+    Process.put(:salix_im_provider_tool_context, batched_context)
+
+    try do
+      SalixIM.PlatformMessage.record_success(
+        {:ok,
+         %{"message_id" => "pho_msg_auto_reply", "reply_to_message_id" => "pho_msg_followup"}},
+        %{group_id: ctx.group, agent_id: ctx.agent["agent_id"], tool_call_id: "auto-threaded"},
+        connect,
+        "imessage.send_message",
+        %{"text" => "auto-threaded"}
+      )
+    after
+      if previous,
+        do: Process.put(:salix_im_provider_tool_context, previous),
+        else: Process.delete(:salix_im_provider_tool_context)
+    end
+
+    auto_replies = await_platform_messages(ctx, 6)
+    auto_reply = List.last(auto_replies)
+    assert auto_reply["reply_to_message_id"] == followup["message_id"]
+    assert auto_reply["thread_root_message_id"] == input["message_id"]
   end
 
   test "a WeChat reply presents as a reply to its source", ctx do

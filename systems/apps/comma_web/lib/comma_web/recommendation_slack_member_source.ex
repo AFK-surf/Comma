@@ -21,8 +21,8 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   @channel_mention ~r/<#([CG][A-Z0-9]+)(?:\|([^>]*))?>/
   @permalink_channel ~r</archives/([CG][A-Z0-9]+)/p\d+>
   @named_most 20
-  # A channel message that asks someone for something.
-  @asks ~r/[?？]|请|谁|帮忙|please|can you|could you|<!here|<!channel|<@/iu
+  # A channel message that asks someone for something or broadcasts to the channel.
+  @asks ~r/[?？]|请|谁|帮忙|please|can you|could you|<!(?:here|channel|everyone|subteam\^)/iu
 
   # Three direct relationships from the last seven days: messages that mention
   # the member, one-to-one direct messages to the member, and threads the
@@ -503,7 +503,9 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       priority =
         Enum.filter(candidates, fn match ->
           text = match["text"] || ""
-          bot?(match) or Regex.match?(@asks, text) or mentions_term?(text, terms)
+
+          bot?(match) or mentions_term?(text, terms) or
+            (Regex.match?(@asks, text) and not addressed_to_others_only?(text, user))
         end)
 
       priority_keys = MapSet.new(priority, &{get_in(&1, ["channel", "id"]), &1["ts"]})
@@ -511,6 +513,7 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       link_only =
         candidates
         |> Enum.reject(&MapSet.member?(priority_keys, {get_in(&1, ["channel", "id"]), &1["ts"]}))
+        |> Enum.reject(&addressed_to_others_only?(&1["text"] || "", user))
         |> Enum.filter(&has_external_url?(&1["text"] || ""))
         |> Enum.take(@per_target_links)
 
@@ -524,32 +527,16 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
     end)
   end
 
+  defp addressed_to_others_only?(text, user) when is_binary(text) do
+    ids = text |> Comma.ProviderDisplay.slack_user_mentions() |> Enum.map(&elem(&1, 0))
+    ids != [] and user not in ids and not Comma.ProviderDisplay.slack_broadcast?(text)
+  end
+
   defp mentions_term?(_text, []), do: false
 
   defp mentions_term?(text, terms) when is_binary(text) and is_list(terms) do
     down = String.downcase(text)
-
-    Enum.any?(terms, fn
-      term when is_binary(term) ->
-        trimmed = String.trim(term)
-
-        cond do
-          trimmed == "" ->
-            false
-
-          Regex.match?(~r/^[A-Za-z0-9._-]+$/, trimmed) ->
-            Regex.match?(
-              ~r/(?:^|[^\p{L}\p{N}_])#{Regex.escape(trimmed)}(?:$|[^\p{L}\p{N}_])/iu,
-              text
-            )
-
-          true ->
-            String.contains?(down, String.downcase(trimmed))
-        end
-
-      _ ->
-        false
-    end)
+    Enum.any?(terms, &Comma.ProactiveText.term_in_text?(&1, text, down))
   end
 
   defp mentions_term?(_text, _terms), do: false

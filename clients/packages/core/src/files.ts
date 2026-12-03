@@ -113,6 +113,14 @@ export const fileSourceSchema = lazySchema(() =>
       .strict(),
     z
       .object({
+        source: z.literal("colleague-avatar"),
+        workspace: id,
+        colleague: id,
+        revision: id,
+      })
+      .strict(),
+    z
+      .object({
         source: z.literal("collaboration-avatar"),
         group: id,
         task: id,
@@ -494,12 +502,13 @@ export function fileRequest(
   if (source.source === "team-icon")
     return {
       method: "GET" as const,
-      path: route`/v1/comma/workspaces/${source.workspace}/team-admin/icon`,
+      path: `${route`/v1/comma/workspaces/${source.workspace}/team-admin/icon`}?v=${encodeURIComponent(source.revision)}`,
     };
+  // Versioned by its revision (`org_icon_hash`): the answer is cached for a day, and a changed icon is another URL.
   if (source.source === "org-icon")
     return {
       method: "GET" as const,
-      path: route`/v1/comma/workspaces/${source.workspace}/org-icon`,
+      path: `${route`/v1/comma/workspaces/${source.workspace}/org-icon`}?${new URLSearchParams({ v: source.revision })}`,
     };
   if (source.source === "link-preview-avatar")
     return {
@@ -520,6 +529,11 @@ export function fileRequest(
     return {
       method: "GET" as const,
       path: route`/v1/comma/workspaces/${source.workspace}/task-request-grants/${source.grant}/avatar/${source.revision}`,
+    };
+  if (source.source === "colleague-avatar")
+    return {
+      method: "GET" as const,
+      path: route`/v1/comma/workspaces/${source.workspace}/team-colleagues/${source.colleague}/avatar/${source.revision}`,
     };
   if (source.source === "collaboration-avatar")
     return {

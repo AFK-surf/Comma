@@ -8,7 +8,11 @@ defmodule SalixWeb.VoiceWsClient do
   use WebSockex
 
   def start(url, owner, opts \\ []) do
-    state = %{owner: owner, auto_played: Keyword.get(opts, :auto_played, false)}
+    state = %{
+      owner: owner,
+      auto_played: Keyword.get(opts, :auto_played, false),
+      pong: Keyword.get(opts, :pong, true)
+    }
 
     WebSockex.start(url, __MODULE__, state,
       extra_headers: Keyword.get(opts, :headers, []),
@@ -22,8 +26,17 @@ defmodule SalixWeb.VoiceWsClient do
   @doc "Closes the socket from the client side (close 1000)."
   def close(client), do: WebSockex.cast(client, :close)
 
+  @doc "Drops the connection without a close frame, as a lost network does."
+  def drop(client), do: SystemsRuntime.Proc.exit(client, :kill)
+
   @impl true
   def handle_cast(:close, state), do: {:close, state}
+
+  # With `pong: false` the client stops answering pings, as a stalled
+  # connection does.
+  @impl true
+  def handle_ping({:ping, payload}, %{pong: true} = state), do: {:reply, {:pong, payload}, state}
+  def handle_ping(_frame, state), do: {:ok, state}
 
   @impl true
   def handle_frame({:text, text}, state) do

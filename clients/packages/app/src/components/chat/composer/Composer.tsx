@@ -234,6 +234,7 @@ export const Composer = memo(function Composer({
   sendLabel,
   suggestion,
   showVoiceButton = false,
+  keepAttachSlot = false,
   size,
   skills = [],
   stagedAttachments = EMPTY_STAGED_ATTACHMENTS,
@@ -283,6 +284,11 @@ export const Composer = memo(function Composer({
   placeholder?: string;
   sendLabel?: string;
   showVoiceButton?: boolean;
+  /**
+   * Keeps the add button in place, disabled, while the surface takes no files yet (Home before its chat is bound),
+   * so the input does not open with an empty gap where it will be.
+   */
+  keepAttachSlot?: boolean;
   size?: AiInputSize;
   skills?: CommaSkill[];
   /**
@@ -1131,7 +1137,7 @@ export const Composer = memo(function Composer({
         }
         richText
         sendLabel={sendLabel ?? messages.chat_send_message()}
-        showAttachButton={handleAttachPress !== undefined}
+        showAttachButton={handleAttachPress !== undefined || keepAttachSlot}
         showVoiceButton={showVoiceButton}
         {...(showVoiceButton
           ? {

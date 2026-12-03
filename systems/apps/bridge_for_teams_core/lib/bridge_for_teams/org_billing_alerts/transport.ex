@@ -54,7 +54,9 @@ defmodule BridgeForTeams.OrgBillingAlerts.Transport do
   defp project(org_id, nil) do
     Repo.all(
       from(p in Project,
-        where: p.org_id == ^org_id and is_nil(p.archived_at) and not is_nil(p.salix_group_id),
+        where:
+          p.org_id == ^org_id and is_nil(p.archived_at) and not is_nil(p.salix_group_id) and
+            p.kind == "standard",
         limit: 2
       )
     )
@@ -66,7 +68,10 @@ defmodule BridgeForTeams.OrgBillingAlerts.Transport do
 
   defp project(org_id, project_id) do
     case Projects.get_project(project_id) do
-      {:ok, %{org_id: ^org_id, archived_at: nil, salix_group_id: group_id} = project}
+      # Billing alerts go out only through a `"standard"` Swarm's bot.
+      {:ok,
+       %{org_id: ^org_id, archived_at: nil, salix_group_id: group_id, kind: "standard"} =
+           project}
       when is_binary(group_id) ->
         {:ok, project}
 

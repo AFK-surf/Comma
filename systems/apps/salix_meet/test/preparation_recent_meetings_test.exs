@@ -25,6 +25,7 @@ defmodule SalixMeet.PreparationRecentMeetingsTest do
         do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
         else: SystemsRuntime.put_env(:salix_store, :s3_backend, old_s3)
 
+      :ok = MeetingGroupProjections.mark_ready(%{"mode" => "test"})
       MeetingGroupProjectionReadiness.refresh()
     end)
 

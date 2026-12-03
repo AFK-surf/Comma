@@ -415,6 +415,27 @@ defmodule CommaWeb.CollaborationMiniAppTest do
     assert SalixWeb.CodingSandboxes.github_group_id(group_id) == home_group_id
     assert CommaWeb.Coding.SandboxAdmission.admitted?(host.workspace["salix_tenant_id"], group_id)
 
+    # A suspended or deleted host Workspace admits no sandbox, in its own Group or one it hosts.
+    host_row = Repo.get!(Comma.Data.Workspace, host.workspace["id"])
+
+    for status <- ["suspended", "deleted"] do
+      host_row |> Ecto.Changeset.change(status: status) |> Repo.update!()
+
+      for group <- [group_id, home_group_id],
+          do:
+            refute(
+              CommaWeb.Coding.SandboxAdmission.admitted?(
+                host.workspace["salix_tenant_id"],
+                group
+              )
+            )
+    end
+
+    Comma.Data.Workspace
+    |> Repo.get!(host_row.id)
+    |> Ecto.Changeset.change(status: host_row.status)
+    |> Repo.update!()
+
     # Member uploads an input file into the Shared Task's /task/ folder.
     %{"path" => uploaded_path} =
       req(member, :post, "/v1/comma/collaborations/#{group_id}/#{task_id}/files?name=news.csv",

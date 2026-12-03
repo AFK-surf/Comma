@@ -34,6 +34,12 @@ export type TaskView = string;
 
 export const scheduledView = "scheduled";
 
+export const personalCommaSourceLabel = ({
+  member_name,
+}: {
+  member_name: string | null;
+}) => (member_name ? t.personalCommaMember(member_name) : t.personalComma);
+
 export const taskTitle = (task: BftSwarmTask) => task.title ?? t.untitled;
 
 export const kindLabel = (kind: string | null) =>
@@ -301,7 +307,7 @@ function TaskRows({
       {shown.length === 0 ? (
         <p className="bft-quiet">{t.noMatches}</p>
       ) : (
-        <table className="bft-table">
+        <table className="bft-table bft-swarm-tasks-table">
           <thead>
             <tr>
               <th scope="col">{t.columnTask}</th>
@@ -338,6 +344,11 @@ function TaskRows({
                           <span className="bft-tag">{t.scheduledTag}</span>
                         ) : null}
                       </span>
+                      {task.personal_comma_source ? (
+                        <div className="bft-setting-row-sub">
+                          {personalCommaSourceLabel(task.personal_comma_source)}
+                        </div>
+                      ) : null}
                     </td>
                     <td className="bft-col-role">{kindLabel(task.kind)}</td>
                     <td

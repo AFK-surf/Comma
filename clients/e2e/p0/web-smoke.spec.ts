@@ -25,7 +25,7 @@ test("web app renders the authenticated Comma shell controls", async ({ page }) 
   await page.goto("/");
 
   await expect(page.getByRole("group", { name: "AI input" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Attach" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Add attachment" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Send" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Voice input" })).toBeEnabled();
 

@@ -431,11 +431,6 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert targets["repos"] == ["AFK-surf/Cue", "AFK-surf/monoid"]
     assert targets["channels"] == ["comma-app"]
     assert targets["terms"] == ["Comma"]
-
-    contexts = MemberPortrait.term_contexts(statements)
-    assert %{"comma" => [line]} = contexts
-    assert line =~ "Owns Comma AI assistant client"
-    refute Map.has_key?(contexts, "monoid")
   end
 
   test "ProactiveResearch.local_context/2 rejects noisy English/Chinese boilerplate and free-mail domains" do
@@ -470,6 +465,28 @@ defmodule CommaWeb.ProactiveResearchTest do
              },
              env
            ) == []
+
+    # Explicit investigate queries preserve Chinese technical nouns (never stripped as stopwords).
+    tech_env =
+      ProactiveResearch.from_replay(%{
+        "memory" => [
+          %{
+            "path" => "/memory/semantic/infra.md",
+            "text" => "生产数据库连接池与配置文件路径位于 /etc/comma/db.toml。"
+          }
+        ]
+      })
+
+    assert [
+             %{
+               "source" => "memory",
+               "matches" => [%{"path" => "/memory/semantic/infra.md"}]
+             }
+           ] =
+             ProactiveResearch.run(
+               [%{"source" => "memory", "query" => "数据库 配置文件"}],
+               tech_env
+             )
   end
 
   test "ProactiveCheck.attach_portrait_terms/2 grounds signal handoffs even when link is subscribed, never junk" do
@@ -621,6 +638,80 @@ defmodule CommaWeb.ProactiveResearchTest do
       Enum.count(urls, &(&1 in Enum.map(Enum.take(matches, 5), fn m -> m["permalink"] end)))
 
     assert link_only_kept == 2
+  end
+
+  test "RecommendationSlackMemberSource drops human @other-only asks and links in watched channels while keeping bots, broadcasts, and watched terms" do
+    now = ~U[2026-11-25 03:05:00Z]
+
+    matches = [
+      %{
+        "user" => "U_PEER1",
+        "ts" => "1795575701.000100",
+        "channel" => %{"id" => "C1", "name" => "eng"},
+        "text" => "<@U0OTHER01> can you merge #42?",
+        "permalink" => "https://example.slack.com/archives/C1/p1795575701000100"
+      },
+      %{
+        "user" => "U_PEER2",
+        "ts" => "1795575702.000100",
+        "channel" => %{"id" => "C1", "name" => "eng"},
+        "text" => "<@U0OTHER01> check https://blog.example/post-other",
+        "permalink" => "https://example.slack.com/archives/C1/p1795575702000100"
+      },
+      %{
+        "user" => "U_PEER3",
+        "ts" => "1795575703.000100",
+        "channel" => %{"id" => "C1", "name" => "eng"},
+        "text" => "<@U0OTHER01> Medalsmith hit #1 today!",
+        "permalink" => "https://example.slack.com/archives/C1/p1795575703000100"
+      },
+      %{
+        "user" => "U_PEER4",
+        "ts" => "1795575704.000100",
+        "channel" => %{"id" => "C1", "name" => "eng"},
+        "text" => "<@U0OTHER01> <!subteam^S12345|@backend> prod outage!",
+        "permalink" => "https://example.slack.com/archives/C1/p1795575704000100"
+      },
+      %{
+        "bot_id" => "B_ALERT",
+        "ts" => "1795575705.000100",
+        "channel" => %{"id" => "C1", "name" => "eng"},
+        "text" => "<@U0OTHER01> CI failed on main",
+        "permalink" => "https://example.slack.com/archives/C1/p1795575705000100"
+      }
+    ]
+
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      params = URI.decode_query(uri.query || "")
+
+      case uri.path do
+        "/api/auth.test" ->
+          {:ok, %{"ok" => true, "user_id" => "U0OWNER01", "team_id" => "T0TEAM001"}}
+
+        "/api/search.messages" ->
+          if String.starts_with?(params["query"] || "", "in:#eng") do
+            {:ok, %{"ok" => true, "messages" => %{"matches" => matches}}}
+          else
+            {:ok, %{"ok" => true, "messages" => %{"matches" => []}}}
+          end
+
+        _ ->
+          {:ok, %{"ok" => false}}
+      end
+    end
+
+    {:ok, data, _subject} =
+      CommaWeb.RecommendationSlackMemberSource.read(request, now, nil,
+        targets: %{"channels" => ["eng"], "terms" => ["Medalsmith"]}
+      )
+
+    urls = Enum.map(data["messages"]["matches"], & &1["permalink"])
+    refute "https://example.slack.com/archives/C1/p1795575701000100" in urls
+    refute "https://example.slack.com/archives/C1/p1795575702000100" in urls
+    assert "https://example.slack.com/archives/C1/p1795575703000100" in urls
+    assert "https://example.slack.com/archives/C1/p1795575704000100" in urls
+    assert "https://example.slack.com/archives/C1/p1795575705000100" in urls
   end
 
   test "ProactiveEvidence.sanitize_public_fetch_url/1 normalizes trailing dots, strips fragments, and blocks encoded sensitive paths" do
@@ -1025,7 +1116,6 @@ defmodule CommaWeb.ProactiveResearchTest do
     # Slack and Web Radar receive work terms only; Gmail receives work + interest terms.
     now = ~U[2026-11-27 03:05:00Z]
     assert MemberPortrait.web_radar_terms(statements) == ["Medalsmith"]
-    assert Map.keys(MemberPortrait.term_contexts(statements)) == ["medalsmith"]
 
     assert %{"memberTargets" => %{"channels" => ["eng"], "terms" => ["Medalsmith"]}} =
              MemberPortrait.with_targets(%{"appId" => "slack"}, targets, now)
@@ -1211,7 +1301,7 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert Enum.map(own_msgs, & &1["channel"]) == ["ops", "eng"]
 
     # 4. Build accepts sentMail/calendar/Feishu evidence, grounds term: watches, does not turn Feishu "ops" into Slack "#ops",
-    #    and blocks Koma/Comma bot self-names from alias while keeping legitimate @comma.surf work addresses.
+    #    and keeps legitimate work addresses and meetings (even if titles mention verification/2FA).
     input =
       MemberPortrait.input(own_msgs, [], [], handle, [], %{
         "sentMail" => sent_mail,
@@ -1222,16 +1312,6 @@ defmodule CommaWeb.ProactiveResearchTest do
       MemberPortrait.build(
         %{
           "entries" => [
-            %{
-              "kind" => "alias",
-              "text" => "Also goes by the name Koma.",
-              "evidence" => ["sentMail"]
-            },
-            %{
-              "kind" => "alias",
-              "text" => "Comma assistant bot account",
-              "evidence" => ["sentMail"]
-            },
             %{
               "kind" => "alias",
               "text" => "Work email rui@comma.surf",
@@ -1260,9 +1340,6 @@ defmodule CommaWeb.ProactiveResearchTest do
         input,
         ~D[2026-12-02]
       )
-
-    refute Enum.any?(entries, &String.contains?(&1["text"], "Koma"))
-    refute Enum.any?(entries, &String.contains?(&1["text"], "Comma assistant"))
 
     assert Enum.any?(
              entries,

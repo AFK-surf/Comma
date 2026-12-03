@@ -35,6 +35,10 @@ defmodule BridgeForTeams.Meetings do
           {:ok, map()} | {:error, term()}
   def replay_summary(org, project, actor, meeting_id, request_id, opts \\ [])
 
+  # A `"privacy"` Project's meetings are read by nobody.
+  def replay_summary(_org, %Project{kind: "privacy"}, _actor, _meeting_id, _request_id, _opts),
+    do: {:error, :not_found}
+
   def replay_summary(
         %Organization{} = org,
         %Project{salix_group_id: group_id} = project,

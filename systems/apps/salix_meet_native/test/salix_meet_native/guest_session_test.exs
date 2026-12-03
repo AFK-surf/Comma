@@ -55,9 +55,85 @@ defmodule SalixMeetNative.GuestSessionTest do
     end)
   end
 
+  test "initial handoff retries once after a transient 502 and joins" do
+    attempts = :counters.new(1, [])
+
+    plug = fn conn ->
+      attempt = :counters.add(attempts, 1, 1) |> then(fn :ok -> :counters.get(attempts, 1) end)
+
+      if attempt == 1 do
+        Plug.Conn.send_resp(conn, 502, Jason.encode!(%{"stage" => "launch", "reason" => "other"}))
+      else
+        handoff(conn)
+      end
+    end
+
+    start_guest(plug)
+
+    settle_until(fn ->
+      receive do
+        {:sync, "t1"} -> true
+      after
+        0 -> false
+      end
+    end)
+
+    assert :counters.get(attempts, 1) == 2
+  end
+
+  test "initial handoff stops after one transient retry rather than looping" do
+    attempts = :counters.new(1, [])
+
+    plug = fn conn ->
+      :counters.add(attempts, 1, 1)
+      Plug.Conn.send_resp(conn, 502, Jason.encode!(%{"stage" => "launch", "reason" => "other"}))
+    end
+
+    start_guest(plug)
+
+    settle_until(fn ->
+      receive do
+        {:meet_native, _pid, {:ended, {:token_factory, {:http, 502, "launch", "other", nil}}}} ->
+          true
+      after
+        0 -> false
+      end
+    end)
+
+    assert :counters.get(attempts, 1) == 2
+  end
+
+  test "initial handoff does not retry permanent meet-rejected errors" do
+    attempts = :counters.new(1, [])
+
+    plug = fn conn ->
+      :counters.add(attempts, 1, 1)
+
+      Plug.Conn.send_resp(
+        conn,
+        403,
+        Jason.encode!(%{"stage" => "handoff", "reason" => "meet-rejected"})
+      )
+    end
+
+    start_guest(plug)
+
+    settle_until(fn ->
+      receive do
+        {:meet_native, _pid,
+         {:ended, {:token_factory, {:http, 403, "handoff", "meet-rejected", nil}}}} ->
+          true
+      after
+        0 -> false
+      end
+    end)
+
+    assert :counters.get(attempts, 1) == 1
+  end
+
   # Supervised by the test, so it stops before on_exit removes the stubbed
   # Meet transport: it traps exits and would outlive the test.
-  defp start_guest do
+  defp start_guest(handoff_plug \\ &handoff/1) do
     start_supervised!(
       {GuestSession,
        url: "https://meet.google.com/abc-defg-hij",
@@ -66,7 +142,7 @@ defmodule SalixMeetNative.GuestSessionTest do
        token_factory: [
          url: "https://guest.example/v1/handoff",
          secret: "s",
-         req_options: [plug: &handoff/1]
+         req_options: [plug: handoff_plug]
        ]}
     )
   end

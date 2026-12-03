@@ -353,7 +353,7 @@ export function useDeviceSettingsCategory(
       return undefined;
     })();
     const agents = (device?.device_runtimes ?? [])
-      .filter((runtime) => ["codex", "claude"].includes(runtime.provider))
+      .filter((runtime) => ["codex", "claude", "agy"].includes(runtime.provider))
       .map((runtime) => {
         const expired = !runtime.fresh;
         const ready =
@@ -431,10 +431,23 @@ export function useDeviceSettingsCategory(
         };
       });
     // On this computer each agent's row says which account it runs on, and its dropdown changes it (RFC43 §3.4).
+    // Antigravity CLI's only where this Mac's station knows it, and only on this Mac's own sign-in.
     const rows =
       isLocal && machineWorkspace
-        ? (["codex", "claude"] as const).map((provider) => {
-            const name = provider === "codex" ? "Codex" : "Claude Code";
+        ? (
+            [
+              "codex",
+              "claude",
+              ...(machine.accounts?.agy ? (["agy"] as const) : []),
+            ] as const
+          ).map((provider) => {
+            const name =
+              provider === "codex"
+                ? "Codex"
+                : provider === "claude"
+                  ? "Claude Code"
+                  : "Antigravity CLI";
+            const agy = provider === "agy";
             const found = agents.find((agent) => agent.provider === provider);
             const account = machine.accounts?.[provider];
             const login = account?.local ?? null;
@@ -451,6 +464,7 @@ export function useDeviceSettingsCategory(
             const changeEndpoint = {
               label: m.settings_devices_agent_source_endpoint_change(),
               onPress: () =>
+                provider !== "agy" &&
                 setEndpointFor({
                   provider,
                   address: server?.address ?? "",
@@ -520,6 +534,12 @@ export function useDeviceSettingsCategory(
                       : m.settings_devices_agent_source_using_local_unnamed(),
                     ready: true,
                   };
+                // Antigravity CLI signs in in its own terminal UI, which the station does not drive.
+                if (agy)
+                  return {
+                    status: m.settings_devices_agent_source_sign_in_terminal(),
+                    attention: true,
+                  };
                 return {
                   status: m.settings_devices_agent_source_signed_out({ agent: name }),
                   attention: true,
@@ -570,19 +590,27 @@ export function useDeviceSettingsCategory(
                     ? account.source
                     : undefined,
                 disabled: !account || machine.pending,
-                items: [
-                  ...(account?.workspaceAvailable || account?.source === "workspace"
-                    ? [
-                        {
-                          id: "workspace",
-                          label: m.settings_devices_agent_source_workspace(),
-                        },
-                      ]
-                    : []),
-                  { id: "local", label: m.settings_devices_agent_source_local() },
-                  { id: "endpoint", label: m.settings_devices_agent_source_endpoint() },
-                  { id: "none", label: m.settings_devices_agent_source_none() },
-                ],
+                items: agy
+                  ? [
+                      { id: "local", label: m.settings_devices_agent_source_local() },
+                      { id: "none", label: m.settings_devices_agent_source_none() },
+                    ]
+                  : [
+                      ...(account?.workspaceAvailable || account?.source === "workspace"
+                        ? [
+                            {
+                              id: "workspace",
+                              label: m.settings_devices_agent_source_workspace(),
+                            },
+                          ]
+                        : []),
+                      { id: "local", label: m.settings_devices_agent_source_local() },
+                      {
+                        id: "endpoint",
+                        label: m.settings_devices_agent_source_endpoint(),
+                      },
+                      { id: "none", label: m.settings_devices_agent_source_none() },
+                    ],
                 onChange: (id: string) => {
                   // A model server is chosen with its address: asked first when the station has none.
                   if (id === "endpoint" && !server) changeEndpoint.onPress();

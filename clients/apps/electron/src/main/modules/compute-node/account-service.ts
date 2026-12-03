@@ -66,17 +66,17 @@ export class AccountComputeNodeService {
     this.snapshot = this.emptyState();
     this.sessionChanged(session);
     // Main's own Host reset deleted the local registrations: mark all loaded accounts so rebind is authorized.
-    this.maintenance?.onHostReset((): void => {
+    this.maintenance?.onHostReset(async () => {
       const activeKey = this.key;
-      for (const [serviceKey, pending] of this.services) {
-        void pending
-          .then(async (service) => {
-            if (serviceKey === activeKey && this.key === activeKey)
-              await service.hostDataReset();
-            else await service.markHostDataReset();
-          })
-          .catch(() => undefined);
-      }
+      await Promise.all(
+        Array.from(this.services, async ([serviceKey, pending]) => {
+          const service = await pending.catch(() => undefined);
+          if (!service) return;
+          if (serviceKey === activeKey && this.key === activeKey)
+            await service.hostDataReset();
+          else await service.markHostDataReset();
+        })
+      );
     });
     // A request that succeeds on a background retry shows on the node as a first-try success does.
     this.maintenance?.onSettled((state): void => {
@@ -196,39 +196,46 @@ export class AccountComputeNodeService {
   }
   async maintainHost(input: import("@comma/native-bridge").HostMaintenanceInput) {
     if (!this.maintenance) throw new Error("Local Host maintenance is unavailable.");
-    if (input.action === "reinstall" && input.dataPolicy === "reset" && this.key) {
-      const current =
-        (await this.services
-          .get(this.key)
-          ?.then((service) => service.state())
-          .catch(() => this.snapshot)) ?? this.snapshot;
-      this.pendingResetRebind =
-        current.desiredEnabled && current.bindingWorkspaceId
-          ? {
-              key: this.key,
-              workspaceId: current.bindingWorkspaceId,
-              wasEnabled: true,
-            }
-          : undefined;
-    } else if (input.action === "uninstall") {
-      this.pendingResetRebind = undefined;
-    }
+    const generation = this.generation;
+    let accepted = false;
     try {
-      const state = await this.maintenance.maintain(input);
-      if (state.operation?.outcome === "failed") {
+      const state = await this.maintenance.maintain(input, async () => {
+        if (generation !== this.generation) return;
+        accepted = true;
+        if (input.action === "reinstall" && input.dataPolicy === "reset" && this.key) {
+          const key = this.key;
+          const current =
+            (await this.services
+              .get(key)
+              ?.then((service) => service.state())
+              .catch(() => this.snapshot)) ?? this.snapshot;
+          if (generation !== this.generation) return;
+          this.pendingResetRebind =
+            current.desiredEnabled && current.bindingWorkspaceId
+              ? { key, workspaceId: current.bindingWorkspaceId, wasEnabled: true }
+              : undefined;
+        } else if (input.action === "uninstall") {
+          this.pendingResetRebind = undefined;
+        }
+      });
+      if (!accepted || generation !== this.generation) return state;
+      if (state.operation?.outcome === "failed" && state.operation.canResume !== false)
         this.pendingResetRebind = undefined;
-      }
-      return this.afterMaintenance(state);
+      return state.operation?.canResume === false
+        ? state
+        : this.afterMaintenance(state);
     } catch (error) {
-      this.pendingResetRebind = undefined;
+      if (accepted && generation === this.generation)
+        this.pendingResetRebind = undefined;
       throw error;
     }
   }
   async resumeHostMaintenance(input: { requestId: string }) {
     if (!this.maintenance) throw new Error("Local Host maintenance is unavailable.");
-    return this.afterMaintenance(
-      await this.maintenance.resume(input.requestId, () => this.workActive())
+    const state = await this.maintenance.resume(input.requestId, () =>
+      this.workActive()
     );
+    return state.operation?.canResume === false ? state : this.afterMaintenance(state);
   }
   /**
    * Silently updates an installed Host in the background when the node is enabled, idle, and has no
@@ -242,7 +249,8 @@ export class AccountComputeNodeService {
     if (
       !maintenanceState ||
       maintenanceState.installation !== "installed" ||
-      !maintenanceState.updateAvailable
+      !maintenanceState.updateAvailable ||
+      !this.maintenance.canAutoUpdate(maintenanceState)
     )
       return;
     if (
@@ -257,7 +265,7 @@ export class AccountComputeNodeService {
     this.autoUpdateInFlight = true;
     try {
       const next = await this.maintenance.automaticUpdate();
-      this.afterMaintenance(next);
+      if (next.operation?.canResume !== false) this.afterMaintenance(next);
     } catch {
       // Failure stays visible on the maintenance state with a clear retry entry.
     } finally {

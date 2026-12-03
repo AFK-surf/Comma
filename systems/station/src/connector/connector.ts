@@ -40,8 +40,9 @@ import { type Access, type AccessStore, memoryAccess, requestedAccess } from "..
 import { type FileErrorPlace, fileErrorMessage, inPromptedFolder, promptedFoldersWithin, slowFolderReadMessage, withFolderDenialHint } from "../ops/files.ts";
 import { stationLang } from "../ops/i18n.ts";
 import { startCommand } from "../ops/processes.ts";
+import { log } from "../ops/log.ts";
 import { platform } from "../platform/index.ts";
-import { AuthError, WebSocketHandshakeError, makeStatusWriter } from "./status.ts";
+import { AuthError, WebSocketHandshakeError, classifyConnectorError, makeStatusWriter } from "./status.ts";
 import { lanGatewayCapability } from "./lan-gateway.ts";
 import { lanScript } from "./lan-script.ts";
 import { LOCAL_FILE_INDEX_VERSION } from "./local-file-index.ts";
@@ -140,7 +141,7 @@ export type ConnectionIdentity = { runId: string; deviceId: string; connectorId:
  */
 export type StationAndroid = { call(params: Record<string, unknown>, images: ((png: Buffer) => Promise<Record<string, unknown>>) | null): Promise<Record<string, unknown>> };
 
-export type StationParts = { android?: StationAndroid; simulators?: StationSimulators; tasks?: StationTasks; agentsIdle?: () => boolean; archive?: ArchiveState; relay?: StationRelay; profiles?: StationProfiles; place?: StationPlace; access?: AccessStore; index?: StationTaskIndex; stats?: StationStats; screens?: Pick<ScreenHelpers, "attach"> & Partial<Pick<ScreenHelpers, "catalog">>; computerUseDaemons?: ComputerUseDaemons; accounts?: StationAccounts };
+export type StationParts = { data?: string; android?: StationAndroid; simulators?: StationSimulators; tasks?: StationTasks; agentsIdle?: () => boolean; archive?: ArchiveState; relay?: StationRelay; profiles?: StationProfiles; place?: StationPlace; access?: AccessStore; index?: StationTaskIndex; stats?: StationStats; screens?: Pick<ScreenHelpers, "attach"> & Partial<Pick<ScreenHelpers, "catalog">>; computerUseDaemons?: ComputerUseDaemons; accounts?: StationAccounts };
 
 /**
  * A desktop Workspace's connection: Salix sets its Workspace's account source of a runtime to this machine's own login
@@ -522,7 +523,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
   const probeRuntimes = (session: Session, p: Record<string, unknown>) =>
     Effect.gen(function* () {
       const provider = typeof p.provider === "string" ? p.provider.trim() : "";
-      if (provider && !["codex", "pi", "kimi", "claude"].includes(provider)) return yield* Effect.fail(new Error("unsupported runtime provider"));
+      if (provider && !["codex", "pi", "kimi", "claude", "agy", "grok", "devin", "hermes", "kiro", "dsh", "cursor", "copilot"].includes(provider)) return yield* Effect.fail(new Error("unsupported runtime provider"));
       const identityMaterial = typeof p.identity_material === "string" ? p.identity_material : "";
       const runtimes = yield* runtimeInventory.probe({ provider, identityMaterial, trigger: "operator" });
       yield* session.send(metadataMessage());
@@ -601,6 +602,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     client_mcp: (_s, _id, p) => clientMcp(p),
     runtime_probe: (s, _id, p) => runtimesOnly(probeRuntimes(s, p)),
     meeting_join: (_s, _id, p) => runtimesOnly(meeting.join(p)),
+    meeting_leave: (_s, _id, p) => runtimesOnly(meeting.leave(p)),
     meeting_send_chat: (_s, _id, p) => runtimesOnly(meeting.sendChat(p)),
     meeting_session_status: (_s, _id, p) => meeting.sessionStatus(p),
     meeting_artifact_read: (s, id, p) => runtimesOnly(meeting.readArtifact(s, id, p)),
@@ -822,7 +824,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
   const runtimeInventory = new RuntimeInventory({
     run: (target) => provide(runtimeProbe(target)),
     fork: (effect) => void fork(effect),
-    discover: () => discoverAgentRuntimeTargets({ env: cfg.env }),
+    discover: () => discoverAgentRuntimeTargets({ env: cfg.env, data: station.data }),
     nowMs: clock.nowMs,
   });
 
@@ -831,7 +833,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     // A read-only device lists its runtimes from discovery alone: nothing is executed until operations are allowed.
     agentRuntimes: (): Array<Record<string, unknown>> =>
       cfg.deviceMode && scope === SCOPE_LOCAL_FILE_READ
-        ? discoverAgentRuntimeTargets({ env: cfg.env }).slice(0, MAX_RUNTIME_TARGETS).map(permissionRequired)
+        ? discoverAgentRuntimeTargets({ env: cfg.env, data: station.data }).slice(0, MAX_RUNTIME_TARGETS).map(permissionRequired)
         : [...runtimeInventory.snapshot(), ...(meeting.detectRuntime() ?? [])],
     probeRuntimes: (trigger: string): Effect.Effect<void, Error> => runtimeInventory.probe({ trigger }).pipe(Effect.asVoid),
     connectorHealthCounts: () => ({ resumable: 0, recoverable: 0, inputBatches: 0, runtimeEvents: 0 }),
@@ -1325,18 +1327,26 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     fork,
   });
 
-  const writeBounded = (effect: Effect.Effect<void, Error>) =>
+  /** Each write: bounded by the write deadline; on timeout tear down the transport immediately. */
+  const writeBounded = (abort: (reason?: Error) => Effect.Effect<void>) => (effect: Effect.Effect<void, Error>) =>
     effect.pipe(
       Effect.timeoutOption(WEBSOCKET_WRITE_TIMEOUT),
-      Effect.flatMap((o) => (o._tag === "Some" ? Effect.void : Effect.fail(new Error("websocket write deadline exceeded")))),
+      Effect.flatMap((o) => {
+        if (o._tag === "Some") return Effect.void;
+        const error = new Error("websocket write deadline exceeded");
+        return abort(error).pipe(Effect.andThen(Effect.fail(error)));
+      }),
     );
 
-  /** Each read: the next frame within the read timeout. */
-  const readBounded = (receive: Effect.Effect<unknown, Error>) =>
+  /** Each read: the next frame within the read timeout; on timeout tear down the transport immediately. */
+  const readBounded = (receive: Effect.Effect<unknown, Error>, abort: (reason?: Error) => Effect.Effect<void>) =>
     receive.pipe(
       Effect.timeoutOrElse({
         duration: WEBSOCKET_READ_TIMEOUT,
-        orElse: () => Effect.fail(new Error(`websocket read deadline exceeded: nothing from Salix in ${Duration.toSeconds(WEBSOCKET_READ_TIMEOUT)} seconds`)),
+        orElse: () => {
+          const error = new Error(`websocket read deadline exceeded: nothing from Salix in ${Duration.toSeconds(WEBSOCKET_READ_TIMEOUT)} seconds`);
+          return abort(error).pipe(Effect.andThen(Effect.fail(error)));
+        },
       }),
     );
 
@@ -1345,7 +1355,8 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
       Effect.gen(function* () {
         // Stream bytes go in binary frames once Salix's `connected` frame says it takes them.
         let binaryStreams = false;
-        const receive = readBounded(socket.receive).pipe(
+        const abortSocket = (reason?: Error) => (socket.abort ? socket.abort(reason) : socket.close);
+        const receive = readBounded(socket.receive, abortSocket).pipe(
           Effect.tap((frame) =>
             Effect.sync(() => {
               const m = frame as Message;
@@ -1353,7 +1364,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
             }),
           ),
         );
-        const writer = yield* makeWebSocketWriter(socketWriter(socket, writeBounded, () => binaryStreams));
+        const writer = yield* makeWebSocketWriter(socketWriter(socket, writeBounded(abortSocket), () => binaryStreams));
         return yield* serveConnection(connectionHost(), { ...socket, receive }, writer);
       }),
     );
@@ -1377,7 +1388,8 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     );
     const current: NonNullable<typeof live> = { close: socket.close, carrier: null, renewal: false };
     live = current;
-    const fatalWatch = fork(Deferred.await(fatalSignal).pipe(Effect.andThen(socket.close)));
+    const abortSocket = (reason?: Error) => (socket.abort ? socket.abort(reason) : socket.close);
+    const fatalWatch = fork(Deferred.await(fatalSignal).pipe(Effect.flatMap((error) => abortSocket(error))));
     // Packets through Salix ride this connection, once Salix has the station's endpoint id (`relay_register`).
     const relay = station.relay;
     if (relay && socket.onBinary) {
@@ -1388,7 +1400,15 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     }
     relaySocket = relay && socket.sendBinary ? socket : null;
     if (relaySocket) meshStep(meshConnected(meshTurn, relaySocket));
-    const outcome = yield* Effect.exit(serve({ send: (f) => socket.send(f), sendBinary: socket.sendBinary && ((data) => socket.sendBinary!(data)), receive: socket.receive, close: socket.close }));
+    const outcome = yield* Effect.exit(
+      serve({
+        send: (f) => socket.send(f),
+        sendBinary: socket.sendBinary && ((data) => socket.sendBinary!(data)),
+        receive: socket.receive,
+        close: socket.close,
+        abort: socket.abort,
+      }),
+    );
     yield* Fiber.interrupt(fatalWatch);
     if (live === current) live = null;
     relaySocket = null;
@@ -1409,6 +1429,8 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
       status.writeStatus("starting", "", null);
       yield* meeting.start;
       let backoff = MIN_RECONNECT_BACKOFF_MS;
+      let consecutiveFailures = 0;
+      let lastFailureKey = "";
       while (true) {
         if (fatal) return yield* Effect.fail(fatal);
         remoteReady = false;
@@ -1417,23 +1439,39 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
         if (fatal) return yield* Effect.fail(fatal);
         if (terminalConnectionError(error)) return yield* Effect.fail(error);
         if (!cfg.reconnect) return yield* Effect.fail(error);
-        if (remoteReady) backoff = MIN_RECONNECT_BACKOFF_MS;
-        remoteReady = false;
-        const sleepMs = jitterBackoff(backoff);
-        // A workload whose credential Salix refuses is not current (its Workload's generation advanced): it stops.
-        if (error instanceof AuthError && cfg.workloadCredential) {
-          status.writeStatus("auth_required", "", error);
-          return yield* Effect.fail(new Error(`workload credential rejected: ${error.message}`));
+        if (remoteReady) {
+          backoff = MIN_RECONNECT_BACKOFF_MS;
+          consecutiveFailures = 0;
+          lastFailureKey = "";
         }
-        if (error instanceof AuthError) {
+        remoteReady = false;
+        consecutiveFailures += 1;
+        let sleepMs: number;
+        // A workload whose credential Salix refuses keeps retrying at max backoff rather than stopping permanently on a
+        // transient auth failure; Salix continues rejecting stale generations until the supervisor stops the old container.
+        if (error instanceof AuthError && cfg.workloadCredential) {
+          sleepMs = jitterBackoff(MAX_RECONNECT_BACKOFF_MS);
+          status.writeStatus("auth_required", "", error, sleepMs);
+          backoff = MAX_RECONNECT_BACKOFF_MS;
+        } else if (error instanceof AuthError) {
           // A scoped connector is supervised by the app, which re-mints and respawns: a rejected credential ends it.
           if (scope === SCOPE_LOCAL_FILE_READ) {
             status.writeStatus("auth_required", "", error);
             return yield* Effect.fail(new Error(`station credential rejected for ${SCOPE_LOCAL_FILE_READ} scope: ${error.message}`));
           }
+          sleepMs = jitterBackoff(backoff);
           status.writeStatus("auth_required", "", error, sleepMs);
           backoff = MIN_RECONNECT_BACKOFF_MS;
-        } else status.writeStatus("reconnecting", "", error, sleepMs);
+        } else {
+          sleepMs = jitterBackoff(backoff);
+          status.writeStatus("reconnecting", "", error, sleepMs);
+        }
+        const fields = reconnectFailureFields(error, sleepMs, consecutiveFailures);
+        const failureKey = `${fields.stage}:${fields.error_class}:${fields.status ?? ""}:${fields.code ?? ""}`;
+        if (consecutiveFailures === 1 || failureKey !== lastFailureKey || sleepMs >= Math.floor(MAX_RECONNECT_BACKOFF_MS * 0.8)) {
+          log.warn("connector", "Salix connection failed; reconnecting", fields);
+        }
+        lastFailureKey = failureKey;
         const woke = yield* Effect.raceFirst(Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as(false)), Deferred.await(fatalSignal).pipe(Effect.as(true)));
         if (woke) return yield* Effect.fail(fatal!);
         backoff = Math.min(backoff * 2, MAX_RECONNECT_BACKOFF_MS);
@@ -1603,6 +1641,56 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
       ),
   };
   return connector;
+}
+
+const ALLOWED_RECONNECT_ERRNO = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
+function reconnectFailureStage(error: Error): string {
+  if (error instanceof AuthError) return "auth";
+  if (error instanceof WebSocketHandshakeError) return "handshake";
+  const message = error.message.toLowerCase();
+  if (message.includes("websocket dial deadline exceeded")) return "dial_timeout";
+  if (message.includes("websocket read deadline exceeded")) return "read_timeout";
+  if (message.includes("websocket write deadline exceeded")) return "write_timeout";
+  if (message === "socket closed" || message === "connection closed") return "closed";
+  if (message.includes("station credential renewed")) return "credential_renewed";
+  if (message.includes("json") || message.includes("protocol") || message.includes("unexpected token")) return "protocol";
+  return "transport";
+}
+
+function reconnectFailureFields(error: Error, backoffMs: number, consecutiveFailures: number): Record<string, unknown> {
+  const stage = reconnectFailureStage(error);
+  const errorClass =
+    stage === "dial_timeout" || stage === "read_timeout" || stage === "write_timeout"
+      ? stage
+      : stage === "protocol"
+        ? "protocol"
+        : classifyConnectorError(error);
+  const fields: Record<string, unknown> = {
+    stage,
+    error_class: errorClass,
+    backoff_ms: backoffMs,
+    consecutive_failures: consecutiveFailures,
+  };
+  if (error instanceof AuthError || error instanceof WebSocketHandshakeError) {
+    fields.status = error.status;
+  } else {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (typeof code === "string" && ALLOWED_RECONNECT_ERRNO.has(code)) fields.code = code;
+  }
+  return fields;
 }
 
 function constantTimeEqual(left: string, right: string): boolean {

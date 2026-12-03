@@ -7,7 +7,7 @@ defmodule SalixWeb.Endpoint do
       {site-name}-{base32-agent-id}.{sites-domain}
 
   are served from the agent's VFS: `/_api/...` goes to the site API
-  (`SalixWeb.SiteAPI` — LLM proxy + document storage), everything else to
+  (`SalixWeb.SiteAPI` — document storage), everything else to
   static serving (`SalixWeb.Site.serve_host/3`). Site traffic is public and
   never reaches the bearer-auth API router, exactly like willow. All other
   requests fall through to `SalixWeb.Router`.

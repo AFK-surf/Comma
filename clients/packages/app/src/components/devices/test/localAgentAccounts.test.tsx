@@ -18,7 +18,9 @@ import { WebSettings } from "../../../test/settingsHarness";
 
 const workspaceId = "wsp_local";
 
-type Runtimes = Record<"codex" | "claude", LocalStationRuntimeAccounts>;
+type Runtimes = Record<"codex" | "claude", LocalStationRuntimeAccounts> & {
+  agy?: LocalStationRuntimeAccounts;
+};
 
 const login = (
   fields: Partial<NonNullable<LocalStationRuntimeAccounts["local"]>> = {}
@@ -83,7 +85,7 @@ beforeEach(() => {
           key,
         }: LocalStationSetAccountSourceInput) => {
           runtimes[which] = {
-            ...runtimes[which],
+            ...runtimes[which]!,
             source,
             chosen: true,
             local: source === "local" ? login() : null,
@@ -91,7 +93,7 @@ beforeEach(() => {
               ? {
                   endpoint: {
                     ...served(endpoint),
-                    keyed: !!key || !!runtimes[which].endpoint?.keyed,
+                    keyed: !!key || !!runtimes[which]!.endpoint?.keyed,
                   },
                 }
               : {}),
@@ -100,13 +102,13 @@ beforeEach(() => {
         }
       ),
       signIn: vi.fn(async ({ runtime: which }: LocalStationAccountTarget) => {
-        runtimes[which].local = login({
+        runtimes[which]!.local = login({
           signIn: { state: "running", url: null, error: null },
         });
         return view(structuredClone(runtimes));
       }),
       stopSignIn: vi.fn(async ({ runtime: which }: LocalStationAccountTarget) => {
-        runtimes[which].local = login();
+        runtimes[which]!.local = login();
         return view(structuredClone(runtimes));
       }),
     },
@@ -193,6 +195,55 @@ it("asks for Full, not a station, when a computer's access keeps it from Tasks",
   ]);
   expect(screen.getAllByText("Set Access to Full to run Tasks here")).toHaveLength(2);
   expect(screen.getAllByText("Install the station to run Tasks here")).toHaveLength(1);
+});
+
+it("shows Antigravity CLI only where the station knows it, on this device's login or not at all", async () => {
+  // A station from before reports no Antigravity CLI: no row for it.
+  await devices();
+  const names = [...document.querySelectorAll(".comma-device__agent-name")].map(
+    (name) => name.textContent
+  );
+  expect(names).toEqual(expect.arrayContaining(["Codex", "Claude Code"]));
+  expect(names).not.toContain("Antigravity CLI");
+});
+
+it("runs Antigravity CLI on this device's own login, signed in from a terminal", async () => {
+  runtimes = {
+    codex: runtime(),
+    claude: runtime(),
+    agy: runtime({ workspaceAvailable: false, workspaceAccounts: [] }),
+  };
+  await devices();
+  expect(await options("Antigravity CLI")).toEqual([
+    "This device’s login",
+    "Do not use",
+  ]);
+
+  await choose("Antigravity CLI", "This device’s login");
+  expect(bridge.localStation.setAccountSource).toHaveBeenCalledExactlyOnceWith({
+    workspaceId,
+    runtime: "agy",
+    source: "local",
+  });
+  // Not signed in: the station does not drive agy's own sign-in, so there is no button, only where to do it.
+  expect(row("Antigravity CLI").status()).toBe(
+    "Run agy in a terminal on this computer to sign Antigravity CLI in"
+  );
+  expect(
+    within(row("Antigravity CLI").element).queryByRole("button", { name: "Sign in" })
+  ).toBeNull();
+
+  // Signed in in a terminal: coming back to the window reads it.
+  runtimes.agy!.local = login({
+    loggedIn: true,
+    usable: true,
+    email: "lin@example.com",
+  });
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  await flush();
+  expect(row("Antigravity CLI").status()).toContain("lin@example.com");
 });
 
 it("shows each source state with its line and options, and chooses nothing for the person", async () => {

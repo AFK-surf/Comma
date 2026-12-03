@@ -26,11 +26,20 @@ export function AdminDrawer({
 }) {
   const titleId = useId();
 
+  // Capture the opener once when the drawer mounts and restore focus only on
+  // unmount. Prop updates while open (e.g. a modal opening over the drawer)
+  // must not steal focus out of the active dialog.
   useEffect(() => {
     const priorFocus =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : undefined;
+    return () => {
+      priorFocus?.focus();
+    };
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && isDismissable) {
         onClose();
@@ -40,7 +49,6 @@ export function AdminDrawer({
 
     return () => {
       document.removeEventListener("keydown", onKeyDown);
-      priorFocus?.focus();
     };
   }, [isDismissable, onClose]);
 

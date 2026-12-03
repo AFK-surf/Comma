@@ -24,6 +24,9 @@ defmodule SalixIM.Provider.Internal do
   @delivery_filter_limit SalixIM.ConversationLimits.delivery_filter_limit()
   @inline_task_ref_limit SalixIM.ConversationLimits.inline_task_ref_limit()
   @task_list_default_limit 200
+  # A Collaborative Task's Worker, of a personal or a Team Workspace's Task
+  # (`SalixAgent.CollaborationPolicy`).
+  @collaboration_worker_purposes ["collaboration_worker", "team_collaboration_worker"]
   @task_list_max_limit 1_000
   @task_dismiss_max 50
   @task_archive_max 50
@@ -187,11 +190,11 @@ defmodule SalixIM.Provider.Internal do
   # - Sandboxes with a GitHub `repo` or `mini_app` remain strictly host-only.
   # Non-sandbox placement (`station`, `cloud_vm`, `default`) is always refused.
   defp call_api(
-         %{agent: %{"role" => "worker", "purpose" => "collaboration_worker"}} = scope,
+         %{agent: %{"role" => "worker", "purpose" => purpose}} = scope,
          "internal.task.create",
          params
        )
-       when is_map(params) do
+       when purpose in @collaboration_worker_purposes and is_map(params) do
     with :ok <- collaboration_task_create_params(params),
          :ok <- require_collaboration_task_authority(scope, params),
          {:ok, task_id, task} <- worker_task(scope),
@@ -202,6 +205,45 @@ defmodule SalixIM.Provider.Internal do
       )
     else
       {:error, reason} -> {:error, control_error(reason)}
+    end
+  end
+
+  # The Worker's own Task's runtime keepalive on its member sandbox
+  # (`SalixWeb.CodingSandboxes.Keepalive`). The Task is the one the call
+  # comes from: a Worker sets, renews or releases no other Task's lease.
+  defp call_api(%{agent: %{"role" => "worker"}} = scope, "internal.task.keepalive", params)
+       when is_map(params) do
+    with :ok <- validate_param_keys(params, ~w(keepalive days), "im_api.internal.task.keepalive"),
+         {:ok, days} <- keepalive_days(params),
+         {:ok, task_id, _task} <- worker_task(scope),
+         {:ok, saved} <- SalixIM.Ports.TaskStations.keepalive(scope.group_id, task_id, days) do
+      {:ok,
+       saved
+       |> Map.put("conversation_id", task_id)
+       |> Map.put(
+         "next_action",
+         if(days == false,
+           do:
+             "The keepalive is released. The sandbox stops by its usual idle rules when no other Task holds one.",
+           else:
+             "The sandbox keeps running until keepalive_until while it is billed. Renew before then if the service must keep running, or release it when the work is done."
+         )
+       )}
+    else
+      {:error, :not_member_sandbox} ->
+        {:error, "Only a Task on a member's shared sandbox can hold a keepalive"}
+
+      {:error, :task_detached} ->
+        {:error, "This Task no longer uses the sandbox"}
+
+      {:error, :sandbox_not_running} ->
+        {:error, "The sandbox does not run now; set a keepalive once it runs again"}
+
+      {:error, :invalid_days} ->
+        {:error, "days must be an integer from 1 to 30"}
+
+      {:error, reason} ->
+        {:error, control_error(reason)}
     end
   end
 
@@ -254,7 +296,7 @@ defmodule SalixIM.Provider.Internal do
          "github" => saved,
          "updated" => true,
          "next_action" =>
-           "L4ES saved the complete GitHub ACL. Proxy delivery is asynchronous, and requests already in flight can finish under the previous ACL. A sandbox started without a grant needs another start to enable access."
+           "GitHub permissions were recorded. On a shared sandbox this replaces this Task's fragment and queues the merged ACL for L4ES. On an isolated sandbox this replaces the sandbox ACL. Proxy application is asynchronous."
        }}
     else
       {:ok, _} -> {:error, "The Task must run on a coding sandbox"}
@@ -346,7 +388,8 @@ defmodule SalixIM.Provider.Internal do
          {:ok, page} <- Conversations.list_group_conversations(scope.group_id, opts),
          {:ok, loops} <- task_list_loops(scope.group_id, page["data"]) do
       tasks =
-        Enum.map(page["data"], &task_list_entry(&1, loops)) |> put_terminal_urls(scope.group_id)
+        Enum.map(page["data"], &task_list_entry(&1, loops))
+        |> put_terminal_urls(scope.group_id, terminal_viewer())
 
       station_tasks = if opts[:cursor], do: [], else: station_task_entries(scope.group_id)
 
@@ -532,6 +575,8 @@ defmodule SalixIM.Provider.Internal do
 
   # ---- Mini Apps (router, or collaboration_worker on host command) ----
 
+  # Only a personal Collaborative Task's Worker: a Team Collaborative Task's
+  # Worker creates no Mini App (it would use the host's GitHub account).
   defp call_api(
          %{agent: %{"role" => "worker", "purpose" => "collaboration_worker"}} = scope,
          "internal.apps.create",
@@ -1031,7 +1076,14 @@ defmodule SalixIM.Provider.Internal do
           attach_task_request(scope.group_id, command.attrs, result)
 
           with {:ok, response} <- task_create_response(result, command),
-               do: {:ok, put_terminal_url(response, scope.group_id, command.attrs["runs_on"])}
+               do:
+                 {:ok,
+                  put_terminal_url(
+                    response,
+                    scope.group_id,
+                    command.attrs["runs_on"],
+                    terminal_viewer()
+                  )}
 
         {:error, {:conflict, _} = reason} ->
           task_create_conflict(scope, command, reason, opts)
@@ -1086,10 +1138,20 @@ defmodule SalixIM.Provider.Internal do
          {:ok, target_agent_id} <- task_create_worker(scope, params),
          {:ok, labels} <-
            SalixIM.TaskLabels.validate_initial_labels(scope.group_id, params["label_ids"] || []),
-         {:ok, triage} <- DelegationAuthorization.prepare(scope, tool_context, params),
+         # A Router names no Worker: the Triage check authorizes the Task agent
+         # this Task resolved to.
+         {:ok, triage} <-
+           DelegationAuthorization.prepare(
+             scope,
+             tool_context,
+             Map.put(params, "agent_id", target_agent_id)
+           ),
          {:ok, provenance_refs} <-
            task_create_provenance(scope, tool_context, schedule || loop),
          {:ok, trusted_origin} <- task_create_trusted_origin(scope, tool_context),
+         requester_refs = task_requester_refs(scope, tool_context),
+         requester_user_id =
+           SalixIM.TaskConversationInput.canonical_person(%{"source_refs" => requester_refs}),
          {:ok, pre_sessions} <-
            prevalidate_task_create_sessions(scope, params, loop, schedule, triage),
          {:ok, params} <- maybe_lift_primary_session_model(params, pre_sessions),
@@ -1107,7 +1169,7 @@ defmodule SalixIM.Provider.Internal do
           }} <-
            task_create_placement(
              Map.put(
-               scope,
+               Map.put(scope, :requester_user_id, requester_user_id),
                :task_request_identity,
                task_create_request_id(
                  scope,
@@ -1152,7 +1214,7 @@ defmodule SalixIM.Provider.Internal do
         |> put_present("origin_session_id", session_id)
         |> Map.merge(provenance_refs)
         |> Map.merge(SalixIM.TaskReplySource.source_refs(scope, tool_context))
-        |> Map.merge(task_requester_refs(scope, tool_context))
+        |> Map.merge(requester_refs)
         |> Map.merge(task_origin_chat_refs(tool_context))
         |> Map.merge(execution_refs)
         |> put_present("task_request_id", params["task_request_id"])
@@ -1221,7 +1283,7 @@ defmodule SalixIM.Provider.Internal do
           |> Map.put(
             "source_refs",
             triage.source_refs
-            |> Map.merge(task_requester_refs(scope, tool_context))
+            |> Map.merge(requester_refs)
             |> Map.merge(task_origin_chat_refs(tool_context))
           )
         else
@@ -1506,8 +1568,8 @@ defmodule SalixIM.Provider.Internal do
     end)
   end
 
-  # A person's own request names them; anything else (a Worker's turn in its
-  # Task) creates a child that belongs to its parent Task's person.
+  # A person's request names them. An internal Task turn can
+  # also inherit the person established by its parent Task.
   defp task_requester(_scope, _tool_context, requester) when is_binary(requester),
     do: requester
 
@@ -1517,6 +1579,8 @@ defmodule SalixIM.Provider.Internal do
   defp parent_task_requester(scope, tool_context) do
     with origin when is_map(origin) <- context_value(tool_context, "trusted_origin"),
          origin = stringify_value(origin),
+         "internal" <- origin["provider"],
+         nil <- SalixAgent.Principal.from_origin(origin),
          "agent_task" <- origin["conversation_kind"],
          {:ok, parent} <-
            Conversations.get_group_conversation_record(
@@ -1685,6 +1749,21 @@ defmodule SalixIM.Provider.Internal do
   @collaboration_task_root "/task/"
   @collaboration_attachments_root "/.conversation-attachments/"
 
+  # A Team Collaborative Task's Worker uses no one's GitHub account, the
+  # host's included: no repository and no Mini App sub-task, whoever asks
+  # (`SalixAgent.CollaborationPolicy`).
+  defp require_collaboration_task_authority(
+         %{agent: %{"purpose" => "team_collaboration_worker"}},
+         params
+       ) do
+    if is_nil(params["repo"]) and is_nil(params["mini_app"]),
+      do: :ok,
+      else:
+        {:error,
+         "This Task together runs in your organization's Team Workspace. It cannot use " <>
+           "anyone's GitHub account, so it cannot run repository or Mini App work."}
+  end
+
   defp require_collaboration_task_authority(scope, params) do
     cond do
       not is_nil(params["repo"]) ->
@@ -1790,11 +1869,11 @@ defmodule SalixIM.Provider.Internal do
   defp safe_prefixed_path?(_path, _prefix), do: false
 
   defp prepare_collaboration_send_files(
-         %{agent: %{"purpose" => "collaboration_worker"}} = scope,
+         %{agent: %{"purpose" => purpose}} = scope,
          conversation,
          content
        )
-       when is_list(content) do
+       when purpose in @collaboration_worker_purposes and is_list(content) do
     promote? = Conversations.collaboration_task?(conversation)
 
     with {:ok, existing_paths} <-
@@ -2712,6 +2791,19 @@ defmodule SalixIM.Provider.Internal do
       {:error, _reason} = error -> error
     end
   end
+
+  defp keepalive_days(%{"keepalive" => false} = params) when not is_map_key(params, "days"),
+    do: {:ok, false}
+
+  defp keepalive_days(%{"keepalive" => true, "days" => days})
+       when is_integer(days) and days in 1..30,
+       do: {:ok, days}
+
+  defp keepalive_days(%{"keepalive" => true} = params) when not is_map_key(params, "days"),
+    do: {:ok, 30}
+
+  defp keepalive_days(_params),
+    do: {:error, "pass keepalive true (optional days 1 to 30) or keepalive false"}
 
   defp validate_param_keys(params, allowed, operation) do
     allowed_text =
@@ -4530,23 +4622,35 @@ defmodule SalixIM.Provider.Internal do
   defp maybe_put_keyword(opts, _key, nil), do: opts
   defp maybe_put_keyword(opts, key, value), do: Keyword.put(opts, key, value)
 
-  # A coding Task's sandbox terminal link (`SalixIM.Ports.TaskStations.terminal_urls/2`),
+  defp terminal_viewer do
+    case SalixAgent.Principal.creator(SalixIM.Provider.current_tool_context()) do
+      principal when is_binary(principal) ->
+        SalixIM.TaskConversationInput.canonical_person(%{
+          "source_refs" => %{"ifc_requester" => principal}
+        })
+
+      _ ->
+        nil
+    end
+  end
+
+  # A coding Task's sandbox terminal link (`SalixIM.Ports.TaskStations.terminal_urls/3`),
   # for the Router to give the user who asks to work in the sandbox.
-  defp put_terminal_url(response, group_id, %{"kind" => "sandbox"}) do
+  defp put_terminal_url(response, group_id, %{"kind" => "sandbox"}, viewer) do
     id = response["conversation_id"]
 
-    case SalixIM.Ports.TaskStations.terminal_urls(group_id, [id]) do
+    case SalixIM.Ports.TaskStations.terminal_urls(group_id, [id], viewer) do
       %{^id => url} -> Map.put(response, "terminal_url", url)
       _ -> response
     end
   end
 
-  defp put_terminal_url(response, _group_id, _runs_on), do: response
+  defp put_terminal_url(response, _group_id, _runs_on, _viewer), do: response
 
   # The page's coding Tasks' links, in one read.
-  defp put_terminal_urls(tasks, group_id) do
+  defp put_terminal_urls(tasks, group_id, viewer) do
     ids = for %{"kind" => "agent_task", "task_id" => id} <- tasks, do: id
-    urls = SalixIM.Ports.TaskStations.terminal_urls(group_id, ids)
+    urls = SalixIM.Ports.TaskStations.terminal_urls(group_id, ids, viewer)
 
     Enum.map(tasks, fn task ->
       case urls[task["task_id"]] do
@@ -5249,7 +5353,7 @@ defmodule SalixIM.Provider.Internal do
                   effective_provenance,
                   delivery_filter,
                   mentions,
-                  message_reply_target(params, conversation_id)
+                  message_reply_target(scope, conversation, params)
                 )
               end
 
@@ -5447,18 +5551,22 @@ defmodule SalixIM.Provider.Internal do
 
   # A Message that hands a Task a request made elsewhere, such as a person's
   # Message in Home: the delivery that woke the Agent came from no Message of
-  # this Task, it replies to nothing, and it reaches the Task's Participants.
-  # The Task's Activity starts a group at it. A Message without a waking
-  # delivery (a timer, the Agent's own follow-up) hands in nothing.
+  # this Task and reaches the Task's Participants. When it replies to nothing,
+  # the Task's Activity starts a group at it (`task_request`). Whenever all
+  # waking sources come from one internal Conversation outside this Task, also
+  # record `task_request_origin` so answers in the Task can link back to that
+  # exact follow-up Message in the parent Conversation. A Message without a
+  # waking delivery (a timer, the Agent's own follow-up) hands in nothing.
   defp put_task_request(
          %{"content" => content} = attrs,
          %{"kind" => "agent_task", "conversation_id" => conversation_id},
-         nil
+         reply_to_message_id
        )
        when is_list(content) do
-    sources = tool_context_source_message_ids(SalixIM.Provider.current_tool_context())
+    context = SalixIM.Provider.current_tool_context()
+    sources = tool_context_source_message_ids(context)
 
-    handed_in? =
+    from_outside? =
       sources != [] and
         Enum.all?(
           sources,
@@ -5467,7 +5575,21 @@ defmodule SalixIM.Provider.Internal do
         attrs["delivery_filter"] != %{"participant_ids" => []} and
         not Enum.all?(content, &match?(%{"type" => "milestone"}, &1))
 
-    if handed_in?, do: put_message_metadata(attrs, "task_request", true), else: attrs
+    attrs =
+      if from_outside? and is_nil(reply_to_message_id),
+        do: put_message_metadata(attrs, "task_request", true),
+        else: attrs
+
+    case from_outside? && single_source_conversation_origin(context, conversation_id) do
+      {:ok, origin_conversation_id, origin_message_id} ->
+        put_message_metadata(attrs, "task_request_origin", %{
+          "conversation_id" => origin_conversation_id,
+          "message_id" => origin_message_id
+        })
+
+      _other ->
+        attrs
+    end
   end
 
   defp put_task_request(attrs, _conversation, _reply_to_message_id), do: attrs
@@ -5488,7 +5610,9 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  defp message_reply_target(params, conversation_id) do
+  defp message_reply_target(scope, conversation, params) do
+    conversation_id = conversation["conversation_id"]
+
     case Map.fetch(params, "reply_to_message_id") do
       {:ok, target} ->
         {"reply_to_message_id", target}
@@ -5502,11 +5626,66 @@ defmodule SalixIM.Provider.Internal do
 
         target =
           case SalixIM.ConversationSourceIdentity.message_id(source, conversation_id) do
-            {:ok, message_id} -> message_id
-            {:error, :invalid_source_identity} -> nil
+            {:ok, message_id} ->
+              message_id
+
+            {:error, :invalid_source_identity} ->
+              default_task_parent_reply_target(scope, conversation, context)
           end
 
         {:default_reply_to_message_id, target}
+    end
+  end
+
+  defp default_task_parent_reply_target(
+         scope,
+         %{"kind" => "user_chat", "conversation_id" => conversation_id},
+         context
+       ) do
+    with {:ok, source_conversation_id, source_message_id} <-
+           single_source_conversation_origin(context, conversation_id),
+         {:ok, %{"kind" => "agent_task"} = task_conversation} <-
+           Conversations.get_group_conversation(scope.group_id, source_conversation_id),
+         target_id when is_binary(target_id) <-
+           SalixIM.TaskParentReplyTarget.resolve_for_message(
+             scope.group_id,
+             task_conversation,
+             conversation_id,
+             source_message_id
+           ) do
+      target_id
+    else
+      _other -> nil
+    end
+  end
+
+  defp default_task_parent_reply_target(_scope, _conversation, _context), do: nil
+
+  defp single_source_conversation_origin(context, exclude_conversation_id) do
+    sources = tool_context_source_message_ids(context)
+
+    with true <- sources != [],
+         {:ok, [origin_conversation_id]} <- unique_source_conversation_ids(sources),
+         true <- origin_conversation_id != exclude_conversation_id,
+         source <- context_value(context, "source_message_id") || List.last(sources),
+         {:ok, origin_message_id} <-
+           SalixIM.ConversationSourceIdentity.message_id(source, origin_conversation_id) do
+      {:ok, origin_conversation_id, origin_message_id}
+    else
+      _other -> :error
+    end
+  end
+
+  defp unique_source_conversation_ids(sources) do
+    Enum.reduce_while(sources, {:ok, []}, fn source, {:ok, acc} ->
+      case SalixIM.ConversationSourceIdentity.conversation_id(source) do
+        {:ok, conversation_id} -> {:cont, {:ok, [conversation_id | acc]}}
+        {:error, _reason} -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, conversation_ids} -> {:ok, Enum.uniq(conversation_ids)}
+      :error -> :error
     end
   end
 

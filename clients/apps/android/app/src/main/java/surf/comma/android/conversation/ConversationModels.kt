@@ -96,6 +96,13 @@ sealed interface TimelineEntry {
 
 enum class ChatRole { USER, ASSISTANT }
 
+/** Compact excerpt of an off-window reply target supplied by the server. */
+data class ReplyPreviewData(
+    val messageId: String,
+    val text: String,
+    val attachmentName: String? = null,
+)
+
 data class ChatMessage(
     val messageId: String,
     /** The message's place in its conversation; 0 when the server gave none. */
@@ -127,6 +134,7 @@ data class ChatMessage(
     val actorRole: String? = null,
     /** The Participant row that authored this message (distinguishes worker sessions on multi-session Tasks). */
     val participantId: String? = null,
+    val replyPreview: ReplyPreviewData? = null,
 )
 
 /** Structured provider/account detail accompanying a participant `issue`. */

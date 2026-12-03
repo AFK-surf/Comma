@@ -149,7 +149,6 @@ defmodule SalixVoice.CallActorTest do
     if Keyword.get(opts, :start_model, true) do
       emit(model, call, {:started, "sess_1"})
       settle_receive({:fake_model, ^model, {:append, :commentary, nil, _greeting}})
-      settle_receive({:ingress, _, _, %{"event_type" => "voice.call_started"}, _, _})
     end
 
     {call, info, model}
@@ -350,40 +349,16 @@ defmodule SalixVoice.CallActorTest do
     settle_refute_receive({:fake_model, _, {:started, _}}, 100)
   end
 
-  test "the Router gets one call-start input when the call is ready, and can speak first" do
+  test "the Router is not woken when a call starts, and can still speak first" do
     {:ok, %{call_id: id}} = admit(%{carrier: :signal, key_id: nil})
     [call] = :pg.get_members(@pg, {:call, id})
     settle_receive({:fake_model, model, {:started, _}})
     assert {:ok, ^call, info} = SalixVoice.attach(id, SystemsRuntime.Proc.self())
-    settle_refute_receive({:ingress, _, _, _, _, _}, 50)
-
     emit(model, call, {:started, "sess_start"})
+    settle_receive({:fake_model, ^model, {:append, :commentary, nil, _greeting}})
 
-    settle_receive({:ingress, group_id, content, metadata, source_id, opts})
-    assert group_id == info.group_id
-    assert source_id == "im_provider:voice:conn_voice:#{id}:start"
-    assert opts[:session_name] == "Voice call"
-    refute Keyword.has_key?(opts, :trusted_source_text)
-    assert content =~ "The caller just connected"
-    assert content =~ "im_api.voice.say (call_id #{id})"
-
-    assert %{
-             "provider" => "voice",
-             "connect_id" => "conn_voice",
-             "chat_id" => ^id,
-             "chat_type" => "private",
-             "from_user_id" => "key_1",
-             "event_type" => "voice.call_started",
-             "event_id" => ^id,
-             "source_actor_type" => "provider_user"
-           } = metadata
-
-    # No message_id: a reply to this input names no delegation.
-    refute Map.has_key?(metadata, "message_id")
-
-    # A repeated model start neither greets nor announces the call again.
-    emit(model, call, {:started, "sess_start"})
-    settle_refute_receive({:ingress, _, _, _, _, _}, 50)
+    # No Router input until the caller asks for something.
+    settle_refute_receive({:ingress, _, _, _, _, _}, 100)
 
     assert {:ok, %{"delivered" => true, "delegation_id" => nil}} =
              provider(call, :say, info, %{"text" => "Your build finished."})
@@ -435,8 +410,11 @@ defmodule SalixVoice.CallActorTest do
         {:ok,
          %{
            name: "Dot",
+           agent_id: "agt_dot",
+           tenant_id: "ten_1",
            persona: "You are cheerful and call the user boss.",
            notes: "The user lives in Beijing.",
+           sections: [{"Tasks running now", "- Fix the login timeout (running)"}],
            input: [
              %{"role" => "user", "text" => "Book the dentist for Friday."},
              %{"role" => "assistant", "text" => "Booked for 3 pm."}
@@ -468,14 +446,17 @@ defmodule SalixVoice.CallActorTest do
       assert model_opts.instructions =~ "You are Dot"
       assert model_opts.instructions =~ "call the user boss"
       assert model_opts.instructions =~ "lives in Beijing"
+      assert model_opts.instructions =~ "Fix the login timeout"
       assert model_opts.instructions =~ "delegate it"
       refute model_opts.instructions =~ "voice of the Comma assistant"
 
-      assert {:ok, ^call, _info} = SalixVoice.attach(id, SystemsRuntime.Proc.self())
+      assert {:ok, ^call, info} = SalixVoice.attach(id, SystemsRuntime.Proc.self())
+      # The client shows the Router's name from the start.
+      assert info.agent_name == "Dot"
+      assert info.router_call == true
       emit(model, call, {:started, "router-session"})
       settle_receive({:fake_model, ^model, {:append, :commentary, nil, greeting}})
       assert greeting =~ "as Dot"
-      settle_receive({:ingress, _, _, %{"event_type" => "voice.call_started"}, _, _})
 
       emit(model, call, {:input_transcript, "How was", true, 100})
       emit(model, call, {:input_transcript, "my week?", true, 400})
@@ -483,9 +464,147 @@ defmodule SalixVoice.CallActorTest do
       SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :normal})
       await_end(call, :caller_hangup)
 
+      # The transcript is archived to the Router's VFS before the call-end
+      # input, which names it.
+      settle_receive({:archive_call, "agt_dot", _group, "ten_1", path, markdown})
+      assert path =~ ~r"^/memory/calls/\d{4}-\d{2}-\d{2}-#{id}\.md$"
+      assert markdown =~ "**Caller:** How was my week?"
+      assert markdown =~ "**Dot:** Busy, boss!"
+
       # The Router remembers the call like a chat.
       settle_receive({:ingress, _, content, %{"event_type" => "voice.call_ended"}, _, _})
       assert content =~ "Caller: How was my week?\nYou: Busy, boss!"
+      assert content =~ "saved at #{path}"
+      assert content =~ "/memory/"
+    end
+
+    test "a failed archive leaves the path out of the call-end input" do
+      SystemsRuntime.put_env(:salix_voice, :test_archive_result, {:error, :unavailable})
+      on_exit(fn -> SystemsRuntime.delete_env(:salix_voice, :test_archive_result) end)
+
+      SystemsRuntime.put_env(
+        :salix_voice,
+        :test_persona,
+        {:ok, %{name: "Dot", agent_id: "agt_dot", persona: nil, notes: nil, input: []}}
+      )
+
+      {call, _info, model} = live_call()
+      emit(model, call, {:input_transcript, "Remember I like tea.", true, 100})
+      emit(model, call, {:output_transcript, "Noted.", true})
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :normal})
+      await_end(call, :caller_hangup)
+
+      settle_receive({:archive_call, "agt_dot", _, _, _path, _markdown})
+      settle_receive({:ingress, _, content, %{"event_type" => "voice.call_ended"}, _, _})
+      refute content =~ "saved at"
+      assert content =~ "Caller: Remember I like tea."
+    end
+
+    test "the Router's identity holds when its context is late" do
+      put_timer(:profile_ms, 300)
+
+      SystemsRuntime.put_env(:salix_voice, :test_persona_identity, %{
+        name: "Dot",
+        agent_id: "agt_dot",
+        tenant_id: "ten_1",
+        persona: "Call the user boss.",
+        notes: nil,
+        sections: [],
+        input: []
+      })
+
+      SystemsRuntime.put_env(:salix_voice, :test_persona_sleep_ms, 5_000)
+
+      on_exit(fn ->
+        SystemsRuntime.delete_env(:salix_voice, :test_persona_identity)
+        SystemsRuntime.delete_env(:salix_voice, :test_persona_sleep_ms)
+      end)
+
+      handler = attach_profile_telemetry()
+      {:ok, %{call_id: id}} = admit()
+      [call] = :pg.get_members(@pg, {:call, id})
+      assert {:ok, ^call, info} = SalixVoice.attach(id, SystemsRuntime.Proc.self())
+
+      # The identity reaches the client in `session.started` or right after it.
+      if info.agent_name != "Dot", do: settle_receive({:voice_call, :identity, "Dot", true})
+
+      # The model starts at the profile deadline, as the Router, not as Comma.
+      settle_receive({:fake_model, model, {:started, model_opts}})
+      assert model_opts.instructions =~ "You are Dot"
+      assert model_opts.instructions =~ "Call the user boss."
+      refute model_opts.instructions =~ "voice of the Comma assistant"
+      settle_receive({:profile_telemetry, "persona_partial"})
+      :telemetry.detach(handler)
+
+      emit(model, call, {:started, "partial-session"})
+      settle_receive({:fake_model, ^model, {:append, :commentary, nil, greeting}})
+      assert greeting =~ "as Dot"
+    end
+
+    test "a socket attached before the profile decides gets no name until it is known" do
+      SystemsRuntime.put_env(:salix_voice, :test_persona_sleep_ms, 200)
+
+      SystemsRuntime.put_env(
+        :salix_voice,
+        :test_persona,
+        {:ok, %{name: "Dot", agent_id: "agt_dot", persona: nil, notes: nil, input: []}}
+      )
+
+      on_exit(fn -> SystemsRuntime.delete_env(:salix_voice, :test_persona_sleep_ms) end)
+      {:ok, %{call_id: id}} = admit()
+      [call] = :pg.get_members(@pg, {:call, id})
+
+      # The client keeps the name it shows: never "Comma" before "Dot".
+      assert {:ok, ^call, info} = SalixVoice.attach(id, SystemsRuntime.Proc.self())
+      assert info.agent_name == nil
+      assert info.router_call == nil
+      settle_receive({:voice_call, :identity, "Dot", true})
+      refute_received {:voice_call, :identity, "Comma", _}
+    end
+
+    test "a call that cannot speak as the Router names Comma once that is decided" do
+      SystemsRuntime.put_env(:salix_voice, :test_persona_sleep_ms, 200)
+      on_exit(fn -> SystemsRuntime.delete_env(:salix_voice, :test_persona_sleep_ms) end)
+      {:ok, %{call_id: id}} = admit()
+      [call] = :pg.get_members(@pg, {:call, id})
+
+      assert {:ok, ^call, info} = SalixVoice.attach(id, SystemsRuntime.Proc.self())
+      assert info.agent_name == nil
+      settle_receive({:voice_call, :identity, "Comma", false})
+
+      # A socket that comes later gets the decided name at once.
+      assert {:ok, ^call, resumed} =
+               SalixVoice.resume(info.resume_token, SystemsRuntime.Proc.self(),
+                 group_id: info.group_id,
+                 key_id: "key_1",
+                 audio_format: info.audio_format
+               )
+
+      assert resumed.agent_name == "Comma"
+      assert resumed.router_call == false
+    end
+
+    test "a failed context read after the Router's identity still speaks as the Router" do
+      SystemsRuntime.put_env(:salix_voice, :test_persona_identity, %{
+        name: "Dot",
+        agent_id: "agt_dot",
+        tenant_id: "ten_1",
+        persona: nil,
+        notes: nil,
+        sections: [],
+        input: []
+      })
+
+      SystemsRuntime.put_env(:salix_voice, :test_persona, {:error, "router_unavailable"})
+      on_exit(fn -> SystemsRuntime.delete_env(:salix_voice, :test_persona_identity) end)
+
+      handler = attach_profile_telemetry()
+      {:ok, %{call_id: _id}} = admit()
+      settle_receive({:fake_model, _model, {:started, model_opts}})
+      assert model_opts.instructions =~ "You are Dot"
+      refute model_opts.instructions =~ "voice of the Comma assistant"
+      settle_receive({:profile_telemetry, "persona_partial"})
+      :telemetry.detach(handler)
     end
 
     test "without the Router's identity the call starts with the base instructions" do
@@ -518,7 +637,6 @@ defmodule SalixVoice.CallActorTest do
 
       assert {:ok, ^call, _info} = SalixVoice.attach(id, SystemsRuntime.Proc.self())
       emit(model, call, {:started, "group-session"})
-      settle_receive({:ingress, _, _, %{"event_type" => "voice.call_started"}, _, _})
       emit(model, call, {:input_transcript, "Read me the notes.", true, 100})
       SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :normal})
       await_end(call, :caller_hangup)
@@ -529,24 +647,6 @@ defmodule SalixVoice.CallActorTest do
     end
   end
 
-  test "the call-end input follows a slow call-start input" do
-    SystemsRuntime.put_env(:salix_voice, :test_ingress_delays, %{"voice.call_started" => 200})
-    on_exit(fn -> SystemsRuntime.delete_env(:salix_voice, :test_ingress_delays) end)
-
-    {:ok, %{call_id: id}} = admit()
-    [call] = :pg.get_members(@pg, {:call, id})
-    watch(call)
-    settle_receive({:fake_model, model, {:started, _}})
-    assert {:ok, ^call, _} = SalixVoice.attach(id, SystemsRuntime.Proc.self())
-    emit(model, call, {:started, "sess_order"})
-    SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :normal})
-    await_end(call, :caller_hangup)
-
-    settle_receive({:ingress, _, _, %{"event_type" => first}, _, _})
-    settle_receive({:ingress, _, _, %{"event_type" => second}, _, _})
-    assert [first, second] == ["voice.call_started", "voice.call_ended"]
-  end
-
   test "a call that never became ready sends the Router nothing" do
     {:ok, %{call_id: id}} = admit()
     [call] = :pg.get_members(@pg, {:call, id})
@@ -555,17 +655,6 @@ defmodule SalixVoice.CallActorTest do
     SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :normal})
     await_end(call, :caller_hangup)
     settle_refute_receive({:ingress, _, _, _, _, _}, 100)
-  end
-
-  test "a failed call-start input leaves the call live" do
-    SystemsRuntime.put_env(:salix_voice, :test_ingress_result, {:error, :router_unavailable})
-    on_exit(fn -> SystemsRuntime.delete_env(:salix_voice, :test_ingress_result) end)
-
-    {call, info, model} = live_call()
-    _ = :sys.get_state(call, :infinity)
-
-    assert {:ok, %{"delivered" => true}} = provider(call, :say, info, %{"text" => "Hello."})
-    settle_receive({:fake_model, ^model, {:append, :commentary, nil, "Hello."}})
   end
 
   test "caller audio before the model starts keeps the newest 2 s, then flows both ways" do
@@ -618,7 +707,11 @@ defmodule SalixVoice.CallActorTest do
     assert opts[:trusted_source_text] == "What's the weather in Paris?"
     assert opts[:session_name] == "Voice call"
     assert content =~ "What's the weather in Paris?"
-    assert content =~ "Tell me more."
+    # The newest turns of the call come with it, without the request's own
+    # words a second time or words of a later request.
+    assert content =~ "Voice assistant: Hello, how can I help? Tell me more.\nAnswer with"
+    assert length(String.split(content, "What's the weather in Paris?")) == 2
+
     refute content =~ "Also book"
 
     assert %{
@@ -741,6 +834,414 @@ defmodule SalixVoice.CallActorTest do
     SystemsClock.sleep(200)
     refute_received {:fake_model, ^model, {:append, _, "dlg_slow", "The assistant" <> _}}
     refute_received {:fake_model, ^model, {:append, _, _, _}}
+  end
+
+  test "the client sees the call's state and each request's progress with its Task" do
+    {call, info, model} = live_call()
+    settle_receive({:voice_call, :state, :listening})
+
+    # 100 ms of mu-law: speaking until it has played.
+    emit(model, call, {:audio, :binary.copy(<<0>>, 800)})
+    settle_receive({:voice_call, :state, :speaking})
+    settle_receive({:voice_call, :state, :listening})
+
+    emit(model, call, {:delegation, "dlg_1", 500})
+
+    settle_receive(
+      {:voice_call, :delegation, %{delegation_id: "dlg_1", status: "started", summary: nil}}
+    )
+
+    settle_receive({:voice_call, :state, :thinking})
+
+    assert {:ok, _} =
+             provider(call, :note, info, %{
+               "text" => "Checking the build logs.",
+               "delegation_id" => "dlg_1",
+               "task_id" => "tsk_1",
+               "task_title" => "Fix the login timeout"
+             })
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{
+         delegation_id: "dlg_1",
+         status: "progress",
+         summary: "Checking the build logs.",
+         task_id: "tsk_1",
+         task_title: "Fix the login timeout"
+       }}
+    )
+
+    settle_receive({:voice_call, :state, :working})
+
+    assert {:ok, %{"delegation_id" => "dlg_1"}} =
+             provider(call, :say, info, %{"text" => "A Task is fixing it now."})
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "dlg_1", status: "done", task_id: "tsk_1", summary: "A Task" <> _}}
+    )
+
+    settle_receive({:voice_call, :state, :listening})
+
+    # A request the Router cannot take fails visibly.
+    SystemsRuntime.put_env(:salix_voice, :test_ingress_result, {:error, :router_unavailable})
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_voice, :test_ingress_result) end)
+    emit(model, call, {:delegation, "dlg_2", 900})
+    settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_2", status: "failed"}})
+    settle_receive({:voice_call, :state, :listening})
+  end
+
+  test "a lost WebSocket keeps the call for the resume window, and its resume token takes it back" do
+    {call, info, model} = live_call()
+    token = info.resume_token
+    assert String.starts_with?(token, info.call_id <> ".")
+    opts = [group_id: info.group_id, key_id: "key_1", audio_format: :pcmu_8k]
+
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, SystemsRuntime.Proc.self()})
+    emit(model, call, {:audio, <<1, 2, 3>>})
+    refute_received {:voice_call, :audio, <<1, 2, 3>>}
+    refute_received {:fake_model, ^model, :close}
+
+    # Only the call's own token, Group, key and format resume it.
+    assert {:error, :resume_expired} =
+             SalixVoice.resume(info.call_id <> ".forged", SystemsRuntime.Proc.self(), opts)
+
+    assert {:error, :resume_expired} =
+             SalixVoice.resume(
+               token,
+               SystemsRuntime.Proc.self(),
+               Keyword.put(opts, :key_id, "key_2")
+             )
+
+    assert {:error, :resume_expired} =
+             SalixVoice.resume(
+               token,
+               SystemsRuntime.Proc.self(),
+               Keyword.put(opts, :group_id, "grp_x")
+             )
+
+    assert {:ok, ^call, resumed} = SalixVoice.resume(token, SystemsRuntime.Proc.self(), opts)
+    assert resumed.resumed == true
+    assert resumed.call_id == info.call_id
+
+    # The same model session goes on: no new model, no new greeting.
+    emit(model, call, {:audio, <<4, 5, 6>>})
+    settle_receive({:voice_call, :audio, <<4, 5, 6>>})
+    refute_received {:fake_model, _, {:started, _}}
+    refute_received {:fake_model, ^model, {:append, :commentary, nil, _}}
+
+    # A second resume replaces the attached socket, which is told so.
+    other = SystemsRuntime.Proc.spawn(fn -> SystemsClock.sleep(:infinity) end)
+    assert {:ok, ^call, _} = SalixVoice.resume(token, other, opts)
+    settle_receive({:voice_call, :replaced})
+  end
+
+  test "a call waiting for a resume does not hold its Group: a new call ends it" do
+    {call, info, _model} = live_call()
+    opts = [group_id: info.group_id, key_id: "key_1", audio_format: :pcmu_8k]
+    assert SalixVoice.group_busy?(info.group_id)
+
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, SystemsRuntime.Proc.self()})
+    _ = :sys.get_state(call, :infinity)
+    refute SalixVoice.group_busy?(info.group_id)
+
+    # The caller dials again without the token: the new call is admitted and
+    # the waiting one ends.
+    assert {:ok, %{call_id: new_id}} = admit(%{group_id: info.group_id})
+    await_down(call)
+    assert SalixVoice.whereis(new_id)
+    assert SalixVoice.group_busy?(info.group_id)
+
+    settle_receive({:ingress, _, content, %{"event_type" => "voice.call_ended"}, _, _})
+    assert content =~ "reason busy"
+
+    assert {:error, :resume_expired} =
+             SalixVoice.resume(info.resume_token, SystemsRuntime.Proc.self(), opts)
+  end
+
+  test "a waiting call is still revoked with its Group" do
+    {call, info, _model} = live_call()
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, SystemsRuntime.Proc.self()})
+    _ = :sys.get_state(call, :infinity)
+
+    SalixVoice.revoke_group(info.group_id)
+    await_down(call)
+  end
+
+  test "speech for the caller waits while the socket is away, and a resume replays requests" do
+    {call, info, model} = live_call()
+    opts = [group_id: info.group_id, key_id: "key_1", audio_format: :pcmu_8k]
+    emit(model, call, {:delegation, "dlg_1", 500})
+    settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_1", status: "started"}})
+    emit(model, call, {:delegation, "dlg_2", 900})
+    settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_2", status: "started"}})
+
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, SystemsRuntime.Proc.self()})
+    _ = :sys.get_state(call, :infinity)
+
+    assert {:ok, _} =
+             provider(call, :say, info, %{"text" => "It is sunny.", "delegation_id" => "dlg_1"})
+
+    # Nobody would hear it: the model gets it only after the resume.
+    settle_refute_receive({:fake_model, ^model, {:append, :commentary, "dlg_1", _}}, 50)
+    refute_received {:voice_call, :delegation, _}
+
+    assert {:ok, ^call, _} =
+             SalixVoice.resume(info.resume_token, SystemsRuntime.Proc.self(), opts)
+
+    settle_receive({:fake_model, ^model, {:append, :commentary, "dlg_1", "It is sunny."}})
+
+    # The answer given while away and the open request reach the new socket.
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "dlg_1", status: "done", summary: "It is sunny."}}
+    )
+
+    settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_2", status: "started"}})
+  end
+
+  test "a resume that replaces a socket still attached replays requests finished meanwhile" do
+    {call, info, model} = live_call()
+    opts = [group_id: info.group_id, key_id: "key_1", audio_format: :pcmu_8k]
+    emit(model, call, {:delegation, "dlg_1", 500})
+    settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_1", status: "started"}})
+
+    # The network changed: the old socket is half-open, and the answer sent to
+    # it never reaches the client, which resumes from a new socket.
+    assert {:ok, _} =
+             provider(call, :say, info, %{"text" => "It is sunny.", "delegation_id" => "dlg_1"})
+
+    settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_1", status: "done"}})
+
+    parent = SystemsRuntime.Proc.self()
+
+    new_socket =
+      SystemsRuntime.Proc.spawn(fn ->
+        Stream.repeatedly(fn ->
+          receive(do: (message -> SystemsRuntime.Proc.send(parent, {:new_socket, message})))
+        end)
+        |> Stream.run()
+      end)
+
+    on_exit(fn -> SystemsRuntime.Proc.exit(new_socket, :kill) end)
+    # The client resumes about a second later.
+    SystemsClock.sleep(20)
+    assert {:ok, ^call, _} = SalixVoice.resume(info.resume_token, new_socket, opts)
+
+    settle_receive(
+      {:new_socket,
+       {:voice_call, :delegation,
+        %{delegation_id: "dlg_1", status: "done", summary: "It is sunny."}}}
+    )
+  end
+
+  test "requests handed to one Worker Task stay open until the Task reports, then all are done" do
+    handler = attach_telemetry()
+    {call, info, model} = live_call()
+    emit(model, call, {:delegation, "dlg_1", 500})
+    settle_receive({:voice_call, :state, :thinking})
+
+    # A note naming the Task, then the say that confirms the Task started.
+    assert {:ok, _} =
+             provider(call, :note, info, %{
+               "text" => "Starting a Task.",
+               "delegation_id" => "dlg_1",
+               "delegation_implicit" => true,
+               "task_id" => "tsk_1"
+             })
+
+    settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_1", status: "progress"}})
+
+    assert {:ok, %{"delegation_id" => "dlg_1"}} =
+             provider(call, :say, info, %{
+               "text" => "I started a Task to fix the build.",
+               "delegation_id" => "dlg_1",
+               "delegation_implicit" => true,
+               "task_id" => "tsk_1",
+               "task_title" => "Fix the build"
+             })
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{
+         delegation_id: "dlg_1",
+         status: "progress",
+         summary: "I started a Task" <> _,
+         task_id: "tsk_1",
+         task_title: "Fix the build"
+       }}
+    )
+
+    settle_receive({:telemetry, [:salix, :voice, :delegation, :stop], _, %{outcome: "task"}})
+    # The caller can go on: the call listens again.
+    settle_receive({:voice_call, :state, :listening})
+
+    # A follow-up request, given to the same Task in the Router's turn for it.
+    emit(model, call, {:delegation, "dlg_2", 900})
+    settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_2", status: "started"}})
+
+    assert {:ok, %{"delegation_id" => "dlg_2"}} =
+             provider(call, :say, info, %{
+               "text" => "I added that to the Task.",
+               "delegation_id" => "dlg_2",
+               "delegation_implicit" => true,
+               "task_id" => "tsk_1"
+             })
+
+    settle_receive(
+      {:voice_call, :delegation, %{delegation_id: "dlg_2", status: "progress", task_id: "tsk_1"}}
+    )
+
+    refute_received {:voice_call, :delegation, %{status: "done"}}
+
+    # Another request stays open while the Task reports from a turn of its own.
+    emit(model, call, {:delegation, "dlg_3", 1_300})
+    settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_3", status: "started"}})
+
+    assert {:ok, %{"delegation_id" => "dlg_1"}} =
+             provider(call, :say, info, %{"text" => "The build is fixed.", "task_id" => "tsk_1"})
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "dlg_1", status: "done", summary: "The build is fixed."}}
+    )
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "dlg_2", status: "done", summary: "The build is fixed."}}
+    )
+
+    # A report of an unknown Task outside a request is plain speech.
+    assert {:ok, %{"delegation_id" => nil}} =
+             provider(call, :say, info, %{"text" => "Also done.", "task_id" => "tsk_9"})
+
+    refute_received {:voice_call, :delegation, %{delegation_id: "dlg_3", status: "done"}}
+
+    # At the end only dlg_3 is unanswered.
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :normal})
+    await_end(call, :caller_hangup)
+    settle_receive({:ingress, _, content, %{"event_type" => "voice.call_ended"}, _, _})
+    assert content =~ "One caller request was still unanswered."
+    :telemetry.detach(handler)
+  end
+
+  test "a hangup from a replaced socket does not end the resumed call" do
+    {call, info, _model} = live_call()
+    opts = [group_id: info.group_id, key_id: "key_1", audio_format: :pcmu_8k]
+    new_socket = SystemsRuntime.Proc.spawn(fn -> SystemsClock.sleep(:infinity) end)
+    on_exit(fn -> SystemsRuntime.Proc.exit(new_socket, :kill) end)
+    assert {:ok, ^call, _} = SalixVoice.resume(info.resume_token, new_socket, opts)
+
+    old_socket = SystemsRuntime.Proc.self()
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :slow_reader, old_socket})
+    _ = :sys.get_state(call, :infinity)
+    assert SystemsRuntime.Proc.alive?(call)
+
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :caller_hangup, new_socket})
+    await_down(call)
+    settle_receive({:ingress, _, content, %{"event_type" => "voice.call_ended"}, _, _})
+    assert content =~ "reason caller_hangup"
+  end
+
+  test "client underruns count once: the metric gets what is new in each running count" do
+    handler = "voice-client-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    parent = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.Telemetry.attach(
+      handler,
+      [:salix, :voice, :client, :underruns],
+      fn _event, %{value: value}, _meta, _ ->
+        SystemsRuntime.Proc.send(parent, {:underruns, value})
+      end,
+      nil
+    )
+
+    {call, _info, _model} = live_call()
+
+    # Running counts 3, 3, 5, then 1 from a client that restarted its count.
+    for count <- [3, 3, 5, 1] do
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :metrics, %{underruns: count, rtt_ms: 40}, :websocket}
+      )
+
+      _ = :sys.get_state(call, :infinity)
+    end
+
+    settle_receive({:underruns, 3})
+    settle_receive({:underruns, 0})
+    settle_receive({:underruns, 2})
+    settle_receive({:underruns, 1})
+    :telemetry.detach(handler)
+  end
+
+  test "a lost WebSocket not resumed in time ends the call as a carrier error" do
+    put_timer(:reconnect_grace_ms, 200)
+    {call, info, _model} = live_call()
+
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, SystemsRuntime.Proc.self()})
+    await_down(call)
+
+    settle_receive({:ingress, _, content, %{"event_type" => "voice.call_ended"}, _, _})
+    assert content =~ "reason carrier_error"
+
+    assert {:error, :resume_expired} =
+             SalixVoice.resume(info.resume_token, SystemsRuntime.Proc.self(),
+               group_id: info.group_id,
+               key_id: "key_1",
+               audio_format: :pcmu_8k
+             )
+  end
+
+  test "a wait apology due while the socket is away is not spoken after the resume" do
+    put_timer(:progress_apology_ms, 100)
+    {call, info, model} = live_call()
+    opts = [group_id: info.group_id, key_id: "key_1", audio_format: :pcmu_8k]
+    emit(model, call, {:delegation, "dlg_1", 500})
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, SystemsRuntime.Proc.self()})
+    SystemsClock.sleep(200)
+    _ = :sys.get_state(call, :infinity)
+
+    assert {:ok, ^call, _} =
+             SalixVoice.resume(info.resume_token, SystemsRuntime.Proc.self(), opts)
+
+    settle_refute_receive({:fake_model, ^model, {:append, :commentary, "dlg_1", _}}, 100)
+
+    # The answer still reaches the caller.
+    assert {:ok, _} =
+             provider(call, :say, info, %{"text" => "It is sunny.", "delegation_id" => "dlg_1"})
+
+    settle_receive({:fake_model, ^model, {:append, :commentary, "dlg_1", "It is sunny."}})
+  end
+
+  test "a call not resumed in time tells the Router which answers the caller did not hear" do
+    put_timer(:reconnect_grace_ms, 300)
+    {call, info, model} = live_call()
+    emit(model, call, {:delegation, "dlg_1", 500})
+    emit(model, call, {:delegation, "dlg_2", 900})
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, SystemsRuntime.Proc.self()})
+
+    assert {:ok, _} =
+             provider(call, :say, info, %{"text" => "It is sunny.", "delegation_id" => "dlg_1"})
+
+    await_down(call)
+    settle_receive({:ingress, _, content, %{"event_type" => "voice.call_ended"}, _, _})
+    assert content =~ "One caller request was still unanswered."
+    assert content =~ "The caller did not hear the answer to one request."
+  end
+
+  test "a hang-up ends the call at once, without a resume window" do
+    {call, info, _model} = live_call()
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :caller_hangup})
+    await_end(call, :caller_hangup)
+
+    assert {:error, :resume_expired} =
+             SalixVoice.resume(info.resume_token, SystemsRuntime.Proc.self(),
+               group_id: info.group_id,
+               key_id: "key_1",
+               audio_format: :pcmu_8k
+             )
   end
 
   test "voice.hang_up speaks the farewell, ends the call and bills it" do
@@ -979,10 +1480,11 @@ defmodule SalixVoice.CallActorTest do
     assert {:error, :invalid_token} = SalixVoice.attach("forged.token", other)
   end
 
-  test "a call whose carrier never attaches ends; a lost socket ends the call" do
+  test "a call whose carrier never attaches ends; a lost socket ends the call after its resume window" do
     SystemsRuntime.put_env(:salix_voice, :timers,
       attach_websocket_ms: 100,
-      model_close_wait_ms: 100
+      model_close_wait_ms: 100,
+      reconnect_grace_ms: 100
     )
 
     {:ok, %{call_id: call_id}} = admit()
@@ -1115,7 +1617,7 @@ defmodule SalixVoice.CallActorTest do
     settle_receive({:fake_model, ^model, {:append, :instructions, nil, _notice}})
     SystemsRuntime.Proc.send(call, :voice_drain_now)
     settle_receive({:fake_model, ^model, :close})
-    Fake.emit(model, {:closed, "normal", %{"seconds" => 12}})
+    settle()
 
     # First metering attempt fails -> actor must stay alive in :metering_pending and NOT emit :voice_drained
     state = :sys.get_state(call, :infinity)
@@ -1219,7 +1721,7 @@ defmodule SalixVoice.CallActorTest do
 
     SystemsRuntime.Proc.send(call, :voice_drain_now)
     settle_receive({:fake_model, ^model, :close})
-    Fake.emit(model, {:closed, "normal", %{"seconds" => 15}})
+    settle()
 
     # Verify actor entered :metering_pending and spooled to shared S3 storage, then terminate it
     assert :sys.get_state(call, :infinity).phase == :metering_pending
@@ -1442,6 +1944,22 @@ defmodule SalixVoice.CallActorTest do
       [[:salix, :voice, :call, :stop], [:salix, :voice, :delegation, :stop]],
       fn event, measurements, meta, _ ->
         SystemsRuntime.Proc.send(parent, {:telemetry, event, measurements, meta})
+      end,
+      nil
+    )
+
+    handler
+  end
+
+  defp attach_profile_telemetry do
+    handler = "voice-profile-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    parent = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.Telemetry.attach(
+      handler,
+      [:salix, :voice, :profile, :stop],
+      fn _event, _measurements, meta, _ ->
+        SystemsRuntime.Proc.send(parent, {:profile_telemetry, meta.outcome})
       end,
       nil
     )

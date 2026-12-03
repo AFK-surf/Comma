@@ -176,12 +176,18 @@ defmodule Salix.Bindings.AgentConversations do
     "billing_unavailable" => "Check the decision billing account before retrying."
   }
 
-  defp selection_error({:billing_unavailable, reason})
-       when reason in ["insufficient_credits", "account_inactive", "missing_account"] do
-    {:error,
-     {:task_model_selection_failed,
-      "billing_unavailable (#{reason}): #{@selection_recovery["billing_unavailable"]} The Task was not created. No default model was substituted."}}
-  end
+  @billing_reasons ["insufficient_credits", "account_inactive", "missing_account"]
+  @exhaustion_scopes ["team_pool_exhausted", "team_member_cap", "org_spend_cap_exceeded"]
+
+  defp selection_error({:billing_unavailable, reason}) when reason in @billing_reasons,
+    do: billing_selection_error(reason)
+
+  defp selection_error({:billing_unavailable, reason, scope})
+       when reason in @billing_reasons and scope in @exhaustion_scopes,
+       do: billing_selection_error("#{reason}, #{scope}")
+
+  defp selection_error({:billing_unavailable, reason, _scope}) when reason in @billing_reasons,
+    do: billing_selection_error(reason)
 
   defp selection_error(reason) do
     code = if is_atom(reason), do: Atom.to_string(reason), else: reason
@@ -206,23 +212,38 @@ defmodule Salix.Bindings.AgentConversations do
       "#{code}: #{recovery} The Task was not created. No default model was substituted."}}
   end
 
-  @doc "Structured classification of a `selection_error/1` message for HTTP endpoints."
+  defp billing_selection_error(detail) do
+    {:error,
+     {:task_model_selection_failed,
+      "billing_unavailable (#{detail}): #{@selection_recovery["billing_unavailable"]} The Task was not created. No default model was substituted."}}
+  end
+
+  @doc """
+  Structured classification of a `selection_error/1` message for HTTP
+  endpoints. A billing refusal carries its exhaustion scope when the decision
+  named one.
+  """
   @spec classify_selection_error(term()) ::
           {:billing_unavailable, String.t()}
+          | {:billing_unavailable, String.t(), String.t()}
           | :rate_limited
           | {:bad_request, String.t()}
           | :unavailable
   def classify_selection_error(message) when is_binary(message) do
+    billing_prefix =
+      ~r/\Abilling_unavailable \((insufficient_credits|account_inactive|missing_account)(?:, (team_pool_exhausted|team_member_cap|org_spend_cap_exceeded))?\):/
+
+    case Regex.run(billing_prefix, message, capture: :all_but_first) do
+      [reason, scope] when scope != "" -> {:billing_unavailable, reason, scope}
+      [reason | _] -> {:billing_unavailable, reason}
+      nil -> classify_other_selection_error(message)
+    end
+  end
+
+  def classify_selection_error(_message), do: :unavailable
+
+  defp classify_other_selection_error(message) do
     cond do
-      String.starts_with?(message, "billing_unavailable (insufficient_credits):") ->
-        {:billing_unavailable, "insufficient_credits"}
-
-      String.starts_with?(message, "billing_unavailable (account_inactive):") ->
-        {:billing_unavailable, "account_inactive"}
-
-      String.starts_with?(message, "billing_unavailable (missing_account):") ->
-        {:billing_unavailable, "missing_account"}
-
       String.starts_with?(message, "billing_unavailable:") ->
         {:billing_unavailable, "billing_unavailable"}
 
@@ -239,8 +260,6 @@ defmodule Salix.Bindings.AgentConversations do
         :unavailable
     end
   end
-
-  def classify_selection_error(_message), do: :unavailable
 
   @impl SalixIM.Ports.TaskCreate
   def task_worker(scope),
@@ -337,7 +356,11 @@ defmodule Salix.Bindings.AgentConversations do
         :ok
 
       true ->
-        {:error, not_on_station(Map.take(models, ~w(claude codex)), stillfail?)}
+        {:error,
+         not_on_station(
+           Map.take(models, ~w(claude codex agy grok devin hermes kiro dsh pi cursor copilot)),
+           stillfail?
+         )}
     end
   end
 
@@ -590,11 +613,11 @@ defmodule Salix.Bindings.AgentConversations do
 
   defp choice_field(_map, _key), do: nil
 
-  @doc "A sandbox of the Task's own, as automatic placement chooses it (`SalixWeb.TaskStations`)."
+  @doc "A sandbox for the Task, as automatic placement chooses it (`SalixWeb.TaskStations`)."
   def sandbox_place(scope), do: resolve_runs_on(scope, %{"kind" => "sandbox"})
 
   # Where the Group's Cloud VM is retired (`SalixAgent.Sandboxes.cloud_vm_retired?/1`),
-  # a sandbox of the Task's own takes it. Elsewhere the Group's Cloud VM
+  # a sandbox takes it. Elsewhere the Group's Cloud VM
   # decides; a binding only makes the Cloud VM the Worker's default Task
   # location.
   defp resolve_runs_on(scope, %{"kind" => "cloud_vm"} = request) when map_size(request) == 1 do
@@ -627,7 +650,7 @@ defmodule Salix.Bindings.AgentConversations do
     end
   end
 
-  # A sandbox Task: a new sandbox of its own (`SalixWeb.CodingSandboxes`).
+  # A sandbox Task may reuse the requester's member sandbox (`SalixWeb.CodingSandboxes`).
   # Without a repository it needs only sandboxes set up and the Group under
   # its limit of them.
   defp resolve_runs_on(scope, %{"kind" => "sandbox"} = request) when map_size(request) == 1 do
@@ -637,7 +660,7 @@ defmodule Salix.Bindings.AgentConversations do
          do: {:ok, %{"kind" => "sandbox"}}
   end
 
-  # A coding Task: a new sandbox of its own (`SalixWeb.CodingSandboxes`) with
+  # A coding Task: a sandbox (`SalixWeb.CodingSandboxes`) with
   # GitHub repository `repo` checked out. The repository must be one the
   # Group's connected GitHub account reads, and the Group under its limit of
   # sandboxes. Answers the repository with its base ref.
@@ -649,15 +672,15 @@ defmodule Salix.Bindings.AgentConversations do
        when map_size(request) == 2 do
     with true <- SalixWeb.L4ES.enabled?() || {:error, :sandbox_unavailable},
          {:ok, repo} <- repo(repo),
-         :ok <- sandbox_room(scope),
-         :ok <- sandbox_billing(scope),
          {:ok, %{token: token}} <-
            SalixWeb.CodingSandboxes.github().token(
              scope.tenant_id,
              SalixWeb.CodingSandboxes.github_group_id(scope.group_id)
            ),
          {:ok, found} <- github_repo(token, repo),
-         {:ok, repo} <- carried_pull_request(token, repo) do
+         {:ok, repo} <- carried_pull_request(token, repo),
+         :ok <- sandbox_room(scope, repo),
+         :ok <- sandbox_billing(scope) do
       {:ok,
        %{
          "kind" => "sandbox",
@@ -776,17 +799,17 @@ defmodule Salix.Bindings.AgentConversations do
 
   # A create made again under a reservation (`SalixIM.TaskPlacement`) does
   # not count the sandbox its own Task holds already.
-  defp sandbox_room(scope) do
+  defp sandbox_room(scope, repo \\ nil) do
     max = SalixWeb.L4ES.max_sandboxes(scope.tenant_id)
     live = SalixStore.CodingSandboxes.live_count(scope.tenant_id, scope.group_id)
-    own = if own_live_sandbox?(scope), do: 1, else: 0
+    own = if own_live_sandbox?(scope, repo), do: 1, else: 0
 
     if live - own < max,
       do: :ok,
       else: {:error, {:sandbox_limit, max}}
   end
 
-  defp own_live_sandbox?(%{reserved_conversation_id: conversation} = scope)
+  defp own_live_sandbox?(%{reserved_conversation_id: conversation} = scope, repo)
        when is_binary(conversation) do
     case SalixStore.CodingSandboxes.get_by_conversation(scope.tenant_id, conversation) do
       {:ok, %{spec: %{"group_id" => group, "state" => state}}}
@@ -794,11 +817,21 @@ defmodule Salix.Bindings.AgentConversations do
         true
 
       _none ->
-        false
+        scope |> Map.delete(:reserved_conversation_id) |> own_live_sandbox?(repo)
     end
   end
 
-  defp own_live_sandbox?(_scope), do: false
+  defp own_live_sandbox?(scope, repo) do
+    with {:ok, group} <- SalixIM.GroupDirectory.get_group(scope.group_id, scope.tenant_id),
+         member when is_binary(member) <-
+           SalixStore.CodingSandboxes.member(group, scope[:requester_user_id], scope[:account_id]),
+         {:ok, workload} <-
+           SalixStore.CodingSandboxes.get_member(scope.tenant_id, scope.group_id, member) do
+      SalixStore.CodingSandboxes.live_member_can_attach?(workload, repo)
+    else
+      _ -> false
+    end
+  end
 
   # The Workspace pays for the sandbox's time: a start the fee control
   # refuses (no credits) makes no Task, and so does one it could not decide
@@ -1033,7 +1066,10 @@ defmodule Salix.Bindings.AgentConversations do
     # the Group, its host's Router included, consults it.
     if agent["group_id"] == group_id and agent["role"] == "worker" and
          SalixAgent.Control.visible?(agent) and
-         not SalixAgent.CollaborationPolicy.collaboration_purpose?(agent["purpose"]) do
+         not SalixAgent.CollaborationPolicy.collaboration_purpose?(agent["purpose"]) and
+         not SalixAgent.PrivacyCftPolicy.privacy_purpose?(agent["purpose"]) and
+         not SalixAgent.CrossSwarmAskPolicy.ask_worker_purpose?(agent["purpose"]) and
+         not SalixAgent.CxoDreamingPolicy.dreaming_worker_purpose?(agent["purpose"]) do
       :ok
     else
       {:error, :target_unavailable}

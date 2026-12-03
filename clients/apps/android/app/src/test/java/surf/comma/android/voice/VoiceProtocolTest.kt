@@ -66,4 +66,27 @@ class VoiceProtocolTest {
         listOf(0, 2, 960, 16_384).forEach { assertTrue(VoiceProtocol.validAudio(it)) }
         listOf(-1, 1, 959, 16_385, 16_386).forEach { assertFalse(VoiceProtocol.validAudio(it)) }
     }
+
+    @Test fun decodesTheResumeFieldsOfSessionStarted() {
+        val started = VoiceProtocol.decode("""{"type":"session.started","call_id":"c","audio_format":"pcm16_24k","max_duration_s":60,"resume_token":"tok","resumed":true}""") as VoiceMessage.Started
+        assertEquals("tok", started.resumeToken)
+        assertTrue(started.resumed)
+        assertFalse("the token never reaches logs", started.toString().contains("tok"))
+        val older = VoiceProtocol.decode("""{"type":"session.started","call_id":"c","audio_format":"pcm16_24k","max_duration_s":60,"resume_token":""}""") as VoiceMessage.Started
+        assertNull(older.resumeToken)
+        assertFalse(older.resumed)
+    }
+
+    @Test fun encodesResumeAndMetricsWithoutContent() {
+        val resume = JSONObject(VoiceProtocol.resume("tok", "1.2.3"))
+        assertEquals("session.resume", resume.getString("type"))
+        assertEquals("tok", resume.getString("resume_token"))
+        assertEquals("comma-android/1.2.3", resume.getString("client"))
+        val metrics = JSONObject(VoiceProtocol.metrics(3, 120, null))
+        assertEquals(setOf("type", "underruns", "buffer_ms"), metrics.keys().asSequence().toSet())
+        assertEquals(120, metrics.getInt("buffer_ms"))
+        assertTrue(VoiceProtocol.fatalClose(4404))
+        assertFalse(VoiceProtocol.fatalClose(1006))
+        assertFalse(VoiceProtocol.fatalClose(null))
+    }
 }

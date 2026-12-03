@@ -41,6 +41,7 @@ defmodule SalixMeet.RuntimeDriver.Connector do
       "workload_id" => state["workload_id"],
       "attempt" => state["attempt"],
       "artifact_root" => state["artifact_root"],
+      "max_duration_seconds" => state["max_duration_seconds"],
       "join_requested_at" => doc["join_requested_at"]
     }
   end

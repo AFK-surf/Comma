@@ -1973,6 +1973,21 @@ defmodule SalixIM.Triage.RunFence do
   defp stored_decision_mode(_namespace, _fence), do: :current
 
   defp validate_evaluation_binding(
+         %{"schema" => "comma.triage-intake-gate.v1"},
+         input,
+         decision,
+         observation
+       ) do
+    with false <- Map.has_key?(observation, "read_tool_result"),
+         true <- SalixIM.Triage.WorkerSelection.intake?(input["snapshot"]),
+         true <- SalixIM.Triage.WorkerSelection.pregate_silence_decision?(decision) do
+      :ok
+    else
+      _ -> {:error, :identity_diagnostic_invalid_fence}
+    end
+  end
+
+  defp validate_evaluation_binding(
          %{"schema" => "comma.triage-worker-assignment.v1"},
          input,
          decision,
@@ -2538,6 +2553,16 @@ defmodule SalixIM.Triage.RunFence do
   observation seam is invisible here.
   """
   @spec valid_model_proof?(term()) :: boolean()
+  def valid_model_proof?(%{"schema" => "comma.triage-intake-gate.v1"} = proof) do
+    keys = ~w(schema provider model canonical_snapshot_sha256 source_refs_sha256 request_count)
+
+    (exact_map_keys?(proof, keys) or
+       exact_map_keys?(proof, keys ++ ~w(review_artifact review_artifact_sha256))) and
+      nonempty?(proof["provider"]) and nonempty?(proof["model"]) and
+      proof["request_count"] == 1 and valid_sha256?(proof["canonical_snapshot_sha256"]) and
+      valid_sha256?(proof["source_refs_sha256"]) and valid_identity_review_proof?(proof)
+  end
+
   def valid_model_proof?(%{"schema" => "comma.triage-worker-assignment.v1"} = proof) do
     keys = ~w(schema canonical_snapshot_sha256 source_refs_sha256 request_count)
 

@@ -55,7 +55,26 @@ defmodule BridgeForTeams.Ports.CommaTeamWorkspace do
 
   @callback apply_org_projection(org_projection_params()) :: {:ok, map()} | {:error, term()}
 
-  @optional_callbacks apply_org_projection: 1
+  @callback personal_dashboard_origins(String.t(), String.t(), [{String.t(), String.t()}]) ::
+              {:ok, %{String.t() => String.t()}} | {:error, term()}
+
+  @typedoc """
+  The Salix Groups of the named Team Workspaces that CXO global read may
+  target (`BridgeForTeams.CxoGlobalRead`): `"active"` maps each `kind: "team"`
+  Workspace of the org, in the org's tenant, that is `active` now to its Group;
+  `"provisioning"` lists those still being made. Any other id is left out.
+  """
+  @type cxo_read_groups :: %{String.t() => %{String.t() => String.t()} | [String.t()]}
+
+  @callback cxo_read_workspace_groups(
+              org_id :: String.t(),
+              org_salix_tenant_id :: String.t(),
+              workspace_ids :: [String.t()]
+            ) :: {:ok, cxo_read_groups()} | {:error, term()}
+
+  @optional_callbacks apply_org_projection: 1,
+                      personal_dashboard_origins: 3,
+                      cxo_read_workspace_groups: 3
 
   @doc "Returns the configured adapter module."
   @spec impl() :: module()

@@ -1,0 +1,386 @@
+defmodule SalixIM.LarkSuiteInboundGate do
+  @moduledoc """
+  The one admission seam of every verified Feishu and Lark callback.
+
+  `SalixIM.ProviderHTTP` (Feishu request URL and long connection) and
+  `SalixIM.LarkInbound` (Lark request URL and long connection, and so
+  `SalixIM.LarkSocket.CatchUp`) ask `admit/3` after an event is verified and
+  before anything else reads it: before the message mirror
+  (`SalixIM.FeishuMessageMirror`, `SalixIM.LarkMessageRecord`), group triage,
+  Router delivery, card answers, the bot menu, meeting invitations and the
+  welcome on joining a chat (`SalixIM.LarkChatJoin`). The mirror backfill
+  (`SalixIM.Provider.LarkSuite.BackfillRunner` and each provider's
+  `Backfill.run_pass/2`) asks `admit_connect/1` before it reads history.
+
+  The answer is decided from the connect, the event's category and its actor.
+  The rule, by the Group's `project_kind` (`Salix.Control.Groups`, projected
+  once from the CFT Project's immutable `kind`) and its `inbound_whitelist`:
+
+    * `"privacy"` answers `{:privacy, category}` for a message, the bot added
+      to a chat, and the bot leaving one (removed, or the chat disbanded): the caller hands the
+      event to `SalixIM.PrivacyCftRouter` and to nothing else: no mirror, no
+      message record, no triage, no Router. It admits nothing else.
+    * A Group without the inbound whitelist (no `project_kind` or
+      `"standard"`, and `inbound_whitelist.restricted` not `true`) admits
+      every event as before.
+    * A `"cxo"` Group, whatever its record holds, and a Group whose
+      `inbound_whitelist.restricted` is `true`, admit an event that names no
+      actor (a recall, the bot leaving a chat, a meeting that ended). An
+      event of a person (a message, a card press, a bot menu tap, a meeting
+      invitation, the bot added to a chat) is admitted when the person's
+      `provider_user|<connect_id>|<open_id>` key is in
+      `inbound_whitelist.members`, or, for a Group that is not `"cxo"`, in
+      `lead_principals` (the Swarm's explicit leads, so they cannot lock
+      themselves out). Any envelope that carries a message counts as a
+      message, whatever its event type, and a message without a person's
+      open_id counts as one of somebody outside the list. Anyone else's
+      message outside a private chat is
+      `{:observe_only, :not_in_inbound_whitelist}`: the caller keeps it in
+      the message mirror only; it goes to no group triage and never reaches
+      the Router. The bot added to a chat by anyone else is `observe_only`
+      too: its presence there is recorded, with no welcome. Anyone else's
+      private message, card press, menu tap or meeting invitation is
+      `{:deny, :not_in_inbound_whitelist}`: nothing of it is kept.
+
+  Under the CFT organization's strict Swarm governance (a `"standard"` Group
+  with `strict_governance: true`, `SalixIM.SwarmGovernance`), before the
+  whitelist: the bot added to a chat is admitted whoever added it, so that
+  `SalixIM.LarkChatJoin` decides it (a lead's gets the welcome; anyone else's
+  blocks the chat and tells the leads), and every other event of a chat a
+  non-lead brought the bot into (a message of any chat type, a card press)
+  is `{:deny, :chat_not_authorized}`, whoever acts: nothing of it is mirrored,
+  triaged or delivered. The bot leaving the chat or the chat disbanded pass.
+
+  A URL verification challenge is answered by each provider before it asks:
+  it carries no content, so the app can still be set up.
+
+  A denied event is answered like any ignored one (HTTP 200, or an answered
+  event on the long connection), so the platform does not send it again.
+  """
+
+  alias SalixIM.GroupDirectory
+
+  @restricted_kinds ~w(privacy cxo)
+  @known_kinds ["standard" | @restricted_kinds]
+
+  # Categories whose event is a person's act: the inbound whitelist decides
+  # them. A meeting invitation is one too (`actor_required?/1`).
+  @actor_categories [:message, :card_action, :bot_menu, :chat_join]
+
+  @typedoc "What one verified callback is about."
+  @type category ::
+          :message
+          | :card_action
+          | :bot_menu
+          | :meeting
+          | :chat_join
+          | :chat_presence
+          | :other
+
+  @typedoc "The event the rule decides on."
+  @type event :: %{
+          provider: String.t(),
+          category: category(),
+          event_type: String.t(),
+          actor_open_id: String.t(),
+          chat_type: String.t(),
+          chat_id: String.t(),
+          message?: boolean()
+        }
+
+  @type decision ::
+          :allow
+          | {:privacy, category()}
+          | {:observe_only, :not_in_inbound_whitelist}
+          | {:deny, atom()}
+          | {:error, term()}
+
+  @doc """
+  Decides one verified callback of `connect` (`provider` is `"feishu"` or
+  `"lark"`). `{:error, reason}` means the Group could not be read; the caller
+  fails the callback so the platform sends it again. `{:observe_only, _}` is
+  only ever the answer for a message outside a private chat or a chat join.
+  """
+  @spec admit(String.t(), map(), map()) :: decision()
+  def admit(provider, connect, envelope)
+      when provider in ["feishu", "lark"] and is_map(connect) and is_map(envelope) do
+    decide(connect, event(provider, envelope))
+  end
+
+  @doc """
+  Decides whether the history of `connect` may be read and kept: the mirror
+  backfill asks it before it reads a connect's history. A `"privacy"` or
+  `"cxo"` Group's is refused, and so is an unknown kind's. A `"standard"`
+  Group's is read whatever its inbound whitelist says, as a group message of
+  anyone is kept in the mirror (`{:observe_only, _}`).
+  """
+  @spec admit_connect(map()) :: decision()
+  def admit_connect(connect) when is_map(connect) do
+    case group(connect) do
+      {:ok, group} ->
+        case group_kind(group) do
+          "standard" -> :allow
+          kind when kind in @restricted_kinds -> {:deny, :restricted_project}
+          _unknown -> {:deny, :unknown_project_kind}
+        end
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  @doc "The category, type and actor of a verified callback."
+  @spec event(String.t(), map()) :: event()
+  def event(provider, envelope) when is_map(envelope) do
+    event_type = text(at(envelope, ["header", "event_type"]))
+
+    message? = is_map(at(envelope, ["event", "message"]))
+
+    %{
+      provider: provider,
+      category: category(event_type),
+      event_type: event_type,
+      actor_open_id: actor_open_id(envelope, event_type, message?),
+      chat_type: text(at(envelope, ["event", "message", "chat_type"])),
+      chat_id: chat_id(envelope),
+      message?: message?
+    }
+  end
+
+  defp decide(connect, event) do
+    case group(connect) do
+      {:ok, group} -> decide_group(connect, group, event)
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp decide_group(connect, group, event) do
+    case group_kind(group) do
+      "privacy" ->
+        if event.category in [:message, :chat_presence, :chat_join],
+          do: {:privacy, event.category},
+          else: {:deny, :restricted_project}
+
+      kind when kind in @known_kinds ->
+        case decide_governance(connect, group, kind, event) do
+          :pass -> decide_whitelist(connect, group, kind, event)
+          decision -> decision
+        end
+
+      _unknown ->
+        {:deny, :unknown_project_kind}
+    end
+  end
+
+  defp decide_governance(connect, group, "standard", event) do
+    cond do
+      not SalixAgent.SwarmGovernance.strict?(group) ->
+        :pass
+
+      event.category == :chat_join ->
+        :allow
+
+      event.category == :chat_presence ->
+        :pass
+
+      # A private chat is never one the bot was brought into.
+      event.chat_type == "p2p" ->
+        :pass
+
+      true ->
+        case SalixIM.SwarmGovernance.blocked?(connect, event.chat_id) do
+          true -> {:deny, :chat_not_authorized}
+          false -> :pass
+          {:error, _reason} = error -> error
+        end
+    end
+  end
+
+  defp decide_governance(_connect, _group, _kind, _event), do: :pass
+
+  # The chat an event happens in: a message's, a card's, or the chat event's
+  # own. `""` for none (a bot menu tap, a meeting).
+  defp chat_id(envelope) do
+    [
+      ["event", "message", "chat_id"],
+      ["event", "context", "open_chat_id"],
+      ["event", "chat_id"]
+    ]
+    |> Enum.map(&text(at(envelope, &1)))
+    |> Enum.find("", &(&1 != ""))
+  end
+
+  defp decide_whitelist(connect, group, kind, event) do
+    cond do
+      not whitelist_restricted?(group) ->
+        :allow
+
+      not actor_required?(event) ->
+        :allow
+
+      listed?(connect, group, kind, event.actor_open_id) ->
+        :allow
+
+      group_message?(event) or event.category == :chat_join ->
+        {:observe_only, :not_in_inbound_whitelist}
+
+      true ->
+        {:deny, :not_in_inbound_whitelist}
+    end
+  end
+
+  @doc """
+  The rest of `{:observe_only, _}` after the caller kept the event in its
+  message mirror: the bot added to a chat by a person outside the list is
+  recorded as the bot's presence there (`SalixIM.ChatPresence.LarkSuite`),
+  with no welcome and nothing for the Router. A group message needs nothing
+  more: it goes to no group triage, which can answer in the chat or hand the
+  batch to the Router; triage reads the mirror for context. Always `:ok`.
+  """
+  @spec observe_only(String.t(), map(), map()) :: :ok
+  def observe_only(provider, connect, envelope)
+      when provider in ["feishu", "lark"] and is_map(connect) and is_map(envelope) do
+    if category(text(at(envelope, ["header", "event_type"]))) == :chat_join,
+      do: SalixIM.ChatPresence.LarkSuite.observe_event(connect, envelope)
+
+    :ok
+  end
+
+  # A group message is any envelope that carries a message outside a private
+  # chat (a topic group included), whatever its event type says: a callback
+  # that the provider routes by shape must not pass as some other event.
+  defp group_message?(%{message?: true, chat_type: chat_type}),
+    do: chat_type not in ["", "p2p"]
+
+  defp group_message?(_event), do: false
+
+  @doc """
+  Whether the Group's inbound whitelist is on: always for a `"cxo"` Group,
+  even when its record lacks the field, and otherwise when
+  `inbound_whitelist.restricted` is `true`.
+  """
+  @spec whitelist_restricted?(map()) :: boolean()
+  def whitelist_restricted?(group) when is_map(group) do
+    group_kind(group) == "cxo" or
+      match?(%{"restricted" => true}, group["inbound_whitelist"])
+  end
+
+  defp actor_required?(%{message?: true}), do: true
+  defp actor_required?(%{category: category}) when category in @actor_categories, do: true
+  defp actor_required?(%{event_type: "vc.bot.meeting_invited_v1"}), do: true
+  defp actor_required?(_event), do: false
+
+  defp listed?(_connect, _group, _kind, ""), do: false
+
+  defp listed?(connect, group, kind, open_id) do
+    case SalixAgent.Principal.encode({:provider_user, text(connect["connect_id"]), open_id}) do
+      {:ok, key} -> key in whitelist_keys(group, kind)
+      :error -> false
+    end
+  end
+
+  # A `"cxo"` Group admits only the Organization owners the server wrote into
+  # `members`; any other Group also admits its leads.
+  defp whitelist_keys(group, "cxo"), do: keys(get_in(group, ["inbound_whitelist", "members"]))
+
+  defp whitelist_keys(group, _kind),
+    do: keys(get_in(group, ["inbound_whitelist", "members"])) ++ keys(group["lead_principals"])
+
+  defp keys(list) when is_list(list), do: Enum.filter(list, &is_binary/1)
+  defp keys(_other), do: []
+
+  @doc """
+  Whether `connect` belongs to a `privacy` Group. A Group that cannot be read
+  counts as one: callers use the answer to keep nothing.
+  """
+  @spec privacy_connect?(map()) :: boolean()
+  def privacy_connect?(connect) when is_map(connect) do
+    case connect_kind(connect) do
+      {:ok, "privacy"} -> true
+      {:ok, _kind} -> false
+      {:error, _reason} -> true
+    end
+  end
+
+  @doc "The `project_kind` of the connect's Group (`nil` for none), or `{:error, reason}`."
+  @spec connect_kind(map()) :: {:ok, String.t() | nil} | {:error, term()}
+  def connect_kind(connect) when is_map(connect) do
+    with {:ok, group} <- group(connect), do: {:ok, group["project_kind"]}
+  end
+
+  defp group_kind(group) do
+    case group["project_kind"] do
+      nil -> "standard"
+      kind -> kind
+    end
+  end
+
+  # The connect's Group. A connect whose Group is gone keeps today's answer:
+  # the later steps refuse it as they always did. A restricted Group cannot
+  # slip through as `:not_found`: deleting a Group retires its connects first
+  # (`Salix.Control.Groups.delete/1`), so no live connect names a Group that
+  # is gone.
+  defp group(connect) do
+    case GroupDirectory.get_group(text(connect["group_id"])) do
+      {:ok, group} -> {:ok, group}
+      {:error, :not_found} -> {:ok, %{}}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc "The Group `project_kind` values other than `\"standard\"`."
+  @spec restricted_kinds() :: [String.t()]
+  def restricted_kinds, do: @restricted_kinds
+
+  @doc "Every `project_kind` value a Group may hold."
+  @spec known_kinds() :: [String.t()]
+  def known_kinds, do: @known_kinds
+
+  defp category(event_type) do
+    cond do
+      event_type == "im.message.receive_v1" -> :message
+      event_type == "card.action.trigger" -> :card_action
+      event_type == SalixIM.LarkBotMenu.event_type() -> :bot_menu
+      String.starts_with?(event_type, "vc.bot.") -> :meeting
+      event_type == SalixIM.LarkChatJoin.event_type() -> :chat_join
+      event_type in SalixIM.ChatPresence.LarkSuite.leave_events() -> :chat_presence
+      true -> :other
+    end
+  end
+
+  # An envelope that carries a message is the sender's act, whatever its type.
+  defp actor_open_id(envelope, event_type, true)
+       when event_type not in ["card.action.trigger", "vc.bot.meeting_invited_v1"],
+       do: text(at(envelope, ["event", "sender", "sender_id", "open_id"]))
+
+  defp actor_open_id(envelope, event_type, _message?), do: actor_open_id(envelope, event_type)
+
+  defp actor_open_id(envelope, "im.message.receive_v1"),
+    do: text(at(envelope, ["event", "sender", "sender_id", "open_id"]))
+
+  defp actor_open_id(envelope, "card.action.trigger"),
+    do: text(at(envelope, ["event", "operator", "open_id"]))
+
+  defp actor_open_id(envelope, "vc.bot.meeting_invited_v1"),
+    do: SalixIM.Provider.Lark.MeetingBot.open_id(at(envelope, ["event", "inviter"]))
+
+  defp actor_open_id(envelope, event_type) do
+    cond do
+      event_type == SalixIM.LarkBotMenu.event_type() ->
+        SalixIM.LarkBotMenu.operator_open_id(envelope)
+
+      event_type == SalixIM.LarkChatJoin.event_type() ->
+        text(at(envelope, ["event", "operator_id", "open_id"]))
+
+      true ->
+        ""
+    end
+  end
+
+  defp at(value, []), do: value
+  defp at(%{} = map, [key | rest]), do: at(Map.get(map, key), rest)
+  defp at(_value, _path), do: nil
+
+  defp text(value) when is_binary(value), do: String.trim(value)
+  defp text(_value), do: ""
+end

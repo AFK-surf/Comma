@@ -1,11 +1,19 @@
 // Finding agent runtimes on this machine: Cloud VM managed installs (a bounded directory page), then the one on the
 // PATH. A discovered path is the runtime's identity; it is never resolved through symlinks here, so an installer that
 // moves its link keeps the same target.
-import { accessSync, constants, lstatSync, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, normalize } from "node:path";
 import { Clock, Duration, Effect } from "effect";
 import { runBounded } from "./child.ts";
 import { platform } from "../platform/index.ts";
+import { agySignedIn } from "../agents/agy.ts";
+import { copilotSdkVersion, copilotSignedIn, findCopilotSdkSync } from "../agents/copilot.ts";
+import { cursorSdkVersion, cursorSignedIn, findCursorSdkSync } from "../agents/cursor.ts";
+import { dshSignedIn } from "../agents/dsh.ts";
+import { hermesSignedIn } from "../agents/hermes.ts";
+import { kiroWhoami } from "../agents/kiro.ts";
+import { piSignedIn } from "../agents/pi.ts";
+import { runtimeCommand, type RuntimeKind } from "../agents/runtime.ts";
 
 export type RuntimeTarget = { provider: string; identityMaterial: string };
 
@@ -85,9 +93,17 @@ export function detectCommands(name: string, env: Env): string[] {
 }
 
 /** Every runtime target on this machine, ordered by key and bounded. */
-export function discoverAgentRuntimeTargets(options: { env: Env }): RuntimeTarget[] {
+export function discoverAgentRuntimeTargets(options: { env: Env; data?: string }): RuntimeTarget[] {
   const env = options.env;
-  const targets: RuntimeTarget[] = (["codex", "claude"] as const).flatMap((provider) => detectCommands(provider, env).map((identityMaterial) => ({ provider, identityMaterial })));
+  const cliProviders: readonly RuntimeKind[] = ["codex", "claude", "agy", "grok", "devin", "hermes", "kiro", "dsh", "pi"];
+  const targets: RuntimeTarget[] = cliProviders.flatMap((provider) =>
+    detectCommands(runtimeCommand(provider), env).map((identityMaterial) => ({ provider, identityMaterial })),
+  );
+  // SDK-backed runtimes: only advertise when the SDK the driver loads is actually installed.
+  const cursorSdk = findCursorSdkSync(options.data, env);
+  if (cursorSdk !== null) targets.push({ provider: "cursor", identityMaterial: normalize(cursorSdk) });
+  const copilotSdk = findCopilotSdkSync(options.data, env);
+  if (copilotSdk !== null) targets.push({ provider: "copilot", identityMaterial: normalize(copilotSdk) });
   targets.sort((a, b) => (runtimeTargetKey(a) < runtimeTargetKey(b) ? -1 : runtimeTargetKey(a) > runtimeTargetKey(b) ? 1 : 0));
   return targets.slice(0, MAX_RUNTIME_TARGETS);
 }
@@ -140,14 +156,61 @@ export type RuntimeAuth = { status: "authenticated" | "unauthenticated" | "unkno
 const OTHER_LOGIN: Record<string, string[]> = {
   claude: ["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
   codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  grok: ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_AUTH", "GROK_AUTH_PATH"],
+  devin: ["WINDSURF_API_KEY", "DEVIN_API_URL", "DEVIN_WEBAPP_URL"],
 };
 
-/** Whether this computer's own login of the runtime is signed in: `claude auth status`, `codex login status`. */
+/** Whether this computer's own login of the runtime is signed in. */
 export function commandAuth(provider: string, command: string, env: Env): Effect.Effect<RuntimeAuth> {
-  const args = provider === "claude" ? ["auth", "status"] : provider === "codex" ? ["login", "status"] : null;
+  if (provider === "agy") {
+    return Effect.promise(() => agySignedIn(env).catch(() => null)).pipe(Effect.map((signedIn): RuntimeAuth => (signedIn !== null ? { status: "authenticated" } : { status: "unauthenticated" })));
+  }
+  if (provider === "hermes") {
+    return Effect.sync((): RuntimeAuth => (hermesSignedIn(env) !== null ? { status: "authenticated" } : { status: "unauthenticated" }));
+  }
+  if (provider === "dsh") {
+    return Effect.sync((): RuntimeAuth => (dshSignedIn(env) !== null ? { status: "authenticated" } : { status: "unauthenticated" }));
+  }
+  if (provider === "pi") {
+    return Effect.sync((): RuntimeAuth => (piSignedIn(env) !== null ? { status: "authenticated" } : { status: "unauthenticated" }));
+  }
+  if (provider === "cursor") {
+    return Effect.sync((): RuntimeAuth => (cursorSignedIn(env) !== null ? { status: "authenticated" } : { status: "unauthenticated" }));
+  }
+  if (provider === "copilot") {
+    if (copilotSignedIn(env) !== null) return Effect.succeed({ status: "authenticated" });
+    const gh = lookPath("gh", env);
+    if (gh === undefined) return Effect.succeed({ status: "unauthenticated" });
+    return runBounded(gh, ["auth", "token"], { env: execEnvOf(env, { PATH: runtimeCommandPath(gh, env) }), timeout: Duration.seconds(5), stdoutLimit: 4096 }).pipe(
+      Effect.map((run): RuntimeAuth =>
+        !run.timedOut && run.exit.error === null && run.exit.code === 0 && run.stdout.toString("utf8").trim() !== ""
+          ? { status: "authenticated" }
+          : { status: "unauthenticated" },
+      ),
+    );
+  }
+  const args =
+    provider === "claude"
+      ? ["auth", "status"]
+      : provider === "codex"
+        ? ["login", "status"]
+        : provider === "grok"
+          ? ["models"]
+          : provider === "devin"
+            ? ["auth", "status"]
+            : provider === "kiro"
+              ? ["whoami", "--format", "json"]
+              : null;
   if (args === null) return Effect.succeed({ status: "unknown" });
   const machine = Object.fromEntries(Object.entries(env).filter(([key]) => !(OTHER_LOGIN[provider] ?? []).includes(key)));
-  return runBounded(command, args, { env: execEnvOf(machine, { PATH: runtimeCommandPath(command, env) }), timeout: Duration.seconds(10), stdoutLimit: 64 * 1024, combine: provider === "codex" }).pipe(
+  const extra: Record<string, string> = { PATH: runtimeCommandPath(command, env) };
+  if (provider === "grok") extra.GROK_DISABLE_AUTOUPDATER = "1";
+  if (provider === "kiro") {
+    extra.KIRO_NO_AUTO_UPDATE = "1";
+    extra.KIRO_DISABLE_TELEMETRY = "1";
+  }
+  const combine = provider === "codex" || provider === "grok" || provider === "devin";
+  return runBounded(command, args, { env: execEnvOf(machine, extra), timeout: Duration.seconds(10), stdoutLimit: 64 * 1024, combine }).pipe(
     Effect.map((run): RuntimeAuth => {
       if (run.timedOut || run.exit.error !== null) return { status: "unknown" };
       const said = run.stdout.toString("utf8");
@@ -159,6 +222,16 @@ export function commandAuth(provider: string, command: string, env: Env): Effect
         } catch {
           return { status: "unknown" };
         }
+      }
+      if (provider === "grok" || provider === "devin") {
+        if (/not authenticated|not logged in|sign in/i.test(said)) return { status: "unauthenticated" };
+        return run.exit.code === 0 ? { status: "authenticated" } : { status: "unknown" };
+      }
+      if (provider === "kiro") {
+        const parsed = kiroWhoami(said);
+        if (parsed.loggedIn) return { status: "authenticated" };
+        if (run.exit.code === 0 || /not logged in|not authenticated|sign in/i.test(said)) return { status: "unauthenticated" };
+        return { status: "unknown" };
       }
       const lower = said.toLowerCase();
       if (lower.includes("not logged in")) return { status: "unauthenticated" };
@@ -172,7 +245,14 @@ export function commandAuth(provider: string, command: string, env: Env): Effect
 export function runtimeObservation(target: RuntimeTarget, env: Env): Effect.Effect<Record<string, any>> {
   return Effect.gen(function* () {
     const checkedAt = yield* Clock.currentTimeMillis;
-    const { version, error } = yield* commandVersion(target.identityMaterial, env);
+    const isSdkDir =
+      (target.provider === "cursor" || target.provider === "copilot") && existsSync(join(target.identityMaterial, "package.json"));
+    const { version, error } = isSdkDir
+      ? (() => {
+          const v = target.provider === "cursor" ? cursorSdkVersion(target.identityMaterial) : copilotSdkVersion(target.identityMaterial);
+          return v !== null ? { version: v, error: null } : { version: "", error: new Error("SDK package.json has no version") };
+        })()
+      : yield* commandVersion(target.identityMaterial, env);
     const answers = !error;
     const auth: RuntimeAuth = answers ? yield* commandAuth(target.provider, target.identityMaterial, env) : { status: "unknown" };
     const ready = answers && auth.status === "authenticated";

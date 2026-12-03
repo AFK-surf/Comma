@@ -27,6 +27,7 @@ defmodule SalixIM.Application do
     [
       SalixIM.ProviderIdentityScanLimiter,
       SalixIM.SlackUserProfileCache,
+      SalixIM.ChatPresence.InstallationCache,
       SalixIM.Provider.Feishu.API,
       SalixIM.Provider.QQ.API,
       # Bare mentions may read history for 1.5 seconds. Saturation skips that read.
@@ -72,6 +73,7 @@ defmodule SalixIM.Application do
       conversation_recovery_children() ++
       station_task_watch_recovery_children() ++
       private_chat_status_children() ++
+      lark_suite_progress_card_children() ++
       slack_router_status_children() ++
       slack_triage_clickhouse_patrol_children() ++
       conversation_archive_children() ++
@@ -181,6 +183,27 @@ defmodule SalixIM.Application do
       [
         %{
           id: SalixIM.PrivateChatStatusSupervisor,
+          start: {Supervisor, :start_link, [children, [strategy: :rest_for_one]]}
+        }
+      ]
+    else
+      []
+    end
+  end
+
+  defp lark_suite_progress_card_children do
+    if SystemsRuntime.get_env(:salix_im, :lark_suite_progress_card, true) do
+      children = [
+        {SystemsRuntime.Registry, keys: :unique, name: SalixIM.LarkSuiteProgressCardRegistry},
+        {SystemsRuntime.DynamicSupervisor,
+         name: SalixIM.LarkSuiteProgressCardFleetSup, strategy: :one_for_one, max_children: 1_024},
+        {SystemsRuntime.TaskSupervisor,
+         name: SalixIM.LarkSuiteProgressCardTaskSupervisor, max_children: 64}
+      ]
+
+      [
+        %{
+          id: SalixIM.LarkSuiteProgressCardSupervisor,
           start: {Supervisor, :start_link, [children, [strategy: :rest_for_one]]}
         }
       ]

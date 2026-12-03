@@ -129,4 +129,115 @@ describe("MessageReplyLines", () => {
     // 6px consecutive gap: keeps 4px visible stroke (1px inset on each end).
     expect(path?.getAttribute("d")).toBe("M 45 81 V 85");
   });
+
+  it("anchors below a dynamic UI widget so the reply line clears rendered cards", () => {
+    const columnRef = createRef<HTMLDivElement>();
+    const replies = new Map<string, MessageReply>([
+      [
+        "m2",
+        {
+          messageId: "m2",
+          targetId: "m1",
+          sourceAnchorId: "m2",
+          targetAnchorId: "m1",
+          presentation: "line",
+        },
+      ],
+    ]);
+
+    const { container } = render(
+      <div ref={columnRef}>
+        <MessageReplyLines
+          columnRef={columnRef}
+          replies={replies}
+          chainState={() => undefined}
+        />
+        <article data-message-id="m1" data-router-identity-hidden="true">
+          <div className="markdown-stream-bubble" />
+          <div className="comma-chat-widget" />
+        </article>
+        <article data-message-id="m2" data-router-identity-hidden="true">
+          <div className="markdown-stream-bubble" />
+        </article>
+      </div>
+    );
+
+    const column = columnRef.current!;
+    mockRect(column, { left: 0, top: 0, width: 600, height: 700 });
+    mockRect(
+      container.querySelector('[data-message-id="m1"] .markdown-stream-bubble')!,
+      { left: 32, top: 20, width: 300, height: 60 }
+    );
+    mockRect(container.querySelector('[data-message-id="m1"] .comma-chat-widget')!, {
+      left: 32,
+      top: 88,
+      width: 480,
+      height: 400,
+    });
+    mockRect(
+      container.querySelector('[data-message-id="m2"] .markdown-stream-bubble')!,
+      { left: 32, top: 540, width: 300, height: 40 }
+    );
+
+    flushLayoutFrame();
+
+    const path = container.querySelector(".comma-chat-reply-lines path");
+    // m1 widget ends at 488; m2 bubble starts at 540 (8px edge inset on both ends).
+    expect(path?.getAttribute("d")).toBe("M 45 496 V 532");
+  });
+
+  it("anchors to notice cards and widget-only assistant rows", () => {
+    const columnRef = createRef<HTMLDivElement>();
+    const replies = new Map<string, MessageReply>([
+      [
+        "m2",
+        {
+          messageId: "m2",
+          targetId: "m1",
+          sourceAnchorId: "m2",
+          targetAnchorId: "m1",
+          presentation: "line",
+        },
+      ],
+    ]);
+
+    const { container } = render(
+      <div ref={columnRef}>
+        <MessageReplyLines
+          columnRef={columnRef}
+          replies={replies}
+          chainState={() => undefined}
+        />
+        <article data-message-id="m1" data-router-identity-hidden="true">
+          <div className="comma-chat-notice-card" />
+        </article>
+        <article data-message-id="m2" data-router-identity-hidden="true">
+          <div className="comma-chat-widget" />
+        </article>
+      </div>
+    );
+
+    const column = columnRef.current!;
+    mockRect(column, { left: 0, top: 0, width: 600, height: 400 });
+    mockRect(
+      container.querySelector('[data-message-id="m1"] .comma-chat-notice-card')!,
+      {
+        left: 32,
+        top: 20,
+        width: 300,
+        height: 90,
+      }
+    );
+    mockRect(container.querySelector('[data-message-id="m2"] .comma-chat-widget')!, {
+      left: 32,
+      top: 170,
+      width: 360,
+      height: 120,
+    });
+
+    flushLayoutFrame();
+
+    const path = container.querySelector(".comma-chat-reply-lines path");
+    expect(path?.getAttribute("d")).toBe("M 45 118 V 162");
+  });
 });

@@ -558,3 +558,110 @@ it("lays out a widget's top level as one column of the card width, and leaves an
   expect(right!.top, "#pair").toBe(left!.top);
   engine.dispose();
 });
+
+it("aligns metric tile values, deltas, and captions across a row when a label wraps", () => {
+  const engine = cardEngine({
+    seed: "block-1",
+    locale: "en",
+    copy: {},
+    icons: cardIconMarkup(),
+    state: {},
+    send: () => {},
+  });
+  const page = sandbox(560);
+  const target = page.createElement("section");
+  page.body.append(target);
+  target.replaceChildren(
+    engine.mount(
+      target,
+      {
+        kind: "metric",
+        variant: "grid",
+        data: {
+          title: "2026-12-02 vs 2026-12-01",
+          metrics: [
+            {
+              label: "Visitors",
+              value: "724",
+              delta: { value: "55.7%", direction: "up", good: true },
+              caption: "Previous: 465",
+            },
+            {
+              label: "Pageviews",
+              value: "1541",
+              delta: { value: "82.2%", direction: "up", good: true },
+              caption: "Previous: 846",
+            },
+            {
+              label: "Sessions",
+              value: "799",
+              caption: "Previous: 496",
+            },
+            {
+              label: "Registration events",
+              value: "63",
+              delta: { value: "43.2%", direction: "up", good: true },
+              caption: "Previous: 44",
+            },
+          ],
+        },
+      },
+      "metric-align"
+    )
+  );
+  const tiles = [...target.querySelectorAll<HTMLElement>(".wc-tile")];
+  expect(tiles).toHaveLength(4);
+  expect(lines(tiles)).toBe(1);
+  // The fourth label wraps to two lines while the first stays on one line.
+  expect(wraps(tiles[0]!.firstElementChild as HTMLElement)).toBe(false);
+  expect(wraps(tiles[3]!.firstElementChild as HTMLElement)).toBe(true);
+  // Every tile's value and caption stay horizontally aligned across the row.
+  const valueTops = tiles.map(
+    (tile) =>
+      tile.querySelector<HTMLElement>(".wc-title-3")!.getBoundingClientRect().top
+  );
+  const captionTops = tiles.map(
+    (tile) =>
+      tile.querySelector<HTMLElement>(".wc-tile-caption")!.getBoundingClientRect().top
+  );
+  for (const top of valueTops) expect(top).toBeCloseTo(valueTops[0]!, 0);
+  for (const top of captionTops) expect(top).toBeCloseTo(captionTops[0]!, 0);
+  engine.dispose();
+});
+
+it("styles select controls with a custom chevron and an inline focus ring", async () => {
+  const page = sandbox(560);
+  const section = page.createElement("section");
+  section.className = "card";
+  section.innerHTML =
+    '<div class="stack"><button type="button" id="before">Before</button><label for="d">Report date</label><select id="d"><option>December 2, 2026</option></select><input type="radio" id="r" name="mode" value="daily" /></div>';
+  page.body.append(section);
+  const before = section.querySelector<HTMLButtonElement>("#before")!;
+  const select = section.querySelector<HTMLSelectElement>("select")!;
+  const radio = section.querySelector<HTMLInputElement>("#r")!;
+  const resting = page.defaultView!.getComputedStyle(select);
+  expect(resting.appearance).toBe("none");
+  expect(resting.backgroundImage).toContain("linear-gradient");
+  expect(Number.parseFloat(resting.paddingRight)).toBeGreaterThan(
+    Number.parseFloat(resting.paddingLeft)
+  );
+  const restingBorderColor = resting.borderColor;
+  const restingBoxShadow = resting.boxShadow;
+
+  before.focus();
+  await userEvent.tab();
+  expect(page.activeElement).toBe(select);
+  expect(select.matches(":focus-visible")).toBe(true);
+  const focused = page.defaultView!.getComputedStyle(select);
+  expect(focused.outlineStyle).toBe("solid");
+  expect(focused.outlineColor).toBe("rgba(0, 0, 0, 0)");
+  expect(focused.borderColor).not.toBe(restingBorderColor);
+  expect(focused.boxShadow).not.toBe(restingBoxShadow);
+
+  await userEvent.tab();
+  expect(page.activeElement).toBe(radio);
+  expect(radio.matches(":focus-visible")).toBe(true);
+  const radioFocused = page.defaultView!.getComputedStyle(radio);
+  expect(radioFocused.outlineStyle).toBe("solid");
+  expect(radioFocused.outlineColor).not.toBe("rgba(0, 0, 0, 0)");
+});

@@ -267,12 +267,23 @@ defmodule Salix.Bindings.LocalFileImport do
     kind, _ -> import_failed(message_id, kind)
   end
 
-  # Only a bare atom or module name reaches the log: a read's error can carry a host path or file data.
+  # Only bare atoms or module names reach the log: a read's error can carry a host path or file data.
   defp import_failed(message_id, reason) do
-    class = if is_atom(reason), do: reason, else: :other
+    class = safe_failure_class(reason)
     Logger.warning("local file import failed: message=#{message_id} reason=#{inspect(class)}")
     {:error, :local_file_unavailable}
   end
+
+  defp safe_failure_class(reason) when is_atom(reason), do: reason
+  defp safe_failure_class(%{__exception__: true} = error), do: error.__struct__
+
+  defp safe_failure_class({tag, detail}) when is_atom(tag) and is_atom(detail),
+    do: {tag, detail}
+
+  defp safe_failure_class(reason) when is_tuple(reason) and is_atom(elem(reason, 0)),
+    do: elem(reason, 0)
+
+  defp safe_failure_class(_reason), do: :other
 
   defp commit_prepared(
          agent_id,

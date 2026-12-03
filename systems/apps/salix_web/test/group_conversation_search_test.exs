@@ -134,8 +134,78 @@ defmodule SalixWeb.GroupConversationSearchTest do
       chat_filter = Keyword.get(opts, :chat_id)
       patterns = Keyword.get(opts, :patterns, [])
       excludes = Keyword.get(opts, :exclude_patterns, [])
+      rows = rows(app_id)
 
-      rows = [
+      filtered =
+        rows
+        |> Enum.filter(fn row -> is_nil(chat_filter) or row["chat_id"] == chat_filter end)
+        |> Enum.filter(fn row ->
+          patterns == [] or
+            Enum.all?(patterns, fn pat ->
+              needle = pat |> String.trim("%") |> String.downcase()
+              String.contains?(String.downcase(row["text"]), needle)
+            end)
+        end)
+        |> Enum.reject(fn row ->
+          Enum.any?(excludes, fn pat ->
+            String.contains?(
+              String.downcase(row["text"]),
+              pat |> String.trim("%") |> String.downcase()
+            )
+          end)
+        end)
+
+      {:ok, %{messages: filtered, has_more?: false, next_cursor: nil}}
+    end
+
+    # One busy group chat of 30 messages, 1000 s apart; only the 15th says
+    # "needle". Honors `chat_id`, `patterns`, `before_us`, `sort_dir`, `limit`.
+    def search(%{"app_id" => "cli_feishu_window"} = scope, opts) do
+      SalixWeb.GroupConversationSearchTest.report_search(:feishu_or_lark, scope, opts)
+      patterns = Keyword.get(opts, :patterns, [])
+      before_us = Keyword.get(opts, :before_us)
+
+      rows =
+        "cli_feishu_window"
+        |> rows()
+        |> Enum.filter(&(Keyword.get(opts, :chat_id) in [nil, &1["chat_id"]]))
+        |> Enum.filter(&(is_nil(before_us) or &1["create_time_us"] < before_us))
+        |> Enum.filter(fn row ->
+          Enum.all?(patterns, &String.contains?(row["text"], String.trim(&1, "%")))
+        end)
+        |> Enum.sort_by(& &1["create_time_us"], Keyword.get(opts, :sort_dir, :desc))
+        |> Enum.take(Keyword.get(opts, :limit, 30))
+
+      {:ok, %{messages: rows, has_more?: false, next_cursor: nil}}
+    end
+
+    def search(_scope, _opts), do: {:ok, %{messages: [], has_more?: false, next_cursor: nil}}
+
+    @doc """
+    The one-app group-chat read: as `search/2`, keeping only chats with a
+    `group`/`topic_group` row and no other non-empty chat type, as the
+    ClickHouse query does.
+    """
+    def search_group_chats(%{"tenant_id" => tenant_id, "apps" => apps}, opts) do
+      [app_id] = Map.keys(apps)
+      {:ok, page} = search(%{"tenant_id" => tenant_id, "app_id" => app_id}, opts)
+
+      group_chats =
+        app_id
+        |> rows()
+        |> Enum.group_by(& &1["chat_id"], & &1["chat_type"])
+        |> Enum.filter(fn {_chat, types} ->
+          Enum.any?(types, &(&1 in ["group", "topic_group"])) and
+            Enum.all?(types, &(&1 in ["", "group", "topic_group"]))
+        end)
+        |> MapSet.new(&elem(&1, 0))
+
+      {:ok,
+       %{page | messages: Enum.filter(page.messages, &MapSet.member?(group_chats, &1["chat_id"]))}}
+    end
+
+    defp rows(app_id) when app_id in ["cli_feishu_prod", "cli_lark_prod"] do
+      [
         %{
           "message_id" => "om_pub_1",
           "chat_id" => "oc_pub_room",
@@ -175,66 +245,48 @@ defmodule SalixWeb.GroupConversationSearchTest do
           "actor_label" => "Ops",
           "text" => "paymentservice legacy cluster retired",
           "create_time_us" => 1_700_000_080_000_000
+        },
+        # The bot's reply in the private chat carries no chat type.
+        %{
+          "message_id" => "om_dm_bot_1",
+          "chat_id" => "oc_dm_room",
+          "chat_type" => "",
+          "thread_id" => "",
+          "actor_id" => "cli_feishu_prod",
+          "actor_label" => "Bot",
+          "text" => "paymentservice p2p bot reply",
+          "create_time_us" => 1_700_000_065_000_000
+        },
+        # A chat known only from history pages: no row says its type.
+        %{
+          "message_id" => "om_hist_1",
+          "chat_id" => "oc_hist_room",
+          "chat_type" => "",
+          "thread_id" => "",
+          "actor_id" => "ou_5",
+          "actor_label" => "Old",
+          "text" => "paymentservice history only",
+          "create_time_us" => 1_700_000_040_000_000
         }
       ]
-
-      filtered =
-        rows
-        |> Enum.filter(fn row -> is_nil(chat_filter) or row["chat_id"] == chat_filter end)
-        |> Enum.filter(fn row ->
-          patterns == [] or
-            Enum.all?(patterns, fn pat ->
-              needle = pat |> String.trim("%") |> String.downcase()
-              String.contains?(String.downcase(row["text"]), needle)
-            end)
-        end)
-        |> Enum.reject(fn row ->
-          Enum.any?(excludes, fn pat ->
-            String.contains?(
-              String.downcase(row["text"]),
-              pat |> String.trim("%") |> String.downcase()
-            )
-          end)
-        end)
-
-      {:ok, %{messages: filtered, has_more?: false, next_cursor: nil}}
     end
 
-    # One busy group chat of 30 messages, 1000 s apart; only the 15th says
-    # "needle". Honors `chat_id`, `patterns`, `before_us`, `sort_dir`, `limit`.
-    def search(%{"app_id" => "cli_feishu_window"} = scope, opts) do
-      SalixWeb.GroupConversationSearchTest.report_search(:feishu_or_lark, scope, opts)
-      patterns = Keyword.get(opts, :patterns, [])
-      before_us = Keyword.get(opts, :before_us)
-
-      rows =
-        for i <- 1..30 do
-          %{
-            "message_id" => "om_window_#{i}",
-            "chat_id" => "oc_window",
-            "chat_type" => "group",
-            "thread_id" => "",
-            "actor_id" => "ou_w",
-            "actor_label" => "Wen",
-            "text" => if(i == 15, do: "window message #{i} needle", else: "window message #{i}"),
-            "create_time_us" => window_time_us(i)
-          }
-        end
-
-      rows =
-        rows
-        |> Enum.filter(&(Keyword.get(opts, :chat_id) in [nil, &1["chat_id"]]))
-        |> Enum.filter(&(is_nil(before_us) or &1["create_time_us"] < before_us))
-        |> Enum.filter(fn row ->
-          Enum.all?(patterns, &String.contains?(row["text"], String.trim(&1, "%")))
-        end)
-        |> Enum.sort_by(& &1["create_time_us"], Keyword.get(opts, :sort_dir, :desc))
-        |> Enum.take(Keyword.get(opts, :limit, 30))
-
-      {:ok, %{messages: rows, has_more?: false, next_cursor: nil}}
+    defp rows("cli_feishu_window") do
+      for i <- 1..30 do
+        %{
+          "message_id" => "om_window_#{i}",
+          "chat_id" => "oc_window",
+          "chat_type" => "group",
+          "thread_id" => "",
+          "actor_id" => "ou_w",
+          "actor_label" => "Wen",
+          "text" => if(i == 15, do: "window message #{i} needle", else: "window message #{i}"),
+          "create_time_us" => window_time_us(i)
+        }
+      end
     end
 
-    def search(_scope, _opts), do: {:ok, %{messages: [], has_more?: false, next_cursor: nil}}
+    defp rows(_app_id), do: []
 
     def window_time_us(i), do: 1_700_100_000_000_000 + i * 1_000_000_000
   end
@@ -560,6 +612,32 @@ defmodule SalixWeb.GroupConversationSearchTest do
     refute joined =~ "private salary"
     refute joined =~ "p2p secret"
 
+    # A Feishu/Lark chat counts as a group chat only on proof: the bot's
+    # untyped reply in the private chat and a chat known only from history
+    # pages are left out, while the group room is found.
+    refute joined =~ "p2p bot reply"
+    refute joined =~ "history only"
+    assert joined =~ "latency dropped"
+
+    feishu_read = fn chat_id ->
+      hit_id =
+        SalixIM.GroupConversationSearch.encode_hit_id(%{
+          "k" => "feishu",
+          "g" => prod_id,
+          "cn" => feishu_conn_id,
+          "ch" => chat_id,
+          "th" => ""
+        })
+
+      GroupSearch.read_conversation(%{"hit_id" => hit_id}, ctx)
+    end
+
+    assert feishu_read.("oc_pub_room") |> Jason.decode!() |> Map.fetch!("messages") != []
+
+    for chat_id <- ["oc_dm_room", "oc_hist_room"] do
+      assert_raise RuntimeError, ~r/not accessible/, fn -> feishu_read.(chat_id) end
+    end
+
     # Only the conversation type excludes a room: sealed and tagged channels are searched.
     assert joined =~ "sealed acquisition"
     assert joined =~ "tagged board"
@@ -635,7 +713,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
     assert search["description"] =~ "Product (#{prod_id})"
   end
 
-  test "a round's dispatch refuses group.search_conversations unless every input of the turn is a supervisor's",
+  test "a round's dispatch refuses group.search_conversations unless every request of the turn is a supervisor's",
        %{
          tenant_id: tenant_id,
          exec_group: exec_group,
@@ -699,6 +777,36 @@ defmodule SalixWeb.GroupConversationSearchTest do
       assert refused.error == true
       assert refused.content =~ "only for this group's supervisors"
     end
+
+    # The refusal says the person is not on the list.
+    assert dispatch.([{"msg_member", member}]).content =~ "not on this group's Supervisors list"
+
+    # Context the agent overheard (a context-only Telegram message, staged
+    # `no_wake`) asks nothing: it rides in with the supervisor's message
+    # without refusing it, and cannot ask by itself.
+    overheard = %{
+      "provider" => "telegram",
+      "principal_ref" => %{"connect_id" => "imc_tg", "subject_id" => "bot_1"}
+    }
+
+    assert dispatch.([
+             {"msg_tg_1", overheard, :context},
+             {"msg_tg_2", member, :context},
+             {"msg_sup", supervisor}
+           ]).error == false
+
+    assert dispatch.([{"msg_tg_1", overheard, :context}]).error == true
+
+    # A member's own request still refuses the supervisor's turn, and says so.
+    mixed =
+      dispatch.([
+        {"msg_tg_1", overheard, :context},
+        {"msg_member", member},
+        {"msg_sup", supervisor}
+      ])
+
+    assert mixed.error == true
+    assert mixed.content =~ "also carries a request"
 
     # Two messages of the same supervisor, or one, are allowed.
     assert dispatch.([{"msg_sup_1", supervisor}, {"msg_sup_2", supervisor}]).error == false
@@ -1352,20 +1460,26 @@ defmodule SalixWeb.GroupConversationSearchTest do
     }
   end
 
-  # A turn's inputs as Session messages, and the origins the runtime collects
-  # from them (`SalixAgent.SessionToolExecution`).
+  # A turn's inputs as Session messages, and what the runtime collects from
+  # them (`SalixAgent.SessionToolExecution`): the origins, and from the kernel
+  # the ids that name only staged `no_wake` context (`{id, origin, :context}`).
   defp turn(inputs) do
-    messages =
+    inputs =
       Enum.map(inputs, fn
-        {id, nil} ->
-          %{"role" => "user", "source_message_id" => id}
+        {id, origin} -> {id, origin, nil}
+        input -> input
+      end)
 
-        {id, origin} ->
-          %{
-            "role" => "user",
-            "source_message_id" => id,
-            "trusted_origin" => Map.put(origin, "source_message_id", id)
-          }
+    messages =
+      inputs
+      |> Enum.with_index(1)
+      |> Enum.map(fn {{id, origin, kind}, seq} ->
+        message = %{"id" => seq, "role" => "user", "source_message_id" => id}
+        message = if kind == :context, do: Map.put(message, "no_wake", true), else: message
+
+        if origin,
+          do: Map.put(message, "trusted_origin", Map.put(origin, "source_message_id", id)),
+          else: message
       end)
 
     ids = Enum.map(inputs, &elem(&1, 0))
@@ -1373,7 +1487,22 @@ defmodule SalixWeb.GroupConversationSearchTest do
     origins =
       messages |> Enum.flat_map(&ToolCallProvenance.message_origins(&1, ids)) |> Enum.uniq()
 
-    %{source_message_ids: ids, trusted_origins: origins, trusted_origin: List.last(origins)}
+    session =
+      SalixAgent.InternalSession.open(
+        struct(SalixAgent.InternalSession.State, %{
+          agent_id: "agent_group_search",
+          session_id: "s_group_search_mixed",
+          messages: messages
+        })
+      )
+
+    %{
+      source_message_ids: ids,
+      trusted_origins: origins,
+      trusted_origin: List.last(origins),
+      context_only_source_message_ids:
+        SalixAgent.InternalSession.query(session, :context_only_source_ids, ids)
+    }
   end
 
   defp put_slack_connect!(tenant_id, group_id, connect_id) do

@@ -14,6 +14,7 @@ import type {
 } from "./api";
 import { writeErrorMessage } from "./dialogs";
 import { formatCompact, formatInteger, formatRelative } from "./format";
+import { coverageMetric } from "./GroupCoverageMetric";
 import { MetricCards } from "./MetricCards";
 import { messages } from "./messages";
 import { orgHref, projectHref } from "./navSpec";
@@ -29,12 +30,14 @@ export function OverviewPage({
   overview,
   onRetry,
   canViewHealth = false,
+  canViewCoverage = false,
 }: {
   org: string;
   orgName: string | undefined;
   overview: Resource<BftOverview>;
   onRetry: () => void;
   canViewHealth?: boolean;
+  canViewCoverage?: boolean;
 }) {
   return (
     <div className="bft-page">
@@ -69,6 +72,9 @@ export function OverviewPage({
             />
             <OnboardingPanel org={org} />
             <Metrics
+              coverageHref={
+                canViewCoverage ? orgHref(org, "/group-coverage") : undefined
+              }
               overview={overview.state === "ready" ? overview.data : undefined}
             />
             <SwarmsPanel
@@ -316,9 +322,16 @@ function OnboardingStep({
   );
 }
 
-function Metrics({ overview }: { overview: BftOverview | undefined }) {
+function Metrics({
+  overview,
+  coverageHref,
+}: {
+  overview: BftOverview | undefined;
+  coverageHref: string | undefined;
+}) {
   return (
     <MetricCards
+      count={5}
       cards={
         overview && [
           {
@@ -336,6 +349,12 @@ function Metrics({ overview }: { overview: BftOverview | undefined }) {
             title: formatInteger(overview.token_totals.total),
           },
           { label: t.metricMembers, value: formatInteger(overview.member_count) },
+          {
+            ...coverageMetric(overview.group_coverage, coverageHref),
+            ...(overview.group_coverage?.scope === "accessible_swarms"
+              ? { caption: messages.groupCoverage.accessibleSwarms }
+              : {}),
+          },
         ]
       }
     />

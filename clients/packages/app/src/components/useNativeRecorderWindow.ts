@@ -100,12 +100,15 @@ export function useNativeRecorderWindow(
       // Hover changes the card only. The live envelope always fits the expanded
       // card: a native resize moves the card under a resting pointer, and
       // Chromium then hit-tests the stale pointer position and drops the hover.
-      const targetWidth = Number.parseFloat(
-        style.getPropertyValue("--meeting-recorder-width")
-      );
       const notice = card.querySelector(".comma-recorder-notice");
       const live =
         !notice && ["recording", "paused"].includes(card.dataset.phase ?? "");
+      // A detected card may grow past the shared width to keep its app's name
+      // on one line: its layout width (offsetWidth, untouched by FLIP scales).
+      const targetWidth = Math.max(
+        Number.parseFloat(style.getPropertyValue("--meeting-recorder-width")),
+        live ? 0 : card.offsetWidth
+      );
       const liveHeight = live ? 56 : bounds.height;
       const key = `${card.dataset.phase}:${notice?.textContent ?? ""}`;
       const target = { width: targetWidth, height: liveHeight };

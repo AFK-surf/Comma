@@ -151,6 +151,38 @@ describe("a Team Workspace's org", () => {
   });
 });
 
+describe("a Team Workspace's org changed by another member", () => {
+  it("shows when the window comes back, read at most once per interval", async () => {
+    const t = setup();
+    const team = (hash: string) => ({
+      ...ws("ws_team"),
+      kind: "team",
+      org_id: "org_1",
+      org_name: "Acme",
+      org_icon_hash: hash,
+    });
+    t.api.on("GET", LIST, { data: [team("haowen")] });
+    const list = t.watch({ topic: "workspaces" }) as unknown as () => WorkspacesValue;
+    await t.time.pass(100);
+    expect(list().workspaces[0]?.orgIconHash).toBe("haowen");
+
+    // An admin puts the icon back; this client's sidebar stays shown, so nothing restarts its read.
+    t.api.on("GET", LIST, { data: [team("original")] });
+    await t.time.pass(60_000);
+    expect(list().workspaces[0]?.orgIconHash).toBe("haowen");
+
+    await t.client.call("workspace.refresh", { minIntervalMs: 30_000 });
+    await t.time.pass(100);
+    expect(list().workspaces[0]?.orgIconHash).toBe("original");
+    expect(t.api.seen("GET", LIST)).toHaveLength(2);
+
+    // Focus again soon after: no second read.
+    await t.client.call("workspace.refresh", { minIntervalMs: 30_000 });
+    await t.time.pass(100);
+    expect(t.api.seen("GET", LIST)).toHaveLength(2);
+  });
+});
+
 describe("the workspace the app works in", () => {
   it("is the selected one on every surface that prefers none, until the account signs out", async () => {
     const t = setup();

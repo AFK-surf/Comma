@@ -715,7 +715,12 @@ defmodule SalixAgent.Tools.Schemas do
       "additionalProperties" => false,
       "properties" => %{
         "kind" => %{"type" => "string", "enum" => ["role", "duty", "exclusion"]},
-        "value" => %{"type" => "string", "maxLength" => 128},
+        "value" => %{
+          "type" => "string",
+          "maxLength" => 128,
+          "description" =>
+            "Short atomic title or domain term (for example 'iOS Lead', 'AWS billing', or '财务报销'), not a full negation sentence."
+        },
         "mode" => %{"type" => "string", "enum" => ["add", "remove"]}
       },
       "required" => ["kind", "value", "mode"]
@@ -750,6 +755,19 @@ defmodule SalixAgent.Tools.Schemas do
           "type" => "string",
           "description" =>
             "Optional Google Meet URL copied from the current human message or its exact bounded thread. The server rejects URLs outside that source."
+        }
+      },
+      "required" => []
+    },
+    "meeting.leave" => %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "meeting_id" => %{
+          "type" => "string",
+          "minLength" => 1,
+          "description" =>
+            "Optional meeting_id to leave. Omit to leave the Group's sole active meeting."
         }
       },
       "required" => []
@@ -1808,6 +1826,187 @@ defmodule SalixAgent.Tools.Schemas do
         }
       },
       "required" => ["query"]
+    },
+    "cxo.search_tasks" => %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "query" => %{
+          "type" => "string",
+          "description" => "Keywords to search in the Tasks the CXO global read covers."
+        },
+        "group_ids" => %{
+          "type" => "array",
+          "items" => %{"type" => "string"},
+          "description" =>
+            "Optional group_ids, each covered by the CXO global read, to search only."
+        },
+        "limit" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "maximum" => 50,
+          "description" => "Optional maximum number of hits to return (default 20, max 50)."
+        }
+      },
+      "required" => ["query"]
+    },
+    "cxo.read_task" => %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "hit_id" => %{
+          "type" => "string",
+          "description" => "Opaque hit_id returned by cxo.search_tasks or cxo.list_tasks."
+        },
+        "limit" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "maximum" => 50,
+          "description" => "Optional maximum number of messages to read (default 30, max 50)."
+        }
+      },
+      "required" => ["hit_id"]
+    },
+    "dreaming.propose_skill" => %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "skill_name" => %{
+          "type" => "string",
+          "description" =>
+            "Skill name and id: lowercase letters, digits and -, at most 64 (for example weekly-recap)."
+        },
+        "skill_description" => %{
+          "type" => "string",
+          "description" => "One line on when the Skill applies, at most 1,000 characters."
+        },
+        "skill_body" => %{
+          "type" => "string",
+          "description" => "The Skill's instructions in Markdown, without frontmatter."
+        },
+        "target_project_ids" => %{
+          "type" => "array",
+          "items" => %{"type" => "string"},
+          "minItems" => 1,
+          "maxItems" => 20,
+          "description" =>
+            "1 to 20 project ids of active standard Agent Swarms of the organization."
+        },
+        "evidence_refs" => %{
+          "type" => "array",
+          "maxItems" => 50,
+          "description" =>
+            "References to what led to the proposal. Only opaque ids exactly as the cxo.* tools return them " <>
+              "and times: never a summary, a quote, a title or words joined by hyphens.",
+          "items" => %{
+            "type" => "object",
+            "additionalProperties" => false,
+            "properties" => %{
+              "conversation_id" => %{
+                "type" => "string",
+                "description" => "A Task conversation id (cnv1_...)."
+              },
+              "group_id" => %{"type" => "string", "description" => "A group id (grp1_...)."},
+              "message_id" => %{"type" => "string", "description" => "A message id (msg1_...)."},
+              "occurred_at" => %{
+                "type" => "string",
+                "description" => "When it happened, ISO 8601."
+              }
+            }
+          }
+        }
+      },
+      "required" => ["skill_name", "skill_body", "target_project_ids"]
+    },
+    "dreaming.list_proposals" => %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "status" => %{
+          "type" => "string",
+          "enum" => ["pending", "approved", "rejected", "revoked"],
+          "description" => "Optional: only proposals with this status."
+        },
+        "limit" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "maximum" => 100,
+          "description" => "Optional maximum number of proposals (default 50, max 100)."
+        }
+      }
+    },
+    "cxo.list_tasks" => %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "since" => %{
+          "type" => "string",
+          "description" => "Window start, ISO 8601 (inclusive)."
+        },
+        "until" => %{
+          "type" => "string",
+          "description" => "Window end, ISO 8601 (exclusive), at most 31 days after since."
+        },
+        "cursor" => %{
+          "type" => "string",
+          "description" => "Optional next_cursor of the previous page of the same window."
+        },
+        "group_ids" => %{
+          "type" => "array",
+          "items" => %{"type" => "string"},
+          "description" =>
+            "Optional group_ids, each covered by the CXO global read, to list only."
+        },
+        "limit" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "maximum" => 100,
+          "description" => "Optional maximum number of Tasks per page (default 50, max 100)."
+        }
+      },
+      "required" => ["since", "until"]
+    },
+    "cxo.search_im_messages" => %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "query" => %{
+          "type" => "string",
+          "description" =>
+            "Keywords to search in the Feishu and Lark group chats the CXO global read covers. " <>
+              "Supports quoted phrases, OR, -exclusions, from:<open_id>, in:<chat_id>, after:/before:YYYY-MM-DD and has:file."
+        },
+        "group_ids" => %{
+          "type" => "array",
+          "items" => %{"type" => "string"},
+          "description" =>
+            "Optional group_ids, each an Agent Swarm covered by the CXO global read, to search only."
+        },
+        "limit" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "maximum" => 50,
+          "description" => "Optional maximum number of hits to return (default 20, max 50)."
+        }
+      },
+      "required" => ["query"]
+    },
+    "cxo.read_im_context" => %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "hit_id" => %{
+          "type" => "string",
+          "description" => "Opaque hit_id returned by cxo.search_im_messages."
+        },
+        "limit" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "maximum" => 50,
+          "description" => "Optional maximum number of messages to read (default 30, max 50)."
+        }
+      },
+      "required" => ["hit_id"]
     },
     "group.read_conversation" => %{
       "type" => "object",

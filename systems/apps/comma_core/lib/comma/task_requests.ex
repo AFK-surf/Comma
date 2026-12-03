@@ -175,30 +175,142 @@ defmodule Comma.TaskRequests do
   ## Owner: requests
 
   @doc """
-  The Workspace's requests, newest first: `pending` (the default) lists those
-  still waiting, `all` every request of the last page.
+  A page of the Workspace's requests. `pending` (the default) lists requests
+  still waiting, newest first. `all` lists open reply drafts first, then
+  unexpired pending requests, then history. Each group is ordered by update time.
+  Pass the returned cursor to continue the same list.
   """
   def list_incoming(user, session, workspace_id, opts \\ []) do
+    now = now()
+
     with {:ok, workspace} <- authorize_owner(user, session, workspace_id),
-         {:ok, filter} <- incoming_filter(Keyword.get(opts, :status)) do
-      now = now()
+         {:ok, filter} <- incoming_filter(Keyword.get(opts, :status)),
+         scope = [workspace["id"], Atom.to_string(filter)],
+         {:ok, as_of, cursor} <- incoming_cursor(Keyword.get(opts, :cursor), scope, now) do
+      ranked =
+        TaskRequest
+        |> where([r], r.workspace_id == ^workspace["id"])
+        |> rank_incoming(filter, as_of)
 
-      query =
-        from(request in TaskRequest,
-          where: request.workspace_id == ^workspace["id"],
-          order_by: [desc: request.inserted_at, desc: request.id],
-          limit: @page_limit
+      page =
+        from(r in subquery(ranked),
+          order_by: [desc: r.tier, desc: r.updated_at, desc: r.inserted_at, desc: r.id],
+          limit: @page_limit + 1
         )
+        |> after_incoming(cursor)
 
-      query =
-        if filter == :pending,
-          do: from(r in query, where: r.status == "pending" and r.expires_at > ^now),
-          else: query
+      {rows, rest} =
+        from(p in subquery(page),
+          join: r in TaskRequest,
+          on: r.id == p.id,
+          order_by: [desc: p.tier, desc: p.updated_at, desc: p.inserted_at, desc: p.id],
+          select: {r, p.tier, p.updated_at}
+        )
+        |> Repo.all()
+        |> Enum.split(@page_limit)
 
-      requests = Repo.all(query)
-      users = users(Enum.map(requests, & &1.sender_user_id))
-      {:ok, Enum.map(requests, &incoming_view(&1, users, now))}
+      users = users(Enum.map(rows, fn {r, _, _} -> r.sender_user_id end))
+      data = Enum.map(rows, fn {r, _, _} -> incoming_view(r, users, now) end)
+      next_cursor = if rest != [], do: encode_incoming_cursor(List.last(rows), scope, as_of)
+      {:ok, %{data: data, next_cursor: next_cursor}}
     end
+  end
+
+  @doc "Reads one received request for its Workspace owner."
+  def incoming_detail(user, session, workspace_id, request_id) do
+    with {:ok, workspace} <- authorize_owner(user, session, workspace_id),
+         %TaskRequest{} = request <- get_incoming(workspace["id"], request_id) do
+      {:ok, incoming_view(request, users([request.sender_user_id]), now())}
+    else
+      nil -> {:error, :not_found}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp rank_incoming(query, :pending, as_of) do
+    from(r in query,
+      where: r.status == "pending" and r.expires_at > ^as_of,
+      select: %{tier: 1, updated_at: r.inserted_at, inserted_at: r.inserted_at, id: r.id}
+    )
+  end
+
+  defp rank_incoming(query, :all, as_of) do
+    from(r in query,
+      select: %{
+        tier:
+          type(
+            fragment(
+              """
+              CASE
+                WHEN ? IN ('pending_review', 'publishing', 'publish_uncertain') THEN 2
+                WHEN ? = 'pending' AND (? IS NULL OR ? > ?) THEN 1
+                ELSE 0
+              END
+              """,
+              r.cft_reply_status,
+              r.status,
+              r.expires_at,
+              r.expires_at,
+              type(^as_of, :utc_datetime_usec)
+            ),
+            :integer
+          ),
+        updated_at: r.updated_at,
+        inserted_at: r.inserted_at,
+        id: r.id
+      }
+    )
+  end
+
+  defp after_incoming(query, nil), do: query
+
+  defp after_incoming(query, {tier, updated_at, inserted_at, id}) do
+    from(r in query,
+      where:
+        fragment(
+          "(?, ?, ?, ?) < (?, ?, ?, ?)",
+          r.tier,
+          r.updated_at,
+          r.inserted_at,
+          r.id,
+          ^tier,
+          type(^updated_at, :utc_datetime_usec),
+          type(^inserted_at, :utc_datetime_usec),
+          ^id
+        )
+    )
+  end
+
+  defp incoming_cursor(nil, _scope, now), do: {:ok, now, nil}
+
+  defp incoming_cursor(cursor, scope, now) when is_binary(cursor) and byte_size(cursor) <= 1024 do
+    with {:ok, json} <- Base.url_decode64(cursor, padding: false),
+         {:ok, [^scope, as_of, tier, updated, inserted, id]} <- Jason.decode(json),
+         true <- tier in 0..2 and is_binary(id) and is_integer(as_of),
+         true <- is_integer(updated) and is_integer(inserted),
+         {:ok, as_of} <- DateTime.from_unix(as_of, :microsecond),
+         true <- DateTime.compare(as_of, now) != :gt,
+         {:ok, updated_at} <- DateTime.from_unix(updated, :microsecond),
+         {:ok, inserted_at} <- DateTime.from_unix(inserted, :microsecond) do
+      {:ok, as_of, {tier, updated_at, inserted_at, id}}
+    else
+      _ -> {:error, {:bad_request, "invalid cursor"}}
+    end
+  end
+
+  defp incoming_cursor(_cursor, _scope, _now), do: {:error, {:bad_request, "invalid cursor"}}
+
+  defp encode_incoming_cursor({request, tier, updated_at}, scope, as_of) do
+    [
+      scope,
+      DateTime.to_unix(as_of, :microsecond),
+      tier,
+      DateTime.to_unix(updated_at, :microsecond),
+      DateTime.to_unix(request.inserted_at, :microsecond),
+      request.id
+    ]
+    |> Jason.encode!()
+    |> Base.url_encode64(padding: false)
   end
 
   @doc """
@@ -838,7 +950,11 @@ defmodule Comma.TaskRequests do
     end)
     |> case do
       {:ok, {%TaskRequestGrant{mode: "auto_accept", org_id: nil}, workspace, request}} ->
-        request = auto_accept(workspace, request)
+        # An organization's request always waits for the owner's review.
+        request =
+          if CftPersonalHandoff.cft_personal?(request),
+            do: request,
+            else: auto_accept(workspace, request)
 
         if request.status == "pending" do
           incoming_changed(workspace.id)
@@ -1414,13 +1530,26 @@ defmodule Comma.TaskRequests do
 
         {:publish, "pending_review"} ->
           with {:ok, content} <- reply_text(attrs, frozen || request.cft_reply_draft),
-               :ok <- CftPersonalHandoff.verify_request(request) do
+               :ok <- verify_or_suppress(request) do
             claim_cft_reply(request, workspace["id"], content, "pending_review", enqueue)
           end
 
         _other ->
           {:error, :cft_reply_not_pending}
       end
+    end
+  end
+
+  # A revoked grant no longer lets a colleague's reply out: the draft is
+  # suppressed, and nothing goes to the organization.
+  defp verify_or_suppress(request) do
+    case CftPersonalHandoff.verify_request(request) do
+      {:error, :grant_revoked} = revoked ->
+        _ = settle_cft_reply(request, "pending_review", "suppressed")
+        revoked
+
+      checked ->
+        checked
     end
   end
 
@@ -1555,6 +1684,17 @@ defmodule Comma.TaskRequests do
   """
   def settle_cft_reply(%TaskRequest{} = request, from, to)
       when to in ["pending_review", "publish_uncertain", "published", "suppressed"] do
+    case move_cft_reply(request, from, to) do
+      {:ok, settled} ->
+        incoming_changed(settled.workspace_id)
+        {:ok, settled}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp move_cft_reply(request, from, to) do
     now = now()
     published = if to == "published", do: [cft_reply_published_at: now], else: []
 
@@ -1564,14 +1704,55 @@ defmodule Comma.TaskRequests do
     )
     |> Repo.update_all(set: [cft_reply_status: to, updated_at: now] ++ published)
     |> case do
-      {1, [settled]} ->
-        incoming_changed(settled.workspace_id)
-        {:ok, settled}
-
-      {0, _} ->
-        {:error, :cft_reply_not_pending}
+      {1, [settled]} -> {:ok, settled}
+      {0, _} -> {:error, :cft_reply_not_pending}
     end
   end
+
+  @doc """
+  The write of a `publishing` reply begins: `publishing` becomes
+  `publish_uncertain` (`{:ok, request}`), after which the delivery writes once.
+  For a request through a colleague's grant it holds the grant row, as
+  revoking it does (`revoke_grant/4`), and moves only while the grant is the
+  request's and active: a grant revoked meanwhile suppresses the reply
+  instead (`{:error, :grant_revoked}`), and nothing is written.
+  """
+  def begin_cft_reply_write(%TaskRequest{} = request) do
+    if CftPersonalHandoff.colleague?(request) do
+      Repo.transaction(fn ->
+        grant =
+          from(g in TaskRequestGrant,
+            where: g.id == ^to_string(request.grant_id),
+            lock: "FOR UPDATE"
+          )
+          |> Repo.one()
+
+        if granted?(grant, request) do
+          move_cft_reply(request, "publishing", "publish_uncertain")
+        else
+          with {:ok, _suppressed} <- move_cft_reply(request, "publishing", "suppressed"),
+               do: {:error, :grant_revoked}
+        end
+      end)
+      |> case do
+        {:ok, result} ->
+          incoming_changed(request.workspace_id)
+          result
+
+        {:error, _reason} = error ->
+          error
+      end
+    else
+      settle_cft_reply(request, "publishing", "publish_uncertain")
+    end
+  end
+
+  defp granted?(%TaskRequestGrant{status: "active", org_id: nil} = grant, request),
+    do:
+      grant.workspace_id == request.workspace_id and
+        grant.grantee_user_id == request.sender_user_id
+
+  defp granted?(_grant, _request), do: false
 
   defp cft_reply_request(user, session, workspace_id, request_id) do
     with {:ok, workspace} <- authorize_owner(user, session, workspace_id),
@@ -1915,7 +2096,7 @@ defmodule Comma.TaskRequests do
   defp cft_view(%TaskRequest{source: source} = request) do
     if CftPersonalHandoff.cft_personal?(request) do
       %{
-        "kind" => CftPersonalHandoff.kind(),
+        "kind" => source["cft_kind"],
         "org_name" => source["cft_org_name"],
         "swarm_name" => source["cft_swarm_name"],
         "destination" => CftPersonalHandoff.destination(source),

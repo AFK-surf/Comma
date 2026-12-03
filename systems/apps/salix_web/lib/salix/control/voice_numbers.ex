@@ -40,7 +40,7 @@ defmodule Salix.Control.VoiceNumbers do
   @max_voice_description 1_000
   # Each sample is a GPT-Live session.
   @previews_per_hour 30
-  @default_preferences %{"voice" => nil, "custom_voice" => nil, "router_calls" => false}
+  @default_preferences %{"voice" => nil, "custom_voice" => nil, "router_calls" => true}
 
   @type error ::
           :not_found

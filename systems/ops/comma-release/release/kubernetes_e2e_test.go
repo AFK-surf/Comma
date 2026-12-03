@@ -1704,12 +1704,12 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("cutover Job retains eviction protection in Kubernetes", func(t *testing.T) {
+	t.Run("online migration Job retains eviction protection in Kubernetes", func(t *testing.T) {
 		reset(t)
 		platform := KubectlPlatform{Kubectl: base, Spec: EnvironmentSpec{Namespace: namespace, Environment: "e2e"}}
-		name := "comma-release-e2e-protected-cutover"
+		name := "comma-release-e2e-protected-online"
 		job := platform.jobManifest(JobSpec{
-			Name: name, Stage: "cutover", Image: "busybox:1.36", Fence: "protected-cutover",
+			Name: name, Stage: "online", Image: "busybox:1.36", Fence: "protected-online",
 		}, map[string]string{
 			"COMMA_SECRETS_NAME": "comma-e2e", "INSTANCE_CONNECTION_NAME": "project:region:instance", "SALIX_CONFIG_SECRET_NAME": "salix-e2e",
 		})
@@ -1739,7 +1739,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got := actual.Spec.Template.Metadata.Annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"]; got != "false" {
-			t.Fatalf("stored cutover Job safe-to-evict = %q, want false", got)
+			t.Fatalf("stored online Job safe-to-evict = %q, want false", got)
 		}
 	})
 

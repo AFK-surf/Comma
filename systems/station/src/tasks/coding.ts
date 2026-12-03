@@ -39,6 +39,17 @@ export type Repo = {
   primary_branch?: string;
 };
 
+type RepoBranch = Pick<Repo, "owner" | "name" | "branch">;
+
+export function repoBranchOf(start: Json): RepoBranch | null {
+  const r = start?.repo;
+  if (r === null || typeof r !== "object") return null;
+  const { owner, name, branch } = r;
+  if (![owner, name].every((part) => typeof part === "string" && NAME.test(part) && part !== "." && part !== "..")) return null;
+  if (typeof branch !== "string" || !REF.test(branch)) return null;
+  return { owner, name, branch };
+}
+
 /// A coding Session's worktree, kept beside its workspace (`<session home>/coding.json`).
 export type Checkout = Repo & { worktree: string; clone: string };
 
@@ -77,18 +88,15 @@ const CHECK_PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 
 /// The repository a Task's `start` names, if it is well formed.
 export function repoOf(start: Json): Repo | null {
-  const r = start?.repo;
-  if (r === null || typeof r !== "object") return null;
-  const { owner, name, base_ref, branch, pull_request, isolated, primary_branch } = r;
-  if (typeof owner !== "string" || !NAME.test(owner) || typeof name !== "string" || !NAME.test(name)) return null;
-  if (typeof base_ref !== "string" || !REF.test(base_ref) || typeof branch !== "string" || !REF.test(branch)) return null;
+  const repo = repoBranchOf(start);
+  if (repo === null) return null;
+  const { base_ref, pull_request, isolated, primary_branch } = start.repo;
+  if (typeof base_ref !== "string" || !REF.test(base_ref)) return null;
   const carried = typeof pull_request === "number" && Number.isSafeInteger(pull_request) && pull_request > 0;
   const hasPrimary = typeof primary_branch === "string" && REF.test(primary_branch);
   return {
-    owner,
-    name,
+    ...repo,
     base_ref,
-    branch,
     ...(carried ? { pull_request } : {}),
     ...(isolated === true ? { isolated: true } : {}),
     ...(hasPrimary ? { primary_branch } : {}),
@@ -265,6 +273,44 @@ export class Coding {
       writeFileSync(join(dirname(workspace), "coding.json"), JSON.stringify(checkout));
       log.info("coding", "a coding session's checkout is made", { session, repo: `${repo.owner}/${repo.name}`, branch: repo.branch, isolated: repo.isolated === true });
       return checkout;
+    });
+  }
+
+  /// Releases this Session's branch so another worktree can take it. Detaching
+  /// at the current HEAD preserves the old worktree, index and local commits.
+  async detach(workspace: string): Promise<void> {
+    const checkout = this.get(workspace);
+    if (checkout === null || !existsSync(join(workspace, ".git"))) return;
+    await this.withCloneLock(checkout.clone, async () => {
+      const { stdout: branch } = await this.git(workspace, ["rev-parse", "--abbrev-ref", "HEAD"], QUICK_TIMEOUT_MS);
+      if (branch.trim() !== "HEAD") await this.git(workspace, ["checkout", "--detach", "HEAD"], QUICK_TIMEOUT_MS);
+    });
+  }
+
+  /// Git can reserve a branch even on a detached HEAD during a rebase or bisect.
+  async branchReleased(repo: RepoBranch): Promise<boolean> {
+    const clone = join(this.options.reposDir, "github.com", repo.owner, repo.name);
+    return this.withCloneLock(clone, async () => {
+      if (!existsSync(join(clone, ".git"))) return true;
+      const ref = `refs/heads/${repo.branch}`;
+      const { stdout } = await this.git(clone, ["worktree", "list", "--porcelain", "-z"], QUICK_TIMEOUT_MS);
+      for (const block of stdout.split("\0\0")) {
+        const [entry, ...attributes] = block.split("\0");
+        const path = entry.startsWith("worktree ") ? entry.slice("worktree ".length) : "";
+        if (path === "") continue;
+        if (attributes.includes(`branch ${ref}`)) return false;
+        if (!attributes.includes("detached")) continue;
+        if (!existsSync(path)) return false;
+
+        const { stdout: gitDir } = await this.git(path, ["rev-parse", "--absolute-git-dir"], QUICK_TIMEOUT_MS);
+        for (const file of ["rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"]) {
+          const marker = join(gitDir.trimEnd(), file);
+          if (!existsSync(marker)) continue;
+          const held = readFileSync(marker, "utf8").trim();
+          if (held === ref || (file === "BISECT_START" && held === repo.branch)) return false;
+        }
+      }
+      return true;
     });
   }
 

@@ -464,11 +464,13 @@ defmodule BridgeForTeams.Triage do
 
   def fetch_router_agent(_org, _agent_ref, _project), do: {:error, :not_found}
 
+  # Slack Triage never covers a `"cxo"` or `"privacy"` Project: it binds no
+  # Slack connect, and an org admin must not learn of it here.
   defp active_project?(
-         %Project{org_id: proj_org_id, archived_at: nil, salix_group_id: group_id},
+         %Project{org_id: proj_org_id, archived_at: nil, salix_group_id: group_id, kind: kind},
          org_id
        ),
-       do: proj_org_id == org_id and present?(group_id)
+       do: proj_org_id == org_id and present?(group_id) and kind == "standard"
 
   defp active_project?(_project, _org_id), do: false
 

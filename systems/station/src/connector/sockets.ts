@@ -8,6 +8,8 @@ import { readBinaryStreamFrame } from "./message.ts";
 import { AuthError, WebSocketHandshakeError } from "./status.ts";
 
 const HANDSHAKE_BODY_LIMIT = 4096;
+/** Bounded close handshake so a blackholed peer cannot keep a closed socket alive for ws's 30 s default. */
+export const WEBSOCKET_CLOSE_TIMEOUT_MS = 5_000;
 /** A dial through a proxy completes within this, or is given up: the direct dial has the rest of the connector's dial timeout. */
 export const PROXY_DIAL_TIMEOUT = Duration.seconds(10);
 
@@ -21,6 +23,8 @@ export type JsonSocket = {
   readonly receive: Effect.Effect<any, Error>;
   readonly ping: Effect.Effect<void>;
   readonly close: Effect.Effect<void>;
+  /** Immediate transport teardown for abnormal failures (read/write timeout, fatal). */
+  readonly abort?: (reason?: Error) => Effect.Effect<void>;
 };
 
 export class Sockets extends Context.Service<
@@ -44,7 +48,14 @@ export function jsonSocketOf(ws: WebSocket): JsonSocket {
     else if (item.ok) inbox.push(item.value);
   };
   let binary: ((data: Buffer) => void) | null = null;
+  let terminated = false;
+  const end = (error: Error) => {
+    ended ??= error;
+    binary = null;
+    for (const waiter of waiters.splice(0)) waiter({ ok: false, error: ended });
+  };
   ws.on("message", (data, isBinary) => {
+    if (ended) return;
     if (isBinary) {
       const frame = Buffer.isBuffer(data) ? data : Buffer.concat(data as Buffer[]);
       // A stream frame with its bytes comes in order with the JSON frames; any other binary frame is a packet.
@@ -65,13 +76,8 @@ export function jsonSocketOf(ws: WebSocket): JsonSocket {
       deliver({ ok: false, error: toError(e) });
     }
   });
-  ws.on("close", () => {
-    ended ??= new Error("socket closed");
-    for (const waiter of waiters.splice(0)) waiter({ ok: false, error: ended });
-  });
-  ws.on("error", (error) => {
-    ended ??= error;
-  });
+  ws.on("close", () => end(new Error("socket closed")));
+  ws.on("error", (error) => end(error));
   const socket: JsonSocket = {
     send: (frame) =>
       Effect.callback<void, Error>((done) => {
@@ -81,16 +87,30 @@ export function jsonSocketOf(ws: WebSocket): JsonSocket {
     receive: Effect.callback<unknown, Error>((done) => {
       if (inbox.length) return done(Effect.succeed(inbox.shift()));
       if (ended) return done(Effect.fail(ended));
-      waiters.push((item) => done(item.ok ? Effect.succeed(item.value) : Effect.fail(item.error)));
+      const waiter = (item: { ok: true; value: unknown } | { ok: false; error: Error }) => done(item.ok ? Effect.succeed(item.value) : Effect.fail(item.error));
+      waiters.push(waiter);
+      return Effect.sync(() => {
+        const index = waiters.indexOf(waiter);
+        if (index >= 0) waiters.splice(index, 1);
+      });
     }),
     sendBinary: (data) =>
       Effect.callback<void, Error>((done) => {
         if (ended) return done(Effect.fail(ended));
         ws.send(data, { binary: true }, (error) => done(error ? Effect.fail(error) : Effect.void));
       }),
-    onBinary: (handler) => void (binary = handler),
+    onBinary: (handler) => void (binary = ended ? null : handler),
     ping: Effect.sync(() => ws.ping()),
-    close: Effect.sync(() => ws.close()),
+    close: Effect.sync(() => {
+      end(new Error("socket closed"));
+      if (!terminated) ws.close();
+    }),
+    abort: (reason) =>
+      Effect.sync(() => {
+        terminated = true;
+        end(reason ?? new Error("socket closed"));
+        ws.terminate();
+      }),
   };
   return socket;
 }
@@ -98,7 +118,13 @@ export function jsonSocketOf(ws: WebSocket): JsonSocket {
 /** One WebSocket to `url`: direct, or through `agent`. */
 const open = (url: string, headers: Record<string, string>, agent?: Agent) =>
   Effect.callback<JsonSocket, Error>((resume) => {
-    const ws = new WebSocket(url, { headers, maxPayload: 16 * 1024 * 1024, ...(agent ? { agent } : {}) });
+    const options: WebSocket.ClientOptions & { closeTimeout?: number } = {
+      headers,
+      maxPayload: 16 * 1024 * 1024,
+      closeTimeout: WEBSOCKET_CLOSE_TIMEOUT_MS,
+      ...(agent ? { agent } : {}),
+    };
+    const ws = new WebSocket(url, options);
     const opened = new Promise<void>((resolve, reject) => {
       ws.once("open", () => resolve());
       ws.once("error", reject);

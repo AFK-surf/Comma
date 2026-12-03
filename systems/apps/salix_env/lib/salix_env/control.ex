@@ -19,7 +19,7 @@ defmodule SalixEnv.Control do
   # A device's one access value, as its station reports it (systems/station/src/device/access.ts).
   @access_levels ~w(off read full)
   # What a station's Tasks may choose to run there: models by runtime, as its profiles enable them.
-  @task_model_runtimes ~w(claude codex)
+  @task_model_runtimes ~w(claude codex agy grok devin hermes kiro dsh pi cursor copilot)
   @task_model_limit 64
   @lan_gateway_methods ~w(lan_http_request http_request lan_discover lan_tcp_dial udp_request lan_script)
   @lan_script_fields ~w(api max_source_bytes max_result_bytes max_timeout_ms heap_bytes max_request_bytes)

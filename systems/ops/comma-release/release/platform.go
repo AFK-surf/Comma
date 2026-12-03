@@ -797,9 +797,9 @@ end)`
 	for key, value := range annotations {
 		podAnnotations[key] = value
 	}
-	if spec.Stage == "cutover" || spec.Stage == "legacy-cutover" {
-		podAnnotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "false"
-	}
+	// Every release Job runs one Pod with backoffLimit 0, so an autoscaler scale-down eviction
+	// fails the stage. Online migrations can run for the step's whole timeout, like cutover.
+	podAnnotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "false"
 	_, releaseSubsystems, _ := alertRouterSelection(replacements)
 	// Release Jobs load the same runtime configuration as the serving pods, so they need the same
 	// environment; without it runtime.exs falls back to config_env() and validates staging as production.

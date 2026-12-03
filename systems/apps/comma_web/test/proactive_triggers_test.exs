@@ -139,6 +139,47 @@ defmodule CommaWeb.ProactiveTriggersTest do
                @now
              )
     end
+
+    test "strips pre-rename cue:meeting-preparation legacy blocks while keeping human text and current comma blocks" do
+      events = [
+        %{
+          "id" => "evt_legacy",
+          "summary" => "Cue Team's Stand-up Meeting",
+          "htmlLink" => "https://calendar.google.com/event/evt_legacy",
+          "start" => %{"dateTime" => "2026-11-25T06:00:00Z"},
+          "end" => %{"dateTime" => "2026-11-25T06:30:00Z"},
+          "attendees" => ["pengxiao@cue.surf"],
+          "attendeeCount" => 12,
+          "description" =>
+            "<!-- cue:meeting-preparation:begin --><h3>Meeting preparation</h3>" <>
+              "<p>9月11日站会摘要 Synchronicity #156 Cue #1717</p>" <>
+              "<!-- cue:meeting-preparation:end -->"
+        },
+        %{
+          "id" => "evt_fresh",
+          "summary" => "Fresh Stand-up",
+          "htmlLink" => "https://calendar.google.com/event/evt_fresh",
+          "start" => %{"dateTime" => "2026-11-25T06:05:00Z"},
+          "end" => %{"dateTime" => "2026-11-25T06:35:00Z"},
+          "attendees" => ["pengxiao@cue.surf"],
+          "attendeeCount" => 12,
+          "description" =>
+            "<!-- comma:meeting-preparation:begin --><h3>Meeting preparation</h3>" <>
+              "<p>VAMO spend cap and PAYG</p><!-- comma:meeting-preparation:end -->"
+        }
+      ]
+
+      [legacy_cand, fresh_cand] = ProactiveMeetingPrep.from_events(events, @now_ms)
+      refute legacy_cand["excerpt"] =~ "cue:meeting-preparation"
+      refute legacy_cand["excerpt"] =~ "#1717"
+      assert fresh_cand["excerpt"] =~ "VAMO spend cap and PAYG"
+
+      truncated =
+        "Agenda notes\n" <>
+          "<!-- cue:meeting-preparation:begin --><h3>Meeting preparation</h3><p>Cue #1710"
+
+      assert SalixMeet.CalendarPreparation.strip_legacy_block(truncated) == "Agenda notes"
+    end
   end
 
   describe "ProactiveWebRadar" do
@@ -538,29 +579,10 @@ defmodule CommaWeb.ProactiveTriggersTest do
       end
     end
 
-    test "ProactiveWebRadar.search_query/2 disambiguates short single-word terms with allowlisted category hints only" do
-      # Short single-word English names append at most two static public category hints without leaking private names.
-      assert ProactiveWebRadar.search_query("Comma", [
-               "duty: Owns Comma AI personal assistant for SecretCustomerX"
-             ]) == ~s("Comma" AI assistant)
-
-      assert ProactiveWebRadar.search_query("Cue", [
-               "职责: 开发 Cue 的 iOS 客户端、聊天界面"
-             ]) == ~s("Cue" iOS app)
-
-      # Already-distinctive terms stay exact quoted queries.
-      assert ProactiveWebRadar.search_query("Medalsmith", ["duty: 3D SVG medal app"]) ==
-               ~s("Medalsmith")
-
-      assert ProactiveWebRadar.search_query("PinShot", ["duty: screenshot tool"]) ==
-               ~s("PinShot")
-
-      assert ProactiveWebRadar.search_query("still.fail", ["duty: AI workspace"]) ==
-               ~s("still.fail")
-
-      # Without matching category hints, short words fall back cleanly to the quoted term.
-      assert ProactiveWebRadar.search_query("Comma", ["duty: SecretProjectAlpha"]) ==
-               ~s("Comma")
+    test "ProactiveWebRadar.search_query/1 quotes trimmed watched terms verbatim" do
+      assert ProactiveWebRadar.search_query("  Comma AI  ") == ~s("Comma AI")
+      assert ProactiveWebRadar.search_query("Medalsmith") == ~s("Medalsmith")
+      assert ProactiveWebRadar.search_query("still.fail") == ~s("still.fail")
     end
   end
 

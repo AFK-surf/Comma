@@ -128,11 +128,14 @@ defmodule CommaWeb.TeamWorkspaceAdminGeneralEndpointsTest do
              "team_projection_version" => 1
            } = body
 
-    assert {:ok, 1} = Reconciler.settle_aggregate("team_workspace_projection", ctx.org.id)
+    # The projection settles before PATCH returns, so every member's Workspace is already current.
+    assert {:ok, 0} = Reconciler.settle_aggregate("team_workspace_projection", ctx.org.id)
 
     for who <- [ctx.owner, ctx.member] do
       row = Repo.get!(Workspace, who.ws["id"])
-      assert {row.name, row.org_slug, row.org_projection_version} == {"Acme Team", slug, 1}
+
+      assert {row.name, row.org_slug, row.org_icon_hash, row.org_projection_version} ==
+               {"Acme Team", slug, body["icon_hash"], 1}
     end
 
     [audit] =

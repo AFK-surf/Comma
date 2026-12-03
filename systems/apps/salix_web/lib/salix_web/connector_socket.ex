@@ -520,14 +520,22 @@ defmodule SalixWeb.ConnectorSocket do
         # this is kept, the Task's open streams are told if it is new
         # (`sandbox_told/3`).
         operation =
-          if state.workload_owner == "coding_task",
-            do: %{
-              kind: :metadata,
-              patch: patch,
-              notify_owner_email?: notify_owner_email?,
-              sandbox_says: SalixWeb.CodingSandboxes.station_says(m["capabilities"])
-            },
-            else: %{kind: :metadata, patch: patch, notify_owner_email?: notify_owner_email?}
+          %{
+            kind: :metadata,
+            patch: patch,
+            heard_at: nil,
+            notify_owner_email?: notify_owner_email?
+          }
+          |> then(fn op ->
+            if state.workload_owner == "coding_task",
+              do:
+                Map.put(
+                  op,
+                  :sandbox_says,
+                  SalixWeb.CodingSandboxes.station_says(m["capabilities"])
+                ),
+              else: op
+          end)
 
         {:ok, enqueue_control(operation, note_device_access(m, state))}
 
@@ -538,13 +546,19 @@ defmodule SalixWeb.ConnectorSocket do
   end
 
   defp handle_message(%{"type" => "heartbeat"}, state) do
+    heard_at = SystemsClock.system_time(:millisecond)
+
     state = %{
       state
       | last_peer_heartbeat_ms: monotonic_ms(),
         peer_heartbeats: state.peer_heartbeats + 1
     }
 
-    {:ok, enqueue_control(%{kind: :heartbeat}, state)}
+    {:ok,
+     enqueue_control(
+       %{kind: :heartbeat, patch: nil, heard_at: heard_at, notify_owner_email?: false},
+       state
+     )}
   end
 
   # Connector-originated runtime/meeting lanes are refused for scoped runs
@@ -1806,18 +1820,42 @@ defmodule SalixWeb.ConnectorSocket do
 
   defp merge_control(nil, incoming), do: incoming
   defp merge_control(current, nil), do: current
-  defp merge_control(%{kind: :metadata} = current, %{kind: :heartbeat}), do: current
-  defp merge_control(%{kind: :heartbeat}, %{kind: :metadata} = incoming), do: incoming
-  defp merge_control(%{kind: :heartbeat}, %{kind: :heartbeat} = incoming), do: incoming
 
-  defp merge_control(%{kind: :metadata} = current, %{kind: :metadata} = incoming) do
-    merged = %{incoming | patch: Map.merge(current.patch, incoming.patch)}
+  defp merge_control(current, incoming) when is_map(current) and is_map(incoming) do
+    patch = merge_control_patch(Map.get(current, :patch), Map.get(incoming, :patch))
+    heard_at = max_heard_at(Map.get(current, :heard_at), Map.get(incoming, :heard_at))
+
+    notify_owner_email? =
+      Map.get(current, :notify_owner_email?, false) or
+        Map.get(incoming, :notify_owner_email?, false)
+
+    merged = %{
+      kind: if(is_map(patch), do: :metadata, else: :heartbeat),
+      patch: patch,
+      heard_at: heard_at,
+      notify_owner_email?: notify_owner_email?
+    }
 
     # What the sandbox says is in the newer one that carries it.
-    if Map.has_key?(current, :sandbox_says) and not Map.has_key?(incoming, :sandbox_says),
-      do: Map.put(merged, :sandbox_says, current.sandbox_says),
-      else: merged
+    cond do
+      Map.has_key?(incoming, :sandbox_says) ->
+        Map.put(merged, :sandbox_says, incoming.sandbox_says)
+
+      Map.has_key?(current, :sandbox_says) ->
+        Map.put(merged, :sandbox_says, current.sandbox_says)
+
+      true ->
+        merged
+    end
   end
+
+  defp merge_control_patch(nil, incoming), do: incoming
+  defp merge_control_patch(current, nil), do: current
+  defp merge_control_patch(current, incoming), do: Map.merge(current, incoming)
+
+  defp max_heard_at(nil, b), do: b
+  defp max_heard_at(a, nil), do: a
+  defp max_heard_at(a, b), do: max(a, b)
 
   # What a coding Task's sandbox said of itself is kept: when it is not what
   # the Task's streams were last told, they are told, and it is remembered.
@@ -1846,7 +1884,8 @@ defmodule SalixWeb.ConnectorSocket do
         kind, reason -> {:error, {kind, reason}}
       end
 
-    kind = if operation.kind == :metadata, do: "connector_metadata", else: "connector_heartbeat"
+    kind =
+      if is_map(Map.get(operation, :patch)), do: "connector_metadata", else: "connector_heartbeat"
     outcome = if control_success?(result), do: "ok", else: "error"
 
     Salix.Telemetry.emit_operation(
@@ -1875,12 +1914,12 @@ defmodule SalixWeb.ConnectorSocket do
     end
   end
 
-  defp execute_registry_control(%{kind: :metadata, patch: patch} = operation, state) do
+  defp execute_registry_control(%{patch: patch} = operation, state) when is_map(patch) do
     result =
       Registry.update_meta(
         state.connector_run_id,
         &Map.merge(&1, patch),
-        control_registry_opts(state)
+        control_registry_opts(state, Map.get(operation, :heard_at))
       )
 
     if control_persisted?(result) and get_in(patch, ["capabilities", "runtime_auth_v1"]) == true do
@@ -1894,12 +1933,16 @@ defmodule SalixWeb.ConnectorSocket do
     result
   end
 
-  defp execute_registry_control(%{kind: :heartbeat}, state) do
-    Registry.heartbeat(state.connector_run_id, control_registry_opts(state))
+  defp execute_registry_control(operation, state) do
+    Registry.heartbeat(
+      state.connector_run_id,
+      control_registry_opts(state, Map.get(operation, :heard_at))
+    )
   end
 
-  defp control_registry_opts(state) do
-    [connection_generation: state.connection_generation, owner_node: to_string(node())]
+  defp control_registry_opts(state, heard_at) do
+    opts = [connection_generation: state.connection_generation, owner_node: to_string(node())]
+    if is_integer(heard_at), do: Keyword.put(opts, :heartbeat_at, heard_at), else: opts
   end
 
   defp control_success?(:ok), do: true

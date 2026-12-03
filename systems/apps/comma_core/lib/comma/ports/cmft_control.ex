@@ -167,6 +167,14 @@ defmodule Comma.Ports.CmftControl do
   def project_mcp_context(project_id, device_id),
     do: rpc(:project_mcp_context, [project_id, device_id])
 
+  @doc "See `BridgeForTeams.Cmft.claim_request_thread/4`."
+  def claim_request_thread(thread_key, project_id, salix_group_id, attrs),
+    do: rpc(:claim_request_thread, [thread_key, project_id, salix_group_id, attrs])
+
+  @doc "See `BridgeForTeams.Cmft.swarm_request_binding/2`."
+  def swarm_request_binding(project_id, thread_key),
+    do: rpc(:swarm_request_binding, [project_id, thread_key])
+
   def thread_affinity(thread_key, project_id),
     do: rpc(:thread_affinity, [thread_key, project_id])
 

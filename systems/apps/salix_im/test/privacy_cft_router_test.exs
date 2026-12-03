@@ -1,0 +1,824 @@
+defmodule SalixIM.PrivacyCftRouterTest do
+  @moduledoc """
+  The global privacy Feishu / Lark bot (`SalixIM.PrivacyCftRouter`): a
+  `privacy` Group's connect routes each chat to its own Worker and Task, on
+  the request URL and the long connection of both providers, and keeps
+  nothing else of what it hears or says.
+  """
+
+  use SystemsClock.Case, async: false
+  use SalixStore.QueueCase, queues: [:conversation_search_jobs]
+
+  alias SalixIM.{
+    Conversations,
+    LarkInbound,
+    PrivacyCftRouter,
+    ProviderHTTP,
+    RouterConversationInput
+  }
+
+  alias SalixIM.TestSupport.BanditServer
+  alias SalixStore.{CasRecord, Ids, Keys, PrivacyCftBindings, Repo}
+  alias SalixStore.GroupTriage, as: TriageStore
+
+  @bot "ou_bot_self"
+  @human "ou_alice"
+  @token "verification-token"
+  @tenant_key "tk_home"
+  @chat_a "oc_privacy_a"
+  @chat_b "oc_privacy_b"
+  @chat_ext "oc_privacy_external"
+  @chat_unknown "oc_privacy_unknown"
+
+  defmodule API do
+    @moduledoc """
+    Feishu's and Lark's OpenAPI. Every call is reported to the test. A chat
+    read answers `external` for the chats the test knows and fails for any
+    other; `om_bot_said` is the bot's own message.
+    """
+    import Plug.Conn
+
+    def init(test_pid), do: test_pid
+
+    def call(conn, test_pid) do
+      {:ok, raw, conn} = read_body(conn)
+      body = if raw == "", do: %{}, else: Jason.decode!(raw)
+      ["open-apis" | path] = conn.path_info
+      SystemsRuntime.Proc.send(test_pid, {:open_api, conn.method, path, body})
+
+      {status, data} =
+        case {conn.method, path} do
+          {_, ["auth", "v3", "tenant_access_token", "internal"]} ->
+            {200, %{"code" => 0, "tenant_access_token" => "t", "expire" => 7200}}
+
+          {"GET", ["im", "v1", "chats", "oc_privacy_a"]} ->
+            # A test may turn chat A external, or make it unreadable, later.
+            case SystemsRuntime.get_env(:salix_im, :privacy_test_chat_a, :internal) do
+              :internal ->
+                {200,
+                 %{"code" => 0, "data" => %{"chat_id" => "oc_privacy_a", "external" => false}}}
+
+              :external ->
+                {200,
+                 %{"code" => 0, "data" => %{"chat_id" => "oc_privacy_a", "external" => true}}}
+
+              :unreadable ->
+                {500, %{"code" => 99_991_400, "msg" => "unavailable"}}
+            end
+
+          {"GET", ["im", "v1", "chats", "oc_privacy_b"]} ->
+            {200, %{"code" => 0, "data" => %{"chat_id" => "oc_privacy_b", "external" => false}}}
+
+          {"GET", ["im", "v1", "chats", "oc_privacy_external"]} ->
+            {200,
+             %{"code" => 0, "data" => %{"chat_id" => "oc_privacy_external", "external" => true}}}
+
+          {"GET", ["im", "v1", "chats", _unknown]} ->
+            {500, %{"code" => 99_991_400, "msg" => "unavailable"}}
+
+          {"GET", ["im", "v1", "messages", "om_bot_said"]} ->
+            {200,
+             %{
+               "code" => 0,
+               "data" => %{
+                 "items" => [
+                   %{
+                     "message_id" => "om_bot_said",
+                     "sender" => %{"id" => "ou_bot_self", "sender_type" => "app"}
+                   }
+                 ]
+               }
+             }}
+
+          {"GET", ["im", "v1", "messages", id]} ->
+            {200,
+             %{
+               "code" => 0,
+               "data" => %{
+                 "items" => [
+                   %{"message_id" => id, "sender" => %{"id" => "ou_bob", "sender_type" => "user"}}
+                 ]
+               }
+             }}
+
+          _other ->
+            {200, %{"code" => 0, "msg" => "ok", "data" => %{"message_id" => "om_sent"}}}
+        end
+
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(status, Jason.encode!(data))
+    end
+  end
+
+  defmodule Capture do
+    @moduledoc "Mirror and record outboxes: each call is reported to the test."
+    def append(row, kind), do: report({:mirror, kind, row})
+    def record_batch(_rows), do: :ok
+
+    defp report(message) do
+      SystemsRuntime.Proc.send(SystemsRuntime.get_env(:salix_im, :privacy_test_pid), message)
+      :ok
+    end
+  end
+
+  defmodule AppStore do
+    @moduledoc "The Feishu app whose verification token signs the request URL callbacks."
+    def get_feishu_tenant_app(_tenant_id, _app_id),
+      do: {:ok, %{"app_id" => "", "verification_token" => "verification-token"}}
+  end
+
+  setup ctx do
+    SalixAgent.TestSupport.stop_all_agents()
+    prev_backend = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    prev_api = {
+      SystemsRuntime.get_env(:salix_im, :feishu_api_base_url),
+      SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
+    }
+
+    api_base = BanditServer.serve!(API, SystemsRuntime.Proc.self()) <> "/open-apis"
+    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, api_base)
+    SystemsRuntime.put_env(:salix_im, :lark_api_base_url, api_base)
+    SalixIM.Provider.Feishu.API.reset_token_cache()
+    SalixIM.Provider.Lark.API.reset_token_cache()
+    start_supervised!(SalixStore.S3.Fake)
+    :ok = SalixStore.S3.Fake.reset()
+
+    for {key, value} <- [
+          privacy_test_pid: SystemsRuntime.Proc.self(),
+          feishu_message_mirror_mod: Capture,
+          feishu_message_mirror_outbox: Capture,
+          lark_message_record_mod: Capture,
+          lark_message_record_outbox: Capture,
+          provider_app_store_mod: AppStore
+        ],
+        do: SystemsRuntime.Test.put_env(:salix_im, key, value)
+
+    Repo.query!(
+      "TRUNCATE lark_suite_triage_sources, lark_suite_triage_chats, lark_suite_triage_batches"
+    )
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+      SystemsRuntime.put_env(:salix_store, :s3_backend, prev_backend)
+
+      for {key, value} <-
+            Enum.zip([:feishu_api_base_url, :lark_api_base_url], Tuple.to_list(prev_api)) do
+        if value,
+          do: SystemsRuntime.put_env(:salix_im, key, value),
+          else: SystemsRuntime.delete_env(:salix_im, key)
+      end
+    end)
+
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    group_id = Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(group_id)
+
+    router =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        role: "router",
+        group_id: group_id
+      })
+
+    SalixAgent.TestSupport.create_control_group!(group_id, %{
+      "router_agent_id" => router["agent_id"],
+      "billing_owner" => %{"salix_tenant_id" => tenant_id},
+      "project_kind" => Map.get(ctx, :kind, "privacy")
+    })
+
+    suffix = SystemsRuntime.Proc.unique_integer([:positive])
+    provider = ctx.provider
+
+    connect = %{
+      "provider" => provider,
+      "tenant_id" => tenant_id,
+      "group_id" => group_id,
+      "connect_id" => "con_#{provider}_#{suffix}",
+      "app_id" => "cli_#{provider}_#{suffix}",
+      "app_name" => "PrivacyBot",
+      "app_secret" => "secret",
+      "verification_token" => @token,
+      "bot_open_id" => @bot,
+      "events" => "socket",
+      "status" => "connected",
+      "created_at" => 1,
+      "updated_at" => 1
+    }
+
+    {:ok, _created} =
+      CasRecord.create(Keys.ctl_im_connect(group_id, connect["connect_id"]), connect)
+
+    # A triage source and chat that a standard Group would feed.
+    {:ok, _source} =
+      TriageStore.upsert_source(%{
+        tenant_id: tenant_id,
+        provider: provider,
+        connect_id: connect["connect_id"],
+        group_id: group_id,
+        router_agent_id: router["agent_id"],
+        enabled: true
+      })
+
+    {:ok, _chat} =
+      TriageStore.add_or_enable_chat(%{
+        tenant_id: tenant_id,
+        provider: provider,
+        connect_id: connect["connect_id"],
+        group_id: group_id,
+        chat_id: @chat_a,
+        chat_name: "Privacy A"
+      })
+
+    %{group_id: group_id, connect: connect, router: router}
+  end
+
+  # ---- events ----
+
+  defp message(message_id, chat_id, opts) do
+    %{
+      "schema" => "2.0",
+      "header" => %{
+        "event_id" => "ev_" <> message_id,
+        "event_type" => "im.message.receive_v1",
+        "tenant_key" => @tenant_key,
+        "token" => @token
+      },
+      "event" => %{
+        "sender" => %{
+          "sender_id" => %{"open_id" => Keyword.get(opts, :sender, @human)},
+          "sender_type" => "user",
+          "tenant_key" => Keyword.get(opts, :sender_tenant, @tenant_key)
+        },
+        "message" =>
+          %{
+            "message_id" => message_id,
+            "chat_id" => chat_id,
+            "chat_type" => Keyword.get(opts, :chat_type, "group"),
+            "message_type" => "text",
+            "create_time" => "1795080000000",
+            "content" => Jason.encode!(%{"text" => Keyword.get(opts, :text, "hello")}),
+            "mentions" => Keyword.get(opts, :mentions, [])
+          }
+          |> then(&if(opts[:parent], do: Map.put(&1, "parent_id", opts[:parent]), else: &1))
+      }
+    }
+  end
+
+  defp mention(message_id, chat_id, text \\ "help"),
+    do:
+      message(message_id, chat_id,
+        text: "@_user_1 " <> text,
+        mentions: [%{"key" => "@_user_1", "id" => %{"open_id" => @bot}, "name" => "PrivacyBot"}]
+      )
+
+  defp p2p(message_id, chat_id, opts \\ []),
+    do: message(message_id, chat_id, Keyword.put(opts, :chat_type, "p2p"))
+
+  defp left(event_id, chat_id, event_type \\ "im.chat.member.bot.deleted_v1"),
+    do: %{
+      "schema" => "2.0",
+      "header" => %{
+        "event_id" => event_id,
+        "event_type" => event_type,
+        "tenant_key" => @tenant_key,
+        "token" => @token
+      },
+      "event" => %{"chat_id" => chat_id, "operator_id" => %{"open_id" => @human}}
+    }
+
+  defp recall(message_id, chat_id),
+    do: %{
+      "schema" => "2.0",
+      "header" => %{
+        "event_id" => "ev_recall_" <> message_id,
+        "event_type" => "im.message.recalled_v1",
+        "tenant_key" => @tenant_key,
+        "token" => @token
+      },
+      "event" => %{"message_id" => message_id, "chat_id" => chat_id}
+    }
+
+  defp socket("feishu", connect, env), do: ProviderHTTP.handle_feishu_socket_event(connect, env)
+  defp socket("lark", connect, env), do: LarkInbound.handle_socket_event(connect, env)
+
+  defp request_url("feishu", connect, env) do
+    connect
+    |> Map.put("events", "webhook")
+    |> ProviderHTTP.handle_feishu_event(env, [], Jason.encode!(env))
+  end
+
+  defp request_url("lark", connect, env),
+    do:
+      LarkInbound.handle_event(Map.put(connect, "events", "webhook"), env, [], Jason.encode!(env))
+
+  # ---- what an event left behind ----
+
+  defp binding(connect, chat_id),
+    do: PrivacyCftBindings.get(connect["group_id"], connect["connect_id"], chat_id)
+
+  defp task_texts(group_id, conversation_id) do
+    {:ok, messages} =
+      Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 100)
+
+    for %{"actor_type" => "provider_user"} = message <- messages,
+        %{"type" => "text", "text" => text} <- List.wrap(message["content"]),
+        do: text
+  end
+
+  defp router_messages(group_id) do
+    {:ok, conversation} = RouterConversationInput.ensure(group_id)
+
+    {:ok, messages} =
+      Conversations.list_group_conversation_messages(
+        group_id,
+        conversation["conversation_id"],
+        limit: 100
+      )
+
+    Enum.filter(messages, &is_map(&1["agent_input"]))
+  end
+
+  # Receipts, observations, thread marks and thread bindings of a connect all
+  # live under `ctl/im_*`; the connect record itself is the only one there.
+  defp kept_im_keys(connect) do
+    {:ok, objects} = SalixStore.S3.list_all("ctl/im_")
+
+    objects
+    |> Enum.map(& &1.key)
+    |> Enum.reject(&(&1 == Keys.ctl_im_connect(connect["group_id"], connect["connect_id"])))
+  end
+
+  # Answered, so the platform does not send the event again.
+  defp answered?({:ok, _answer}), do: true
+  defp answered?({:error, {:ignored, _reason}}), do: true
+  defp answered?(_failed), do: false
+
+  defp triaged? do
+    Repo.query!("SELECT count(*) FROM lark_suite_triage_batches").rows != [[0]]
+  end
+
+  for provider <- ~w(feishu lark) do
+    @tag provider: provider
+    test "#{provider}: each chat gets its own Worker and Task, and nothing else is kept", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      assert {:ok, _} = socket(provider, connect, mention("om_a1", @chat_a, "first in A"))
+      assert {:ok, _} = request_url(provider, connect, mention("om_b1", @chat_b, "first in B"))
+      assert {:ok, _} = request_url(provider, connect, mention("om_a2", @chat_a, "second in A"))
+      # A reply to the bot's own message needs no mention.
+      assert {:ok, _} =
+               socket(provider, connect, message("om_a3", @chat_a, parent: "om_bot_said"))
+
+      # A redelivered message is one message.
+      assert {:ok, _} = socket(provider, connect, mention("om_a1", @chat_a, "first in A"))
+
+      assert {:ok, a} = binding(connect, @chat_a)
+      assert {:ok, b} = binding(connect, @chat_b)
+      assert a["status"] == "active" and b["status"] == "active"
+      assert a["external"] == false and b["external"] == false
+      assert a["worker_agent_id"] != b["worker_agent_id"]
+      assert a["conversation_id"] != b["conversation_id"]
+
+      assert task_texts(group_id, a["conversation_id"]) == ["first in A", "second in A", "hello"]
+      assert task_texts(group_id, b["conversation_id"]) == ["first in B"]
+
+      {:ok, worker} = SalixAgent.Control.get_record(a["worker_agent_id"])
+      assert worker["purpose"] == SalixAgent.PrivacyCftPolicy.purpose()
+      assert worker["hidden"] == true
+      refute SalixAgent.Control.archived?(worker)
+
+      assert {:ok, %{"chat_id" => @chat_a, "external" => false}} =
+               PrivacyCftBindings.worker_scope(a["worker_agent_id"])
+
+      # The Task is that chat's alone: the Router is in it in name only.
+      {:ok, task} = Conversations.get_group_conversation_record(group_id, a["conversation_id"])
+      assert Conversations.privacy_task?(task)
+
+      {:ok, %{"participants" => participants}} =
+        Conversations.list_group_conversation_participants(group_id, a["conversation_id"])
+
+      delegator = Enum.find(participants, &(&1["role_label"] == "delegator"))
+      assert delegator["notification_filter"] == %{"messages" => "none", "statuses" => "none"}
+
+      # Ambient talk, a reply to someone else and a recall are for nobody.
+      assert answered?(socket(provider, connect, message("om_a4", @chat_a, text: "chatting")))
+
+      assert answered?(
+               request_url(provider, connect, message("om_a5", @chat_a, parent: "om_someone"))
+             )
+
+      assert answered?(socket(provider, connect, recall("om_a1", @chat_a)))
+      assert task_texts(group_id, a["conversation_id"]) == ["first in A", "second in A", "hello"]
+      assert binding(connect, "oc_never_mentioned") == :none
+
+      # Nothing reached the Router, the mirror, the record, triage or the
+      # connect's observations, receipts and thread marks.
+      assert router_messages(group_id) == []
+      refute_received {:mirror, _kind, _row}
+      refute triaged?()
+      assert kept_im_keys(connect) == []
+    end
+
+    @tag provider: provider
+    test "#{provider}: an external or unreadable chat is external; a home p2p is internal",
+         ctx do
+      %{connect: connect} = ctx
+      provider = connect["provider"]
+
+      assert {:ok, _} = socket(provider, connect, mention("om_x1", @chat_ext))
+      assert {:ok, _} = socket(provider, connect, mention("om_u1", @chat_unknown))
+      assert {:ok, _} = socket(provider, connect, p2p("om_p1", "oc_p2p_home"))
+
+      assert {:ok, _} =
+               socket(provider, connect, p2p("om_p2", "oc_p2p_guest", sender_tenant: "tk_other"))
+
+      assert {:ok, %{"external" => true} = ext} = binding(connect, @chat_ext)
+      assert {:ok, %{"external" => true}} = binding(connect, @chat_unknown)
+      assert {:ok, %{"external" => false}} = binding(connect, "oc_p2p_home")
+      assert {:ok, %{"external" => true}} = binding(connect, "oc_p2p_guest")
+
+      assert {:ok, %{"external" => true}} =
+               PrivacyCftBindings.worker_scope(ext["worker_agent_id"])
+    end
+
+    @tag provider: provider
+    test "#{provider}: leaving a chat forgets it; coming back starts afresh", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      for {event_type, deliver} <- [
+            {"im.chat.member.bot.deleted_v1", &socket/3},
+            {"im.chat.disbanded_v1", &request_url/3}
+          ] do
+        assert {:ok, _} = socket(provider, connect, mention("om_before_" <> event_type, @chat_a))
+        assert {:ok, before} = binding(connect, @chat_a)
+
+        assert {:ok, _} =
+                 deliver.(provider, connect, left("ev_" <> event_type, @chat_a, event_type))
+
+        assert binding(connect, @chat_a) == :none
+        assert PrivacyCftBindings.worker_scope(before["worker_agent_id"]) == :none
+        {:ok, worker} = SalixAgent.Control.get_record(before["worker_agent_id"])
+        assert SalixAgent.Control.archived?(worker)
+
+        refute match?(
+                 {:ok, _},
+                 Conversations.get_group_conversation_record(group_id, before["conversation_id"])
+               )
+
+        # Leaving again is nothing new.
+        assert answered?(deliver.(provider, connect, left("ev_again_" <> event_type, @chat_a)))
+
+        assert {:ok, _} = socket(provider, connect, mention("om_after_" <> event_type, @chat_a))
+        assert {:ok, again} = binding(connect, @chat_a)
+        assert again["worker_agent_id"] != before["worker_agent_id"]
+        assert again["conversation_id"] != before["conversation_id"]
+        assert task_texts(group_id, again["conversation_id"]) == ["help"]
+
+        assert :ok = PrivacyCftRouter.retire(again)
+      end
+    end
+
+    @tag provider: provider
+    test "#{provider}: an idle chat is retired by the sweep", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      assert {:ok, _} = socket(provider, connect, mention("om_idle", @chat_a))
+      assert {:ok, _} = socket(provider, connect, mention("om_busy", @chat_b))
+      assert {:ok, idle} = binding(connect, @chat_a)
+
+      {:ok, _} =
+        PrivacyCftBindings.update(group_id, connect["connect_id"], @chat_a, fn current ->
+          Map.put(current, "last_active_at", 1)
+        end)
+
+      assert :ok = PrivacyCftRouter.sweep(group_id)
+
+      assert binding(connect, @chat_a) == :none
+      assert {:ok, %{"status" => "active"}} = binding(connect, @chat_b)
+      {:ok, worker} = SalixAgent.Control.get_record(idle["worker_agent_id"])
+      assert SalixAgent.Control.archived?(worker)
+    end
+
+    @tag provider: provider
+    test "#{provider}: the long connection reads no history back", ctx do
+      %{connect: connect} = ctx
+
+      assert 0 =
+               SalixIM.LarkSocket.CatchUp.run(connect, 0, fn _connect, _env ->
+                 flunk("a privacy connect replays nothing")
+               end)
+
+      refute_received {:open_api, _method, _path, _body}
+    end
+
+    @tag provider: provider, kind: "cxo"
+    test "#{provider}: a cxo Group's message never goes to a privacy Worker", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      # The sender is not on the cxo Group's whitelist (`LarkSuiteInboundGateTest`).
+      assert {:observe_only, :not_in_inbound_whitelist} =
+               SalixIM.LarkSuiteInboundGate.admit(provider, connect, mention("om_c", @chat_a))
+
+      assert {:ok, _} = socket(provider, connect, mention("om_c", @chat_a))
+      assert binding(connect, @chat_a) == :none
+      assert router_messages(group_id) == []
+    end
+  end
+
+  defp drain_search do
+    Enum.reduce_while(1..50, 0, fn _, count ->
+      case SalixStore.ConversationSearch.claim_one("privacy-test", 30_000) do
+        {:ok, claim} when is_map(claim) ->
+          :ok = SalixIM.ConversationSearchProjection.process_claim(claim)
+          _ = SalixStore.ConversationSearch.complete(claim)
+          {:cont, count + 1}
+
+        _none ->
+          {:halt, count}
+      end
+    end)
+  end
+
+  defp diagnostics do
+    receive do
+      {:diag, diagnostic} -> [diagnostic | diagnostics()]
+    after
+      0 -> []
+    end
+  end
+
+  defp capture_diagnostics do
+    me = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.Test.put_env(
+      :salix_im,
+      :diagnostic_sink,
+      &SystemsRuntime.Proc.send(me, {:diag, &1})
+    )
+  end
+
+  for provider <- ~w(feishu lark) do
+    @tag provider: provider
+    test "#{provider}: a privacy chat's Task is never indexed or found by another Swarm", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      assert {:ok, _} = socket(provider, connect, mention("om_s1", @chat_a, "zebraquartz secret"))
+      assert {:ok, a} = binding(connect, @chat_a)
+      drain_search()
+
+      assert {:ok, []} = SalixStore.ConversationSearch.search(group_id, "zebraquartz", [])
+      assert {:ok, []} = Conversations.search_group_tasks(group_id, "zebraquartz")
+
+      # A Swarm of the same tenant granted search over the privacy Group.
+      caller = Ids.new_group_id(connect["tenant_id"])
+
+      SalixAgent.TestSupport.create_control_group!(caller, %{
+        "name" => "Dept",
+        "search_group_ids" => [group_id]
+      })
+
+      assert {:ok, %{"hits" => []}} =
+               SalixIM.GroupConversationSearch.search(caller, %{"query" => "zebraquartz"})
+
+      hit_id =
+        SalixIM.GroupConversationSearch.encode_hit_id(%{
+          "k" => "conversation",
+          "g" => group_id,
+          "c" => a["conversation_id"]
+        })
+
+      refute match?({:ok, _}, SalixIM.GroupConversationSearch.read(caller, %{"hit_id" => hit_id}))
+    end
+
+    @tag provider: provider
+    test "#{provider}: diagnostics keep no chat or message, and ambient talk none at all", ctx do
+      %{connect: connect} = ctx
+      provider = connect["provider"]
+      capture_diagnostics()
+
+      assert answered?(socket(provider, connect, message("om_amb", @chat_a, text: "chatting")))
+      assert diagnostics() == []
+
+      assert {:ok, _} = socket(provider, connect, mention("om_m1", @chat_a))
+      assert [diagnostic | _] = diagnostics()
+      assert diagnostic.connect_id == connect["connect_id"]
+
+      for key <- ~w(chat_id chat_type message_id thread_id source_message_id provider_event_id
+                    reply_message_id correlation_id request_id)a,
+          do: refute(Map.has_key?(diagnostic, key), "#{key}: #{inspect(diagnostic)}")
+    end
+
+    @tag provider: provider
+    test "#{provider}: the bot added again after a lost leave event starts afresh", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      assert {:ok, _} = socket(provider, connect, mention("om_l1", @chat_a, "before removal"))
+      assert {:ok, before} = binding(connect, @chat_a)
+
+      added = left("ev_added", @chat_a, "im.chat.member.bot.added_v1")
+      assert answered?(socket(provider, connect, added))
+      assert binding(connect, @chat_a) == :none
+
+      assert {:ok, _} = socket(provider, connect, mention("om_l2", @chat_a, "after re-add"))
+      assert {:ok, again} = binding(connect, @chat_a)
+      assert again["worker_agent_id"] != before["worker_agent_id"]
+      assert again["conversation_id"] != before["conversation_id"]
+      assert task_texts(group_id, again["conversation_id"]) == ["after re-add"]
+    end
+
+    @tag provider: provider
+    test "#{provider}: a late or repeated membership event leaves the current chat alone", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      timed = fn event_id, event_type, create_time ->
+        left(event_id, @chat_a, event_type)
+        |> put_in(["header", "create_time"], create_time)
+      end
+
+      assert {:ok, _} = socket(provider, connect, mention("om_k1", @chat_a, "current"))
+      assert {:ok, current} = binding(connect, @chat_a)
+      before = current["created_at"] - 1
+
+      # From before the binding was made: a string or an integer time.
+      for {event_type, create_time} <- [
+            {"im.chat.member.bot.added_v1", Integer.to_string(before)},
+            {"im.chat.member.bot.deleted_v1", before},
+            {"im.chat.disbanded_v1", Integer.to_string(before)}
+          ] do
+        assert answered?(
+                 socket(
+                   provider,
+                   connect,
+                   timed.("ev_old_" <> event_type, event_type, create_time)
+                 )
+               )
+
+        assert {:ok, ^current} = binding(connect, @chat_a)
+      end
+
+      assert task_texts(group_id, current["conversation_id"]) == ["current"]
+
+      # At or after the binding was made, it retires.
+      assert {:ok, _} =
+               socket(
+                 provider,
+                 connect,
+                 timed.(
+                   "ev_new_deleted",
+                   "im.chat.member.bot.deleted_v1",
+                   Integer.to_string(current["created_at"])
+                 )
+               )
+
+      assert binding(connect, @chat_a) == :none
+
+      # Without a readable time, it retires too.
+      assert {:ok, _} = socket(provider, connect, mention("om_k2", @chat_a, "again"))
+
+      assert {:ok, _} =
+               socket(
+                 provider,
+                 connect,
+                 timed.("ev_bad_time", "im.chat.disbanded_v1", "not a time")
+               )
+
+      assert binding(connect, @chat_a) == :none
+    end
+
+    @tag provider: provider
+    test "#{provider}: an internal group that turns external is forgotten and loses /org", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      assert {:ok, _} = socket(provider, connect, mention("om_e1", @chat_a, "internal"))
+      assert {:ok, %{"external" => false} = internal} = binding(connect, @chat_a)
+
+      # A failed read keeps the last answer.
+      SystemsRuntime.Test.put_env(:salix_im, :privacy_test_chat_a, :unreadable)
+      assert {:ok, _} = socket(provider, connect, mention("om_e2", @chat_a, "still internal"))
+      assert {:ok, %{"external" => false, "nonce" => nonce}} = binding(connect, @chat_a)
+      assert nonce == internal["nonce"]
+
+      SystemsRuntime.Test.put_env(:salix_im, :privacy_test_chat_a, :external)
+      assert {:ok, _} = socket(provider, connect, mention("om_e3", @chat_a, "now external"))
+      assert {:ok, %{"external" => true} = external} = binding(connect, @chat_a)
+      assert external["worker_agent_id"] != internal["worker_agent_id"]
+      assert task_texts(group_id, external["conversation_id"]) == ["now external"]
+
+      assert {:ok, %{"external" => true}} =
+               PrivacyCftBindings.worker_scope(external["worker_agent_id"])
+
+      {:ok, old} = SalixAgent.Control.get_record(internal["worker_agent_id"])
+      assert SalixAgent.Control.archived?(old)
+    end
+
+    @tag provider: provider
+    test "#{provider}: the sweep keeps a chat that became active after it read the page", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      assert {:ok, _} = socket(provider, connect, mention("om_t1", @chat_a, "old"))
+
+      {:ok, _} =
+        PrivacyCftBindings.update(group_id, connect["connect_id"], @chat_a, fn current ->
+          Map.put(current, "last_active_at", 1)
+        end)
+
+      # What the sweep read, then a message before it retires.
+      {:ok, [snapshot], _next} = PrivacyCftBindings.page(group_id)
+      assert {:ok, _} = socket(provider, connect, mention("om_t2", @chat_a, "fresh"))
+
+      cutoff = SystemsClock.system_time(:millisecond) - 7 * 24 * 60 * 60 * 1000
+      assert {:error, :active} = PrivacyCftRouter.retire(snapshot, idle_before: cutoff)
+      assert {:ok, %{"status" => "active"} = kept} = binding(connect, @chat_a)
+      assert task_texts(group_id, kept["conversation_id"]) == ["old", "fresh"]
+    end
+
+    @tag provider: provider
+    test "#{provider}: first messages of one chat at once make one Worker and one Task", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+
+      results =
+        1..4
+        |> Enum.map(fn i ->
+          SystemsRuntime.Task.async(fn ->
+            socket(provider, connect, mention("om_c#{i}", @chat_b, "c#{i}"))
+          end)
+        end)
+        |> Enum.map(&SystemsRuntime.Task.await(&1, :infinity))
+
+      assert Enum.all?(results, &match?({:ok, _}, &1)), inspect(results)
+      assert {:ok, %{"status" => "active"} = b} = binding(connect, @chat_b)
+      assert Enum.sort(task_texts(group_id, b["conversation_id"])) == ~w(c1 c2 c3 c4)
+      assert {:ok, [_one]} = SalixStore.S3.list_all("ctl/privacy_cft_workers/")
+    end
+
+    @tag provider: provider
+    test "#{provider}: the Router writes nothing into a privacy chat's Task", ctx do
+      %{connect: connect, group_id: group_id, router: router} = ctx
+      provider = connect["provider"]
+
+      assert {:ok, _} = socket(provider, connect, mention("om_r1", @chat_a))
+      assert {:ok, a} = binding(connect, @chat_a)
+
+      {:ok, %{"participants" => participants}} =
+        Conversations.list_group_conversation_participants(group_id, a["conversation_id"])
+
+      delegator = Enum.find(participants, &(&1["role_label"] == "delegator"))
+      assert delegator["agent_id"] == router["agent_id"]
+
+      assert {:error, {:forbidden, _}} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 group_id,
+                 a["conversation_id"],
+                 %{
+                   "kind" => "message",
+                   "participant_id" => delegator["participant_id"],
+                   "actor_type" => "agent",
+                   "agent_id" => router["agent_id"],
+                   "content" => [%{"type" => "text", "text" => "from the Router"}],
+                   "idempotency_key" => "router-write"
+                 }
+               )
+    end
+  end
+
+  @tag provider: "feishu"
+  test "feishu: what the privacy bot sends marks no thread", ctx do
+    %{connect: connect} = ctx
+
+    assert {:ok, _sent} =
+             SalixIM.Provider.Feishu.call(nil, connect, "feishu.send_text", %{
+               "receive_id" => @chat_a,
+               "receive_id_type" => "chat_id",
+               "text" => "an answer"
+             })
+
+    refute_received {:mirror, _kind, _row}
+    assert kept_im_keys(connect) == []
+  end
+
+  @tag provider: "lark"
+  test "lark: what the privacy bot sends is not recorded and marks no thread", ctx do
+    %{connect: connect} = ctx
+
+    assert {:ok, _sent} =
+             SalixIM.Provider.Lark.call(nil, connect, "lark.send_message", %{
+               "chat_id" => @chat_a,
+               "text" => "an answer"
+             })
+
+    refute_received {:mirror, _kind, _row}
+    assert kept_im_keys(connect) == []
+  end
+end

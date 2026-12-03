@@ -58,8 +58,17 @@ defmodule CommaWeb.SwarmTaskRequestEndpoints do
   defp error(conn, :idempotency_conflict), do: json(conn, 409, %{error: :idempotency_conflict})
   defp error(conn, :rate_limited), do: json(conn, 429, %{error: :rate_limited})
 
-  defp error(conn, :cmft_handoff_unsupported),
-    do: json(conn, 422, %{error: :cmft_handoff_unsupported})
+  # The Swarm's inbound whitelist is on and the sender is neither an org owner
+  # nor an explicit grant holder (`BridgeForTeams.InboundPrincipals`). Clients
+  # match the stable code.
+  defp error(conn, :inbound_whitelist_denied),
+    do: json(conn, 403, %{error: :inbound_whitelist_denied, code: :inbound_whitelist_denied})
+
+  defp error(conn, :cmft_profile_unavailable),
+    do: json(conn, 422, %{error: :cmft_profile_unavailable})
+
+  defp error(conn, :cmft_swarm_requests_disabled),
+    do: json(conn, 503, %{error: :cmft_swarm_requests_disabled})
 
   defp error(conn, :swarm_task_requests_disabled),
     do: json(conn, 503, %{error: :swarm_task_requests_disabled})

@@ -54,6 +54,7 @@ func Generate(root string) (Manifest, error) {
 				buildRecipe,
 				"systems/runtime-images/station/Dockerfile",
 				"systems/runtime-images/station/apt-package-recovery.mjs",
+				"systems/runtime-images/station/npm-tar",
 				"systems/runtime-images/go.mod",
 				"systems/runtime-images/cmd/comma-shell-runtime",
 				"systems/runtime-images/cmd/erofs-bundle",

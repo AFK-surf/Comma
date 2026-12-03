@@ -81,6 +81,7 @@ const renderDetail = (detail?: SettingsCategoryDetail) =>
       onBack={detail.onBack}
       {...(detail.description !== undefined ? { description: detail.description } : {})}
       {...(detail.actions !== undefined ? { actions: detail.actions } : {})}
+      {...(detail.titleAction !== undefined ? { titleAction: detail.titleAction } : {})}
       {...(detail.sections !== undefined ? { sections: detail.sections } : {})}
       {...(detail.onSubmit !== undefined ? { onSubmit: detail.onSubmit } : {})}
     >

@@ -629,7 +629,7 @@ defmodule Salix.Bindings.LarkCalendarSource do
   def identity(provider, connect, alias_name) do
     with {:ok, group} <- Groups.get(connect["group_id"]),
          agent_id when is_binary(agent_id) and agent_id != "" <- group["router_agent_id"],
-         {:ok, token} <- user_token(provider, agent_id, alias_name) do
+         {:ok, token} <- user_token(provider, agent_id, alias_name, acting(connect)) do
       {:ok, api(provider).as_user(connect, token)}
     else
       {:error, _} -> {:error, :lark_calendar_account_unavailable}
@@ -637,11 +637,17 @@ defmodule Salix.Bindings.LarkCalendarSource do
     end
   end
 
-  defp user_token("lark", agent_id, alias_name),
-    do: LarkUserAccounts.access_token(agent_id, alias_name)
+  # The sync reads for nobody: a member's own sign-in never resolves here. The
+  # Group and the connect still name whose sign-in may: under strict Swarm
+  # governance only a lead's on this connect (`Salix.Bindings.IMUserAccounts`).
+  defp acting(connect),
+    do: %{"group_id" => connect["group_id"], "connect_id" => connect["connect_id"]}
 
-  defp user_token("feishu", agent_id, alias_name),
-    do: FeishuUserAccounts.access_token(agent_id, alias_name)
+  defp user_token("lark", agent_id, alias_name, acting),
+    do: LarkUserAccounts.access_token(agent_id, alias_name, acting)
+
+  defp user_token("feishu", agent_id, alias_name, acting),
+    do: FeishuUserAccounts.access_token(agent_id, alias_name, acting)
 
   @doc false
   def api("lark"), do: LarkAPI

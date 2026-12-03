@@ -370,6 +370,47 @@ export const Sidebar: Story = {
   ),
 };
 
+/** Rows that say the latest words of their Task on a second line; a row without them stays one line. */
+export const SidebarWithSubtitle: Story = {
+  name: "Sidebar with subtitle",
+  parameters: {
+    layout: "fullscreen",
+  },
+  render: () => (
+    <ResizeContainer
+      centered
+      defaultCenterMode
+      defaultMode="relative"
+      defaultRect={{ width: 320, height: 440 }}
+      defaultResizable
+      minWidth={220}
+    >
+      <div className="flex size-full flex-col gap-md rounded-xl bg-primary p-md">
+        <SectionLabel>Today</SectionLabel>
+        <div className="flex flex-col gap-xxs">
+          {sidebarItems.map((item, index) => (
+            <TaskListItemWithActions
+              dot={item.dot}
+              icon={sidebarRunIconStates[item.iconState].renderIcon()}
+              iconKey={item.iconState}
+              key={item.key}
+              layout="sidebar"
+              selected={item.selected}
+              subtitle={
+                index === 2
+                  ? undefined
+                  : "Drafted the summary and attached the HTML page for review."
+              }
+              tail={item.tail}
+              title={item.title}
+            />
+          ))}
+        </div>
+      </div>
+    </ResizeContainer>
+  ),
+};
+
 const renderGroupIcon = (state: ContentTaskIconState) =>
   contentTaskIconStates[state].renderIcon();
 

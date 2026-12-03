@@ -763,19 +763,19 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              %{
                "kind" => "slack_thread",
                "owner_in_thread" => false,
-               "has_broadcast" => true,
-               "owner_named" => true
+               "has_broadcast" => true
              } = middle_summary
            ] =
              CommaWeb.ProactiveEvidence.linked(
                ctx.workspace,
                "user",
                [source],
-               middle_named_matter,
-               owner_named?: &String.contains?(&1, "Alex")
+               middle_named_matter
              )
 
-    # Confirm the middle message itself was omitted from root/latest yet flags survived.
+    # Confirm the middle message itself was omitted from root/latest yet broadcast flag survived.
+    refute Map.has_key?(middle_summary, "owner_named")
+
     refute Enum.any?(
              [middle_summary["root"] | middle_summary["latest"]],
              &(is_map(&1) and String.contains?(&1["text"] || "", "Alex"))

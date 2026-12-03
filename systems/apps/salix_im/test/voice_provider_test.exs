@@ -115,6 +115,7 @@ defmodule SalixIM.VoiceProviderTest do
                "connect_id" => connect["connect_id"],
                "agent_id" => ctx.router_id,
                "delegation_id" => "dlg_1",
+               "delegation_implicit" => true,
                "text" => "It is sunny today."
              }
 
@@ -134,6 +135,69 @@ defmodule SalixIM.VoiceProviderTest do
       settle_receive(
         {:call_received, {:voice_provider, :hang_up, %{"delegation_id" => nil, "text" => nil}}}
       )
+    end
+
+    test "voice.say and voice.note carry the Worker Task to the call; bad Task fields are refused",
+         ctx do
+      {:ok, connect} = ProviderConnects.ensure_voice_im_connect(ctx.tenant, ctx.group_id)
+      call_id = "vc_" <> Ids.new_connect_id()
+      fake_call(call_id, {:ok, %{"delivered" => true}})
+
+      for api <- ["voice.say", "voice.note"] do
+        assert {:ok, _} =
+                 Provider.call_api(ctx.router_id, "voice", api, %{
+                   "connect_id" => connect["connect_id"],
+                   "params" => %{
+                     "text" => "A Task is fixing it.",
+                     "call_id" => call_id,
+                     "task_id" => " tsk_1 ",
+                     "task_title" => "Fix the login timeout"
+                   }
+                 })
+
+        settle_receive(
+          {:call_received,
+           {:voice_provider, _op,
+            %{"task_id" => "tsk_1", "task_title" => "Fix the login timeout"}}}
+        )
+      end
+
+      for bad <- [%{"task_id" => 7}, %{"task_title" => String.duplicate("t", 257)}] do
+        assert {:error, message} =
+                 Provider.call_api(ctx.router_id, "voice", "voice.say", %{
+                   "connect_id" => connect["connect_id"],
+                   "params" => Map.merge(%{"text" => "Hi", "call_id" => call_id}, bad)
+                 })
+
+        assert message =~ "task_"
+      end
+
+      settle_refute_receive({:call_received, _})
+    end
+
+    test "calls speak as the Router unless the Group turned it off", ctx do
+      {:ok, connect} = ProviderConnects.ensure_voice_im_connect(ctx.tenant, ctx.group_id)
+      connect_id = connect["connect_id"]
+
+      assert %{"router_calls" => true} =
+               SalixIM.VoiceConnects.voice_preferences(ctx.group_id, connect_id)
+
+      assert {:ok, _} =
+               SalixIM.VoiceConnects.update_voice_preferences(ctx.tenant, ctx.group_id, %{
+                 "router_calls" => false
+               })
+
+      assert %{"router_calls" => false} =
+               SalixIM.VoiceConnects.voice_preferences(ctx.group_id, connect_id)
+
+      # A later change of the voice keeps the choice.
+      assert {:ok, _} =
+               SalixIM.VoiceConnects.update_voice_preferences(ctx.tenant, ctx.group_id, %{
+                 "voice" => nil
+               })
+
+      assert %{"router_calls" => false} =
+               SalixIM.VoiceConnects.voice_preferences(ctx.group_id, connect_id)
     end
 
     test "a disabled voice connect cannot reach a call", ctx do

@@ -46,12 +46,39 @@ defmodule SalixIM.ChatPresence do
   def active_installation(connect) do
     %{
       "connect_id" => connect["connect_id"],
+      "group_id" => connect["group_id"],
       "installation_generation" => installation_generation(connect),
       "provider" => connect["provider"],
       "config_version" => config_version(connect),
       "org_boundary_allowed" => org_boundary_allowed(connect),
       "allowed_chat_ids" => telegram_allowlist(connect)
     }
+  end
+
+  @doc false
+  def active_installation_key(connect) when is_map(connect) do
+    if active?(connect), do: active_installation(connect)
+  end
+
+  def active_installation_key(_connect), do: nil
+
+  @doc false
+  def record_installation_change(previous, connect) do
+    case cft_scope(connect) do
+      {:ok, scope} ->
+        IMChatPresence.touch_installation(scope, completeness(scope), now())
+
+      {:error, :out_of_scope} ->
+        # Retained projection rows still carry the version for a disabled or deleted connect.
+        case cft_scope(previous) do
+          {:ok, scope} -> IMChatPresence.touch_installation(scope, completeness(scope), now())
+          {:error, :out_of_scope} -> :ok
+          error -> error
+        end
+
+      error ->
+        error
+    end
   end
 
   defp telegram_allowlist(%{"provider" => "telegram", "allowed_chat_ids" => ids} = connect)
@@ -168,6 +195,17 @@ defmodule SalixIM.ChatPresence do
         now(),
         Keyword.get(opts, :refresh, true)
       )
+
+  @doc false
+  def redact_dashboard_name(connect, chat, event_ts) do
+    with {:ok, scope} <- cft_scope(connect),
+         :ok <- register_connect(connect) do
+      IMChatPresence.redact_dashboard_name(scope, chat, event_ts, now())
+    else
+      {:error, :out_of_scope} -> :ok
+      error -> error
+    end
+  end
 
   @doc "Records a departure even if the corresponding join has not arrived."
   def mark_left(scope, chat_id, event_ts) when is_integer(event_ts) and event_ts > 0 do

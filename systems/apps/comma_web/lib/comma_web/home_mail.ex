@@ -496,7 +496,7 @@ defmodule CommaWeb.HomeMail do
       else
         with :ok <- valid_action_target(args, ctx) do
           command =
-            Map.take(args, ~w(key action generation request_id run_at task_id reason reason_kind))
+            Map.take(args, ~w(key action generation request_id run_at task_id reason))
 
           ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command)
         end

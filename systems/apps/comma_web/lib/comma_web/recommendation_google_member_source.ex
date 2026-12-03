@@ -235,15 +235,17 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
         |> Enum.map(fn item ->
           others = calendar_other_attendees(item)
           summary = others |> Enum.join(", ") |> String.slice(0, 240)
+          clean_desc = SalixMeet.CalendarPreparation.strip_legacy_block(item["description"])
 
           item
+          |> Map.put("description", clean_desc)
           |> Map.put("attendeeCount", length(others))
           |> then(&if(summary != "", do: Map.put(&1, "attendeesSummary", summary), else: &1))
           |> CommaWeb.RecommendationSourceContext.attach(~w(status description location))
           |> Map.take(~w(id summary htmlLink start end attendeeCount attendeesSummary context))
           |> RecommendationSourceQuote.put(
             title: item["summary"],
-            body: {:html, item["description"]}
+            body: {:html, clean_desc}
           )
         end)
 

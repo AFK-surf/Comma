@@ -166,6 +166,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/session", DashboardAPIController, :session)
     get("/orgs/:org/context", DashboardAPIController, :context)
     get("/orgs/:org/overview", DashboardAPIController, :overview)
+    get("/orgs/:org/group-coverage/chats", DashboardAPIController, :group_coverage_chats)
+    post("/orgs/:org/group-coverage/refresh", DashboardAPIController, :group_coverage_refresh)
     # The first-run checklist on the Overview.
     get("/orgs/:org/onboarding", DashboardAPIController, :onboarding)
     post("/orgs/:org/onboarding/dismiss", DashboardAPIController, :dismiss_onboarding)
@@ -180,6 +182,43 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/orgs/:org/audit", DashboardAPIController, :audit)
     get("/orgs/:org/projects", DashboardAPIController, :projects)
     post("/orgs/:org/projects", DashboardAPIController, :create_project)
+
+    get(
+      "/orgs/:org/project-creation-requests",
+      DashboardAPIController,
+      :project_creation_requests
+    )
+
+    post(
+      "/orgs/:org/project-creation-requests",
+      DashboardAPIController,
+      :create_project_creation_request
+    )
+
+    get(
+      "/orgs/:org/project-creation-requests/:id",
+      DashboardAPIController,
+      :project_creation_request
+    )
+
+    post(
+      "/orgs/:org/project-creation-requests/:id/cancel",
+      DashboardAPIController,
+      :cancel_project_creation_request
+    )
+
+    post(
+      "/orgs/:org/project-creation-requests/:id/approve",
+      DashboardAPIController,
+      :approve_project_creation_request
+    )
+
+    post(
+      "/orgs/:org/project-creation-requests/:id/reject",
+      DashboardAPIController,
+      :reject_project_creation_request
+    )
+
     post("/orgs/:org/departments", DashboardAPIController, :create_department)
     patch("/orgs/:org/departments/:department_id", DashboardAPIController, :update_department)
     delete("/orgs/:org/departments/:department_id", DashboardAPIController, :delete_department)
@@ -481,6 +520,32 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       :data_policy_people
     )
 
+    # Cross-Swarm asks to one Swarm: its leads and org owners only; anyone else
+    # gets project_not_found.
+    scope "/orgs/:org/projects/:project/cross-swarm-asks" do
+      get("/settings", DashboardAPIController, :cross_swarm_ask_settings)
+      patch("/settings", DashboardAPIController, :update_cross_swarm_ask_settings)
+      get("/", DashboardAPIController, :cross_swarm_asks)
+      get("/:id", DashboardAPIController, :cross_swarm_ask)
+      post("/:id/approve", DashboardAPIController, :approve_cross_swarm_ask)
+      post("/:id/reject", DashboardAPIController, :reject_cross_swarm_ask)
+    end
+
+    # Offline Dreaming schedule: org owners only; anyone else gets the non-member 404.
+    get("/orgs/:org/dreaming", DashboardAPIController, :dreaming)
+    put("/orgs/:org/dreaming", DashboardAPIController, :update_dreaming)
+    post("/orgs/:org/dreaming/runs", DashboardAPIController, :trigger_dreaming)
+
+    # Dreaming Skill proposals: org owners only; anyone else gets the non-member 404.
+    scope "/orgs/:org/dreaming-skills" do
+      get("/", DashboardAPIController, :dreaming_skills)
+      post("/", DashboardAPIController, :create_dreaming_skill)
+      get("/:id", DashboardAPIController, :dreaming_skill)
+      post("/:id/approve", DashboardAPIController, :approve_dreaming_skill)
+      post("/:id/reject", DashboardAPIController, :reject_dreaming_skill)
+      post("/:id/revoke", DashboardAPIController, :revoke_dreaming_skill)
+    end
+
     # Feishu / Lark triage: owner/admin pages for one router Agent (`agent` param).
     scope "/orgs/:org/lark-triage" do
       get("/", DashboardAPIController, :lark_triage)
@@ -624,6 +689,26 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       "/orgs/:org/settings/task-handoff",
       DashboardAPIController,
       :update_settings_task_handoff
+    )
+
+    get(
+      "/orgs/:org/settings/swarm-governance",
+      DashboardAPIController,
+      :settings_swarm_governance
+    )
+
+    put(
+      "/orgs/:org/settings/swarm-governance",
+      DashboardAPIController,
+      :update_settings_swarm_governance
+    )
+
+    get("/orgs/:org/settings/cxo-global-read", DashboardAPIController, :settings_cxo_global_read)
+
+    put(
+      "/orgs/:org/settings/cxo-global-read",
+      DashboardAPIController,
+      :update_settings_cxo_global_read
     )
 
     # The signed-in user's personal Comma links (`BridgeForTeams.PersonalBridge`).
@@ -1018,6 +1103,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     # first organization like `/`.
     get("/orgs", SPAController, :index)
     get("/orgs/:org", SPAController, :index)
+    get("/orgs/:org/group-coverage", SPAController, :index)
     get("/orgs/:org/projects", SPAController, :index)
     get("/orgs/:org/projects/:id", SPAController, :index)
     # Agent Swarm pages: Agents (an agent's address opens it in the detail
@@ -1101,6 +1187,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     # First-run onboarding (React): authenticated but not gated, since this is
     # where the gate sends people. Each step has an address so the Composio
     # round trip lands back on /onboarding/integrations.
+    get("/personal-link", SPAController, :before_onboarding)
     get("/onboarding", SPAController, :onboarding)
     get("/onboarding/profile", SPAController, :onboarding)
     get("/onboarding/integrations", SPAController, :onboarding)

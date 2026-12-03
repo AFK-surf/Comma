@@ -1335,22 +1335,33 @@ defmodule Comma.Recommendations do
 
       case profile do
         %{schedule_id: ^schedule_id, schedule_enabled: true} ->
-          with :ok <- require_enabled_sources(profile),
-               {:ok, result} <-
-                 create_internal_run(
-                   profile,
-                   "schedule",
-                   "schedule:#{schedule_id}:#{scheduled_for}"
-                 ) do
-            result
-          else
-            {:error, reason} -> Repo.rollback(reason)
+          case require_enabled_sources(profile) do
+            :ok ->
+              case create_internal_run(
+                     profile,
+                     "schedule",
+                     "schedule:#{schedule_id}:#{scheduled_for}"
+                   ) do
+                {:ok, result} -> result
+                {:error, reason} -> Repo.rollback(reason)
+              end
+
+            # Avoid rolling back a nested transaction before any writes occurred:
+            # `RecommendationSchedule.reconcile/1` calls `recover_schedule_receipt/2`
+            # inside an outer `Comma.Repo.transaction`, where a nested `Repo.rollback/1`
+            # would abort the outer commit with `{:error, :rollback}`.
+            {:error, :no_recommendation_sources} ->
+              {:no_write_error, :no_recommendation_sources}
           end
 
         _ ->
           :skipped
       end
     end)
+    |> case do
+      {:ok, {:no_write_error, reason}} -> {:error, reason}
+      other -> other
+    end
   end
 
   @doc false
@@ -1358,10 +1369,10 @@ defmodule Comma.Recommendations do
     # The old receiver ACKed Agent input before recommendation.begin allocated
     # a run. Preserve that accepted occurrence when no newer request replaced it.
     newer_request? =
-      profile.last_requested_at &&
+      not is_nil(profile.last_requested_at) and
         DateTime.to_unix(profile.last_requested_at, :millisecond) >= timestamp
 
-    if newer_request? do
+    if newer_request? or require_enabled_sources(profile) != :ok do
       :ok
     else
       case begin_schedule_occurrence(profile.id, profile.schedule_id, timestamp) do

@@ -155,6 +155,113 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
     end
   end
 
+  describe "a Swarm whose Router runs on CMFT" do
+    for {kind, message_ts} <- [{"reply", "100.000001"}, {"reaction", "101.000001"}] do
+      @kind kind
+      @message_ts message_ts
+      test "hands the #{kind} to the Router as a proposal and publishes nothing" do
+        claim = claim(@kind)
+
+        assert {:ok,
+                %{
+                  adapter: :slack,
+                  outcome: :applied,
+                  external_writes: 0,
+                  communication: %{"kind" => @kind, "status" => "routed_to_router"},
+                  metadata: %{"delivery" => "cmft_router"}
+                }} = apply_on_cmft(claim, __MODULE__.FreshPort)
+
+        assert_received {:freshness, ^claim}
+        assert_received {:router_handoff, "group-1", content, metadata, source_id}
+        assert source_id == "triage-communication:" <> claim.obligation_id
+
+        # A reaction names its exact message, not the thread root.
+        assert %{
+                 "channel_id" => "C1",
+                 "thread_ts" => "100.000001",
+                 "message_ts" => @message_ts,
+                 "provider" => "slack"
+               } = metadata
+
+        communication = claim.payload["communication"]
+        assert content =~ (communication["text"] || communication["emoji"])
+        if @kind == "reaction", do: assert(content =~ @message_ts)
+        refute_received {:deliver_reply, _claim, _prepared}
+        refute_received {:reaction, _claim, _timestamp, _emoji}
+      end
+    end
+
+    test "a newer message in the thread does not stop the proposal" do
+      claim = claim("reply")
+
+      assert {:ok, %{communication: %{"status" => "routed_to_router"}}} =
+               apply_on_cmft(claim, __MODULE__.StalePort)
+
+      assert_received {:router_handoff, "group-1", _content, _metadata, _source_id}
+    end
+
+    test "a channel whose Triage authority changed gets no proposal" do
+      claim = claim("reply")
+
+      assert {:ok,
+              %{
+                outcome: :stale,
+                external_writes: 0,
+                communication: %{"status" => "suppressed_stale", "reason" => "stale_source"}
+              }} = apply_on_cmft(claim, __MODULE__.AuthorityStalePort)
+
+      refute_received {:router_handoff, _group, _content, _metadata, _source_id}
+      refute_received {:deliver_reply, _claim, _prepared}
+    end
+
+    test "an unreadable CMFT mode retries without publishing" do
+      claim = claim("reply")
+
+      assert {:error, :cmft_voice_unavailable, true} =
+               SlackEffectAdapter.apply(claim,
+                 voice_port: __MODULE__.UnreadableVoice,
+                 freshness_port: __MODULE__.FreshPort,
+                 reply_port: __MODULE__.ReplyPort,
+                 effect_guard: __MODULE__.EffectGuard,
+                 port_opts: [test_pid: SystemsRuntime.Proc.self()]
+               )
+
+      refute_received {:deliver_reply, _claim, _prepared}
+      refute_received {:freshness, _claim}
+    end
+
+    test "a reply Triage already delivered stays delivered" do
+      claim = claim("reply")
+      Process.put(:reply_already_delivered, true)
+
+      assert {:ok, %{communication: %{"status" => "delivered"}}} =
+               apply_on_cmft(claim, __MODULE__.FreshPort)
+
+      refute_received {:router_handoff, _group, _content, _metadata, _source_id}
+    end
+  end
+
+  defp apply_on_cmft(claim, freshness_port) do
+    test_pid = SystemsRuntime.Proc.self()
+
+    SlackEffectAdapter.apply(claim,
+      voice_port: __MODULE__.RouterVoice,
+      router_handoff: fn group_id, content, metadata, source_id ->
+        SystemsRuntime.Proc.send(
+          test_pid,
+          {:router_handoff, group_id, content, metadata, source_id}
+        )
+
+        {:ok, :queued}
+      end,
+      freshness_port: freshness_port,
+      reply_port: __MODULE__.ReplyPort,
+      reaction_port: __MODULE__.ReactionPort,
+      effect_guard: __MODULE__.EffectGuard,
+      port_opts: [test_pid: test_pid]
+    )
+  end
+
   test "freshness accepts only self output after the frozen cutoff" do
     put_freshness_fixture([
       %{"actor_kind" => "app", "actor_id" => "A1", "message_ts" => "101.000001"},
@@ -358,6 +465,18 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
   defmodule ChannelDelegationPort do
     def prepare(_claim, _delegation, request_id), do: {:ok, request_id}
     def commit(request_id), do: {:ok, %{"disposition" => "routed", "request_id" => request_id}}
+  end
+
+  defmodule RouterVoice do
+    def triage_voice("group-1"), do: {:ok, :router}
+  end
+
+  defmodule AuthorityStalePort do
+    def check(_claim, _opts), do: {:ok, %{status: :stale, reason: :stale_source}}
+  end
+
+  defmodule UnreadableVoice do
+    def triage_voice(_group_id), do: {:error, :cft_unavailable}
   end
 
   defmodule FreshPort do

@@ -53,6 +53,7 @@ import { TaskRequestPersonSection } from "../tasks/TaskRequestPersonSection";
 import { TaskRequestChip } from "../tasks/taskChips";
 import { NewStationTaskDialog } from "../tasks/station/NewStationTaskDialog";
 import { formatCompactRelative } from "./InboxGroup";
+import { CftReplyReview, CftSourceHeading } from "./CftReplyReview";
 import {
   inboxItemMenuTrigger,
   InboxItemMenuPopover,
@@ -74,6 +75,8 @@ function useWaitingRequests() {
     workspace: value?.workspace ?? undefined,
     incoming: value?.incoming ?? undefined,
     received: value?.received ?? undefined,
+    incomingNextCursor: value?.incomingNextCursor,
+    incomingPageCount: value?.incomingPageCount,
     sent: value?.sent ?? undefined,
     grants: value?.grants ?? undefined,
     people: value?.people ?? undefined,
@@ -238,7 +241,20 @@ export function useRequestArrivalToasts() {
   const call = useCall();
   const navigate = useNavigate();
   const locale = useCommaLocale();
-  const { grants, incoming, sent, workspace } = useWaitingRequests();
+  const {
+    grants,
+    incoming: loadedIncoming,
+    incomingPageCount,
+    sent,
+    workspace,
+  } = useWaitingRequests();
+  const incoming = useMemo(
+    () =>
+      incomingPageCount === undefined
+        ? loadedIncoming
+        : loadedIncoming?.slice(0, incomingPageCount),
+    [incomingPageCount, loadedIncoming]
+  );
   // Read when a toast shows, so turning the sound on or off does not read the requests again.
   const requestSound = useRef(true);
   requestSound.current = useOptionalCommaClientSettings()?.requestSound ?? true;
@@ -528,17 +544,59 @@ export function useRequestArrivalToasts() {
 
 /** The workspace's waiting requests as Inbox rows, newest first. */
 export function useInboxRequestRows(): InboxRequestRow[] {
-  const { incoming, workspace } = useWaitingRequests();
+  const { incoming, received, workspace } = useWaitingRequests();
   return useMemo(
     () =>
-      (incoming ?? []).map((request) => ({
+      [
+        ...(incoming ?? []),
+        ...(received ?? []).filter((request) => {
+          const status = request.cft?.reply?.status;
+          return (
+            request.status !== "pending" &&
+            (status === "pending_review" ||
+              status === "publishing" ||
+              status === "publish_uncertain")
+          );
+        }),
+      ].map((request) => ({
         kind: "task_request" as const,
         id: `task-request:${request.id}`,
         updatedAt: request.created_at ?? 0,
         request,
         ...(workspace ? { workspace } : {}),
       })),
-    [incoming, workspace]
+    [incoming, received, workspace]
+  );
+}
+
+export function InboxRequestLoadMore() {
+  const messages = useCommaMessages();
+  const { workspace, incomingNextCursor } = useWaitingRequests();
+  const call = useCall();
+  const [pending, setPending] = useState(false);
+
+  if (!workspace || !incomingNextCursor) return null;
+
+  return (
+    <div className="flex justify-center px-md py-sm">
+      <Button
+        disabled={pending}
+        onPress={async () => {
+          setPending(true);
+          try {
+            await call("taskRequests.moreIncoming", { workspace });
+          } catch {
+            toast.error(messages.task_requests_failed());
+          } finally {
+            setPending(false);
+          }
+        }}
+        size="sm"
+        hierarchy="secondary-gray"
+      >
+        {messages.inbox_load_more_requests()}
+      </Button>
+    </div>
   );
 }
 
@@ -1076,6 +1134,7 @@ export function InboxRequestRowView({
   const menu = useInboxItemMenu();
   const { workspace } = useWaitingRequests();
   const { request } = row;
+  const waiting = request.status === "pending";
   // Its pane closes by itself once the request leaves the waiting list.
   const decline = () =>
     workspace &&
@@ -1094,13 +1153,17 @@ export function InboxRequestRowView({
             to: "/inbox/request/$requestId",
           })
         }
-        {...inboxItemMenuTrigger(menu, rowRef)}
+        {...(waiting ? inboxItemMenuTrigger(menu, rowRef) : {})}
         ref={rowRef}
         type="button"
       >
         <TaskListItem
           // A request waits for the owner, as a Task to review does: it carries the attention dot until answered.
-          dot
+          dot={
+            waiting ||
+            request.cft?.reply?.status === "pending_review" ||
+            request.cft?.reply?.status === "publish_uncertain"
+          }
           icon={
             <SenderAvatar
               request={request}
@@ -1115,18 +1178,24 @@ export function InboxRequestRowView({
               {row.updatedAt ? formatCompactRelative(row.updatedAt, locale) : ""}
             </span>
           }
-          title={request.title}
+          title={
+            request.cft?.org_name
+              ? `${request.title} — ${request.cft.org_name}`
+              : request.title
+          }
           titleIdentity={request.id}
         />
       </button>
-      <InboxItemMenuPopover
-        actions={["decline"]}
-        isOpen={menu.isOpen}
-        onAction={decline}
-        onOpenChange={menu.onOpenChange}
-        pointerOffsets={menu.pointerOffsets}
-        triggerRef={rowRef}
-      />
+      {waiting ? (
+        <InboxItemMenuPopover
+          actions={["decline"]}
+          isOpen={menu.isOpen}
+          onAction={decline}
+          onOpenChange={menu.onOpenChange}
+          pointerOffsets={menu.pointerOffsets}
+          triggerRef={rowRef}
+        />
+      ) : null}
     </>
   );
 }
@@ -1208,7 +1277,7 @@ function InboxAnsweredRequestPane({
   return (
     <section
       aria-label={request.title}
-      className="comma-chat-route flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"
+      className="comma-chat-route comma-inbox-answered-request flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"
       data-testid="inbox-answered-request-pane"
     >
       <ContentHeader className="comma-chat-header">
@@ -1216,9 +1285,14 @@ function InboxAnsweredRequestPane({
           <h1 className="comma-chat-title">{request.title}</h1>
         </div>
       </ContentHeader>
-      <div className="comma-chat-body" data-panel-open="true">
+      <div
+        className="comma-chat-body comma-inbox-answered-request-body"
+        data-panel-open="true"
+      >
         <div className="comma-chat-thread">
           <div className="comma-chat-column flex flex-col gap-lg">
+            {request.cft ? <CftSourceHeading source={request.cft} /> : null}
+            <CftReplyReview request={request} workspace={workspace} />
             <div
               className={
                 declined
@@ -1294,20 +1368,31 @@ function InboxAnsweredRequestPane({
  * of the blur; declining closes the pane. A request answered elsewhere closes it too.
  */
 export function InboxRequestPane() {
+  const call = useCall();
   const messages = useCommaMessages();
   const navigate = useNavigate();
   const { launch } = useInboxLaunch();
   const { requestId } = useParams({ strict: false }) as { requestId?: string };
   const { incoming, received, sent, workspace } = useWaitingRequests();
-  const live = incoming?.find((r) => r.id === requestId);
+  const [direct, setDirect] = useState<{
+    workspace: string;
+    request: TaskRequestIncoming;
+  }>();
+  const detail =
+    direct && direct.workspace === workspace && direct.request.id === requestId
+      ? direct.request
+      : undefined;
+  const found = received?.find((r) => r.id === requestId) ?? detail;
+  const live =
+    incoming?.find((r) => r.id === requestId) ??
+    (found?.status === "pending" ? found : undefined);
   // Accepting it takes it off the waiting list before its card has left: the pane keeps it until the Task opens.
   const [held, setHeld] = useState(live);
   if (live && live !== held) setHeld(live);
   const [launching, setLaunching] = useState(false);
   const request = live ?? (launching ? held : undefined);
   // An answered incoming request (declined, expired, withdrawn, accepted) stays readable from `received`.
-  const answered =
-    live || launching ? undefined : received?.find((r) => r.id === requestId);
+  const answered = live || launching ? undefined : found;
   // A request the person sent opens as what came of it.
   const mine = live || answered ? undefined : sent?.find((r) => r.id === requestId);
   const card = useRef<HTMLDivElement>(null);
@@ -1316,8 +1401,20 @@ export function InboxRequestPane() {
     [navigate]
   );
   useEffect(() => {
-    if (incoming && received && sent && !request && !answered && !mine) close();
-  }, [answered, close, incoming, mine, received, request, sent]);
+    if (!requestId || !workspace || request || answered || mine) return;
+    let active = true;
+    void call("taskRequests.getIncoming", { workspace, request: requestId }).then(
+      (row) => {
+        if (active) setDirect({ workspace, request: row });
+      },
+      () => {
+        if (active) close();
+      }
+    );
+    return () => {
+      active = false;
+    };
+  }, [answered, call, close, mine, request, requestId, workspace]);
 
   if (answered && workspace)
     return <InboxAnsweredRequestPane request={answered} workspace={workspace} />;
@@ -1381,6 +1478,8 @@ export function InboxRequestPane() {
       </div>
       <div className="comma-chat-composer-zone">
         <div className="comma-chat-composer-frame" ref={card}>
+          {request.cft ? <CftSourceHeading source={request.cft} /> : null}
+          <CftReplyReview request={request} workspace={workspace} />
           <NewStationTaskDialog
             // A new card for each request: what was typed for one is not the next one's.
             key={request.id}

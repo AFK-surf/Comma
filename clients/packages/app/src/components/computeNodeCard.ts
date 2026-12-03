@@ -17,6 +17,7 @@ export type ComputeCardActionId =
   | "manage_storage"
   | "resume_maintenance"
   | "reinstall_reset"
+  | "force_recovery"
   | "check_status";
 
 export interface ComputeCardAction {
@@ -48,6 +49,7 @@ export interface ComputeCardInput {
     active: boolean;
     /** This client is submitting a request, which replaces a failed one on the card. */
     pending?: boolean | undefined;
+    forceAvailable?: boolean;
     title: string;
   };
   /** The last read of the node failed. */
@@ -99,7 +101,21 @@ function describe(input: ComputeCardInput, m: Messages): ComputeCard {
     reason,
     actions: primary ? [primary] : [],
   });
-  if (input.maintenance.state?.recordUnreadable)
+  const maintenance = input.maintenance.state;
+  if (
+    input.maintenance.forceAvailable &&
+    !input.maintenance.pending &&
+    maintenance?.forceRecoveryRecommended &&
+    maintenance.operation?.outcome === "failed"
+  )
+    return {
+      ...attention(
+        forceRecoveryReason(maintenance.operation, m),
+        action("force_recovery", m.compute_maintenance_force_action())
+      ),
+      notice: maintenanceFailureReason(maintenance.operation, m),
+    };
+  if (maintenance?.recordUnreadable)
     return attention(
       m.compute_reason_record_unreadable(),
       action("check_status", m.compute_check_status())
@@ -112,7 +128,9 @@ function describe(input: ComputeCardInput, m: Messages): ComputeCard {
       maintenanceFailureReason(input.maintenance.state.operation, m),
       maintenanceNeedsReset(input.maintenance.state.operation)
         ? action("reinstall_reset", m.compute_maintenance_action_reinstall_reset())
-        : action("resume_maintenance", m.compute_maintenance_continue())
+        : input.maintenance.state.operation.canResume !== false
+          ? action("resume_maintenance", m.compute_maintenance_continue())
+          : undefined
     );
   if (input.maintenance.active)
     return {
@@ -201,7 +219,11 @@ function describe(input: ComputeCardInput, m: Messages): ComputeCard {
 export function maintenanceNeedsReset(
   operation: NonNullable<HostMaintenanceState["operation"]>
 ): boolean {
-  return operation.outcome === "failed" && operation.failureCode !== undefined;
+  return (
+    operation.outcome === "failed" &&
+    (operation.failureCode === "host_start_failed" ||
+      operation.failureCode === "target_older_than_data")
+  );
 }
 
 /** The reinstall action of an absent Host. It names kept data only while the last request left some. */
@@ -224,6 +246,14 @@ export function maintenanceFailureReason(
   operation: NonNullable<HostMaintenanceState["operation"]>,
   m: Messages
 ): string {
+  switch (operation.failureCode) {
+    case "confirmation_required":
+      return m.compute_maintenance_confirmation_required();
+    case "maintenance_rejected":
+      return m.compute_maintenance_rejected();
+    case "outcome_unknown":
+      return m.compute_maintenance_outcome_unknown();
+  }
   if (operation.failureCode === "host_start_failed")
     return m.compute_reason_host_start_failed();
   if (operation.failureCode === "target_older_than_data")
@@ -238,5 +268,16 @@ export function maintenanceFailureReason(
           : operation.failedPhase === "checking"
             ? m.compute_maintenance_failed_checking()
             : m.compute_maintenance_failed_preparing();
-  return m.compute_maintenance_retry_hint({ reason });
+  return operation.canResume === false
+    ? reason
+    : m.compute_maintenance_retry_hint({ reason });
+}
+
+export function forceRecoveryReason(
+  operation: NonNullable<HostMaintenanceState["operation"]>,
+  m: Messages
+): string {
+  return operation.action === "uninstall"
+    ? m.compute_maintenance_force_uninstall_blocked()
+    : m.compute_maintenance_force_reset_blocked();
 }

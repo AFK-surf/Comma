@@ -69,6 +69,10 @@ export function pickProfile(candidates: Profile[], model: string | null | undefi
 export type Catalog = Record<string, Record<string, string[]>>;
 
 export function fallbackEfforts(runtime: string): string[] {
+  if (runtime === "agy" || runtime === "kiro" || runtime === "copilot") return ["low", "medium", "high"];
+  if (runtime === "hermes" || runtime === "cursor") return [];
+  if (runtime === "dsh") return ["low", "medium", "high", "max"];
+  if (runtime === "pi") return ["minimal", "low", "medium", "high", "xhigh", "max"];
   return runtime === "codex" ? ["minimal", "low", "medium", "high", "xhigh"] : ["low", "medium", "high", "xhigh", "max"];
 }
 

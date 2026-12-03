@@ -52,6 +52,13 @@ export function useWorkspaceCapabilityInScope(
 }
 
 /**
+ * Personal cloud meeting bot is gated behind the Debug feature flag (off by default).
+ */
+export function usePersonalMeetingBotEnabled(): boolean {
+  return useOptionalCommaClientSettings()?.personalMeetingBotEnabled ?? false;
+}
+
+/**
  * People is always enabled in a team workspace (`kind === "team"`), or when the
  * user explicitly turned it on in client settings for personal workspaces.
  */

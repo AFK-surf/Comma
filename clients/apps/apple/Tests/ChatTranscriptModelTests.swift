@@ -9,7 +9,8 @@ import CommaCore
 /// `ChatViewReader`.
 final class ChatTranscriptModelTests: XCTestCase {
     private func message(_ id: String, user: Bool, root: String? = nil, request: String? = nil, reply: String? = nil,
-                         text: String? = nil, display: [String: Any]? = nil) -> [String: Any] {
+                         text: String? = nil, display: [String: Any]? = nil,
+                         replyPreview: [String: Any]? = nil) -> [String: Any] {
         var json: [String: Any] = ["messageId": id, "role": user ? "user" : "assistant", "actorType": user ? "user" : "agent",
                                    "text": text ?? id]
         if user { json["createdBy"] = "u1" }
@@ -17,6 +18,7 @@ final class ChatTranscriptModelTests: XCTestCase {
         if let request { json["clientRequestId"] = request }
         if let reply { json["replyToMessageId"] = reply }
         if let display { json["display"] = display }
+        if let replyPreview { json["replyPreview"] = replyPreview }
         return json
     }
 
@@ -122,6 +124,82 @@ final class ChatTranscriptModelTests: XCTestCase {
         // a member's own new message still starts a thread of its own.
         XCTAssertEqual(rows.last?.reply, ChatReply(sourceAnchorID: "s1", targetID: "a1", presentation: .line))
         XCTAssertNil(rows.first { $0.id == "q2" }?.reply)
+    }
+
+    /// In Home chat (hidden Router identity), an unrelated left bubble between two Router messages of one thread
+    /// forces a quoted preview instead of running a bubble-inset connector behind the intervening bubble.
+    func testUnrelatedLeftBubbleBlocksBubbleInsetRouterLineInHomeChat() {
+        let messages = [
+            message("a1", user: false, text: "First update"),
+            message("other", user: false, text: "Unrelated notice"),
+            message("a2", user: false, root: "a1", reply: "a1", text: "Follow-up"),
+        ]
+        let home = ChatTranscriptModel.rows(timeline: timeline(messages), isTask: false)
+        let homeByID = Dictionary(uniqueKeysWithValues: home.map { ($0.id, $0) })
+        XCTAssertEqual(homeByID["a2"]?.reply, ChatReply(sourceAnchorID: "a2", targetID: "a1", presentation: .preview,
+                                                        targetText: "First update"))
+
+        // In a Task, connectors run in the avatar gutter clear of bubbles, so the line stays intact.
+        let task = ChatTranscriptModel.rows(timeline: timeline(messages), isTask: true)
+        let taskByID = Dictionary(uniqueKeysWithValues: task.map { ($0.id, $0) })
+        XCTAssertEqual(taskByID["a2"]?.reply, ChatReply(sourceAnchorID: "a2", targetID: "a1", presentation: .line))
+
+        // A Router reply to a user prompt past an unrelated left-side assistant row also falls back to a preview.
+        let userObstructed = ChatTranscriptModel.rows(
+            timeline: timeline([
+                message("u1", user: true, text: "Original ask"),
+                message("other", user: false, text: "Unrelated notice"),
+                message("a_u1", user: false, root: "u1", reply: "u1", text: "Async result"),
+            ]),
+            isTask: false
+        )
+        let userObstructedByID = Dictionary(uniqueKeysWithValues: userObstructed.map { ($0.id, $0) })
+        XCTAssertEqual(
+            userObstructedByID["a_u1"]?.reply,
+            ChatReply(sourceAnchorID: "a_u1", targetID: "u1", presentation: .preview, targetText: "Original ask")
+        )
+
+        // Only right-side user bubbles in between leave the left column clear, so the line stays intact.
+        let userClear = ChatTranscriptModel.rows(
+            timeline: timeline([
+                message("u1", user: true, text: "Original ask"),
+                message("u2", user: true, text: "Second ask"),
+                message("a_u1", user: false, root: "u1", reply: "u1", text: "Async result"),
+            ]),
+            isTask: false
+        )
+        let userClearByID = Dictionary(uniqueKeysWithValues: userClear.map { ($0.id, $0) })
+        XCTAssertEqual(
+            userClearByID["a_u1"]?.reply,
+            ChatReply(sourceAnchorID: "a_u1", targetID: "u1", presentation: .line)
+        )
+    }
+
+    /// Off-window reply uses the server-supplied `replyPreview` excerpt when its target is not loaded.
+    func testOffWindowReplyUsesServerReplyPreviewExcerpt() {
+        let rows = rows([
+            message("a1", user: false, root: "q_old", reply: "q_old", text: "截图已生成",
+                    replyPreview: ["messageId": "q_old", "role": "user", "actorType": "user",
+                                   "text": "帮我生成两张 App 浅色模式对比截图"]),
+            message("a2", user: false, root: "q_file", reply: "q_file", text: "已看完附件",
+                    replyPreview: ["messageId": "q_file", "role": "user", "actorType": "user",
+                                   "text": "", "attachmentName": "spec.pdf"]),
+            message("a3", user: false, root: "q_nameless", reply: "q_nameless", text: "收到图片",
+                    replyPreview: ["messageId": "q_nameless", "role": "user", "actorType": "user", "text": ""]),
+            message("a4", user: false, root: "q_mismatch", reply: "q_mismatch", text: "降级文案",
+                    replyPreview: ["messageId": "q_other", "role": "user", "actorType": "user", "text": "Ignored"]),
+        ])
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        XCTAssertEqual(byID["a1"]?.reply?.targetText, "帮我生成两张 App 浅色模式对比截图")
+        XCTAssertEqual(byID["a2"]?.reply?.targetText, "spec.pdf")
+        XCTAssertEqual(byID["a3"]?.reply?.targetText, "")
+        XCTAssertNil(byID["a4"]?.reply?.targetText)
+
+        let before = self.rows([message("a1", user: false, root: "q_old", reply: "q_old", text: "Done")])
+        let after = self.rows([message("a1", user: false, root: "q_old", reply: "q_old", text: "Done",
+                                  replyPreview: ["messageId": "q_old", "role": "user", "actorType": "user",
+                                                 "text": "Quoted"])])
+        XCTAssertNotEqual(before[0].message, after[0].message)
     }
 
     /// Once an Agent answers a member's reply, the reply's hook gives way to one line between the two Agent messages.

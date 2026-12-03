@@ -366,6 +366,50 @@ defmodule SalixAgent do
   end
 
   @doc """
+  The Session's round context (`SalixAgent.RoundConfig.round_session_context/1`)
+  and the current-turn trusted origins of `source_ids`: `{:ok, context,
+  origins}`. A running Session owner answers from its resident revision
+  (`SalixAgent.AgentActor.session_context/4`). When none runs, or it cannot
+  answer (the call fails, or the owner node runs a release without it), the
+  Session is read from the store.
+  """
+  @spec session_context(String.t(), String.t(), [String.t()], keyword()) ::
+          {:ok, map(), [map()]} | {:error, term()}
+  def session_context(agent_id, session_id, source_ids, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_list(source_ids) do
+    case owner_session_context(agent_id, session_id, source_ids, opts) do
+      {:ok, _context, _origins} = answered ->
+        answered
+
+      _unanswered ->
+        SalixAgent.InternalSessionStore.with_session(agent_id, session_id, fn session ->
+          origins =
+            if source_ids == [],
+              do: [],
+              else: SalixAgent.InternalSession.current_turn_trusted_origins(session, source_ids)
+
+          {:ok, SalixAgent.RoundConfig.round_session_context(session), origins}
+        end)
+    end
+  end
+
+  defp owner_session_context(agent_id, session_id, source_ids, opts) do
+    AgentActor.session_context(agent_id, session_id, source_ids, opts)
+  rescue
+    error -> {:error, error}
+  catch
+    :exit, reason -> {:error, {:exit, reason}}
+  end
+
+  @doc "See `SalixAgent.AgentActor.execute_bound_session_tool/5`."
+  @spec execute_bound_session_tool(String.t(), String.t(), String.t(), map(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
+      when is_map(attrs) and is_list(opts) do
+    AgentActor.execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
+  end
+
+  @doc """
   Resolve a session-scoped async tool call through the agent owner boundary and
   then the owning runtime session actor. User-interaction surfaces use this when
   the final result arrives outside the original tool process.

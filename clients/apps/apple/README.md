@@ -452,6 +452,17 @@ Both pages use the existing Duo Settings columns. Resizing keeps the current pag
 Both Settings columns use native navigation bars and the same title presentation as narrow windows.
 The system places their titles and the Back action.
 
+Settings > Meetings controls the personal cloud meeting bot. It shows only in a personal Workspace.
+The page follows the core's `personalMeetings` topic. It shows sessions in progress with View task and Leave meeting,
+Invite meeting bot, the bot's name, caption language, calendar auto-join mode, audio retention, and desktop preference,
+and the last 10 meetings. Each save sends only the changed setting and the revision it was made on.
+The invite sheet accepts a Google Meet link or a bare `abc-defg-hij` code. Paste finds the link in a pasted invitation.
+While a session is in progress, Home shows it in a bar above the status switcher. The bar opens the Meeting Task or makes the bot leave.
+Home follows the topic only while the Home tab shows. The core reads the settings and the last 20 meetings once per subscription,
+and refreshes the list every 5 s only while a session is in progress.
+The Google Meet mark (`provider-googlemeet`) is the desktop's `GoogleMeetProviderLogo`, printed to an 18 pt PDF as the export script prints provider marks.
+Run `PhonePersonalMeetingsTests` for link parsing, topic decoding, and the join, leave, and settings calls.
+
 A settled chat turn offers at most four suggested replies. The first prompt also appears as the empty composer's placeholder.
 A suggestion sends only its prompt and preserves draft text, files, and Routine tiles. Hardware Tab accepts it into an empty draft without sending.
 Suggestions are read only while their chat is visible. They hide during a new turn or background suspension.

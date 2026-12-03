@@ -14,12 +14,27 @@ defmodule SalixIM.LarkChatJoin do
   A connect with `owner_only` (a person's own bot) takes the event only when
   its owner added the bot.
 
+  A Group under its CFT organization's strict Swarm governance
+  (`strict_governance: true`, `SalixAgent.SwarmGovernance`) takes the event
+  only when one of its leads (`lead_principals`) added the bot, and unblocks
+  the chat. When anyone else did, the chat is blocked
+  (`SalixIM.SwarmGovernance`): the bot posts no welcome and nothing from the
+  chat is kept or reaches the Router (`SalixIM.LarkSuiteInboundGate`); the bot's presence
+  in the chat is still recorded (the caller does that first), and each lead
+  on this connect gets one private message that names the chat and the person
+  who added the bot. The bot does not leave the chat. This holds whether or
+  not the Group's inbound whitelist is on.
+
   The bot that joined on its own, through `create_chat` or `join_chat`, is no
   guest: the Agent that made or joined the chat already knows why, so the
   event asks for no welcome.
   """
 
-  alias SalixIM.{LarkThreads, ProviderConnects, ProviderRecipientIdentity}
+  require Logger
+
+  alias SalixAgent.SwarmGovernance
+  alias SalixIM.{GroupDirectory, LarkThreads, ProviderConnects, ProviderRecipientIdentity}
+  alias SalixIM.Provider.Lark.MeetingBot
 
   @event_type "im.chat.member.bot.added_v1"
 
@@ -50,34 +65,123 @@ defmodule SalixIM.LarkChatJoin do
         {:ignored, :not_owner}
 
       true ->
-        metadata =
-          %{
-            "provider" => provider,
-            "connect_id" => connect["connect_id"],
-            "app_name" => text(connect["app_name"]),
-            "tenant_key" => text(header["tenant_key"]),
-            "chat_id" => chat_id,
-            "chat_type" => "group",
-            "inviter_open_id" => text(operator["open_id"]),
-            "event_type" => @event_type,
-            "event_id" => event_id
-          }
-          |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
-          |> Map.new()
-          |> ProviderRecipientIdentity.put(connect)
+        case governance(connect, text(operator["open_id"])) do
+          :ok ->
+            welcome(provider, connect, header, event, operator, chat_id, event_id)
 
-        connect["group_id"]
-        |> ProviderConnects.enqueue_group_router_im_provider_message(
-          content(provider, connect, event),
-          metadata,
-          "im_provider:#{provider}:#{connect["connect_id"]}:channel_joined:#{chat_id}:#{event_id}"
-        )
-        |> case do
-          {:ok, :queued} -> {:ok, :queued}
-          {:error, _reason} = error -> error
-          other -> {:error, {:unexpected_enqueue_result, other}}
+          :lead ->
+            with :ok <- SalixIM.SwarmGovernance.unblock(connect, chat_id),
+                 do: welcome(provider, connect, header, event, operator, chat_id, event_id)
+
+          {:not_lead, group} ->
+            with :ok <-
+                   SalixIM.SwarmGovernance.block(connect, chat_id, text(operator["open_id"])) do
+              notify_leads(connect, group, event, event_id)
+              {:ignored, :not_swarm_lead}
+            end
+
+          {:error, _reason} = error ->
+            error
         end
     end
+  end
+
+  defp welcome(provider, connect, header, event, operator, chat_id, event_id) do
+    metadata =
+      %{
+        "provider" => provider,
+        "connect_id" => connect["connect_id"],
+        "app_name" => text(connect["app_name"]),
+        "tenant_key" => text(header["tenant_key"]),
+        "chat_id" => chat_id,
+        "chat_type" => "group",
+        "inviter_open_id" => text(operator["open_id"]),
+        "event_type" => @event_type,
+        "event_id" => event_id
+      }
+      |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+      |> Map.new()
+      |> ProviderRecipientIdentity.put(connect)
+
+    connect["group_id"]
+    |> ProviderConnects.enqueue_group_router_im_provider_message(
+      content(provider, connect, event),
+      metadata,
+      "im_provider:#{provider}:#{connect["connect_id"]}:channel_joined:#{chat_id}:#{event_id}"
+    )
+    |> case do
+      {:ok, :queued} -> {:ok, :queued}
+      {:error, _reason} = error -> error
+      other -> {:error, {:unexpected_enqueue_result, other}}
+    end
+  end
+
+  # Under strict Swarm governance only a lead's adding the bot asks for a
+  # welcome. A Group that cannot be read fails the callback, so the platform
+  # sends it again.
+  defp governance(connect, operator_open_id) do
+    case GroupDirectory.get_group(text(connect["group_id"])) do
+      {:ok, group} ->
+        cond do
+          not SwarmGovernance.strict?(group) -> :ok
+          operator_open_id in lead_open_ids(group, connect) -> :lead
+          true -> {:not_lead, group}
+        end
+
+      {:error, :not_found} ->
+        :ok
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp lead_open_ids(group, connect),
+    do: SwarmGovernance.lead_open_ids(group, text(connect["connect_id"]))
+
+  # Each lead on this connect hears, in a private message from the bot, which
+  # chat the bot was added to and by whom. One message per lead and event: a
+  # repeated event reuses its `uuid`, so the platform posts it once. A failed
+  # send is logged and does not fail the callback.
+  defp notify_leads(connect, group, event, event_id) do
+    message = notice(connect, event)
+
+    for open_id <- lead_open_ids(group, connect) do
+      uuid = notice_uuid(event_id, open_id)
+
+      case MeetingBot.post_direct_text(connect, open_id, message, uuid) do
+        {:ok, _sent} ->
+          :ok
+
+        {:error, _reason} ->
+          Logger.warning("salix_im_chat_join_lead_notice_failed",
+            provider: text(connect["provider"]),
+            connect_id: text(connect["connect_id"])
+          )
+      end
+    end
+
+    :ok
+  end
+
+  defp notice(connect, event) do
+    chat = blank_default(event["name"], text(event["chat_id"]))
+    adder = blank_default(map(event["operator_id"])["open_id"], "unknown")
+    bot = blank_default(connect["app_name"], "The bot")
+
+    if text(connect["provider"]) == "feishu" do
+      "#{bot} 被非负责人（open_id：#{adder}）拉进了群「#{chat}」。按组织的 Agent Swarm 治理规则，它在这个群里不发欢迎语、不回应，也不记录群消息。如需在此群使用，请先移除机器人后再由你本人重新拉进群。"
+    else
+      "#{bot} was added to the chat \"#{chat}\" by someone who is not this Agent Swarm's lead (open_id: #{adder}). Under your organization's Agent Swarm governance it posts no welcome there, does not answer and keeps nothing from that chat. To use it in that chat, remove the bot first, then add it again yourself."
+    end
+  end
+
+  # Feishu and Lark take a `uuid` of at most 50 characters.
+  defp notice_uuid(event_id, open_id) do
+    digest =
+      :crypto.hash(:sha256, event_id <> "|" <> open_id) |> Base.url_encode64(padding: false)
+
+    "gov-join-" <> binary_part(digest, 0, 32)
   end
 
   defp content(provider, connect, event) do

@@ -611,6 +611,11 @@ defmodule SalixIM.ConversationMessage do
         do: Map.put(delivery, "owner_comma_interaction_v1", true),
         else: delivery
 
+    delivery =
+      if is_map(message["owner_uploads"]),
+        do: Map.put(delivery, "owner_uploads", message["owner_uploads"]),
+        else: delivery
+
     # Product-managed Task kinds (such as desktop meetings) travel on the delivery
     # so the Router can identify the Task even before reading its full history.
     delivery =

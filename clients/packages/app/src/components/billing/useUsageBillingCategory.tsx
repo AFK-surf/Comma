@@ -35,7 +35,7 @@ import {
   subscriptionStatusLabel,
 } from "./BillingSettings";
 
-const TEAMS_ORIGINS: Record<CommaChannel, string> = {
+export const TEAMS_ORIGINS: Record<CommaChannel, string> = {
   prod: "https://teams.bridge.surf",
   staging: "https://teams-staging.bridge.surf",
   dev: "http://127.0.0.1:4101",
@@ -841,7 +841,24 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                 ],
               },
             ]
-          : []),
+          : teamPool
+            ? [
+                {
+                  // No period granted the pool anything: say so, or the page reads as if
+                  // the org had nothing to do with the member's zero.
+                  id: "billing.team.pool",
+                  title: m.billing_team_shared_pool(),
+                  items: [
+                    {
+                      id: "billing.team.pool.empty",
+                      title: m.billing_team_pool_empty_title(),
+                      description: m.billing_team_pool_empty_detail(),
+                      keywords: ["pool", "seats", "shared", "共享池", "席位"],
+                    },
+                  ],
+                },
+              ]
+            : []),
       ],
     };
   }

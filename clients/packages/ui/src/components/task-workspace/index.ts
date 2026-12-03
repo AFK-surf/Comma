@@ -1,4 +1,6 @@
 export { TaskWorkspace } from "./TaskWorkspace";
+export { SandboxKeepaliveBar, keepaliveDate } from "./SandboxKeepaliveBar";
+export type { SandboxKeepaliveBarProps } from "./SandboxKeepaliveBar";
 export type { TaskWorkspaceProps, TaskWorkspaceTask } from "./TaskWorkspace";
 export {
   TaskFeedEntryRow,

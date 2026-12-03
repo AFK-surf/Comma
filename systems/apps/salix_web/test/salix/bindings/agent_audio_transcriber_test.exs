@@ -295,4 +295,26 @@ defmodule Salix.Bindings.AgentAudioTranscriberTest do
 
     assert {:ok, "好的，谢谢"} = dictate.(pcm, "好的，谢谢")
   end
+
+  test "classifies Drive refusal strings into bounded atoms for ASR failure logs" do
+    stream_fun = fn _scope, _path ->
+      {:error, "the Comma Drive is temporarily unavailable; try again in a minute"}
+    end
+
+    assert {:error, :drive_temporarily_unavailable} =
+             AgentAudioTranscriber.transcribe("agent-1", "/drive/recording/2026-12-02/call.m4a",
+               config_fun: fn -> {:ok, %{}} end,
+               stream_fun: stream_fun,
+               transcriber: RecordingTranscriber
+             )
+
+    too_large_fun = fn _scope, _path -> {:error, :too_large} end
+
+    assert {:error, :asr_audio_too_large} =
+             AgentAudioTranscriber.transcribe("agent-1", "/drive/recording/2026-12-02/huge.m4a",
+               config_fun: fn -> {:ok, %{}} end,
+               stream_fun: too_large_fun,
+               transcriber: RecordingTranscriber
+             )
+  end
 end

@@ -54,8 +54,13 @@ defmodule Salix.Bindings.MeetingConnectDispatch do
   # Automatic placement prefers the Group's VMM Station, a station of the Group
   # that runs meet-native beside it, then another connected meeting
   # runtime, then native. A rejected station target leaves only native.
+  # Personal cloud meeting bots (`comma_ref.personal_bot == true`) go straight
+  # to server `native_runtime` so they avoid the 15s VMM wake wait and cannot be
+  # hijacked by a user's local Station runtime (which does not enforce guest
+  # mode or `max_duration_seconds` and caps artifact uploads at 30 MB).
   defp join_automatic(payload) do
     cond do
+      get_in(payload, ["comma_ref", "personal_bot"]) == true -> join_native(payload)
       rejected_source?(payload, "connected_runtime") -> join_native(payload)
       true -> join_vmm_station_or_connected(payload)
     end
@@ -214,6 +219,39 @@ defmodule Salix.Bindings.MeetingConnectDispatch do
       get_in(doc, ["state", "join_dispatch", "runtime_rejections"]) || []
     )
   end
+
+  @impl true
+  def leave(payload) do
+    meeting_id = to_string(payload["meeting_id"] || "")
+
+    if meeting_id == "" do
+      {:error, :missing_meeting_id}
+    else
+      source =
+        get_in(payload, ["runtime_target", "source"]) ||
+          case SalixMeet.MeetingRuntimePolicy.select(payload) do
+            {:ok, selected} -> selected
+            _ -> nil
+          end
+
+      leave_for_source(source, payload, meeting_id)
+    end
+  end
+
+  defp leave_for_source("native_runtime", payload, _meeting_id),
+    do: MeetingNativeRuntime.leave(payload)
+
+  defp leave_for_source("connected_runtime", payload, meeting_id) do
+    group_id = to_string(payload["group_id"] || "")
+
+    with {:ok, connect_id} <- meeting_connect_id(meeting_id, payload),
+         {:ok, connector_run_id} <- selected_meeting_env(payload, group_id, connect_id) do
+      Live.request(connector_run_id, "meeting_leave", %{"meeting_id" => meeting_id})
+    end
+  end
+
+  defp leave_for_source(_source, _payload, _meeting_id),
+    do: {:error, :meeting_runtime_not_selected}
 
   @impl true
   def send_chat(payload) do

@@ -1,0 +1,10 @@
+{
+  "name": "@microsoft/copilot-sdk",
+  "version": "0.7.0-fake",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": "./lib/index.js"
+    }
+  }
+}

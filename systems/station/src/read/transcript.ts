@@ -3,9 +3,12 @@
 // out of it and woven back in from the station's record of them (hub.rs `post_entries`).
 // - claude: <home>/projects/<cwd>/<id>.jsonl, lines of {type: user|assistant, message: {content: string | blocks}}
 // - codex: <home>/sessions/**/rollout-*<id>.jsonl, lines of {type: response_item, payload: message | reasoning | …}
+// - agy: <home>/agy-sessions/<id>.jsonl, kept by the station (agents/agy.ts `KeptLine`): user | assistant | thinking |
+//   tool lines
 //
 // JSON is read with JSON.parse, so a value shows as JavaScript has it: a number written `1.0` shows `1`, a key that is
 // an integer comes first, a number past 2^53 rounds (serde_json keeps each as written). Transcripts rarely have them.
+import { isLocalOnlyRuntime, isRuntimeKind, type RuntimeKind } from "../agents/runtime.ts";
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
@@ -56,7 +59,12 @@ const entriesOf = (dir: string): string[] | null => {
 };
 
 /// transcript_path: where a runtime keeps a session's transcript, if it is there.
-export function transcriptPath(runtime: "claude" | "codex", home: string, id: string): string | null {
+export function transcriptPath(runtime: RuntimeKind, home: string, id: string): string | null {
+  if (isLocalOnlyRuntime(runtime)) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) return null;
+    const path = join(home, `${runtime}-sessions`, `${id}.jsonl`);
+    return isFile(storage(path)) ? path : null;
+  }
   if (runtime === "claude") {
     for (const dir of entriesOf(join(home, "projects")) ?? []) {
       const path = join(home, "projects", dir, `${id}.jsonl`);
@@ -82,7 +90,7 @@ export function transcriptPath(runtime: "claude" | "codex", home: string, id: st
 }
 
 /// A transcript, the runtime that writes it, and the profile its runtime session last ran on (null: not known).
-export type Transcript = { runtime: "claude" | "codex"; path: string; profile?: string | null };
+export type Transcript = { runtime: RuntimeKind; path: string; profile?: string | null };
 
 /// The transcripts of a session's runtime sessions (`ran`, the first first, ending with its current one; each with the
 /// runtime it ran), each looked for in the homes given (its profile's first): a runtime session that ran on another
@@ -91,7 +99,7 @@ export type Transcript = { runtime: "claude" | "codex"; path: string; profile?: 
 /// conversation has begun.
 export function transcriptPaths(homes: string[], ran: { id: string; runtime: string; profile?: string | null }[]): { paths: Transcript[]; current: boolean } {
   const found = ran.map(({ id, runtime, profile }): Transcript | null => {
-    if (runtime !== "claude" && runtime !== "codex") return null;
+    if (!isRuntimeKind(runtime)) return null;
     for (const home of homes) {
       const path = transcriptPath(runtime, home, id);
       if (path !== null) return profile == null ? { runtime, path } : { runtime, path, profile };
@@ -130,9 +138,10 @@ export type ReadState = { inner: Map<string, number> };
 
 /// A record's timeline entries, read on from `state` (what TranscriptTail keeps between reads): for a reader that takes
 /// a transcript a piece at a time as it grows (src/sessions/live.ts).
-export function timelineOf(runtime: "claude" | "codex", record: Json, state: ReadState, out: TimelineEntry[]): void {
+export function timelineOf(runtime: RuntimeKind, record: Json, state: ReadState, out: TimelineEntry[]): void {
   if (runtime === "claude") claudeTimeline(record, state, out);
-  else codexTimeline(record, state, out);
+  else if (runtime === "codex") codexTimeline(record, state, out);
+  else keptTimeline(record, out);
 }
 
 function claudeTimeline(r: Json, state: ReadState, out: TimelineEntry[]) {
@@ -189,6 +198,31 @@ function claudeTimeline(r: Json, state: ReadState, out: TimelineEntry[]) {
         out.push(withFields(entry("tool_result", clip(toText(get(block, "content") ?? null))), { ok: !failed, callId: id }));
         break;
       }
+    }
+  }
+}
+
+/// The station's own transcript of a kept-transcript session (`KeptLine`: ACP runtimes).
+function keptTimeline(r: Json, out: TimelineEntry[]) {
+  const at = stringOf(get(r, "at")) ?? null;
+  const text = stringOf(get(r, "text"));
+  switch (stringOf(get(r, "type"))) {
+    case "user":
+    case "assistant":
+    case "thinking":
+      if (text !== undefined && text !== "") out.push({ at, kind: stringOf(get(r, "type"))!, text: clip(text) });
+      return;
+    case "tool": {
+      const name = stringOf(get(r, "name")) ?? "";
+      const callId = stringOf(get(r, "id"));
+      const input = pretty(get(r, "input") ?? null);
+      const call: TimelineEntry = { at, kind: "tool_call", text: isPosting(name) ? input : clip(input), tool: name };
+      if (callId !== undefined) call.callId = callId;
+      out.push(call);
+      const result: TimelineEntry = { at, kind: "tool_result", text: clip(stringOf(get(r, "output")) ?? ""), ok: get(r, "ok") !== false };
+      if (callId !== undefined) result.callId = callId;
+      out.push(result);
+      return;
     }
   }
 }
@@ -610,7 +644,7 @@ function readFileOf(path: string): Buffer {
 
 /// TranscriptTail::read from the start: the timeline entries of every whole line (one still being written waits). Read
 /// a piece at a time, so a long transcript is never one string.
-export function readTimeline(runtime: "claude" | "codex", path: string): TimelineEntry[] {
+export function readTimeline(runtime: RuntimeKind, path: string): TimelineEntry[] {
   const source = transcriptBytes(path);
   if (source === null) return [];
   const out: TimelineEntry[] = [];
@@ -625,8 +659,7 @@ export function readTimeline(runtime: "claude" | "codex", path: string): Timelin
     } catch {
       return;
     }
-    if (runtime === "claude") claudeTimeline(record, state, out);
-    else codexTimeline(record, state, out);
+    timelineOf(runtime, record, state, out);
   };
   const lines = (chunk: Buffer, carry: Buffer): Buffer => {
     let data: Buffer = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;

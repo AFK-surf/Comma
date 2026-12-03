@@ -9,18 +9,19 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
   same query. `department_counts` and `unassigned_count` count every matching
   Swarm of each group, also those on later pages. Organization owners and admins also receive the full
   department and active-Swarm catalog so they can group Swarms into departments
-  and configure cross-Swarm conversation search grants.
+  and configure cross-Swarm conversation search grants. While strict Swarm
+  governance is on, only owners manage departments
+  (`SwarmGovernance.org_derived_admin?/2`): an admin's department write is
+  refused with 403 and audited as denied, and an admin's page is a member's.
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Departments, Projects}
+  alias BridgeForTeams.{Departments, Observability, Projects, SwarmGovernance}
   alias BridgeForTeamsWeb.Dashboard.CoreComponents
-
-  @admin_org_roles ~w(owner admin)
 
   @doc "One page of Agent Swarms, department rows, and viewer capabilities."
   def page(org, user, params, org_role \\ "member") do
-    can_manage = org_role in @admin_org_roles
+    can_manage = SwarmGovernance.org_derived_admin?(org, org_role)
 
     page =
       Projects.page_projects_for_user(org.id, user.id,
@@ -139,17 +140,27 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
         {:error, :project_quota_reached} ->
           quota_reached()
 
+        {:error, :swarm_creation_approval_required} ->
+          approval_required()
+
         {:error, _reason} ->
           {:error, 500, "write_failed",
            gettext("Could not create the Agent Swarm. Please try again."), %{}}
       end
     else
+      # Under strict Swarm governance someone who is not an owner asks for a
+      # Swarm (`BridgeForTeams.ProjectCreationRequests`).
+      reason =
+        if BridgeForTeams.SwarmGovernance.strict?(org.id),
+          do: :swarm_creation_approval_required,
+          else: :project_quota_reached
+
       _ =
         Projects.record_project_write_attempt(
           {:org, org.id},
           "project.created",
           "denied",
-          :project_quota_reached,
+          reason,
           [actor_user_id: user.id, actor_label: actor_label(user)],
           metadata: %{
             "attempted_name_configured" => present?(attrs["name"]),
@@ -158,77 +169,122 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
           }
         )
 
-      quota_reached()
+      if reason == :swarm_creation_approval_required,
+        do: approval_required(),
+        else: quota_reached()
     end
   end
+
+  defp approval_required,
+    do:
+      {:error, 403, "swarm_creation_approval_required",
+       gettext("Ask an organization owner to approve a new Agent Swarm."), %{}}
 
   @doc """
   Create a department (with optional initial `targets`) and answer the refreshed
   page, filtered by the caller's `query`.
   """
-  def create_department(org, user, params) do
+  def create_department(org, user, org_role, params) do
     attrs = Map.take(params, ~w(name targets))
 
-    case Departments.create_department(org.id, attrs, audit_opts(user)) do
-      {:ok, _dept} ->
-        {:ok, refreshed_page(org, user, params)}
+    with :ok <- manage_departments(org, user, org_role, "department.created", nil) do
+      case Departments.create_department(org.id, attrs, audit_opts(user)) do
+        {:ok, _dept} ->
+          {:ok, refreshed_page(org, user, org_role, params)}
 
-      {:error, %Ecto.Changeset{} = changeset} ->
-        department_changeset_error(changeset, gettext("Could not create the department."))
+        {:error, %Ecto.Changeset{} = changeset} ->
+          department_changeset_error(changeset, gettext("Could not create the department."))
 
-      {:error, :invalid_targets} ->
-        invalid_targets_error()
+        {:error, :invalid_targets} ->
+          invalid_targets_error()
 
-      {:error, :department_limit_reached} ->
-        {:error, 422, "department_limit_reached",
-         gettext("An organization can have at most %{count} departments.",
-           count: Departments.max_departments()
-         ), %{}}
+        {:error, :department_limit_reached} ->
+          {:error, 422, "department_limit_reached",
+           gettext("An organization can have at most %{count} departments.",
+             count: Departments.max_departments()
+           ), %{}}
 
-      {:error, :effective_target_limit_exceeded} ->
-        effective_target_limit_error()
+        {:error, :effective_target_limit_exceeded} ->
+          effective_target_limit_error()
 
-      {:error, _reason} ->
-        {:error, 503, "write_failed", gettext("Could not create the department."), %{}}
+        {:error, _reason} ->
+          {:error, 503, "write_failed", gettext("Could not create the department."), %{}}
+      end
     end
   end
 
   @doc "Update a department's name and/or `targets`, answering the refreshed page."
-  def update_department(org, user, department_id, params) do
+  def update_department(org, user, org_role, department_id, params) do
     attrs = Map.take(params, ~w(name targets))
 
-    case Departments.update_department(org.id, department_id, attrs, audit_opts(user)) do
-      {:ok, _dept} ->
-        {:ok, refreshed_page(org, user, params)}
+    with :ok <- manage_departments(org, user, org_role, "department.updated", department_id) do
+      case Departments.update_department(org.id, department_id, attrs, audit_opts(user)) do
+        {:ok, _dept} ->
+          {:ok, refreshed_page(org, user, org_role, params)}
 
-      {:error, :effective_target_limit_exceeded} ->
-        effective_target_limit_error()
+        {:error, :effective_target_limit_exceeded} ->
+          effective_target_limit_error()
 
-      {:error, :not_found} ->
-        department_not_found()
+        {:error, :not_found} ->
+          department_not_found()
 
-      {:error, %Ecto.Changeset{} = changeset} ->
-        department_changeset_error(changeset, gettext("Could not update the department."))
+        {:error, %Ecto.Changeset{} = changeset} ->
+          department_changeset_error(changeset, gettext("Could not update the department."))
 
-      {:error, :invalid_targets} ->
-        invalid_targets_error()
+        {:error, :invalid_targets} ->
+          invalid_targets_error()
 
-      {:error, _reason} ->
-        {:error, 503, "write_failed", gettext("Could not update the department."), %{}}
+        {:error, _reason} ->
+          {:error, 503, "write_failed", gettext("Could not update the department."), %{}}
+      end
     end
   end
 
   @doc "Delete a department (unassigning its Swarms) and answer the refreshed page."
-  def delete_department(org, user, department_id, params \\ %{}) do
-    case Departments.delete_department(org.id, department_id, audit_opts(user)) do
-      :ok ->
-        {:ok, refreshed_page(org, user, params)}
+  def delete_department(org, user, org_role, department_id, params \\ %{}) do
+    with :ok <- manage_departments(org, user, org_role, "department.deleted", department_id) do
+      case Departments.delete_department(org.id, department_id, audit_opts(user)) do
+        :ok ->
+          {:ok, refreshed_page(org, user, org_role, params)}
 
-      {:error, :not_found} ->
-        department_not_found()
+        {:error, :not_found} ->
+          department_not_found()
 
-      {:error, _reason} ->
-        {:error, 503, "write_failed", gettext("Could not delete the department."), %{}}
+        {:error, _reason} ->
+          {:error, 503, "write_failed", gettext("Could not delete the department."), %{}}
+      end
+    end
+  end
+
+  # Organization owners, and admins while strict Swarm governance is off. A
+  # refused write is audited as denied (`department_id` is the caller's input,
+  # recorded only when it is a UUID).
+  defp manage_departments(org, user, org_role, action, department_id) do
+    if SwarmGovernance.org_derived_admin?(org, org_role) do
+      :ok
+    else
+      resource_id =
+        case department_id && Ecto.UUID.cast(department_id) do
+          {:ok, id} -> id
+          _ -> nil
+        end
+
+      _ =
+        Observability.record_write_attempt(%{
+          org_id: org.id,
+          actor_user_id: user.id,
+          actor_label: actor_label(user),
+          action: action,
+          resource_type: "department",
+          resource_id: resource_id,
+          result: "denied",
+          reason: :forbidden,
+          request_id: SystemsRuntime.Proc.uuid(),
+          surface: "project_index",
+          metadata: %{}
+        })
+
+      {:error, 403, "forbidden", gettext("Only organization owners can manage departments."), %{}}
     end
   end
 
@@ -280,8 +336,8 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
   end
 
   # The first page again after a department write, keeping the caller's filter.
-  defp refreshed_page(org, user, params),
-    do: page(org, user, Map.take(params, ~w(query)), "admin")
+  defp refreshed_page(org, user, org_role, params),
+    do: page(org, user, Map.take(params, ~w(query)), org_role)
 
   @doc false
   def effective_target_limit_error,

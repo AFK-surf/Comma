@@ -35,6 +35,7 @@ export const InboxRow = memo(function InboxRow({
   groupId,
   workspaceId,
   title,
+  latestAgentText,
   status,
   updatedAt,
   loop,
@@ -50,6 +51,8 @@ export const InboxRow = memo(function InboxRow({
   ProductInboxItem,
   "conversationId" | "groupId" | "workspaceId" | "title" | "status" | "updatedAt"
 > & {
+  /** The row's second line: what the Task's Worker or the Router last said. */
+  latestAgentText?: string | undefined;
   /** The row names the Loop's trigger type. */
   loop: ProductInboxItem["loop"];
   origin?: string | undefined;
@@ -134,6 +137,7 @@ export const InboxRow = memo(function InboxRow({
           iconKey={statusBucket}
           layout="sidebar"
           selected={selected || menu.isOpen}
+          subtitle={latestAgentText}
           tail={<span>{relativeTime}</span>}
           title={title}
           titleIdentity={conversationId}

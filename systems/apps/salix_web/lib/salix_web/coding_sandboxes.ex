@@ -1,13 +1,14 @@
 defmodule SalixWeb.CodingSandboxes do
   @moduledoc """
-  The lifecycle of sandbox Tasks' sandboxes (`runs_on {kind: sandbox}`): one
-  L4ES sandbox at a time per Task, running the Comma station, which Salix
-  invites to the Task once it connects. A Task with a repository (`repo`) is
-  a coding Task: its sandbox gets a GitHub grant and a git identity, and its
-  station prepares the checkout. A Task without one gets the same
-  sandbox, lifecycle and metering, and nothing of GitHub. The facts live on
-  the Task's Compute Workload (`SalixStore.CodingSandboxes`); this module
-  acts on them.
+  Owns the lifecycle of managed L4ES sandboxes and their Station connections.
+
+  A writable Comma member's Tasks can attach to one Workload per Group.
+  Each attachment has its own invite, activity and last-read facts.
+  The Workload owns the run, its credential, GitHub grant and idle stop.
+  A Task with no other eligible scope uses a Task-owned Workload.
+  Existing Task-owned Workloads continue with their original lifecycle.
+
+  The Task-owned lifecycle uses these entry points:
 
     * `reserve/1`: the Task is about to be made. Its Workload is written in
       state `starting`, due for a check at once.
@@ -65,6 +66,13 @@ defmodule SalixWeb.CodingSandboxes do
       Message of a person or Agent is one the Worker has not answered. A
       Message that comes while the Task is ended asks for no sandbox: the end
       would stop it at the next check.
+    * `suspend_group/3`, `retire_group/3` and `resume_group/3`: the
+      Workspace of the Group is suspended (a Team Workspace), retired (a
+      deleted Workspace or Collaborative Task Group) or made active again.
+      L4ES fences or resumes the Group's workspace itself
+      (`SalixWeb.L4ES.halt_workspace/3`), and each run is fenced in a next
+      generation, so its connect credential stops working. Every write to
+      L4ES names the workspace epoch it read (`x-comma-epoch`).
     * `turn_ended/2`: the Task's Session ended a turn. Its token use, its
       change totals and its branch's pull request are read then and kept on
       the Workload (`facts`, `remember/4`), so a Task panel opened later shows
@@ -84,15 +92,19 @@ defmodule SalixWeb.CodingSandboxes do
   pay gets no Task, or a notice in the Task and its sandbox left stopped. A
   Group with no billing account is neither charged nor refused. Sandbox time
   from `ready` to its end is metered as VM time (provider `l4es`, sku
-  `sandbox-<size>`), through `config :salix_web, :vm_metering_mod`.
+  `sandbox-<size>`), through `config :salix_web, :vm_metering_mod`, in
+  15-minute segments that each ask the fee control again; a Task on a member
+  sandbox can hold a runtime keepalive lease (`SalixWeb.CodingSandboxes.Keepalive`).
   """
 
   use GenServer
   require Logger
 
+  alias SalixStore.CodingSandboxes.GitHubACL
   alias SalixStore.CodingSandboxes, as: Store
   alias SalixStore.Compute.WorkloadCredential
   alias SalixWeb.{L4ES, StationTasks}
+  alias SalixWeb.CodingSandboxes.{Keepalive, Persist}
 
   @pass_ms 15_000
   @page 20
@@ -108,6 +120,7 @@ defmodule SalixWeb.CodingSandboxes do
   # Workload states a Message starts a next generation from.
   @wakeable ~w(stopped lost ended failed)
   @start_budget_ms 300_000
+  @detach_attempt_limit 5
   # A station that answered a heartbeat this recently is live: Salix sends
   # one every 15 s and drops a connection unanswered for 45 s.
   @heartbeat_fresh_ms 60_000
@@ -139,6 +152,9 @@ defmodule SalixWeb.CodingSandboxes do
   # once its Session is idle for 3 minutes (`idle_check/1`); a Task made active
   # again starts it from its disk (`check/1`).
   @resting ["ready_for_review" | @ended]
+  # A shared run that is lost or fails releases every keepalive lease on it.
+  @keepalive_released " Any keepalive on this sandbox was released: after you start " <>
+                        "background work again, set a new keepalive if it must keep running."
 
   # --- Reservation and events
 
@@ -147,43 +163,58 @@ defmodule SalixWeb.CodingSandboxes do
   `starting`. Refused when sandboxes are off.
   """
   def reserve(%{tenant_id: tenant, group_id: group, conversation_id: conversation} = r) do
-    if L4ES.enabled?() do
-      case Store.create(%{
-             tenant_id: tenant,
-             group_id: group,
-             conversation_id: conversation,
-             workspace: L4ES.workspace_ref(group),
-             repo: r.repo,
-             agent_id: r.agent_id,
-             start: r.start,
-             starts: r[:starts],
-             account_id: r[:account_id],
-             requester: r[:requester],
-             size: L4ES.config().size
-           }) do
-        {:ok, _workload} ->
-          poke()
-          :ok
+    cond do
+      not L4ES.enabled?() ->
+        {:error, :sandbox_unavailable}
 
-        {:error, reason} ->
-          {:error, reason}
-      end
-    else
-      {:error, :sandbox_unavailable}
+      not admitted?(tenant, group) ->
+        {:error, {:billing_unavailable, %{reason: "sandbox_restricted"}}}
+
+      true ->
+        case Store.create(%{
+               tenant_id: tenant,
+               group_id: group,
+               conversation_id: conversation,
+               workspace: L4ES.workspace_ref(group),
+               repo: r.repo,
+               agent_id: r.agent_id,
+               start: r.start,
+               starts: r[:starts],
+               account_id: r[:account_id],
+               requester: r[:requester],
+               member_user_id: r[:member_user_id],
+               size: L4ES.config().size
+             }) do
+          {:ok, %{spec: %{"device_id" => device}}} ->
+            poke()
+            if r[:return_device], do: {:ok, device}, else: :ok
+
+          {:error, reason} ->
+            {:error, reason}
+        end
     end
   end
 
+  def shared_delivery_ready?(%{"state" => "ready", "attachment_status" => "active"} = spec) do
+    case GitHubACL.fragment(spec) do
+      false -> true
+      acl -> spec["github_pending"] == false and GitHubACL.includes?(spec["github_grant"], acl)
+    end
+  end
+
+  def shared_delivery_ready?(_spec), do: false
+
   @doc "Replaces the GitHub ACL of the Task's existing sandbox, including a stopped sandbox."
   def update_github(group, conversation, github) when is_map(github) or github == false do
-    with true <- byte_size(Jason.encode!(github)) <= 16_384,
+    with {:size, true} <- {:size, byte_size(Jason.encode!(github)) <= 16_384},
          {:ok, tenant} <- tenant_of(group),
-         {:ok, %{spec: %{"group_id" => ^group} = spec}} <-
-           Store.get_by_conversation(tenant, conversation),
-         name when is_binary(name) <- spec["sandbox"] || spec["disk"] do
-      L4ES.update_github(group, name, github)
+         {:admitted, true} <- {:admitted, admitted?(tenant, group)},
+         {:ok, %{spec: %{"group_id" => ^group}} = workload} <-
+           Store.get_by_conversation(tenant, conversation) do
+      update_task_github(tenant, workload, github)
     else
-      false -> {:error, "The GitHub ACL must not exceed 16 KiB"}
-      nil -> {:error, "The coding sandbox has not been created yet. Retry after it starts"}
+      {:size, false} -> {:error, "The GitHub ACL must not exceed 16 KiB"}
+      {:admitted, false} -> {:error, not_admitted()}
       {:ok, _} -> {:error, :not_found}
       {:error, _} = error -> error
     end
@@ -191,6 +222,58 @@ defmodule SalixWeb.CodingSandboxes do
 
   def update_github(_group, _conversation, _github),
     do: {:error, "github must be an ACL object or false"}
+
+  # A running sandbox's ACL is written at its run's epoch. A stopped one's
+  # disk is written at the workspace's epoch now, read before the Workload
+  # and the Workspace's admission are read again: the same generation, the
+  # same disk, still admitted.
+  defp github_epoch(_tenant, %{spec: %{"sandbox" => name} = spec}, name),
+    do: {:ok, run_epoch(spec)}
+
+  defp github_epoch(tenant, %{spec: spec} = workload, name) do
+    with {:ok, epoch} <- L4ES.workspace_epoch(spec["group_id"]),
+         {:ok, %{generation: generation, spec: now}} when generation == workload.generation <-
+           Store.get(workload.id),
+         ^name <- now["sandbox"] || now["disk"],
+         false <- Store.retired?(now),
+         true <- admitted?(tenant, spec["group_id"]) do
+      {:ok, epoch}
+    else
+      {:error, _} = error -> error
+      _changed -> {:error, "The coding sandbox changed meanwhile. Retry"}
+    end
+  end
+
+  defp update_task_github(_tenant, %{task_id: task_id} = workload, grant)
+       when is_binary(task_id) do
+    with {:ok, acl} <- GitHubACL.validate(grant),
+         {:ok, _} <-
+           Store.update(Store.task_ref(workload), fn live ->
+             if Store.retired?(live.spec) or live.spec["attachment_status"] in ["ending", "ended"] do
+               {:error, :task_ended}
+             else
+               {:ok,
+                Map.merge(live.spec, %{
+                  "github_acl" => acl,
+                  "github_wait_at" => nil,
+                  "next_check_at" => iso_in(0)
+                })}
+             end
+           end) do
+      poke()
+      {:ok, grant}
+    end
+  end
+
+  defp update_task_github(tenant, %{spec: spec} = workload, grant) do
+    with name when is_binary(name) <- spec["sandbox"] || spec["disk"],
+         {:ok, epoch} <- github_epoch(tenant, workload, name) do
+      L4ES.update_github(spec["group_id"], name, grant, epoch: epoch)
+    else
+      nil -> {:error, "The coding sandbox has not been created yet. Retry after it starts"}
+      {:error, _} = error -> error
+    end
+  end
 
   @doc """
   `user` asks to see the screen of Task `conversation`'s sandbox. Only the
@@ -212,6 +295,10 @@ defmodule SalixWeb.CodingSandboxes do
          %{"device_id" => device, "connector_run_id" => run}
          when is_binary(device) and is_binary(run) <- spec do
       with ^user <- screen_person(spec),
+           true <- spec["group_id"] == group,
+           true <-
+             is_nil(spec["member_user_id"]) or
+               SalixStore.StationMembers.personal_sandbox_owner?(tenant, group, user),
            :ok <- serves_screen(tenant, group, device),
            :ok <-
              SalixWeb.StationPlace.show_screen(
@@ -284,7 +371,16 @@ defmodule SalixWeb.CodingSandboxes do
   """
   def subscribe_station(tenant, conversation, subscriber)
       when is_binary(tenant) and is_binary(conversation) and is_pid(subscriber) do
-    :pg.join(@pg, {:coding_sandbox, tenant, conversation}, subscriber)
+    key =
+      case Store.get_by_conversation(tenant, conversation) do
+        {:ok, %{spec: %{"member_user_id" => _, "device_id" => device}}} ->
+          {:coding_sandbox_device, tenant, device}
+
+        _ ->
+          {:coding_sandbox, tenant, conversation}
+      end
+
+    :pg.join(@pg, key, subscriber)
   end
 
   @doc """
@@ -293,14 +389,24 @@ defmodule SalixWeb.CodingSandboxes do
   once for each change of `station_says/1` on a connection: as it connects,
   and as a Session's browser opens or goes.
   """
-  def station_said(tenant, "dev-sbx-" <> conversation) when is_binary(tenant) do
+  def station_said(tenant, "dev-sbx-member-" <> _ = device) when is_binary(tenant) do
+    for pid <- :pg.get_members(@pg, {:coding_sandbox_device, tenant, device}),
+        do: SystemsRuntime.Proc.send(pid, {:coding_sandbox_said, :subscribed_device})
+
+    :ok
+  end
+
+  def station_said(tenant, "dev-sbx-" <> conversation) when is_binary(tenant),
+    do: broadcast_station(tenant, conversation)
+
+  def station_said(_tenant, _device), do: :ok
+
+  defp broadcast_station(tenant, conversation) when is_binary(tenant) do
     for pid <- :pg.get_members(@pg, {:coding_sandbox, tenant, conversation}),
         do: SystemsRuntime.Proc.send(pid, {:coding_sandbox_said, conversation})
 
     :ok
   end
-
-  def station_said(_tenant, _device), do: :ok
 
   @doc """
   Whom the sandbox of `spec` shows its screen to: the person whose Task it
@@ -313,6 +419,8 @@ defmodule SalixWeb.CodingSandboxes do
   chat is no Comma user: no one is shown the screen. Nil when no one is.
   This names the person; `show_screen/4` still checks their role at each ask.
   """
+  def screen_owner(%{"member_user_id" => member}, _conversation), do: member
+
   def screen_owner(%{"requester" => owner}, _conversation) when is_binary(owner) and owner != "",
     do: owner
 
@@ -331,6 +439,8 @@ defmodule SalixWeb.CodingSandboxes do
 
   # `screen_owner/2` of the sandbox, its Task conversation read only when the
   # sandbox does not name the person.
+  defp screen_person(%{"member_user_id" => member}), do: member
+
   defp screen_person(%{"requester" => owner} = spec) when is_binary(owner) and owner != "",
     do: screen_owner(spec, nil)
 
@@ -352,6 +462,7 @@ defmodule SalixWeb.CodingSandboxes do
   """
   def connected(%{tenant_id: tenant, device_id: device} = connection) do
     with {:ok, found} <- Store.get_by_device(tenant, device),
+         owner = Keepalive.billing_owner_or_nil(found.spec["group_id"]),
          {:ok, workload} <-
            SalixEnv.StationConnection.with_current(
              connection,
@@ -364,17 +475,55 @@ defmodule SalixWeb.CodingSandboxes do
 
                    # The run's ready time is when its station first connected;
                    # a stop leaves the key as nil, so each generation sets it anew
-                   # (`meter/1` reads it) and a connection again in the same run
-                   # keeps it.
+                   # and a connection again in the same run keeps it.
                    ready_at =
                      if w.spec["state"] == "starting",
                        do: now_ms(),
                        else: w.spec["ready_at"] || now_ms()
 
+                   # The first metering segment starts at the ready time and is
+                   # charged to the billing owner read as the station connected;
+                   # one not read then is read at the next check.
+                   segment =
+                     cond do
+                       w.spec["state"] != "starting" ->
+                         %{}
+
+                       is_map(owner) ->
+                         %{
+                           "meter_cursor_ms" => ready_at,
+                           "meter_owner" => %{"from" => ready_at, "owner" => owner},
+                           "auth_checked_at" => ready_at
+                         }
+
+                       true ->
+                         %{
+                           "meter_cursor_ms" => ready_at,
+                           "meter_owner" => nil,
+                           "auth_checked_at" => ready_at
+                         }
+                     end
+
+                   next_check =
+                     cond do
+                       Store.shared?(w) ->
+                         iso_in(0)
+
+                       w.spec["state"] == "ready" ->
+                         sooner(
+                           w.spec["next_check_at"],
+                           iso_in(check_in(w.spec, @ready_check_ms))
+                         )
+
+                       true ->
+                         iso_in(check_in(w.spec, @ready_check_ms))
+                     end
+
                    {:ok,
                     w.spec
                     |> Map.merge(%{"state" => "ready", "reason" => nil, "ready_at" => ready_at})
-                    |> Map.put("next_check_at", iso_in(check_in(w.spec, @ready_check_ms)))
+                    |> Map.merge(segment)
+                    |> Map.put("next_check_at", next_check)
                     |> Map.put("connector_run_id", connection.connector_run_id)}
                  else
                    {:error, :not_starting}
@@ -383,15 +532,17 @@ defmodule SalixWeb.CodingSandboxes do
              end,
              lock: true
            ) do
-      # Only reconcile when the primary has not been invited yet or there are secondary slots to reconcile.
-      if workload.spec["invited"] != true or length(spec_starts(workload.spec)) > 1 do
-        reconcile_invites(workload)
-      end
+      if Store.shared?(workload) do
+        poke()
+      else
+        if workload.spec["invited"] != true or length(spec_starts(workload.spec)) > 1 do
+          reconcile_invites(workload)
+        end
 
-      # Its hello may have come while the Workload still started, when it was
-      # given nothing: it is given the Task now.
-      if found.spec["state"] == "starting",
-        do: StationTasks.give(workload.spec["group_id"], workload.spec["conversation_id"], device)
+        if found.spec["state"] == "starting",
+          do:
+            StationTasks.give(workload.spec["group_id"], workload.spec["conversation_id"], device)
+      end
 
       :ok
     else
@@ -412,6 +563,21 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
+  defp invited_current?(%{spec: spec, generation: generation, task_id: task_id}) do
+    spec["invited"] == true and (is_nil(task_id) or spec["invited_generation"] == generation)
+  end
+
+  defp mark_invited(spec, %{task_id: nil}), do: Map.put(spec, "invited", true)
+
+  defp mark_invited(spec, workload) do
+    Map.merge(spec, %{
+      "invited" => true,
+      "invited_generation" => workload.generation,
+      "first_invited_generation" =>
+        spec["first_invited_generation"] || spec["invited_generation"] || workload.generation
+    })
+  end
+
   @doc """
   Reconciles `spec["starts"]` (or single-session `spec["start"]`) directly against
   idempotent Station `task.invite` and `StationTaskSessions` — no `invited_slots`
@@ -419,8 +585,9 @@ defmodule SalixWeb.CodingSandboxes do
   before starting any session so an older sandbox image fails cleanly without
   partial starts.
   """
-  def reconcile_invites(workload) do
+  def reconcile_invites(workload, claim \\ nil) do
     spec = workload.spec
+    invited? = invited_current?(workload)
     starts = spec_starts(spec)
     multi? = length(starts) > 1
 
@@ -443,7 +610,7 @@ defmodule SalixWeb.CodingSandboxes do
         end
 
       primary_already_joined? =
-        spec["invited"] == true or Map.has_key?(existing_by_slot, primary_slot)
+        invited? or Map.has_key?(existing_by_slot, primary_slot)
 
       now_ms = SystemsClock.system_time(:millisecond)
       by_slot = get_in(spec, ["pending_secondaries", "by_slot"]) || %{}
@@ -455,6 +622,7 @@ defmodule SalixWeb.CodingSandboxes do
         |> Enum.reduce_while(
           {:ok, [], [], [], [], [], primary_already_joined?},
           fn {entry, idx}, {:ok, dropped, succeeded, stale, failures, deferred, p_joined?} ->
+            renew_check(claim)
             slot = entry["slot"] || "lead"
             join? = idx > 0 and entry["is_primary"] != true
             next_retry_ms = get_in(by_slot, [slot, "next_retry_at_ms"])
@@ -474,7 +642,7 @@ defmodule SalixWeb.CodingSandboxes do
 
             cond do
               (existing_row != nil and (my_seq == 0 or existing_seq >= my_seq)) or
-                  (not join? and spec["invited"] == true) ->
+                  (not join? and invited?) ->
                 {:cont,
                  {:ok, dropped, [{slot, existing_seq} | succeeded], stale, failures, deferred,
                   p_joined? or slot == primary_slot}}
@@ -495,7 +663,7 @@ defmodule SalixWeb.CodingSandboxes do
                          spec["conversation_id"],
                          deact_entry,
                          spec["device_id"],
-                         workload_id: workload.id,
+                         workload_id: Store.task_ref(workload),
                          expected_seq: deact_seq,
                          require_pending_deact?: true
                        ) do
@@ -568,7 +736,7 @@ defmodule SalixWeb.CodingSandboxes do
                            explicit_seq
                          )
                          |> Map.put(:pre_join_check, fn ->
-                           verify_reconcile_slot_live(workload.id, slot, my_seq)
+                           verify_reconcile_slot_live(Store.task_ref(workload), slot, my_seq)
                          end)
                        ) do
                   {:cont,
@@ -588,7 +756,7 @@ defmodule SalixWeb.CodingSandboxes do
                          {:ok, dropped, succeeded, stale, [{slot, reason} | failures], deferred,
                           p_joined?}}
 
-                      verify_reconcile_slot_live(workload.id, slot, my_seq) != :ok ->
+                      verify_reconcile_slot_live(Store.task_ref(workload), slot, my_seq) != :ok ->
                         # Superseded by a newer generation (e.g. B(2)) while this invite was in-flight:
                         # never deactivate participant, never drop `starts`, only trim `seq <= my_seq`.
                         {:cont,
@@ -605,7 +773,7 @@ defmodule SalixWeb.CodingSandboxes do
                                spec["conversation_id"],
                                entry,
                                spec["device_id"],
-                               workload_id: workload.id,
+                               workload_id: Store.task_ref(workload),
                                expected_seq: my_seq
                              ) do
                           {:error, :superseded} ->
@@ -649,7 +817,7 @@ defmodule SalixWeb.CodingSandboxes do
                     end
 
                   {:error, :station_outdated = reason} when join? and p_joined? ->
-                    if verify_reconcile_slot_live(workload.id, slot, my_seq) != :ok do
+                    if verify_reconcile_slot_live(Store.task_ref(workload), slot, my_seq) != :ok do
                       {:cont,
                        {:ok, dropped, succeeded, [{slot, my_seq} | stale], failures, deferred,
                         p_joined?}}
@@ -663,7 +831,7 @@ defmodule SalixWeb.CodingSandboxes do
                              spec["conversation_id"],
                              entry,
                              spec["device_id"],
-                             workload_id: workload.id,
+                             workload_id: Store.task_ref(workload),
                              expected_seq: my_seq
                            ) do
                         {:error, :superseded} ->
@@ -737,7 +905,7 @@ defmodule SalixWeb.CodingSandboxes do
           )
 
         :ok ->
-          if spec["invited"] != true or spec["invite_outcome"] != nil or
+          if not invited? or spec["invite_outcome"] != nil or
                spec["pending_secondaries"] != nil or dropped_slots != [] or
                succeeded_slots != [] do
             update(workload, fn s ->
@@ -747,7 +915,7 @@ defmodule SalixWeb.CodingSandboxes do
               has_remaining? = map_size(next_by_slot) > 0
 
               next_s
-              |> Map.put("invited", true)
+              |> mark_invited(workload)
               |> Map.delete("invite_outcome")
               |> put_pending_secondaries(next_by_slot, has_remaining?)
               |> then(fn cur ->
@@ -761,6 +929,9 @@ defmodule SalixWeb.CodingSandboxes do
           else
             :ok
           end
+
+        {:error, :sandbox_github_pending} ->
+          next(workload, @starting_check_ms)
 
         {:error, {:secondary_transient, failed_slot, why}} ->
           schedule_secondary_retry(workload, spec, failed_slot, dropped_slots, why)
@@ -841,7 +1012,7 @@ defmodule SalixWeb.CodingSandboxes do
                            spec["conversation_id"],
                            entry,
                            spec["device_id"],
-                           workload_id: workload.id,
+                           workload_id: Store.task_ref(workload),
                            expected_seq: my_seq
                          ) do
                       {:error, :superseded} ->
@@ -1057,7 +1228,7 @@ defmodule SalixWeb.CodingSandboxes do
         end
 
       updated_s
-      |> then(&if(primary_joined?, do: Map.put(&1, "invited", true), else: &1))
+      |> then(&if(primary_joined?, do: mark_invited(&1, workload), else: &1))
       |> put_pending_secondaries(next_by_slot, keep_reconcile?)
       |> then(fn cur ->
         if map_size(next_by_slot) == 0 and not keep_reconcile? do
@@ -1426,7 +1597,7 @@ defmodule SalixWeb.CodingSandboxes do
       StationTasks.slot_verify_unbound_fun(group_id, conversation_id, device_id, slot)
 
     verify_unbound_fun =
-      if is_binary(workload_id) and is_integer(expected_seq) do
+      if not is_nil(workload_id) and is_integer(expected_seq) do
         fn stale_tok ->
           case SalixStore.StationTaskSessions.with_device_lock(
                  group_id,
@@ -1558,9 +1729,10 @@ defmodule SalixWeb.CodingSandboxes do
   def add_session_start(tenant, conversation, %{"slot" => slot} = entry)
       when is_binary(tenant) and is_binary(conversation) and is_binary(slot) do
     with {:ok, workload} <- Store.get_by_conversation(tenant, conversation) do
-      if workload.spec["state"] == "ready" do
-        spec = workload.spec
+      spec = workload.spec
 
+      if spec["state"] == "ready" and
+           (not Store.shared?(workload) or shared_delivery_ready?(spec)) do
         invitation = %{
           tenant_id: spec["tenant_id"],
           group_id: spec["group_id"],
@@ -1583,7 +1755,7 @@ defmodule SalixWeb.CodingSandboxes do
         with :ok <- check_sandbox_multi_capability(spec, true),
              {:ok, _persisted, my_seq} <-
                reserve_sandbox_slot_start(
-                 workload.id,
+                 Store.task_ref(workload),
                  spec,
                  slot,
                  entry,
@@ -1595,11 +1767,18 @@ defmodule SalixWeb.CodingSandboxes do
                      invitation
                      |> build_slot_binding_entry(spec, entry, session, used_run_id, my_seq)
                      |> Map.put(:pre_join_check, fn ->
-                       verify_slot_request_live(workload.id, slot, request_id, my_seq)
+                       verify_slot_request_live(
+                         Store.task_ref(workload),
+                         slot,
+                         request_id,
+                         my_seq
+                       )
                      end)
                    ) do
                 :ok ->
-                  _ = confirm_start_entry(workload.id, slot, entry, request_id, my_seq)
+                  _ =
+                    confirm_start_entry(Store.task_ref(workload), slot, entry, request_id, my_seq)
+
                   :ok
 
                 {:error, {:stale_slot_binding, _live_session}} ->
@@ -1607,7 +1786,7 @@ defmodule SalixWeb.CodingSandboxes do
                   # `start_seq >= my_seq` BEFORE dropping the request anchor!
                   case sandbox_slot_binding_state(spec, slot, nil, my_seq) do
                     :yes ->
-                      _ = drop_stale_request_id(workload.id, slot, request_id)
+                      _ = drop_stale_request_id(Store.task_ref(workload), slot, request_id)
                       :ok
 
                     :no ->
@@ -1616,7 +1795,7 @@ defmodule SalixWeb.CodingSandboxes do
                       # request into a persisted `pending_deactivation: true` anchor so a crash
                       # or deactivation failure can NEVER lose the retry anchor!
                       case transition_stale_request_to_deactivation_or_drop(
-                             workload.id,
+                             Store.task_ref(workload),
                              slot,
                              request_id,
                              entry_participant_id(entry)
@@ -1627,17 +1806,29 @@ defmodule SalixWeb.CodingSandboxes do
                                  spec["conversation_id"],
                                  entry,
                                  spec["device_id"],
-                                 workload_id: workload.id,
+                                 workload_id: Store.task_ref(workload),
                                  expected_seq: live_seq,
                                  require_pending_deact?: true
                                ) do
                             :ok ->
-                              _ = cleanup_unconfirmed_stale_slot(workload.id, slot, live_seq)
+                              _ =
+                                cleanup_unconfirmed_stale_slot(
+                                  Store.task_ref(workload),
+                                  slot,
+                                  live_seq
+                                )
+
                               {:error, :stale_slot_binding}
 
                             {:ok, :already_bound} ->
                               if sandbox_slot_binding_state(spec, slot, nil, my_seq) == :yes do
-                                _ = clear_slot_pending_deactivation(workload.id, slot, live_seq)
+                                _ =
+                                  clear_slot_pending_deactivation(
+                                    Store.task_ref(workload),
+                                    slot,
+                                    live_seq
+                                  )
+
                                 :ok
                               else
                                 {:error, :stale_slot_binding}
@@ -1662,7 +1853,7 @@ defmodule SalixWeb.CodingSandboxes do
 
                     :unknown ->
                       _ =
-                        Store.update(workload.id, fn w ->
+                        Store.update(Store.task_ref(workload), fn w ->
                           by_slot = get_in(w.spec, ["pending_secondaries", "by_slot"]) || %{}
                           {:ok, put_pending_secondaries(w.spec, by_slot, true)}
                         end)
@@ -1674,6 +1865,11 @@ defmodule SalixWeb.CodingSandboxes do
                   err
               end
 
+            {:error, :sandbox_github_pending} ->
+              # The request was already stored. Reconcile it after the proxy confirms the grant.
+              next(workload, @starting_check_ms)
+              :ok
+
             {:error, reason} = err ->
               permanent_refusal? =
                 reason == :station_outdated or
@@ -1682,7 +1878,7 @@ defmodule SalixWeb.CodingSandboxes do
                             String.contains?(elem(reason, 1), "no_active_primary")))
 
               if permanent_refusal? and sandbox_slot_binding_state(spec, slot, nil) == :no do
-                _ = remove_start_entry(workload.id, slot, request_id, my_seq)
+                _ = remove_start_entry(Store.task_ref(workload), slot, request_id, my_seq)
               end
 
               err
@@ -1697,7 +1893,7 @@ defmodule SalixWeb.CodingSandboxes do
 
         with {:ok, _persisted, _my_seq} <-
                reserve_sandbox_slot_start(
-                 workload.id,
+                 Store.task_ref(workload),
                  workload.spec,
                  slot,
                  entry,
@@ -2444,7 +2640,7 @@ defmodule SalixWeb.CodingSandboxes do
       case Store.get_by_conversation(tenant, conversation) do
         {:ok, workload} ->
           _ =
-            Store.update(workload.id, fn w ->
+            Store.update(Store.task_ref(workload), fn w ->
               spec = w.spec
 
               updated_starts =
@@ -2494,7 +2690,8 @@ defmodule SalixWeb.CodingSandboxes do
   `stopped`, `lost`, `failed` or `ended` sandbox is replaced by a new one,
   unless the Task ended. A sandbox on its way is left to come. What Salix
   itself last said in the Task about the sandbox (`StationTasks.notice/5`) is
-  for the person, not work for the station: it wakes nothing, or a start that
+  for the person, not work for the station or the Router: `sandbox_notice`
+  wakes neither the sandbox nor the Router (`no_wake: true`), or a start that
   failed would be started again by the notice of its failure, without end. A
   person's or the Router's Message after it does. A Message sent while the
   sandbox starts is left to that start: if it fails, its notice asks for a new
@@ -2508,7 +2705,16 @@ defmodule SalixWeb.CodingSandboxes do
   disk (`task_status/3`, `check/1`). A Task that ends after the wake read its
   status is caught by the next generation's own check (`start_next/3`).
   """
-  def wake(group, device) do
+  def wake(group, device, conversation \\ nil)
+
+  def wake(group, "dev-sbx-member-" <> _ = device, conversation) when is_binary(conversation) do
+    shared_activity(group, conversation, device)
+    :ok
+  end
+
+  def wake(_group, "dev-sbx-member-" <> _, _conversation), do: :ok
+
+  def wake(group, device, _conversation) do
     with {:ok, tenant} <- tenant_of(group),
          {:ok, workload} <- Store.get_by_device(tenant, device),
          true <- workload.spec["state"] in @wakeable,
@@ -2532,6 +2738,7 @@ defmodule SalixWeb.CodingSandboxes do
                "end" => true,
                "reopened" => nil,
                "failed_start_retries" => nil,
+               "l4es_epoch" => nil,
                "next_check_at" => iso_in(0)
              }) do
           {:ok, _} ->
@@ -2629,6 +2836,10 @@ defmodule SalixWeb.CodingSandboxes do
         _ -> %{}
       end
 
+    authorize_owner(owner, tenant, group, entrypoint, actor_type, size)
+  end
+
+  defp authorize_owner(owner, tenant, group, entrypoint, actor_type, size) do
     case owner["billing_account_id"] do
       account when is_binary(account) and account != "" ->
         vm_authorizer().authorize_vm(%{
@@ -2663,9 +2874,12 @@ defmodule SalixWeb.CodingSandboxes do
   """
   def appended(group, conversation) do
     with {:ok, tenant} <- tenant_of(group),
-         {:ok, %{spec: spec}} <- Store.get_by_conversation(tenant, conversation),
-         false <- spec["invited"] == true do
-      wake(group, spec["device_id"])
+         {:ok, %{spec: spec} = workload} <- Store.get_by_conversation(tenant, conversation) do
+      cond do
+        Store.shared?(workload) -> shared_activity(group, conversation, spec["device_id"])
+        spec["invited"] != true -> wake(group, spec["device_id"])
+        true -> :ok
+      end
     end
 
     :ok
@@ -2676,43 +2890,13 @@ defmodule SalixWeb.CodingSandboxes do
   sandbox. It is called from the Task's actor, so it only marks the sandbox;
   the check reads the Task's status now before ending it (`check/1`).
   """
-  def task_status(group, conversation, status) when status in @ended do
+  def task_status(group, conversation, status)
+      when status in @ended or status in ["ready_for_review", "active"] do
     with {:ok, tenant} <- tenant_of(group),
-         {:ok, workload} <- Store.get_by_conversation(tenant, conversation),
-         false <- workload.spec["state"] in ~w(ended) do
-      Store.update(workload.id, fn w ->
-        {:ok, Map.merge(w.spec, %{"end" => true, "next_check_at" => iso_in(0)})}
-      end)
-
-      poke()
-    end
-
-    :ok
-  end
-
-  # In review: the sandbox is checked now, and stops once its Session is idle.
-  def task_status(group, conversation, "ready_for_review") do
-    with {:ok, tenant} <- tenant_of(group),
-         {:ok, workload} <- Store.get_by_conversation(tenant, conversation),
-         "ready" <- workload.spec["state"] do
-      Store.update(workload.id, fn w -> {:ok, Map.put(w.spec, "next_check_at", iso_in(0))} end)
-      poke()
-    end
-
-    :ok
-  end
-
-  # Made active again: the check decides, with the Task's Messages read and
-  # the old run's stop known. Read here, the actor would wait for them.
-  def task_status(group, conversation, "active") do
-    with {:ok, tenant} <- tenant_of(group),
-         {:ok, workload} <- Store.get_by_conversation(tenant, conversation),
-         true <- workload.spec["state"] in @wakeable do
-      Store.update(workload.id, fn w ->
-        {:ok, Map.merge(w.spec, %{"reopened" => true, "next_check_at" => iso_in(0)})}
-      end)
-
-      poke()
+         {:ok, workload} <- Store.get_by_conversation(tenant, conversation) do
+      if Store.shared?(workload),
+        do: shared_task_status(workload, status),
+        else: isolated_task_status(workload, status)
     end
 
     :ok
@@ -2720,9 +2904,391 @@ defmodule SalixWeb.CodingSandboxes do
 
   def task_status(_group, _conversation, _status), do: :ok
 
+  # --- Workspace suspension and retirement
+
+  @doc """
+  Team Workspace suspension (`CommaWeb.SalixClient.suspend_workspace_scope/1`)
+  of Group `group` (tenant `tenant`). L4ES fences the Group's workspace
+  first (`SalixWeb.L4ES.halt_workspace/3`): in one transaction it advances
+  the workspace's epoch, removes every member, closes every terminal and
+  stops every sandbox, keeping its disk (services excepted). From then on
+  L4ES refuses every write Salix read the old epoch for (`x-comma-epoch`).
+  Then each Workload whose run still holds its Allocation is fenced under
+  its row lock (`SalixStore.CodingSandboxes.fence/2`): a next generation,
+  so its connect credential stops working, idle `stopped` runs included,
+  and its ready time is metered. A running one is `stopped`; others keep
+  their state.
+
+  It is done once L4ES reports the workspace settled: until then, or when
+  L4ES or a fence fails, it answers `{:error, _}`, and the caller runs it
+  again; a fenced run is not fenced again. L4ES is asked whatever Workloads
+  this node has of the Group. A Workspace whose Workloads cannot reach L4ES
+  (sandboxes off here) is fenced and answers
+  `{:error, {:sandbox_unavailable, :l4es_disabled}}`.
+
+  `opts`: `binding_version`, the Comma binding version the suspension is
+  for (`SalixWeb.L4ES.halt_workspace/3`). One L4ES finds superseded by a
+  later change is done, and fences nothing here.
+  """
+  def suspend_group(tenant, group, opts \\ []), do: halt_group(tenant, group, :suspend, opts)
+
+  @doc """
+  Workspace retirement (`CommaWeb.SalixClient.retire_workspace_scope/1` and
+  `retire_collaboration_group/1`): as `suspend_group/3`, but L4ES retires the
+  workspace for good, deleting every sandbox with its disk and erasing the
+  sealed keys of earlier runs, and every Workload of the Group not yet
+  `retired` is fenced as `ended` and `retiring`. Once L4ES reports it
+  settled, each is `retired`. Neither a retiring nor a retired Workload
+  starts a next run (`SalixStore.CodingSandboxes.advance/2`).
+  """
+  def retire_group(tenant, group, opts \\ []), do: halt_group(tenant, group, :retire, opts)
+
+  @doc """
+  A suspended Team Workspace made active again
+  (`CommaWeb.SalixClient.resume_workspace_scope/1`): its Group's L4ES
+  workspace is active again, at a next epoch, so its sandboxes start as
+  before (`binding_version:` as for `suspend_group/3`). Members are synced
+  again with the next sandbox, at the next epoch. Each generation whose run
+  was made at an earlier epoch (`l4es_epoch`) is fenced here too, as a
+  suspension does: one a suspension fenced already is not, so a resumption
+  after one fences nothing, and one that L4ES fenced itself (a newer binding
+  while it held the workspace active) fences each run of before. With sandboxes off here,
+  a Group with Workloads answers
+  `{:error, {:sandbox_unavailable, :l4es_disabled}}`, and the caller retries.
+  """
+  def resume_group(tenant, group, opts \\ [])
+
+  def resume_group(tenant, group, opts) when is_binary(tenant) and is_binary(group) do
+    cond do
+      L4ES.enabled?() ->
+        case L4ES.resume_workspace(group, binding_version: opts[:binding_version]) do
+          # Each generation that ran at an earlier epoch is fenced here too:
+          # L4ES stopped its runs, so its connect credential stops working.
+          # Asked again (an answer lost, a page not done), it fences what is
+          # left; a run made at the resumed epoch since is not one.
+          {:ok, %{"comma_epoch" => epoch}} when is_integer(epoch) and epoch > 0 ->
+            fence_pages(tenant, group, :resume, nil, &ran_before?(&1, epoch))
+
+          {:ok, _} ->
+            :ok
+
+          error ->
+            unavailable(error)
+        end
+
+      Store.any_in_group?(tenant, group) ->
+        {:error, {:sandbox_unavailable, :l4es_disabled}}
+
+      true ->
+        :ok
+    end
+  end
+
+  def resume_group(_tenant, _group, _opts), do: :ok
+
+  defp halt_group(tenant, group, mode, opts) when is_binary(tenant) and is_binary(group) do
+    cond do
+      L4ES.enabled?() ->
+        case L4ES.halt_workspace(group, mode, binding_version: opts[:binding_version]) do
+          {:ok, :superseded} ->
+            :ok
+
+          answer ->
+            halted =
+              case answer do
+                {:ok, %{"settled" => true}} -> :ok
+                {:ok, body} -> {:error, {:not_settled, body["pending_sandboxes"]}}
+                error -> error
+              end
+
+            result = first_error(unavailable(halted), fence_pages(tenant, group, mode, nil))
+
+            if result == :ok and mode == :retire,
+              do: retired_pages(tenant, group, nil),
+              else: result
+        end
+
+      not Store.any_in_group?(tenant, group) ->
+        :ok
+
+      true ->
+        first_error(
+          fence_pages(tenant, group, mode, nil),
+          {:error, {:sandbox_unavailable, :l4es_disabled}}
+        )
+    end
+  end
+
+  defp halt_group(_tenant, _group, _mode, _opts), do: :ok
+
+  # Every page is fenced, whatever an earlier Workload answered: the first error.
+  # `fence?` chooses, under the row lock, which Workloads are fenced.
+  defp fence_pages(tenant, group, mode, cursor, fence? \\ fn _spec -> true end) do
+    need = if mode == :retire, do: :unretired, else: :unfenced
+    workloads = Store.page_by_group(tenant, group, need, cursor, @page)
+    owner_now = if workloads != [], do: Keepalive.billing_owner_or_nil(group)
+
+    fenced =
+      Enum.reduce(workloads, :ok, fn workload, acc ->
+        written =
+          Store.fence(workload.id, fn w ->
+            if fence?.(w.spec) do
+              # A fenced run took its background processes with it: its
+              # leases end with the fence, in the same transaction.
+              if Store.shared?(w), do: Store.drop_keepalives!(w.id)
+
+              {:ok, fenced_spec(w, mode, now_ms(), owner_now)}
+            else
+              {:error, :kept}
+            end
+          end)
+
+        case written do
+          {:ok, %{before: before, after: after_fence}} ->
+            run_ended(before, after_fence.spec["state"])
+            acc
+
+          {:error, :kept} ->
+            acc
+
+          {:error, reason} ->
+            first_error(acc, {:error, {:sandbox_unavailable, reason}})
+        end
+      end)
+
+    if length(workloads) < @page,
+      do: fenced,
+      else: first_error(fenced, fence_pages(tenant, group, mode, List.last(workloads).id, fence?))
+  end
+
+  # A generation whose run was made at an epoch before `epoch`. One recorded
+  # before runs kept their epoch ran at 0, as every workspace was then.
+  defp ran_before?(spec, epoch) do
+    case decided_epoch(spec) do
+      nil -> false
+      run -> run < epoch
+    end
+  end
+
+  # The epoch a generation's run was decided at (`l4es_epoch`), `nil` while
+  # none is: a generation starting that has asked L4ES for nothing. One
+  # recorded before runs kept their epoch ran at 0, as every workspace was
+  # then.
+  defp decided_epoch(%{"l4es_epoch" => epoch}) when is_integer(epoch), do: epoch
+  defp decided_epoch(%{"state" => "starting", "sandbox" => name}) when is_binary(name), do: 0
+  defp decided_epoch(%{"state" => "starting"}), do: nil
+  defp decided_epoch(_spec), do: 0
+
+  # The run's last metering segments are queued in the fence's write, from
+  # the cursor as stored, as `stop/3` queues them; `run_ended/2` meters them
+  # after it commits.
+  defp fenced_spec(%{spec: spec} = workload, mode, now, owner_now) do
+    state =
+      cond do
+        mode == :retire -> "ended"
+        spec["state"] in ~w(starting ready) -> "stopped"
+        true -> spec["state"]
+      end
+
+    reason =
+      case mode do
+        :retire -> "the Workspace is retired"
+        :resume -> "the Workspace was suspended"
+        :suspend -> "the Workspace is suspended"
+      end
+
+    spec
+    |> then(fn s ->
+      if s["state"] == "ready" and is_binary(s["sandbox"]),
+        do: Keepalive.enqueue(s, workload.generation, now, owner_now, :stop),
+        else: s
+    end)
+    |> Map.merge(%{
+      "state" => state,
+      "sandbox" => nil,
+      "created" => nil,
+      "created_at" => nil,
+      "remade_at" => nil,
+      "ready_at" => nil,
+      "unheard_at" => nil,
+      "quiet_at" => nil,
+      "github_expires_at" => nil,
+      "l4es_epoch" => nil,
+      "meter_cursor_ms" => nil,
+      "meter_owner" => nil,
+      "auth_checked_at" => nil
+    })
+    |> Map.drop(["keepalive_until", "keepalive_reminded_for"])
+    |> then(fn s ->
+      if s["pending_meters"] in [nil, []],
+        do: s,
+        else: Map.put(s, "next_check_at", sooner(s["next_check_at"], iso_in(0)))
+    end)
+    |> then(fn s ->
+      if state == spec["state"],
+        do: s,
+        else:
+          Map.merge(s, %{
+            "state_at" => DateTime.to_iso8601(SystemsClock.utc_now()),
+            "reason" => reason
+          })
+    end)
+    |> Map.delete("reopened")
+    |> then(fn s ->
+      if Store.shared?(workload) and mode != :retire,
+        do: Map.put(s, "workspace_fence_generation", workload.generation + 1),
+        else: s
+    end)
+    |> then(fn s ->
+      if mode == :retire,
+        do: s |> Map.drop(["end", "lost_notice"]) |> Map.put("retiring", true),
+        else: s
+    end)
+  end
+
+  # A run that ends here is counted once, and its queued segments metered
+  # at once, as `stop/3` does; those not taken stay queued and due.
+  defp run_ended(%{spec: before} = workload, state) do
+    if before["state"] in ~w(starting ready) and is_binary(before["sandbox"]),
+      do: SystemsRuntime.Telemetry.execute([:salix_web, :sandbox, :end], %{}, %{state: state})
+
+    flush_meters(workload.id)
+  end
+
+  # Every retiring Workload of the Group is retired once L4ES settled the
+  # workspace. One placed since the fence is not retiring yet: the caller's
+  # next run fences and retires it.
+  defp retired_pages(tenant, group, cursor) do
+    workloads = Store.page_by_group(tenant, group, :unretired, cursor, @page)
+
+    retired =
+      Enum.reduce(workloads, :ok, fn workload, acc ->
+        written =
+          Store.update(workload.id, fn w ->
+            if w.spec["retiring"] == true,
+              do:
+                {:ok,
+                 w.spec
+                 |> Map.delete("retiring")
+                 |> Map.merge(%{"retired" => true, "disk" => nil, "leftover" => []})},
+              else: {:error, :not_retiring}
+          end)
+
+        case written do
+          {:ok, _} -> acc
+          {:error, reason} -> first_error(acc, {:error, {:sandbox_unavailable, reason}})
+        end
+      end)
+
+    if length(workloads) < @page,
+      do: retired,
+      else: first_error(retired, retired_pages(tenant, group, List.last(workloads).id))
+  end
+
+  defp unavailable(:ok), do: :ok
+  defp unavailable({:error, why}), do: {:error, {:sandbox_unavailable, why}}
+
+  defp first_error(:ok, result), do: result
+  defp first_error(error, _result), do: error
+
   # --- The checks
 
   @doc false
+  defp isolated_task_status(workload, status) do
+    state = workload.spec["state"]
+
+    cond do
+      status in @ended and state != "ended" -> mark_isolated(workload, %{"end" => true})
+      status == "ready_for_review" and state == "ready" -> mark_isolated(workload, %{})
+      status == "active" and state in @wakeable -> mark_isolated(workload, %{"reopened" => true})
+      true -> :ok
+    end
+  end
+
+  defp mark_isolated(workload, flags) do
+    Store.update(
+      workload.id,
+      &{:ok, Map.merge(&1.spec, Map.put(flags, "next_check_at", iso_in(0)))}
+    )
+
+    poke()
+  end
+
+  defp shared_task_status(workload, status) do
+    update(workload, fn spec ->
+      attachment_status =
+        case {spec["attachment_status"], status} do
+          {"ended", status} when status in @ended -> "ended"
+          {_, status} when status in @ended -> "ending"
+          {status, "active"} when status in ["ending", "failed", "ended"] -> "reopening"
+          {status, _} -> status
+        end
+
+      Map.merge(spec, %{
+        "attachment_status" => attachment_status,
+        "next_check_at" => iso_in(0),
+        "activity" => (spec["activity"] || 0) + 1
+      })
+    end)
+
+    poke()
+  end
+
+  defp shared_activity(group, conversation, device) do
+    with {:ok, tenant} <- tenant_of(group),
+         {:ok, %{spec: %{"group_id" => ^group, "device_id" => ^device}} = workload} <-
+           Store.get_by_conversation(tenant, conversation),
+         true <- admitted?(tenant, group),
+         true <- work?(group, conversation) do
+      missing? = shared_binding_missing?(group, conversation, device)
+
+      Store.update(Store.task_ref(workload), fn w ->
+        s = w.spec
+
+        if not Store.retired?(s) and s["attachment_status"] in ["active", "idle", "failed"] do
+          delivering? =
+            not missing? and s["state"] == "ready" and shared_delivery_ready?(s) and
+              is_binary(s["given_run"])
+
+          {:ok,
+           s
+           |> Map.merge(%{
+             "attachment_status" => "active",
+             "activity" => (s["activity"] || 0) + 1,
+             "quiet_at" => nil,
+             "activity_at" => now_ms(),
+             "given_run" => if(delivering?, do: s["given_run"], else: nil),
+             "github_wait_at" =>
+               if(s["attachment_status"] == "failed", do: nil, else: s["github_wait_at"]),
+             "lost_generation" => max(Store.recovery_generation(s), s["lost_generation"]),
+             "next_check_at" => if(delivering?, do: s["next_check_at"], else: iso_in(0))
+           })
+           |> then(fn spec ->
+             # A missing Station binding revokes the invite, but its generation records past work.
+             if missing?, do: Map.delete(spec, "invited"), else: spec
+           end)}
+        else
+          {:error, :task_ended}
+        end
+      end)
+
+      poke()
+    end
+  end
+
+  defp shared_binding_missing?(group, conversation, device) do
+    case SalixStore.StationTaskSessions.of_task(group, conversation) do
+      {:ok, rows} ->
+        not Enum.any?(
+          rows,
+          &(&1.device_id == device and not SalixStore.StationTaskSessions.awaited?(&1))
+        )
+
+      _ ->
+        false
+    end
+  end
+
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
   @impl true
@@ -2769,12 +3335,42 @@ defmodule SalixWeb.CodingSandboxes do
   @doc "Checks the Workloads due now: at most #{@page}."
   def check_due do
     case Store.claim_due(@page, @lease_ms) do
-      {:ok, workloads} -> Enum.each(workloads, &(&1 |> sweep() |> check()))
+      {:ok, workloads} -> Enum.each(workloads, &run_check/1)
       {:error, reason} -> Logger.warning("coding sandboxes not checked: #{inspect(reason)}")
     end
   end
 
+  defp run_check(workload) do
+    if Store.shared?(workload) do
+      try do
+        workload |> renew_check() |> sweep() |> check()
+        flush_meters(workload.id)
+      catch
+        :stale_sandbox_check -> :ok
+      after
+        Store.release_check(workload)
+      end
+    else
+      workload |> sweep() |> check()
+      flush_meters(workload.id)
+    end
+  end
+
+  # A renewal holds the row only while extending the claim. All provider
+  # and Station calls run without a checked-out database connection.
+  defp renew_check(%{spec: %{"check_claim" => _}} = workload) do
+    case Store.renew_check(workload, @lease_ms) do
+      {:ok, live} -> live
+      {:error, :stale_check} -> throw(:stale_sandbox_check)
+    end
+  end
+
+  defp renew_check(workload), do: workload
+
   @doc false
+  def check(%{spec: %{"member_user_id" => member}} = workload) when is_binary(member),
+    do: check_shared(workload)
+
   # A Task made active again. A Task no longer active, or whose Worker has
   # answered, wakes nothing, and what cannot be read is read again: a start is
   # billed, and an unknown answer is no reason for one. `wake/2` keeps its own
@@ -2854,7 +3450,51 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  def check(%{spec: %{"state" => "starting"} = spec} = workload) do
+  def check(%{spec: %{"state" => "starting"}} = workload), do: check_starting(workload)
+
+  def check(%{spec: %{"state" => "ready", "invite_outcome" => "unknown"}} = workload),
+    do: invite(workload)
+
+  def check(%{spec: %{"state" => "ready"} = spec} = workload) do
+    case L4ES.get(spec["group_id"], spec["sandbox"]) do
+      {:ok, %{"state" => state}} when state in @gone ->
+        stop(workload, "lost", "the sandbox ended outside Comma (#{state})")
+
+      {:error, :not_found} ->
+        stop(workload, "lost", "the sandbox ended outside Comma")
+
+      _ ->
+        case settle(workload) do
+          {:ok, workload} -> workload |> rotate_github() |> station_check()
+          {:refused, written, reason} -> stop(written, "failed", reason)
+        end
+    end
+  end
+
+  # The state is written first, so a Message from now on wakes the sandbox.
+  # The notice stays due on the Workload until it is written.
+  def check(%{spec: %{"state" => "lost", "lost_notice" => true} = spec} = workload) do
+    with {:ok, "active"} <- StationTasks.current_status(spec["group_id"], spec["conversation_id"]),
+         {:ok, _message} <- notice_lost(workload) do
+      told_lost(workload)
+    else
+      # Nobody waits in a Task in review or ended, and there is none to tell
+      # in one that is gone or has no Worker.
+      {:ok, _status} ->
+        told_lost(workload)
+
+      {:error, reason} when reason in [:not_found, :not_taking_part] ->
+        told_lost(workload)
+
+      {:error, reason} ->
+        Logger.warning("a lost coding sandbox's notice was not written: #{inspect(reason)}")
+        next(workload, @lost_notice_retry_ms)
+    end
+  end
+
+  def check(workload), do: clear(workload)
+
+  defp check_starting(%{spec: spec} = workload) do
     cond do
       elapsed_ms(spec["remade_at"] || spec["state_at"]) > @start_budget_ms ->
         stop(
@@ -2891,54 +3531,663 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  def check(%{spec: %{"state" => "ready", "invite_outcome" => "unknown"}} = workload),
-    do: invite(workload)
+  # The carrier owns placement, billing and the aggregate grant. Task
+  # checks own invite and idle state. Process bounded pages under the same
+  # carrier check so a second Task never acquires a separate run or lease.
+  defp check_shared(%{spec: spec} = workload) do
+    cond do
+      Store.retired?(spec) -> clear(workload)
+      not admitted?(spec["tenant_id"], spec["group_id"]) -> check_refused_shared(workload)
+      true -> check_admitted_shared(workload)
+    end
+  end
 
-  def check(%{spec: %{"state" => "ready"} = spec} = workload) do
-    case L4ES.get(spec["group_id"], spec["sandbox"]) do
-      {:ok, %{"state" => state}} when state in @gone ->
-        stop(workload, "lost", "the sandbox ended outside Comma (#{state})")
+  # A Workspace that may run no sandbox. A running one waits: the admission
+  # read also answers no when the Group record cannot be read for a moment,
+  # and a suspension fences runs itself (`suspend_group/3`). A stopped one
+  # tells its Tasks of a lost run once (a notice not written is tried again),
+  # then is not checked again until new work asks (`clear/1` keeps queued
+  # metering and leftovers due).
+  defp check_refused_shared(%{spec: spec} = workload) do
+    cond do
+      spec["state"] in ~w(starting ready) ->
+        next(workload, @starting_check_ms)
 
-      {:error, :not_found} ->
-        stop(workload, "lost", "the sandbox ended outside Comma")
+      is_map(spec["lost_run"]) ->
+        notify_shared_failure(workload, spec["lost_run"])
+
+        if Store.lost_untold?(workload, spec["lost_run"]["generation"]),
+          do: next(workload, @lost_notice_retry_ms),
+          else: clear(workload)
+
+      true ->
+        clear(workload)
+    end
+  end
+
+  defp check_admitted_shared(%{spec: spec} = workload) do
+    transition_tasks = Store.due_tasks(workload, @page, ["ending", "reopening"])
+
+    Enum.each(transition_tasks, fn task ->
+      renew_check(workload)
+
+      case reconcile_shared_status(task) do
+        {:error, _} ->
+          transition_shared_task(task, task.spec["attachment_status"], iso_in(@starting_check_ms))
+
+        _ ->
+          :ok
+      end
+    end)
+
+    cond do
+      not shared_owner_admitted?(workload) ->
+        refuse_shared_owner(workload)
+
+      leftover(spec) != [] ->
+        next(workload, @leftover_retry_ms)
+
+      Store.due_tasks(workload, 1, ["ending", "reopening"]) != [] ->
+        # Drain due detachments before applying the next GitHub grant.
+        next(workload, 0)
+        poke()
+
+      true ->
+        if is_map(spec["lost_run"]), do: notify_shared_failure(workload, spec["lost_run"])
+        check_shared_run(workload)
+    end
+  end
+
+  defp shared_owner_admitted?(%{spec: spec}) do
+    SalixStore.StationMembers.personal_sandbox_owner?(
+      spec["tenant_id"],
+      spec["group_id"],
+      spec["member_user_id"]
+    )
+  end
+
+  defp refuse_shared_owner(%{spec: spec} = workload) do
+    reason = "the sandbox owner no longer has write access"
+
+    if spec["state"] in ~w(starting ready) do
+      stop_shared(workload, "failed", reason)
+    else
+      fail_shared_demand(workload, reason)
+    end
+  end
+
+  defp check_shared_run(%{spec: spec} = workload) do
+    cond do
+      not Store.demanding_tasks?(workload) ->
+        if spec["state"] in ~w(starting ready),
+          do: stop_shared(workload, "stopped", nil),
+          else: finish_shared_check(workload, nil)
+
+      spec["state"] == "starting" ->
+        check_starting(workload)
+
+      spec["state"] == "ready" ->
+        check_shared_ready(workload)
+
+      spec["state"] in @wakeable ->
+        if Store.recovery_demand?(workload, Store.recovery_generation(spec)),
+          do: restart_shared(workload),
+          else: finish_shared_check(workload, nil)
+    end
+  end
+
+  defp reconcile_shared_status(
+         %{spec: %{"attachment_status" => "ending", "detach_requested" => true}} = task
+       ),
+       do: detach_shared(task)
+
+  defp reconcile_shared_status(%{spec: %{"attachment_status" => "ending"} = spec} = task) do
+    case StationTasks.current_status(spec["group_id"], spec["conversation_id"]) do
+      {:ok, status} when status in @ended -> detach_shared(task)
+      {:ok, _} -> transition_shared_task(task, "active", iso_in(0))
+      {:error, :not_found} -> detach_shared(task)
+      _ -> next(task, @starting_check_ms)
+    end
+  end
+
+  defp reconcile_shared_status(%{spec: %{"attachment_status" => "reopening"} = spec} = task) do
+    case StationTasks.worker_owes_answer?(
+           spec["group_id"],
+           spec["conversation_id"],
+           spec["agent_id"]
+         ) do
+      {:ok, true} ->
+        generation = max(Store.recovery_generation(spec), spec["lost_generation"])
+        transition_shared_task(task, "active", iso_in(0), %{"lost_generation" => generation})
+
+      {:ok, false} ->
+        transition_shared_task(task, "idle", nil)
 
       _ ->
-        workload |> rotate_github() |> station_check()
+        next(task, @starting_check_ms)
     end
   end
 
-  # The state is written first, so a Message from now on wakes the sandbox.
-  # The notice stays due on the Workload until it is written.
-  def check(%{spec: %{"state" => "lost", "lost_notice" => true} = spec} = workload) do
-    with {:ok, "active"} <- StationTasks.current_status(spec["group_id"], spec["conversation_id"]),
-         {:ok, _message} <- notice_lost(workload) do
-      told_lost(workload)
-    else
-      # Nobody waits in a Task in review or ended, and there is none to tell
-      # in one that is gone or has no Worker.
-      {:ok, _status} ->
-        told_lost(workload)
+  defp reconcile_shared_status(_task), do: :ok
 
-      {:error, reason} when reason in [:not_found, :not_taking_part] ->
-        told_lost(workload)
+  defp transition_shared_task(task, status, at, changes \\ %{}) do
+    Store.update(Store.task_ref(task), fn live ->
+      # A lease granted since the idle check read the Task keeps it active.
+      if live.generation == task.generation and
+           live.spec["attachment_status"] == task.spec["attachment_status"] and
+           live.spec["activity"] == task.spec["activity"] and
+           not (status == "idle" and task.spec["attachment_status"] == "active" and
+                  Keepalive.held?(live.spec)) do
+        {:ok,
+         live.spec
+         |> Map.merge(changes)
+         |> Map.merge(%{"attachment_status" => status, "next_check_at" => at})}
+      else
+        {:error, :stale_task}
+      end
+    end)
+  end
+
+  defp detach_shared(task) do
+    # The ending state revokes invitation authority and removes the GitHub
+    # fragment before asking the Station to leave. Keep it due across crashes.
+    with {:ok, ending} <-
+           transition_shared_task(task, "ending", iso_in(@starting_check_ms), %{
+             "detach_requested" => true
+           }),
+         {:ok, release} <- detach_shared_station(ending) do
+      spec = ending.spec
+
+      changes =
+        spec
+        |> Store.finish_worktree(release)
+        |> Map.merge(%{
+          "detach_requested" => nil,
+          "detach_attempts" => nil,
+          "invited" => false,
+          "quiet_at" => nil,
+          "invite_outcome" => nil,
+          "keepalive_until" => nil,
+          "keepalive_reminded_for" => nil
+        })
+
+      transition_shared_task(ending, "ended", nil, changes)
+    end
+  end
+
+  defp detach_shared_station(%{spec: spec} = task) do
+    attempts = spec["detach_attempts"] || 0
+
+    case StationTasks.detach_sandbox(
+           spec["tenant_id"],
+           spec["group_id"],
+           spec["conversation_id"],
+           spec["device_id"],
+           spec["repo"],
+           (spec["state"] in ["starting", "ready"] and is_binary(spec["connector_run_id"])) or
+             leftover(spec) != []
+         ) do
+      {:error, {:station_leave, reason}} when attempts + 1 >= @detach_attempt_limit ->
+        Logger.warning(
+          "a shared sandbox Task could not leave its Station after #{@detach_attempt_limit} attempts: task=#{task.task_id} #{inspect(reason)}"
+        )
+
+        with :ok <-
+               SalixStore.StationTaskSessions.leave(
+                 spec["group_id"],
+                 task.task_id,
+                 spec["device_id"]
+               ),
+             do: {:ok, :unreleased}
+
+      {:error, {:station_leave, _}} = error ->
+        transition_shared_task(task, "ending", spec["next_check_at"], %{
+          "detach_attempts" => attempts + 1
+        })
+
+        error
+
+      result ->
+        result
+    end
+  end
+
+  defp check_shared_ready(%{spec: spec} = workload) do
+    tasks = Store.due_tasks(workload, @page, ["active"])
+
+    case L4ES.get(spec["group_id"], spec["sandbox"]) do
+      {:ok, %{"state" => state}} when state in @gone ->
+        stop_shared(workload, "lost", "the sandbox ended outside Comma (#{state})")
+
+      {:error, :not_found} ->
+        stop_shared(workload, "lost", "the sandbox ended outside Comma")
+
+      {:ok, sandbox} ->
+        case settle_shared(workload) do
+          {:ok, workload} ->
+            check_shared_station(workload, tasks, sandbox)
+
+          {:stopped, result} ->
+            result
+        end
+
+      _ ->
+        case settle_shared(workload) do
+          {:ok, workload} -> check_shared_station(workload, tasks, %{})
+          {:stopped, result} -> result
+        end
+    end
+  end
+
+  # A deterministic billing refusal of a closed segment stops the member
+  # sandbox as failed, which releases every keepalive lease on it and tells
+  # its Tasks. The stop meters from the cursor the settle wrote.
+  defp settle_shared(workload) do
+    case settle(workload) do
+      {:ok, workload} -> {:ok, workload}
+      {:refused, written, reason} -> {:stopped, stop_shared(written, "failed", reason)}
+    end
+  end
+
+  # Queues the run's full metering segments and asks the fee control again
+  # every 15 minutes (`Keepalive.settle/3`); `run_check/1` meters the queue.
+  defp settle(%{spec: spec} = workload) do
+    Keepalive.settle(
+      workload,
+      &update/2,
+      fn live, owner ->
+        authorize_owner(
+          owner,
+          live["tenant_id"],
+          live["group_id"],
+          "sandbox_keepalive",
+          "system",
+          live["size"]
+        )
+      end
+    )
+  rescue
+    error ->
+      Logger.warning(
+        "a coding sandbox segment was not settled: workload=#{workload.id} " <>
+          "state=#{spec["state"]} #{Exception.message(error)}"
+      )
+
+      {:ok, workload}
+  end
+
+  defp check_shared_station(%{spec: spec} = workload, tasks, sandbox) do
+    connection =
+      with {:ok, %{} = device} <-
+             SalixEnv.Registry.get_device(spec["tenant_id"], spec["group_id"], spec["device_id"]),
+           {:ok, heard, _} <- last_heard(workload, device["heartbeat_at"]) do
+        silent_ms = now_ms() - max(heard, spec["ready_at"] || 0)
+
+        cond do
+          silent_ms > @start_budget_ms ->
+            :lost
+
+          device["status"] == "connected" and is_binary(spec["connector_run_id"]) ->
+            {:connected, spec["connector_run_id"]}
+
+          true ->
+            :offline
+        end
+      else
+        _ -> :offline
+      end
+
+    if connection == :lost do
+      stop_shared(workload, "failed", "its station stopped answering and did not come back")
+    else
+      actual = GitHubACL.from_l4es(sandbox["github"])
+      desired = Store.task_github_grant(workload)
+      grant = sync_shared_github(workload, desired, actual, sandbox["github_pending"] != false)
+
+      failure_generation = get_in(spec, ["lost_run", "generation"]) || 0
+
+      case connection do
+        {:connected, run} ->
+          for task <- tasks,
+              task.spec["lost_generation"] >= failure_generation do
+            renew_check(workload)
+            check_shared_task(task, grant, run, workload, sandbox)
+          end
+
+        :offline ->
+          for task <- tasks,
+              task.spec["attachment_status"] == "active",
+              do: next(task, @starting_check_ms)
+      end
+
+      if Store.demanding_tasks?(workload) do
+        with {:ok, %{generation: generation, spec: %{"state" => "ready"}} = live}
+             when generation == workload.generation <- Store.get(workload.id) do
+          fresh_grant = Store.task_github_grant(live)
+
+          grant =
+            if fresh_grant == desired,
+              do: grant,
+              else:
+                sync_shared_github(live, fresh_grant, actual, live.spec["github_pending"] == true)
+
+          delay =
+            if match?({:connected, _}, connection) and grant == :ok,
+              do: @ready_check_ms,
+              else: @starting_check_ms
+
+          finish_shared_check(workload, iso_in(check_in(live.spec, delay)))
+        end
+      else
+        stop_shared(workload, "stopped", nil)
+      end
+    end
+  end
+
+  defp check_shared_task(
+         %{spec: %{"attachment_status" => "active"} = spec} = task,
+         grant,
+         run,
+         claim,
+         sandbox
+       ) do
+    invited? = invited_current?(task)
+    github_ready? = GitHubACL.fragment(spec) == false or grant == :ok
+    status = StationTasks.current_status(spec["group_id"], spec["conversation_id"])
+    if status == {:ok, "active"}, do: Persist.notice_cold_disk(task, sandbox)
+
+    case status do
+      {:ok, status} when status in @ended ->
+        detach_shared(task)
+
+      {:ok, _status} when invited? ->
+        if github_ready? or GitHubACL.includes?(spec["github_grant"], GitHubACL.fragment(spec)) do
+          if github_ready? and spec["pending_secondaries"], do: reconcile_invites(task, claim)
+
+          if spec["given_run"] != run do
+            StationTasks.give(spec["group_id"], spec["conversation_id"], spec["device_id"])
+            update(task, &Map.put(&1, "given_run", run))
+          end
+        end
+
+        idle_check(task)
+
+      {:ok, _status} ->
+        if github_ready? do
+          # A successful invite stores its Session binding and gives it its Task.
+          # Schedule first so an uncertain invite can keep its earlier retry.
+          with {:ok, task} <-
+                 update(task, fn live ->
+                   live
+                   |> Map.merge(%{
+                     "github_wait_at" => nil,
+                     "next_check_at" => iso_in(@starting_check_ms)
+                   })
+                   |> Store.record_worktree_disk()
+                 end) do
+            reconcile_invites(task, claim)
+          end
+
+          # Retained bindings use the existing reconnect path, including its answered watermarks.
+          case Store.get(Store.task_ref(task)) do
+            {:ok, live} ->
+              if invited_current?(live),
+                do:
+                  StationTasks.give(spec["group_id"], spec["conversation_id"], spec["device_id"])
+
+            _ ->
+              :ok
+          end
+        else
+          await_shared_github(task, grant)
+        end
+
+      {:error, :not_found} ->
+        # Reservation precedes publication of the Task. Leave a short window
+        # for publication, then release an abandoned reservation.
+        if elapsed_ms(spec["reserved_at"]) > @start_budget_ms,
+          do: detach_shared(task),
+          else: next(task, @starting_check_ms)
+
+      _ ->
+        next(task, @starting_check_ms)
+    end
+  end
+
+  defp check_shared_task(_task, _grant, _run, _claim, _sandbox), do: :ok
+
+  defp await_shared_github(task, {:error, {:refused, status, _}})
+       when status in 400..499 and status not in [408, 409, 429] do
+    stop(task, "failed", "L4ES refused its GitHub permissions (HTTP #{status})")
+  end
+
+  defp await_shared_github(%{spec: spec} = task, _grant) do
+    since = spec["github_wait_at"] || iso_in(0)
+
+    if elapsed_ms(since) >= @start_budget_ms do
+      stop(
+        task,
+        "failed",
+        "GitHub permissions did not reach the sandbox before the start deadline"
+      )
+    else
+      update(task, fn live ->
+        Map.merge(live, %{
+          "github_wait_at" => since,
+          "next_check_at" => iso_in(@starting_check_ms)
+        })
+      end)
+    end
+  end
+
+  # Run-local state, including the start budget and the previous proxy delivery.
+  @run_reset %{
+    "created" => nil,
+    "created_at" => nil,
+    "remade_at" => nil,
+    "ready_at" => nil,
+    "unheard_at" => nil,
+    "quiet_at" => nil,
+    "github_expires_at" => nil,
+    "failed_start_retries" => nil,
+    "l4es_epoch" => nil
+  }
+  @shared_run_reset %{
+    "connector_run_id" => nil,
+    "github_checked_at" => nil,
+    "github_grant" => nil,
+    "github_pending" => nil
+  }
+  @next_shared_run Map.merge(@run_reset, @shared_run_reset)
+
+  defp restart_shared(%{spec: spec} = workload) do
+    with :ok <-
+           authorize(spec["tenant_id"], spec["group_id"], "sandbox_wake", "system", spec["size"]),
+         true <- shared_owner_admitted?(workload) do
+      Store.advance(
+        workload.id,
+        Map.merge(@next_shared_run, %{
+          "workspace_fence_generation" => nil,
+          "next_check_at" => iso_in(0)
+        }),
+        workload.generation
+      )
+
+      poke()
+    else
+      false ->
+        refuse_shared_owner(workload)
+
+      {:error, {:billing_unavailable, decision}} ->
+        reason = SalixAgent.BillingAvailability.error(decision)
+        fail_shared_demand(workload, reason["message"])
 
       {:error, reason} ->
-        Logger.warning("a lost coding sandbox's notice was not written: #{inspect(reason)}")
-        next(workload, @lost_notice_retry_ms)
+        Logger.warning("a shared sandbox's billing was not decided: #{inspect(reason)}")
+
+        for task <- Store.due_tasks(workload, @page, ["active"]),
+            do: next(task, @starting_check_ms)
+
+        finish_shared_check(workload, iso_in(@starting_check_ms))
     end
   end
 
-  def check(workload), do: clear(workload)
+  defp fail_shared_demand(workload, reason) do
+    for task <- Store.due_tasks(workload, @page, ["active"]) do
+      stop(task, "failed", reason)
+    end
 
-  defp notice_lost(%{spec: spec} = workload) do
+    finish_shared_check(workload, nil)
+  end
+
+  defp finish_shared_check(workload, at) do
+    Store.next_shared_check(workload.id, workload.generation, at)
+    if Store.due_tasks(workload, 1) != [], do: poke()
+  end
+
+  defp notify_shared_failure(workload, %{
+         "generation" => generation,
+         "state" => state,
+         "reason" => reason
+       }) do
+    for task <- Store.lost_tasks(workload, generation, @page) do
+      renew_check(workload)
+      spec = task.spec
+
+      result =
+        case StationTasks.current_status(spec["group_id"], spec["conversation_id"]) do
+          {:ok, "active"} when state == "lost" ->
+            notice_lost(task, generation, @keepalive_released)
+
+          {:ok, "active"} ->
+            StationTasks.notice(
+              spec["group_id"],
+              spec["conversation_id"],
+              spec["agent_id"],
+              "failed:#{generation}",
+              "The sandbox could not run: #{reason}. Reply to try again." <> @keepalive_released
+            )
+
+          other ->
+            other
+        end
+
+      case result do
+        {:ok, _} ->
+          transition_shared_task(task, "idle", nil, %{"lost_generation" => generation})
+
+        {:error, terminal} when terminal in [:not_found, :not_taking_part] ->
+          transition_shared_task(task, "idle", nil, %{"lost_generation" => generation})
+
+        _ ->
+          transition_shared_task(task, "active", iso_in(@lost_notice_retry_ms))
+      end
+    end
+  end
+
+  defp stop_shared(workload, state, reason) do
+    # Set the stopped state before contacting L4ES. Attach and idle stop take
+    # the same Workload lock. A new Task either holds this run or waits until
+    # its stop request settles. The run's last metering segments are queued in
+    # the same write, from the cursor as stored, and metered after it commits.
+    now = now_ms()
+    owner_now = Keepalive.billing_owner_or_nil(workload.spec["group_id"])
+
+    result =
+      Store.update(workload.id, fn w ->
+        cond do
+          w.generation != workload.generation or Store.retired?(w.spec) ->
+            {:error, :stale_generation}
+
+          state == "stopped" and Store.demanding_tasks?(w) ->
+            {:error, :task_attached}
+
+          true ->
+            names =
+              case w.spec["sandbox"] do
+                name when is_binary(name) ->
+                  Enum.uniq(leftover(w.spec) ++ [%{"name" => name, "epoch" => run_epoch(w.spec)}])
+
+                nil ->
+                  leftover(w.spec)
+              end
+
+            lost_run =
+              if state in ["lost", "failed"] do
+                # The run's background processes ended with it.
+                Store.drop_keepalives!(w.id)
+                Store.mark_tasks_due(w)
+                %{"generation" => w.generation, "state" => state, "reason" => reason}
+              else
+                w.spec["lost_run"]
+              end
+
+            if w.spec["state"] in ["starting", "ready"] and is_binary(w.spec["sandbox"]),
+              do:
+                SystemsRuntime.Telemetry.execute([:salix_web, :sandbox, :end], %{}, %{
+                  state: state
+                })
+
+            if w.spec["state"] == "starting" and state == "failed", do: started(w, :failed)
+
+            {:ok,
+             w.spec
+             |> Keepalive.enqueue(w.generation, now, owner_now, :stop)
+             |> Map.merge(%{
+               "state" => state,
+               "state_at" => DateTime.to_iso8601(SystemsClock.utc_now()),
+               "reason" => reason,
+               "sandbox" => nil,
+               "created" => nil,
+               "created_at" => nil,
+               "remade_at" => nil,
+               "ready_at" => nil,
+               "unheard_at" => nil,
+               "github_expires_at" => nil,
+               "github_checked_at" => nil,
+               "github_grant" => nil,
+               "github_pending" => nil,
+               "meter_cursor_ms" => nil,
+               "meter_owner" => nil,
+               "auth_checked_at" => nil,
+               "lost_run" => lost_run,
+               "leftover" => names,
+               "next_check_at" => iso_in(0)
+             })}
+        end
+      end)
+
+    case result do
+      {:ok, stopped} ->
+        flush_meters(workload.id)
+
+        if state == "stopped" and is_binary(workload.spec["sandbox"]) do
+          L4ES.update_github(
+            workload.spec["group_id"],
+            workload.spec["sandbox"],
+            empty_github_grant(),
+            epoch: run_epoch(workload.spec)
+          )
+        end
+
+        sweep(stopped)
+
+      {:error, _} ->
+        next(workload, @starting_check_ms)
+    end
+  end
+
+  defp notice_lost(workload), do: notice_lost(workload, workload.generation)
+
+  defp notice_lost(%{spec: spec}, generation, more \\ "") do
     StationTasks.notice(
       spec["group_id"],
       spec["conversation_id"],
       spec["agent_id"],
-      "lost:#{workload.generation}",
+      "lost:#{generation}",
       "The sandbox stopped unexpectedly, and this Task has not completed. Its last work may " <>
         "have finished, or not: nothing is run again on its own, so check what is already " <>
-        "done before asking for it again. Reply to continue from the sandbox's disk."
+        "done before asking for it again. Reply to continue from the sandbox's disk." <> more
     )
   end
 
@@ -3017,8 +4266,18 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
+  # A volume-backed sandbox reports the new disk after the volume has mounted.
+  defp tell_remade(%{task_id: nil, spec: %{"persist_mode" => "volume"}}), do: :ok
+
   # A notice that is not written is not written again: the Task's next turn
   # finds a fresh checkout, and the remake is in the log.
+  defp tell_remade(%{task_id: nil, spec: %{"member_user_id" => _}} = workload) do
+    Enum.each(Store.attached_tasks(workload), fn task ->
+      renew_check(workload)
+      tell_remade(task)
+    end)
+  end
+
   defp tell_remade(%{spec: spec} = workload) do
     case StationTasks.notice(
            spec["group_id"],
@@ -3037,51 +4296,88 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
+  # The workspace's L4ES epoch is read first, then the Workspace's admission
+  # (`authorize/5`: one suspended or deleted since the sandbox was placed or
+  # woken gets none) and, as the name is recorded, the Workload's generation;
+  # every write then names that epoch. A suspension after the read, in L4ES
+  # or here, refuses the write (`SalixWeb.L4ES.halt_workspace/3`).
   defp create_sandbox(%{spec: spec} = workload) do
-    name = spec["disk"] || sandbox_name(spec["conversation_id"], workload.generation)
+    with {:ok, epoch} <- create_epoch(spec),
+         true <- admitted?(spec["tenant_id"], spec["group_id"]) do
+      create_admitted(workload, epoch)
+    else
+      false -> stop(workload, "failed", not_admitted())
+      {:error, reason} -> retry(workload, describe(reason))
+    end
+  end
+
+  defp not_admitted, do: "the Workspace may not run sandboxes"
+
+  # A create asked again keeps the epoch its run was decided at.
+  defp create_epoch(spec) do
+    case decided_epoch(spec) do
+      nil -> L4ES.workspace_epoch(spec["group_id"])
+      epoch -> {:ok, epoch}
+    end
+  end
+
+  defp create_admitted(%{spec: spec} = workload, epoch) do
+    plan = Persist.plan(workload, workload_name(workload))
+    name = plan["disk"]
+    shared? = Store.shared?(workload)
     coding? = is_map(spec["repo"])
 
     # What the create needs, each from another service, asked for together;
     # the members' sync holds nothing back. Only a coding Task asks GitHub.
-    [identity, image, _members, grant] =
+    [identity, image, _members, grant, volume] =
       together([
         fn -> if coding?, do: github_identity(spec), else: {:ok, nil} end,
-        fn -> L4ES.ensure_image(spec["group_id"]) end,
-        fn -> sync_members(spec) end,
-        fn -> if coding?, do: initial_github_grant(spec, name), else: {:ok, nil} end
+        fn -> L4ES.ensure_image(spec["group_id"], epoch: epoch) end,
+        fn -> sync_members(spec, epoch) end,
+        fn ->
+          cond do
+            shared? -> initial_shared_grant(workload, name, epoch)
+            coding? -> initial_github_grant(spec, name)
+            true -> {:ok, nil}
+          end
+        end,
+        fn -> Persist.prepare(spec, plan, epoch) end
       ])
 
-    with {:ok, identity} <- identity,
+    # The Task's sandbox, the same for each generation: L4ES starts it again
+    # from its disk. It is named after the generation it was first made in.
+    # Its name is kept before it is asked for: a create that is never
+    # answered (Salix stopped meanwhile) is asked again, or its sandbox
+    # stopped, by name. A generation fenced meanwhile (`suspend_group/3`)
+    # keeps no name and asks for no sandbox. The run keeps the epoch it was
+    # decided at (`l4es_epoch`), and each of its writes names it.
+    with {:ok, volume} <- volume,
+         {:ok, identity} <- identity,
          {:ok, image} <- image,
          {:ok, grant} <- grant,
-         {:ok, credential} <- WorkloadCredential.issue_connect(workload.id, workload.generation) do
-      # The Task's sandbox, the same for each generation: L4ES starts it again
-      # from its disk. It is named after the generation it was first made in.
-      # Its name is kept before it is asked for: a create that is never
-      # answered (Salix stopped meanwhile) is asked again, or its sandbox
-      # stopped, by name.
-      {github, user} = identity || {nil, nil}
-      # Only coding Tasks with a GitHub repo commit under a git author; repo-less
-      # sandboxes (including member/guest-triggered collaboration sandboxes) never
-      # receive the host's personal email in environment variables.
-      author = if coding?, do: git_author(spec, user), else: nil
+         {:ok, credential} <- WorkloadCredential.issue_connect(workload.id, workload.generation),
+         {github, user} = identity || {nil, nil},
+         recorded =
+           Map.merge(plan, %{
+             "sandbox" => name,
+             "created" => false,
+             "github_expires_at" => github && github.expires_at,
+             "l4es_epoch" => epoch
+           }),
+         {:ok, workload} <- record(workload, recorded, epoch) do
+      # A shared machine uses its member's git identity. If that identity is
+      # unavailable and coding work is attached, use the connected GitHub user.
+      author =
+        cond do
+          shared? -> shared_git_author(workload)
+          coding? -> git_author(spec, user)
+          true -> nil
+        end
 
-      recorded =
-        %{
-          "sandbox" => name,
-          "disk" => name,
-          "created" => false,
-          "github_expires_at" => github && github.expires_at
-        }
-        |> then(
-          &if(is_nil(spec["disk"]),
-            do: Map.put(&1, "disk_generation", workload.generation),
-            else: &1
-          )
-        )
-
-      update(workload, &Map.merge(&1, recorded))
-      workload = %{workload | spec: Map.merge(spec, recorded)}
+      metadata =
+        if shared?,
+          do: %{"comma_owner_user_id" => spec["member_user_id"], "workload" => workload.id},
+          else: %{"task" => spec["conversation_id"], "workload" => workload.id}
 
       env =
         case author do
@@ -3092,22 +4388,40 @@ defmodule SalixWeb.CodingSandboxes do
             %{}
         end
 
+      env =
+        env
+        |> Map.put("SALIX_SERVER", SalixEnv.Ports.PublicURL.connector_server_url())
+        |> Persist.env(volume)
+
       case L4ES.create(spec["group_id"], name,
-             env: Map.put(env, "SALIX_SERVER", SalixEnv.Ports.PublicURL.connector_server_url()),
+             epoch: epoch,
+             env: env,
+             volume: volume,
              secrets: %{"SALIX_WORKLOAD_CREDENTIAL" => credential},
              github: grant,
              github_token: github && github.token,
-             metadata: %{"task" => spec["conversation_id"], "workload" => workload.id},
+             metadata: metadata,
              image: image,
              size: spec["size"]
            ) do
         {:ok, _sandbox} ->
           created(workload)
 
+        # The workspace was suspended or retired after its epoch was read:
+        # never a remake, which would delete its kept disk. A Workspace no
+        # longer admitted gets no sandbox; otherwise the next check reads the
+        # epoch again, and finds its generation fenced if it was.
+        {:error, {fenced, _} = reason}
+        when fenced in [:workspace_fenced, :workspace_epoch_mismatch] ->
+          held(workload, epoch, reason)
+
         {:error, {:refused, 409, why}} ->
           Logger.warning("L4ES refused the coding sandbox #{name}: #{why || "no reason given"}")
           SalixWeb.L4ESRecent.forget(spec["group_id"])
-          remake(workload, why)
+
+          if Persist.volume_busy?(volume, why),
+            do: retry(workload, why),
+            else: refused(workload, why)
 
         # Its image was removed in L4ES since this node remembered it: the
         # next create adds it again.
@@ -3128,12 +4442,134 @@ defmodule SalixWeb.CodingSandboxes do
           retry(workload, describe(reason))
       end
     else
+      :error ->
+        :ok
+
+      # Before a run decides its epoch, its next check reads the epoch again.
+      {:error, {:workspace_epoch_mismatch, _} = reason} ->
+        if is_nil(decided_epoch(spec)),
+          do: retry(workload, describe(reason)),
+          else: held(workload, epoch, reason)
+
+      {:error, {:workspace_fenced, _} = reason} ->
+        held(workload, epoch, reason)
+
       {:error, reason} when reason in [:github_not_connected, :github_reauthorization_required] ->
         stop(workload, "failed", describe(reason))
 
       {:error, reason} ->
         retry(workload, describe(reason))
     end
+  end
+
+  # A write of the create L4ES refused for the epoch it named. A Workspace
+  # admitted here whose workspace L4ES holds suspended missed its
+  # resumption: the product is asked to resume it again.
+  # One refused because the workspace is active at a later epoch than its run
+  # was decided at: L4ES stopped what that run made, so the generation is
+  # fenced and the Task woken again, at the epoch read then.
+  defp held(%{spec: spec} = workload, epoch, reason) do
+    cond do
+      not admitted?(spec["tenant_id"], spec["group_id"]) ->
+        stop(workload, "failed", not_admitted())
+
+      match?({:workspace_epoch_mismatch, _}, reason) ->
+        refence(workload, epoch)
+
+      true ->
+        if reason == {:workspace_fenced, "workspace_suspended"}, do: resume_fenced(spec)
+        retry(workload, describe(reason))
+    end
+  end
+
+  # Only the generation, at the epoch, that was refused, and still starting:
+  # a later check that decided another is left to it. Its next generation
+  # starts in the same transaction (`Store.advance_starting/2`): the old
+  # connect credential stops working, and the Task's own wake or reopen,
+  # already decided, holds, whatever its last Message.
+  defp refence(workload, epoch) do
+    case Store.advance_starting(workload.id, fn w ->
+           if w.generation == workload.generation and decided_epoch(w.spec) == epoch do
+             reset = if Store.shared?(w), do: @next_shared_run, else: @run_reset
+             {:ok, Map.put(reset, "next_check_at", iso_in(0))}
+           else
+             {:error, :stale}
+           end
+         end) do
+      {:ok, _} ->
+        poke()
+
+      {:error, reason} ->
+        Logger.warning("a coding sandbox's run was not fenced: #{inspect(reason)}")
+        :ok
+    end
+  end
+
+  # The epoch a run's writes name: the one it was decided at.
+  defp run_epoch(spec), do: decided_epoch(spec) || 0
+
+  # The create's sandbox name and epoch, written once under the row lock:
+  # never over a generation advanced since, or an epoch another check of it
+  # decided.
+  defp record(workload, recorded, epoch) do
+    case Store.update(workload.id, fn w ->
+           if recordable?(w, workload, epoch),
+             do: {:ok, Map.merge(w.spec, recorded)},
+             else: {:error, :stale}
+         end) do
+      {:ok, written} -> {:ok, written}
+      {:error, _stale} -> :error
+    end
+  end
+
+  # The same generation, starting at no other epoch, on the disk this check
+  # read and not made since.
+  defp recordable?(w, workload, epoch) do
+    w.generation == workload.generation and w.spec["state"] == "starting" and
+      decided_epoch(w.spec) in [nil, epoch] and w.spec["disk"] == workload.spec["disk"] and
+      w.spec["created"] != true
+  end
+
+  # A create L4ES refused (409) deletes the sandbox's disk only when L4ES
+  # says it takes a new sandbox (a fixed disk layout changed) or the sandbox
+  # failed. Any other refusal (one still stopping, or stopped since, asked to
+  # change its image; capacity) is asked again at the next check, which
+  # starts the sandbox from its kept disk.
+  defp refused(%{spec: spec} = workload, why) do
+    case L4ES.get(spec["group_id"], spec["sandbox"]) do
+      {:ok, %{"state" => state}} when state in ~w(failed lost) ->
+        remake(workload, why)
+
+      {:ok, _found} ->
+        if needs_new_sandbox?(why),
+          do: remake(workload, why),
+          else: retry(workload, "L4ES cannot start the sandbox yet: #{why || "no reason given"}")
+
+      {:error, :not_found} ->
+        retry(workload, "L4ES cannot start the sandbox yet: #{why || "no reason given"}")
+
+      {:error, reason} ->
+        retry(workload, describe(reason))
+    end
+  end
+
+  # L4ES's own words for a sandbox it cannot start as asked
+  # (l4h-sandbox control/src/sbx/sandboxes.gleam).
+  @needs_new_sandbox ["is fixed for this sandbox", "create a new sandbox"]
+
+  defp needs_new_sandbox?(why) when is_binary(why),
+    do: Enum.any?(@needs_new_sandbox, &String.contains?(why, &1))
+
+  defp needs_new_sandbox?(_why), do: false
+
+  # Optional (`config :salix_web, :sandbox_admission`, `resume_fenced/2`).
+  defp resume_fenced(spec) do
+    with mod when not is_nil(mod) <- SystemsRuntime.get_env(:salix_web, :sandbox_admission),
+         true <- Code.ensure_loaded?(mod) and function_exported?(mod, :resume_fenced, 2) do
+      mod.resume_fenced(spec["tenant_id"], spec["group_id"])
+    end
+
+    :ok
   end
 
   # A sandbox L4ES cannot start as asked (another disk size, a running one
@@ -3146,7 +4582,23 @@ defmodule SalixWeb.CodingSandboxes do
   # sandbox's name until its node confirms the delete, and refuses a create
   # of that name meanwhile ("still stopping"): a node that is down or being
   # reimaged confirms nothing for hours, and the start would wait on it.
-  defp remake(%{spec: %{"sandbox" => name} = spec} = workload, why, deleted \\ fn _ -> %{} end) do
+  #
+  # The delete names the run's epoch, and the Workspace's admission and the
+  # Workload's generation are checked again: no remake deletes the disk of a
+  # suspended or retired workspace, or of a run fenced since.
+  defp remake(%{spec: spec} = workload, why, deleted \\ fn _ -> %{} end) do
+    with true <- admitted?(spec["tenant_id"], spec["group_id"]),
+         {:ok, %{generation: generation}} when generation == workload.generation <-
+           Store.get(workload.id) do
+      remake_at(workload, why, deleted, run_epoch(spec))
+    else
+      false -> stop(workload, "failed", not_admitted())
+      {:ok, _fenced} -> :ok
+      {:error, reason} -> retry(workload, describe(reason))
+    end
+  end
+
+  defp remake_at(%{spec: %{"sandbox" => name} = spec} = workload, why, deleted, epoch) do
     case L4ES.get(spec["group_id"], name) do
       {:ok, %{"state" => state}} when state in ~w(stopping deleting) ->
         retry(workload, "the sandbox is still stopping")
@@ -3155,7 +4607,7 @@ defmodule SalixWeb.CodingSandboxes do
         retry(workload, describe(reason))
 
       _found_or_gone ->
-        case L4ES.delete(spec["group_id"], name) do
+        case L4ES.delete(spec["group_id"], name, epoch: epoch) do
           :ok ->
             retry(
               workload,
@@ -3176,7 +4628,7 @@ defmodule SalixWeb.CodingSandboxes do
     remakes = (spec["remakes"] || 0) + 1
 
     %{
-      "disk" => "#{sandbox_name(spec["conversation_id"], workload.generation)}-r#{remakes}",
+      "disk" => "#{workload_name(workload)}-r#{remakes}",
       "disk_generation" => workload.generation,
       "remakes" => remakes
     }
@@ -3218,6 +4670,154 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
+  defp empty_github_grant, do: %{"repos" => %{}, "push_refs" => []}
+
+  defp initial_shared_grant(%{spec: spec} = workload, name, epoch) do
+    group = spec["group_id"]
+
+    case L4ES.get(group, name) do
+      {:ok, _} ->
+        with {:ok, live} <- Store.get(workload.id),
+             true <- recordable?(live, workload, epoch) and admitted?(spec["tenant_id"], group),
+             {:ok, _} <- L4ES.update_github(group, name, empty_github_grant(), epoch: epoch) do
+          {:ok, nil}
+        else
+          false -> :error
+          {:error, _} = error -> error
+        end
+
+      {:error, :not_found} ->
+        {:ok, empty_github_grant()}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp sync_shared_github(workload, grant, actual, pending?) do
+    renew_check(workload)
+
+    with {:ok, pending?} <- sync_shared_token(workload, grant, pending?),
+         {:ok, pending?} <- save_shared_github(workload, grant, actual, pending?) do
+      record_shared_grant(workload, grant, pending?)
+    else
+      error ->
+        preserve_or_revoke_grant(workload, grant, actual)
+
+        Logger.warning(
+          "shared sandbox GitHub update failed: workload=#{workload.id} #{inspect(error)}"
+        )
+
+        error
+    end
+  end
+
+  defp preserve_or_revoke_grant(%{spec: spec} = workload, desired, actual) do
+    previous =
+      case actual do
+        {:ok, grant} -> grant
+        _ -> spec["github_grant"] || empty_github_grant()
+      end
+
+    revoked? = previous != empty_github_grant() and not GitHubACL.includes?(desired, previous)
+
+    if revoked? do
+      empty = empty_github_grant()
+
+      case L4ES.update_github(spec["group_id"], spec["sandbox"], empty,
+             details: true,
+             epoch: run_epoch(spec)
+           ) do
+        {:ok, response} ->
+          record_shared_grant(workload, empty, response["github_pending"] != false)
+
+        _ ->
+          update(workload, &Map.put(&1, "github_pending", true))
+      end
+    else
+      update(workload, &Map.put(&1, "github_pending", true))
+    end
+  end
+
+  defp sync_shared_token(
+         %{spec: spec} = workload,
+         %{"repos" => repos, "push_refs" => []} = grant,
+         pending?
+       )
+       when map_size(repos) == 0 and map_size(grant) == 2 do
+    if is_integer(spec["github_checked_at"]) do
+      with {:ok, response} <-
+             L4ES.delete_github_token(spec["group_id"], spec["sandbox"],
+               details: true,
+               epoch: run_epoch(spec)
+             ),
+           {:ok, _} <-
+             update(
+               workload,
+               &Map.merge(&1, %{"github_expires_at" => nil, "github_checked_at" => nil})
+             ) do
+        {:ok, response["github_pending"] != false}
+      end
+    else
+      {:ok, pending?}
+    end
+  end
+
+  defp sync_shared_token(%{spec: spec} = workload, grant, pending?) do
+    expires_at = spec["github_expires_at"]
+
+    fresh? =
+      spec["github_grant"] == grant and is_integer(spec["github_checked_at"]) and
+        now_ms() - spec["github_checked_at"] < @ready_check_ms and
+        (is_nil(expires_at) or expires_at - now_ms() > @github_rotate_ms)
+
+    if fresh? do
+      {:ok, pending?}
+    else
+      with {:ok, %{token: token, expires_at: expires_at}} <-
+             github().token(spec["tenant_id"], github_group_id(spec["group_id"])),
+           {:ok, response} <-
+             L4ES.put_github_token(spec["group_id"], spec["sandbox"], token,
+               details: true,
+               epoch: run_epoch(spec)
+             ),
+           {:ok, _} <-
+             update(workload, fn s ->
+               Map.merge(s, %{"github_expires_at" => expires_at, "github_checked_at" => now_ms()})
+             end) do
+        {:ok, response["github_pending"] != false}
+      end
+    end
+  end
+
+  defp save_shared_github(%{spec: spec}, grant, actual, pending?) do
+    if spec["github_grant"] == grant and GitHubACL.matches_l4es?(grant, actual) do
+      {:ok, pending?}
+    else
+      with {:ok, response} <-
+             L4ES.update_github(spec["group_id"], spec["sandbox"], grant,
+               details: true,
+               epoch: run_epoch(spec)
+             ) do
+        {:ok, response["github_pending"] != false}
+      end
+    end
+  end
+
+  defp record_shared_grant(%{spec: spec} = workload, grant, pending?) do
+    result =
+      if spec["github_grant"] != grant or spec["github_pending"] != pending? do
+        update(workload, &Map.merge(&1, %{"github_grant" => grant, "github_pending" => pending?}))
+      else
+        {:ok, workload}
+      end
+
+    case result do
+      {:ok, _} -> if pending?, do: :pending, else: :ok
+      :error -> {:error, :sandbox_unavailable}
+    end
+  end
+
   # What the sandbox may do on GitHub (l4h-sandbox docs/sandbox-lifecycle-api.md
   # "GitHub access"): read and write the Task's repository, and push only
   # the Task's branch. Other repositories go without the token.
@@ -3238,7 +4838,10 @@ defmodule SalixWeb.CodingSandboxes do
     else
       with {:ok, %{token: token, expires_at: next}} <-
              github().token(spec["tenant_id"], github_group_id(spec["group_id"])),
-           :ok <- L4ES.put_github_token(spec["group_id"], spec["sandbox"], token) do
+           :ok <-
+             L4ES.put_github_token(spec["group_id"], spec["sandbox"], token,
+               epoch: run_epoch(spec)
+             ) do
         update(workload, &Map.put(&1, "github_expires_at", next))
         %{workload | spec: Map.put(spec, "github_expires_at", next)}
       else
@@ -3281,10 +4884,12 @@ defmodule SalixWeb.CodingSandboxes do
   # they are (`config :salix_web, :coding_members`, a module with
   # `members/2`); a sync that fails is tried again with the next sandbox
   # and does not hold this one back.
-  defp sync_members(spec) do
+  # Its writes name the epoch the create read (`create_sandbox/1`): members
+  # read before a suspension are refused after it.
+  defp sync_members(spec, epoch) do
     with mod when not is_nil(mod) <- SystemsRuntime.get_env(:salix_web, :coding_members),
          {:ok, members} <- mod.members(spec["tenant_id"], spec["group_id"]),
-         :ok <- L4ES.set_members(spec["group_id"], members) do
+         :ok <- L4ES.set_members(spec["group_id"], members, epoch: epoch) do
       :ok
     else
       nil ->
@@ -3299,6 +4904,16 @@ defmodule SalixWeb.CodingSandboxes do
   # Who the sandbox commits as: the Task's owner as the product knows them
   # (`config :salix_web, :coding_git_author`), else the GitHub account; nil
   # for a Task without a repository and no owner identity.
+  defp shared_git_author(%{spec: spec} = workload) do
+    git_author(spec, nil) ||
+      with %{"repos" => repos} when map_size(repos) > 0 <- Store.task_github_grant(workload),
+           {:ok, {_github, user}} <- github_identity(spec) do
+        %{name: user.login, email: user.email}
+      else
+        _ -> nil
+      end
+  end
+
   defp git_author(spec, github_user) do
     with {:ok, owner} <- task_owner(spec),
          mod when not is_nil(mod) <- SystemsRuntime.get_env(:salix_web, :coding_git_author),
@@ -3309,6 +4924,8 @@ defmodule SalixWeb.CodingSandboxes do
       _ -> if github_user, do: %{name: github_user.login, email: github_user.email}
     end
   end
+
+  defp task_owner(%{"member_user_id" => owner}), do: {:ok, owner}
 
   defp task_owner(%{"requester" => owner}) when is_binary(owner) and owner != "", do: {:ok, owner}
 
@@ -3408,7 +5025,21 @@ defmodule SalixWeb.CodingSandboxes do
   # clock again, as does a turn's end (`turn_ended/2`). A Session of the Task
   # whose station gives its time still bounds it (`quiet_ms/2`). Without it
   # such a sandbox ran until its Task ended.
+  #
+  # A Task that holds a keepalive lease stops nothing (`Keepalive.hold/1`). A
+  # Session that only waits, without a lease, stops its sandbox once the
+  # station says it has waited 2 hours (`waiting_check/3`).
   defp idle_check(%{spec: spec} = workload) do
+    if Keepalive.held?(spec) do
+      {:hold, delay} = Keepalive.hold(workload)
+      next(workload, delay)
+      :held
+    else
+      session_idle_check(workload)
+    end
+  end
+
+  defp session_idle_check(%{spec: spec} = workload) do
     case StationTasks.session_statuses(spec["group_id"], spec["conversation_id"]) do
       {:ok, %{state: state, pending: 0, for_ms: for_ms} = status}
       when state == :gone or (state == :idle and is_nil(for_ms)) ->
@@ -3420,8 +5051,11 @@ defmodule SalixWeb.CodingSandboxes do
       {:ok, %{state: :idle, pending: 0, for_ms: for_ms} = status} when is_integer(for_ms) ->
         workload |> unquiet() |> idle_for(status, for_ms)
 
-      {:ok, _busy} ->
-        workload |> unquiet() |> next(@ready_check_ms)
+      {:ok, status} ->
+        case Keepalive.waiting(status) do
+          {:waiting, for_ms} -> workload |> unquiet() |> waiting_check(status, for_ms)
+          :no -> workload |> unquiet() |> next(@ready_check_ms)
+        end
 
       :unknown ->
         unknown_check(workload)
@@ -3466,16 +5100,48 @@ defmodule SalixWeb.CodingSandboxes do
   end
 
   defp idle_for(%{spec: spec} = workload, status, for_ms) do
+    for_ms =
+      if is_integer(spec["activity_at"]),
+        do: min(for_ms, max(now_ms() - spec["activity_at"], 0)),
+        else: for_ms
+
     stop_after = if resting?(spec), do: @resting_idle_ms, else: @idle_stop_ms
 
-    if for_ms >= stop_after do
+    if for_ms < stop_after,
+      do: next(workload, min(@ready_check_ms, stop_after - for_ms)),
+      else: stop_idle(workload, status)
+  end
+
+  defp stop_idle(workload, status) do
+    if is_binary(workload.task_id) do
+      with {:ok, _} <- stop(workload, "stopped", nil) do
+        notice_unsaved(workload, status)
+        :stopped
+      end
+    else
       notice_unsaved(workload, status)
       stop(workload, "stopped", nil)
       :stopped
-    else
-      next(workload, min(@ready_check_ms, stop_after - for_ms))
     end
   end
+
+  # A Session that only waits, without a lease: the station's own count of
+  # this wait, bounded by the Task's activity as an idle Session's is. A turn
+  # ends a wait, so the next wait counts from zero.
+  defp waiting_check(%{spec: spec} = workload, status, for_ms) when is_integer(for_ms) do
+    for_ms =
+      if is_integer(spec["activity_at"]),
+        do: min(for_ms, max(now_ms() - spec["activity_at"], 0)),
+        else: for_ms
+
+    limit = Keepalive.waiting_limit_ms()
+
+    if for_ms < limit,
+      do: next(workload, min(@ready_check_ms, limit - for_ms)),
+      else: stop_idle(workload, status)
+  end
+
+  defp waiting_check(workload, _status, _for_ms), do: next(workload, @ready_check_ms)
 
   defp quiet_since(%{spec: %{"quiet_at" => at}} = workload) when is_integer(at),
     do: {:ok, at, workload}
@@ -3549,7 +5215,7 @@ defmodule SalixWeb.CodingSandboxes do
     :ok
   end
 
-  defp notice_unsaved(%{spec: spec}, status) do
+  defp notice_unsaved(%{spec: spec, task_id: task_id}, status) do
     dirty = Map.get(status, :dirty) == true
     unpushed = Map.get(status, :unpushed) == true
     unmerged = Map.get(status, :unmerged) == true
@@ -3566,12 +5232,17 @@ defmodule SalixWeb.CodingSandboxes do
         |> Enum.filter(& &1)
         |> Enum.join(" and ")
 
+      description =
+        if is_binary(task_id),
+          do: "This Task reached its sandbox idle limit with #{what} on ",
+          else: "The sandbox stopped after being idle. It had #{what} on "
+
       StationTasks.notice(
         spec["group_id"],
         spec["conversation_id"],
         spec["agent_id"],
         "idle-limit:#{spec["sandbox"]}",
-        "The sandbox stopped after being idle. It had #{what} on " <>
+        description <>
           "#{get_in(spec, ["repo", "branch"])}. They stay on its disk only until the sandbox " <>
           "service needs the space. Reply to continue."
       )
@@ -3582,15 +5253,43 @@ defmodule SalixWeb.CodingSandboxes do
 
   # Stops the sandbox, if there is one (L4ES keeps its disk), and records the
   # end state.
+  defp stop(%{task_id: task_id} = task, state, reason) when is_binary(task_id) do
+    case state do
+      "stopped" ->
+        transition_shared_task(task, "idle", nil)
+
+      "ended" ->
+        detach_shared(task)
+
+      "failed" ->
+        with {:ok, _} <- transition_shared_task(task, "failed", nil, %{"task_reason" => reason}) do
+          StationTasks.notice(
+            task.spec["group_id"],
+            task_id,
+            task.spec["agent_id"],
+            "failed:#{task.generation}",
+            "The sandbox could not take this Task: #{reason}. Reply to try again."
+          )
+        end
+    end
+  end
+
+  defp stop(%{spec: %{"member_user_id" => _}} = workload, state, reason),
+    do: stop_shared(workload, state, reason)
+
   defp stop(%{spec: spec} = workload, state, reason) do
     # L4ES runs a sandbox until it is stopped (`keep`): one that was not is
     # stopped again at the next checks (`sweep/1`), whatever the Task does.
     leftover =
-      if is_binary(spec["sandbox"]),
-        do: Enum.uniq(leftover(spec) ++ unstopped(spec["group_id"], [spec["sandbox"]])),
-        else: leftover(spec)
+      if is_binary(spec["sandbox"]) do
+        run = %{"name" => spec["sandbox"], "epoch" => run_epoch(spec)}
+        Enum.uniq(leftover(spec) ++ unstopped(spec["group_id"], [run]))
+      else
+        leftover(spec)
+      end
 
-    meter(workload)
+    now = now_ms()
+    owner_now = Keepalive.billing_owner_or_nil(spec["group_id"])
 
     if state == "failed" and is_binary(reason) do
       StationTasks.notice(
@@ -3602,7 +5301,10 @@ defmodule SalixWeb.CodingSandboxes do
       )
     end
 
-    update(workload, fn s ->
+    # The run's last metering segments are queued in the same write, from the
+    # cursor as stored, and metered after it commits.
+    workload
+    |> update(fn s ->
       # Under the row lock, with the generation checked, so an end is counted
       # once and only as it is written. A generation that never asked L4ES
       # for its sandbox ends none. A start given up on is a failed start; a
@@ -3614,6 +5316,7 @@ defmodule SalixWeb.CodingSandboxes do
         do: started(%{workload | spec: s}, :failed)
 
       s
+      |> Keepalive.enqueue(workload.generation, now, owner_now, :stop)
       |> Map.merge(%{
         "state" => state,
         "state_at" => DateTime.to_iso8601(SystemsClock.utc_now()),
@@ -3626,6 +5329,9 @@ defmodule SalixWeb.CodingSandboxes do
         "unheard_at" => nil,
         "quiet_at" => nil,
         "github_expires_at" => nil,
+        "meter_cursor_ms" => nil,
+        "meter_owner" => nil,
+        "auth_checked_at" => nil,
         "leftover" => leftover,
         "next_check_at" =>
           cond do
@@ -3640,7 +5346,14 @@ defmodule SalixWeb.CodingSandboxes do
           do: Map.put(s, "lost_notice", true),
           else: Map.delete(s, "lost_notice")
       end)
+      |> then(fn s ->
+        if s["pending_meters"] in [nil, []],
+          do: s,
+          else:
+            Map.put(s, "next_check_at", sooner(s["next_check_at"], iso_in(@starting_check_ms)))
+      end)
     end)
+    |> tap(fn _ -> flush_meters(workload.id) end)
   end
 
   # Stops the sandboxes a stop could not, before the Workload is checked;
@@ -3657,19 +5370,49 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  defp leftover(spec), do: List.wrap(spec["leftover"])
+  # Each sandbox still to be stopped, with the epoch of the run it was (0 for
+  # one recorded before runs kept it, as every workspace was then).
+  defp leftover(spec) do
+    for item <- List.wrap(spec["leftover"]) do
+      case item do
+        name when is_binary(name) -> %{"name" => name, "epoch" => 0}
+        %{"epoch" => epoch} = item when is_integer(epoch) -> item
+        item -> Map.put(item, "epoch", 0)
+      end
+    end
+  end
 
-  defp unstopped(group, names) do
-    Enum.reject(names, fn name ->
-      case L4ES.stop(group, name) do
+  # The sandboxes not stopped yet. A stop names its run's epoch. L4ES stopped
+  # or deleted the sandboxes of a workspace it suspended or retired, and of
+  # every epoch before the one it is active at: a stop refused for those is
+  # done, and never sent again at a later epoch, whose run of the same
+  # sandbox it would stop.
+  defp unstopped(group, items) do
+    Enum.flat_map(items, fn %{"name" => name, "epoch" => epoch} = item ->
+      case L4ES.stop(group, name, epoch: epoch) do
         :ok ->
-          true
+          []
+
+        {:error, {:workspace_fenced, _code}} ->
+          []
+
+        {:error, {:workspace_epoch_mismatch, current}} ->
+          if earlier?(group, epoch, current), do: [], else: [item]
 
         error ->
           Logger.warning("a coding sandbox was not stopped: #{name} #{inspect(error)}")
-          false
+          [item]
       end
     end)
+  end
+
+  defp earlier?(_group, epoch, current) when is_integer(current), do: epoch < current
+
+  defp earlier?(group, epoch, _unknown) do
+    case L4ES.workspace_epoch(group) do
+      {:ok, current} -> epoch < current
+      _unknown -> false
+    end
   end
 
   defp next(workload, ms),
@@ -3699,7 +5442,14 @@ defmodule SalixWeb.CodingSandboxes do
   # Nothing to check until something changes, unless a sandbox is still to be stopped.
   defp clear(workload) do
     update(workload, fn s ->
-      at = if leftover(s) == [], do: nil, else: iso_in(@leftover_retry_ms)
+      at =
+        cond do
+          # Queued metering is delivered after the check: keep it due.
+          s["pending_meters"] not in [nil, []] -> iso_in(@starting_check_ms)
+          leftover(s) == [] -> nil
+          true -> iso_in(@leftover_retry_ms)
+        end
+
       Map.put(s, "next_check_at", at)
     end)
   end
@@ -3707,7 +5457,7 @@ defmodule SalixWeb.CodingSandboxes do
   # Writes the spec under the row lock, for this generation only: `{:ok, workload}`
   # as written, or `:error` once logged.
   defp update(workload, fun) do
-    case Store.update(workload.id, fn w ->
+    case Store.update(Store.task_ref(workload), fn w ->
            if w.generation == workload.generation,
              do: {:ok, fun.(w.spec)},
              else: {:error, :stale_generation}
@@ -3724,47 +5474,120 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  # Ready time as VM time; a meter that does not take it loses the interval
-  # (no checkpoint is kept for a sandbox, whose life is one interval).
-  defp meter(%{spec: %{"ready_at" => start} = spec} = workload) when is_integer(start) do
-    now = now_ms()
-    seconds = max(div(now - start, 1_000), 0)
+  # Ready time as VM time, in segments, through the outbox `pending_meters`
+  # (`Keepalive.enqueue/5`): checks and stops queue segments in the write that
+  # moves the cursor or ends the run; this meters the queue after it commits.
+  # A segment the meter does not take stays queued, with the same source key.
+  defp sooner(nil, at), do: at
+  defp sooner(current, at), do: min(current, at)
 
-    with true <- seconds > 0,
-         mod when not is_nil(mod) <- SystemsRuntime.get_env(:salix_web, :vm_metering_mod) do
-      owner =
-        case SalixIM.GroupDirectory.get_group(spec["group_id"]) do
-          {:ok, group} -> group["billing_owner"] || %{}
-          _ -> %{}
+  # Meters the queued segments. Those not taken stay, and the Workload is
+  # checked again soon, as is a running one with full segments left to queue.
+  defp flush_meters(id) do
+    with {:ok, %{spec: %{"pending_meters" => [_ | _]}} = workload} <- Store.get(id),
+         {:ok, %{spec: %{"pending_meters" => [_ | _] = pending}} = workload} <-
+           resolve_pending_owners(workload) do
+      taken =
+        pending
+        |> Enum.filter(&(meter_interval(workload, &1) == :ok))
+        |> MapSet.new(&interval_key/1)
+
+      Store.update(id, fn w ->
+        left =
+          Enum.reject(w.spec["pending_meters"] || [], &MapSet.member?(taken, interval_key(&1)))
+
+        spec =
+          if Keepalive.backlog?(w.spec, now_ms()),
+            do: Map.put(w.spec, "next_check_at", sooner(w.spec["next_check_at"], iso_in(0))),
+            else: w.spec
+
+        if left == [] do
+          {:ok, Map.delete(spec, "pending_meters")}
+        else
+          {:ok,
+           spec
+           |> Map.put("pending_meters", left)
+           |> Map.put("next_check_at", sooner(spec["next_check_at"], iso_in(@starting_check_ms)))}
         end
-
-      mod.meter_vm_interval(%{
-        source: "salix_web.coding_sandbox",
-        source_key: "vm:l4es:#{workload.id}:#{workload.generation}:#{start}",
-        entrypoint: "coding_sandbox",
-        actor_type: "system",
-        provider: "l4es",
-        sku: "sandbox-" <> (spec["size"] || "default"),
-        duration_seconds: seconds,
-        quantity: seconds,
-        metered_at: DateTime.from_unix!(now, :millisecond),
-        interval_start_ms: start,
-        interval_end_ms: now,
-        tenant_id: spec["tenant_id"],
-        group_id: spec["group_id"],
-        env_id: spec["transport_id"],
-        provider_resource_name: spec["sandbox"],
-        owner_snapshot: owner,
-        quality: []
-      })
+      end)
     end
 
     :ok
-  rescue
-    error -> Logger.warning("coding sandbox time not metered: #{Exception.message(error)}")
   end
 
-  defp meter(_workload), do: :ok
+  defp interval_key(interval), do: {interval["generation"], interval["from"], interval["to"]}
+
+  # A segment queued while the Group could not be read has no owner. The
+  # owner is read once per flush and written into the queue under the row
+  # lock before anything is metered: the ledger keys a charge by account and
+  # source key, so a retry must name the account its first try named. An
+  # owner written first stays; one still unreadable leaves the segment queued.
+  defp resolve_pending_owners(%{id: id, spec: spec} = workload) do
+    if Enum.all?(spec["pending_meters"], &is_map(&1["owner"])) do
+      {:ok, workload}
+    else
+      case Keepalive.read_billing_owner(spec["group_id"]) do
+        {:ok, resolved} ->
+          Store.update(id, fn w ->
+            {:ok,
+             Map.update(w.spec, "pending_meters", [], fn pending ->
+               Enum.map(pending || [], fn interval ->
+                 if is_map(interval["owner"]),
+                   do: interval,
+                   else: Map.put(interval, "owner", resolved)
+               end)
+             end)}
+          end)
+
+        {:error, _reason} ->
+          {:ok, workload}
+      end
+    end
+  end
+
+  defp meter_interval(%{id: id, spec: spec}, %{"from" => from, "to" => to} = interval) do
+    seconds = max(div(to - from, 1_000), 0)
+
+    with true <- seconds > 0,
+         mod when not is_nil(mod) <- SystemsRuntime.get_env(:salix_web, :vm_metering_mod),
+         {:ok, owner} <- committed_owner(interval) do
+      mod.meter_vm_interval(%{
+        source: "salix_web.coding_sandbox",
+        source_key: "vm:l4es:#{id}:#{interval["generation"]}:#{from}:#{to}",
+        entrypoint: "coding_sandbox",
+        actor_type: "system",
+        provider: "l4es",
+        sku: "sandbox-" <> (interval["size"] || "default"),
+        duration_seconds: seconds,
+        quantity: seconds,
+        metered_at: DateTime.from_unix!(to, :millisecond),
+        interval_start_ms: from,
+        interval_end_ms: to,
+        tenant_id: spec["tenant_id"],
+        group_id: spec["group_id"],
+        env_id: spec["transport_id"],
+        provider_resource_name: interval["sandbox"],
+        owner_snapshot: owner,
+        quality: []
+      })
+      |> metered()
+    else
+      {:error, reason} -> {:error, reason}
+      _nothing_to_meter -> :ok
+    end
+  rescue
+    error ->
+      Logger.warning("coding sandbox time not metered: #{Exception.message(error)}")
+      {:error, :meter_raised}
+  end
+
+  # Only an owner written into the queue is charged (`resolve_pending_owners/1`).
+  defp committed_owner(%{"owner" => owner}) when is_map(owner), do: {:ok, owner}
+  defp committed_owner(_interval), do: {:error, :owner_unresolved}
+
+  # The meter's answers: written (charged, pending a price, unattributed) or not.
+  defp metered({:error, reason}), do: {:error, reason}
+  defp metered(_written), do: :ok
 
   # --- What the session's sandbox and GitHub answered last
 
@@ -3789,7 +5612,7 @@ defmodule SalixWeb.CodingSandboxes do
     with {:ok, tenant} <- tenant_of(group),
          {:ok, %{spec: %{"quiet_at" => at}} = workload} when is_integer(at) <-
            Store.get_by_conversation(tenant, conversation) do
-      Store.update(workload.id, &{:ok, Map.delete(&1.spec, "quiet_at")})
+      Store.update(Store.task_ref(workload), &{:ok, Map.delete(&1.spec, "quiet_at")})
     end
 
     :ok
@@ -3910,7 +5733,7 @@ defmodule SalixWeb.CodingSandboxes do
             %{}
         end
 
-      Store.update(workload.id, fn w ->
+      Store.update(Store.task_ref(workload), fn w ->
         facts = w.spec["facts"] || %{}
 
         kept =
@@ -4289,17 +6112,26 @@ defmodule SalixWeb.CodingSandboxes do
   in to L4ES with Comma. They name the sandbox the Task's creates make, so
   one is good while that sandbox runs; it is no credential.
   """
-  def terminal_urls(group, conversations) when is_list(conversations) do
+  def terminal_urls(group, conversations, viewer \\ nil) when is_list(conversations) do
     with %{url: url} <- L4ES.config(),
          {:ok, tenant} <- tenant_of(group) do
-      for {conversation, w} <- Store.get_by_conversations(tenant, conversations), into: %{} do
-        name = w.spec["disk"] || sandbox_name(conversation, w.generation)
+      for {conversation, w} <- Store.get_by_conversations(tenant, conversations),
+          w.spec["group_id"] == group,
+          not Store.shared?(w) or w.spec["member_user_id"] == viewer,
+          into: %{} do
+        name = w.spec["disk"] || workload_name(w)
         {conversation, url <> "/t/" <> L4ES.workspace_ref(group) <> "/" <> name}
       end
     else
       _ -> %{}
     end
   end
+
+  defp workload_name(%{spec: %{"member_user_id" => _} = spec, generation: generation}),
+    do: sandbox_name(spec["device_id"], generation)
+
+  defp workload_name(%{spec: spec, generation: generation}),
+    do: sandbox_name(spec["conversation_id"], generation)
 
   @doc "The L4ES name of a Task's sandbox first made in `generation`."
   def sandbox_name(conversation, generation) do
@@ -4337,6 +6169,13 @@ defmodule SalixWeb.CodingSandboxes do
     do: "the sandbox image of this release could not be read"
 
   defp describe(:l4es_unreachable), do: "L4ES could not be reached"
+
+  defp describe({:workspace_fenced, code}),
+    do: "L4ES holds the workspace (#{code}); the sandbox starts once it is active again"
+
+  defp describe({:workspace_epoch_mismatch, _epoch}),
+    do: "the L4ES workspace moved to a next epoch; the sandbox is asked for again"
+
   # A reply alone starts the same refusal again: say what changes it.
   defp describe({:station_refused, "task.invite: no " <> rest = why}) do
     case Regex.run(~r/^(claude|codex) profile configured$/, rest) do

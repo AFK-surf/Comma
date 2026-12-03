@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { hostMaintenanceRequestIdSchema } from "@comma/native-bridge";
 import { NativeOperationError } from "../ipc/operation-error";
 
 const MIN_CONTRACT_VERSION = 1;
@@ -26,12 +27,15 @@ export function assertHelperContract(value: unknown) {
 export const nativeReceiptSchema = z.object({
   contractVersion: z.number().int().optional(),
   version: z.number().int().min(1),
-  requestId: z.string(),
+  requestId: hostMaintenanceRequestIdSchema,
   action: z.enum(["update", "reinstall", "uninstall"]),
   dataPolicy: z.enum(["preserve", "reset"]),
   targetApp: z.string().optional(),
   sourceApp: z.string().optional(),
   targetReleaseId: z.string().optional(),
+  force: z.boolean().optional(),
+  supersedesRequestId: hostMaintenanceRequestIdSchema.optional(),
+  displacedActiveRequestId: hostMaintenanceRequestIdSchema.optional(),
   stage: z.string(),
   outcome: z.enum(["pending", "failed", "succeeded", "superseded"]),
   failureMessage: z.string().optional(),

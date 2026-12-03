@@ -34,6 +34,38 @@ defmodule SalixAgent.SubscriptionWorkerTest do
     def close({__MODULE__, owner, _}), do: SystemsRuntime.Proc.send(owner, :closed)
   end
 
+  defmodule ImmediateReplyPort do
+    def open({:spawn_executable, _}, opts) do
+      [delay_ms] = Keyword.fetch!(opts, :args)
+      {__MODULE__, delay_ms}
+    end
+
+    def command({__MODULE__, delay_ms} = port, payload, [:nosuspend]) do
+      case Jason.decode!(payload) do
+        %{"type" => "call", "id" => id} ->
+          if delay_ms > 0, do: SystemsClock.advance(delay_ms)
+          worker = SystemsRuntime.Proc.self()
+
+          SystemsRuntime.Proc.send(
+            worker,
+            {port, {:data, Jason.encode!(%{id: id, type: "data", data: Base.encode64("ok")})}}
+          )
+
+          SystemsRuntime.Proc.send(
+            worker,
+            {port, {:data, Jason.encode!(%{id: id, type: "done"})}}
+          )
+
+        _ ->
+          :ok
+      end
+
+      true
+    end
+
+    def close(_), do: :ok
+  end
+
   defmodule Upstream do
     def init(owner), do: owner
 
@@ -553,6 +585,66 @@ defmodule SalixAgent.SubscriptionWorkerTest do
         do: refute(log =~ secret)
 
     assert Logger.metadata() == previous
+  end
+
+  test "worker call span shares one start timestamp with host_first_frame_ms" do
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    previous_level = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: previous_level) end)
+
+    worker =
+      start_supervised!(
+        {SubscriptionWorker,
+         name: nil, port_module: ImmediateReplyPort, command: {"immediate", [5]}},
+        id: :immediate_reply_worker
+      )
+
+    log =
+      ExUnit.CaptureLog.capture_log(
+        [level: :info, format: {CommaLog.Formatter, :format}, metadata: :all],
+        fn ->
+          stats = SystemsRuntime.Atomics.new(3, signed: false)
+
+          assert :ok =
+                   SalixAgent.SubscriptionLog.span(
+                     "subscription_worker_call",
+                     [
+                       worker_request_id: "span-origin",
+                       operation: "/v1/responses",
+                       stream: false
+                     ],
+                     fn started ->
+                       SystemsClock.advance(7)
+                       SalixAgent.SubscriptionLog.frame(stats, "ok", started)
+                       SystemsClock.advance(5)
+                       :ok
+                     end,
+                     fn -> SalixAgent.SubscriptionLog.stats(stats) end
+                   )
+
+          assert {:ok, "ok"} =
+                   SubscriptionWorker.request(
+                     "/v1/responses",
+                     %{"model" => "gpt-5.5"},
+                     %{},
+                     server: worker
+                   )
+        end
+      )
+
+    finishes =
+      log
+      |> String.split("\n", trim: true)
+      |> Enum.map(&Jason.decode!/1)
+      |> Enum.filter(&(&1["msg"] == "subscription_worker_call_finish"))
+
+    assert [direct, worker_call] = finishes
+    assert direct["host_first_frame_ms"] == 7
+    assert direct["duration_ms"] == 12
+    assert worker_call["host_first_frame_ms"] == 5
+    assert worker_call["duration_ms"] == 5
   end
 
   test "a refused call stores its closed failure class and no provider text" do

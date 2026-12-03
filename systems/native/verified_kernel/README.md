@@ -33,7 +33,8 @@ and the reply intent, or returns the guidance for a malformed envelope.
 `terminal_reply_admission` admits one tool call against the scope from the `terminal_reply_context`
 query. `completion_wake` decides whether a settling background result wakes the session, continues it,
 or permits a speculative model call. It holds the notification's wake while a sibling settlement in the
-same Actor is due. Direct-poll completions never activate. It rewrites the event before the
+same Actor is due, except when the session is idle in a wait (`waiting?`, any wait source): no response
+is in flight there, so the first result wakes. Speculation still waits for every due sibling. Direct-poll completions never activate. It rewrites the event before the
 `queue_append` reducer. These two have runtime tests, not proofs.
 The other payloads contain phase atoms, booleans, nonnegative attempt counts, and binary or nil owner identities.
 Retry admission also accepts the actor's explicit `invalid` owner status and ignores that retry.
@@ -641,6 +642,7 @@ The Lean name is the Elixir name without `?`. The wire name is the Elixir name.
 | `current_source_ids` | | list of binaries | `ToolCallProvenance.current_source_ids/1` |
 | `current_turn_trusted_origins` | list of source ids | list of origin maps | `Round.current_turn_trusted_origins/2` |
 | `current_turn_source` | list of source ids | `{source_message_id, trusted_origin}` | `Round.current_turn_source/2` |
+| `context_only_source_ids` | list of source ids | list of binaries | `Tools.GroupSearch` requesters |
 | `async_result_by_seq` | seq integer | result record or `nil` | `Round.resolve_async_result_for_request/4` |
 | `earliest_delivered_at_ms` | list of source ids | integer or `nil` | `PhaseTelemetry.earliest_delivered_at_ms/2` |
 | `input_queue_length` | | integer | `InternalSessionActor.input_queue_full?/2` |

@@ -183,6 +183,84 @@ defmodule CommaWeb.OrganizationDriveTest do
     assert_denied(swarm, path)
   end
 
+  test "a privacy Swarm's chat Worker only reads /org, and only for an internal chat",
+       %{org: org, a: a} do
+    swarm = swarm!(org)
+    path = "/org/handbook.md"
+    assert {:ok, nil} = FileBackend.prepare_write(a.tool, path, "public facts")
+
+    # The policy reaches the mount through the round's disclosure, as in a round.
+    as = fn policy ->
+      Map.put(swarm, :tool_disclosure, %{"privacy_cft_policy" => policy})
+    end
+
+    internal = as.("internal")
+    assert {:ok, "public facts", false} = FileBackend.read(internal, path)
+    assert path in FileBackend.list(internal, "/org")
+    assert {:error, :forbidden} = FileBackend.prepare_write(internal, path, "changed")
+    assert {:error, :forbidden} = FileBackend.prepare_write(internal, "/org/new.md", "new")
+    assert {:error, :forbidden} = FileBackend.prepare_delete(internal, path)
+
+    for policy <- ["external", "unbound"], do: assert_denied(as.(policy), path)
+
+    assert {:ok, "public facts", false} = FileBackend.read(a.tool, path)
+  end
+
+  test "a Team Collaborative Task's Worker reads /org for a live member of the org, and never writes",
+       %{org: org, a: a, b: b} do
+    path = "/org/handbook.md"
+    assert {:ok, nil} = FileBackend.prepare_write(a.tool, path, "public facts")
+    host = workspace_of(a)
+
+    collab =
+      team_collaboration_group!(host, %{
+        "surface" => "comma",
+        "product_owner_type" => "workspace",
+        "product_owner_id" => host.id,
+        "billing_account_id" => BillingCore.TeamWorkspacePools.member_billing_account_id(host.id)
+      })
+
+    legacy =
+      team_collaboration_group!(host, %{
+        "surface" => "bridge",
+        "product_owner_type" => "organization",
+        "product_owner_id" => org.id,
+        "billing_account_id" => "ba_teams_" <> org.id,
+        "host_workspace_id" => host.id
+      })
+
+    assert {:ok, "public facts", false} =
+             FileBackend.read(legacy.(b.user, "team_restricted"), path)
+
+    # A member who is not the host asks: the Worker reads, stats and lists.
+    member = collab.(b.user, "team_restricted")
+    assert {:ok, "public facts", false} = FileBackend.read(member, path)
+    assert path in FileBackend.list(member, "/org")
+    assert Tools.read_file(%{"path" => path}, member) =~ "public facts"
+
+    # The mount refuses every write, edit and delete, whoever asks.
+    for worker <- [member, collab.(a.user, "team_restricted")] do
+      assert {:error, :forbidden} = FileBackend.prepare_write(worker, path, "changed")
+      assert {:error, :forbidden} = FileBackend.prepare_write(worker, "/org/new.md", "new")
+      assert {:error, :forbidden} = FileBackend.prepare_delete(worker, path)
+    end
+
+    assert {:error, :invalid_organization_drive_path} =
+             FileBackend.read(member, "/org/../drive/secrets.txt")
+
+    # A guest, a person of another org, and the personal Collaborative Task
+    # Worker read nothing.
+    {:ok, other_org} = Orgs.create_org(%{name: "Elsewhere", slug: "else-#{unique()}"})
+    assert_denied(collab.(comma_user!(), "team_restricted"), path)
+    assert_denied(collab.(team_member!(other_org).user, "team_restricted"), path)
+    assert_denied(collab.(b.user, "restricted"), path)
+
+    # A member whose binding is suspended reads nothing more.
+    update_binding(b.binding, "suspended")
+    assert_denied(member, path)
+    assert {:ok, "public facts", false} = FileBackend.read(a.tool, path)
+  end
+
   test "paths that leave or enter /org through traversal are rejected", %{a: a} do
     for path <- ["/org/../drive/secrets.txt", "/org/x/../../out", "/x/../org/in", "/org/a\0b"] do
       assert {:error, :invalid_organization_drive_path} = FileBackend.read(a.tool, path)
@@ -202,6 +280,94 @@ defmodule CommaWeb.OrganizationDriveTest do
     assert {:error, :forbidden} = FileBackend.read(tool, path)
     assert {:error, :forbidden} = FileBackend.prepare_write(tool, path, "denied")
     assert {:error, :forbidden} = FileBackend.list(tool, "/org")
+  end
+
+  defp workspace_of(%{binding: binding}),
+    do: Comma.Repo.get!(Comma.Data.Workspace, binding.team_workspace_id)
+
+  # A Collaborative Task Group that the Team Workspace `host` started, as
+  # `CommaWeb.SalixClient.create_collaborative_task/2` makes it, with its
+  # `team_collaboration_worker`, and a tool context of that Worker for a round
+  # woken by `user`'s message in the Task. `"team_restricted"` takes the
+  # disclosure the Worker's real round config gives; another policy name
+  # stands in for a Worker of that policy.
+  defp team_collaboration_group!(host, payer) do
+    group = Ids.new_group_id(host.salix_tenant_id)
+
+    assert {:ok, _tenant} =
+             Salix.Control.Tenants.create_preallocated(%{"name" => "Team"}, host.salix_tenant_id)
+
+    assert {:ok, _group} =
+             Salix.Control.Groups.create_preallocated(
+               %{
+                 "name" => "Task together",
+                 "purpose" => "collaboration",
+                 "hidden" => true,
+                 "router_agent_id" => nil,
+                 "billing_owner" =>
+                   Map.merge(payer, %{
+                     "home_group_id" => host.salix_group_id,
+                     "salix_tenant_id" => host.salix_tenant_id,
+                     "salix_group_id" => group
+                   })
+               },
+               host.salix_tenant_id,
+               group
+             )
+
+    assert {:ok, %{"agent_id" => agent}} =
+             SalixAgent.Control.create_owned_preallocated(
+               %{
+                 "group_id" => group,
+                 "role" => "worker",
+                 "name" => "Task together",
+                 "purpose" => SalixAgent.CollaborationPolicy.team_purpose(),
+                 "runtime_config" => %{"kind" => "internal"}
+               },
+               host.salix_tenant_id,
+               Ids.new_agent_id(group)
+             )
+
+    assert {:ok, %{tool_disclosure: disclosure}} =
+             SalixAgent.RoundConfig.build_runtime_session_config(agent, "worker", %{})
+
+    assert disclosure["collaboration_policy"] == "team_restricted"
+
+    fn user, policy ->
+      %{
+        agent_id: agent,
+        group_id: group,
+        trusted_origin: task_message_origin(group, user["id"]),
+        tool_disclosure:
+          if(policy == "team_restricted",
+            do: disclosure,
+            else: %{"collaboration_policy" => policy}
+          )
+      }
+    end
+  end
+
+  # The origin a person's message in an `agent_task` gives the Worker's round
+  # (`SalixIM.ConversationDelivery`): the sealed provider principal ref of the
+  # message's author and the authority sealed beside it.
+  defp task_message_origin(group, user_id) do
+    ref =
+      SalixIM.ProviderPrincipalRef.seal(%{
+        "source_actor_type" => "user",
+        "group_id" => group,
+        "subject_id" => user_id
+      })
+
+    {:ok, encoded} = Principal.encode({:comma_user, user_id})
+
+    %{
+      "provider" => "internal",
+      "conversation_kind" => "agent_task",
+      "source_actor_type" => "user",
+      "participant_id" => "prt_" <> user_id,
+      "principal_ref" => ref,
+      "authority" => Principal.command(encoded)
+    }
   end
 
   defp update_binding(binding, status) do
@@ -245,7 +411,8 @@ defmodule CommaWeb.OrganizationDriveTest do
 
     %{
       tool: %{tool | trusted_origin: Principal.station_origin("device", user["id"])},
-      binding: binding
+      binding: binding,
+      user: user
     }
   end
 

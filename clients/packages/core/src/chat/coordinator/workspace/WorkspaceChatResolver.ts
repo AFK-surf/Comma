@@ -1,6 +1,6 @@
 import type { ChatWorkspaceResolution } from "@comma/chat-contract";
 import { Effect, type Exit, Fiber } from "effect";
-import { CommaApiError } from "../../api";
+import { CommaApiError, WorkspaceProvisioningError } from "../../api";
 import type { ChatEnv } from "../../env";
 import {
   StaleChatSessionError,
@@ -280,7 +280,22 @@ export class WorkspaceChatResolver {
         }
         boundary.assertCurrent();
         return resolution;
-      })
+      }),
+      // A workspace still being set up (a new team workspace) has no chat yet: wait and ask again.
+      Effect.catchIf(
+        (error): error is WorkspaceProvisioningError =>
+          error instanceof WorkspaceProvisioningError,
+        (error) =>
+          Effect.sync((): ChatWorkspaceResolution => {
+            this.#assertCurrentSession(sessionEpoch, boundary);
+            return {
+              groupId: workspace.group_id,
+              retryAfterSeconds: error.retryAfterSeconds,
+              status: "provisioning",
+              workspaceId: workspace.id,
+            };
+          })
+      )
     );
   }
 

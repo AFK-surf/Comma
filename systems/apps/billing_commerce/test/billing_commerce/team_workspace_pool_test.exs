@@ -2064,13 +2064,53 @@ defmodule BillingCommerce.TeamWorkspacePoolTest do
     t_m2 = DateTime.add(w1_end, 60, :second)
     SystemsClock.advance(DateTime.diff(t_m2, now, :millisecond))
 
+    handler = "planned-backlog-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      SystemsRuntime.Telemetry.attach(
+        handler,
+        [:billing, :team_pool_allocation, :planned_backlog],
+        &__MODULE__.forward_telemetry/4,
+        SystemsRuntime.Proc.self()
+      )
+
+    on_exit(fn -> SystemsRuntime.Telemetry.detach(handler) end)
+
     # First limit: 1 sweep hits failing Org A -> failed: 1, bumps Org A behind Org B!
-    assert {:ok, %{failed: 1, issued: 0}} =
-             TeamWorkspacePool.run_due_team_pool_allocations(%{at: t_m2, limit: 1})
+    # The failure raises a stuck-allocation warning and backlog telemetry.
+    {result, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        TeamWorkspacePool.run_due_team_pool_allocations(%{at: t_m2, limit: 1})
+      end)
+
+    assert {:ok, %{failed: 1, issued: 0}} = result
+    assert log =~ "planned allocation stuck"
+    assert log =~ "failed=1"
+
+    assert_received {:planned_backlog, %{due_planned: due, failed: 1, oldest_age_seconds: age},
+                     metadata}
+
+    assert due >= 2
+    assert age > 0
+    assert metadata == %{}
 
     # Second limit: 1 sweep MUST pick healthy Org B and issue its Month-2 grant!
-    assert {:ok, %{failed: 0, issued: 1}} =
-             TeamWorkspacePool.run_due_team_pool_allocations(%{at: t_m2, limit: 1})
+    # Org A stays due; past the stale threshold the warning names it.
+    {result, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        TeamWorkspacePool.run_due_team_pool_allocations(%{
+          at: t_m2,
+          limit: 1,
+          stale_after_seconds: 0
+        })
+      end)
+
+    assert {:ok, %{failed: 0, issued: 1}} = result
+    assert log =~ "planned allocation stuck org_id="
+    assert log =~ "window_id="
+    assert log =~ "due_planned=#{due - 1} failed=0"
+    remaining = due - 1
+    assert_received {:planned_backlog, %{due_planned: ^remaining, failed: 0}, _metadata}
 
     [_, good_a2_after, _] = list_allocations(org_good)
     assert good_a2_after.status == "active"
@@ -2366,4 +2406,7 @@ defmodule BillingCommerce.TeamWorkspacePoolTest do
       end
     end)
   end
+
+  def forward_telemetry(_event, measurements, metadata, pid),
+    do: SystemsRuntime.Proc.send(pid, {:planned_backlog, measurements, metadata})
 end

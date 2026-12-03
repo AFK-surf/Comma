@@ -13,4 +13,6 @@ interface PlaybackSink {
     fun audio(pcm: ByteArray)
     fun mark(name: String, onPlayed: () -> Unit)
     fun clear()
+    /** Counters for `client.metrics`; null when the sink keeps none. */
+    fun metrics(): PlaybackMetrics? = null
 }

@@ -9,7 +9,12 @@ defmodule SalixIM.GroupConversationSearch do
   Privacy boundaries enforced at the source before any hit or message reaches
   the calling Agent:
     * private chats (`user_chat`, Slack `D*` and `G*`, Feishu/Lark `p2p`, QQ
-      `c2c`/`private`, voice and iMessage) are excluded;
+      `c2c`/`private`, voice and iMessage) are excluded. A Feishu/Lark chat is
+      read only when the mirror holds proof that it is a group chat
+      (`search_group_chats` of the mirror reader, then `group_chat_row?/1`):
+      a row the bot sent
+      or a history page carries no chat type, so a single row cannot show that
+      its chat is not private;
     * a Task is excluded when it, or any Task or Conversation it was created
       from, came from such a chat;
     * Agent execution transcripts (`SessionHistory`) are never searched or read.
@@ -119,6 +124,21 @@ defmodule SalixIM.GroupConversationSearch do
 
   def read(_caller_group_id, _args), do: {:error, :invalid_arguments}
 
+  @doc "CXO global read Task search (`SalixIM.CxoTaskSearch.search/2`)."
+  defdelegate cxo_search(caller_group_id, args), to: SalixIM.CxoTaskSearch, as: :search
+
+  @doc "CXO global read Task read (`SalixIM.CxoTaskSearch.read/2`)."
+  defdelegate cxo_read(caller_group_id, args), to: SalixIM.CxoTaskSearch, as: :read
+
+  @doc "CXO global read Task listing by time window (`SalixIM.CxoTaskSearch.list_window/2`)."
+  defdelegate cxo_list(caller_group_id, args), to: SalixIM.CxoTaskSearch, as: :list_window
+
+  @doc "CXO global read IM mirror search (`SalixIM.CxoImMirrorSearch.search/2`)."
+  defdelegate cxo_search_im(caller_group_id, args), to: SalixIM.CxoImMirrorSearch, as: :search
+
+  @doc "CXO global read IM mirror context read (`SalixIM.CxoImMirrorSearch.read/2`)."
+  defdelegate cxo_read_im(caller_group_id, args), to: SalixIM.CxoImMirrorSearch, as: :read
+
   # ---------------------------------------------------------------------------
   # Search execution
   # ---------------------------------------------------------------------------
@@ -221,9 +241,22 @@ defmodule SalixIM.GroupConversationSearch do
   # `origin_task_conversation_id`) is read in the same Group, at most
   # `@max_lineage_depth` levels up; a parent that is not a Task, cannot be
   # read, or lies deeper excludes it.
+  @doc """
+  `{:ok, record}` when the Task `conversation_id` of `group_id` passes the
+  cross-Group origin rules: neither it nor anything it was created from came
+  from a private chat, and it is no privacy chat's Task and no cross-Swarm
+  ask's Task. `:excluded`
+  otherwise.
+  """
+  @spec admissible_task(String.t(), String.t()) :: {:ok, map()} | :excluded
+  def admissible_task(group_id, conversation_id),
+    do: admissible_task_conversation(%{group_id: group_id}, conversation_id)
+
   defp admissible_task_conversation(target, conv_id) do
     with {:ok, record} <- Conversations.get_group_conversation_record(target.group_id, conv_id),
          true <- task_record?(record),
+         false <- Conversations.privacy_task?(record),
+         false <- Conversations.cross_swarm_ask_task?(record),
          :ok <- admissible_lineage(target, record) do
       {:ok, record}
     else
@@ -456,8 +489,8 @@ defmodule SalixIM.GroupConversationSearch do
          {:ok, parsed} <- SearchQuery.parse(query, :feishu),
          opts = feishu_reader_opts(parsed, limit),
          true <- filtered?(parsed, opts) do
-      scope = %{"tenant_id" => tenant_id, "app_id" => app_id}
-      {:ok, {provider, app_id}, fn -> reader.search(scope, opts) end}
+      scope = %{"tenant_id" => tenant_id, "apps" => %{app_id => 0}}
+      {:ok, {provider, app_id}, fn -> reader.search_group_chats(scope, opts) end}
     else
       _ -> :skip
     end
@@ -488,6 +521,21 @@ defmodule SalixIM.GroupConversationSearch do
         [:chat_id, :actor_id, :after_us, :before_us, :has_file],
         &Keyword.has_key?(opts, &1)
       )
+  end
+
+  @doc false
+  # The Feishu/Lark mirror reader options of `query`, as this module's own
+  # Feishu and Lark mirror search builds them, or `:skip` when the query
+  # parses to nothing that narrows a read.
+  @spec feishu_lark_reader_opts(String.t(), pos_integer()) :: {:ok, keyword()} | :skip
+  def feishu_lark_reader_opts(query, limit) do
+    with {:ok, parsed} <- SearchQuery.parse(query, :feishu),
+         opts = feishu_reader_opts(parsed, limit),
+         true <- filtered?(parsed, opts) do
+      {:ok, opts}
+    else
+      _ -> :skip
+    end
   end
 
   defp feishu_reader_opts(parsed, limit) do
@@ -562,7 +610,7 @@ defmodule SalixIM.GroupConversationSearch do
     connect_id = text(connect["connect_id"])
 
     rows
-    |> Enum.filter(fn row -> text(row["chat_id"]) != "" and not private_chat_row?(row) end)
+    |> Enum.filter(&group_chat_row?/1)
     |> Enum.map(fn row ->
       chat_id = text(row["chat_id"])
       ts_us = int_or_zero(row["create_time_us"])
@@ -618,7 +666,17 @@ defmodule SalixIM.GroupConversationSearch do
 
   defp message_identity(row, ts_us), do: non_empty(text(row["message_id"]), ts_us)
 
-  # A 1:1 chat by the provider's own chat type (Feishu/Lark `p2p`, QQ `c2c`).
+  # A Feishu/Lark row of a group chat: typed `group` or `topic_group`, or
+  # untyped (a bot send, a history page) in a chat that
+  # `search_group_chats` admitted by the types of its other rows.
+  defp group_chat_row?(%{"chat_type" => type, "chat_id" => chat_id})
+       when is_binary(type) and is_binary(chat_id) do
+    text(chat_id) != "" and String.downcase(text(type)) in ["", "group", "topic_group"]
+  end
+
+  defp group_chat_row?(_row), do: false
+
+  # A QQ 1:1 chat by the provider's own chat type (`c2c`).
   defp private_chat_row?(row),
     do: String.downcase(text(row["chat_type"])) in @private_chat_types
 
@@ -713,13 +771,15 @@ defmodule SalixIM.GroupConversationSearch do
          app_id = text(connect["app_id"]),
          true <- app_id != "",
          {opts, newest_first?} = chat_window(chat_id, thread_id, loc["t"], limit),
-         {:ok, page} <- reader.search(%{"tenant_id" => tenant_id, "app_id" => app_id}, opts) do
+         {:ok, page} <-
+           reader.search_group_chats(%{"tenant_id" => tenant_id, "apps" => %{app_id => 0}}, opts) do
       rows =
         if newest_first?,
           do: Enum.reverse(List.wrap(page.messages)),
           else: List.wrap(page.messages)
 
-      if Enum.any?(rows, &private_chat_row?/1) do
+      # No row: the window is empty or the chat is not a proven group chat.
+      if rows == [] or not Enum.all?(rows, &group_chat_row?/1) do
         {:error, :conversation_not_accessible}
       else
         messages =

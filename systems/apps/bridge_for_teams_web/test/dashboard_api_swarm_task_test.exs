@@ -14,8 +14,9 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTaskTest do
   use SystemsClock.Test,
     scope: ["Elixir.SalixStore", "Elixir.BridgeForTeamsWeb", "Elixir.BridgeForTeams"]
 
-  alias BridgeForTeams.{Agents, Memberships, Observability, Projects}
+  alias BridgeForTeams.{Accounts, Agents, Memberships, Observability, Projects}
   alias BridgeForTeams.Salix.Reconciler
+  alias BridgeForTeamsWeb.DashboardSwarmTasks
 
   # A task with a schedule, two participants and an attachment-carrying Slack
   # message. Schedule writes and review acceptance change application env, so
@@ -219,6 +220,51 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTaskTest do
     drain_all()
     on_exit(fn -> Enum.each(@task_env, &SystemsRuntime.delete_env(:bridge_for_teams_web, &1)) end)
     %{conn: conn, user: user, org: org, project: project}
+  end
+
+  defmodule PersonalOriginsAdapter do
+    def personal_dashboard_origins(org, project, refs) do
+      send(self(), {:personal_origins, org, project, refs})
+      Process.get(:personal_origins_result)
+    end
+  end
+
+  test "projects Personal Comma origins only for Swarm request refs and omits email-like names",
+       %{org: org, project: project, user: user} do
+    key = :comma_team_workspace_adapter
+    previous = SystemsRuntime.get_env(:bridge_for_teams_core, key)
+    SystemsRuntime.put_env(:bridge_for_teams_core, key, PersonalOriginsAdapter)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:bridge_for_teams_core, key, previous),
+        else: SystemsRuntime.delete_env(:bridge_for_teams_core, key)
+    end)
+
+    org_id = org.id
+    project_id = project.id
+
+    conversations = [
+      %{"conversation_id" => "task-1", "source_refs" => %{"task_request_id" => "srq_demo"}},
+      %{"conversation_id" => "task-2", "source_refs" => %{"task_request_id" => "trq_demo"}},
+      %{"conversation_id" => "task-3"}
+    ]
+
+    {:ok, user} = Accounts.update_user(user, %{name: "Lin"})
+    Process.put(:personal_origins_result, {:ok, %{"task-1" => user.id}})
+
+    assert DashboardSwarmTasks.personal_origins(org, project, conversations) ==
+             %{"task-1" => %{"member_name" => "Lin"}}
+
+    assert_received {:personal_origins, ^org_id, ^project_id, [{"srq_demo", "task-1"}]}
+
+    {:ok, _user} = Accounts.update_user(user, %{name: "lin@example.com"})
+
+    assert DashboardSwarmTasks.personal_origins(org, project, conversations) ==
+             %{"task-1" => %{"member_name" => nil}}
+
+    Process.put(:personal_origins_result, {:error, :comma_subsystem_unavailable})
+    assert DashboardSwarmTasks.personal_origins(org, project, conversations) == %{}
   end
 
   describe "thread" do

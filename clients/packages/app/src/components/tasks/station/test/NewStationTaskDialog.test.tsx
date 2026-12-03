@@ -1391,13 +1391,17 @@ it("switches to a New request where the person may send them, and sends the word
 });
 
 /** The window in a router, on a core whose person may send requests to `targets`. */
-const inRouter = (targets: unknown[], dialog: ReactNode) => {
+const inRouter = (
+  targets: unknown[],
+  dialog: ReactNode,
+  swarmTargets: unknown[] = []
+) => {
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "stations"
         ? { workspace: "w1", loading: false, stations: [] }
         : topic.topic === "taskRequests"
-          ? { workspace: "w1", targets }
+          ? { workspace: "w1", targets, swarmTargets }
           : undefined,
   });
   return render(
@@ -1450,6 +1454,59 @@ it("keeps the recipient it was opened for when they can take no more today, and 
   );
   expect(screen.getByRole("button", { name: "Send request" })).toBeDisabled();
 });
+
+const companyTargets = [
+  {
+    org_id: "acme",
+    org_name: "Acme Labs",
+    swarms: [{ swarm_id: "acme-support", name: "Support Desk" }],
+  },
+  {
+    org_id: "sample",
+    org_name: "Sample Studio",
+    swarms: [{ swarm_id: "sample-support", name: "Support Desk" }],
+  },
+];
+
+it.each([
+  { targets: [], name: "empty" },
+  { targets: [requestTarget("trg_ann", "Ann", "Ann's", 20)], name: "full" },
+])(
+  "requires an explicit company Swarm when personal recipients are $name",
+  async ({ targets }) => {
+    inRouter(
+      targets,
+      <NewStationTaskDialog onClose={() => {}} workspace="w1" />,
+      companyTargets
+    );
+    await flush();
+
+    await user().click(screen.getByRole("button", { name: "What to make" }));
+    await user().click(screen.getByRole("menuitemradio", { name: "New request" }));
+    await user().type(
+      screen.getByRole("textbox", { name: "What should it do?" }),
+      "Review the sample tickets"
+    );
+
+    expect(screen.getByRole("button", { name: "Send request" })).toBeDisabled();
+
+    const recipient = screen.getByRole("button", { name: /Send to/ });
+    await user().click(recipient);
+    const acme = screen.getByRole("group", {
+      name: "Company Swarm / Acme Labs / Organization pays",
+    });
+    const sample = screen.getByRole("group", {
+      name: "Company Swarm / Sample Studio / Organization pays",
+    });
+    expect(within(acme).getByRole("option", { name: "Support Desk" })).toBeVisible();
+    await user().click(within(sample).getByRole("option", { name: "Support Desk" }));
+    expect(recipient).toHaveTextContent("Support Desk");
+    expect(screen.getByTestId("swarm-request-destination")).toHaveTextContent(
+      "Company Swarm / Sample Studio / Organization pays"
+    );
+    expect(screen.getByRole("button", { name: "Send request" })).toBeEnabled();
+  }
+);
 
 it("lists Monoid workspaces in the machine picker, runs on workspace default or a reported runtime model, and shows its toast", async () => {
   const path = `/uploads/${"f".repeat(22)}-spec.pdf`;
@@ -2083,4 +2140,297 @@ it("offers a Team Workspace's Tasks only the cloud: none of the person's machine
   await flush();
   expect(screen.getByRole("menuitemradio", { name: "Comma cloud" })).toBeVisible();
   expect(screen.queryByRole("menuitemradio", { name: /Studio/ })).toBeNull();
+});
+
+it("collapses multi-version cloud model families into submenus while keeping single-version models flat", async () => {
+  const sent: [string, unknown][] = [];
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? {
+              workspace: "w1",
+              catalog: { sources: {}, models: [] },
+              presets: [],
+              profiles: [],
+              moreProfiles: false,
+              models: [],
+              cloudTaskModels: [
+                {
+                  id: "claude-opus-5-5",
+                  name: "Opus 5.5",
+                  vendor: "anthropic",
+                  family: "Opus",
+                },
+                {
+                  id: "claude-fable-5-1",
+                  name: "Fable 5.1",
+                  vendor: "anthropic",
+                  family: "Fable",
+                },
+                {
+                  id: "claude-fable-5-2",
+                  name: "Fable 5.2",
+                  vendor: "anthropic",
+                  family: "Fable",
+                },
+                {
+                  id: "claude-opus-4-5",
+                  name: "Opus 4.5",
+                  vendor: "anthropic",
+                  family: "Opus",
+                },
+                {
+                  id: "claude-opus-5",
+                  name: "Opus 5",
+                  vendor: "anthropic",
+                  family: "Opus",
+                },
+                {
+                  id: "gpt-6-astra",
+                  name: "GPT-6 Astra",
+                  vendor: "openai",
+                  family: "GPT Astra",
+                },
+              ],
+              sandboxTaskRuns: [],
+              agents: {
+                workspace_id: "w1",
+                agents: { router: {} },
+                task_model: {
+                  selection: {
+                    kind: "catalog",
+                    model: "claude-opus-5-5",
+                    reasoning_effort: null,
+                    allow_paid: true,
+                    profile_id: null,
+                  },
+                },
+                task_place: { place: { kind: "salix" } },
+              },
+              error: false,
+            }
+          : undefined,
+    calls: (name, params) => {
+      sent.push([name, params]);
+      if (name === "chat.startTask") return { conversationId: "c_fam", groupId: "g1" };
+      return null;
+    },
+  });
+  const router = createRouter({
+    routeTree: createRootRoute({
+      component: () =>
+        core.wrap(<NewStationTaskDialog onClose={() => {}} workspace="w1" />),
+    }),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(<RouterProvider router={router} />);
+  await flush();
+
+  const modelButton = screen.getByRole("button", { name: "Model" });
+  expect(modelButton).toHaveTextContent("Opus 5.5");
+
+  await user().click(modelButton);
+  const rootMenu = screen.getByRole("menu", { name: "Model" });
+  // Multi-version families collapse into one trigger row; single-version stays flat.
+  expect(within(rootMenu).getByRole("menuitem", { name: "Opus" })).toBeVisible();
+  expect(within(rootMenu).getByRole("menuitem", { name: "Fable" })).toBeVisible();
+  expect(
+    within(rootMenu).getByRole("menuitemradio", { name: "GPT-6 Astra" })
+  ).toBeVisible();
+  expect(
+    within(rootMenu).queryByRole("menuitemradio", { name: "Opus 4.5" })
+  ).toBeNull();
+
+  // Open the Fable submenu: newest version (Fable 5.2) comes first.
+  await user().hover(within(rootMenu).getByRole("menuitem", { name: "Fable" }));
+  await advance(250);
+  const fableMenu = screen.getByRole("menu", { name: "Fable" });
+  const fableOptions = within(fableMenu)
+    .getAllByRole("menuitemradio")
+    .map((el) => el.textContent);
+  expect(fableOptions).toEqual(["Fable 5.2", "Fable 5.1"]);
+
+  // Choosing a model in the submenu updates the chip and submits that model.
+  await user().click(
+    within(fableMenu).getByRole("menuitemradio", { name: "Fable 5.1" })
+  );
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent("Fable 5.1");
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "draft release notes"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(sent.find(([name]) => name === "chat.startTask")?.[1]).toMatchObject({
+    model: { id: "claude-fable-5-1", name: "Fable 5.1" },
+  });
+});
+
+it("collapses multi-version sandbox subscription model families into submenus", async () => {
+  const sent: [string, unknown][] = [];
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? {
+              workspace: "w1",
+              catalog: { sources: {}, models: [] },
+              presets: [],
+              profiles: [],
+              moreProfiles: false,
+              models: [],
+              cloudTaskModels: [{ id: null }],
+              sandboxTaskRuns: [
+                { runtime: "codex" },
+                {
+                  runtime: "codex",
+                  model: "gpt-5.6-sol",
+                  modelName: "GPT-5.6 Sol",
+                  modelFamily: "GPT Sol",
+                },
+                {
+                  runtime: "codex",
+                  model: "gpt-6-sol",
+                  modelName: "GPT-6 Sol",
+                  modelFamily: "GPT Sol",
+                },
+                { runtime: "claude", accountId: "a1", accountName: "Work" },
+                {
+                  runtime: "claude",
+                  accountId: "a1",
+                  accountName: "Work",
+                  model: "claude-opus-4-8",
+                  modelName: "Opus 4.8",
+                  modelFamily: "Opus",
+                },
+                {
+                  runtime: "claude",
+                  accountId: "a1",
+                  accountName: "Work",
+                  model: "claude-opus-5-5",
+                  modelName: "Opus 5.5",
+                  modelFamily: "Opus",
+                },
+              ],
+              agents: {
+                workspace_id: "w1",
+                agents: { router: {} },
+                task_model: { selection: { kind: "builtin" } },
+                task_place: { place: { kind: "salix" }, sandboxes: true },
+              },
+              error: false,
+            }
+          : undefined,
+    calls: (name, params) => {
+      sent.push([name, params]);
+      if (name === "coding.start") return { taskId: "t_sb", groupId: "g1" };
+      return null;
+    },
+  });
+  const router = createRouter({
+    routeTree: createRootRoute({
+      component: () =>
+        core.wrap(<NewStationTaskDialog onClose={() => {}} workspace="w1" />),
+    }),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(<RouterProvider router={router} />);
+  await flush();
+
+  // Switch machine to Sandbox.
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Sandbox" }));
+
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  const rootMenu = screen.getByRole("menu", { name: "Model" });
+  expect(
+    within(rootMenu).getByRole("menuitemradio", { name: "Claude Code" })
+  ).toBeVisible();
+  expect(within(rootMenu).getByRole("menuitem", { name: "Opus" })).toBeVisible();
+
+  await user().hover(within(rootMenu).getByRole("menuitem", { name: "Opus" }));
+  await advance(250);
+  const opusMenu = screen.getByRole("menu", { name: "Opus" });
+  const opusOptions = within(opusMenu)
+    .getAllByRole("menuitemradio")
+    .map((el) => el.textContent);
+  expect(opusOptions).toEqual(["Opus 5.5", "Opus 4.8"]);
+
+  await user().click(within(opusMenu).getByRole("menuitemradio", { name: "Opus 5.5" }));
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent("Opus 5.5");
+
+  // The chosen family's row names the version without the family's words, wherever they stand in the model's name.
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  const reopened = screen.getByRole("menu", { name: "Model" });
+  expect(
+    within(within(reopened).getByRole("menuitem", { name: "Opus" })).getByText("5.5")
+  ).toBeVisible();
+  await user().hover(within(reopened).getByRole("menuitem", { name: "GPT Sol" }));
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "GPT Sol" })).getByRole("menuitemradio", {
+      name: "GPT-6 Sol",
+    })
+  );
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  expect(
+    within(
+      within(screen.getByRole("menu", { name: "Model" })).getByRole("menuitem", {
+        name: "GPT Sol",
+      })
+    ).getByText("6")
+  ).toBeVisible();
+});
+
+it("explains each place in a tooltip beside its row while the pointer is over it", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? {
+              ...workspaceModels,
+              agents: {
+                workspace_id: "w1",
+                agents: {},
+                task_model: { selection: { kind: "builtin" } },
+                task_place: { place: { kind: "salix" }, sandboxes: true },
+              },
+            }
+          : undefined,
+  });
+  renderDialog(core);
+  await flush();
+
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  for (const [name, hint] of [
+    [
+      "Comma cloud",
+      "Runs in Comma's cloud. It never touches your computer, so it can't use your sign-ins.",
+    ],
+    ["Code", "For coding. It clones the repo, makes the changes, and opens a PR."],
+    [
+      "Sandbox",
+      "For things you're not sure about. A throwaway, isolated machine: if it breaks, nothing of yours does.",
+    ],
+  ] as const) {
+    const row = screen.getByRole("menuitemradio", { name });
+    await user().hover(row);
+    // The open menu is modal, so assistive tech is kept out of the tooltip around it.
+    // Only the sentence: no title line repeating the row's name.
+    expect((await screen.findByRole("tooltip", { hidden: true })).textContent).toBe(
+      hint
+    );
+    // The hint lives outside the row, so the row keeps its own name.
+    expect(row).not.toHaveTextContent(hint);
+  }
+  // Moving off the menu takes the tooltip away.
+  await user().hover(
+    screen.getByRole("textbox", { name: "What should it do?", hidden: true })
+  );
+  expect(screen.queryByRole("tooltip", { hidden: true })).toBeNull();
 });

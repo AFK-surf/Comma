@@ -1257,6 +1257,124 @@ defmodule Comma.TeamWorkspacesTest do
     refute_received :unexpected_revoke_api_key_called
   end
 
+  test "TeamWorkspaceSuspension revokes the Drive key when the Salix teardown fails, and retries on that error" do
+    user = create_user!("drive_indep")
+
+    {:ok, ws} =
+      TeamWorkspaces.provision_for_member(%{
+        org_id: unique("org_drive_indep"),
+        org_name: "Drive Corp",
+        org_salix_tenant_id: Ids.new_tenant_id(),
+        bft_user_id: unique("bft_drive_indep"),
+        comma_user_id: user["id"],
+        binding_id: "bnd_drive_indep",
+        binding_version: 1
+      })
+
+    from(w in Workspace, where: w.id == ^ws["id"])
+    |> Repo.update_all(set: [status: "suspended", binding_version: 1])
+
+    defmodule FailingTeardownSalixClient do
+      def suspend_workspace_scope(_payload), do: {:error, {:sandbox_unavailable, :timeout}}
+      def drive_binding(_payload), do: {:ok, %{"source" => "comma", "api_key_id" => "key_drive"}}
+    end
+
+    defmodule RecordingRevokeSync do
+      def revoke_api_key(ws_id, key_id) do
+        send(SystemsRuntime.get_env(:comma_core, :test_drive_pid), {:revoked, ws_id, key_id})
+        :ok
+      end
+    end
+
+    for {key, value} <- [
+          salix_client: FailingTeardownSalixClient,
+          synchronicity_client: RecordingRevokeSync,
+          synchronicity: %{},
+          test_drive_pid: self()
+        ] do
+      previous = SystemsRuntime.get_env(:comma_core, key)
+      SystemsRuntime.put_env(:comma_core, key, value)
+
+      on_exit(fn ->
+        if previous,
+          do: SystemsRuntime.put_env(:comma_core, key, previous),
+          else: SystemsRuntime.delete_env(:comma_core, key)
+      end)
+    end
+
+    assert {:error, {:sandbox_unavailable, :timeout}} =
+             Comma.Workers.TeamWorkspaceSuspension.perform(%Oban.Job{
+               args: %{
+                 "workspace_id" => ws["id"],
+                 "user_id" => user["id"],
+                 "binding_id" => "bnd_drive_indep",
+                 "binding_version" => 1
+               }
+             })
+
+    ws_id = ws["id"]
+    assert_received {:revoked, ^ws_id, "key_drive"}
+  end
+
+  test "TeamWorkspaceResumption resumes an active workspace at its current binding version, and a suspended one not" do
+    user = create_user!("resume_scope")
+
+    {:ok, ws} =
+      TeamWorkspaces.provision_for_member(%{
+        org_id: unique("org_resume"),
+        org_name: "Resume Corp",
+        org_salix_tenant_id: Ids.new_tenant_id(),
+        bft_user_id: unique("bft_resume"),
+        comma_user_id: user["id"],
+        binding_id: "bnd_resume",
+        binding_version: 2
+      })
+
+    defmodule RecordingResumeSalixClient do
+      def resume_workspace_scope(payload) do
+        send(
+          SystemsRuntime.get_env(:comma_core, :test_resume_pid),
+          {:resumed, payload["id"], payload["binding_version"]}
+        )
+
+        :ok
+      end
+    end
+
+    for {key, value} <- [salix_client: RecordingResumeSalixClient, test_resume_pid: self()] do
+      previous = SystemsRuntime.get_env(:comma_core, key)
+      SystemsRuntime.put_env(:comma_core, key, value)
+
+      on_exit(fn ->
+        if previous,
+          do: SystemsRuntime.put_env(:comma_core, key, previous),
+          else: SystemsRuntime.delete_env(:comma_core, key)
+      end)
+    end
+
+    job = fn version ->
+      Comma.Workers.TeamWorkspaceResumption.perform(%Oban.Job{
+        args: %{"workspace_id" => ws["id"], "binding_version" => version}
+      })
+    end
+
+    ws_id = ws["id"]
+
+    # Suspended again since: nothing is resumed.
+    from(w in Workspace, where: w.id == ^ws_id)
+    |> Repo.update_all(set: [status: "suspended", binding_version: 2])
+
+    assert :ok = job.(2)
+    refute_received {:resumed, _, _}
+
+    # Rebound at a newer version before the job ran: it resumes at that one.
+    from(w in Workspace, where: w.id == ^ws_id)
+    |> Repo.update_all(set: [status: "active", binding_version: 3])
+
+    assert :ok = job.(2)
+    assert_received {:resumed, ^ws_id, 3}
+  end
+
   test "station revocation returns persisted GREATEST watermark, late suspension revokes pre-suspension credentials while same-second reactivation credential stays valid" do
     prior_stations = SystemsRuntime.get_env(:salix_store, :stations)
     SalixStore.Repo.delete_all(SalixStore.Stations.SigningKeys.Key)

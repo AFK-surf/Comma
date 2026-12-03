@@ -69,6 +69,8 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
     private val carousel = PlatformCarousel(activity, store) { platform -> openPlatform(platform) }
     private val header = SectionHeader()
     private val routineActions = RoutineActions(activity, usePrompt = shell::insertIntoRouter, openTask = store::openTask)
+    /** The cloud meeting bot's current meeting, shown under the greeting while there is one. */
+    private val meetings = HomeMeetings(activity, store) { render() }
 
     /** What the list shows: the switcher and the filter sheet edit the same filter. Home opens on Needs review. */
     private val savedFilter = HomeFilterState(activity.savedStateRegistry)
@@ -138,6 +140,7 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
                     }
                 }
                 launch { SettingsGraph.account(activity).state.collect { greeting.render() } }
+                launch { meetings.follow() }
                 launch {
                     store.auth.state.collect { state ->
                         // Transient session validation must not discard restored workspace state.
@@ -232,6 +235,18 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
         header.render()
         val out = mutableListOf(
             Row("greeting", TYPE_GREETING, null, create = { greeting.detach() }),
+        )
+        meetings.active?.let { meeting ->
+            val leaving = meetings.leaving(meeting)
+            out += Row("meeting:${meeting.meetingId}", TYPE_MEETING, meeting to leaving, create = ::meetingBar) { view ->
+                val bar = view as MeetingBotBar
+                bar.show(meeting, leaving)
+                val open = meeting.conversationId?.let { id -> View.OnClickListener { store.openTask(id) } }
+                bar.setOnClickListener(open)
+                bar.leave.setOnClickListener { meetings.leave(meeting) }
+            }
+        }
+        out += listOf(
             Row("carousel", TYPE_CAROUSEL, null, create = { carousel.apply { (parent as? ViewGroup)?.removeView(this) } }),
             Row("header", TYPE_HEADER, null, create = { header.apply { (parent as? ViewGroup)?.removeView(this) } }),
         )
@@ -296,6 +311,12 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
         else view.addView(CapsuleButton(activity, activity.getString(R.string.home_load_more)).apply {
             setOnClickListener { activity.lifecycleScope.launch { store.tasks.loadMore() } }
         }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+    }
+
+    private fun meetingBar(parent: ViewGroup): View = MeetingBotBar(parent.context).apply {
+        layoutParams = RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = activity.dp(16); marginEnd = activity.dp(16); topMargin = activity.dp(8); bottomMargin = activity.dp(10)
+        }
     }
 
     private fun taskRow(parent: ViewGroup): View = SwipeRow(parent.context, TaskRowView(parent.context)).apply {
@@ -477,6 +498,7 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
         const val TYPE_TASK = 4
         const val TYPE_EMPTY = 5
         const val TYPE_FOOTER = 6
+        const val TYPE_MEETING = 7
 
     }
 }

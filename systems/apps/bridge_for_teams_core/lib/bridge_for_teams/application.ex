@@ -24,6 +24,8 @@ defmodule BridgeForTeams.Application do
       owner.
     * `BridgeForTeams.OwnerNotifications.Worker` — emails swarm owners the
       problems Salix reports through `SalixAgent.Ports.OwnerAlerts`.
+    * `BridgeForTeams.DreamingDistillation.Worker` — starts the due offline
+      Dreaming windows of the `"cxo"` Swarms.
 
     * `BridgeForTeams.CftAnalytics.Queue` — when a product analytics project is
       configured, the bounded queue that exports Comma for Teams signup funnel
@@ -97,6 +99,15 @@ defmodule BridgeForTeams.Application do
         )
         |> Keyword.get(:enabled, true),
         BridgeForTeams.DailyBrief.DeliveryWorker
+      )
+      |> maybe_add(
+        SystemsRuntime.get_env(
+          :bridge_for_teams_core,
+          BridgeForTeams.DreamingDistillation.Worker,
+          []
+        )
+        |> Keyword.get(:enabled, true),
+        BridgeForTeams.DreamingDistillation.Worker
       )
       |> maybe_add(
         SystemsRuntime.get_env(

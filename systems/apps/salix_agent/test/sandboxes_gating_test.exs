@@ -17,8 +17,8 @@ defmodule SalixAgent.SandboxesGatingTest do
 
   @task_create "im_api.internal.task.create"
 
-  # The Worker prompt's paragraph that sends machine work to a sandbox Task.
-  @worker_sandbox_machine_work "When machine work needs its own sandbox"
+  # The Worker prompt's machine-work recipe names the callable tool and sandbox input.
+  @worker_sandbox_machine_work ~r/im_api\.internal\.task\.create:\s*runs_on \{"kind":"sandbox"\}/
 
   # A Worker's dynamic entry for the Task creation, as the IM router discloses it.
   @task_create_entry %{

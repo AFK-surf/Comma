@@ -25,7 +25,11 @@ defmodule Comma.SharedPublicSchemaMigrationsTest do
 
     assert :ok = Ecto.Adapters.Postgres.storage_up(repo_config)
 
+    SystemsRuntime.put_env(:comma_core, SharedTopologyRepo, repo_config)
+
     on_exit(fn ->
+      SystemsRuntime.delete_env(:comma_core, SharedTopologyRepo)
+
       case Ecto.Adapters.Postgres.storage_down(repo_config) do
         :ok -> :ok
         {:error, :already_down} -> :ok
@@ -354,6 +358,7 @@ defmodule Comma.SharedPublicSchemaMigrationsTest do
       |> Keyword.put(:pool_size, 2)
 
     assert :ok = Ecto.Adapters.Postgres.storage_up(repo_config)
+    SystemsRuntime.put_env(:comma_core, SharedTopologyRepo, repo_config)
 
     try do
       {:ok, repo_pid} = SharedTopologyRepo.start_link(repo_config)
@@ -365,6 +370,7 @@ defmodule Comma.SharedPublicSchemaMigrationsTest do
         Supervisor.stop(repo_pid, :normal)
       end
     after
+      SystemsRuntime.delete_env(:comma_core, SharedTopologyRepo)
       assert :ok = Ecto.Adapters.Postgres.storage_down(repo_config)
     end
   end

@@ -140,7 +140,12 @@ defmodule BridgeForTeams.ProjectOAuthConnections do
           |> then(&if(fields == [], do: &1, else: Map.put(&1, "fields", fields)))
 
         org.salix_tenant_id
-        |> client().start_oauth_authorization(project.salix_group_id, provider, params)
+        |> client().start_oauth_authorization(
+          project.salix_group_id,
+          provider,
+          params,
+          authorized_by(opts)
+        )
         |> case do
           {:ok, _payload} = ok ->
             Logger.info("project_oauth_connection_start_succeeded",
@@ -602,4 +607,14 @@ defmodule BridgeForTeams.ProjectOAuthConnections do
   defp trim(value) when is_binary(value), do: String.trim(value)
   defp trim(nil), do: ""
   defp trim(value), do: value |> to_string() |> String.trim()
+
+  # Who connects the account, kept on its Salix connection: under strict Swarm
+  # governance only a current lead's connection is used
+  # (`SalixAgent.SwarmGovernance`).
+  defp authorized_by(opts) do
+    case Keyword.get(opts, :actor_user_id) do
+      user_id when is_binary(user_id) and user_id != "" -> [authorized_by: "bft_user|" <> user_id]
+      _nobody -> []
+    end
+  end
 end

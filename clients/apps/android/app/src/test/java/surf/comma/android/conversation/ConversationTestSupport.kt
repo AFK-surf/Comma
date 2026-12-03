@@ -103,6 +103,23 @@ internal fun viewMessage(server: JSONObject): JSONObject {
         .apply {
             agent?.let { put("actorId", it) }
             if (server.has("client_request_id")) put("clientRequestId", server.get("client_request_id"))
+            if (server.has("reply_to_message_id")) put("replyToMessageId", server.get("reply_to_message_id"))
+            if (server.has("thread_root_message_id")) put("threadRootMessageId", server.get("thread_root_message_id"))
+            server.optJSONObject("reply_preview")?.let { preview ->
+                val targetId = server.optString("thread_root_message_id").takeIf { it.isNotEmpty() }
+                    ?: server.optString("reply_to_message_id").takeIf { it.isNotEmpty() }
+                val previewId = preview.optString("message_id").takeIf { it.isNotEmpty() }
+                if (targetId != null && previewId == targetId) {
+                    put("replyPreview", JSONObject().apply {
+                        put("messageId", previewId)
+                        put("role", preview.optString("role", "user"))
+                        if (preview.has("actor_type") && !preview.isNull("actor_type")) put("actorType", preview.get("actor_type"))
+                        if (preview.has("actor_id") && !preview.isNull("actor_id")) put("actorId", preview.get("actor_id"))
+                        if (preview.has("text") && !preview.isNull("text")) put("text", preview.get("text"))
+                        if (preview.has("attachment_name") && !preview.isNull("attachment_name")) put("attachmentName", preview.get("attachment_name"))
+                    })
+                }
+            }
             if (server.has("created_at")) put("createdAt", server.get("created_at"))
             val type = server.optJSONObject("metadata")?.optString("message_type")?.takeIf { it.isNotEmpty() }
             type?.let { put("messageType", it) }

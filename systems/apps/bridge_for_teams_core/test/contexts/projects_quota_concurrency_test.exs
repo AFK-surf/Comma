@@ -110,7 +110,7 @@ defmodule BridgeForTeams.ProjectsQuotaConcurrencyTest do
     Repo.delete_all(from(l in AuditLog, where: l.org_id == ^org.id))
 
     Repo.delete_all(
-      from(r in ReconcileOutbox, where: r.aggregate_id in ^(project_ids ++ agent_ids))
+      from(r in ReconcileOutbox, where: r.aggregate_id in ^[org.id | project_ids ++ agent_ids])
     )
 
     Repo.delete_all(from(m in ProjectMembership, where: m.project_id in ^project_ids))

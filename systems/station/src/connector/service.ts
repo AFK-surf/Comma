@@ -6,7 +6,7 @@ import { type FSWatcher, existsSync, mkdirSync, mkdtempSync, readFileSync, readd
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { Duration, Effect, Exit, Layer, Queue, Scope } from "effect";
+import { Cause, Duration, Effect, Exit, Fiber, Layer, Queue, Scope } from "effect";
 import { log } from "../ops/log.ts";
 import { Agents } from "../sessions/agents.ts";
 import { SalixRelay } from "../mesh/salix-relay.ts";
@@ -21,7 +21,7 @@ import { readState, writeState } from "../cloud/state.ts";
 import { version } from "../ops/version.ts";
 import { type ConnectorConfig, applyConfigFile, normalizeConfig, parseArgs, validateConfig } from "./config.ts";
 import { makeComputerUseDaemons } from "./computer-use.ts";
-import { type StationProfiles, makeConnector } from "./connector.ts";
+import { type StationProfiles, makeConnector, terminalConnectionError } from "./connector.ts";
 import { type ArchiveState, archiveName } from "./durable-archive.ts";
 import type { StationTaskIndex } from "./task-index.ts";
 import { runtimeDir } from "../ops/files.ts";
@@ -116,7 +116,35 @@ export function stationTaskIndex(store: StationStore): (host: string) => Station
   });
 }
 
-export const ConnectorLive = (argv: string[], workloadCredential: string) =>
+/**
+ * Supervises one Salix connector fiber in the caller's scope: logs when it ends unexpectedly and, when `onEnded` is
+ * given (the station's own connection), notifies the station on internal fatal errors (`ConnectionWorkersStuck`,
+ * `ConnectorFatal`) so the process can exit and be restarted by its supervisor. Scope interruption (normal stop,
+ * handover, or a desktop instance being removed) does not report an error, and ordinary disconnects when reconnect is
+ * disabled end only this connector.
+ */
+export function runConnectorInScope(
+  runRemote: Effect.Effect<void, Error>,
+  server: string,
+  onEnded?: (error: Error) => void,
+): Effect.Effect<Fiber.Fiber<void, never>, never, Scope.Scope> {
+  return Effect.forkScoped(
+    runRemote.pipe(
+      Effect.exit,
+      Effect.flatMap((exit) => {
+        if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) return Effect.void;
+        const squashed = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
+        const error = squashed instanceof Error ? squashed : new Error(squashed ? String(squashed) : "the connection to Salix stopped");
+        return Effect.sync(() => {
+          log.error("connector", "the connection to Salix ended", { server, error: error.message });
+          if (terminalConnectionError(error)) onEnded?.(error);
+        });
+      }),
+    ),
+  );
+}
+
+export const ConnectorLive = (argv: string[], workloadCredential: string, onOwnConnectionEnded?: (error: Error) => void) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const { data } = yield* Paths;
@@ -139,7 +167,7 @@ export const ConnectorLive = (argv: string[], workloadCredential: string) =>
         attach: (ask) => agents.sharing.attachHost(host, ask),
       });
       /** One connector to Salix, the Station `host` here, running until `scope` closes; placed by Salix with `place`. */
-      const start = (cfg: ConnectorConfig, host: string, profiles: StationProfiles, place: boolean) =>
+      const start = (cfg: ConnectorConfig, host: string, profiles: StationProfiles, place: boolean, onEnded?: (error: Error) => void) =>
         Effect.gen(function* () {
           const tasks = {
             handle: (method: string, params: Record<string, unknown>) => agents.tasks.handle(host, { ...params, method }),
@@ -155,6 +183,7 @@ export const ConnectorLive = (argv: string[], workloadCredential: string) =>
           const connector = yield* Effect.acquireRelease(
             Effect.sync(() =>
               makeConnector(cfg, undefined, {
+                data,
                 tasks,
                 agentsIdle: () => stationIdle(store),
                 archive: stationArchiveState(cfg.root, data, () => store.listSessions().length),
@@ -174,9 +203,7 @@ export const ConnectorLive = (argv: string[], workloadCredential: string) =>
             ),
             (c) => c.close().pipe(Effect.andThen(c.shutdownComputerUseDaemon)),
           );
-          yield* Effect.forkScoped(
-            connector.runRemote.pipe(Effect.catch((error: Error) => Effect.sync(() => log.error("connector", "the connection to Salix ended", { server: cfg.server, error: error.message })))),
-          );
+          yield* runConnectorInScope(connector.runRemote, cfg.server, onEnded);
           log.info("connector", "connecting to Salix", { server: cfg.server, name: cfg.name });
           return connector;
         });
@@ -188,7 +215,7 @@ export const ConnectorLive = (argv: string[], workloadCredential: string) =>
       // (a coding sandbox's, SALIX_CONNECTOR_JOIN=1) is in its workspace while its connection runs, as a desktop
       // Workspace's instance is.
       if (cfg !== null) {
-        const connect = start(cfg, SALIX_HOST, lentBy(SALIX_HOST), true);
+        const connect = start(cfg, SALIX_HOST, lentBy(SALIX_HOST), true, onOwnConnectionEnded);
         yield* process.env.SALIX_CONNECTOR_JOIN === "1"
           ? Effect.acquireRelease(Effect.sync(() => agents.joined()), (leave) => Effect.sync(leave)).pipe(Effect.andThen(connect))
           : connect;

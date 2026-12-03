@@ -2,6 +2,7 @@ defmodule CommaWeb.LinearIntegrationTest do
   use SystemsClock.Case, async: false
 
   import Comma.WorkspaceTestSupport
+  import Ecto.Query, only: [from: 2]
   import Plug.Conn
   import Plug.Test
 
@@ -241,6 +242,23 @@ defmodule CommaWeb.LinearIntegrationTest do
     end
 
     defp test_pid, do: SystemsRuntime.fetch_env!(:comma_web, :linear_test_pid)
+  end
+
+  # CFT's live org role check (`CommaWeb.TenantConfigWrites`), answered from
+  # the test process: the router runs in it.
+  defmodule OrgRoleBridge do
+    @moduledoc false
+    def put_role(role), do: Process.put({__MODULE__, :role}, role)
+
+    def authorize_org_action(_principal, _org_ref, capability, opts) do
+      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:org_action, capability, opts})
+
+      case Process.get({__MODULE__, :role}) do
+        role when role in ["owner", "admin"] -> {:ok, %{role: role}}
+        :unavailable -> {:error, :bft_subsystem_unavailable}
+        _member -> {:error, :insufficient_role}
+      end
+    end
   end
 
   defmodule InteractionDelivery do
@@ -573,6 +591,43 @@ defmodule CommaWeb.LinearIntegrationTest do
       assert joined["installation"]["id"] == holder["installation"]["id"]
       assert joined["installation"]["installer"] == false
       assert joined["member"]["linear_user_id"] == "linear-user-xp"
+    end
+
+    test "in a Team Workspace only an org owner or admin removes the installation it holds", c do
+      previous = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
+      on_exit(fn -> restore_env(:comma_core, :cft_bridge_mod, previous) end)
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, OrgRoleBridge)
+      team = team_workspace!(c.user)
+      c = %{c | workspace: team}
+      install!(c)
+
+      # A member who installed Comma keeps their link but cannot remove Comma
+      # from the Linear organization their colleagues use.
+      OrgRoleBridge.put_role("member")
+
+      assert api_request(c.session, :delete, linear_path(team) <> "?scope=organization").status ==
+               403
+
+      assert_received {:org_action, :manage_tenant_config, %{operation: "uninstall_linear"}}
+      kept = api_request(c.session, :get, linear_path(team)) |> expect_json(200)
+      assert kept["installation"]["installer"] == true
+      assert kept["member"]["linear_user_id"] == "linear-user-yue"
+      refute_received {:linear_revoke, %{"token" => "linear-app-token"}}
+
+      # CFT out of reach refuses too, without removing anything.
+      OrgRoleBridge.put_role(:unavailable)
+
+      assert api_request(c.session, :delete, linear_path(team) <> "?scope=organization").status ==
+               503
+
+      OrgRoleBridge.put_role("admin")
+
+      assert %{"disconnected" => true} =
+               api_request(c.session, :delete, linear_path(team) <> "?scope=organization")
+               |> expect_json(200)
+
+      gone = api_request(c.session, :get, linear_path(team)) |> expect_json(200)
+      assert gone["installation"] == nil
     end
 
     test "a non-owner cannot manage the installation", c do
@@ -1550,6 +1605,27 @@ defmodule CommaWeb.LinearIntegrationTest do
 
   defp state_of(url) do
     url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query() |> Map.fetch!("state")
+  end
+
+  defp team_workspace!(user) do
+    bft_user_id = "bft_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    {:ok, workspace} =
+      Comma.TeamWorkspaces.provision_for_member(%{
+        org_id: SystemsRuntime.Proc.uuid(),
+        org_name: "Acme",
+        org_salix_tenant_id: SalixStore.Ids.new_tenant_id(),
+        bft_user_id: bft_user_id,
+        comma_user_id: user["id"],
+        binding_id: "bnd_" <> bft_user_id,
+        binding_version: 1
+      })
+
+    from(w in Comma.Data.Workspace, where: w.id == ^workspace["id"])
+    |> Comma.Repo.update_all(set: [status: "active"])
+
+    {:ok, active} = Comma.Workspaces.get(workspace["id"])
+    active
   end
 
   defp other_person!(name) do

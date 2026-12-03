@@ -180,6 +180,28 @@ describe("useUsageBillingCategory in a team workspace", () => {
   });
 });
 
+describe("useUsageBillingCategory in a team workspace with an empty pool", () => {
+  it("says the shared pool has no credits instead of leaving the section out", async () => {
+    renderBilling([], {
+      managed_by_org: true,
+      org_name: "Acme",
+      current_credits: 0,
+      team_pool: {
+        org_name: "Acme",
+        pool_total_credits: 0,
+        pool_used_credits: 0,
+        pool_remaining_credits: 0,
+        member_cap_credits: 80_000_000,
+        member_used_credits: 0,
+        member_remaining_credits: 80_000_000,
+        effective_remaining_credits: 0,
+      },
+    });
+    expect(await screen.findByText("Organization shared pool")).toBeVisible();
+    expect(screen.getByText("No credits in the shared pool")).toBeVisible();
+  });
+});
+
 describe("useUsageBillingCategory subscription credit expiry", () => {
   it("shows the expiry of a positive-balance redeem_subscription_cycle grant and ignores exhausted earlier grants", async () => {
     renderBilling([], {

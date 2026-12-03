@@ -58,6 +58,14 @@ defmodule CommaWeb.CmftDispatchWorker do
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: args}) do
+    if triage_investigation_frame?(args["frame"]) do
+      {:cancel, :triage_runs_in_cloud}
+    else
+      do_perform(args)
+    end
+  end
+
+  defp do_perform(args) do
     expected_project = args["project_id"]
 
     with {:ok, {:cmft, %{project_id: ^expected_project} = ctx}} <-
@@ -91,6 +99,12 @@ defmodule CommaWeb.CmftDispatchWorker do
   def backoff(%Oban.Job{attempt: attempt}) do
     min(5 * Integer.pow(2, max(attempt - 1, 0)), @max_backoff_seconds)
   end
+
+  defp triage_investigation_frame?(%{"metadata" => %{"trusted_origin" => origin}})
+       when is_map(origin),
+       do: is_map(origin["triage_investigation"])
+
+  defp triage_investigation_frame?(_frame), do: false
 
   defp format_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp format_reason(reason) when is_binary(reason), do: reason

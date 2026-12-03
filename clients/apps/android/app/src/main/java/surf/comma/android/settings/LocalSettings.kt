@@ -39,7 +39,13 @@ enum class Language(val tag: String?) {
     }
 }
 
-data class LocalSettingsState(val theme: Appearance, val textSize: TextSize, val language: Language, val glass: Boolean = false)
+data class LocalSettingsState(
+    val theme: Appearance,
+    val textSize: TextSize,
+    val language: Language,
+    val glass: Boolean = false,
+    val personalMeetingBot: Boolean = false,
+)
 
 /** Where the device-only preferences live and how they take effect. */
 interface LocalSettingsBackend {
@@ -48,6 +54,7 @@ interface LocalSettingsBackend {
     fun applyTextSize(value: TextSize)
     fun applyLanguage(value: Language)
     fun applyGlass(value: Boolean)
+    fun applyPersonalMeetingBot(value: Boolean) {}
 }
 
 /**
@@ -74,6 +81,14 @@ class LocalSettings(private val backend: LocalSettingsBackend) {
 
     fun setGlass(value: Boolean) = change(SettingsAction.GLASS, { it.glass == value }, { it.copy(glass = value) }) {
         backend.applyGlass(value)
+    }
+
+    fun setPersonalMeetingBot(value: Boolean) = change(
+        SettingsAction.PERSONAL_MEETING_BOT,
+        { it.personalMeetingBot == value },
+        { it.copy(personalMeetingBot = value) },
+    ) {
+        backend.applyPersonalMeetingBot(value)
     }
 
     private fun change(
@@ -104,7 +119,13 @@ class LocalSettings(private val backend: LocalSettingsBackend) {
 class AndroidLocalSettings(context: Context) : LocalSettingsBackend {
     private val app = context.applicationContext
 
-    override fun read() = LocalSettingsState(AppearanceStore.get(app), TextSizeStore.get(app), readLanguage(), GlassStore.get(app))
+    override fun read() = LocalSettingsState(
+        AppearanceStore.get(app),
+        TextSizeStore.get(app),
+        readLanguage(),
+        GlassStore.get(app),
+        PersonalMeetingBotStore.get(app),
+    )
 
     override fun applyTheme(value: Appearance) = AppearanceStore.set(app, value)
 
@@ -117,6 +138,8 @@ class AndroidLocalSettings(context: Context) : LocalSettingsBackend {
         GlassStore.set(app, value)
         OpenActivities.recreateAll()
     }
+
+    override fun applyPersonalMeetingBot(value: Boolean) = PersonalMeetingBotStore.set(app, value)
 
     override fun applyLanguage(value: Language) {
         app.getSystemService(LocaleManager::class.java).applicationLocales =
@@ -164,6 +187,20 @@ object GlassStore {
 
     fun load(context: Context) {
         LiquidGlass.enabled = get(context)
+    }
+}
+
+/** Debug feature flag for the personal cloud meeting bot, off by default. */
+object PersonalMeetingBotStore {
+    private const val PREFS = "debug"
+    private const val KEY = "personal_meeting_bot"
+
+    fun get(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY, false)
+
+    fun set(context: Context, value: Boolean) {
+        check(context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY, value).commit()) { "Personal meeting bot flag not saved" }
     }
 }
 

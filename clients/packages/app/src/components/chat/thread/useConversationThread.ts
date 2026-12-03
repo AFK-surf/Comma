@@ -39,6 +39,8 @@ export function useConversationThread({
   live = false,
   loadingEarlier = false,
   messages: currentMessages,
+  originConversationId,
+  originMessages,
   onDiscard,
   onLoadEarlier,
   onOpenAttachment,
@@ -212,6 +214,32 @@ export function useConversationThread({
     );
   }, [outgoingPresentations]);
 
+  const originFileSourceContext = useMemo(
+    () =>
+      live && originConversationId
+        ? { groupId, conversationId: originConversationId, open: onOpenAttachment }
+        : fileSourceContext,
+    [fileSourceContext, groupId, live, onOpenAttachment, originConversationId]
+  );
+  // Show the user's originating Home message(s) at the top of a Router-delegated
+  // Task once the start of the Task's transcript is in view, unless the Task's
+  // own first message is already from the user.
+  const firstMessage = messages[0];
+  const candidateOriginMessages =
+    originMessages?.filter(
+      (message) =>
+        message.role === "user" &&
+        (!firstMessage || firstMessage.messageId !== message.messageId)
+    ) ?? [];
+  const visibleOriginMessages =
+    conversationKind === "agent_task" &&
+    candidateOriginMessages.length > 0 &&
+    !hasEarlier &&
+    !turnWindow.olderAbove &&
+    (!firstMessage || firstMessage.role !== "user")
+      ? candidateOriginMessages
+      : undefined;
+
   return {
     afterMessages,
     anchoredTails,
@@ -223,10 +251,16 @@ export function useConversationThread({
     freezeContentInlineSizeOnWindowResize,
     historyBoundaryMessageId: history.historyBoundaryMessageId,
     initialReplyDraftId,
-    isEmpty: messages.length === 0 && !assistantDraft,
+    isEmpty: messages.length === 0 && !assistantDraft && !visibleOriginMessages,
     layout,
     locale,
     newTimestampId,
+    origin: visibleOriginMessages
+      ? {
+          fileSourceContext: originFileSourceContext,
+          messages: visibleOriginMessages,
+        }
+      : undefined,
     replies,
     replyThread: {
       assistantDraft,

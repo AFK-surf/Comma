@@ -242,6 +242,10 @@ defmodule BridgeForTeams.DashboardProjection do
     end
   end
 
+  # A `"privacy"` Project's conversations and meetings are read by nobody:
+  # its snapshot keeps usage only.
+  defp fetch_conversations(%Project{kind: "privacy"}), do: []
+
   defp fetch_conversations(%Project{} = project) do
     case call_with_retry(fn ->
            Conversations.list_project_conversations(project, limit: @conversation_limit)
@@ -252,6 +256,8 @@ defmodule BridgeForTeams.DashboardProjection do
       other -> raise RefreshFailed, source: :conversations, reason: {:invalid_result, other}
     end
   end
+
+  defp fetch_meetings(%Project{kind: "privacy"}), do: []
 
   defp fetch_meetings(%Project{} = project) do
     client = Client.impl()

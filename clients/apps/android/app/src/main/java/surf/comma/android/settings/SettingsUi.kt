@@ -200,14 +200,19 @@ internal class SettingsSection(context: Context, title: CharSequence?) : LinearL
 
     fun add(row: View): SettingsSection = apply { card.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)) }
 
-    /** The footnote under the group. */
-    fun footer(text: CharSequence?): SettingsSection = apply {
+    /** The footnote under the group; [color] for one that reports a problem. */
+    fun footer(text: CharSequence?, @ColorRes color: Int = R.color.token_text_tertiary): SettingsSection = apply {
         footer.text = text
+        footer.setTextColor(context.color(color))
         footer.isVisible = !text.isNullOrEmpty()
     }
 }
 
-/** Icon, title (and optional detail line), then the current value or a chevron. */
+/**
+ * Icon, title (and optional detail lines), then the current value, a control and a chevron. The value, the control
+ * and the chevron are one trailing group, centred on the row as the iOS app's rows centre theirs: a value never
+ * sits on the title's line while its chevron sits lower, and a switch row and a value row read alike.
+ */
 internal class SettingsRow(context: Context, @DrawableRes icon: Int?, title: CharSequence, @ColorRes tint: Int = R.color.token_fg_primary) :
     LinearLayout(context) {
     val icon = ImageView(context).apply {
@@ -244,22 +249,14 @@ internal class SettingsRow(context: Context, @DrawableRes icon: Int?, title: Cha
         minimumHeight = context.dp(50)
         setPadding(context.dp(14), context.dp(10), context.dp(10), context.dp(10))
         addView(this.icon, LayoutParams(context.dp(20), context.dp(20)).apply { marginEnd = context.dp(8) })
-        // The value sits on the title's line, so the description below can use the row's full
-        // width rather than wrapping beside the value.
-        val titleLine = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(this@SettingsRow.title, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            addView(value, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginStart = context.dp(12)
-            })
-        }
         val texts = LinearLayout(context).apply {
             orientation = VERTICAL
-            addView(titleLine, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            addView(detail, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(2) })
+            addView(this@SettingsRow.title, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(detail, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(2) })
         }
         addView(texts, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        // The value is measured before the texts take what is left, so its cap is what keeps the title readable.
+        addView(value, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = context.dp(12) })
         fitValue()
         addView(trailing, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(chevron, LayoutParams(context.dp(20), context.dp(20)).apply { marginStart = context.dp(4) })
@@ -293,6 +290,8 @@ internal class SettingsRow(context: Context, @DrawableRes icon: Int?, title: Cha
     fun trailing(view: View?) = apply {
         trailing.removeAllViews()
         if (view != null) trailing.addView(view)
+        // A control keeps clear of the texts, as the iOS app's rows space theirs.
+        (trailing.layoutParams as LayoutParams).marginStart = if (view != null) context.dp(8) else 0
     }
 
     fun onClick(action: ((SettingsRow) -> Unit)?) = apply {

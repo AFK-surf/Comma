@@ -19,19 +19,21 @@ defmodule BridgeForTeams.Subscriptions do
 
   @doc """
   One page of the workloads bound to an account. Only owners and admins get
-  here, and they administer every Agent Swarm of the organization, so a binding
-  is visible when its project belongs to the organization; the rest are
-  counted in `hidden_count`. The projects of a page load in one query.
+  here, and they administer every `"standard"` Agent Swarm of the organization
+  (an owner also the `"cxo"` and `"privacy"` ones), so a binding is visible
+  when its project belongs to the organization and is of a kind the role sees;
+  the rest are counted in `hidden_count`. The projects of a page load in one query.
   """
-  def list_bindings({org_id, _user_id} = scope, account_id, cursor \\ 0) do
+  def list_bindings({org_id, user_id} = scope, account_id, cursor \\ 0) do
     with {:ok, org} <- authorize(scope),
+         {:ok, role} <- Memberships.org_role(org_id, user_id),
          {:ok, page} <-
            Client.impl().subscription_operation(
              org.salix_tenant_id,
              :list_bindings,
              [account_id, cursor]
            ) do
-      projects = org_projects(org_id, page["bindings"])
+      projects = org_projects(org_id, page["bindings"], Memberships.visible_kinds(role))
 
       {visible, hidden} =
         Enum.split_with(page["bindings"], &Map.has_key?(projects, &1["project_id"]))
@@ -93,14 +95,14 @@ defmodule BridgeForTeams.Subscriptions do
     end
   end
 
-  defp org_projects(org_id, bindings) do
+  defp org_projects(org_id, bindings, kinds) do
     ids =
       for %{"project_id" => id} <- bindings,
           match?({:ok, _}, Ecto.UUID.cast(id)),
           uniq: true,
           do: id
 
-    from(p in Project, where: p.org_id == ^org_id and p.id in ^ids)
+    from(p in Project, where: p.org_id == ^org_id and p.id in ^ids and p.kind in ^kinds)
     |> Repo.all()
     |> Map.new(&{&1.id, &1})
   end

@@ -171,14 +171,27 @@ defmodule BridgeForTeams.Cmft do
   3. Sandbox has >= 1 assigned enabled CMFT subscription Profile in `SubscriptionStore`
 
   Ordered deterministically by `sandbox.created_at` ASC, `sandbox.id` ASC.
+
+  Options: `online_station_ids` (a list, or `:any` to skip check 2) and
+  `require_quota: true`, which counts only Profiles not rate limited now
+  (`SalixAgent.CmftProfiles.usable_account_counts_by_sandbox/2`) and answers
+  `{:error, reason}` when the Profile store cannot be read.
   """
   def eligible_station_ids(project_id, opts \\ []) when is_binary(project_id) do
     case fetch_active_project_with_org(project_id) do
       {:ok, project, _org} ->
-        online_set =
+        online? =
           case Keyword.fetch(opts, :online_station_ids) do
-            {:ok, ids} -> MapSet.new(ids)
-            :error -> online_station_ids_for_group(project.salix_group_id)
+            {:ok, :any} ->
+              fn _station_id -> true end
+
+            {:ok, ids} ->
+              set = MapSet.new(ids)
+              &MapSet.member?(set, &1)
+
+            :error ->
+              set = online_station_ids_for_group(project.salix_group_id)
+              &MapSet.member?(set, &1)
           end
 
         sandboxes =
@@ -190,14 +203,28 @@ defmodule BridgeForTeams.Cmft do
             )
           )
 
-        enabled_counts =
-          Subscriptions.enabled_account_counts_by_sandbox(Enum.map(sandboxes, & &1.id))
+        sandbox_ids = Enum.map(sandboxes, & &1.id)
 
-        sandboxes
-        |> Enum.filter(fn s ->
-          MapSet.member?(online_set, s.station_id) and Map.get(enabled_counts, s.id, 0) > 0
-        end)
-        |> Enum.map(& &1.station_id)
+        counts =
+          if Keyword.get(opts, :require_quota, false),
+            do:
+              Subscriptions.usable_account_counts_by_sandbox(
+                sandbox_ids,
+                SystemsClock.system_time(:millisecond)
+              ),
+            else: {:ok, Subscriptions.enabled_account_counts_by_sandbox(sandbox_ids)}
+
+        case counts do
+          {:ok, enabled_counts} ->
+            sandboxes
+            |> Enum.filter(fn s ->
+              online?.(s.station_id) and Map.get(enabled_counts, s.id, 0) > 0
+            end)
+            |> Enum.map(& &1.station_id)
+
+          {:error, _} = error ->
+            error
+        end
 
       {:error, _} ->
         []
@@ -1091,7 +1118,90 @@ defmodule BridgeForTeams.Cmft do
       _ -> {:ok, nil}
     end
   rescue
-    _ -> {:ok, nil}
+    _ -> {:error, :cft_unavailable}
+  end
+
+  @doc """
+  Claims a Swarm Task Request's thread (`cft_req:<srq_id>`) for one machine,
+  once: the first claim inserts the mapping; any later one changes nothing.
+  `{:ok, machine_id}` is the claimed machine either way, or `{:error, reason}`
+  (the thread belongs to another Project, or the database could not say).
+  """
+  def claim_request_thread(thread_key, project_id, salix_group_id, %{
+        conversation_id: conversation_id,
+        machine_id: machine_id
+      })
+      when is_binary(thread_key) and is_binary(project_id) and is_binary(salix_group_id) and
+             is_binary(conversation_id) and is_binary(machine_id) do
+    %CmftChannelThread{}
+    |> CmftChannelThread.changeset(%{
+      thread_key: thread_key,
+      project_id: project_id,
+      salix_group_id: salix_group_id,
+      conversation_id: conversation_id,
+      last_station_id: machine_id
+    })
+    |> Repo.insert(on_conflict: :nothing, conflict_target: :thread_key)
+
+    case Repo.one(
+           from(t in CmftChannelThread,
+             where: t.thread_key == ^thread_key and t.project_id == ^project_id,
+             select: t.last_station_id
+           )
+         ) do
+      machine when is_binary(machine) and machine != "" -> {:ok, machine}
+      _ -> {:error, :thread_claimed_elsewhere}
+    end
+  rescue
+    _ -> {:error, :cft_unavailable}
+  end
+
+  @doc """
+  Whether a Swarm Task Request's thread (`cft_req:<srq_id>`) still runs on
+  its mapped machine, read without cache:
+
+    * `{:ok, {:active, machine_id}}`: the Project is active in CMFT full
+      (not `workers_only`), the thread is mapped to it, and the mapped machine
+      still belongs to it (the bound workspace device, or a station of a
+      non-deleted sandbox of the Project);
+    * `{:ok, :gone}`: any of that no longer holds (Project archived, back in
+      the cloud or `workers_only`, mapping missing, workspace rebound, sandbox
+      deleted);
+    * `{:error, :cft_unavailable}`: the database could not say.
+  """
+  def swarm_request_binding(project_id, thread_key)
+      when is_binary(project_id) and is_binary(thread_key) do
+    with {:ok, project, _org} <- fetch_active_project_with_org(project_id),
+         true <- project.execution_mode == "cmft",
+         true <- project.cmft_workspace_mode != "workers_only",
+         machine when is_binary(machine) and machine != "" <-
+           Repo.one(
+             from(t in CmftChannelThread,
+               where: t.thread_key == ^thread_key and t.project_id == ^project.id,
+               select: t.last_station_id
+             )
+           ),
+         true <- machine_of_project?(project, machine) do
+      {:ok, {:active, machine}}
+    else
+      _ -> {:ok, :gone}
+    end
+  rescue
+    _ -> {:error, :cft_unavailable}
+  catch
+    :exit, _ -> {:error, :cft_unavailable}
+  end
+
+  defp machine_of_project?(%Project{cmft_workspace_device_id: machine}, machine)
+       when is_binary(machine),
+       do: true
+
+  defp machine_of_project?(%Project{id: project_id}, machine) do
+    Repo.exists?(
+      from(s in CmftSandbox,
+        where: s.project_id == ^project_id and s.station_id == ^machine and s.state != "deleted"
+      )
+    )
   end
 
   # ── CMFT v2: existing Monoid workspace as the Swarm's runtime ───────────

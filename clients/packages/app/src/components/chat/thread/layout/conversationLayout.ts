@@ -49,10 +49,15 @@ export function continuesTurnRole(
 ) {
   const last = previous?.entries.at(-1);
   const first = next.entries[0];
+  const startsWithQuestionAnswer = Boolean(
+    first?.message?.role === "user" &&
+    first.message.parts?.some((part) => part.kind === "question-answer")
+  );
   return Boolean(
     last &&
     first &&
     !next.timestamp &&
+    !startsWithQuestionAnswer &&
     last.message?.platformSource === first.message?.platformSource &&
     conversationEntryRole(last) === conversationEntryRole(first)
   );

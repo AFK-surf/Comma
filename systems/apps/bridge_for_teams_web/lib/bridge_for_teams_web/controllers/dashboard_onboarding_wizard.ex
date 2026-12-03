@@ -420,10 +420,15 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
 
   # A user entering onboarding gets a swarm of their own when they own none.
   # Idempotent, and best effort: a failed create leaves the integrations step
-  # without a swarm rather than blocking onboarding.
+  # without a swarm rather than blocking onboarding. Under strict Swarm
+  # governance only an owner creates a Swarm; anyone else asks for one
+  # (`BridgeForTeams.ProjectCreationRequests`), so nothing is tried for them.
   defp ensure_default_swarm(org, user) do
     case Projects.ensure_owned_project(org.id, user.id, default_swarm_name(user)) do
       {:ok, _project} ->
+        :ok
+
+      {:error, :swarm_creation_approval_required} ->
         :ok
 
       {:error, reason} ->

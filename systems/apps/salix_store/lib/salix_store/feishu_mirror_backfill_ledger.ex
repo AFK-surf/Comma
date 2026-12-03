@@ -255,8 +255,16 @@ defmodule SalixStore.FeishuMirrorBackfillLedger do
   @doc """
   Sets a chat Feishu refuses aside until `upsert_containers/2` lists it again.
   `coverage/3` still counts it as not walked.
+  A chat closed as `:governance_blocked` (strict Swarm governance,
+  `SalixIM.SwarmGovernance`) stays closed: the listing does not reopen it, so
+  history from while it was blocked is never kept, even after a lead adds the
+  bot again; its new messages from then on are kept as they arrive.
   """
-  @spec close_refused_container(map(), map(), :external_chat | {:missing_scope, String.t()}) ::
+  @spec close_refused_container(
+          map(),
+          map(),
+          :external_chat | {:missing_scope, String.t()} | :governance_blocked
+        ) ::
           :ok | {:error, term()}
   def close_refused_container(scope, container, refusal \\ :external_chat) do
     safe_query(fn ->
@@ -332,6 +340,7 @@ defmodule SalixStore.FeishuMirrorBackfillLedger do
   defp valid_container?(_container), do: false
 
   defp refusal_text(:external_chat), do: "external_chat_refused"
+  defp refusal_text(:governance_blocked), do: "governance_blocked"
   defp refusal_text({:missing_scope, scope}), do: "missing_scope:" <> String.slice(scope, 0, 200)
 
   defp error_text(nil), do: nil

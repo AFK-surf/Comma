@@ -10,8 +10,17 @@ import { join } from "node:path";
 import { Context, Effect, Layer, Stream } from "effect";
 import { Fibers, wall } from "../ops/fibers.ts";
 import { Logins } from "../logins/tool.ts";
+import { AgyDriver } from "../agents/agy.ts";
 import { ClaudeDriver } from "../agents/claude.ts";
 import { CodexDriver } from "../agents/codex.ts";
+import { CopilotDriver } from "../agents/copilot.ts";
+import { CursorDriver } from "../agents/cursor.ts";
+import { DevinDriver } from "../agents/devin.ts";
+import { DshDriver } from "../agents/dsh.ts";
+import { GrokDriver } from "../agents/grok.ts";
+import { HermesDriver } from "../agents/hermes.ts";
+import { KiroDriver } from "../agents/kiro.ts";
+import { PiDriver } from "../agents/pi.ts";
 import { Jobs, notifyEndpoint } from "../jobs/jobs.ts";
 import { Remote } from "../jobs/remote.ts";
 import { Tasks } from "../tasks/tasks.ts";
@@ -164,6 +173,15 @@ export const AgentsLive = (control: Control, managed: boolean) =>
         drivers: [
           new ClaudeDriver({ data, machineToken: (env) => accounts.machineToken(env), lent: { borrowed, token: (p) => sharing!.lendClaude(p) } }),
           codex,
+          new AgyDriver({ data }),
+          new GrokDriver({ data }),
+          new DevinDriver({ data }),
+          new HermesDriver({ data }),
+          new KiroDriver({ data }),
+          new DshDriver({ data }),
+          new PiDriver({ data }),
+          new CursorDriver({ data }),
+          new CopilotDriver({ data }),
         ],
         mcpUrl: () => door?.url ?? "",
         internal: new InternalChat(),

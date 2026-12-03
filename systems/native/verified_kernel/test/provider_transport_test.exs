@@ -37,6 +37,44 @@ defmodule SalixVerifiedKernel.ProviderTransportTest do
     end
   end
 
+  test "overload, a rate limit and a server fault inside an HTTP-200 answer can be retried" do
+    sse = fn event -> "data: " <> IO.iodata_to_binary(:json.encode(event)) <> "\n\n" end
+
+    overloaded = %{
+      "type" => "error",
+      "code" => "server_is_overloaded",
+      "message" => "Our servers are currently overloaded. Please try again later."
+    }
+
+    # 529 takes the slow retry schedule of load shedding, as an HTTP 529 does.
+    for protocol <- ["chat", "responses"] do
+      assert {:error,
+              %{
+                "category" => "retryable_provider_error",
+                "retryable" => true,
+                "status" => 529,
+                "provider_status" => "failed"
+              }} = call(:decode_stream, {protocol, sse.(overloaded), "test"})
+    end
+
+    failed = fn code ->
+      response = %{"status" => "failed", "error" => %{"code" => code, "message" => "no"}}
+      sse.(%{"type" => "response.failed", "response" => response})
+    end
+
+    assert {:error, %{"retryable" => true, "status" => 429}} =
+             call(:decode_stream, {"responses", failed.("rate_limit_exceeded"), "test"})
+
+    assert {:error, %{"retryable" => true, "status" => 500}} =
+             call(:decode_stream, {"responses", failed.("server_error"), "test"})
+
+    # A failure that the same request meets again stays permanent.
+    assert {:error, %{"category" => "permanent_provider_error", "retryable" => false} = permanent} =
+             call(:decode_stream, {"responses", failed.("invalid_prompt"), "test"})
+
+    refute Map.has_key?(permanent, "status")
+  end
+
   test "wide JSON arrays and objects decode without native stack growth" do
     # The decoder runs on a BEAM dirty scheduler with a stack of a few hundred
     # kilobytes. One native frame per item overflowed it at a few thousand

@@ -473,6 +473,34 @@ defmodule SalixAgent.CmftProfiles do
   end
 
   @doc """
+  Enabled Profiles per sandbox whose reported rate limit
+  (`cmft_rate_limit_until_ms`) has passed at `now_ms`: the hosted quota a
+  station can run new work with now: `{:ok, counts}`, or
+  `{:error, :profiles_unavailable}` when the store cannot be read.
+  """
+  def usable_account_counts_by_sandbox([], _now_ms), do: {:ok, %{}}
+
+  def usable_account_counts_by_sandbox(sandbox_ids, now_ms)
+      when is_list(sandbox_ids) and is_integer(now_ms) do
+    case SubscriptionStore.query(
+           """
+           SELECT value->>'cmft_sandbox_id' AS sbx_id, COUNT(*)
+           FROM subscription_accounts
+           WHERE tenant_id = $1
+             AND value->>'managed_by' = $2
+             AND COALESCE((value->>'disabled')::boolean, false) = false
+             AND value->>'cmft_sandbox_id' = ANY($3)
+             AND COALESCE((value->>'cmft_rate_limit_until_ms')::bigint, 0) <= $4
+           GROUP BY value->>'cmft_sandbox_id'
+           """,
+           [tenant_id(), @managed_by, sandbox_ids, now_ms]
+         ) do
+      {:ok, %{rows: rows}} -> {:ok, Map.new(rows, fn [sbx_id, count] -> {sbx_id, count} end)}
+      _ -> {:error, :profiles_unavailable}
+    end
+  end
+
+  @doc """
   Builds the `profiles` array for a `managed_profiles` wire frame for
   `sandbox_id` inside a **single `FOR UPDATE` transaction**.
 

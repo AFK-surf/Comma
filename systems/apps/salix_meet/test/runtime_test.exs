@@ -70,6 +70,15 @@ defmodule SalixMeet.RuntimeTest do
     def join(_payload), do: {:ok, %{"accepted" => true}}
 
     @impl true
+    def leave(payload) do
+      if pid = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_leave_test_pid) do
+        SystemsRuntime.Proc.send(pid, {:leave, payload})
+      end
+
+      :ok
+    end
+
+    @impl true
     def send_chat(payload) do
       SystemsRuntime.Proc.send(
         SystemsRuntime.fetch_env!(:salix_meet, :meeting_dispatch_test_pid),
@@ -660,6 +669,68 @@ defmodule SalixMeet.RuntimeTest do
 
     assert {:ok, %{"published" => true}} = Runtime.publish(meeting_agent, payload)
     assert [^payload] = FakeMeetingProvider.published()
+  end
+
+  test "Runtime.leave/2 dispatches leave for active meetings, cancels pre-dispatch, and enforces group scope" do
+    prev_dispatch = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
+    prev_leave_pid = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_leave_test_pid)
+    SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, CaptureMeetingDispatch)
+    SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_leave_test_pid, self())
+
+    on_exit(fn ->
+      restore_env(:salix_meet, :meeting_dispatch_mod, prev_dispatch)
+      restore_env(:salix_meet, :meeting_dispatch_leave_test_pid, prev_leave_pid)
+    end)
+
+    active_id = "mtg-leave-active-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    pre_id = "mtg-leave-pre-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    done_id = "mtg-leave-done-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, _, _} =
+      SalixMeet.Store.create_once(active_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "active",
+          "runtime_source" => "native_runtime",
+          "runtime_target" => %{"source" => "native_runtime"}
+        }
+      )
+
+    {:ok, _, _} =
+      SalixMeet.Store.create_once(pre_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "provisioning",
+          "runtime_source" => "automatic"
+        }
+      )
+
+    {:ok, _, _} =
+      SalixMeet.Store.create_once(done_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "done",
+          "runtime_source" => "native_runtime"
+        }
+      )
+
+    assert {:error, :not_found} = Runtime.leave("grp_other", active_id)
+
+    assert {:ok, %{"meeting_id" => ^active_id, "status" => "leaving"}} =
+             Runtime.leave("grp_1", active_id)
+
+    assert_received {:leave, %{"meeting_id" => ^active_id, "group_id" => "grp_1"}}
+
+    assert {:ok, %{"meeting_id" => ^pre_id, "status" => "cancelled"}} =
+             Runtime.leave("grp_1", pre_id)
+
+    assert {:ok, %{"state" => %{"status" => "cancelled"}}, _} = SalixMeet.Store.get(pre_id)
+
+    assert {:ok, %{"meeting_id" => ^done_id, "status" => "already_ended"}} =
+             Runtime.leave("grp_1", done_id)
   end
 
   defp put_group!(tenant_id, group_id) do

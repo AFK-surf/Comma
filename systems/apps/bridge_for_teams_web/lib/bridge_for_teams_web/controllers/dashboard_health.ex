@@ -9,7 +9,7 @@ defmodule BridgeForTeamsWeb.DashboardHealth do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Environments, Observability, Projects}
+  alias BridgeForTeams.{Environments, Memberships, Observability, Projects, SwarmGovernance}
   alias BridgeForTeams.RunChecks.GateContract
 
   @event_limit 20
@@ -17,13 +17,20 @@ defmodule BridgeForTeamsWeb.DashboardHealth do
   @audit_page_limit 25
   @redacted_display "[REDACTED]"
 
-  @doc "The Health page payload for `org`."
-  def health(org) do
+  @doc """
+  The Health page payload for `org`, for a viewer with `org_role`: facts of a
+  Project kind the role does not see (`Memberships.visible_kinds/1`) stay out.
+  """
+  def health(org, org_role) do
     now = SystemsClock.utc_now()
     policy = Observability.freshness_policy()
-    projects = Projects.list_projects(org.id)
+    kinds = Memberships.visible_kinds(org_role)
+    projects = Projects.list_projects(org.id, kinds: kinds)
     runners = Environments.list_mac_mini_provisioners(org.id)
-    summary = Observability.org_health_summary_for_org(org.id, length(projects), runners)
+
+    summary =
+      Observability.org_health_summary_for_org(org.id, length(projects), runners, kinds: kinds)
+
     project_ids = MapSet.new(projects, & &1.id)
 
     %{
@@ -32,23 +39,31 @@ defmodule BridgeForTeamsWeb.DashboardHealth do
         "reasons" => summary.reason_codes |> Enum.map(&reason_text/1) |> Enum.uniq()
       },
       "signals" => [
-        delivery_signal(org.id, now, policy),
-        integration_signal(org.id, now, policy),
+        delivery_signal(org.id, kinds, now, policy),
+        integration_signal(org.id, kinds, now, policy),
         runner_signal(runners, now, policy),
-        device_signal(org.id, now, policy)
+        device_signal(org.id, kinds, now, policy)
       ],
       "runners" => %{
         "total" => length(runners),
         "online" => Enum.count(runners, &(&1.effective_status == "online"))
       },
-      "events" => recent_events(org, project_ids, now),
+      "events" => recent_events(org, kinds, project_ids, now),
       "audit_export_href" => "/orgs/#{org.slug}/operations/audit.csv"
     }
   end
 
-  @doc "One page of the org audit trail, newest first."
-  def audit_page(org, cursor) do
-    page = Observability.page_audit_logs(org.id, limit: @audit_page_limit, after: cursor)
+  @doc """
+  One page of the org audit trail, newest first, as `user` with `org_role`
+  reads it (`SwarmGovernance.audit_scope/3`).
+  """
+  def audit_page(org, user, cursor, org_role) do
+    page =
+      Observability.page_audit_logs(
+        org.id,
+        [limit: @audit_page_limit, after: cursor] ++
+          SwarmGovernance.audit_scope(org, user.id, org_role)
+      )
 
     %{
       "entries" => Enum.map(page.entries, &public_audit/1),
@@ -56,8 +71,8 @@ defmodule BridgeForTeamsWeb.DashboardHealth do
     }
   end
 
-  defp delivery_signal(org_id, now, policy) do
-    case Observability.list_check_results(org_id, limit: 1) do
+  defp delivery_signal(org_id, kinds, now, policy) do
+    case Observability.list_check_results(org_id, limit: 1, kinds: kinds) do
       [check] ->
         signal(
           "delivery",
@@ -81,10 +96,10 @@ defmodule BridgeForTeamsWeb.DashboardHealth do
     end
   end
 
-  defp integration_signal(org_id, now, policy) do
+  defp integration_signal(org_id, kinds, now, policy) do
     label = gettext("Integrations")
 
-    case Observability.list_events(org_id, domain: "integration", limit: 1) do
+    case Observability.list_events(org_id, domain: "integration", limit: 1, kinds: kinds) do
       [event] ->
         signal(
           "integrations",
@@ -123,10 +138,10 @@ defmodule BridgeForTeamsWeb.DashboardHealth do
     end
   end
 
-  defp device_signal(org_id, now, policy) do
+  defp device_signal(org_id, kinds, now, policy) do
     label = gettext("Devices")
 
-    case Observability.list_events(org_id, domain: "device", limit: 1) do
+    case Observability.list_events(org_id, domain: "device", limit: 1, kinds: kinds) do
       [event] ->
         signal(
           "devices",
@@ -174,13 +189,14 @@ defmodule BridgeForTeamsWeb.DashboardHealth do
 
   # Error and critical events are separate indexed reads; each is capped, then
   # the two are merged newest first.
-  defp recent_events(org, project_ids, now) do
+  defp recent_events(org, kinds, project_ids, now) do
     since = DateTime.add(now, -@event_window_seconds, :second)
 
     ~w(critical error)
     |> Enum.flat_map(fn severity ->
       Observability.list_events(org.id,
         severity: severity,
+        kinds: kinds,
         exclude_domain: "audit",
         since: since,
         limit: @event_limit

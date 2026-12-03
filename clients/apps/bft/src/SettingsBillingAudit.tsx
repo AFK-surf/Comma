@@ -1,22 +1,23 @@
 import { Button } from "@comma/ui/components/Button";
 import { Dropdown } from "@comma/ui/components/dropdown";
 import { InputField } from "@comma/ui/components/input";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { billingAuditExportHref } from "./api";
 import type { BillingAudit, BillingAuditFilters } from "./billingApi";
 import {
   BillingPicker,
-  BillingResource,
   BillingStatus,
   BillingTable,
+  BillingTime,
   formatUsd,
+  usdCredits,
 } from "./billingView";
 import { DialogError } from "./dialogs";
-import { formatDateTime, formatInteger } from "./format";
+import { formatInteger } from "./format";
 import { messages } from "./messages";
-import { MetricCards } from "./MetricCards";
 import { dataKey, useApi, useResource } from "./resource";
 import { FormSection, useWrite } from "./settingsForm";
+import { ErrorState, Skeleton } from "./states";
 
 const t = messages.billing;
 const day = 86_400_000;
@@ -26,17 +27,19 @@ const ranges = [
   { id: "90", label: t.last90 },
   { id: "custom", label: t.custom },
 ];
-const sources = [
-  { id: "all", label: t.allSources },
-  { id: "team_workspace", label: t.teamWorkspace },
-  { id: "swarm", label: t.swarm },
-];
 const personLabel = (name: string | null, email: string | null) =>
   name ?? email ?? t.unattributed;
 
 const money = (amount: string | null) =>
   amount === null ? t.noValue : formatUsd(Number(amount));
 
+/** The UTC calendar day of an instant, as a date field holds it. */
+const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/**
+ * Filters apply as soon as they change. The last results stay on screen
+ * while the next read runs, and the exports always use the applied filters.
+ */
 export function SettingsBillingAudit({
   org,
   swarms,
@@ -45,21 +48,17 @@ export function SettingsBillingAudit({
   swarms: readonly { id: string; name: string }[];
 }) {
   const api = useApi();
-  const [draft, setDraft] = useState({
-    range: "30",
-    start: "",
-    end: "",
-    source: "all" as NonNullable<BillingAuditFilters["source"]>,
-    member: "",
-    swarm: "",
-    model: "",
-  });
+  const [range, setRange] = useState("30");
+  const [dates, setDates] = useState({ start: "", end: "" });
+  const [model, setModel] = useState("");
   const [filters, setFilters] = useState<BillingAuditFilters>({});
   const [invalid, setInvalid] = useState(false);
   const [resource, retry] = useResource(
     `billing:audit:${org}:${JSON.stringify(filters)}`,
     (signal) => api.billingAudit(org, filters, signal)
   );
+  const [shown, setShown] = useState<BillingAudit | null>(null);
+  if (resource.state === "ready" && resource.data !== shown) setShown(resource.data);
   const [members] = useResource(`billing:audit-members:${org}`, (signal) =>
     api.members(org, signal)
   );
@@ -77,81 +76,132 @@ export function SettingsBillingAudit({
     setKnownModels(resource.data.summary.by_model);
   }
 
-  const set = (patch: Partial<typeof draft>) => {
-    setInvalid(false);
-    setDraft((current) => ({ ...current, ...patch }));
+  /** Applies a valid range; an edited one that is not says so and keeps the results. */
+  const applyDays = (start: string, end: string, edited = false) => {
+    const from = Date.parse(start);
+    const to = Date.parse(end) + day;
+    const valid =
+      Number.isFinite(from) &&
+      Number.isFinite(to) &&
+      from < to &&
+      to - from <= 90 * day;
+    setInvalid(!valid && edited);
+    if (valid)
+      setFilters((current) => ({
+        ...current,
+        from: new Date(from).toISOString(),
+        to: new Date(to).toISOString(),
+      }));
   };
-  const apply = () => {
-    const to =
-      draft.range === "custom" ? Date.parse(draft.end) + day : new Date().getTime();
-    const from =
-      draft.range === "custom"
-        ? Date.parse(draft.start)
-        : to - Number(draft.range) * day;
-    if (
-      !Number.isFinite(from) ||
-      !Number.isFinite(to) ||
-      from >= to ||
-      to - from > 90 * day
-    ) {
-      setInvalid(true);
+  const chooseRange = (next: string) => {
+    setRange(next);
+    setInvalid(false);
+    const now = new Date().getTime();
+    if (next !== "custom") {
+      setFilters((current) => ({
+        ...current,
+        from: new Date(now - Number(next) * day).toISOString(),
+        to: new Date(now).toISOString(),
+      }));
       return;
     }
-    const selected = knownModels.find((row) => modelKey(row) === draft.model);
-    setFilters({
-      from: new Date(from).toISOString(),
-      to: new Date(to).toISOString(),
-      ...(draft.source === "all" ? {} : { source: draft.source }),
-      member_user_id: draft.member || null,
-      project_id: draft.swarm || null,
-      model: selected?.model ?? (draft.model || null),
+    // Start from the days the previous range covered, so nothing jumps.
+    const days = range === "custom" ? 30 : Number(range);
+    const start = utcDay(now - (days - 1) * day);
+    const end = utcDay(now);
+    setDates({ start, end });
+    applyDays(start, end);
+  };
+  const changeDates = (patch: Partial<typeof dates>) => {
+    const next = { ...dates, ...patch };
+    setDates(next);
+    applyDays(next.start, next.end, true);
+  };
+  const source = filters.project_id ?? filters.source ?? "";
+  const chooseSource = (next: string) =>
+    setFilters(({ source: _, ...current }) => ({
+      ...current,
+      ...(next === "" ? {} : { source: next === "team_workspace" ? next : "swarm" }),
+      project_id:
+        next === "" || next === "team_workspace" || next === "swarm" ? null : next,
+    }));
+  const chooseModel = (next: string) => {
+    setModel(next);
+    const selected = knownModels.find((row) => modelKey(row) === next);
+    setFilters((current) => ({
+      ...current,
+      model: selected?.model ?? (next || null),
       provider: selected?.provider ?? null,
-    });
-    setInvalid(false);
+    }));
   };
 
   const rows = members.state === "ready" ? members.data.members : [];
   return (
-    <FormSection id="usage-audit" title={t.audit} description={t.auditDescription}>
+    <FormSection
+      id="usage-audit"
+      title={t.audit}
+      action={
+        shown && resource.state !== "error" && shown.summary.total.row_count > 0 ? (
+          <div className="bft-billing-actions">
+            <a
+              className="bft-btn bft-btn-sm"
+              href={billingAuditExportHref(org, exportFilters(shown), "csv")}
+              download
+            >
+              {t.csv}
+            </a>
+            <a
+              className="bft-btn bft-btn-sm"
+              href={billingAuditExportHref(org, exportFilters(shown), "json")}
+              download
+            >
+              {t.json}
+            </a>
+          </div>
+        ) : null
+      }
+    >
       <div className="bft-billing-fields bft-billing-filters">
         <Dropdown
           className="bft-form-field"
           items={ranges}
           label={t.dateRange}
           size="sm"
-          value={draft.range}
-          onChange={(range) => set({ range })}
+          value={range}
+          onChange={chooseRange}
         />
-        <Dropdown
-          className="bft-form-field"
-          items={sources}
+        <BillingPicker
           label={t.source}
-          size="sm"
-          value={draft.source}
-          onChange={(source) => set({ source: source as typeof draft.source })}
+          empty={t.allSources}
+          value={source}
+          options={[
+            { id: "team_workspace", label: t.teamWorkspace },
+            { id: "swarm", label: t.allSwarms },
+            ...swarms.map((swarm) => ({
+              id: swarm.id,
+              label: swarm.name,
+              detail: t.swarm,
+            })),
+          ]}
+          onChange={chooseSource}
         />
         <BillingPicker
           label={t.member}
           empty={t.allMembers}
-          value={draft.member}
+          value={filters.member_user_id ?? ""}
           options={rows.map((row) => ({
             id: row.user_id,
             label: personLabel(row.name, row.email),
             ...(row.name && row.email ? { detail: row.email } : {}),
           }))}
-          onChange={(member) => set({ member })}
-        />
-        <BillingPicker
-          label={t.swarm}
-          empty={t.allSwarms}
-          value={draft.swarm}
-          options={swarms.map((swarm) => ({ label: swarm.name, id: swarm.id }))}
-          onChange={(swarm) => set({ swarm })}
+          onChange={(member) =>
+            setFilters((current) => ({ ...current, member_user_id: member || null }))
+          }
         />
         <BillingPicker
           label={t.model}
           empty={t.allModels}
-          value={draft.model}
+          value={model}
           options={knownModels
             .filter((row) => row.model !== null)
             .map((row) => ({
@@ -161,56 +211,39 @@ export function SettingsBillingAudit({
             }))}
           allowId={/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,255}$/}
           typedLabel={t.useModel}
-          onChange={(model) => set({ model })}
+          onChange={chooseModel}
         />
       </div>
-      {draft.range === "custom" ? (
+      {range === "custom" ? (
         <div className="bft-billing-fields">
           <InputField
             label={t.from}
             type="date"
             fieldSize="sm"
-            value={draft.start}
-            onChange={(event) => set({ start: event.target.value })}
+            value={dates.start}
+            onChange={(event) => changeDates({ start: event.target.value })}
             wrapperClassName="bft-form-field"
           />
           <InputField
             label={t.to}
             type="date"
             fieldSize="sm"
-            value={draft.end}
-            onChange={(event) => set({ end: event.target.value })}
+            value={dates.end}
+            onChange={(event) => changeDates({ end: event.target.value })}
             wrapperClassName="bft-form-field"
           />
         </div>
       ) : null}
       <DialogError message={invalid ? t.datesInvalid : undefined} />
-      <div className="bft-billing-row">
-        <Button hierarchy="secondary-gray" onPress={apply} size="sm">
-          {t.applyFilters}
-        </Button>
-        {resource.state === "ready" ? (
-          <div className="bft-billing-actions">
-            <a
-              className="bft-btn bft-btn-sm"
-              href={billingAuditExportHref(org, exportFilters(resource.data), "csv")}
-              download
-            >
-              {t.csv}
-            </a>
-            <a
-              className="bft-btn bft-btn-sm"
-              href={billingAuditExportHref(org, exportFilters(resource.data), "json")}
-              download
-            >
-              {t.json}
-            </a>
-          </div>
-        ) : null}
-      </div>
-      <BillingResource resource={resource} retry={retry}>
-        {(data) => <AuditResults data={data} org={org} key={dataKey(data)} />}
-      </BillingResource>
+      {resource.state === "error" ? (
+        <ErrorState onRetry={retry} />
+      ) : shown ? (
+        <div aria-busy={resource.state === "loading"} className="bft-form">
+          <AuditResults data={shown} org={org} key={dataKey(shown)} />
+        </div>
+      ) : (
+        <Skeleton height={32} />
+      )}
     </FormSection>
   );
 }
@@ -229,6 +262,7 @@ function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
   const [page, setPage] = useState(data);
   const [positions, setPositions] = useState<string[]>([]);
   const { total, by_member, by_swarm, by_model } = data.summary;
+  const applied = data.filters;
   const navigate = (next: string[]) => {
     const cursor = next.at(-1);
     if (!cursor) {
@@ -250,24 +284,25 @@ function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
     );
   };
   const nextCursor = page.has_more ? page.next_cursor : null;
+  if (total.row_count === 0 && page.items.length === 0)
+    return <p className="bft-form-section-note">{t.noUsage}</p>;
   return (
     <>
-      <div className="bft-billing-balance">
-        <MetricCards
-          cards={[
-            {
-              label: t.charged,
-              value: money(total.usd_amount),
-              detail: formatInteger(total.charged_credits),
-            },
-            { label: t.calculated, value: formatInteger(total.calculated_credits) },
-            { label: t.grace, value: formatInteger(total.grace_credits) },
-            { label: t.entries, value: formatInteger(total.row_count) },
-          ]}
-        />
+      <div className="bft-billing-total">
+        <p className="bft-billing-balance-label">{t.charged}</p>
+        <p className="bft-billing-total-line">
+          <span className="bft-billing-total-main">{money(total.usd_amount)}</span>
+          <span>{t.entries(formatInteger(total.row_count), total.row_count)}</span>
+          {total.grace_credits > 0 ? (
+            <span data-tone="warn">
+              {t.beyondBalance(usdCredits(total.grace_credits))}
+            </span>
+          ) : null}
+        </p>
       </div>
-      {total.row_count > 0 ? (
-        <div className="bft-billing-fields">
+      <div className="bft-billing-fields bft-billing-breakdowns">
+        {/* A breakdown by what is already filtered repeats the total. */}
+        {applied.member_user_id ? null : (
           <AuditBreakdown
             title={t.byMember}
             rows={by_member.map((row) => ({
@@ -275,6 +310,8 @@ function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
               amount: row.usd_amount,
             }))}
           />
+        )}
+        {applied.project_id || applied.source === "team_workspace" ? null : (
           <AuditBreakdown
             title={t.bySwarm}
             rows={by_swarm.map((row) => ({
@@ -282,6 +319,8 @@ function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
               amount: row.usd_amount,
             }))}
           />
+        )}
+        {applied.model ? null : (
           <AuditBreakdown
             title={t.byModel}
             rows={by_model.map((row) => ({
@@ -289,56 +328,61 @@ function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
               amount: row.usd_amount,
             }))}
           />
-        </div>
-      ) : null}
-      {page.items.length ? (
-        <BillingTable
-          label={t.audit}
-          columns={[
-            t.eventTime,
-            t.source,
-            t.member,
-            t.swarm,
-            t.model,
-            t.charged,
-            t.status,
-          ]}
-        >
-          {page.items.map((row) => (
-            <tr key={row.id}>
-              <td>{formatDateTime(Date.parse(row.inserted_at))}</td>
-              <td>
-                {sources.find((item) => item.id === row.source)?.label ??
-                  t.unattributed}
-              </td>
-              <td>
-                {personLabel(row.member_name, row.member_email)}
-                {row.member_name && row.member_email ? (
-                  <div className="bft-form-section-note">{row.member_email}</div>
-                ) : null}
-              </td>
-              <td>{row.swarm_name ?? t.noValue}</td>
-              <td>
-                {row.model ?? t.noValue}
-                {row.provider ? (
-                  <div className="bft-form-section-note">{row.provider}</div>
-                ) : null}
-              </td>
-              <td className="bft-billing-num">{money(row.usd_amount)}</td>
-              <td>
-                <BillingStatus status={row.status} />
-              </td>
-            </tr>
-          ))}
-        </BillingTable>
-      ) : (
-        <p className="bft-form-section-note">{t.noUsage}</p>
-      )}
+        )}
+      </div>
+      <BillingTable
+        label={t.audit}
+        // On a phone, Source and Model give way: the breakdowns above carry them.
+        columns={[
+          { label: t.eventTime, className: "bft-billing-time" },
+          t.member,
+          { label: t.source, className: "bft-billing-wide" },
+          { label: t.model, className: "bft-billing-wide" },
+          { label: t.charged, className: "bft-billing-num" },
+        ]}
+      >
+        {page.items.map((row) => (
+          <tr key={row.id}>
+            <td className="bft-billing-time">
+              <BillingTime iso={row.inserted_at} />
+            </td>
+            <td>
+              {personLabel(row.member_name, row.member_email)}
+              {row.member_name && row.member_email ? (
+                <div className="bft-form-section-note">
+                  <Email address={row.member_email} />
+                </div>
+              ) : null}
+            </td>
+            <td className="bft-billing-wide">
+              {row.source === "swarm"
+                ? (row.swarm_name ?? t.swarm)
+                : row.source === "team_workspace"
+                  ? t.teamWorkspace
+                  : t.unattributed}
+            </td>
+            <td className="bft-billing-wide">
+              {row.model ?? t.noValue}
+              {row.provider ? (
+                <div className="bft-form-section-note">{row.provider}</div>
+              ) : null}
+            </td>
+            <td className="bft-billing-num">
+              {money(row.usd_amount)}
+              {row.status === "charged" ? null : (
+                <div>
+                  <BillingStatus status={row.status} />
+                </div>
+              )}
+            </td>
+          </tr>
+        ))}
+      </BillingTable>
       <DialogError message={write.error} />
       {positions.length || nextCursor ? (
-        <div className="bft-billing-actions">
+        <div className="bft-billing-pager">
           <Button
-            hierarchy="secondary-gray"
+            hierarchy="tertiary-gray"
             isDisabled={!positions.length || write.busy}
             onPress={() => navigate(positions.slice(0, -1))}
             size="sm"
@@ -349,17 +393,30 @@ function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
             {positions.length + 1}
           </output>
           <Button
-            hierarchy="secondary-gray"
+            hierarchy="tertiary-gray"
             isDisabled={!nextCursor || write.busy}
             onPress={() => {
               if (nextCursor) navigate([...positions, nextCursor]);
             }}
             size="sm"
           >
-            {write.busy ? t.loadingMore : t.nextPage}
+            {t.nextPage}
           </Button>
         </div>
       ) : null}
+    </>
+  );
+}
+
+/** An address that may wrap after its `@` on a phone, never inside a word. */
+function Email({ address }: { address: string }) {
+  const at = address.indexOf("@");
+  if (at < 0) return address;
+  return (
+    <>
+      {address.slice(0, at + 1)}
+      <wbr />
+      {address.slice(at + 1)}
     </>
   );
 }
@@ -371,20 +428,21 @@ function AuditBreakdown({
   title: string;
   rows: { label: string; amount: string | null }[];
 }) {
+  const headingId = useId();
+  if (!rows.length) return null;
   return (
-    <FormSection title={title} level={3}>
-      {rows.length ? (
-        <ul className="bft-list bft-setting-rows">
-          {rows.slice(0, 5).map((row, index) => (
-            <li className="bft-setting-row bft-billing-breakdown" key={index}>
-              <span>{row.label}</span>
-              <span className="bft-billing-num">{money(row.amount)}</span>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="bft-form-section-note">{t.noValue}</p>
-      )}
-    </FormSection>
+    <section aria-labelledby={headingId} className="bft-billing-group">
+      <h3 className="bft-billing-subhead" id={headingId}>
+        {title}
+      </h3>
+      <ul className="bft-list bft-setting-rows">
+        {rows.slice(0, 5).map((row, index) => (
+          <li className="bft-setting-row bft-billing-breakdown" key={index}>
+            <span>{row.label}</span>
+            <span className="bft-billing-num">{money(row.amount)}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

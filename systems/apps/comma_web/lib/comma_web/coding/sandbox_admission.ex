@@ -2,8 +2,11 @@ defmodule CommaWeb.Coding.SandboxAdmission do
   @moduledoc """
   Whether a Comma Workspace may start a managed sandbox (L4ES)
   (`config :salix_web, :sandbox_admission`, `SalixWeb.CodingSandboxes.authorize/5`):
-  not when its owner's email is restricted (`Comma.Auth.EmailRestriction`). The Workspace's own stations, a VMM Station or a
-  member's computer, are not asked about.
+  not when it is suspended or deleted, nor when its owner's email is
+  restricted (`Comma.Auth.EmailRestriction`). A Collaborative Task Group
+  answers for its host Workspace. A Group of no Comma Workspace is admitted.
+  The Workspace's own stations, a VMM Station or a member's computer, are not
+  asked about.
   """
 
   import Ecto.Query
@@ -12,19 +15,77 @@ defmodule CommaWeb.Coding.SandboxAdmission do
   alias Comma.Repo
 
   def admitted?(tenant_id, group_id) when is_binary(tenant_id) and is_binary(group_id) do
-    workspace_group_id = SalixWeb.CodingSandboxes.github_group_id(group_id)
+    case workspace_group_id(group_id) do
+      {:ok, workspace_group_id} -> workspace_admitted?(tenant_id, workspace_group_id)
+      :error -> false
+    end
+  end
 
-    owner =
-      Repo.one(
+  def admitted?(_tenant_id, _group_id), do: true
+
+  # A Collaborative Task Group answers for its host's home Group; one that
+  # names none, or a Group that cannot be read, is admitted to nothing.
+  defp workspace_group_id(group_id) do
+    case Salix.Control.Groups.get(group_id) do
+      {:ok, %{"purpose" => "collaboration"} = group} ->
+        case get_in(group, ["billing_owner", "home_group_id"]) do
+          home when is_binary(home) and home != "" -> {:ok, home}
+          _ -> :error
+        end
+
+      {:ok, _group} ->
+        {:ok, group_id}
+
+      {:error, :not_found} ->
+        {:ok, group_id}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp workspace_admitted?(tenant_id, workspace_group_id) do
+    workspaces =
+      Repo.all(
         from(w in Workspace,
-          where:
-            w.salix_tenant_id == ^tenant_id and w.salix_group_id == ^workspace_group_id and
-              w.status != "deleted",
-          select: w.owner_user_id,
-          limit: 1
+          where: w.salix_tenant_id == ^tenant_id and w.salix_group_id == ^workspace_group_id,
+          select: {w.status, w.owner_user_id}
         )
       )
 
+    case Enum.find(workspaces, fn {status, _owner} -> status not in ~w(suspended deleted) end) do
+      nil when workspaces != [] -> false
+      nil -> true
+      {_status, owner} -> owner_admitted?(owner)
+    end
+  end
+
+  @doc """
+  A sandbox create L4ES refused because it holds the Group's workspace
+  suspended, while the Workspace here is active: its resumption was lost, so
+  it is enqueued again (`Comma.Workers.TeamWorkspaceResumption`).
+  """
+  def resume_fenced(tenant_id, group_id) when is_binary(tenant_id) and is_binary(group_id) do
+    with {:ok, workspace_group_id} <- workspace_group_id(group_id) do
+      Repo.all(
+        from(w in Workspace,
+          where:
+            w.salix_tenant_id == ^tenant_id and w.salix_group_id == ^workspace_group_id and
+              w.kind == "team" and w.status in ["active", "provisioning"],
+          select: {w.id, w.binding_version}
+        )
+      )
+      |> Enum.each(fn {id, version} ->
+        Comma.Workers.TeamWorkspaceResumption.enqueue(id, version)
+      end)
+    end
+
+    :ok
+  end
+
+  def resume_fenced(_tenant_id, _group_id), do: :ok
+
+  defp owner_admitted?(owner) do
     case owner && Comma.Accounts.get_user(owner) do
       {:ok, %{"email" => email}} when is_binary(email) ->
         not Comma.Auth.EmailRestriction.restricted?(email)
@@ -33,6 +94,4 @@ defmodule CommaWeb.Coding.SandboxAdmission do
         true
     end
   end
-
-  def admitted?(_tenant_id, _group_id), do: true
 end

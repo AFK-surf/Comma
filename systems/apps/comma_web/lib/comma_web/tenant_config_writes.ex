@@ -21,6 +21,10 @@ defmodule CommaWeb.TenantConfigWrites do
     * A personal (`standard`) or `guest` Workspace, and a Group that belongs to
       no Comma Workspace (a CFT Swarm or a plain Salix Group), keep their rules.
 
+  `CommaWeb.LinearIntegration` uses the same rule to remove the Linear
+  installation a Team Workspace holds (`uninstall_linear`): every colleague
+  who links that Linear organization uses it.
+
   Group-level writes (bindings, enablements, a person's credentials, Group
   plugin definitions) never come here.
   """

@@ -20,7 +20,7 @@ defmodule SalixWeb.LocalAccountChoice do
   alias SalixIM.ConversationQuestion
 
   @choice "use_local_account"
-  @runtimes ~w(claude codex)
+  @runtimes ~w(claude codex agy grok devin hermes kiro dsh pi cursor copilot)
 
   @doc "The question choice id whose answer, by the computer's owner, allows the change."
   def choice_id, do: @choice
@@ -90,6 +90,15 @@ defmodule SalixWeb.LocalAccountChoice do
 
   defp runtime_name("claude"), do: "Claude Code"
   defp runtime_name("codex"), do: "Codex"
+  defp runtime_name("agy"), do: "Antigravity CLI"
+  defp runtime_name("grok"), do: "Grok Build"
+  defp runtime_name("devin"), do: "Devin"
+  defp runtime_name("hermes"), do: "Hermes Agent"
+  defp runtime_name("kiro"), do: "Kiro"
+  defp runtime_name("dsh"), do: "DeepSeek Harness"
+  defp runtime_name("pi"), do: "Pi"
+  defp runtime_name("cursor"), do: "Cursor"
+  defp runtime_name("copilot"), do: "GitHub Copilot"
 
   defp fill(text, words),
     do:

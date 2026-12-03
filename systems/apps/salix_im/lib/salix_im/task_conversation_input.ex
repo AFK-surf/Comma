@@ -32,7 +32,7 @@ defmodule SalixIM.TaskConversationInput do
         opts \\ []
       )
       when is_map(attrs) do
-    attrs = attrs |> stringify() |> sandbox_place(conversation_id)
+    attrs = stringify(attrs)
     schedule = attrs["schedule"]
     content = trim(attrs["content"])
 
@@ -64,6 +64,7 @@ defmodule SalixIM.TaskConversationInput do
          :ok <- request_loop(group, conversation_id, worker_agent_id, attrs["loop"]),
          initial = loop_command(initial, attrs["loop"]),
          {:ok, owner_user_id} <- owner_user_id(group_id, attrs, source_refs),
+         attrs <- sandbox_place(attrs, group, conversation_id, source_refs),
          now <-
            if(published,
              do: published.conversation["created_at"],
@@ -150,6 +151,8 @@ defmodule SalixIM.TaskConversationInput do
              participants,
              attrs_with_owner
            ),
+         {spec, attrs_with_owner, station_session} <-
+           apply_sandbox_reservation(spec, attrs_with_owner, station_session),
          {:ok, appended} <- ConversationServer.create_task(group_id, conversation_id, spec),
          committed_participants =
            committed_task_participants(group_id, conversation_id, participants),
@@ -221,11 +224,25 @@ defmodule SalixIM.TaskConversationInput do
         group,
         attrs,
         delegator_id,
-        attrs["session_model"] || default_task_model(group) || worker_model(worker)
+        default_session_model(attrs, group, worker)
       )
 
   defp configure_model(spec, _published, _group, _attrs, _delegator_id, _worker),
     do: {:ok, spec}
+
+  # Triage investigation Tasks stay on the lightweight built-in worker model
+  # (or the Worker record's own model when set in tests) instead of inheriting
+  # a heavy Group default Task model meant for coding Tasks.
+  defp default_session_model(attrs, group, worker) do
+    if triage_investigation_task?(attrs) do
+      attrs["session_model"] || worker_model(worker)
+    else
+      attrs["session_model"] || default_task_model(group) || worker_model(worker)
+    end
+  end
+
+  defp triage_investigation_task?(%{"source_refs" => %{"triage_investigation" => %{}}}), do: true
+  defp triage_investigation_task?(_attrs), do: false
 
   # The model a Worker runs a Task with when neither the Task nor its Group
   # names one: its own choice, else the platform model it follows.
@@ -398,6 +415,21 @@ defmodule SalixIM.TaskConversationInput do
                  collaboration?(conversation) ->
                    %{"messages" => "none", "statuses" => "none"}
 
+                 # A privacy chat's Task is that chat's alone: the Group's
+                 # Router receives none of it.
+                 Conversations.privacy_task?(conversation) ->
+                   %{"messages" => "none", "statuses" => "none"}
+
+                 # A cross-Swarm ask's Task answers another Swarm: the
+                 # Group's Router receives none of it.
+                 Conversations.cross_swarm_ask_task?(conversation) ->
+                   %{"messages" => "none", "statuses" => "none"}
+
+                 # A Dreaming run's Task read the organization's Tasks: the
+                 # `"cxo"` Group's Router receives none of it.
+                 Conversations.cxo_dreaming_task?(conversation) ->
+                   %{"messages" => "none", "statuses" => "none"}
+
                  true ->
                    %{"messages" => "all", "statuses" => "none"}
                end
@@ -462,8 +494,14 @@ defmodule SalixIM.TaskConversationInput do
   defp worker_participant_opts(%{"runs_on" => %{"device_id" => _}}, _group),
     do: [notification_filter: @station_worker_filter]
 
-  defp worker_participant_opts(attrs, group),
-    do: [session_model: attrs["session_model"] || default_task_model(group)]
+  defp worker_participant_opts(attrs, group) do
+    model =
+      if triage_investigation_task?(attrs),
+        do: attrs["session_model"],
+        else: attrs["session_model"] || default_task_model(group)
+
+    [session_model: model]
+  end
 
   @doc """
   The model a Task inside Salix runs when it names none: the Group's default
@@ -542,8 +580,13 @@ defmodule SalixIM.TaskConversationInput do
            starts: starts,
            repo: attrs["repo"],
            account_id: attrs["account_id"],
-           requester: attrs["owner_user_id"]
+           requester: attrs["sandbox_member"] || attrs["owner_user_id"],
+           member_user_id: attrs["sandbox_member"],
+           return_device: true
          }) do
+      {:ok, device} ->
+        {:ok, {:sandbox_device, device}}
+
       :ok ->
         {:ok, nil}
 
@@ -591,6 +634,13 @@ defmodule SalixIM.TaskConversationInput do
   end
 
   defp invite_station(_group, _conversation_id, _worker, _participants, _attrs), do: {:ok, nil}
+
+  defp apply_sandbox_reservation(spec, attrs, {:sandbox_device, device}) do
+    runs_on = %{"kind" => "sandbox", "device_id" => device}
+    {put_in(spec, ["conversation", "runs_on"], runs_on), Map.put(attrs, "runs_on", runs_on), nil}
+  end
+
+  defp apply_sandbox_reservation(spec, attrs, session), do: {spec, attrs, session}
 
   defp invite_station_multi(group, conversation_id, device_id, starts, attrs) do
     # Replay protection & per-slot reconciliation:
@@ -961,23 +1011,40 @@ defmodule SalixIM.TaskConversationInput do
   # A sandbox Task (`runs_on {kind: sandbox}`) runs on the device its sandboxes'
   # stations register as, the same for every sandbox. A coding Task (`repo`)
   # works on a session branch named after it unless the request named one.
-  defp sandbox_place(%{"runs_on" => %{"kind" => "sandbox"}} = attrs, conversation_id) do
+  defp sandbox_place(
+         %{"runs_on" => %{"kind" => "sandbox"}} = attrs,
+         %{"tenant_id" => tenant, "group_id" => group_id} = group,
+         conversation_id,
+         source_refs
+       ) do
+    requester = canonical_person(%{"source_refs" => source_refs})
+
     attrs =
-      Map.put(attrs, "runs_on", %{
-        "kind" => "sandbox",
-        "device_id" => SalixStore.CodingSandboxes.device_id(conversation_id)
-      })
+      case attrs["repo"] do
+        %{} = repo ->
+          Map.put(attrs, "repo", Map.put_new(repo, "branch", session_branch(conversation_id)))
 
-    case attrs["repo"] do
-      %{} = repo ->
-        Map.put(attrs, "repo", Map.put_new(repo, "branch", session_branch(conversation_id)))
+        _ ->
+          attrs
+      end
 
-      _none ->
-        attrs
-    end
+    member = SalixStore.CodingSandboxes.member(group, requester, attrs["account_id"])
+
+    device =
+      SalixStore.CodingSandboxes.task_device(
+        tenant,
+        group_id,
+        conversation_id,
+        member,
+        attrs["repo"]
+      )
+
+    attrs
+    |> Map.put("sandbox_member", member)
+    |> Map.put("runs_on", %{"kind" => "sandbox", "device_id" => device})
   end
 
-  defp sandbox_place(attrs, _conversation_id), do: attrs
+  defp sandbox_place(attrs, _group, _conversation_id, _source_refs), do: attrs
 
   defp session_branch(conversation_id) do
     "comma/" <> (conversation_id |> String.replace(~r/[^A-Za-z0-9]/, "") |> String.slice(-10, 10))
@@ -994,7 +1061,13 @@ defmodule SalixIM.TaskConversationInput do
     model = if is_map(session_model), do: session_model, else: %{}
 
     %{"requester" => agent_id <> "@agents.salix", "title" => agent_id}
-    |> put_present("runtime", if(model["provider"] in ~w(claude codex), do: model["provider"]))
+    |> put_present(
+      "runtime",
+      if(
+        model["provider"] in ~w(claude codex agy grok devin hermes kiro dsh pi cursor copilot),
+        do: model["provider"]
+      )
+    )
     |> put_present("model", model["model"])
     |> put_present("effort", model["reasoning_effort"])
     |> put_present("repo", repo)

@@ -59,7 +59,7 @@ defmodule SalixIM.Triage.DelegationAuthorization do
          true <- original_matches_scope?(original, scope),
          :ok <- authority.authorize_target(original, scope.agent_id, params["agent_id"]),
          {:ok, %{status: :fresh}} <-
-           freshness.check(original, Keyword.get(opts, :freshness_opts, [])) do
+           freshness.check(original, freshness_opts(opts)) do
       {:ok,
        %{
          request_id: ref,
@@ -119,6 +119,14 @@ defmodule SalixIM.Triage.DelegationAuthorization do
     identity["project_salix_group_id"] == scope.group_id and
       identity["salix_agent_id"] == scope.agent_id
   end
+
+  # The Router reads the current thread before it creates this Task, as the
+  # Task agent does for a Task Triage creates itself: a newer message in the
+  # thread does not make this intake stale. Changed or deleted sources,
+  # authority and route still do. Freshness admits this only for an ordinary
+  # Worker assignment.
+  defp freshness_opts(opts),
+    do: opts |> Keyword.get(:freshness_opts, []) |> Keyword.put(:purpose, :worker_intake)
 
   defp field(map, key) when is_map(map),
     do: Map.get(map, Atom.to_string(key), Map.get(map, key))

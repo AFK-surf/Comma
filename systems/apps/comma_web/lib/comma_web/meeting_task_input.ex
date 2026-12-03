@@ -65,18 +65,32 @@ defmodule CommaWeb.MeetingTaskInput do
               else: "Meeting audio saved. Smart summary is off."
             )
         },
-        %{
-          "type" => "local_file",
-          "local_file_ref" => file["localFileRef"],
-          "display_name" => file["name"],
-          "media_type" => file["mediaType"],
-          "size" => file["size"]
-        }
+        file_block(file)
       ],
       "metadata" => %{
         "message_type" => "meeting_recording",
         "recording_id" => recording["recording_id"]
       }
+    }
+  end
+
+  defp file_block(%{"uploadedPath" => upload_path} = file) do
+    %{
+      "type" => "file",
+      "path" => upload_path,
+      "file_name" => file["name"],
+      "mime_type" => file["mediaType"],
+      "size" => file["size"]
+    }
+  end
+
+  defp file_block(file) do
+    %{
+      "type" => "local_file",
+      "local_file_ref" => file["localFileRef"],
+      "display_name" => file["name"],
+      "media_type" => file["mediaType"],
+      "size" => file["size"]
     }
   end
 

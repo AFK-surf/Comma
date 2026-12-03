@@ -330,6 +330,21 @@ defmodule SalixIM.Provider do
     Process.get(:salix_im_provider_tool_context) || %{}
   end
 
+  @doc """
+  The origin a send without an explicit destination defaults to: the
+  `"reply_origin"` of a call that bound the acting person apart (the CMFT MCP
+  gateway; `nil` when its reply sources name no single destination, so the
+  caller must name one), else the turn's `"trusted_origin"`. Never use it to
+  decide whom a call acts for: that is `"trusted_origin"`.
+  """
+  def reply_origin do
+    context = current_tool_context()
+
+    if Map.has_key?(context, "reply_origin"),
+      do: context["reply_origin"],
+      else: context["trusted_origin"]
+  end
+
   defp with_tool_context(tool_context, fun) do
     previous = Process.get(:salix_im_provider_tool_context)
     Process.put(:salix_im_provider_tool_context, tool_context || %{})

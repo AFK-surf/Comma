@@ -5,12 +5,16 @@ import { useCall } from "@comma/core-client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNativeRecorderWindow } from "./useNativeRecorderWindow";
 import { useMeetingRecorder } from "./useMeetingRecorder";
+import { usePersonalMeetings } from "./meetings/usePersonalMeetings";
 
 /** Recorder-sized native accessory with the shared animated card. */
 export function MeetingRecorderWindowApp() {
   const bridge = getNativeBridge();
   const m = useCommaMessages();
   const { state, action, error } = useMeetingRecorder();
+  const personalMeetings = usePersonalMeetings({
+    enabled: state.phase === "detected",
+  });
   const call = useCall();
   const [devices, setDevices] = useState<AudioCaptureMicrophones["devices"]>([]);
   const [loading, setLoading] = useState(false);
@@ -121,7 +125,7 @@ export function MeetingRecorderWindowApp() {
   };
   if (state.phase === "idle") return null;
   const capture = state.capture;
-  const issue = microphoneError ?? error ?? state.error;
+  const issue = microphoneError ?? error ?? state.error ?? capture.reason;
   return (
     <div
       ref={root}
@@ -153,6 +157,14 @@ export function MeetingRecorderWindowApp() {
           void bridge.audioCapture.openPermissionSettings()
         }
         onStart={() => action("start")}
+        {...(personalMeetings.supported
+          ? {
+              onSendBot: () => {
+                action("dismiss");
+                void call("personalMeetings.requestJoin", {}).catch(() => undefined);
+              },
+            }
+          : {})}
         onDismiss={() => action("dismiss")}
         onClose={() => action("dismiss")}
         onPause={() => action("pause")}

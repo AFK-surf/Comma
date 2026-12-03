@@ -109,6 +109,42 @@ defmodule Salix.Bindings.MeetingNativeRuntime do
     SalixMeetNative.send_chat(payload["meeting_id"], payload["text"], payload["message_id"])
   end
 
+  def leave(payload) do
+    meeting_id = to_string(payload["meeting_id"] || "")
+
+    if meeting_id == "" do
+      {:error, :missing_meeting_id}
+    else
+      case payload["native_node"] || stored_native_node(meeting_id) do
+        node_name when is_binary(node_name) and node_name != "" ->
+          leave_on_node(String.to_atom(node_name), meeting_id)
+
+        _ ->
+          SalixMeetNative.leave(meeting_id)
+      end
+    end
+  end
+
+  defp stored_native_node(meeting_id) do
+    case SalixMeet.Store.get(meeting_id) do
+      {:ok, %{"state" => %{"native_node" => node}}, _etag} when is_binary(node) and node != "" ->
+        node
+
+      _ ->
+        nil
+    end
+  end
+
+  defp leave_on_node(node, meeting_id) when node == node(),
+    do: SalixMeetNative.leave(meeting_id)
+
+  defp leave_on_node(node, meeting_id) do
+    :erpc.call(node, SalixMeetNative, :leave, [meeting_id], 10_000)
+  catch
+    _, _ ->
+      SalixMeetNative.leave(meeting_id)
+  end
+
   def session_status(payload) do
     meeting_id = to_string(payload["meeting_id"] || "")
 

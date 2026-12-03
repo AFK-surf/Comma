@@ -52,14 +52,6 @@ export type RightSidebarBrowserToolbarProps = Omit<
     | undefined;
   onReload: () => void;
   onStop?: (() => void) | undefined;
-  /** Shown when the account has multiple workspaces so the person sees which workspace owns this browser session. */
-  workspaceBadge?:
-    | {
-        ariaLabel?: string | undefined;
-        kind: "standard" | "team";
-        label: string;
-      }
-    | undefined;
 };
 
 /**
@@ -100,7 +92,6 @@ export const RightSidebarBrowserToolbar = ({
   onPageMenu,
   onReload,
   onStop,
-  workspaceBadge,
   ...formProps
 }: RightSidebarBrowserToolbarProps) => {
   const messages = useCommaMessages();
@@ -342,23 +333,6 @@ export const RightSidebarBrowserToolbar = ({
           </span>
         </button>
       </div>
-
-      {workspaceBadge ? (
-        <span
-          aria-label={workspaceBadge.ariaLabel ?? workspaceBadge.label}
-          className={cx(
-            "inline-flex max-w-[120px] shrink-0 items-center truncate rounded-xs border px-xs py-xxs text-xs font-medium leading-4",
-            workspaceBadge.kind === "team"
-              ? "border-primary bg-tertiary text-primary"
-              : "border-secondary bg-primary text-tertiary"
-          )}
-          data-slot="browser-workspace-badge"
-          data-workspace-kind={workspaceBadge.kind}
-          title={workspaceBadge.ariaLabel ?? workspaceBadge.label}
-        >
-          {workspaceBadge.label}
-        </span>
-      ) : null}
 
       <label className="comma-right-sidebar-browser-address flex min-w-0 flex-1 items-start rounded-xs px-md py-xs outline-none transition-colors duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]">
         <span className="sr-only">Address</span>

@@ -4,11 +4,13 @@
 import { accessKinds, needsKey, runtimesFor } from "./profiles.ts";
 import { accessKind, keyOf } from "../agents/profiles.ts";
 import { cleanEndpoint, endpoints, find } from "../agents/providers.ts";
+import { RUNTIME_KINDS } from "../agents/runtime.ts";
 import { fallbackEfforts } from "../sessions/pool.ts";
 import { meshPort } from "../mesh/native.ts";
 
 const CREDENTIALS = ["subscription", "api_key", "machine", "env"];
-const RUNTIMES = ["claude", "codex"];
+const RUNTIMES = [...RUNTIME_KINDS];
+const CONNECT_RUNTIMES = ["claude", "codex"];
 const MODES = ["multi-session", "single-session"];
 
 /// config.rs `id_ok`: a lowercase letter or digit, then those and dashes.
@@ -101,7 +103,7 @@ export function checkConfig(raw: any, _data: string): void {
     if (typeof c.id !== "string") throw new Error(c.id === undefined ? "missing field `id`" : `invalid type: ${describe(c.id)}, expected a string`);
     if (!isObject(c.bind)) throw new Error(c.bind === undefined ? "missing field `bind`" : `invalid type: ${describe(c.bind)}, expected struct RawBind`);
     if (c.bind.runtime === undefined) throw new Error("missing field `runtime`");
-    variant(c.bind.runtime, RUNTIMES, "a runtime");
+    variant(c.bind.runtime, CONNECT_RUNTIMES, "a runtime");
     if (c.mode !== undefined && c.mode !== null) variant(c.mode, MODES, "a connect mode");
     for (const f of ["model", "effort", "profile"]) optional(c.bind[f], "string", "a string");
 

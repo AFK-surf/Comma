@@ -9,10 +9,41 @@ defmodule Comma.ProviderDisplay do
 
   @user_mention ~r/<@([UW][A-Z0-9]+)(?:\|([^>]*))?>/
   @channel_mention ~r/<#([CG][A-Z0-9]+)(?:\|([^>]*))?>/
+  @broadcast_mention ~r/<!(?:here|channel|everyone|subteam\^[A-Z0-9]+)(?:\|[^>]*)?>/i
   @slack_id_re ~r/^[CDGWU][A-Z0-9]{7,}$/
   @slack_permalink_channel ~r</archives/([CG][A-Z0-9]+)/p\d+>
   @lark_permalink_chat ~r/[?&]openChatId=(oc_[A-Za-z0-9_-]+)/
   @url_split ~r/(https?:\/\/[^\s<>\]\)"'）】，。；、|]+)/u
+
+  @doc """
+  Extracts unique `{user_id, label_or_nil}` tuples from Slack `<@U...>` mentions in `text`.
+  """
+  @spec slack_user_mentions(term()) :: [{String.t(), String.t() | nil}]
+  def slack_user_mentions(text) when is_binary(text) do
+    @user_mention
+    |> Regex.scan(text)
+    |> Enum.map(fn
+      [_, id] ->
+        {id, nil}
+
+      [_, id, label] ->
+        case String.trim(label) do
+          "" -> {id, nil}
+          trimmed -> {id, trimmed}
+        end
+    end)
+    |> Enum.uniq_by(&elem(&1, 0))
+  end
+
+  def slack_user_mentions(_text), do: []
+
+  @doc """
+  Returns whether `text` contains a Slack channel-wide or user-group broadcast
+  (`<!here>`, `<!channel>`, `<!everyone>`, or `<!subteam^...>`).
+  """
+  @spec slack_broadcast?(term()) :: boolean()
+  def slack_broadcast?(text) when is_binary(text), do: Regex.match?(@broadcast_mention, text)
+  def slack_broadcast?(_text), do: false
 
   @doc """
   Formats a resolved channel or group name for display (`#name` for Slack,
@@ -89,30 +120,6 @@ defmodule Comma.ProviderDisplay do
   end
 
   def humanize_text(text, _user_names, _channel_names), do: text
-
-  @doc """
-  Extracts bounded resolved display-name maps (`channels`, `users`, `lark_chats`)
-  from `matter` and its `members` for downstream Home egress sanitization.
-  """
-  @spec display_names(map() | nil) :: map()
-  def display_names(matter) when is_map(matter) do
-    items = [matter | List.wrap(matter["members"])] |> Enum.filter(&is_map/1)
-
-    %{
-      "channels" => items |> collect_slack_channels() |> bound_name_map(16),
-      "users" => items |> collect_users() |> bound_name_map(16),
-      "lark_chats" => items |> collect_lark_chats() |> bound_name_map(16)
-    }
-    |> Map.reject(fn {_k, v} -> v == %{} end)
-  end
-
-  def display_names(_matter), do: %{}
-
-  defp bound_name_map(map, limit) do
-    map
-    |> Enum.take(limit)
-    |> Map.new()
-  end
 
   @doc """
   Deterministically replaces raw Slack channel/user IDs and Feishu/Lark chat

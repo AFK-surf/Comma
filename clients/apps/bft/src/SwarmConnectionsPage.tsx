@@ -26,7 +26,8 @@ import { useConnectionConfirm } from "./connectionConfirm";
 import { CodeBlock, CopyButton, DialogError, writeErrorMessage } from "./dialogs";
 import { showFlash } from "./flash";
 import { PersonPicker } from "./DataPolicyPage";
-import { formatDateTime, formatRelative, humanize } from "./format";
+import { formatDateTime, formatInteger, formatRelative, humanize } from "./format";
+import type { CoverageConnection } from "./groupCoverageApi";
 import { messages } from "./messages";
 import { orgHref, projectHref } from "./navSpec";
 import { useApi, useLastReady, type Resource } from "./resource";
@@ -147,6 +148,7 @@ interface Writes {
   project: string;
   manage: boolean;
   orgAdmin: boolean;
+  coverage: Data["group_coverage"];
   /**
    * Says `notice` in the section the write was made in and reads the page
    * again; settles when that read ends. A failed read keeps the last data and
@@ -236,6 +238,7 @@ export function SwarmConnectionsPage({
           project,
           manage: page.project.role === "admin",
           orgAdmin: page.org_admin,
+          coverage: page.group_coverage,
           notify,
           fail,
         };
@@ -320,6 +323,34 @@ export function SwarmConnectionsPage({
 }
 
 /** A titled column of sections. */
+function ConnectionCoverage({
+  coverage,
+}: {
+  coverage: CoverageConnection | undefined;
+}) {
+  const words = messages.groupCoverage;
+
+  return (
+    <span className="bft-setting-row-sub bft-connection-coverage">
+      {coverage ? (
+        <>
+          <span>{words.sync[coverage.state]}</span>
+          <span>
+            {coverage.state === "synced"
+              ? words.connectionCount(formatInteger(coverage.count))
+              : coverage.state === "observed_only"
+                ? words.groupCount(formatInteger(coverage.count))
+                : words.observedCount(formatInteger(coverage.count))}
+          </span>
+          {coverage.provider === "wecom" ? <span>{words.activeWindow}</span> : null}
+        </>
+      ) : (
+        words.unavailable
+      )}
+    </span>
+  );
+}
+
 function Group({
   title,
   note,
@@ -474,6 +505,11 @@ function FeishuSection({
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
+                  {writes.manage && !connect.disabled ? (
+                    <ConnectionCoverage
+                      coverage={writes.coverage?.[connect.connect_id]}
+                    />
+                  ) : null}
                 </span>
                 {manage ? (
                   <ConnectMenu connect={connect} onAsk={confirm.ask} writes={writes} />
@@ -763,6 +799,11 @@ function LarkSection({ lark, writes }: { lark: Lark; writes: Writes }) {
                         .filter(Boolean)
                         .join(" · ")}
                     </span>
+                    {writes.manage && !connect.disabled ? (
+                      <ConnectionCoverage
+                        coverage={writes.coverage?.[connect.connect_id]}
+                      />
+                    ) : null}
                   </span>
                   {manage ? (
                     <Button
@@ -1294,6 +1335,11 @@ function SlackSection({ slack, writes }: { slack: Slack; writes: Writes }) {
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
+                  {writes.manage && !connect.disabled ? (
+                    <ConnectionCoverage
+                      coverage={writes.coverage?.[connect.connect_id]}
+                    />
+                  ) : null}
                 </span>
                 {connect.install_url ? (
                   <a
@@ -1696,6 +1742,11 @@ function QqSection({ qq, writes }: { qq: Qq; writes: Writes }) {
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
+                  {writes.manage && !connect.disabled ? (
+                    <ConnectionCoverage
+                      coverage={writes.coverage?.[connect.connect_id]}
+                    />
+                  ) : null}
                 </span>
                 {manage ? (
                   <ConnectMenu connect={connect} onAsk={confirm.ask} writes={writes} />
@@ -2021,6 +2072,11 @@ function WecomSection({ wecom, writes }: { wecom: Wecom; writes: Writes }) {
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
+                  {writes.manage && !connect.disabled ? (
+                    <ConnectionCoverage
+                      coverage={writes.coverage?.[connect.connect_id]}
+                    />
+                  ) : null}
                 </span>
                 {manage ? (
                   <ConnectMenu connect={connect} onAsk={confirm.ask} writes={writes} />
@@ -2148,6 +2204,11 @@ function TelegramSection({ telegram, writes }: { telegram: Telegram; writes: Wri
                       ? t.updated(relative(connect.updated_at) ?? "")
                       : null}
                   </span>
+                  {writes.manage && !connect.disabled ? (
+                    <ConnectionCoverage
+                      coverage={writes.coverage?.[connect.connect_id]}
+                    />
+                  ) : null}
                 </span>
                 {manage ? (
                   <ConnectMenu connect={connect} onAsk={confirm.ask} writes={writes} />
@@ -2704,6 +2765,13 @@ function SignalSection({ signal, writes }: { signal: Data["signal"]; writes: Wri
       level={3}
       title={t.signalTitle}
     >
+      {writes.manage && number ? (
+        <ConnectionCoverage
+          coverage={Object.values(writes.coverage ?? {}).find(
+            ({ provider }) => provider === "signal"
+          )}
+        />
+      ) : null}
       {signal.status !== "ok" ? (
         <p className="bft-quiet bft-quiet-inline">{t.signalUnavailable}</p>
       ) : (

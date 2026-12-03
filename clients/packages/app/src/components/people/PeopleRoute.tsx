@@ -1,4 +1,4 @@
-import { getWorkspaceCapabilities } from "@comma/core/contract";
+import { getWorkspaceCapabilities, type TeamColleague } from "@comma/core/contract";
 import { useCall, useTopic, type TaskRequestContact } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
@@ -224,7 +224,26 @@ export function PeopleRoute() {
           orientation="vertical"
           scrollbarVisibility="scroll"
         >
-          {people === null ? (
+          {people === null && value?.error ? (
+            // The read failed: say so and offer it again, instead of reading forever.
+            <div
+              className="flex flex-1 flex-col items-center justify-center gap-lg px-xl text-center"
+              data-testid="people-load-failed"
+            >
+              <span className="text-sm text-balance text-tertiary">
+                {m.people_load_failed()}
+              </span>
+              <Button
+                hierarchy="secondary-gray"
+                onPress={() =>
+                  void call("taskRequests.refresh", {}).catch(() => undefined)
+                }
+                size="sm"
+              >
+                {m.common_retry()}
+              </Button>
+            </div>
+          ) : people === null ? (
             // As Inbox shows it is reading: its own loading, in the rail's middle.
             <PageLoading indicator="spinner" label={m.people_loading()} />
           ) : people.length === 0 ? null : (
@@ -263,10 +282,9 @@ export function PeopleRoute() {
                       key={colleague.bftUserId}
                     >
                       <div className="flex min-w-0 items-center gap-sm">
-                        <UserAvatar
+                        <ColleagueAvatar
+                          colleague={colleague}
                           displayName={displayName}
-                          email={colleague.email ?? ""}
-                          size="xs"
                         />
                         <span className="truncate text-sm text-primary">
                           {displayName}
@@ -315,6 +333,25 @@ export function PeopleRoute() {
       </aside>
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">{detail}</section>
     </div>
+  );
+}
+
+/** A Team colleague's face, read as the list names it: before any connect. */
+function ColleagueAvatar({
+  colleague,
+  displayName,
+}: {
+  colleague: TeamColleague;
+  displayName: string;
+}) {
+  const avatar = useAvatarUrl(colleague.avatar ?? undefined);
+  return (
+    <UserAvatar
+      {...(avatar ? { avatarUrl: avatar } : {})}
+      displayName={displayName}
+      email={colleague.email ?? ""}
+      size="xs"
+    />
   );
 }
 

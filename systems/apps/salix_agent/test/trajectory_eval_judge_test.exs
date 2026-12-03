@@ -93,4 +93,28 @@ defmodule SalixAgent.TrajectoryEvalJudgeTest do
     assert confirmed["metric"] == "confusion"
     assert confirmed["score"] == 0.7
   end
+
+  test "records the judge call without charging the customer's credits" do
+    SalixAgent.DecideFixture.put_env(:llm_metering_mod, SalixAgent.DecideFixture.Meter)
+    SalixAgent.DecideFixture.put_env(:decide_test_pid, SystemsRuntime.Proc.self())
+    SalixAgent.DecideFixture.put_env(:decide_test_deny, false)
+
+    Mock.script([
+      {:final,
+       ~s({"verdicts":[{"metric":"confusion","verdict":"rejected","score":0.0,"reason":"Clear.","evidence":""}]})}
+    ])
+
+    assert {:ok, _judge} =
+             Judge.run(
+               "agent-j",
+               "s1",
+               state(messages()),
+               l1_result([%{metric: "confusion", hits: 1}]),
+               llm_opts: %{"model" => "mock-haiku"}
+             )
+
+    assert_received {:decision_meter_before, before}
+    assert before.entrypoint == "trajectory_eval_judge"
+    assert before.settlement == "record"
+  end
 end

@@ -10,6 +10,11 @@ defmodule BridgeForTeams.StationMembers do
   whose Organization is not active, are refused as removed ones are
   (`workspace_active?/2`).
 
+  A `"cxo"` or `"privacy"` Project (`Memberships.restricted_kinds/0`) is the
+  org owner's alone: only an org owner has a role on its stations (`owner`),
+  explicit grants and org admins have none, and neither app availability nor
+  open enrollment admits anyone to it.
+
   A person the Project's Feishu or Lark app is available to (the app's
   availability range) is a Project `user` for the Group's stations without
   signing in to BridgeForTeams (`app_member_role/2`); `CommaWeb.Stations`
@@ -25,7 +30,7 @@ defmodule BridgeForTeams.StationMembers do
 
   import Ecto.Query
 
-  alias BridgeForTeams.Repo
+  alias BridgeForTeams.{Memberships, Repo}
   alias BridgeForTeams.Schema.{Organization, OrgMembership, Project, ProjectMembership}
 
   @org_managers ~w(owner admin)
@@ -60,20 +65,36 @@ defmodule BridgeForTeams.StationMembers do
 
   # Whoever reaches a Project's Router may have it issue a computer's install command.
   @impl true
-  def open_enrollment?(tenant_id, group_id), do: workspace_active?(tenant_id, group_id) == true
+  def open_enrollment?(tenant_id, group_id),
+    do: workspace_active?(tenant_id, group_id) == true and not restricted?(tenant_id, group_id)
 
   @impl true
   def app_member_role(tenant_id, group_id) do
-    if workspace_active?(tenant_id, group_id) == true, do: {:ok, "user"}, else: :none
+    if workspace_active?(tenant_id, group_id) == true and not restricted?(tenant_id, group_id),
+      do: {:ok, "user"},
+      else: :none
   end
 
   @impl true
   def role(tenant_id, group_id, user_id) do
     with {:ok, user_id} <- Ecto.UUID.cast(user_id),
          %Project{} = project <- project(tenant_id, group_id) do
-      case org_role(project.org_id, user_id) do
-        role when role in @org_managers -> {:ok, role}
-        _ -> project_role(project.id, user_id)
+      case {project.kind in Memberships.restricted_kinds(), org_role(project.org_id, user_id)} do
+        {true, "owner"} ->
+          {:ok, "owner"}
+
+        {true, _role} ->
+          :none
+
+        # Under strict Swarm governance an org admin manages a Swarm's
+        # computers only with an explicit grant (`BridgeForTeams.SwarmGovernance`).
+        {false, role} when role in @org_managers ->
+          if BridgeForTeams.SwarmGovernance.org_derived_admin?(project.org_id, role),
+            do: {:ok, role},
+            else: project_role(project.id, user_id)
+
+        {false, _role} ->
+          project_role(project.id, user_id)
       end
     else
       _ -> :none
@@ -158,6 +179,13 @@ defmodule BridgeForTeams.StationMembers do
             p.status == "active" and is_nil(p.archived_at) and o.status == "active"
       )
     )
+  end
+
+  defp restricted?(tenant_id, group_id) do
+    case project(tenant_id, group_id) do
+      %Project{kind: kind} -> kind in Memberships.restricted_kinds()
+      nil -> false
+    end
   end
 
   defp org_role(org_id, user_id) do

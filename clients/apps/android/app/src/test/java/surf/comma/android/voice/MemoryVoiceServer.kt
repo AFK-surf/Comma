@@ -52,6 +52,9 @@ internal class MemoryVoiceServer {
         return Peer().also { peer -> answers.addLast { Upgrade(peer, protocol) } }
     }
 
+    /** The server accepts the next socket without a readiness request first, as on a resume. */
+    fun accept(): Peer = Peer().also { peer -> answers.addLast { Upgrade(peer) } }
+
     private fun answer(request: Request): Answer {
         requests += request
         return answers.pollFirst()?.invoke(request) ?: Reply(404, "{}")
@@ -62,6 +65,7 @@ internal class MemoryVoiceServer {
     val sockets = WebSocket.Factory { request, listener ->
         val socket = ClientSocket(request, listener, pending)
         if (down) {
+            requests += request
             pending.addLast { listener.onFailure(socket, IOException("unreachable"), null) }
             return@Factory socket
         }

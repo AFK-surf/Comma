@@ -523,6 +523,201 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     refute_received {:triage_consumer_called, _, _}
   end
 
+  test "a human thread_broadcast mention reaches the Router in the parent thread and deduplicates twin callbacks",
+       %{connect: connect} do
+    root_ts = "1787019070.000001"
+    reply_ts = "1787019071.000001"
+
+    broadcast =
+      connect
+      |> root_envelope("Ev-broadcast-mention-msg")
+      |> put_in(["event", "subtype"], "thread_broadcast")
+      |> put_in(["event", "text"], "这个日程之后都取消吧 <@#{connect["bot_user_id"]}>")
+      |> put_in(["event", "ts"], reply_ts)
+      |> put_in(["event", "event_ts"], reply_ts)
+      |> put_in(["event", "thread_ts"], root_ts)
+      |> put_in(["event", "root"], %{"ts" => root_ts, "thread_ts" => root_ts})
+
+    assert callback(connect, broadcast) == {:ok, :accepted}
+    settle_receive({:mirrored, %{"message_ts" => ^reply_ts}})
+    settle_receive({:explicit_mention_delivery, agent_id, payload, delivery_opts})
+    assert agent_id == connect["inbound_agent_id"]
+    assert payload.content =~ "thread #{root_ts}"
+
+    assert ThreadRouteOwner.lookup(
+             route_scope(connect, put_in(broadcast, ["event", "thread_ts"], root_ts))
+           ) == {:ok, :legacy}
+
+    {:ok, conversation} = SalixIM.RouterConversationInput.ensure(connect["group_id"])
+
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        connect["group_id"],
+        conversation["conversation_id"]
+      )
+
+    delivered =
+      Enum.find(messages, &(&1["source_message_id"] == delivery_opts[:source_message_id]))
+
+    assert delivered["metadata"]["thread_ts"] == root_ts
+    assert delivered["metadata"]["message_ts"] == reply_ts
+
+    # If Slack also sends a twin `app_mention` carrying `thread_broadcast` for
+    # the same message, durable deduplication collapses it to one delivery.
+    twin_mention =
+      broadcast
+      |> Map.put("event_id", "Ev-broadcast-mention-app")
+      |> put_in(["event", "type"], "app_mention")
+
+    assert callback(connect, twin_mention) == {:ok, :accepted}
+
+    {:ok, messages_after_twin} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        connect["group_id"],
+        conversation["conversation_id"]
+      )
+
+    assert Enum.count(
+             messages_after_twin,
+             &(&1["source_message_id"] == delivery_opts[:source_message_id])
+           ) == 1
+
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 100)
+
+    # A thread_broadcast omitting top-level `thread_ts` still falls back to `root`.
+    root_only_ts = "1787019072.000001"
+
+    root_only_broadcast =
+      broadcast
+      |> Map.put("event_id", "Ev-broadcast-mention-root-only")
+      |> update_in(["event"], &Map.delete(&1, "thread_ts"))
+      |> put_in(["event", "ts"], root_only_ts)
+      |> put_in(["event", "event_ts"], root_only_ts)
+      |> put_in(["event", "root"], %{"ts" => root_ts})
+
+    assert callback(connect, root_only_broadcast) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, root_only_payload, root_only_opts})
+    assert root_only_payload.content =~ "thread #{root_ts}"
+
+    {:ok, messages_after_root_only} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        connect["group_id"],
+        conversation["conversation_id"]
+      )
+
+    root_only_delivered =
+      Enum.find(
+        messages_after_root_only,
+        &(&1["source_message_id"] == root_only_opts[:source_message_id])
+      )
+
+    assert root_only_delivered["metadata"]["thread_ts"] == root_ts
+    assert root_only_delivered["metadata"]["message_ts"] == root_only_ts
+  end
+
+  test "a human thread_broadcast reply continues an owned thread and respects leave and recipient checks",
+       %{connect: connect} do
+    root = human_mention_envelope(connect, "Ev-broadcast-cont-root", "1787019080.000001")
+    root_ts = root["event"]["ts"]
+    assert callback(connect, root) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, _, _})
+
+    continuation =
+      connect
+      |> root_envelope("Ev-broadcast-cont-reply")
+      |> put_in(["event", "subtype"], "thread_broadcast")
+      |> put_in(["event", "text"], "同步到频道给大家看一下")
+      |> put_in(["event", "ts"], "1787019081.000001")
+      |> put_in(["event", "event_ts"], "1787019081.000001")
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(connect, continuation) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, cont_payload, _})
+    assert cont_payload.content =~ "thread #{root_ts}"
+
+    other_recipient =
+      continuation
+      |> Map.put("event_id", "Ev-broadcast-cont-other")
+      |> put_in(["event", "ts"], "1787019082.000001")
+      |> put_in(["event", "event_ts"], "1787019082.000001")
+      |> put_in(["event", "text"], "<@U_SOMEONE_ELSE> 你看一下这个")
+
+    assert callback(connect, other_recipient) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+
+    identity = [
+      connect["group_id"],
+      connect["connect_id"],
+      connect["workspace_id"],
+      connect["bot_user_id"],
+      root["event"]["channel"],
+      root_ts
+    ]
+
+    assert :ok = apply(SalixStore.SlackRouterThreadParticipations, :mark_left, identity)
+
+    left_broadcast =
+      continuation
+      |> Map.put("event_id", "Ev-broadcast-cont-left")
+      |> put_in(["event", "ts"], "1787019083.000001")
+      |> put_in(["event", "event_ts"], "1787019083.000001")
+
+    assert callback(connect, left_broadcast) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+
+    return_broadcast =
+      left_broadcast
+      |> Map.put("event_id", "Ev-broadcast-cont-return")
+      |> put_in(["event", "ts"], "1787019084.000001")
+      |> put_in(["event", "event_ts"], "1787019084.000001")
+      |> put_in(["event", "text"], "<@#{connect["bot_user_id"]}> 回来继续处理")
+
+    assert callback(connect, return_broadcast) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, return_payload, _})
+    assert return_payload.content =~ "thread #{root_ts}"
+    assert apply(SalixStore.SlackRouterThreadParticipations, :status, identity) == :participating
+  end
+
+  test "a human thread_broadcast mention is admitted on a non-provisioned connect while plain message mentions stay ignored",
+       %{connect: connect} do
+    legacy_connect =
+      update_connect!(connect, %{
+        "triage_provisioned_at" => nil,
+        "approved_channel_id" => nil,
+        "triage_enabled" => false
+      })
+
+    root_ts = "1787019090.000001"
+    reply_ts = "1787019091.000001"
+
+    broadcast =
+      legacy_connect
+      |> root_envelope("Ev-legacy-broadcast-mention")
+      |> put_in(["event", "channel"], "C_LEGACY_CHANNEL")
+      |> put_in(["event", "subtype"], "thread_broadcast")
+      |> put_in(["event", "text"], "取消这个安排 <@#{legacy_connect["bot_user_id"]}>")
+      |> put_in(["event", "ts"], reply_ts)
+      |> put_in(["event", "event_ts"], reply_ts)
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(legacy_connect, broadcast) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, agent_id, payload, _opts})
+    assert agent_id == legacy_connect["inbound_agent_id"]
+    assert payload.content =~ "thread #{root_ts}"
+
+    plain_message_mention =
+      legacy_connect
+      |> root_envelope("Ev-legacy-plain-msg-mention")
+      |> put_in(["event", "channel"], "C_LEGACY_CHANNEL")
+      |> put_in(["event", "text"], "<@#{legacy_connect["bot_user_id"]}> plain message")
+      |> put_in(["event", "ts"], "1787019092.000001")
+      |> put_in(["event", "event_ts"], "1787019092.000001")
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(legacy_connect, plain_message_mention) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+  end
+
   for name <- ["notion_owner_table", "jenkins_mcp"] do
     fixture_path = Path.join([__DIR__, "fixtures", "slack_recipient_incident", name <> ".json"])
     @external_resource fixture_path

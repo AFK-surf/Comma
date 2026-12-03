@@ -17,6 +17,7 @@ config :ex_unit, assert_receive_timeout: 30_000
 # Tests bind configuration per test process with SystemsRuntime.Test, so a
 # swapped module or URL never leaks into another test.
 config :systems_runtime, scoped_env: true
+config :salix_im, group_coverage_dashboard_names_since: ~U[1970-01-01 00:00:00Z]
 
 # Tests and MIX_ENV=test scripts do not reach the real network: a connection
 # to a host other than this machine fails the test that made it
@@ -199,6 +200,7 @@ config :salix_im, :mention_reply_latency, false
 config :salix_im, :directory_sync, false
 # Collaborative Task pre-wake gate timers run only when a test opts in.
 config :salix_im, :collaboration_wake_gate_enabled, false
+config :salix_im, :triage_intake_gate, nil
 # The meeting projection's drift audit lists the shared S3 fake every 5 minutes
 # beside every test, and a SystemsSim world that hosts the fake fails on a call
 # from outside it. A test starts its own auditor (salix_meet_test.exs).
@@ -293,6 +295,7 @@ config :comma_core, :mini_apps,
   link_base_url: "http://127.0.0.1:5174/a/"
 
 config :comma_core, :comma_to_cft_swarm_requests_enabled, true
+config :comma_core, :cmft_swarm_task_requests_enabled, true
 
 config :comma_core, Oban,
   name: Comma.Oban,
@@ -449,6 +452,7 @@ config :bridge_for_teams_core, BridgeForTeams.DailyBrief.Retention, enabled: fal
 config :bridge_for_teams_core, BridgeForTeams.ContextLifecycle.Worker, enabled: false
 config :bridge_for_teams_core, BridgeForTeams.DailyBrief.DeliveryWorker, enabled: false
 config :bridge_for_teams_core, BridgeForTeams.OwnerNotifications.Worker, enabled: false
+config :bridge_for_teams_core, BridgeForTeams.DreamingDistillation.Worker, enabled: false
 
 # Ephemeral HTTP port for the web suite.
 config :bridge_for_teams_web,
@@ -486,7 +490,8 @@ config :salix_im,
   lark_socket_runtime: false,
   wecom_socket_runtime: false,
   slack_router_status: false,
-  private_chat_status: false
+  private_chat_status: false,
+  lark_suite_progress_card: false
 
 # Off the default :4400 so a running dev node doesn't collide with the test
 # boot. E2E tests can still choose a free port before the app starts.
@@ -608,3 +613,4 @@ config :salix_store, :oauth_endpoint_overrides, %{
 
 # Comma for Teams requests to a member's own personal Comma (see config.exs).
 config :comma_core, cft_to_personal_handoff_enabled: true
+config :comma_core, cft_to_personal_colleague_handoff_enabled: true

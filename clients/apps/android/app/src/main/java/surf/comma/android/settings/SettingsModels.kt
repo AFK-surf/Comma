@@ -63,7 +63,7 @@ enum class SettingsProblem { NETWORK, NAME_EMPTY, NAME_TOO_LONG, AVATAR_TOO_LARG
 /** A change that did not stick. The screen reverts to the server's value and says why. */
 enum class SettingsAction {
     LOAD_PROFILE, RENAME, CHANGE_AVATAR, REMOVE_AVATAR, LABEL_POLICY, LOAD_DEVICES, REMOVE_DEVICE, REMOVE_OTHER_DEVICES,
-    THEME, TEXT_SIZE, LANGUAGE, GLASS,
+    THEME, TEXT_SIZE, LANGUAGE, GLASS, PERSONAL_MEETING_BOT,
 }
 data class SettingsNotice(val action: SettingsAction, val problem: SettingsProblem)
 

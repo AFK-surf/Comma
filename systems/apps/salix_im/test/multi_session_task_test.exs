@@ -117,7 +117,7 @@ defmodule SalixIM.MultiSessionTaskTest do
     @impl true
     def update_github(_group_id, _conversation_id, _github), do: :ok
     @impl true
-    def terminal_urls(_group_id, _conversation_ids), do: %{}
+    def terminal_urls(_group_id, _conversation_ids, _viewer), do: %{}
     @impl true
     def task_status(_group_id, _conversation_id, _status), do: :ok
 
@@ -661,6 +661,10 @@ defmodule SalixIM.MultiSessionTaskTest do
                direct_msg,
                parts.primary["participant_id"]
              )
+
+      # The Task's line in a list follows its transcript, which shows the handoff.
+      assert {:ok, %{"latest_agent_text" => "@lead Please tighten this boundary check."}} =
+               Conversations.get_group_conversation_record(f.group, conv_id)
 
       # Leading @all from any worker wakes everyone else in the group chat
       {:ok, all_res} =

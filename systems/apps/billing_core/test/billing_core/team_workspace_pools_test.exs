@@ -2104,7 +2104,9 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     assert %{allowed?: false, exhaustion_scope: :team_member_cap, balance_snapshot: 40} =
              authorize.(member_ba, 41, at)
 
-    assert {:ok, %{pool_debit: 40, charged_credits: 50, grace_credits: 10, balance_after: 700}} =
+    # The member cap gates admission only: without a seat window the pool
+    # still pays the whole in-flight tail past the cap (no grace).
+    assert {:ok, %{pool_debit: 50, charged_credits: 50, grace_credits: 0, balance_after: 690}} =
              charge.(member_ba, "in-flight-tail", 50, at, %{})
 
     assert %{allowed?: true, balance_snapshot: 10} = authorize.(personal_ba, 10, at)
@@ -2115,9 +2117,9 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
                 window_id: nil,
                 cft_shares_pool: true,
                 cft_used_credits: 200,
-                remaining_credits: 700,
+                remaining_credits: 690,
                 expiring_credits: 0,
-                prepaid_credits: 700,
+                prepaid_credits: 690,
                 active_grants: [%{"id" => prepaid_id}]
               },
               members_by_bft_user_id: %{
@@ -2127,7 +2129,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
 
     assert prepaid_id == prepaid.id
 
-    assert {:ok, %{used_credits: 110, pool_remaining_credits: 700, cft_shares_pool: true}} =
+    assert {:ok, %{used_credits: 110, pool_remaining_credits: 690, cft_shares_pool: true}} =
              TeamWorkspacePools.get_member_summary(member_ba, at, repo: repo)
 
     rebound_ba = TeamWorkspacePools.member_billing_account_id("ws_payg_rebound")
@@ -2153,7 +2155,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     assert debits == [%{grant_id: expiring.id, credits: 80}, %{grant_id: prepaid.id, credits: 20}]
     assert %{allowed?: true, balance_snapshot: 100} = authorize.(rebound_ba, 100, next_month)
 
-    assert {:ok, %{pool: %{remaining_credits: 680, used_credits: 100, cft_used_credits: 100}}} =
+    assert {:ok, %{pool: %{remaining_credits: 670, used_credits: 100, cft_used_credits: 100}}} =
              TeamWorkspacePools.get_org_usage_snapshot(org_id, next_month, repo: repo)
   end
 
@@ -2328,8 +2330,56 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     assert {:ok, _} =
              BillingCore.OrgBillingControls.update(org_id, %{"daily_spend_cap_credits" => 80})
 
-    assert %{allowed?: false, cap_period: :daily, cap_remaining_credits: 0} =
-             authorize.(org_ba, 0, at)
+    # A used-up cap stops paid calls but not a confirmed free (0-credit) call.
+    # Old behavior: `remaining == 0` refused the free call too.
+    for account <- [org_ba, member_ba] do
+      assert %{allowed?: true, exhaustion_scope: nil} = authorize.(account, 0, at)
+
+      assert %{
+               allowed?: false,
+               exhaustion_scope: :org_spend_cap_exceeded,
+               cap_period: :daily,
+               cap_remaining_credits: 0
+             } = authorize.(account, 1, at)
+    end
+
+    # LLMMetering prices an unpriced paid call at 1 credit, so it cannot pass
+    # a used-up cap as free. It checks the cap now, so use up today's cap.
+    repo.query!(
+      """
+      INSERT INTO credit_ledger (
+        id, billing_account_id, source_key, resource_kind, provider, sku,
+        pricing_components, calculated_credits, charged_credits, grace_credits,
+        balance_after, status, inserted_at
+      ) VALUES (
+        'org-cap-today', $1, 'org-cap-today', 'llm', 'test_provider', 'test_sku',
+        '{}', 80, 80, 0, 0, 'charged', $2
+      )
+      """,
+      [org_ba, SystemsClock.utc_now()]
+    )
+
+    assert {:error, {:billing_unavailable, %{exhaustion_scope: :org_spend_cap_exceeded}}} =
+             LLMMetering.before_llm_call(%{
+               repo: repo,
+               billing_account_id: org_ba,
+               provider: "openrouter",
+               model: "openrouter/paid-model"
+             })
+
+    # A suspended member stays refused even for a free call.
+    assert :ok =
+             TeamWorkspacePools.suspend_member_cap(%{
+               repo: repo,
+               org_id: org_id,
+               bft_user_id: "lin",
+               workspace_id: workspace,
+               binding_id: "lin-binding",
+               binding_version: 2,
+               at: at
+             })
+
+    assert %{allowed?: false, reason: "account_inactive"} = authorize.(member_ba, 0, at)
 
     assert :ok =
              LLMMetering.before_llm_call(%{

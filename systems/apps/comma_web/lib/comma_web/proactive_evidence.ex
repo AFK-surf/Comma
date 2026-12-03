@@ -30,8 +30,6 @@ defmodule CommaWeb.ProactiveEvidence do
   @text_bytes 200
   @web_title_chars 160
   @web_text_chars 1_200
-  @slack_user_mention_re ~r/<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/
-  @slack_broadcast_re ~r/<!(?:here|channel|everyone)(?:\|[^>]*)?>/i
   # People answer a channel message in the channel as often as in its thread;
   # the hour after it holds the answer.
   @channel_window 3600
@@ -47,16 +45,13 @@ defmodule CommaWeb.ProactiveEvidence do
   @sensitive_path_re ~r/(?:^|[\/._-])(unsubscribe|opt[-_]?out|manage[-_]?preferences|email[-_]?preferences|tracking|pixel|beacon|open\.php|click\.php|auth|oauth\d*|login|sign[-_]?in|sso|verify|confirm|activate|reset|password|magic|token|invite|invitation|billing|invoice|receipt|checkout|payment|redirect|redir|goto)(?:$|[\/._-])/i
   @token_segment_re ~r/\/(?:[a-f0-9]{24,}|(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{24,})(?:\/|$)/
   @asset_ext_re ~r/\.(png|jpe?g|gif|webp|svg|ico|css|js|woff2?|ttf|eot|pdf|zip|tar|gz|mp4|mov|mp3|wav)$/i
-  @https_url_re ~r/https:\/\/[^\s<>\]\)"'）】，。；、|]+/u
-  @trailing_url_punct ~r/[.,;:!?)\]\}'"]+$/
 
   @doc "Public HTTPS content URLs found in `text`, normalized and filtered by `sanitize_public_fetch_url/1`."
   def external_urls(text) when is_binary(text) do
-    @https_url_re
-    |> Regex.scan(text)
-    |> List.flatten()
-    |> Enum.flat_map(fn raw ->
-      case sanitize_public_fetch_url(clean_url(raw)) do
+    text
+    |> Comma.ProactiveText.scan_https_urls()
+    |> Enum.flat_map(fn url ->
+      case sanitize_public_fetch_url(url) do
         {:ok, clean} -> [clean]
         :error -> []
       end
@@ -65,10 +60,6 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   def external_urls(_text), do: []
-
-  defp clean_url(url) do
-    Regex.replace(@trailing_url_punct, url, "")
-  end
 
   @doc """
   Shared policy boundary for every automatic third-party Exa URL fetch
@@ -145,16 +136,16 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   @doc "The links of a matter to read, newest item first, at most #{@limit}."
-  def targets(matter, opts \\ []) do
+  def targets(matter) do
     [matter]
     |> ProactiveMatters.items()
     |> Enum.sort_by(&(get_in(&1, ["facts", "ts"]) || ""), :desc)
-    |> Enum.flat_map(&targets_of(&1, opts))
+    |> Enum.flat_map(&targets_of/1)
     |> Enum.uniq()
     |> Enum.take(@limit)
   end
 
-  defp targets_of(item, opts) do
+  defp targets_of(item) do
     text = Enum.map_join([item["url"], item["excerpt"]], "\n", &(&1 || ""))
 
     runs =
@@ -198,8 +189,7 @@ defmodule CommaWeb.ProactiveEvidence do
             channel_id: channel,
             channel_name: channel_name,
             user_names: user_names,
-            channel_names: channel_names,
-            owner_named?: Keyword.get(opts, :owner_named?)
+            channel_names: channel_names
           }
 
           [{:slack, url, {:thread, owner, since, ctx}}]
@@ -297,7 +287,7 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   @doc "Reads the matter's links with the owner's managed grants and bounded Exa web contents."
-  def linked(workspace, owner, sources, matter, opts \\ []) do
+  def linked(workspace, owner, sources, matter) do
     grants =
       for %{"enabled" => true, "kind" => "managed_oauth", "appId" => app} = source <-
             sources || [],
@@ -320,7 +310,7 @@ defmodule CommaWeb.ProactiveEvidence do
         end
     end
 
-    targets = targets(matter, opts)
+    targets = targets(matter)
 
     slack_scope =
       with true <- Enum.any?(targets, &(elem(&1, 0) == :slack)),
@@ -369,9 +359,16 @@ defmodule CommaWeb.ProactiveEvidence do
       "merged" => issue["merged"]
     }
 
-    if Map.has_key?(issue, "draft"),
-      do: Map.put(summary, "draft", issue["draft"] == true),
-      else: summary
+    summary =
+      if Map.has_key?(issue, "draft"),
+        do: Map.put(summary, "draft", issue["draft"] == true),
+        else: summary
+
+    summary
+    |> maybe_put("author", issue_author(issue))
+    |> maybe_put("merged_at", issue["merged_at"])
+    |> maybe_put("closed_at", issue["closed_at"])
+    |> maybe_put("updated_at", issue["updated_at"])
   end
 
   defp summarize(
@@ -382,7 +379,6 @@ defmodule CommaWeb.ProactiveEvidence do
     truncated? = body["has_more"] == true
     starter = message_sender_name(root, ctx)
     has_broadcast? = thread_has_broadcast?(messages)
-    owner_named? = thread_owner_named?(messages, ctx)
 
     %{
       "kind" => "slack_thread",
@@ -395,7 +391,6 @@ defmodule CommaWeb.ProactiveEvidence do
     |> maybe_put("starter", starter)
     |> maybe_put("root", if(length(messages) > @thread_tail, do: brief(root, ctx)))
     |> maybe_put("has_broadcast", if(has_broadcast?, do: true))
-    |> maybe_put("owner_named", if(owner_named?, do: true))
     |> maybe_put("truncated", if(truncated?, do: true))
     |> maybe_put_channel(resolve_channel_name(ctx))
   end
@@ -446,6 +441,11 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   defp summarize(_kind, _body), do: nil
+
+  defp issue_author(%{"user" => %{"login" => login}}) when is_binary(login) and login != "",
+    do: login
+
+  defp issue_author(_issue), do: nil
 
   defp maybe_put(summary, _key, value) when value in [nil, ""], do: summary
   defp maybe_put(summary, key, value), do: Map.put(summary, key, value)
@@ -517,31 +517,15 @@ defmodule CommaWeb.ProactiveEvidence do
 
   defp owner_mentioned?(messages, owner) when is_binary(owner) and owner != "" do
     Enum.any?(messages, fn msg ->
-      case msg["text"] do
-        text when is_binary(text) ->
-          @slack_user_mention_re
-          |> Regex.scan(text, capture: :all_but_first)
-          |> Enum.any?(fn [id] -> id == owner end)
-
-        _ ->
-          false
-      end
+      msg["text"]
+      |> Comma.ProviderDisplay.slack_user_mentions()
+      |> Enum.any?(fn {id, _label} -> id == owner end)
     end)
   end
 
   defp thread_has_broadcast?(messages) do
-    Enum.any?(messages, fn msg ->
-      is_binary(msg["text"]) and Regex.match?(@slack_broadcast_re, msg["text"])
-    end)
+    Enum.any?(messages, &Comma.ProviderDisplay.slack_broadcast?(&1["text"]))
   end
-
-  defp thread_owner_named?(messages, %{owner_named?: matcher}) when is_function(matcher, 1) do
-    Enum.any?(messages, fn msg ->
-      is_binary(msg["text"]) and matcher.(msg["text"]) == true
-    end)
-  end
-
-  defp thread_owner_named?(_messages, _ctx), do: false
 
   defp bot_message?(%{} = message) do
     message["subtype"] == "bot_message" or
@@ -595,10 +579,9 @@ defmodule CommaWeb.ProactiveEvidence do
     raw_text = message["text"] || ""
 
     resolved_users =
-      @slack_user_mention_re
-      |> Regex.scan(raw_text, capture: :all_but_first)
-      |> List.flatten()
-      |> Enum.reduce(user_names, fn id, acc ->
+      raw_text
+      |> Comma.ProviderDisplay.slack_user_mentions()
+      |> Enum.reduce(user_names, fn {id, _label}, acc ->
         case resolve_user_name(id, team_id, acc) do
           name when is_binary(name) -> Map.put(acc, id, name)
           _ -> acc

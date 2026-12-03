@@ -4,7 +4,7 @@ defmodule SalixIM.ChatPresenceTest do
   require SystemsRuntime.Proc
 
   alias SalixIM.{ChatPresence, LarkInbound, ProviderConnects, ProviderHTTP, SignalConnects}
-  alias SalixIM.ChatPresence.{Observed, Slack, Worker}
+  alias SalixIM.ChatPresence.{Dashboard, Observed, Slack, Worker}
   alias SalixIM.Provider.Slack.AudiencePlacement
   alias SalixIM.ProviderObservations
   alias SalixStore.{CasRecord, IMChatPresence, Ids, Keys, Repo, S3}
@@ -136,6 +136,27 @@ defmodule SalixIM.ChatPresenceTest do
 
       SystemsClock.advance(2 * @day_ms + 1)
       assert %{exact_total: nil, freshness: %{stale_connects: 1}} = coverage(ctx, [connect])
+    end
+
+    test "#{provider} records the bot added by a person outside the Group's inbound whitelist",
+         ctx do
+      provider = unquote(provider)
+      connect = connect(ctx, provider, %{"events" => "socket"})
+
+      assert {:ok, _} =
+               CasRecord.update(Keys.ctl_group(ctx.group), fn group ->
+                 Map.put(group, "inbound_whitelist", %{"restricted" => true, "members" => []})
+               end)
+
+      # The operator is on no list: no welcome, nothing for the Router, but
+      # the bot's presence in the chat is real.
+      dispatch(connect, @join, "oc_outsider", now_ms())
+
+      assert [[true]] =
+               Repo.query!(
+                 "SELECT present FROM im_chat_presence WHERE tenant_id = $1 AND chat_id = $2",
+                 [ctx.tenant, "oc_outsider"]
+               ).rows
     end
 
     test "#{provider} join, removal and disband use the verified socket ingress", ctx do
@@ -648,6 +669,293 @@ defmodule SalixIM.ChatPresenceTest do
              ).rows
 
     assert %{exact_total: 5, buckets: %{external: 2, internal: 1}} = coverage(ctx, [connect])
+  end
+
+  test "dashboard shows only verified public names and paginates without provider IDs", ctx do
+    connect = slack_connect(ctx)
+    assert :ok = ChatPresence.register_connect(connect)
+    assert {:ok, lease} = ChatPresence.claim_due()
+
+    channels =
+      for i <- 1..51 do
+        slack_channel("C_fixture_#{i}", %{
+          "name" => if(i == 1, do: "restricted-name", else: "engineering-#{i}"),
+          "is_channel" => true,
+          "is_private" => i == 1,
+          "is_ext_shared" => true
+        })
+      end
+
+    stub_slack(fn
+      "users.list", _ ->
+        slack_data("members", [])
+
+      "users.conversations", %{"cursor" => "40"} ->
+        slack_data("channels", Enum.drop(channels, 40))
+
+      "users.conversations", %{"cursor" => "20"} ->
+        slack_data("channels", Enum.slice(channels, 20, 20), "40")
+
+      "users.conversations", _ ->
+        slack_data("channels", Enum.take(channels, 20), "20")
+    end)
+
+    assert :ok = ChatPresence.reconcile(lease)
+    dashboard = ChatPresence.Dashboard
+    filters = %{group_id: nil, provider: "slack", boundary: "external", offset: 0}
+    assert {:ok, first} = dashboard.chats(ctx.tenant, [ctx.group], filters)
+    assert first.summary.exact_total == 51
+    assert length(first.items) == 50
+    assert first.next_cursor == "50"
+    assert first.previous_cursor == nil
+    assert Enum.count(first.items, &is_nil(&1.name)) == 1
+    assert Enum.any?(first.items, &(&1.name == "engineering-2"))
+
+    key = :group_coverage_dashboard_names_since
+    since = SystemsRuntime.get_env(:salix_im, key)
+    SystemsRuntime.put_env(:salix_im, key, nil)
+
+    try do
+      assert {:ok, %{items: masked}} = dashboard.chats(ctx.tenant, [ctx.group], filters)
+      assert length(masked) == 50
+      assert Enum.all?(masked, &is_nil(&1.name))
+    after
+      SystemsRuntime.put_env(:salix_im, key, since)
+    end
+
+    refute inspect(first.items) =~ "C_fixture_"
+    refute inspect(first.items) =~ "restricted-name"
+
+    assert {:ok, second} = dashboard.chats(ctx.tenant, [ctx.group], %{filters | offset: 50})
+    assert length(second.items) == 1
+    assert second.next_cursor == nil
+    assert second.previous_cursor == "0"
+
+    # A newer partial observation withdraws the presentation name until another full pass.
+    SystemsClock.advance(1)
+    observe(connect, "C_fixture_2", "slack:shared:C_fixture_2", "global", "external")
+    assert {:ok, next} = dashboard.chats(ctx.tenant, [ctx.group], filters)
+    refute Enum.any?(next.items, &(&1.name == "engineering-2"))
+  end
+
+  test "a warm coverage summary avoids S3 and tracks connect lifecycle changes", ctx do
+    connect = slack_connect(ctx)
+    groups = [ctx.group]
+
+    S3.Fake.reset_read_log()
+    assert {:ok, %{per_provider: [%{provider: "slack"}]}} = Dashboard.summary(ctx.tenant, groups)
+    assert Enum.any?(S3.Fake.read_log(), &match?({:list, _, _}, &1))
+
+    S3.Fake.reset_read_log()
+    assert {:ok, %{per_provider: [%{provider: "slack"}]}} = Dashboard.summary(ctx.tenant, groups)
+    assert S3.Fake.read_log() == []
+
+    assert :ok = ProviderConnects.disable_im_connect(ctx.tenant, ctx.group, connect["connect_id"])
+    assert {:ok, %{per_provider: [], exact_total: 0}} = Dashboard.summary(ctx.tenant, groups)
+
+    assert :ok = ProviderConnects.enable_im_connect(ctx.tenant, ctx.group, connect["connect_id"])
+
+    assert {:ok, %{per_provider: [%{provider: "slack"}]}} = Dashboard.summary(ctx.tenant, groups)
+  end
+
+  test "Slack names from before a rollback stay hidden when publication restarts", ctx do
+    key = :group_coverage_dashboard_names_since
+    since = SystemsRuntime.get_env(:salix_im, key)
+    on_exit(fn -> SystemsRuntime.put_env(:salix_im, key, since) end)
+
+    connect = slack_connect(ctx)
+    assert :ok = ChatPresence.register_connect(connect)
+    assert {:ok, lease} = ChatPresence.claim_due()
+
+    channel =
+      slack_channel("C_converted", %{
+        "name" => "formerly-public",
+        "is_channel" => true,
+        "is_private" => false,
+        "is_ext_shared" => true
+      })
+
+    stub_slack(fn
+      "users.list", _ -> slack_data("members", [])
+      "users.conversations", _ -> slack_data("channels", [channel])
+    end)
+
+    SystemsClock.advance(1_000)
+    assert :ok = ChatPresence.reconcile(lease)
+
+    groups = [ctx.group]
+    filters = %{group_id: nil, provider: "slack", boundary: nil, offset: 0}
+
+    assert {:ok, %{items: [%{name: "formerly-public"}]}} =
+             Dashboard.chats(ctx.tenant, groups, filters)
+
+    SystemsRuntime.put_env(:salix_im, key, nil)
+    assert {:ok, %{items: [%{name: nil}]}} = Dashboard.chats(ctx.tenant, groups, filters)
+
+    # The old ingress consumes the conversion without updating the coverage projection.
+    still_public = %{channel | "id" => "C_public", "name" => "engineering"}
+    converted = %{channel | "is_private" => true}
+
+    stub_slack(fn
+      "users.list", _ -> slack_data("members", [])
+      "users.conversations", _ -> slack_data("channels", [converted, still_public])
+    end)
+
+    SystemsClock.advance(1_000)
+    SystemsRuntime.put_env(:salix_im, key, SystemsClock.utc_now())
+    assert {:ok, %{items: [%{name: nil}]}} = Dashboard.chats(ctx.tenant, groups, filters)
+
+    assert :ok = ChatPresence.request_refresh(connect)
+    SystemsClock.advance(6_000)
+    assert {:ok, lease} = ChatPresence.claim_due()
+    SystemsClock.advance(1_000)
+    assert :ok = ChatPresence.reconcile(lease)
+
+    assert {:ok, %{items: [%{name: nil}, %{name: "engineering"}]}} =
+             Dashboard.chats(ctx.tenant, groups, filters)
+  end
+
+  test "a signed Slack private conversion withdraws the public name and fences an in-flight snapshot",
+       ctx do
+    connect = slack_connect(ctx)
+    assert :ok = ChatPresence.register_connect(connect)
+    assert {:ok, lease} = ChatPresence.claim_due()
+
+    channel =
+      slack_channel("C_public", %{
+        "name" => "engineering",
+        "is_channel" => true,
+        "is_private" => false,
+        "is_ext_shared" => true
+      })
+
+    stub_slack(fn
+      "users.list", _ -> slack_data("members", [])
+      "users.conversations", _ -> slack_data("channels", [channel])
+    end)
+
+    assert :ok = ChatPresence.reconcile(lease)
+    filters = %{group_id: nil, provider: "slack", boundary: nil, offset: 0}
+    groups = [ctx.group]
+
+    assert {:ok, %{items: [%{name: "engineering"}]}} =
+             Dashboard.chats(ctx.tenant, groups, filters)
+
+    assert :ok = ChatPresence.request_refresh(connect)
+    SystemsClock.advance(6_000)
+    assert {:ok, old_lease} = ChatPresence.claim_due()
+    SystemsClock.advance(1_000)
+
+    slack_private_conversion(connect, "C_public")
+
+    assert {:ok, %{items: [%{name: nil}]}} = Dashboard.chats(ctx.tenant, groups, filters)
+
+    assert {:error, :stale_lease} = ChatPresence.reconcile(old_lease)
+    assert {:ok, %{items: [%{name: nil}]}} = Dashboard.chats(ctx.tenant, groups, filters)
+  end
+
+  test "a private conversion during first enumeration cannot certify an empty install", ctx do
+    connect = slack_connect(ctx)
+    assert :ok = ChatPresence.register_connect(connect)
+    assert {:ok, lease} = ChatPresence.claim_due()
+    SystemsClock.advance(1_000)
+
+    channel =
+      slack_channel("C_first", %{
+        "name" => "formerly-public",
+        "is_channel" => true,
+        "is_private" => false,
+        "is_ext_shared" => true
+      })
+
+    stub_slack(fn
+      "users.list", _ ->
+        slack_data("members", [])
+
+      "users.conversations", _ ->
+        fetched = slack_data("channels", [channel])
+        slack_private_conversion(connect, "C_first")
+        fetched
+    end)
+
+    assert {:error, :stale_lease} = ChatPresence.reconcile(lease)
+    filters = %{group_id: nil, provider: "slack", boundary: nil, offset: 0}
+
+    assert {:ok, %{items: [], summary: %{exact_total: nil}}} =
+             Dashboard.chats(ctx.tenant, [ctx.group], filters)
+
+    assert [[nil, nil]] =
+             Repo.query!(
+               "SELECT dashboard_name, dashboard_name_verified_at FROM im_chat_presence WHERE tenant_id = $1 AND chat_id = 'C_first'",
+               [ctx.tenant]
+             ).rows
+  end
+
+  test "coverage detail uses the current allowlist when the overview version is stale", ctx do
+    groups = [ctx.group]
+    filters = %{group_id: nil, provider: nil, boundary: nil, offset: 0}
+    assert {:ok, %{exact_total: 0}} = Dashboard.summary(ctx.tenant, groups)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      payload =
+        case conn.path_info do
+          ["botfixture", "getMe"] ->
+            %{"ok" => true, "result" => %{"id" => 42, "username" => "fixture_bot"}}
+
+          ["botfixture", _command] ->
+            %{"ok" => true, "result" => true}
+        end
+
+      Req.Test.json(conn, payload)
+    end)
+
+    assert {:ok, telegram} =
+             ProviderConnects.create_telegram_im_connect(ctx.tenant, ctx.group, %{
+               "bot_token" => "fixture",
+               "allowed_chat_ids" => ["-1001", "-1002"]
+             })
+
+    assert {:ok, %{exact_total: nil, per_provider: [%{provider: "telegram"}]}} =
+             Dashboard.summary(ctx.tenant, groups)
+
+    id = telegram["connect_id"]
+    assert {:ok, record} = CasRecord.get(Keys.ctl_im_connect(ctx.group, id))
+
+    observe(record, "-1001", "telegram:-1001", "global", "external")
+    observe(record, "-1002", "telegram:-1002", "global", "internal")
+
+    assert {:ok, %{observed_range: %{min: 2, max: 2}}} = Dashboard.summary(ctx.tenant, groups)
+    assert {:ok, versions} = IMChatPresence.installation_versions(ctx.tenant, groups)
+
+    assert :ok = ProviderConnects.update_telegram_im_offset(ctx.group, id, 43)
+    S3.Fake.reset_read_log()
+    assert {:ok, %{observed_range: %{min: 2, max: 2}}} = Dashboard.summary(ctx.tenant, groups)
+    assert S3.Fake.read_log() == []
+    assert {:ok, ^versions} = IMChatPresence.installation_versions(ctx.tenant, groups)
+
+    # Commit S3 without advancing PostgreSQL, as when the version write fails.
+    assert {:ok, _} =
+             CasRecord.update(
+               Keys.ctl_im_connect(ctx.group, id),
+               &Map.put(&1, "allowed_chat_ids", ["-1002"])
+             )
+
+    assert {:ok, ^versions} = IMChatPresence.installation_versions(ctx.tenant, groups)
+    assert {:ok, %{observed_range: %{min: 2, max: 2}}} = Dashboard.summary(ctx.tenant, groups)
+
+    assert {:ok,
+            %{items: [%{boundary: "internal"}], summary: %{observed_range: %{min: 1, max: 1}}}} =
+             Dashboard.chats(ctx.tenant, groups, filters)
+
+    assert {:ok, %{^id => %{count: 1, state: "observed_only"}}} =
+             Dashboard.connections(ctx.tenant, ctx.group)
+
+    assert {:ok, _} =
+             ProviderConnects.update_telegram_im_connect(ctx.tenant, ctx.group, id, %{
+               "allowed_chat_ids" => ["-1001"]
+             })
+
+    assert {:ok, %{observed_range: %{min: 1, max: 1}}} = Dashboard.summary(ctx.tenant, groups)
   end
 
   test "a Slack bot-join event verifies the channel type before adding a group", ctx do
@@ -1195,6 +1503,38 @@ defmodule SalixIM.ChatPresenceTest do
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       Req.Test.json(conn, handler.(method, URI.decode_query(body)))
     end)
+  end
+
+  defp slack_private_conversion(connect, channel_id) do
+    event = %{
+      "type" => "event_callback",
+      "team_id" => connect["workspace_id"],
+      "api_app_id" => connect["app_id"],
+      "event_id" => "Ev_private_conversion",
+      "event" => %{
+        "type" => "message",
+        "subtype" => "channel_convert_to_private",
+        "channel" => channel_id,
+        "event_ts" => Integer.to_string(SystemsClock.system_time(:second))
+      }
+    }
+
+    raw = Jason.encode!(event)
+    timestamp = SystemsClock.system_time(:second)
+
+    signature =
+      :crypto.mac(:hmac, :sha256, connect["signing_secret"], "v0:#{timestamp}:#{raw}")
+      |> Base.encode16(case: :lower)
+
+    headers = [
+      {"x-slack-request-timestamp", Integer.to_string(timestamp)},
+      {"x-slack-signature", "v0=" <> signature}
+    ]
+
+    assert ProviderHTTP.handle_slack_event(connect, event, headers, raw) in [
+             {:error, :ignored},
+             {:ok, :accepted}
+           ]
   end
 
   defp slack_event(connect, type, attrs) do

@@ -128,6 +128,10 @@ defmodule Salix.App do
       :"Elixir.BridgeForTeams.TriageDelegation"
     )
 
+    # Bound before the Triage workers start: until the BFT Repo runs, the
+    # answer is an error and Triage retries instead of publishing.
+    SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, :"Elixir.BridgeForTeams.TriageDelegation")
+
     SystemsRuntime.put_env(
       :salix_agent,
       :daily_brief_mod,

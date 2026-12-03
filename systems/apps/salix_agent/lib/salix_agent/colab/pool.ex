@@ -104,6 +104,9 @@ defmodule SalixAgent.Colab.Pool do
         not CollaborationPolicy.allowed_tool?(ctx, tool_name) ->
           {:error, :guest_restricted}
 
+        not SalixAgent.PrivacyCftPolicy.allowed_tool?(ctx, tool_name) ->
+          {:error, :guest_restricted}
+
         TenantProfiles.router_only?(tenant_id) ->
           {:error, :guest_restricted}
 

@@ -1326,6 +1326,151 @@ defmodule CommaWeb.IMessagePhotonTest do
     refute inspect(payload) =~ "Which plan do you want?"
   end
 
+  test "untargeted sends stay in the iMessage reply thread when the inbound origin has a parent",
+       %{
+         workspace: workspace,
+         user: user
+       } do
+    agent = bind(workspace, user)
+    connect_id = IMessageLinks.get_link(workspace["id"]).connect_id
+
+    threaded_origin = %{
+      "provider" => "imessage",
+      "source_actor_type" => "provider_user",
+      "source_message_id" => "im_provider:imessage:#{connect_id}:pho_msg_thread_user",
+      "provider_context" => %{
+        "connect_id" => connect_id,
+        "chat_id" => @space,
+        "message_id" => "pho_msg_thread_user",
+        "reply_to_message_id" => "pho_msg_parent"
+      }
+    }
+
+    plain_origin =
+      update_in(threaded_origin, ["provider_context"], &Map.delete(&1, "reply_to_message_id"))
+
+    other_connect_origin =
+      put_in(threaded_origin, ["provider_context", "connect_id"], "imc1_other")
+
+    call_with_origin = fn origin, api, params ->
+      SalixIM.Provider.call_api(agent, "imessage", api, %{
+        "connect_id" => connect_id,
+        "params" => Map.put(params, "chat_id", @space),
+        "tool_context" => %{"trusted_origin" => origin}
+      })
+    end
+
+    # Untargeted text, image, and file sends default to the threaded inbound message.
+    for {api, params} <- [
+          {"imessage.send_message", %{"text" => "Staying in thread."}},
+          {"imessage.send_image", %{"path" => "/result.png"}},
+          {"imessage.send_file", %{"path" => "/clip.mp4"}}
+        ] do
+      assert {:ok,
+              %{"message_id" => "pho_msg_sent", "reply_to_message_id" => "pho_msg_thread_user"}} =
+               call_with_origin.(threaded_origin, api, params)
+
+      assert [sent] = drain_sends()
+      assert Jason.decode!(sent)["parentMessageId"] == "pho_msg_thread_user"
+    end
+
+    # Explicit reply_to_message_id still overrides the threaded default.
+    assert {:ok, %{"message_id" => "pho_msg_sent", "reply_to_message_id" => "pho_msg_mine"}} =
+             call_with_origin.(threaded_origin, "imessage.send_message", %{
+               "text" => "Specific target.",
+               "reply_to_message_id" => "pho_msg_mine"
+             })
+
+    settle_receive({:photon, "GET", "/messages/pho_msg_mine", _, _})
+    assert [explicit] = drain_sends()
+    assert Jason.decode!(explicit)["parentMessageId"] == "pho_msg_mine"
+
+    # Non-threaded origins and other connects keep ordinary untargeted sends.
+    for origin <- [plain_origin, other_connect_origin] do
+      assert {:ok, sent_result} =
+               call_with_origin.(origin, "imessage.send_message", %{"text" => "Plain answer."})
+
+      refute Map.has_key?(sent_result, "reply_to_message_id")
+      assert [plain] = drain_sends()
+      refute Map.has_key?(Jason.decode!(plain), "parentMessageId")
+    end
+
+    # Explicit resend_token retries keep the token's original parent instead of the new thread origin.
+    SystemsRuntime.put_env(
+      :comma_web,
+      :photon_test_send_response,
+      {503, %{"code" => "UNAVAILABLE"}}
+    )
+
+    assert {:error, %{"code" => "imessage_delivery_unknown", "resend_token" => token}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "Retry plain."})
+
+    assert [_ | _] = drain_sends()
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, nil)
+    SystemsRuntime.put_env(:comma_web, :photon_test_sent, [])
+
+    assert {:ok, resend_result} =
+             call_with_origin.(threaded_origin, "imessage.send_message", %{
+               "text" => "Retry plain.",
+               "resend_token" => token
+             })
+
+    refute Map.has_key?(resend_result, "reply_to_message_id")
+    assert [resent] = drain_sends()
+    refute Map.has_key?(Jason.decode!(resent), "parentMessageId")
+
+    # Refused inline replies still fall back cleanly to ordinary sends.
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, %{
+      with_parent: replies_unsupported(),
+      without_parent: {202, %{"id" => "pho_msg_sent", "status" => "dispatched"}}
+    })
+
+    assert {:ok, fallback_result} =
+             call_with_origin.(threaded_origin, "imessage.send_message", %{"text" => "Fallback."})
+
+    assert fallback_result["reply_fallback"] == "ordinary_message"
+    refute Map.has_key?(fallback_result, "reply_to_message_id")
+    assert [rejected, accepted] = drain_sends()
+    assert Jason.decode!(rejected)["parentMessageId"] == "pho_msg_thread_user"
+    refute Map.has_key?(Jason.decode!(accepted), "parentMessageId")
+  end
+
+  test "burst merge keeps the threaded message id when a follow-up in the burst carries parentMessageId",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    image_at = SystemsClock.utc_now()
+    text_at = DateTime.add(image_at, 150, :millisecond)
+
+    image =
+      received(
+        "pho_msg_00000000000000000000000011",
+        @alice,
+        %{"type" => "attachment", "attachmentId" => "att-in"},
+        DateTime.to_iso8601(image_at)
+      )
+
+    text =
+      received(
+        "pho_msg_00000000000000000000000012",
+        @alice,
+        %{"type" => "text", "format" => "plain", "text" => "Look at this"},
+        DateTime.to_iso8601(text_at)
+      )
+      |> Map.put("parentMessageId", "pho_msg_parent")
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_received, [image, text])
+    assert {:hold, _} = IMessagePhotonRuntime.run_once()
+    SystemsClock.run_for(2_100)
+    assert :ok = IMessagePhotonRuntime.run_once()
+
+    settle_receive({:router_input, ^agent, payload, _opts})
+    assert payload.trusted_origin["provider_context"]["reply_to_message_id"] == "pho_msg_parent"
+
+    assert payload.trusted_origin["provider_context"]["message_id"] ==
+             "pho_msg_00000000000000000000000012"
+  end
+
   test "an image and its text sent together reach the Agent as one input", %{
     workspace: workspace,
     user: user

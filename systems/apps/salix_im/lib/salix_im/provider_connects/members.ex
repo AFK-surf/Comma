@@ -180,12 +180,14 @@ defmodule SalixIM.ProviderConnects.Members do
                 error
             end
           end,
-          create: false
+          create: false,
+          return_previous: true
         )
 
       case result do
-        {:ok, rec} ->
+        {:ok, {previous, rec}} ->
           on_commit.(rec)
+          SalixIM.ChatPresence.InstallationCache.changed(previous, rec)
           {:ok, SalixIM.ProviderConnects.connect_public(rec)}
 
         other ->

@@ -16,6 +16,7 @@ const t = messages.settings;
  * A Settings-style page: the header, then one scrolling column of sections.
  * `wide` drops the column's reading width for pages that lay out a grid. A
  * runtime outage or a conflict is a quiet notice with a retry, not an error page.
+ * A `null` description leaves the line out; `undefined` is still loading.
  */
 export function SettingsPage<T>({
   title,
@@ -28,7 +29,7 @@ export function SettingsPage<T>({
   children,
 }: {
   title: string;
-  description: string | undefined;
+  description: string | null | undefined;
   /** A link back to the parent page, above the title. */
   crumb?: ReactNode;
   resource: Resource<T>;
@@ -43,7 +44,9 @@ export function SettingsPage<T>({
         <div className="bft-page-heading">
           {crumb ? <div className="bft-crumb">{crumb}</div> : null}
           <h1>{title}</h1>
-          <p>{description ?? <Skeleton width={220} />}</p>
+          {description === null ? null : (
+            <p>{description ?? <Skeleton width={220} />}</p>
+          )}
         </div>
         {actions ? <div className="bft-page-actions">{actions}</div> : null}
       </div>
@@ -333,7 +336,7 @@ export function SecretField({
   );
 }
 
-/** A plain text field bound to a string. */
+/** A plain text field bound to a string; `leadingText` is a fixed prefix such as `$`. */
 export function TextField({
   label,
   value,
@@ -341,6 +344,7 @@ export function TextField({
   error,
   hint,
   placeholder,
+  leadingText,
   disabled,
   inputMode,
 }: {
@@ -350,6 +354,7 @@ export function TextField({
   error?: string | undefined;
   hint?: string;
   placeholder?: string;
+  leadingText?: string;
   disabled?: boolean;
   inputMode?: HTMLAttributes<HTMLInputElement>["inputMode"];
 }) {
@@ -367,6 +372,7 @@ export function TextField({
       {...(error ? { errorMessage: error } : {})}
       {...(hint ? { hint } : {})}
       {...(placeholder ? { placeholder } : {})}
+      {...(leadingText ? { leadingText } : {})}
     />
   );
 }

@@ -12,12 +12,25 @@ defmodule SalixAgent.CollaborationPolicy do
   web, and replies in its own Task (`im_api.internal.send_message` takes only
   a Conversation the Agent is a participant of). New tools stay unavailable to it until this list names them.
 
+  A Collaborative Task that a Team Workspace starts has a Worker with the
+  purpose `team_collaboration_worker` (`:team_restricted`). It has the same
+  allowlist and, in addition, reads (never writes) the organization's `/org`
+  Drive: `fs.read_file`, `fs.stat_file` and `fs.list_files` under `/org`. The
+  Organization Drive mount refuses every write by this Worker as well
+  (`SalixAgent.OrganizationDriveMount`), and it authorizes a read only for a
+  live member of the organization (`CommaWeb.TeamOrganizationDriveAccess`).
+  It reaches nothing personal of any person in the Task, the host included:
+  no Comma Drive, memory, connected account (no GitHub repository or Mini App
+  work, whoever asks), station, device or computer.
+
   `SalixAgent.AgentControl` keeps the purpose immutable, so the purpose selects
   this policy for every round and every tool call of the Agent.
   """
 
   @purpose "collaboration_worker"
+  @team_purpose "team_collaboration_worker"
   @sandbox_purpose "collaboration_sandbox_worker"
+  @worker_policies [:restricted, :team_restricted]
 
   @allowed ~w(
     help
@@ -74,8 +87,20 @@ defmodule SalixAgent.CollaborationPolicy do
   @max_task_create_files 20
   @path_args ~w(path prefix from to)
 
+  # A Team Collaborative Task's Worker uses no one's GitHub account, the
+  # host's included: no Mini App creation, and (`allowed_call?/3`) no sub-task
+  # with a `repo` or a `mini_app`.
+  @team_allowed @allowed -- ~w(im_api.internal.apps.create)
+
+  # A Team Collaborative Task's Worker reads the organization's Drive here.
+  @org_prefix "/org"
+  @org_reads ~w(fs.read_file fs.stat_file fs.list_files)
+
   @doc "The purpose that marks a Collaborative Task's Worker."
   def purpose, do: @purpose
+
+  @doc "The purpose that marks the Worker of a Collaborative Task a Team Workspace started."
+  def team_purpose, do: @team_purpose
 
   @doc "The purpose that marks a Collaborative Task Group's sandbox sub-task Worker."
   def sandbox_purpose, do: @sandbox_purpose
@@ -83,15 +108,18 @@ defmodule SalixAgent.CollaborationPolicy do
   @doc "The read-only folder where incoming sub-task attachments are materialized."
   def attachments_root, do: @attachments_root
 
-  def collaboration_purpose?(purpose), do: purpose in [@purpose, @sandbox_purpose]
+  def collaboration_purpose?(purpose),
+    do: purpose in [@purpose, @team_purpose, @sandbox_purpose]
 
   def policy_for_purpose(@purpose), do: :restricted
+  def policy_for_purpose(@team_purpose), do: :team_restricted
   def policy_for_purpose(@sandbox_purpose), do: :sandbox_restricted
   def policy_for_purpose(_purpose), do: :ordinary
 
   def allowed_tool?(ctx, name) do
     case policy(ctx) do
       :restricted -> to_string(name || "") in @allowed
+      :team_restricted -> to_string(name || "") in @team_allowed
       :sandbox_restricted -> to_string(name || "") in @sandbox_allowed
       :ordinary -> true
       :unresolved -> false
@@ -106,8 +134,10 @@ defmodule SalixAgent.CollaborationPolicy do
   Task's Worker keeps file writes in `task_root/0`, may read/stat or copy from
   `attachments_root/0` into `task_root/0`, may attach only `task_root/0` files
   to sandbox sub-tasks, and may send only `task_root/0` or `attachments_root/0`
-  attachments. A Collaborative Task sandbox Worker stays on its minimal public
-  allowlist. Any other round passes.
+  attachments. A Team Collaborative Task's Worker may also read, stat and list
+  under `/org`, and makes no sub-task with a `repo` or a `mini_app`. A
+  Collaborative Task sandbox Worker stays on its minimal public allowlist.
+  Any other round passes.
   """
   def allowed_call?(ctx, name, args) do
     name = to_string(name || "")
@@ -119,19 +149,74 @@ defmodule SalixAgent.CollaborationPolicy do
       :sandbox_restricted ->
         is_map(args) and name in @sandbox_allowed
 
-      :restricted ->
+      policy when policy in @worker_policies ->
         cond do
-          not is_map(args) -> false
-          String.starts_with?(name, "fs.") -> task_paths?(name, args)
-          name == "im_api.internal.task.create" -> allowed_task_create_args?(args)
-          name == "im_api.internal.send_message" -> allowed_send_message_args?(args)
-          true -> true
+          not is_map(args) ->
+            false
+
+          policy == :team_restricted and org_read?(name, args) ->
+            true
+
+          policy == :team_restricted and not allowed_tool?(ctx, name) ->
+            false
+
+          String.starts_with?(name, "fs.") ->
+            task_paths?(name, args)
+
+          policy == :team_restricted and name == "im_api.internal.task.create" ->
+            is_nil(arg_value(args, "repo")) and is_nil(arg_value(args, "mini_app")) and
+              allowed_task_create_args?(args)
+
+          name == "im_api.internal.task.create" ->
+            allowed_task_create_args?(args)
+
+          name == "im_api.internal.send_message" ->
+            allowed_send_message_args?(args)
+
+          true ->
+            true
         end
 
       :unresolved ->
         false
     end
   end
+
+  # A read-only call that names `/org` or a path under it. Every other file
+  # call, writes into `/org` included, keeps to the Task's own folders.
+  defp org_read?(name, args) when name in @org_reads do
+    key = if name == "fs.list_files", do: "prefix", else: "path"
+
+    Enum.all?(@path_args -- [key], &(arg_value(args, &1) == nil)) and
+      org_path?(arg_value(args, key))
+  end
+
+  defp org_read?(_name, _args), do: false
+
+  @doc """
+  Whether `path` is `/org` or a path under it, with no `.` or `..` segment,
+  no empty segment, no backslash and no NUL.
+  """
+  def org_path?(path) when is_binary(path) do
+    path = String.trim_trailing(path, "/")
+
+    cond do
+      path == @org_prefix ->
+        true
+
+      String.starts_with?(path, @org_prefix <> "/") and String.valid?(path) and
+          not String.contains?(path, ["\\", <<0>>]) ->
+        path
+        |> binary_part(5, byte_size(path) - 5)
+        |> String.split("/")
+        |> Enum.all?(&(&1 not in ["", ".", ".."]))
+
+      true ->
+        false
+    end
+  end
+
+  def org_path?(_path), do: false
 
   defp task_paths?("fs.read_file", args), do: readable_path?(arg_value(args, "path"))
   defp task_paths?("fs.stat_file", args), do: readable_path?(arg_value(args, "path"))
@@ -313,7 +398,23 @@ defmodule SalixAgent.CollaborationPolicy do
   end
 
   @doc "Whether this round runs a Collaborative Task's Worker or sandbox sub-task Worker."
-  def restricted?(ctx), do: policy(ctx) in [:restricted, :sandbox_restricted]
+  def restricted?(ctx), do: policy(ctx) in [:restricted, :team_restricted, :sandbox_restricted]
+
+  @doc "Whether this round runs the Worker of a Collaborative Task a Team Workspace started."
+  def team?(ctx), do: policy(ctx) == :team_restricted
+
+  @doc """
+  Whether this round may read the Organization Drive (`/org`): an ordinary
+  round, as before, or a Team Collaborative Task's Worker. No other
+  Collaborative Task round reads it.
+  """
+  def organization_read?(ctx), do: policy(ctx) in [:ordinary, :team_restricted]
+
+  @doc """
+  Whether this round may write, edit or delete in the Organization Drive:
+  never in a Collaborative Task, whatever the tool.
+  """
+  def organization_write?(ctx), do: policy(ctx) == :ordinary
 
   defp policy(ctx) when is_map(ctx) do
     explicit = value(ctx, :collaboration_policy)
@@ -321,6 +422,7 @@ defmodule SalixAgent.CollaborationPolicy do
 
     case explicit || disclosed do
       value when value in [:restricted, "restricted"] -> :restricted
+      value when value in [:team_restricted, "team_restricted"] -> :team_restricted
       value when value in [:sandbox_restricted, "sandbox_restricted"] -> :sandbox_restricted
       value when value in [:ordinary, "ordinary"] -> :ordinary
       nil -> :ordinary

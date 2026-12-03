@@ -36,7 +36,12 @@ defmodule SalixAgent.LoopsAgentOutageTest do
   setup_all do
     SystemsRuntime.put_env(:salix_agent, :loops_sweep, true)
     SystemsRuntime.Proc.send(Reconciler, :sweep)
-    on_exit(fn -> SystemsRuntime.put_env(:salix_agent, :loops_sweep, false) end)
+    _ = :sys.get_state(Reconciler)
+
+    on_exit(fn ->
+      SystemsRuntime.put_env(:salix_agent, :loops_sweep, false)
+      SystemsClock.cancel_timer(:sys.get_state(Reconciler).sweep_timer)
+    end)
   end
 
   setup do

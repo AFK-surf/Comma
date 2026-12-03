@@ -39,13 +39,32 @@ defmodule BridgeForTeams.Comma.TeamWorkspaceAdapter do
 
   def apply_org_projection(_params), do: {:error, :invalid_org_projection}
 
+  @impl true
+  def personal_dashboard_origins(org_id, project_id, refs) do
+    call(:personal_dashboard_origins, [org_id, project_id, refs],
+      hint: org_id,
+      target_mod: :"Elixir.Comma.SwarmTaskRequests",
+      timeout: 500
+    )
+  end
+
+  @impl true
+  def cxo_read_workspace_groups(org_id, org_salix_tenant_id, workspace_ids)
+      when is_binary(org_id) and is_binary(org_salix_tenant_id) and is_list(workspace_ids) do
+    call(:cxo_read_workspace_groups, [org_id, org_salix_tenant_id, workspace_ids], hint: org_id)
+  end
+
+  def cxo_read_workspace_groups(_org_id, _tenant_id, _workspace_ids),
+    do: {:error, :invalid_cxo_read_request}
+
   defp call(fun, args, opts) do
     target_mod =
-      SystemsRuntime.get_env(
-        :bridge_for_teams_core,
-        :comma_team_workspace_target_mod,
-        @default_target_mod
-      )
+      opts[:target_mod] ||
+        SystemsRuntime.get_env(
+          :bridge_for_teams_core,
+          :comma_team_workspace_target_mod,
+          @default_target_mod
+        )
 
     timeout = Keyword.get(opts, :timeout, @default_timeout)
     deadline_ms = SystemsClock.monotonic_time(:millisecond) + timeout

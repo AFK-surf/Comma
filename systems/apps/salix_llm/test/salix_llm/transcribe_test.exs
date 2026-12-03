@@ -751,37 +751,6 @@ defmodule SalixLlm.TranscribeTest do
                )
     end
 
-    test "a chunk the provider's safety filter stops is logged with its index and cause" do
-      chunks = test_chunks(["filtered"], [0])
-
-      transcribe = fn _cfg, _audio_b64, "mp3", _prompt ->
-        Transcribe.complete_content(%{
-          "choices" => [
-            %{"message" => %{"content" => ""}, "finish_reason" => "content_filter: OTHER"}
-          ]
-        })
-      end
-
-      log =
-        ExUnit.CaptureLog.capture_log(
-          [format: {CommaLog.Formatter, :format}, metadata: :all],
-          fn ->
-            assert {:error, :asr_declined} =
-                     Transcribe.transcribe_chunks(%{}, chunks, "prompt",
-                       transcribe_fun: transcribe,
-                       part_chunker: UncutChunker
-                     )
-          end
-        )
-
-      assert [%{"level" => "warning", "msg" => msg}] =
-               log |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!/1)
-
-      assert msg ==
-               "ASR chunk failed: index=0 offset_seconds=0 " <>
-                 "reason=asr_incomplete_transcript_content_filter: OTHER"
-    end
-
     test "an empty speech chunk is complete, while an entirely empty batch is not" do
       chunks = test_chunks(["silence", "speech"], [0, 300])
 
@@ -1046,6 +1015,58 @@ defmodule SalixLlm.TranscribeDeadlineTest do
       Path.join(
         System.tmp_dir!(),
         "salix-transcribe-deadline-test-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    path = Path.join(dir, "chunk-0.mp3")
+    File.write!(path, content)
+    [%{index: 0, offset_seconds: offset, path: path, format: "mp3"}]
+  end
+end
+
+defmodule SalixLlm.TranscribeLoggingTest do
+  use SystemsClock.Case, async: false
+
+  alias SalixLlm.Transcribe
+  alias SalixLlm.TranscribeTest.UncutChunker
+
+  test "a chunk the provider's safety filter stops is logged with its index and cause" do
+    chunks = test_chunk("filtered", 0)
+
+    transcribe = fn _cfg, _audio_b64, "mp3", _prompt ->
+      Transcribe.complete_content(%{
+        "choices" => [
+          %{"message" => %{"content" => ""}, "finish_reason" => "content_filter: OTHER"}
+        ]
+      })
+    end
+
+    log =
+      ExUnit.CaptureLog.capture_log(
+        [format: {CommaLog.Formatter, :format}, metadata: :all],
+        fn ->
+          assert {:error, :asr_declined} =
+                   Transcribe.transcribe_chunks(%{}, chunks, "prompt",
+                     transcribe_fun: transcribe,
+                     part_chunker: UncutChunker
+                   )
+        end
+      )
+
+    assert [%{"level" => "warning", "msg" => msg}] =
+             log |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!/1)
+
+    assert msg ==
+             "ASR chunk failed: index=0 offset_seconds=0 " <>
+               "reason=asr_incomplete_transcript_content_filter: OTHER"
+  end
+
+  defp test_chunk(content, offset) do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "salix-transcribe-logging-test-#{SystemsRuntime.Proc.unique_integer([:positive])}"
       )
 
     File.mkdir_p!(dir)

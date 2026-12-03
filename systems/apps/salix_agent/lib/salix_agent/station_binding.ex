@@ -13,13 +13,17 @@ defmodule SalixAgent.StationBinding do
       is refused, and the Cloud VM cutover binds a Worker of a Group whose VM
       is on its Agent VMM Host to that VM's station instead) or
       `%{"kind" => "sandbox"}`
-      (a sandbox of its own for each Task, `SalixWeb.CodingSandboxes`; each
-      Task takes one of the Group's live-sandbox slots, and where sandboxes
-      are not set up the Tasks are refused as `sandbox_unavailable`). The
+      (a sandbox managed by `SalixWeb.CodingSandboxes`). A writable member's
+      Tasks in a non-collaboration Group share their machine and its live
+      sandbox slot. Each coding Session has its own Git worktree and shares
+      processes, ports and installed tools. Collaboration Tasks, requests
+      without a writable Comma member, pinned accounts and simultaneous
+      Tasks on the same repository and branch use isolated machines. Where
+      sandboxes are unavailable, placement returns `sandbox_unavailable`. The
       Cloud VM belongs to the Group, which decides whether its Agents may
       start it and place Tasks there (`SalixAgent.CloudVM.allowed?/1`); the
       binding only makes it the Worker's default Task location.
-    * `model`: `%{"kind" => "runtime", "provider" => "codex" | "claude"}` with
+    * `model`: `%{"kind" => "runtime", "provider" => "codex" | "claude" | "agy" | "grok" | "devin" | "hermes" | "kiro" | "dsh" | "pi" | "cursor" | "copilot"}` with
       an optional `model` and `reasoning_effort` (`SalixAgent.ModelChoice`).
       Without `model` the station runs its default model for that runtime.
     * `binding_revision`: incremented by each rebind.
@@ -33,13 +37,14 @@ defmodule SalixAgent.StationBinding do
   alias SalixAgent.ModelChoice
   alias SalixStore.RuntimeIds
 
-  @providers ~w(codex claude)
+  @station_only_providers ~w(agy grok devin hermes kiro dsh pi cursor copilot)
+  @providers ~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot)
   @cloud_vm_retired_message "the Group's Cloud VM is retired here: bind the Worker with runs_on {kind: sandbox}"
   @team_workspace_message "a Team Workspace runs only in the cloud, never on a member's computer or the Cloud VM: bind the Worker with runs_on {kind: sandbox}"
 
   @retired_external_message "external Workers are retired; create a Worker bound to a station instead: " <>
                               "station_binding {runs_on: {kind: station, device_id} | {kind: cloud_vm}, " <>
-                              "model: {kind: runtime, provider: codex | claude, model?, reasoning_effort?}}"
+                              "model: {kind: runtime, provider: codex | claude | agy | grok | devin | hermes | kiro | dsh | pi | cursor | copilot, model?, reasoning_effort?}}"
 
   @doc "The error a create or configure answers when it asks for an External Runtime Worker."
   def retired_external_message, do: @retired_external_message
@@ -73,13 +78,27 @@ defmodule SalixAgent.StationBinding do
 
     with :ok <- known_keys(request, ~w(runs_on model)),
          {:ok, runs_on} <- runs_on(request["runs_on"], group_id),
-         {:ok, model} <- model(request["model"], tenant_id) do
+         {:ok, model} <- model(request["model"], tenant_id),
+         :ok <- station_only_on_station(runs_on, model) do
       {:ok, %{"runs_on" => runs_on, "model" => model, "binding_revision" => revision}}
     end
   end
 
   def normalize(_request, _tenant_id, _group_id, _revision),
     do: {:error, {:bad_request, "station_binding must be an object"}}
+
+  # Station-local runtimes run only on a person's computer, on its own sign-in: no
+  # sandbox or Cloud VM has them.
+  defp station_only_on_station(%{"kind" => "station"}, _model), do: :ok
+
+  defp station_only_on_station(_runs_on, %{"provider" => provider})
+       when provider in @station_only_providers,
+       do:
+         {:error,
+          {:bad_request,
+           "station_binding.model provider #{provider} runs only on a person's computer: bind runs_on {kind: station, device_id}"}}
+
+  defp station_only_on_station(_runs_on, _model), do: :ok
 
   @doc """
   Check a `runs_on` a Worker of Group `group_id` can be bound to. Where its
@@ -167,7 +186,7 @@ defmodule SalixAgent.StationBinding do
     do:
       {:error,
        {:bad_request,
-        "station_binding.model must be {kind: runtime, provider: codex | claude, model?, reasoning_effort?}"}}
+        "station_binding.model must be {kind: runtime, provider: codex | claude | agy | grok | devin | hermes | kiro | dsh | pi | cursor | copilot, model?, reasoning_effort?}"}}
 
   @doc "Whether `device_id` names the Group's Cloud VM station."
   def cloud_vm_device?(group_id, device_id),

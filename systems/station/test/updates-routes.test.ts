@@ -54,7 +54,7 @@ test("the update channel is said with the versions and set by an admin", async (
   const [status, lines] = await ask("POST", "/updates/check");
   assert.equal(status, 200);
   assert.equal(stationOf(lines).channel, "beta", "installed from the beta, on it");
-  assert.deepEqual(lines.map((l: any) => l.id), ["station", "claude", "codex"]);
+  assert.deepEqual(lines.map((l: any) => l.id), ["station", "claude", "codex", "cursor", "copilot"]);
   assert.equal(stationOf(lines).idleOnly, true);
   assert.equal(typeof stationOf(lines).checkedAt, "number");
 

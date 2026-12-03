@@ -15,9 +15,14 @@ import {
   VideoIcon,
   XIcon,
 } from "../icons";
+import { resolveMeetingPlatformLogo } from "../provider-brand-logos/providerBrandLogoResolver";
 import { cx } from "../utils";
 import { formatMeetingRecorderDuration } from "./duration";
-import { RecorderMicrophone, RecorderStopMenu } from "./RecorderMenus";
+import {
+  RecorderMicrophone,
+  RecorderStartMenu,
+  RecorderStopMenu,
+} from "./RecorderMenus";
 import { RecorderMotion } from "./RecorderMotion";
 import type { MeetingRecorderProps } from "./types";
 
@@ -36,6 +41,7 @@ export const MeetingRecorder = (props: MeetingRecorderProps) => {
     fileActionError,
     microphoneError,
     onStart,
+    onSendBot,
     onDismiss,
     onPause,
     onResume,
@@ -88,6 +94,8 @@ export const MeetingRecorder = (props: MeetingRecorderProps) => {
   }, [live]);
   const busy = phase === "starting" || phase === "saving";
   const timer = formatMeetingRecorderDuration(durationMs);
+  // A browser meeting has no app icon: its platform's mark stands in for it.
+  const AppLogo = resolveMeetingPlatformLogo(appName);
   const titles = {
     detected: m.ui_meeting_recorder_detected_title(),
     starting: m.ui_meeting_recorder_starting(),
@@ -232,14 +240,18 @@ export const MeetingRecorder = (props: MeetingRecorderProps) => {
                 <span className="comma-recorder-product" aria-hidden>
                   {appIconUrl ? (
                     <img src={appIconUrl} alt="" width={16} height={16} />
+                  ) : AppLogo ? (
+                    <AppLogo className="size-4" />
                   ) : (
                     <VideoIcon className="size-4" />
                   )}
                 </span>
               )}
-              {appName
-                ? m.ui_meeting_recorder_detected_app({ app: appName })
-                : m.ui_meeting_recorder_detected_generic()}
+              <span className="comma-recorder-subtitle-text">
+                {appName
+                  ? m.ui_meeting_recorder_detected_app({ app: appName })
+                  : m.ui_meeting_recorder_detected_generic()}
+              </span>
             </p>
           )}
           {phase === "saved" && (
@@ -402,15 +414,25 @@ export const MeetingRecorder = (props: MeetingRecorderProps) => {
             data-recorder-presence
           >
             {onStart && (
-              <Button
-                size="xs"
-                hierarchy="secondary-gray"
-                className="comma-recorder-start"
-                data-slot="meeting-recorder-start"
-                onPress={onStart}
-              >
-                {m.ui_meeting_recorder_start()}
-              </Button>
+              // With another way to record, Start becomes a split button whose
+              // chevron offers it, so the card keeps its width and one action.
+              <div className="comma-recorder-start-group">
+                <Button
+                  size="xs"
+                  hierarchy="secondary-gray"
+                  className="comma-recorder-start"
+                  data-slot="meeting-recorder-start"
+                  onPress={onStart}
+                >
+                  {m.ui_meeting_recorder_start()}
+                </Button>
+                {onSendBot && (
+                  <RecorderStartMenu
+                    onSendBot={onSendBot}
+                    onMenuOpenChange={handleMenuOpenChange}
+                  />
+                )}
+              </div>
             )}
             {onDismiss && (
               <AriaButton

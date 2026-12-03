@@ -5,24 +5,78 @@ defmodule BridgeForTeams.MemoryWriters do
 
   `SalixIM.MemoryWriters` reads the setting; this module owns the two things
   Salix cannot know: **which org a group belongs to**, and **who may change
-  it**. Every call starts from an org and a project and resolves the project's
-  Salix group inside that org before it reaches Salix, so a forged group id in
-  a form post cannot become a cross-organization write. The write goes through
-  the group control API (`Salix.Control.Groups`), which validates it.
+  it**. Every call starts from an org, the user asking and a project, and
+  resolves the project's Salix group inside that org before it reaches Salix,
+  so a forged group id in a form post cannot become a cross-organization
+  write. The user must be the project's admin (`Memberships.project_role/2`),
+  so an org admin cannot read or change a `"cxo"` project's. A `"privacy"`
+  project has no data policy: its bot keeps no memory, searches nothing and
+  takes no inbound whitelist, so it is not found for anyone, its owner
+  included. The write goes through the group control API
+  (`Salix.Control.Groups`), which validates it.
+
+  The inbound whitelist (`set_inbound_whitelist/5`) says who may reach the
+  Swarm's Router through its Feishu and Lark connects
+  (`SalixIM.LarkSuiteInboundGate`). A `"cxo"` project's is always on and holds
+  the Organization owners only (`BridgeForTeams.InboundPrincipals`): the owner
+  can read it here but not change it (`{:error, :inbound_whitelist_locked}`).
   """
+
+  require Logger
 
   alias BridgeForTeams.Schema.Organization
   alias BridgeForTeams.Salix.Client
-  alias BridgeForTeams.{Orgs, Projects}
+  alias BridgeForTeams.{Memberships, Orgs, Projects}
 
   @type result :: {:ok, term()} | {:error, term()}
 
-  @doc "Who may change memory in one project, and its chat connects."
-  @spec overview(Organization.t() | String.t(), String.t()) :: result()
-  def overview(org, project_id) do
-    with {:ok, tenant_id, group_id} <- scope(org, project_id),
-         do: client().memory_writers_overview(tenant_id, group_id)
+  @doc """
+  Who may change memory in one project, its inbound whitelist and lead
+  principals, and its chat connects. `"project_kind"` says whether the
+  whitelist is the locked one of a `"cxo"` project.
+  """
+  @spec overview(Organization.t() | String.t(), Ecto.UUID.t(), String.t()) :: result()
+  def overview(org, user_id, project_id) do
+    with {:ok, tenant_id, project} <- project_scope(org, user_id, project_id),
+         {:ok, overview} <- client().memory_writers_overview(tenant_id, project.salix_group_id) do
+      {:ok, Map.put(overview, "project_kind", project.kind)}
+    end
   end
+
+  @doc """
+  Says who may reach a `"standard"` project's Router through its Feishu and
+  Lark connects. While `restricted` is false anyone may; while it is true only
+  the people in `members` and the project's lead principals. Each entry names
+  one of this Group's connects and a provider user id in it. The list is kept
+  when the switch is off. A `"cxo"` project's is
+  `{:error, :inbound_whitelist_locked}`.
+  """
+  @spec set_inbound_whitelist(
+          Organization.t() | String.t(),
+          Ecto.UUID.t(),
+          String.t(),
+          term(),
+          term()
+        ) :: result()
+  def set_inbound_whitelist(org, user_id, project_id, restricted, members)
+      when is_boolean(restricted) and is_list(members) do
+    with {:ok, tenant_id, project} <- project_scope(org, user_id, project_id),
+         :ok <- whitelist_editable(project),
+         {:ok, overview} <- client().memory_writers_overview(tenant_id, project.salix_group_id),
+         connects = MapSet.new(overview["connects"] || [], & &1["connect_id"]),
+         {:ok, keys} <- writer_keys(members, connects) do
+      # A Swarm from before the whitelist has never had its leads written:
+      # the sync is queued before the switch can shut them out.
+      if restricted, do: sync_leads(project)
+
+      client().update_group(project.salix_group_id, tenant_id, %{
+        "inbound_whitelist" => %{"restricted" => restricted, "members" => keys}
+      })
+    end
+  end
+
+  def set_inbound_whitelist(_org, _user_id, _project_id, _restricted, _members),
+    do: {:error, :invalid_principal}
 
   @doc """
   Says who may make the assistant change its memory. While `restricted` is
@@ -30,10 +84,11 @@ defmodule BridgeForTeams.MemoryWriters do
   names one of this Group's connects and a provider user id in it. The list is
   kept when the switch is off.
   """
-  @spec set(Organization.t() | String.t(), String.t(), term(), term()) :: result()
-  def set(org, project_id, restricted, writers)
+  @spec set(Organization.t() | String.t(), Ecto.UUID.t(), String.t(), term(), term()) ::
+          result()
+  def set(org, user_id, project_id, restricted, writers)
       when is_boolean(restricted) and is_list(writers) do
-    with {:ok, tenant_id, group_id} <- scope(org, project_id),
+    with {:ok, tenant_id, group_id} <- scope(org, user_id, project_id),
          {:ok, overview} <- client().memory_writers_overview(tenant_id, group_id),
          connects = MapSet.new(overview["connects"] || [], & &1["connect_id"]),
          {:ok, keys} <- writer_keys(writers, connects) do
@@ -43,16 +98,18 @@ defmodule BridgeForTeams.MemoryWriters do
     end
   end
 
-  def set(_org, _project_id, _restricted, _writers), do: {:error, :invalid_principal}
+  def set(_org, _user_id, _project_id, _restricted, _writers),
+    do: {:error, :invalid_principal}
 
   @doc """
   Names the Group's supervisors: the provider users who may have its agents
   search other Agent Swarms. The list replaces the stored one. Each entry
   names one of this Group's connects and a provider user id in it.
   """
-  @spec set_supervisors(Organization.t() | String.t(), String.t(), term()) :: result()
-  def set_supervisors(org, project_id, supervisors) when is_list(supervisors) do
-    with {:ok, tenant_id, group_id} <- scope(org, project_id),
+  @spec set_supervisors(Organization.t() | String.t(), Ecto.UUID.t(), String.t(), term()) ::
+          result()
+  def set_supervisors(org, user_id, project_id, supervisors) when is_list(supervisors) do
+    with {:ok, tenant_id, group_id} <- scope(org, user_id, project_id),
          {:ok, overview} <- client().memory_writers_overview(tenant_id, group_id),
          connects = MapSet.new(overview["connects"] || [], & &1["connect_id"]),
          {:ok, keys} <- writer_keys(supervisors, connects) do
@@ -61,11 +118,12 @@ defmodule BridgeForTeams.MemoryWriters do
     end
   end
 
-  def set_supervisors(_org, _project_id, _supervisors), do: {:error, :invalid_principal}
+  def set_supervisors(_org, _user_id, _project_id, _supervisors),
+    do: {:error, :invalid_principal}
 
   @doc "People of one connect whose name, email or id matches `query`."
-  def people(org, project_id, connect_id, query) do
-    with {:ok, tenant_id, group_id} <- scope(org, project_id),
+  def people(org, user_id, project_id, connect_id, query) do
+    with {:ok, tenant_id, group_id} <- scope(org, user_id, project_id),
          {:ok, connect_id} <- present(connect_id, :connect_not_found),
          {:ok, query} <- present(query, :invalid_query) do
       client().data_policy_people(tenant_id, group_id, connect_id, query)
@@ -73,8 +131,8 @@ defmodule BridgeForTeams.MemoryWriters do
   end
 
   @doc "Names and emails of up to 50 ids of one connect."
-  def describe_people(org, project_id, connect_id, ids) when is_list(ids) do
-    with {:ok, tenant_id, group_id} <- scope(org, project_id),
+  def describe_people(org, user_id, project_id, connect_id, ids) when is_list(ids) do
+    with {:ok, tenant_id, group_id} <- scope(org, user_id, project_id),
          {:ok, connect_id} <- present(connect_id, :connect_not_found) do
       client().data_policy_describe_people(tenant_id, group_id, connect_id, Enum.take(ids, 50))
     end
@@ -100,20 +158,37 @@ defmodule BridgeForTeams.MemoryWriters do
     end
   end
 
-  # A project id the caller supplied becomes a group id only if this org owns
-  # that project.
-  defp scope(org, project_id) do
-    with {:ok, %Organization{} = org} <- fetch_org(org),
-         {:ok, tenant_id} <- tenant_id(org),
-         {:ok, project} <- project(org, project_id) do
-      {:ok, tenant_id, project.salix_group_id}
+  defp sync_leads(project) do
+    with {:error, reason} <- BridgeForTeams.InboundPrincipals.enqueue(project.id) do
+      Logger.warning("memory_writers_inbound_sync_enqueue_failed", reason: inspect(reason))
     end
   end
 
-  defp project(org, project_id) do
+  # Only the CFT owner sync writes a `"cxo"` project's whitelist.
+  defp whitelist_editable(%{kind: "standard"}), do: :ok
+  defp whitelist_editable(_project), do: {:error, :inbound_whitelist_locked}
+
+  # A project id the caller supplied becomes a group id only if this org owns
+  # that project and the user is its admin.
+  defp scope(org, user_id, project_id) do
+    with {:ok, tenant_id, project} <- project_scope(org, user_id, project_id),
+         do: {:ok, tenant_id, project.salix_group_id}
+  end
+
+  defp project_scope(org, user_id, project_id) do
+    with {:ok, %Organization{} = org} <- fetch_org(org),
+         {:ok, tenant_id} <- tenant_id(org),
+         {:ok, project} <- project(org, user_id, project_id) do
+      {:ok, tenant_id, project}
+    end
+  end
+
+  defp project(org, user_id, project_id) do
     with {:ok, _uuid} <- Ecto.UUID.cast(project_id),
          {:ok, project} <- Projects.get_project(project_id),
          true <- project.org_id == org.id and is_nil(project.archived_at),
+         true <- project.kind != "privacy",
+         {:ok, "admin"} <- Memberships.project_role(project.id, user_id),
          true <- present?(project.salix_group_id) do
       {:ok, project}
     else

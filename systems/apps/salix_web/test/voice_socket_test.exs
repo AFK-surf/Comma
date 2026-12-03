@@ -239,32 +239,36 @@ defmodule SalixWeb.VoiceSocketTest do
     settle_receive({:fake_model, ^model, :close})
   end
 
-  test "the Router hears the call start, speaks before the caller, and hears the end", ctx do
+  test "the Router is not woken at the start, can speak first, and hears the end", ctx do
     {:ok, client} = open(ctx, nil, auto_played: true)
     {started, model} = start_session(client)
     call_id = started["call_id"]
 
-    settle_receive(
-      {:ingress, group_id, _content,
-       %{"event_type" => "voice.call_started", "chat_id" => ^call_id} = metadata, source_id,
-       _opts}
-    )
+    # The call speaks as the Router by default (an unnamed Router is
+    # "Comma"), named in session.started or, when it is not yet known, right
+    # after it, and gives its resume token.
+    if started["router_call"] == true do
+      assert started["agent_name"] == "Comma"
+    else
+      refute Map.has_key?(started, "agent_name")
 
-    assert group_id == ctx.group_id
-    assert source_id == "im_provider:voice:#{metadata["connect_id"]}:#{call_id}:start"
+      settle_receive(
+        {:ws, ^client,
+         {:json, %{"type" => "call.identity", "agent_name" => "Comma", "router_call" => true}}}
+      )
+    end
 
-    # The Router answers the call-start source; no delegation exists yet.
+    assert String.starts_with?(started["resume_token"], call_id <> ".")
+    assert started["resumed"] == false
+    settle_refute_receive({:ingress, _, _, _, _, _}, 100)
+
+    {:ok, %{"connect_id" => connect_id}} =
+      SalixIM.VoiceConnects.get_voice_im_connect(ctx.tenant_id, ctx.group_id)
+
     assert {:ok, %{"delivered" => true, "call_id" => ^call_id}} =
              Provider.call_api(ctx.router_id, "voice", "voice.say", %{
-               "connect_id" => metadata["connect_id"],
-               "params" => %{"text" => "Your report is ready."},
-               "tool_context" => %{
-                 "trusted_origin" => %{
-                   "provider" => "voice",
-                   "source_actor_type" => metadata["source_actor_type"],
-                   "provider_context" => Map.take(metadata, ~w(connect_id chat_id from_user_id))
-                 }
-               }
+               "connect_id" => connect_id,
+               "params" => %{"text" => "Your report is ready.", "call_id" => call_id}
              })
 
     settle_receive({:fake_model, ^model, {:append, :commentary, nil, "Your report is ready."}})
@@ -276,8 +280,142 @@ defmodule SalixWeb.VoiceSocketTest do
        end_source_id, _opts}
     )
 
-    assert end_source_id == "im_provider:voice:#{metadata["connect_id"]}:#{call_id}:end"
+    assert end_source_id == "im_provider:voice:#{connect_id}:#{call_id}:end"
     assert content =~ "reason caller_hangup"
+  end
+
+  test "a dropped socket resumes the same call with its token; a stale token gets 4404", ctx do
+    {:ok, client} = open(ctx, nil, auto_played: true)
+    {started, model} = start_session(client)
+    call_id = started["call_id"]
+    token = started["resume_token"]
+
+    # The connection drops without session.end or a close frame: the call
+    # waits, without holding the Group.
+    VoiceWsClient.drop(client)
+    assert settle_until(fn -> not SalixVoice.group_busy?(ctx.group_id) end)
+    refute_received {:fake_model, ^model, :close}
+    assert SalixVoice.whereis(call_id)
+
+    # Playback telemetry from the client is accepted on the new socket.
+    {:ok, again} = open(ctx, nil, auto_played: true)
+
+    VoiceWsClient.send_json(again, %{
+      "type" => "session.resume",
+      "resume_token" => token,
+      "audio_format" => "pcmu_8k",
+      "client" => "comma-voice/test"
+    })
+
+    settle_receive({:ws, ^again, {:json, %{"type" => "session.started"} = resumed}})
+    assert resumed["call_id"] == call_id
+    assert resumed["resumed"] == true
+
+    VoiceWsClient.send_json(again, %{"type" => "client.metrics", "underruns" => 1, "rtt_ms" => 62})
+
+    # Audio flows both ways on the same model session.
+    caller_audio = :binary.copy(<<0x7F>>, 160)
+    VoiceWsClient.send_binary(again, caller_audio)
+    settle_receive({:fake_model, ^model, {:audio, ^caller_audio}})
+    agent_audio = :binary.copy(<<0x55>>, 800)
+    Fake.emit(model, {:audio, agent_audio})
+    settle_receive({:ws, ^again, {:binary, ^agent_audio}})
+    settle_receive({:ws, ^again, {:json, %{"type" => "call.state", "state" => "speaking"}}})
+
+    VoiceWsClient.send_json(again, %{"type" => "session.end"})
+    settle_receive({:ws_closed, ^again, {1000, _}})
+    assert settle_until(fn -> SalixVoice.whereis(call_id) == nil end)
+
+    # The ended call cannot be resumed.
+    {:ok, late} = open(ctx)
+
+    VoiceWsClient.send_json(late, %{
+      "type" => "session.resume",
+      "resume_token" => token,
+      "audio_format" => "pcmu_8k",
+      "client" => "comma-voice/test"
+    })
+
+    settle_receive(
+      {:ws, ^late,
+       {:json, %{"type" => "error", "code" => 4404, "message" => "voice session expired"}}}
+    )
+
+    settle_receive({:ws_closed, ^late, {4404, _}})
+  end
+
+  test "a connection that stops answering pings closes with 4408 and may resume", ctx do
+    SystemsRuntime.put_env(:salix_web, :voice_socket_timers, ping_ms: 100, pong_timeout_ms: 400)
+    {:ok, client} = open(ctx, nil, auto_played: true, pong: false)
+    {started, _model} = start_session(client)
+    settle_receive({:ws, ^client, {:json, %{"type" => "error", "code" => 4408}}})
+    settle_receive({:ws_closed, ^client, {4408, _}})
+    assert SalixVoice.whereis(started["call_id"])
+
+    {:ok, again} = open(ctx, nil, auto_played: true)
+
+    VoiceWsClient.send_json(again, %{
+      "type" => "session.resume",
+      "resume_token" => started["resume_token"],
+      "audio_format" => "pcmu_8k",
+      "client" => "comma-voice/test"
+    })
+
+    settle_receive({:ws, ^again, {:json, %{"type" => "session.started", "resumed" => true}}})
+    VoiceWsClient.send_json(again, %{"type" => "session.end"})
+    settle_receive({:ws_closed, ^again, {1000, _}})
+  end
+
+  test "a client's close frame ends the call at once", ctx do
+    {:ok, client} = open(ctx, nil, auto_played: true)
+    {started, _model} = start_session(client)
+    VoiceWsClient.close(client)
+    settle_receive({:ws_closed, ^client, _})
+    assert settle_until(fn -> SalixVoice.whereis(started["call_id"]) == nil end)
+    # A hang-up, not a lost connection waiting for its resume window.
+    settle_receive({:ingress, _, content, %{"event_type" => "voice.call_ended"}, _, _})
+    assert content =~ "reason caller_hangup"
+  end
+
+  test "after a dropped socket the caller can start a new call at once", ctx do
+    # A resume window far longer than the test: only a freed Group lets the
+    # new call in.
+    SystemsRuntime.put_env(:salix_voice, :timers,
+      notice_max_ms: 200,
+      quiet_ms: 100,
+      reconnect_grace_ms: 3_600_000
+    )
+
+    {:ok, client} = open(ctx, nil, auto_played: true)
+    {started, _model} = start_session(client)
+    old_call = started["call_id"]
+    VoiceWsClient.drop(client)
+    assert settle_until(fn -> not SalixVoice.group_busy?(ctx.group_id) end)
+
+    # A client that lost its token dials again: no 4409, the old call ends.
+    {:ok, again} = open(ctx, nil, auto_played: true)
+    {restarted, _model} = start_session(again)
+    assert restarted["call_id"] != old_call
+    assert settle_until(fn -> SalixVoice.whereis(old_call) == nil end)
+
+    settle_receive(
+      {:ingress, _, content, %{"event_type" => "voice.call_ended", "chat_id" => ^old_call}, _, _}
+    )
+
+    assert content =~ "reason busy"
+
+    {:ok, late} = open(ctx)
+
+    VoiceWsClient.send_json(late, %{
+      "type" => "session.resume",
+      "resume_token" => started["resume_token"],
+      "audio_format" => "pcmu_8k",
+      "client" => "comma-voice/test"
+    })
+
+    settle_receive({:ws_closed, ^late, {4404, _}})
+    VoiceWsClient.send_json(again, %{"type" => "session.end"})
+    settle_receive({:ws_closed, ^again, {1000, _}})
   end
 
   test "an inbound key cannot open a session; a missing subprotocol is refused", ctx do
@@ -484,10 +622,10 @@ defmodule SalixWeb.VoiceSocketTest do
   end
 
   test "a client that stops reading agent audio closes with 4410", ctx do
-    # The default is 8 s; a shorter configured threshold keeps the test quick.
+    # The default is 10 s; a shorter configured threshold keeps the test quick.
     SystemsRuntime.put_env(:salix_web, :voice_socket_timers, slow_reader_ms: 200)
     {:ok, client} = open(ctx)
-    {_started, model} = start_session(client)
+    {started, model} = start_session(client)
 
     # Ten seconds of agent audio; the client confirms only the first mark.
     log =
@@ -509,6 +647,21 @@ defmodule SalixWeb.VoiceSocketTest do
     assert log =~ ~r/ last_played=pace:1@\d+ trail=m1@\d+\/d\d+\+\d+ /
     assert log =~ ~r/ p1@\d+ /
     assert log =~ ~r/voice socket closed call=vc_\S+ .* reason=slow_reader code=4410/
+
+    # A stalled connection may come back: the call waits for a resume.
+    assert SalixVoice.whereis(started["call_id"])
+    {:ok, again} = open(ctx, nil, auto_played: true)
+
+    VoiceWsClient.send_json(again, %{
+      "type" => "session.resume",
+      "resume_token" => started["resume_token"],
+      "audio_format" => "pcmu_8k",
+      "client" => "comma-voice/test"
+    })
+
+    settle_receive({:ws, ^again, {:json, %{"type" => "session.started", "resumed" => true}}})
+    VoiceWsClient.send_json(again, %{"type" => "session.end"})
+    settle_receive({:ws_closed, ^again, {1000, _}})
   end
 
   alias SalixWeb.VoiceHTTPClient, as: HTTP

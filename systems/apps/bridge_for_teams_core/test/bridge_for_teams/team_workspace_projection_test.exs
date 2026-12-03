@@ -125,6 +125,34 @@ defmodule BridgeForTeams.TeamWorkspaceProjectionTest do
     assert pending_projection_rows(org.id) == []
   end
 
+  test "update_org_general settles the org icon projection before returning", ctx do
+    ws_id = accept!(ctx, ctx.org)
+    assert comma_row(ws_id).org_icon_hash == nil
+
+    {:ok, _} = Memberships.put_org_member(ctx.org.id, ctx.member.id, "owner")
+
+    assert {:ok, dto} =
+             BridgeForTeams.TeamWorkspaceAdminGeneral.update_org_general(
+               %{
+                 comma_user_id: ctx.comma_user_id,
+                 kind: "registered",
+                 email: ctx.email,
+                 email_verified: true,
+                 status: "active",
+                 source: "comma_client",
+                 name: "Alice"
+               },
+               %{workspace_id: ws_id},
+               %{"icon" => @icon}
+             )
+
+    expected_hash = :crypto.hash(:sha256, @icon) |> Base.encode16(case: :lower)
+    assert dto["icon_hash"] == expected_hash
+    # Immediately visible in Comma's workspace row without waiting for a periodic reconciler tick.
+    assert comma_row(ws_id).org_icon_hash == expected_hash
+    assert pending_projection_rows(ctx.org.id) == []
+  end
+
   test "a Comma outage keeps the projection pending until Comma applies it", ctx do
     ws_id = accept!(ctx, ctx.org)
 

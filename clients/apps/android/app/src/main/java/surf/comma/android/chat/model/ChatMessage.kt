@@ -141,6 +141,12 @@ data class ChatMessage(
     val participantId: String? = null,
     /** The last row of a run of one [speaker]: the speaker's avatar shows in the gutter, level with its foot. */
     val speakerAvatar: Boolean = false,
+    /** Quoted target shown over an assistant reply that resumes an earlier or interrupted thread. */
+    val replyPreviewText: String? = null,
+    /** Loaded timeline entry key the reply preview jumps to, or null while the target is off-page. */
+    val replyPreviewTargetKey: String? = null,
+    /** Canonical message id of the reply preview's target, for loading and revealing off-page targets. */
+    val replyPreviewTargetMessageId: String? = null,
 ) {
     /** All image attachments rendered in this row, whether single or grouped. */
     val imageGroup: List<ChatAttachment>

@@ -378,6 +378,8 @@ export const taskConversationSchema = lazySchema(() =>
       loop: z.unknown().optional(),
       /** When the Task's latest run started (Unix milliseconds). */
       run_started_at: z.number().int().positive().optional(),
+      /** The text of the Task's latest Agent Message; an unreadable value leaves the Task without. */
+      latest_agent_text: z.string().max(2_048).optional().catch(undefined),
       status: z.string().min(1).max(256),
       title: z.string().max(2_048),
       updated_at: z.number().finite().optional(),
@@ -668,6 +670,16 @@ export const taskListEventSchema = lazySchema(() =>
     // Only on a stream opened with `?with=task_requests`, by the Workspace's owner: a request came or was withdrawn.
     z.strictObject({
       type: z.literal("task_requests_invalidated"),
+      group_id: z.string().min(1),
+    }),
+    // Only on a stream opened with `?with=team_colleagues`, in a team workspace: a member of its org joined or left.
+    z.strictObject({
+      type: z.literal("team_colleagues_invalidated"),
+      group_id: z.string().min(1),
+    }),
+    // Only on a stream opened with `?with=team_org`, in a team workspace: the org's projected profile changed.
+    z.strictObject({
+      type: z.literal("team_org_invalidated"),
       group_id: z.string().min(1),
     }),
     z.strictObject({
@@ -1361,10 +1373,11 @@ export const voiceIntegrationSchema = lazySchema(() =>
             })
             .strip()
             .nullable(),
-          router_calls: z.boolean(),
+          /** Calls speak as the Router unless the workspace turned it off (Salix's default). */
+          router_calls: z.boolean().default(true),
         })
         .strip()
-        .default({ voice: null, custom_voice: null, router_calls: false }),
+        .default({ voice: null, custom_voice: null, router_calls: true }),
       /** The preset voice names. */
       voices: z.array(z.string()).default([]),
     })

@@ -22,6 +22,7 @@ import type { useComputeSettingsController } from "./useComputeSettingsControlle
 import type { ComputeWorkload as CommaComputeWorkload } from "@comma/core/contract";
 import { needsDesktopApp, requestDesktopApp } from "./DesktopAppPrompt";
 import {
+  forceRecoveryReason,
   maintenanceFailureReason,
   maintenanceNeedsReset,
   reinstallLabel,
@@ -485,6 +486,49 @@ export function ComputeSettingsView({
       )}
     </Section>
   );
+  const resetAndUninstall = (
+    <>
+      <Row
+        title={m.compute_sandbox_reset_title()}
+        description={m.compute_sandbox_reset_description()}
+        action={act(
+          m.compute_sandbox_reset_action(),
+          () => maintenance("reinstall_reset"),
+          h.clearBlocked,
+          "destructive"
+        )}
+      />
+      <Row
+        title={m.compute_sandbox_uninstall_title()}
+        description={m.compute_sandbox_uninstall_description()}
+        action={act(
+          m.compute_sandbox_uninstall_action(),
+          () => maintenance("uninstall_reset"),
+          h.uninstallBlocked,
+          "destructive"
+        )}
+      />
+    </>
+  );
+  const forceRecommended = h.state?.forceRecoveryRecommended && h.state.operation;
+  const forceRecovery = h.forceAvailable && (
+    <Row
+      title={m.compute_maintenance_force_title()}
+      description={
+        forceRecommended
+          ? forceRecoveryReason(forceRecommended, m)
+          : h.state?.recordUnreadable
+            ? m.compute_maintenance_force_unreadable()
+            : m.compute_maintenance_force_description()
+      }
+      action={act(
+        m.compute_maintenance_force_action(),
+        () => maintenance("force_recovery"),
+        h.pending,
+        forceRecommended ? "destructive" : "secondary-gray"
+      )}
+    />
+  );
   let body: ReactNode;
   if (screen === "home")
     body = (
@@ -528,29 +572,24 @@ export function ComputeSettingsView({
         </Section>
         <Section title={m.compute_sandbox_maintenance_title()}>
           <div className="compute-panel">
-            {h.failed &&
-            h.state?.operation &&
-            maintenanceNeedsReset(h.state.operation) ? (
-              <Row
-                title={h.title}
-                description={maintenanceFailureReason(h.state.operation, m)}
-                action={act(
-                  m.compute_sandbox_reset_action(),
-                  () => c.openMaintenanceConfirm("reset"),
-                  h.pending,
-                  "destructive"
-                )}
-              />
-            ) : h.unfinished ? (
-              <Row
-                title={h.title}
-                description={
-                  h.failed && h.state?.operation
-                    ? maintenanceFailureReason(h.state.operation, m)
-                    : m.compute_maintenance_shared_scope()
-                }
-                action={act(m.compute_maintenance_continue(), h.resume, h.pending)}
-              />
+            {h.unfinished ? (
+              <>
+                <Row
+                  title={h.title}
+                  description={
+                    h.failed && h.state?.operation
+                      ? maintenanceFailureReason(h.state.operation, m)
+                      : m.compute_maintenance_shared_scope()
+                  }
+                  action={
+                    h.state?.operation?.canResume !== false &&
+                    !(h.state?.operation && maintenanceNeedsReset(h.state.operation))
+                      ? act(m.compute_maintenance_continue(), h.resume, h.pending)
+                      : undefined
+                  }
+                />
+                {!h.running && resetAndUninstall}
+              </>
             ) : h.needsInstall ? (
               <Row
                 title={h.title}
@@ -569,32 +608,14 @@ export function ComputeSettingsView({
                   description={m.compute_sandbox_repair_description()}
                   action={act(
                     m.compute_sandbox_repair_action(),
-                    () => c.openMaintenanceConfirm("repair"),
+                    c.confirmRepair,
                     h.blocked
                   )}
                 />
-                <Row
-                  title={m.compute_sandbox_reset_title()}
-                  description={m.compute_sandbox_reset_description()}
-                  action={act(
-                    m.compute_sandbox_reset_action(),
-                    () => c.openMaintenanceConfirm("reset"),
-                    h.clearBlocked,
-                    "destructive"
-                  )}
-                />
-                <Row
-                  title={m.compute_sandbox_uninstall_title()}
-                  description={m.compute_sandbox_uninstall_description()}
-                  action={act(
-                    m.compute_sandbox_uninstall_action(),
-                    () => c.openMaintenanceConfirm("uninstall"),
-                    h.uninstallBlocked,
-                    "destructive"
-                  )}
-                />
+                {resetAndUninstall}
               </>
             )}
+            {forceRecovery}
           </div>
           {h.error && !h.state?.operation?.problem && (
             <p role="alert" className="compute-error">

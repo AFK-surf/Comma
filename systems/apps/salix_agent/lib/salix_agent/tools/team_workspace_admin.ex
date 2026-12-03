@@ -53,10 +53,27 @@ defmodule SalixAgent.Tools.TeamWorkspaceAdmin do
       "The cap must be a whole number of credits of 0 or more, or reset_to_default.",
     "invalid_params" => "A required argument is missing or not valid.",
     "invalid_page" => "limit, offset, query, role, or binding_status is not valid.",
+    "update_failed" => "The change could not be saved. Nothing changed.",
     "rate_limited" => "Too many changes in a short time. Try again later.",
     "invite_rate_limited" => "Too many invitations in a short time. Try again later.",
     "slug_taken" => "Another organization already uses that slug.",
     "models_unavailable" => "The model list cannot be checked now. Try again later.",
+    "org_owner_required" =>
+      "Only an organization owner can read or change the usage and models of the organization's Agent Swarms.",
+    "swarm_not_found" =>
+      "No active Agent Swarm of this organization has that swarm_id. Nothing changed.",
+    "swarm_not_provisioned" => "That Agent Swarm is still being set up. Nothing changed.",
+    "swarm_unavailable" =>
+      "The Agent Swarm cannot be reached now. Nothing changed. Try again later.",
+    "router_not_found" => "That Agent Swarm has no Router to change. Nothing changed.",
+    "invalid_model" =>
+      "Give model (a catalog choice from team_workspace.swarm_models) or clear: true, not both.",
+    "model_not_allowed" =>
+      "The organization's model policy does not allow that model. Nothing changed.",
+    "model_not_served" =>
+      "No enabled account of the organization serves that model now. Nothing changed.",
+    "model_outcome_unknown" =>
+      "The change was sent but its result is unknown. Read team_workspace.swarm_models to check.",
     "bft_subsystem_unavailable" =>
       "Organization management is not reachable now. Nothing changed. Try again later."
   }
@@ -89,7 +106,21 @@ defmodule SalixAgent.Tools.TeamWorkspaceAdmin do
        general_schema(), &__MODULE__.update_general/2, @normal_auto_wait_seconds, @write},
       {"team_workspace.update_models",
        "Change the organization's model policy: the allowed models and the default Router and Task models. An absent field keeps its value. Runs at once. Needs owner or admin.",
-       models_schema(), &__MODULE__.update_models/2, @normal_auto_wait_seconds, @write}
+       models_schema(), &__MODULE__.update_models/2, @normal_auto_wait_seconds, @write},
+      {"team_workspace.swarm_usage",
+       "List every Agent Swarm of the organization (standard, cxo and privacy) with its token usage and the organization totals, one page at a time. A privacy swarm shows its token usage only. Organization owner only.",
+       swarm_page_schema(), &__MODULE__.swarm_usage/2, @normal_auto_wait_seconds, @read},
+      {"team_workspace.swarm_models",
+       "Read one Agent Swarm's default Task model, its Router's model, and the model choices the organization offers now. Organization owner only.",
+       swarm_schema(), &__MODULE__.swarm_models/2, @normal_auto_wait_seconds, @read},
+      {"team_workspace.set_swarm_task_model",
+       "Set an Agent Swarm's default Task model to an offered model choice, or clear it (each Task then runs its Worker's model). Runs at once. Organization owner only.",
+       swarm_model_schema(), &__MODULE__.set_swarm_task_model/2, @normal_auto_wait_seconds,
+       @write},
+      {"team_workspace.set_swarm_agent_model",
+       "Set the model of an Agent Swarm's Router to an offered model choice, or clear it (the platform Router model). Runs at once. Organization owner only.",
+       swarm_model_schema(), &__MODULE__.set_swarm_agent_model/2, @normal_auto_wait_seconds,
+       @write}
     ]
   end
 
@@ -102,6 +133,10 @@ defmodule SalixAgent.Tools.TeamWorkspaceAdmin do
   def remove_member(args, ctx), do: run(:remove_member, args, ctx)
   def update_general(args, ctx), do: run(:update_general, args, ctx)
   def update_models(args, ctx), do: run(:update_models, args, ctx)
+  def swarm_usage(args, ctx), do: run(:swarm_usage, args, ctx)
+  def swarm_models(args, ctx), do: run(:swarm_models, args, ctx)
+  def set_swarm_task_model(args, ctx), do: run(:set_swarm_task_model, args, ctx)
+  def set_swarm_agent_model(args, ctx), do: run(:set_swarm_agent_model, args, ctx)
 
   defp run(fun, args, ctx) do
     case SystemsRuntime.get_env(:salix_agent, :team_workspace_admin_adapter_mod) do
@@ -232,6 +267,42 @@ defmodule SalixAgent.Tools.TeamWorkspaceAdmin do
         "allow_paid" => %{"type" => "boolean"}
       },
       ~w(kind model)
+    )
+  end
+
+  defp swarm_ref,
+    do: %{
+      "type" => "string",
+      "minLength" => 1,
+      "maxLength" => 64,
+      "description" => "The swarm_id from team_workspace.swarm_usage."
+    }
+
+  defp swarm_page_schema do
+    object(%{
+      "limit" => %{"type" => "integer", "minimum" => 1, "maximum" => 100},
+      "offset" => %{"type" => "integer", "minimum" => 0}
+    })
+  end
+
+  defp swarm_schema, do: object(%{"swarm_id" => swarm_ref()}, ["swarm_id"])
+
+  defp swarm_model_schema do
+    object(
+      %{
+        "swarm_id" => swarm_ref(),
+        "model" =>
+          Map.put(
+            model_choice(),
+            "description",
+            "One of offered_models[].choice from team_workspace.swarm_models."
+          ),
+        "clear" => %{
+          "type" => "boolean",
+          "description" => "true, without model, to clear the model."
+        }
+      },
+      ["swarm_id"]
     )
   end
 

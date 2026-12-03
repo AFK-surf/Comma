@@ -11,6 +11,31 @@
 msgid ""
 msgstr "Content-Type: text/plain; charset=UTF-8\n"
 
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+#, elixir-autogen, elixir-format
+msgid "Access denied."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+#, elixir-autogen, elixir-format
+msgid "Invalid coverage filter."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+#, elixir-autogen, elixir-format
+msgid "Wait before you refresh coverage again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+#, elixir-autogen, elixir-format
+msgid "Coverage refresh is unavailable."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+#, elixir-autogen, elixir-format
+msgid "Group coverage is unavailable."
+msgstr ""
+
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_task_detail.ex:497
 #, elixir-autogen
 msgid "Agent"
@@ -2491,6 +2516,16 @@ msgstr ""
 msgid "Only organization owners and admins can change the department."
 msgstr ""
 
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
+#, elixir-autogen
+msgid "Only organization owners can change departments or search permissions."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+#, elixir-autogen
+msgid "Only organization owners can manage departments."
+msgstr ""
+
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex:346
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex:382
 #, elixir-autogen
@@ -3412,4 +3447,139 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
 #, elixir-autogen, elixir-format
 msgid "Linking a personal Comma account is not available yet."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+#, elixir-autogen, elixir-format
+msgid "This Agent Swarm's whitelist always holds the organization's owners and cannot be changed here."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+#, elixir-autogen, elixir-format
+msgid "Choose up to 500 people from this Agent Swarm's Feishu or Lark connects, and say whether the whitelist is on."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_governance.ex
+#, elixir-autogen, elixir-format
+msgid "Only organization owners can change Agent Swarm governance."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_governance.ex
+#, elixir-autogen, elixir-format
+msgid "Some Agent Swarms have more than one admin. Keep one admin on each Agent Swarm, then try again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
+#, elixir-autogen, elixir-format
+msgid "This Agent Swarm already has an admin. Remove that admin first."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming_skills.ex
+#, elixir-autogen, elixir-format
+msgid "Skill proposal not found."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming_skills.ex
+#, elixir-autogen, elixir-format
+msgid "This Skill proposal cannot take this decision in its current state."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming_skills.ex
+#, elixir-autogen, elixir-format
+msgid "The Skill proposal is not valid."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming_skills.ex
+#, elixir-autogen, elixir-format
+msgid "The Skill proposal could not be handled. Try again later."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_cross_swarm_asks.ex
+#, elixir-autogen, elixir-format
+msgid "This question cannot take this decision in its current state."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_cross_swarm_asks.ex
+#, elixir-autogen, elixir-format
+msgid "Send enabled (true or false) or reply_mode (lead_approval or auto_reply)."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_cross_swarm_asks.ex
+#, elixir-autogen, elixir-format
+msgid "The question could not be handled. Try again later."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming.ex
+#, elixir-autogen, elixir-format
+msgid "The Dreaming schedule is not valid."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming.ex
+#, elixir-autogen, elixir-format
+msgid "Dreaming needs an active CXO Agent Swarm with the CXO global read turned on."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming.ex
+#, elixir-autogen, elixir-format
+msgid "There is no new time to distill since the last window."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming.ex
+#, elixir-autogen, elixir-format
+msgid "The Dreaming schedule could not be handled. Try again later."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "Check the Agent Swarm name and reason."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "Only organization owners can approve or reject Agent Swarm requests."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "Request not found."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "Agent Swarm requests are used only under strict Agent Swarm governance."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "The lead must be an active organization member."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "You already have 5 requests waiting. Wait for a decision, or cancel one."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "This organization has too many requests waiting. Try again later."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "This request was already decided."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "The requested lead is no longer an organization member. Reject this request."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+#, elixir-autogen, elixir-format
+msgid "Could not save the request. Please try again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+#, elixir-autogen, elixir-format
+msgid "Ask an organization owner to approve a new Agent Swarm."
 msgstr ""

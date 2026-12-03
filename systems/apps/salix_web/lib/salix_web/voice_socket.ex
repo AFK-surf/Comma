@@ -9,16 +9,23 @@ defmodule SalixWeb.VoiceSocket do
   The route authenticates the voice agent key, checks that its Group is the
   path Group, and ensures the Group's voice connect before the upgrade. The
   first client frame must be `session.start`; the socket then admits the call
-  (`SalixVoice.admit/1`), attaches to it, and answers `session.started`.
-  Framing is `SalixVoice.Carrier.WebSocket`; limits are enforced here:
+  (`SalixVoice.admit/1`), attaches to it, and answers `session.started` with
+  the call's Router identity and resume token. A first `session.resume`
+  instead takes over the live call of its token (`SalixVoice.resume/3`) and
+  answers `session.started {resumed: true}`, or `error 4404`. A WebSocket lost
+  without `session.end` or a close frame, or closed by Salix with 4408 (no
+  pong) or 4410 (slow reader), tells the call it was disconnected, so the call
+  waits for a resume. `client.metrics` is accepted at most every 5 s and goes
+  to the call, which turns it into telemetry. Framing is `SalixVoice.Carrier.WebSocket`; limits are
+  enforced here:
 
     * no `session.start` within 10 s, no caller audio for 60 s, or no pong
       within 45 s of the last one (pings every 15 s): close 4408;
     * caller audio faster than 1.25x real time beyond a 5 s catch-up burst
       after a stall, or a bad frame: close 4400;
-    * agent audio is written at most 500 ms ahead of playback; a client more
-      than `slow_reader_ms` (8 s) behind (`output.played` for the pacing
-      marks): close 4410;
+    * agent audio is held in 40 ms pieces and written at most 1,200 ms ahead
+      of playback; a client more than `slow_reader_ms` (10 s) behind
+      (`output.played` for the pacing marks): close 4410;
     * the Group already has a call: close 4409; draining or an unavailable
       model: close 4503; the key disabled, deleted or expired, or its Group
       deleted: close 4401.
@@ -49,8 +56,13 @@ defmodule SalixWeb.VoiceSocket do
     pong_timeout_ms: 45_000,
     ending_ms: 3_000,
     mark_check_ms: 500,
-    slow_reader_ms: 8_000
+    slow_reader_ms: 10_000
   }
+
+  # Agent audio is held in pieces of this length, so pacing refills the
+  # client's lead in small steps.
+  @piece_ms 40
+  @metrics_interval_ms 5_000
 
   @impl true
   def init(args) do
@@ -77,6 +89,7 @@ defmodule SalixWeb.VoiceSocket do
       outbound: nil,
       pace_ref: nil,
       attached_mono: nil,
+      metrics_ms: nil,
       last_audio_mono: now(),
       last_pong_mono: now()
     }
@@ -116,6 +129,21 @@ defmodule SalixWeb.VoiceSocket do
   def handle_control(_frame, state), do: {:ok, state}
 
   defp event({:start, start}, state), do: start_call(start, state)
+  defp event({:resume, resume}, state), do: resume_call(resume, state)
+
+  defp event({:metrics, metrics}, %{phase: phase} = state) when phase in [:live, :ending] do
+    now = now_ms()
+
+    if is_nil(state.metrics_ms) or now - state.metrics_ms >= @metrics_interval_ms do
+      # The call keeps the running underrun count across resumes.
+      if is_pid(state.call),
+        do: send(state.call, {:voice_carrier, :metrics, metrics, state.transport})
+
+      {:ok, %{state | metrics_ms: now}}
+    else
+      {:ok, state}
+    end
+  end
 
   defp event({:audio, audio}, %{phase: :live} = state) do
     case Pacing.ingest(state.inbound, byte_size(audio), now_ms()) do
@@ -138,7 +166,7 @@ defmodule SalixWeb.VoiceSocket do
   end
 
   defp event({:hangup, reason}, %{phase: :live} = state) do
-    send(state.call, {:voice_carrier, :hangup, reason})
+    send(state.call, {:voice_carrier, :hangup, reason, self()})
     SystemsClock.send_after(self(), :ending_timeout, state.timers.ending_ms)
     {:ok, %{state | phase: :ending}}
   end
@@ -176,32 +204,7 @@ defmodule SalixWeb.VoiceSocket do
       if current["expires_at"] != key["expires_at"],
         do: send(pid, {:voice_key_expiry, key["key_id"], expires_at_ms(current["expires_at"])})
 
-      state = %{
-        state
-        | phase: :live,
-          call_id: call_id,
-          call: pid,
-          call_ref: Process.monitor(pid),
-          audio_format: start.audio_format,
-          inbound: Pacing.inbound(start.audio_format),
-          outbound:
-            Pacing.outbound(start.audio_format, slow_reader_ms: state.timers.slow_reader_ms),
-          attached_mono: now(),
-          last_audio_mono: now()
-      }
-
-      {frames, codec} =
-        WebSocket.encode(
-          {:started,
-           %{
-             call_id: call_id,
-             audio_format: start.audio_format,
-             max_duration_s: info[:max_duration_s]
-           }},
-          state.codec
-        )
-
-      {:push, frames, %{state | codec: codec}}
+      live(state, call_id, pid, info, start.audio_format)
     else
       {:error, :busy} ->
         close_error(state, :busy, "the Group already has an active call")
@@ -211,6 +214,53 @@ defmodule SalixWeb.VoiceSocket do
 
       {:error, reason} ->
         close_error(state, admit_reason(reason), admit_message(reason))
+    end
+  end
+
+  defp live(state, call_id, pid, info, audio_format) do
+    state = %{
+      state
+      | phase: :live,
+        call_id: call_id,
+        call: pid,
+        call_ref: Process.monitor(pid),
+        audio_format: audio_format,
+        inbound: Pacing.inbound(audio_format),
+        outbound: Pacing.outbound(audio_format, slow_reader_ms: state.timers.slow_reader_ms),
+        attached_mono: now(),
+        last_audio_mono: now()
+    }
+
+    {frames, codec} =
+      WebSocket.encode(
+        {:started,
+         %{
+           call_id: call_id,
+           audio_format: audio_format,
+           max_duration_s: info[:max_duration_s],
+           agent_name: info[:agent_name],
+           router_call: info[:router_call],
+           resume_token: info[:resume_token],
+           resumed: info[:resumed] == true
+         }},
+        state.codec
+      )
+
+    {:push, frames, %{state | codec: codec}}
+  end
+
+  # The call keeps its model session and transcript; this socket starts with
+  # fresh pacing, so no audio from before the loss is replayed.
+  defp resume_call(resume, state) do
+    opts = [
+      group_id: state.group_id,
+      key_id: state.key["key_id"],
+      audio_format: resume.audio_format
+    ]
+
+    case SalixVoice.resume(resume.resume_token, self(), opts) do
+      {:ok, pid, info} -> live(state, info.call_id, pid, info, resume.audio_format)
+      {:error, _reason} -> close_error(state, :resume_expired, "voice session expired")
     end
   end
 
@@ -253,8 +303,8 @@ defmodule SalixWeb.VoiceSocket do
   @impl true
   def handle_info({:voice_call, :audio, audio}, %{phase: phase} = state)
       when phase in [:live, :ending] do
-    # Held in 100 ms pieces, so pacing writes a large model burst gradually.
-    piece = div(SalixVoice.Carrier.bytes_per_second(state.audio_format), 10)
+    # Held in 40 ms pieces, so pacing writes a large model burst gradually.
+    piece = div(SalixVoice.Carrier.bytes_per_second(state.audio_format) * @piece_ms, 1000)
     outbound = audio |> pieces(piece, []) |> Enum.reduce(state.outbound, &Pacing.push(&2, &1))
     flush(%{state | outbound: outbound}, [])
   end
@@ -272,6 +322,25 @@ defmodule SalixWeb.VoiceSocket do
   def handle_info({:voice_call, :transcript, role, text, final?}, %{phase: phase} = state)
       when phase in [:live, :ending],
       do: push(state, [{:transcript, role, text, final?}])
+
+  def handle_info({:voice_call, :identity, name, router_call?}, %{phase: phase} = state)
+      when phase in [:live, :ending],
+      do: push(state, [{:identity, name, router_call?}])
+
+  def handle_info({:voice_call, :state, call_state}, %{phase: phase} = state)
+      when phase in [:live, :ending],
+      do: push(state, [{:call_state, call_state}])
+
+  def handle_info({:voice_call, :delegation, update}, %{phase: phase} = state)
+      when phase in [:live, :ending],
+      do: push(state, [{:delegation, update}])
+
+  # A resumed socket took the call over: close without ending it.
+  def handle_info({:voice_call, :replaced}, %{call: pid} = state) when is_pid(pid) do
+    log_close(state, "socket replaced", :replaced)
+    Process.demonitor(state.call_ref, [:flush])
+    {:stop, :normal, {1000, "replaced"}, %{state | call: nil, call_ref: nil, phase: :ended}}
+  end
 
   def handle_info({:voice_call, :end, reason}, %{call: pid} = state) when is_pid(pid) do
     log_close(state, "session ended", reason)
@@ -317,9 +386,18 @@ defmodule SalixWeb.VoiceSocket do
 
   def handle_info(_message, state), do: {:ok, state}
 
+  # A WebSocket lost without `session.end` (a transport error or timeout) may
+  # come back with `session.resume`; the call waits for it. A close frame from
+  # the client (`:remote`) is a hang-up, as is the end of an HTTPS session.
   @impl true
+  def terminate(reason, %{call: pid, phase: :live, transport: :websocket})
+      when is_pid(pid) and reason != :remote do
+    send(pid, {:voice_carrier, :disconnected, self()})
+    :ok
+  end
+
   def terminate(_reason, %{call: pid}) when is_pid(pid) do
-    send(pid, {:voice_carrier, :hangup, :carrier_closed})
+    send(pid, {:voice_carrier, :hangup, :carrier_closed, self()})
     :ok
   end
 
@@ -336,8 +414,11 @@ defmodule SalixWeb.VoiceSocket do
       log_slow_reader(state, now)
       close_error(state, :slow_reader, "the client stopped reading agent audio")
     else
+      # One write per batch: the pieces only set how much is due.
+      audio = if chunks == [], do: [], else: [{:audio, IO.iodata_to_binary(chunks)}]
+
       commands =
-        Enum.map(chunks, &{:audio, &1}) ++
+        audio ++
           if(mark, do: [{:mark, mark}], else: []) ++ extra
 
       state |> schedule_pace(now) |> push(commands)
@@ -385,12 +466,24 @@ defmodule SalixWeb.VoiceSocket do
 
   # `error {code, message}` (the codec writes the close code as an integer),
   # then the close. The call hears a hangup first so its end reason reaches
-  # billing promptly.
+  # billing promptly. A WebSocket closed for a stalled connection (no pong,
+  # or playback too far behind) may resume: the call waits for it.
   defp close_error(state, reason, message) do
     # The call's exit can still arrive after the close; that end is already
     # logged.
     if state.phase != :ended, do: log_close(state, "socket closed", reason)
-    if is_pid(state.call), do: send(state.call, {:voice_carrier, :hangup, reason})
+
+    cond do
+      not is_pid(state.call) ->
+        :ok
+
+      state.transport == :websocket and state.phase == :live and
+          reason in [:slow_reader, :pong_timeout] ->
+        send(state.call, {:voice_carrier, :disconnected, self()})
+
+      true ->
+        send(state.call, {:voice_carrier, :hangup, reason, self()})
+    end
 
     {frames, codec} = WebSocket.encode({:error, reason, message}, state.codec)
 

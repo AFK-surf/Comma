@@ -591,11 +591,15 @@ defmodule BridgeForTeams.Salix.Client do
               binding_id :: String.t(),
               attrs :: attrs()
             ) :: result()
+  # `opts[:authorized_by]` names who connects the account
+  # (`"bft_user|<user id>"`), for strict Swarm governance
+  # (`SalixAgent.SwarmGovernance`).
   @callback start_oauth_authorization(
               tenant_id :: String.t(),
               group_id :: String.t(),
               provider :: String.t(),
-              params :: attrs()
+              params :: attrs(),
+              opts :: keyword()
             ) :: result()
   @callback delete_group_oauth_binding(
               tenant_id :: String.t(),
@@ -798,6 +802,85 @@ defmodule BridgeForTeams.Salix.Client do
               actor :: map()
             ) :: result()
 
+  # Publish a CXO-approved Dreaming Skill into one Group as a read-only skill
+  # with source `"cxo_dreaming"` (`SalixAgent.SkillCatalog.publish_cxo_dreaming/2`).
+  # `{:ok, "distributed" | "skipped_conflict"}`: a Group skill of the same id
+  # or name that this proposal did not publish is never replaced.
+  @callback publish_dreaming_skill(group_id :: String.t(), attrs()) :: result()
+  # Remove the skill one proposal published from one Group
+  # (`SalixAgent.SkillCatalog.retract_cxo_dreaming/3`). Anything else of
+  # that id is left. `{:ok, "revoked"}`.
+  @callback retract_dreaming_skill(
+              group_id :: String.t(),
+              skill_id :: String.t(),
+              proposal_id :: String.t()
+            ) :: result()
+  # Send a Dreaming Skill approval card to one owner on a Feishu or Lark
+  # connect of the `"cxo"` Group (`SalixIM.DreamingSkillCards.send/5`), and
+  # change a sent card to its decided form (`update/5`).
+  @callback send_dreaming_skill_card(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              connect_id :: String.t(),
+              open_id :: String.t(),
+              view :: map()
+            ) :: {:ok, String.t()} | {:error, term()}
+  @callback update_dreaming_skill_card(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              connect_id :: String.t(),
+              message_id :: String.t(),
+              view :: map()
+            ) :: :ok | {:error, term()}
+  @optional_callbacks publish_dreaming_skill: 2,
+                      retract_dreaming_skill: 3,
+                      send_dreaming_skill_card: 5,
+                      update_dreaming_skill_card: 5
+
+  # Cross-Swarm asks (`BridgeForTeams.CrossSwarmAsks`). Create the target
+  # Swarm's Task of one ask, which its Router delegates in name only
+  # (`SalixIM.TaskPlacement.create_cross_swarm_ask_task_conversation/4`).
+  @callback create_cross_swarm_ask_task_conversation(
+              group_id :: String.t(),
+              router_agent_id :: String.t(),
+              attrs(),
+              context :: map()
+            ) :: result()
+  # Tell the source Swarm's Router the outcome of one ask, in the chat it was
+  # asked from (`SalixIM.CrossSwarmAskReplies.deliver/2`).
+  @callback deliver_cross_swarm_ask_reply(group_id :: String.t(), attrs()) :: result()
+  # Send an approval card to one lead on a Feishu or Lark connect of the
+  # target Group (`SalixIM.CrossSwarmAskCards.send/5`), and change a sent card
+  # to its decided form (`update/5`).
+  @callback send_cross_swarm_ask_card(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              connect_id :: String.t(),
+              open_id :: String.t(),
+              view :: map()
+            ) :: {:ok, String.t()} | {:error, term()}
+  @callback update_cross_swarm_ask_card(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              connect_id :: String.t(),
+              message_id :: String.t(),
+              view :: map()
+            ) :: :ok | {:error, term()}
+  # Offline Dreaming (`BridgeForTeams.DreamingDistillation`). Create one
+  # run's Task in the `"cxo"` Group, run by its read-only Dreaming Worker
+  # (`SalixIM.TaskPlacement.create_cxo_dreaming_task_conversation/4`).
+  @callback create_cxo_dreaming_task_conversation(
+              group_id :: String.t(),
+              router_agent_id :: String.t(),
+              attrs(),
+              context :: map()
+            ) :: result()
+  @optional_callbacks create_cxo_dreaming_task_conversation: 4
+  @optional_callbacks create_cross_swarm_ask_task_conversation: 4,
+                      deliver_cross_swarm_ask_reply: 2,
+                      send_cross_swarm_ask_card: 5,
+                      update_cross_swarm_ask_card: 5
+
   # Read one file body from an agent's VFS (`SalixAgent.Workspace.read/2`).
   # `{:error, :not_found}` for a missing path.
   @callback read_agent_file(agent_id :: String.t(), path :: String.t()) ::
@@ -985,6 +1068,12 @@ defmodule BridgeForTeams.Salix.Client do
   # connects. Credential-free.
   @callback memory_writers_overview(tenant_id :: String.t(), group_id :: String.t()) :: result()
 
+  # One CXO global read sync of a tenant (`Salix.Control.CxoGlobalRead.apply/2`):
+  # the `"cxo"` Groups' `cxo_global_read` flags and the whole target projection.
+  @callback apply_cxo_global_read(tenant_id :: String.t(), request :: map()) :: result()
+
+  @optional_callbacks apply_cxo_global_read: 2
+
   # Who can read one provider conversation, from live provider reads, for CFT
   # Team Workspace delegation and receipts
   # (`SalixIM.ConversationAudience.verify_conversation_audience/2`). Returns
@@ -1124,7 +1213,10 @@ defmodule BridgeForTeams.Salix.Client do
       else: {:error, :unsupported}
   end
 
-  @optional_callbacks servable_models: 1,
+  @callback group_coverage(binary(), atom(), list()) :: {:ok, map()} | {:error, term()}
+
+  @optional_callbacks group_coverage: 3,
+                      servable_models: 1,
                       platform_router: 1,
                       get_signal_number: 1,
                       put_signal_number: 2,

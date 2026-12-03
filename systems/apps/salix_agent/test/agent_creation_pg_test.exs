@@ -144,6 +144,24 @@ defmodule SalixAgent.AgentCreationPGTest do
     assert :ok = AgentPGStore.publish_created(replacement)
   end
 
+  test "concurrent preallocated creation without fork publishes atomically", ctx do
+    attrs = %{"group_id" => ctx.source["group_id"], "role" => "worker"}
+    target_id = ctx.target_id
+
+    results =
+      1..8
+      |> Enum.map(fn _ ->
+        SystemsRuntime.Task.async(fn ->
+          Control.create_owned_preallocated(attrs, ctx.source["tenant_id"], target_id)
+        end)
+      end)
+      |> Enum.map(&settled_await/1)
+
+    assert Enum.all?(results, &match?({:ok, %{"agent_id" => ^target_id}}, &1)), inspect(results)
+    assert {:ok, %{epoch: 1, owner_node: nil, lease_until: nil}} = AgentPGStore.peek(target_id)
+    assert {:ok, _owned} = Agent.claim(target_id, to_string(node()), SalixAgent.State)
+  end
+
   defp assert_unpublished(ctx) do
     assert {:error, :unavailable} =
              Control.create_owned_preallocated(ctx.attrs, ctx.source["tenant_id"], ctx.target_id)

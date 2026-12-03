@@ -1025,7 +1025,7 @@ defmodule CommaWeb.CmftV3BridgeTest do
     assert call_resp.status == 200
 
     assert_received {:mcp_exec, _aid, "im_api.slack.add_reaction", %{"emoji" => "thumbsup"},
-                     [source_message_ids: ["src_conv1_1"]]}
+                     [source_message_ids: ["src_conv1_1"], requester_source_message_ids: []]}
 
     # Task requests act for the sender of the message a turn answers, which a
     # station call is not bound to yet: refused by either name, never run.

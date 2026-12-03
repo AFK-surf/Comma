@@ -203,19 +203,27 @@ defmodule SalixAgent.InternalSessionFleet do
     end
   end
 
+  @doc """
+  Stages one delivery in its Session's owner. With `external_bound:`, the
+  input is one an external runtime has already taken: the owner absorbs it
+  and acknowledges up to the bound in the same call
+  (`InternalSessionActor.stage_external_input/4`).
+  """
   @spec stage_delivery(String.t(), String.t(), map(), keyword()) ::
           {:ok, :committed | :duplicate} | {:error, term()}
   def stage_delivery(agent_id, session_id, entry, opts \\ [])
       when is_binary(agent_id) and is_binary(session_id) and is_map(entry) do
     timeout = Keyword.get(opts, :timeout, :infinity)
+    external = Keyword.get(opts, :external_bound)
 
     # A delivery is followed by an activation: an actor born for it starts
-    # its round configuration build as soon as it is bound.
+    # its round configuration build as soon as it is bound. Input an
+    # external runtime took starts none.
     start_opts =
       opts
-      |> Keyword.drop([:timeout])
+      |> Keyword.drop([:timeout, :external_bound])
       |> Keyword.put(:process_on_init, false)
-      |> Keyword.put(:prewarm_round_config, true)
+      |> Keyword.put(:prewarm_round_config, is_nil(external))
 
     with :ok <- SalixAgent.Control.ensure_not_stopped(agent_id),
          :ok <- admit_router_stage(session_id, opts) do
@@ -229,24 +237,29 @@ defmodule SalixAgent.InternalSessionFleet do
           InternalSessionActor.stage_delivery_in_owner(agent_id, session_id, entry)
 
         _ ->
-          stage_delivery_after_startup(agent_id, session_id, entry, start_opts, timeout)
+          stage = fn pid -> stage_in_actor(pid, entry, external, timeout) end
+          stage_delivery_after_startup(agent_id, session_id, start_opts, stage)
       end
     end
   end
 
-  defp stage_delivery_after_startup(agent_id, session_id, entry, start_opts, timeout) do
+  defp stage_in_actor(pid, entry, nil, timeout),
+    do: InternalSessionActor.stage_delivery(pid, entry, timeout)
+
+  defp stage_in_actor(pid, entry, bound, timeout),
+    do: InternalSessionActor.stage_external_input(pid, entry, bound, timeout)
+
+  defp stage_delivery_after_startup(agent_id, session_id, start_opts, stage) do
     with :ok <- SalixAgent.Fleet.await_ownership_installed(agent_id) do
       case SystemsRuntime.Registry.lookup(
              SalixAgent.Registry,
              InternalSessionActor.key(agent_id, session_id)
            ) do
         [{pid, _}] ->
-          InternalSessionActor.stage_delivery(pid, entry, timeout)
+          stage.(pid)
 
         [] ->
-          with {:ok, pid} <- ensure_started(agent_id, session_id, start_opts) do
-            InternalSessionActor.stage_delivery(pid, entry, timeout)
-          end
+          with {:ok, pid} <- ensure_started(agent_id, session_id, start_opts), do: stage.(pid)
       end
     end
   end
@@ -426,6 +439,36 @@ defmodule SalixAgent.InternalSessionFleet do
     end
   end
 
+  @doc """
+  See `SalixAgent.InternalSessionActor.session_context/3`, from a Session
+  actor that already runs here: `{:error, :not_started}` without one. A new
+  actor would read the Session cold anyway, and its start waits for the
+  agent owner's.
+  """
+  def session_context(agent_id, session_id, source_ids, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_list(source_ids) do
+    timeout = Keyword.get(opts, :timeout, :infinity)
+
+    case SystemsRuntime.Registry.lookup(
+           SalixAgent.Registry,
+           InternalSessionActor.key(agent_id, session_id)
+         ) do
+      [{pid, _}] -> InternalSessionActor.session_context(pid, source_ids, timeout)
+      [] -> {:error, :not_started}
+    end
+  end
+
+  @doc "See `SalixAgent.InternalSessionActor.external_reply_scope/2`."
+  def external_reply_scope(agent_id, session_id, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) do
+    timeout = Keyword.get(opts, :timeout, :infinity)
+
+    with :ok <- SalixAgent.Control.ensure_not_stopped(agent_id),
+         {:ok, pid} <- ensure_started(agent_id, session_id, process_on_init: false) do
+      InternalSessionActor.external_reply_scope(pid, timeout)
+    end
+  end
+
   @doc "See `SalixAgent.InternalSessionActor.ack_external_input/3`."
   def ack_external_input(agent_id, session_id, bound, opts \\ [])
       when is_binary(agent_id) and is_binary(session_id) and is_map(bound) do
@@ -448,6 +491,31 @@ defmodule SalixAgent.InternalSessionFleet do
     with :ok <- SalixAgent.Control.ensure_not_stopped(agent_id),
          {:ok, pid} <- ensure_started(agent_id, session_id) do
       InternalSessionActor.execute_tool(pid, tool_name, attrs, timeout, source_message_ids)
+    end
+  end
+
+  @doc """
+  `execute_tool/5` with the person the tool acts for bound apart
+  (`requester_source_message_ids` in `opts`, required): see
+  `SalixAgent.AgentActor.execute_bound_session_tool/5`.
+  """
+  def execute_bound_tool(agent_id, session_id, tool_name, attrs, opts)
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(tool_name) and
+             is_map(attrs) and is_list(opts) do
+    timeout = Keyword.get(opts, :timeout, :infinity)
+    source_message_ids = Keyword.get(opts, :source_message_ids, [])
+    requester = Keyword.fetch!(opts, :requester_source_message_ids)
+
+    with :ok <- SalixAgent.Control.ensure_not_stopped(agent_id),
+         {:ok, pid} <- ensure_started(agent_id, session_id, process_on_init: false) do
+      InternalSessionActor.execute_bound_tool(
+        pid,
+        tool_name,
+        attrs,
+        timeout,
+        source_message_ids,
+        requester
+      )
     end
   end
 

@@ -13,7 +13,10 @@ defmodule BridgeForTeams.TeamWorkspaceAdminAuth do
     3. The bound BFT `User` must be active, and the live `OrgMembership` row
        gives the role. A client-supplied or Comma-side snapshot role is never
        read.
-    4. The role must reach the capability's minimum role.
+    4. The role must reach the capability's minimum role. The cross-Swarm
+       capabilities `:read_swarm_usage` and `:manage_swarm_models`
+       (`BridgeForTeams.TeamWorkspaceAdminSwarms`) need `owner`; the others
+       need `admin` or `member`.
 
   `run_org_action/5` repeats the decision inside one transaction and holds
   `FOR SHARE` locks on the binding and membership rows until the action
@@ -41,7 +44,9 @@ defmodule BridgeForTeams.TeamWorkspaceAdminAuth do
     update_org: "admin",
     manage_members: "admin",
     manage_models: "admin",
-    manage_tenant_config: "admin"
+    manage_tenant_config: "admin",
+    read_swarm_usage: "owner",
+    manage_swarm_models: "owner"
   }
   @capability_names Map.new(@capability_roles, fn {cap, _role} -> {Atom.to_string(cap), cap} end)
 
@@ -66,6 +71,8 @@ defmodule BridgeForTeams.TeamWorkspaceAdminAuth do
           | :manage_members
           | :manage_models
           | :manage_tenant_config
+          | :read_swarm_usage
+          | :manage_swarm_models
 
   @type context :: %{
           org: Organization.t(),
@@ -126,8 +133,9 @@ defmodule BridgeForTeams.TeamWorkspaceAdminAuth do
   Resolve the live context and require the role that `capability` needs.
 
   A refusal for insufficient role on a write capability records a `denied`
-  audit row in the org. Other refusals record nothing in the org, because the
-  caller has no proven standing there. A granted `:manage_tenant_config`
+  audit row in the org; a refused read (`:read_org`, `:read_swarm_usage`)
+  records none. Other refusals record nothing in the org, because the caller
+  has no proven standing there. A granted `:manage_tenant_config`
   records an `ok` row with `opts[:operation]`: the write it authorizes runs
   in Comma and Salix, not here.
   """
@@ -525,8 +533,9 @@ defmodule BridgeForTeams.TeamWorkspaceAdminAuth do
     :ok
   end
 
-  defp put_operation(metadata, :manage_tenant_config, operation),
-    do: Map.put(metadata, "operation", audit_operation(operation))
+  defp put_operation(metadata, cap, operation)
+       when cap in [:manage_tenant_config, :manage_swarm_models],
+       do: Map.put(metadata, "operation", audit_operation(operation))
 
   defp put_operation(metadata, _cap, _operation), do: metadata
 
@@ -536,7 +545,10 @@ defmodule BridgeForTeams.TeamWorkspaceAdminAuth do
 
   defp audit_operation(_operation), do: "unspecified"
 
-  defp record_denied(_ctx, :read_org, _operation), do: :ok
+  # A refused read changes nothing; a Router retrying it must not fill the
+  # audit trail.
+  defp record_denied(_ctx, cap, _operation) when cap in [:read_org, :read_swarm_usage],
+    do: :ok
 
   defp record_denied(%{org: org, audit_actor: actor} = ctx, cap, operation) do
     _ =

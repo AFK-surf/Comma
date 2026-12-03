@@ -257,14 +257,14 @@ defmodule SalixAgent.RoundConfig do
   end
 
   # The `group.*` tools and their target list follow the Group's
-  # `search_group_ids` and its targets' names, which no agent
-  # record or catalog revision covers.
+  # `search_group_ids` and its targets' names, and the `cxo.*` tools its
+  # `cxo_global_read`, which no agent record or catalog revision covers.
   defp group_search_fingerprint(runtime),
     do:
-      SalixAgent.Tools.GroupSearch.disclosure_fingerprint(
-        runtime[:tenant_id],
-        runtime[:group_id]
-      )
+      {SalixAgent.Tools.GroupSearch.disclosure_fingerprint(
+         runtime[:tenant_id],
+         runtime[:group_id]
+       ), SalixAgent.Tools.CxoTaskSearch.enabled?(runtime[:tenant_id], runtime[:group_id])}
 
   @doc false
   def materialize_round_snapshot(agent_id, snapshot, session_context) do
@@ -343,8 +343,32 @@ defmodule SalixAgent.RoundConfig do
   def round_session_context(context) when is_map(context), do: context
   def round_session_context(_context), do: %{}
 
+  # The policies of a round read its Group first. A Group that cannot be read
+  # fails the round: a `privacy` Group's Agent must never run as `:ordinary`.
   defp build_runtime_session_config_from_runtime(agent_id, role, attrs, runtime_config)
        when is_binary(agent_id) and is_map(attrs) and is_map(runtime_config) do
+    case round_group(runtime_config) do
+      {:ok, round_group} ->
+        build_runtime_session_config_with_group(
+          agent_id,
+          role,
+          attrs,
+          runtime_config,
+          round_group
+        )
+
+      {:error, reason} ->
+        {:error, {:group_unavailable, reason}}
+    end
+  end
+
+  defp build_runtime_session_config_with_group(
+         agent_id,
+         role,
+         attrs,
+         runtime_config,
+         round_group
+       ) do
     platform = attrs["platform"] || attrs[:platform]
     session_context = round_session_context(attrs["session_context"] || attrs[:session_context])
 
@@ -357,7 +381,15 @@ defmodule SalixAgent.RoundConfig do
     guest_policy = SalixAgent.GuestPolicy.policy_for_purpose(runtime_config[:purpose])
 
     collaboration_policy =
-      resolve_collaboration_policy(runtime_config)
+      resolve_collaboration_policy(runtime_config, round_group)
+
+    {privacy_cft_policy, privacy_cft_scope} =
+      resolve_privacy_cft_policy(agent_id, runtime_config, round_group)
+
+    # A cross-Swarm ask Worker runs read-only (`SalixAgent.CrossSwarmAskPolicy`).
+    cross_swarm_ask_policy = SalixAgent.CrossSwarmAskPolicy.resolve(runtime_config[:purpose])
+    # A Dreaming distillation Worker runs read-only (`SalixAgent.CxoDreamingPolicy`).
+    cxo_dreaming_policy = SalixAgent.CxoDreamingPolicy.resolve(runtime_config[:purpose])
 
     base_disclosure_context =
       session_context
@@ -373,6 +405,9 @@ defmodule SalixAgent.RoundConfig do
       |> Map.put(:recommendation_policy, recommendation_policy)
       |> Map.put(:guest_policy, guest_policy)
       |> Map.put(:collaboration_policy, collaboration_policy)
+      |> Map.merge(privacy_cft_context(privacy_cft_policy, privacy_cft_scope))
+      |> Map.put(:cross_swarm_ask_policy, cross_swarm_ask_policy)
+      |> Map.put(:cxo_dreaming_policy, cxo_dreaming_policy)
 
     im_disclosure_context =
       base_disclosure_context
@@ -425,6 +460,9 @@ defmodule SalixAgent.RoundConfig do
          {:ok, skill_materialization} <- skill_materialization_result,
          {:ok, group_flags} <- group_flags_result,
          group_flags = isolate_group_flags(group_flags, collaboration_policy),
+         group_flags = isolate_group_flags(group_flags, privacy_cft_policy),
+         group_flags = isolate_group_flags(group_flags, cross_swarm_ask_policy),
+         group_flags = isolate_group_flags(group_flags, cxo_dreaming_policy),
          {:ok, im_entries} <- im_entries_result,
          {:ok, mcp_entries} <- mcp_entries_result,
          {:ok, mcp_provider_state} <- mcp_state_result do
@@ -457,12 +495,22 @@ defmodule SalixAgent.RoundConfig do
           |> Map.put("recommendation_policy", Atom.to_string(recommendation_policy))
           |> Map.put("guest_policy", Atom.to_string(guest_policy))
           |> Map.put("collaboration_policy", Atom.to_string(collaboration_policy))
+          |> Map.merge(
+            SalixAgent.PrivacyCftPolicy.disclosure(privacy_cft_policy, privacy_cft_scope)
+          )
+          |> Map.merge(SalixAgent.CrossSwarmAskPolicy.disclosure(cross_swarm_ask_policy))
+          |> Map.merge(SalixAgent.CxoDreamingPolicy.disclosure(cxo_dreaming_policy))
           |> Map.put("automatic_task_model", group_flags.task_model_selection)
           |> Map.put("cloud_vm_retired", group_flags.cloud_vm_retired)
           |> Map.put("sandbox_runtimes", group_flags[:sandbox_runtimes])
           |> Map.put("inspector_policy", runtime_config[:inspector_policy])
           |> Map.put("workspace_kind", group_flags[:workspace_kind])
           |> Map.put("org_id", group_flags[:org_id])
+          |> Map.put(
+            "personal_meeting_bot_enabled",
+            group_flags[:personal_meeting_bot_enabled] == true
+          )
+          |> put_strict_governance(group_flags[:strict_governance] == true)
 
         config = %{
           platform: platform,
@@ -525,9 +573,24 @@ defmodule SalixAgent.RoundConfig do
       router_reply_style: router_reply_style(role, group, ctx[:group_id]),
       workspace_kind: workspace_kind,
       org_id: org_id,
-      workspace_status: workspace_status
+      workspace_status: workspace_status,
+      personal_meeting_bot_enabled:
+        role == "router" and workspace_kind not in ["guest", "team"] and
+          SalixAgent.Meetings.personal_bot_enabled?(ctx[:agent_id]),
+      strict_governance: role == "router" and SalixAgent.SwarmGovernance.strict?(group),
+      # The Router of a `"standard"` CFT Swarm may ask another Swarm
+      # (`SalixAgent.Tools.CrossSwarmAsk`); its turn is checked again on each call.
+      cross_swarm_ask: role == "router" and SalixAgent.Tools.CrossSwarmAsk.standard_swarm?(group)
     }
   end
+
+  # A Router of a Group under strict Swarm governance is told that its name and
+  # identity are fixed (`SalixAgent.ToolPolicy`). Any other disclosure is as
+  # before.
+  defp put_strict_governance(disclosure, true),
+    do: Map.put(disclosure, "strict_governance", true)
+
+  defp put_strict_governance(disclosure, false), do: disclosure
 
   defp resolve_workspace_domain(group_id, group) do
     workspaces_mod = :"Elixir.Comma.Workspaces"
@@ -557,17 +620,37 @@ defmodule SalixAgent.RoundConfig do
   end
 
   # A Collaborative Task's Worker shares nothing of the host's Group: neither its
-  # Condensed Workspace nor the memory of the Group's other Workers.
-  defp isolate_group_flags(flags, policy) when policy in [:restricted, :sandbox_restricted],
-    do: %{
-      flags
-      | condensed_workspace_enabled: false,
-        memory_ask_worker_enabled: false,
-        router_reply_style: nil,
-        workspace_kind: nil,
-        org_id: nil,
-        workspace_status: nil
-    }
+  # Condensed Workspace nor the memory of the Group's other Workers. A Team
+  # Collaborative Task's Worker (`:team_restricted`) is isolated the same way:
+  # no Workspace kind or org grants, so no team admin, swarm or computer tool;
+  # its org context is only what its Group carries (the org pays, the org's
+  # model policy governs, `CommaWeb.AgentManagement`) and the read-only `/org`
+  # mount (`SalixAgent.CollaborationPolicy`).
+  # A privacy Group's Agents share nothing of the Group either
+  # (`SalixAgent.PrivacyCftPolicy`): no Condensed Workspace, no memory of
+  # other Workers.
+  defp isolate_group_flags(flags, policy)
+       when policy in [
+              :restricted,
+              :team_restricted,
+              :sandbox_restricted,
+              :internal,
+              :external,
+              :unbound,
+              :read_only
+            ],
+       do:
+         %{
+           flags
+           | condensed_workspace_enabled: false,
+             memory_ask_worker_enabled: false,
+             router_reply_style: nil,
+             workspace_kind: nil,
+             org_id: nil,
+             workspace_status: nil,
+             personal_meeting_bot_enabled: false
+         }
+         |> Map.put(:cross_swarm_ask, false)
 
   defp isolate_group_flags(flags, _policy), do: flags
 
@@ -575,21 +658,62 @@ defmodule SalixAgent.RoundConfig do
   # Task Group (`purpose: "collaboration"`, e.g. a sandbox sub-task's TaskAgent,
   # including pre-existing records created before `sandbox_purpose`) is still
   # forced into `:sandbox_restricted`.
-  defp resolve_collaboration_policy(runtime_config) do
+  defp resolve_collaboration_policy(runtime_config, round_group) do
     case SalixAgent.CollaborationPolicy.policy_for_purpose(runtime_config[:purpose]) do
       :ordinary ->
-        with tenant_id when is_binary(tenant_id) and tenant_id != "" <- runtime_config[:tenant_id],
-             group_id when is_binary(group_id) and group_id != "" <- runtime_config[:group_id],
-             {:ok, %{"purpose" => "collaboration"}} <-
-               SalixAgent.GroupContext.get(group_id, tenant_id) do
-          :sandbox_restricted
-        else
+        case round_group do
+          %{"purpose" => "collaboration"} -> :sandbox_restricted
           _ -> :ordinary
         end
 
       policy ->
         policy
     end
+  end
+
+  # The round's Group record, read once for the policies above: `nil` for an
+  # Agent without a Group or whose Group is gone, `{:error, reason}` when the
+  # Group cannot be read now.
+  defp round_group(runtime_config) do
+    with tenant_id when is_binary(tenant_id) and tenant_id != "" <- runtime_config[:tenant_id],
+         group_id when is_binary(group_id) and group_id != "" <- runtime_config[:group_id] do
+      case SalixAgent.GroupContext.get(group_id, tenant_id) do
+        {:ok, group} -> {:ok, group}
+        {:error, :not_found} -> {:ok, nil}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      _ -> {:ok, nil}
+    end
+  end
+
+  # Every Agent of a `privacy` Group runs under `SalixAgent.PrivacyCftPolicy`,
+  # whatever its purpose; a privacy Worker does wherever it is. The Worker's
+  # scope names its one chat; a missing or unreadable scope leaves it
+  # `:unbound`.
+  defp resolve_privacy_cft_policy(agent_id, runtime_config, round_group) do
+    purpose = runtime_config[:purpose]
+    project_kind = if is_map(round_group), do: round_group["project_kind"]
+
+    scope =
+      if SalixAgent.PrivacyCftPolicy.privacy_purpose?(purpose) do
+        case SalixStore.PrivacyCftBindings.worker_scope(agent_id) do
+          {:ok, %{"agent_id" => ^agent_id} = scope} -> scope
+          _none_or_error -> nil
+        end
+      end
+
+    {SalixAgent.PrivacyCftPolicy.resolve(purpose, project_kind, scope), scope}
+  end
+
+  defp privacy_cft_context(:ordinary, _scope), do: %{privacy_cft_policy: :ordinary}
+
+  defp privacy_cft_context(policy, scope) do
+    %{
+      privacy_cft_policy: policy,
+      privacy_cft_scope:
+        if(policy == :unbound, do: %{}, else: Map.take(scope, ~w(provider connect_id chat_id)))
+    }
   end
 
   # The runtimes a new sandbox of the workspace runs, for the prompts that

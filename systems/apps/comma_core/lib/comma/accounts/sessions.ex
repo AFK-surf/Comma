@@ -452,6 +452,10 @@ defmodule Comma.Accounts.Sessions do
 
   defp active_pairing_parent(_session, _repo), do: :ok
 
+  defp active_identity(%{auth_method: method, login_identity_id: nil}, _repo)
+       when method in ["apple", "ssh_public_key"],
+       do: {:error, :revoked}
+
   defp active_identity(%{auth_method: "apple"} = session, repo) do
     case repo.get(Comma.Accounts.Identity, session.login_identity_id) do
       %{provider: "apple", disabled_at: nil, user_id: user_id} when user_id == session.user_id ->

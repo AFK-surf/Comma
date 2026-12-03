@@ -24,7 +24,9 @@ defmodule SalixIM.ConversationSearchProjection do
            claim.conversation_id
          ) do
       {:ok, %{"kind" => "agent_task"} = conversation} ->
-        apply_exact_message(claim, conversation)
+        if unindexed_task?(conversation),
+          do: ConversationSearch.apply_non_task(claim),
+          else: apply_exact_message(claim, conversation)
 
       {:ok, %{"kind" => kind}} when is_binary(kind) and kind != "" ->
         ConversationSearch.apply_non_task(claim)
@@ -103,9 +105,12 @@ defmodule SalixIM.ConversationSearchProjection do
            claim.agent_group_id,
            claim.conversation_id
          ) do
+      # A privacy chat's Task and a cross-Swarm ask's Task keep no
+      # projection, whatever queued them.
       {:ok, %{"kind" => "agent_task"} = conversation} ->
-        snapshot = snapshot(conversation)
-        rebuild_task(claim, conversation, snapshot)
+        if unindexed_task?(conversation),
+          do: ConversationSearch.apply_non_task(claim),
+          else: rebuild_task(claim, conversation, snapshot(conversation))
 
       {:ok, %{"kind" => kind}} when is_binary(kind) and kind != "" ->
         ConversationSearch.apply_non_task(claim)
@@ -120,6 +125,15 @@ defmodule SalixIM.ConversationSearchProjection do
         error
     end
   end
+
+  # A privacy chat's words are that chat's alone; a cross-Swarm ask's Task
+  # holds another Swarm's question and drafts no lead approved to leave
+  # (`SalixIM.CrossSwarmAskTask`), so no search of another Group or of the
+  # CXO global read may find it.
+  defp unindexed_task?(conversation),
+    do:
+      Conversations.privacy_task?(conversation) or
+        Conversations.cross_swarm_ask_task?(conversation)
 
   defp rebuild_task(claim, conversation, snapshot) do
     with {:ok, %{messages: messages}} <-
@@ -148,6 +162,7 @@ defmodule SalixIM.ConversationSearchProjection do
       mail_account_id: mail_ref(conversation, "connection_id"),
       mail_thread_id: mail_ref(conversation, "thread_id"),
       source_version: max(conversation["updated_at"] || conversation["created_at"] || 0, 0),
+      task_created_at: conversation["created_at"],
       message_head_seq: head,
       message_tail_seq: tail
     }

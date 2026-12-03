@@ -264,14 +264,10 @@ defmodule BillingCore.RepoCharges do
         charged_credits = floor(total)
         next_remainder = total - charged_credits
 
-        # Admission checks the estimate. A completed PAYG call can cost more,
-        # so record the full charge and limit the pool debit to the remaining cap.
-        debit_limit =
-          if window do
-            charged_credits
-          else
-            min(charged_credits, max(cap.cap_credits - member_used_before, 0))
-          end
+        # The member cap gates admission only. A completed call can cost more
+        # than its estimate; the pool pays the whole charge, with or without a
+        # seat window. Only a pool shortfall becomes grace.
+        debit_limit = charged_credits
 
         # Step 7: Lock active pool grants at event.metered_at in deterministic order.
         grants =

@@ -74,9 +74,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     input = ProactiveCheck.attention_input([item], [], [], @now, [], nil, identity)
     assert %{"candidates" => [candidate]} = input
     refute Map.has_key?(candidate, "mentionedOthers")
-    refute Map.has_key?(candidate, "addressedToOthersOnly")
-    refute Map.has_key?(candidate, "uninvolvedOtherThread")
-    refute Map.has_key?(candidate, "unaddressedGroupMessage")
+    refute Map.has_key?(candidate, "slackAudience")
 
     answer = %{
       "id" => "review",
@@ -331,16 +329,12 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert Enum.count(portrait, &String.contains?(&1, "兴趣项")) >= 3
   end
 
-  test "pregate_request prioritizes candidate-matched and newest duties ahead of stale older entries and preserves full Chinese guards" do
+  test "pregate_request prioritizes channel-matched and newest duties ahead of stale older entries and preserves full Chinese guards" do
     statements =
-      [
-        %{"text" => "关于你 · 职责: 接收 Sentry 每日自动汇总邮件和每周异常趋势简报。 · 2026-11-18"},
-        %{"text" => "关于你 · 职责: 收到 PagerDuty 非值班抄送的测试环境磁盘水位日报。 · 2026-11-14"}
-      ] ++
-        for(
-          i <- 1..10,
-          do: %{"text" => "关于你 · 进行中: 旧项目跟进 #{i} · 2026-11-0#{rem(i, 9) + 1}"}
-        ) ++
+      for(
+        i <- 1..10,
+        do: %{"text" => "关于你 · 进行中: 旧项目跟进 #{i} · 2026-11-0#{rem(i, 9) + 1}"}
+      ) ++
         for(
           i <- 1..4,
           do: %{"text" => "关于你 · 职责: 早期旧职责 #{i} · 2026-11-0#{i}"}
@@ -350,18 +344,18 @@ defmodule CommaWeb.ProactiveCheckTest do
             "text" => "关于你 · 不归你: 所有 AWS 账单优化、预留实例续费和云成本巡检已全部转交运维团队，完全不归你负责，不要提醒。 · 2026-12-01"
           },
           %{
-            "text" =>
-              "关于你 · 职责: 维护 acme/desktop-shell 的 Windows 自动更新与代码签名服务。 · 2026-12-01 · watch: repo:acme/desktop-shell, term:desktop-shell, #desktop-dev"
+            "text" => "关于你 · 职责: 维护 Windows 自动更新与代码签名服务。 · 2026-10-15 · watch: #desktop-dev"
           },
           %{
             "text" => "关于你 · 职责: 负责核心网关发布审批流程。 · 2026-12-02 · watch: term:gateway-release"
           }
         ]
 
+    # Title/excerpt do NOT mention any watch term; match relies strictly on facts.channelName == "desktop-dev".
     req =
       ProactiveCheck.pregate_request(
         %{
-          "title" => "desktop-shell 自动更新签名服务全挂了",
+          "title" => "自动更新签名服务全挂了",
           "excerpt" => "新版本推送卡死，谁负责这块快看下",
           "facts" => %{"channelName" => "desktop-dev"}
         },
@@ -371,11 +365,9 @@ defmodule CommaWeb.ProactiveCheckTest do
 
     portrait = req["state"]["portrait"]
     assert length(portrait) == 12
-    refute Enum.any?(portrait, &String.contains?(&1, "Sentry"))
-    refute Enum.any?(portrait, &String.contains?(&1, "PagerDuty"))
-    assert Enum.any?(portrait, &String.contains?(&1, "desktop-shell"))
+    assert Enum.at(portrait, 0) =~ "完全不归你负责，不要提醒。"
+    assert Enum.at(portrait, 1) =~ "维护 Windows 自动更新与代码签名服务"
     assert Enum.any?(portrait, &String.contains?(&1, "核心网关发布审批"))
-    assert Enum.any?(portrait, &String.contains?(&1, "完全不归你负责，不要提醒。"))
   end
 
   test "RecommendationRenderer.content classifies account-level provider errors separately from item-level permanent errors" do
@@ -733,7 +725,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert projected["facts"] == %{"channelName" => "comma-ios"}
     assert projected["recipientName"] == "peng"
     refute Map.has_key?(projected, "mentionedOthers")
-    refute Map.has_key?(projected, "addressedToOthersOnly")
+    refute Map.has_key?(projected, "slackAudience")
 
     answer = %{
       "id" => "i1",
@@ -771,15 +763,6 @@ defmodule CommaWeb.ProactiveCheckTest do
              ProactiveCheck.decide(feishu_answer, feishu_matter, @now)
 
     assert feishu_cleaned == "Ada 在 Comma 研发群 点名你，原消息见 [飞书](#{feishu_url})。"
-
-    assert Comma.ProviderDisplay.display_names(matter) == %{
-             "channels" => %{"C0BEVT4QPC7" => "comma-ios"},
-             "users" => %{"UCATS" => "catsjuice", "UOWNER" => "peng"}
-           }
-
-    assert Comma.ProviderDisplay.display_names(feishu_matter) == %{
-             "lark_chats" => %{"oc_launch" => "Comma 研发群"}
-           }
 
     targets = CommaWeb.ProactiveEvidence.targets(matter)
 
@@ -840,7 +823,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert projected["recipient"] == "U09KNU8QD1V"
     assert projected["recipientName"] == "pengxiao"
     assert projected["mentionedOthers"] == ["@zanwei.guo (U09L4CPK3BL)"]
-    assert projected["addressedToOthersOnly"] == true
+    assert projected["slackAudience"] == "other_users"
 
     misattributed_answer = %{
       "id" => "i-other",
@@ -858,6 +841,7 @@ defmodule CommaWeb.ProactiveCheckTest do
 
     assert settled["role"] == "reference"
     assert settled["link"] == "watch"
+    assert settled["veto"] == "other_users"
     refute settled["reason"] =~ "等你拍板"
 
     # Humanizing another user's ID whose display name matches this member must not bypass the veto.
@@ -871,25 +855,18 @@ defmodule CommaWeb.ProactiveCheckTest do
                member_identity: identity
              )
 
-    # Lowercase common English words ("will deploy") must not match a capitalized first name ("Will").
-    will_identity = %{
-      "name" => "Will Smith",
-      "email" => "wsmith@cue.surf",
-      "accounts" => [%{"toolkit" => "slack", "userId" => "U09KNU8QD1V"}]
-    }
-
-    lowercase_word =
-      matter
-      |> Map.put("title", "Hey <@U09L4CPK3BL>, this will deploy tonight")
-      |> Map.put("excerpt", "Hey <@U09L4CPK3BL>, this will deploy tonight")
-
+    # Reversible undated bystander chatter addressed to another user is also vetoed even with link="portrait".
     assert {:ok, {:settle, "briefing", _}} =
-             ProactiveCheck.decide(misattributed_answer, lowercase_word, @now, [],
-               member_identity: will_identity
+             ProactiveCheck.decide(
+               Map.put(misattributed_answer, "link", "portrait"),
+               matter,
+               @now,
+               [],
+               member_identity: identity
              )
   end
 
-  test "ProactiveCheck preserves portrait, text-named, subteam, unknown-identity, and ProactiveMatters-grouped matters" do
+  test "ProactiveCheck preserves portrait urgent duty, subteam broadcasts, unknown-identity, and ProactiveMatters-grouped matters" do
     thread_url = "https://afk-ai.slack.com/archives/C0BAJ7A71H8/p1796097687987809"
 
     identity = %{
@@ -924,26 +901,17 @@ defmodule CommaWeb.ProactiveCheckTest do
       "message" => "请到 #comma-app 拍板。"
     }
 
-    # Portrait-linked incidents in the same watched channel still route.
+    # Portrait-linked irreversible incidents in the same watched channel still route.
     assert {:ok, {:handoff, _item, _msg}} =
-             ProactiveCheck.decide(Map.put(named_answer, "link", "portrait"), matter, @now, [],
+             ProactiveCheck.decide(
+               Map.merge(named_answer, %{"link" => "portrait", "reversible" => false}),
+               matter,
+               @now,
+               [],
                member_identity: identity
              )
 
-    # Capitalized standalone first name ("Peng") clears addressedToOthersOnly and routes.
-    named_in_text = Map.put(matter, "excerpt", "收到 <@U09L4CPK3BL>，这个得 Peng 一起拍板")
-
-    %{"candidates" => [named_projected]} =
-      ProactiveCheck.attention_input([named_in_text], [], [], @now, [], nil, identity)
-
-    refute Map.has_key?(named_projected, "addressedToOthersOnly")
-
-    assert {:ok, {:handoff, _item, _msg}} =
-             ProactiveCheck.decide(named_answer, named_in_text, @now, [],
-               member_identity: identity
-             )
-
-    # Slack user-group mentions (`<!subteam^...>`) fail safe and route.
+    # Slack user-group mentions (`<!subteam^...>`) clear slackAudience and route.
     subteam_msg =
       matter
       |> Map.put("title", "<@U09L4CPK3BL> <!subteam^S12345|@backend> 线上告警需要处理")
@@ -952,7 +920,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     %{"candidates" => [subteam_projected]} =
       ProactiveCheck.attention_input([subteam_msg], [], [], @now, [], nil, identity)
 
-    refute Map.has_key?(subteam_projected, "addressedToOthersOnly")
+    refute Map.has_key?(subteam_projected, "slackAudience")
 
     assert {:ok, {:handoff, _item, _msg}} =
              ProactiveCheck.decide(named_answer, subteam_msg, @now, [], member_identity: identity)
@@ -1000,7 +968,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     %{"candidates" => [grouped_projected]} =
       ProactiveCheck.attention_input([grouped_matter], [], [], @now, [], nil, identity)
 
-    refute Map.has_key?(grouped_projected, "addressedToOthersOnly")
+    refute Map.has_key?(grouped_projected, "slackAudience")
 
     grouped_answer = Map.put(named_answer, "id", "i-newer")
 
@@ -1057,7 +1025,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     %{"candidates" => [projected]} =
       ProactiveCheck.attention_input([matter], [], [], @now, [], nil, identity)
 
-    assert projected["uninvolvedOtherThread"] == true
+    assert projected["slackAudience"] == "other_thread"
 
     # Both portrait-linked and named-linked interrupt/ask answers are downgraded to briefing.
     for {decision, link} <- [
@@ -1079,6 +1047,7 @@ defmodule CommaWeb.ProactiveCheckTest do
 
       assert settled["role"] == "reference"
       assert settled["link"] == "watch"
+      assert settled["veto"] == "other_thread"
       assert settled["reason"] =~ "other participant"
     end
 
@@ -1171,26 +1140,7 @@ defmodule CommaWeb.ProactiveCheckTest do
                member_identity: identity
              )
 
-    # Naming the member in the thread root or message clears the veto.
-    named_in_root =
-      Map.put(matter, "linked", [
-        put_in(thread_link, ["root", "text"], "Alex can you review PR #418?")
-      ])
-
-    assert {:ok, {:handoff, _item, _msg}} =
-             ProactiveCheck.decide(interrupt_answer, named_in_root, @now, [],
-               member_identity: identity
-             )
-
-    # Thread-wide omitted middle-message name or root/middle broadcast preserves escalation.
-    named_in_omitted_middle =
-      Map.put(matter, "linked", [Map.put(thread_link, "owner_named", true)])
-
-    assert {:ok, {:handoff, _item, _msg}} =
-             ProactiveCheck.decide(interrupt_answer, named_in_omitted_middle, @now, [],
-               member_identity: identity
-             )
-
+    # Thread-wide broadcast preserves escalation.
     broadcast_in_thread =
       Map.put(matter, "linked", [Map.put(thread_link, "has_broadcast", true)])
 
@@ -1214,7 +1164,7 @@ defmodule CommaWeb.ProactiveCheckTest do
              ProactiveCheck.decide(interrupt_answer, matter, @now, [], member_identity: nil)
   end
 
-  test "uninvolved_other_thread allows portrait-term-grounded urgent or deadline handoffs and parses date-only due" do
+  test "other_thread allows portrait-term-grounded urgent or deadline handoffs and parses date-only due" do
     identity = %{
       "name" => "Lin Wei",
       "email" => "linwei@example.com",
@@ -1293,7 +1243,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert unmatched_vetoed["reason"] =~ "other participant"
   end
 
-  test "unaddressed watched-channel Slack messages project unaddressedGroupMessage and veto reversible undated chatter" do
+  test "unaddressed watched-channel Slack messages project slackAudience=unaddressed_group, ignore slack_channel_after for portrait terms, and veto reversible undated chatter" do
     identity = %{
       "name" => "Alex Chen",
       "email" => "alex@example.com",
@@ -1311,12 +1261,15 @@ defmodule CommaWeb.ProactiveCheckTest do
         %{
           "kind" => "slack_channel_after",
           "channel" => "#project-alpha",
-          "messages" => 0,
+          "messages" => 1,
           "owner_replied" => false,
-          "first" => []
+          "first" => [%{"from" => "Sam", "text" => "Unrelated later update about Medalsmith"}]
         }
       ]
     }
+
+    # Later unrelated messages in slack_channel_after must NOT confer matchedPortraitTerms.
+    assert ProactiveCheck.matched_portrait_terms(matter, ["Medalsmith"]) == []
 
     earlier = [
       %{
@@ -1333,9 +1286,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert %{"candidates" => [projected]} =
              ProactiveCheck.attention_input([matter], [], [], @now, earlier, nil, identity)
 
-    assert projected["unaddressedGroupMessage"] == true
-    refute Map.has_key?(projected, "addressedToOthersOnly")
-    refute Map.has_key?(projected, "uninvolvedOtherThread")
+    assert projected["slackAudience"] == "unaddressed_group"
 
     # Reversible undated interrupt/ask settles as briefing even with stale `continues`.
     for decision <- ~w(interrupt ask) do
@@ -1356,6 +1307,7 @@ defmodule CommaWeb.ProactiveCheckTest do
 
       assert vetoed["role"] == "reference"
       assert vetoed["link"] == "watch"
+      assert vetoed["veto"] == "unaddressed_group"
       assert vetoed["reason"] =~ "does not address this member"
     end
 
@@ -1449,27 +1401,10 @@ defmodule CommaWeb.ProactiveCheckTest do
       "message" => "Needs your input."
     }
 
-    # Explicit mention, plain-text name, broadcast, or channel follow-up addressing the owner clears the flag.
+    # Explicit mention, broadcast, bot-only alert thread, or truncated thread clears slackAudience.
     for variant <- [
           Map.put(matter, "title", "<@UOWNER> do you need this?"),
-          Map.put(matter, "title", "Alex do you need this?"),
           Map.put(matter, "title", "<!channel> do you need this?"),
-          Map.put(matter, "linked", [
-            %{
-              "kind" => "slack_channel_after",
-              "messages" => 1,
-              "owner_replied" => false,
-              "first" => [%{"from" => "Sam", "text" => "cc <@UOWNER>"}]
-            }
-          ]),
-          Map.put(matter, "linked", [
-            %{
-              "kind" => "slack_channel_after",
-              "messages" => 1,
-              "owner_replied" => false,
-              "first" => [%{"from" => "Sam", "text" => "Alex can you check?"}]
-            }
-          ]),
           Map.put(matter, "linked", [
             %{
               "kind" => "slack_thread",
@@ -1491,7 +1426,7 @@ defmodule CommaWeb.ProactiveCheckTest do
       assert %{"candidates" => [v_proj]} =
                ProactiveCheck.attention_input([variant], [], [], @now, [], nil, identity)
 
-      refute Map.has_key?(v_proj, "unaddressedGroupMessage")
+      refute Map.has_key?(v_proj, "slackAudience")
 
       assert {:ok, {:handoff, _item, _msg}} =
                ProactiveCheck.decide(reversible_portrait, variant, @now, [],
@@ -1502,87 +1437,6 @@ defmodule CommaWeb.ProactiveCheckTest do
     # Missing member identity fails safe.
     assert {:ok, {:handoff, _item, _msg}} =
              ProactiveCheck.decide(reversible_portrait, matter, @now, [], member_identity: nil)
-  end
-
-  test "shared surname or prefix in another teammate's display name does not bypass addressed_to_others_only guard" do
-    lin_wei = %{
-      "name" => "Lin Wei",
-      "email" => "linwei@example.com",
-      "accounts" => [%{"toolkit" => "slack", "userId" => "U01LINWEI", "name" => "linwei"}]
-    }
-
-    matter = %{
-      "id" => "i-surname",
-      "toolkit" => "slack",
-      "app" => "slack",
-      "title" => "<@U05LINTAO> Lin Tao can you check the relay server?",
-      "excerpt" => "<@U05LINTAO> Lin Tao can you check the relay server?",
-      "relationship" => "posted_where_your_work_is",
-      "recipient" => "U01LINWEI",
-      "arrivedAt" => @now,
-      "facts" => %{
-        "channelId" => "C01OPS",
-        "channelName" => "team-ops",
-        "userNames" => %{"U01LINWEI" => "Lin Wei", "U05LINTAO" => "Lin Tao"}
-      },
-      "linked" => []
-    }
-
-    assert %{"candidates" => [projected]} =
-             ProactiveCheck.attention_input([matter], [], [], @now, [], nil, lin_wei)
-
-    assert projected["addressedToOthersOnly"] == true
-
-    # Explicitly naming Lin Wei alongside Lin Tao still clears the guard.
-    both_named =
-      matter
-      |> Map.put("title", "<@U05LINTAO> Lin Tao check ops, and Lin Wei check desktop-shell")
-      |> Map.put("excerpt", "<@U05LINTAO> Lin Tao check ops, and Lin Wei check desktop-shell")
-
-    assert %{"candidates" => [both_proj]} =
-             ProactiveCheck.attention_input([both_named], [], [], @now, [], nil, lin_wei)
-
-    refute Map.has_key?(both_proj, "addressedToOthersOnly")
-
-    # Standalone given/family token not part of Lin Tao's full name still counts.
-    standalone =
-      matter
-      |> Map.put("title", "<@U05LINTAO> check ops; Wei can you check desktop-shell?")
-      |> Map.put("excerpt", "<@U05LINTAO> check ops; Wei can you check desktop-shell?")
-
-    assert %{"candidates" => [standalone_proj]} =
-             ProactiveCheck.attention_input([standalone], [], [], @now, [], nil, lin_wei)
-
-    refute Map.has_key?(standalone_proj, "addressedToOthersOnly")
-
-    # CJK prefix collision: "陈明远" does not count as naming "陈明".
-    chen_ming = %{
-      "name" => "陈明",
-      "email" => "chenming@example.com",
-      "accounts" => [%{"toolkit" => "slack", "userId" => "U15CHENMING", "name" => "chenming"}]
-    }
-
-    cjk_matter = %{
-      "id" => "i-cjk-prefix",
-      "toolkit" => "slack",
-      "app" => "slack",
-      "title" => "<@U16CHENMY> 陈明远麻烦看下集群告警",
-      "excerpt" => "<@U16CHENMY> 陈明远麻烦看下集群告警",
-      "relationship" => "posted_where_your_work_is",
-      "recipient" => "U15CHENMING",
-      "arrivedAt" => @now,
-      "facts" => %{
-        "channelId" => "C01OPS",
-        "channelName" => "team-ops",
-        "userNames" => %{"U15CHENMING" => "陈明", "U16CHENMY" => "陈明远"}
-      },
-      "linked" => []
-    }
-
-    assert %{"candidates" => [cjk_proj]} =
-             ProactiveCheck.attention_input([cjk_matter], [], [], @now, [], nil, chen_ming)
-
-    assert cjk_proj["addressedToOthersOnly"] == true
   end
 
   test "started confirmed calendar events never interrupt or spend reserve, and calendar-role pool events skip redundant start-time due wakes" do
@@ -1687,6 +1541,201 @@ defmodule CommaWeb.ProactiveCheckTest do
                DateTime.to_unix(now_before_start, :millisecond)
              )
            )
+  end
+
+  test "select_evidence_ids prioritizes human messages and PR reviews over CI failures and file edits" do
+    now = ~U[2026-12-02 10:00:00Z]
+
+    ci_items =
+      for i <- 1..10 do
+        %{
+          "id" => "ci-#{i}",
+          "relationship" => "failed_in_your_repo",
+          "arrivedAt" => DateTime.add(now, i, :second)
+        }
+      end
+
+    slack_dm = %{
+      "id" => "slack-dm-1",
+      "relationship" => "direct_message_to_you",
+      "arrivedAt" => DateTime.add(now, -600, :second)
+    }
+
+    pr_review = %{
+      "id" => "pr-rev-1",
+      "relationship" => "review_requested_from_you",
+      "arrivedAt" => DateTime.add(now, -500, :second)
+    }
+
+    selected = ProactiveCheck.select_evidence_ids(ci_items ++ [slack_dm, pr_review], 4)
+    assert MapSet.size(selected) == 4
+    assert MapSet.member?(selected, "slack-dm-1")
+    assert MapSet.member?(selected, "pr-rev-1")
+  end
+
+  test "route_screened escalates all-permanent-provider-error multi-item batches to account-level snooze and backs off transient outages" do
+    matter_a = %{"id" => "i1", "meeting_prep" => true}
+    matter_b = %{"id" => "i2", "meeting_prep" => true}
+    perm_err = {:error, {:model_error, "permanent_provider_error"}}
+
+    assert {:error, {:provider_unavailable, "permanent_provider_error", nil}} =
+             ProactiveCheck.route_screened(
+               %{},
+               %{},
+               "home",
+               %{id: "p1", user_id: "u1"},
+               %{},
+               [{matter_a, perm_err}, {matter_b, perm_err}],
+               1_000_000
+             )
+
+    # Single-item permanent_provider_error still settles/isolates locally instead of snoozing the whole account.
+    assert {:ok, :deferred} =
+             ProactiveCheck.route_screened(
+               %{},
+               %{},
+               "home",
+               %{id: "p1", user_id: "u1"},
+               %{},
+               [{matter_a, perm_err}],
+               1_000_000
+             )
+
+    # Progressive transient outage snooze: 15m -> 30m -> 60m -> 2h -> 4h -> 6h cap.
+    assert ProactiveCheck.transient_outage_snooze_seconds(1) == 15 * 60
+    assert ProactiveCheck.transient_outage_snooze_seconds(2) == 30 * 60
+    assert ProactiveCheck.transient_outage_snooze_seconds(3) == 60 * 60
+    assert ProactiveCheck.transient_outage_snooze_seconds(6) == 6 * 60 * 60
+    assert ProactiveCheck.transient_outage_snooze_seconds(50) == 6 * 60 * 60
+  end
+
+  test "ProactiveEvidence preserves PR author and merge timestamps and Google/Outlook calendar ingestion strips legacy cue prep blocks" do
+    raw_desc =
+      "Human agenda: https://github.com/AFK-surf/Cue/pull/6114\n" <>
+        "<!-- cue:meeting-preparation:begin --><h3>Meeting preparation</h3>" <>
+        "<a href=\"https://github.com/AFK-surf/synchronicity/pull/156\">#156</a>" <>
+        "<a href=\"https://github.com/AFK-surf/Cue/pull/1717\">#1717</a>" <>
+        "<!-- cue:meeting-preparation:end -->\n" <>
+        "<!-- comma:meeting-preparation:begin --><p>Fresh: https://github.com/AFK-surf/Cue/pull/6116</p><!-- comma:meeting-preparation:end -->"
+
+    gcal_request = fn "GET", url, _opts ->
+      cond do
+        String.ends_with?(url, "/calendars/primary") ->
+          {:ok, %{"id" => "member@example.com"}}
+
+        String.contains?(url, "/calendars/primary/events") ->
+          {:ok,
+           %{
+             "items" => [
+               %{
+                 "id" => "evt-standup",
+                 "summary" => "Cue Team's Stand-up Meeting",
+                 "htmlLink" => "https://www.google.com/calendar/event?eid=standup",
+                 "status" => "confirmed",
+                 "description" => raw_desc,
+                 "start" => %{"dateTime" => "2026-12-03T06:00:00Z"},
+                 "end" => %{"dateTime" => "2026-12-03T06:30:00Z"},
+                 "attendees" => [
+                   %{"email" => "member@example.com", "self" => true},
+                   %{"email" => "peer@example.com"}
+                 ]
+               }
+             ]
+           }}
+      end
+    end
+
+    assert {:ok, %{"items" => [gcal_item]}, _} =
+             CommaWeb.RecommendationGoogleMemberSource.read("googlecalendar", gcal_request, @now)
+
+    refute gcal_item["context"]["text"] =~ "cue:meeting-preparation"
+    refute gcal_item["context"]["text"] =~ "#1717"
+    assert gcal_item["context"]["text"] =~ "6114"
+    assert gcal_item["context"]["text"] =~ "6116"
+
+    matter = %{
+      "url" => gcal_item["htmlLink"],
+      "excerpt" => gcal_item["context"]["text"],
+      "members" => []
+    }
+
+    matter = Map.put(matter, "members", [matter])
+    targets = CommaWeb.ProactiveEvidence.targets(matter)
+    urls = Enum.map(targets, &elem(&1, 1))
+
+    assert "https://api.github.com/repos/AFK-surf/Cue/pulls/6114" in urls
+    assert "https://api.github.com/repos/AFK-surf/Cue/pulls/6116" in urls
+    refute Enum.any?(urls, &String.contains?(&1, "synchronicity/pulls/156"))
+    refute Enum.any?(urls, &String.contains?(&1, "Cue/pulls/1717"))
+
+    read =
+      CommaWeb.ProactiveEvidence.read(
+        [{:github, "https://api.github.com/repos/AFK-surf/Cue/pulls/1717", :issue}],
+        fn :github, _url ->
+          {:ok,
+           %{
+             "html_url" => "https://github.com/AFK-surf/Cue/pull/1717",
+             "title" => "fix(drive): make local sync controls pause automatic transfers",
+             "state" => "closed",
+             "merged" => true,
+             "draft" => false,
+             "user" => %{"login" => "akinazuki"},
+             "merged_at" => "2026-09-14T01:34:16Z",
+             "closed_at" => "2026-09-14T01:34:16Z",
+             "updated_at" => "2026-09-14T01:34:16Z"
+           }}
+        end
+      )
+
+    assert [
+             %{
+               "kind" => "github_pull_request",
+               "state" => "closed",
+               "merged" => true,
+               "draft" => false,
+               "author" => "akinazuki",
+               "merged_at" => "2026-09-14T01:34:16Z",
+               "closed_at" => "2026-09-14T01:34:16Z",
+               "updated_at" => "2026-09-14T01:34:16Z"
+             }
+           ] = read
+  end
+
+  test "ProactiveCheck.reconcile_fresh_and_prep yields confirmed calendar items to prep while keeping invites in fresh" do
+    confirmed_record = %MemberSourceItem{
+      id: "cal-1",
+      toolkit: "googlecalendar",
+      title: "Cue Team's Stand-up Meeting",
+      relationship: "your_upcoming_events",
+      facts: %{},
+      provider_ids: %{},
+      first_seen_at: @now
+    }
+
+    invite_record = %MemberSourceItem{
+      id: "cal-2",
+      toolkit: "googlecalendar",
+      title: "New Design Review",
+      relationship: "invited_you",
+      facts: %{},
+      provider_ids: %{},
+      first_seen_at: @now
+    }
+
+    confirmed_view = ProactiveCheck.view(confirmed_record)
+    invite_view = ProactiveCheck.view(invite_record)
+    prep_confirmed = %{"id" => "mp:cal-1:1", "meeting_prep" => true, "record" => confirmed_record}
+    prep_invite = %{"id" => "mp:cal-2:1", "meeting_prep" => true, "record" => invite_record}
+
+    assert {[kept_fresh], [kept_prep], [covered]} =
+             ProactiveCheck.reconcile_fresh_and_prep(
+               [confirmed_view, invite_view],
+               [prep_confirmed, prep_invite]
+             )
+
+    assert kept_fresh["id"] == "ical-2"
+    assert kept_prep["id"] == "mp:cal-1:1"
+    assert covered["id"] == "ical-1"
   end
 
   defp candidate(toolkit, facts) do

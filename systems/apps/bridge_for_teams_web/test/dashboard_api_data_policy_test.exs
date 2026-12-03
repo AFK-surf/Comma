@@ -216,10 +216,104 @@ defmodule BridgeForTeamsWeb.DashboardAPIDataPolicyTest do
       refute_received {:update_group, _, _}
     end
 
+    test "an administrator turns the inbound whitelist on with its people, and reads it back",
+         %{conn: conn, org: org, project: project} do
+      Process.put(
+        :overview,
+        {:ok,
+         Client.overview(project.salix_group_id, %{
+           "inbound_whitelist" => %{
+             "restricted" => true,
+             "members" => ["provider_user|cnx1|ou_rep"]
+           },
+           "lead_principals" => ["provider_user|cnx1|ou_lead"],
+           "connects" => [%{"connect_id" => "cnx1", "provider" => "feishu"}]
+         })}
+      )
+
+      assert %{
+               "inbound_whitelist" => %{
+                 "restricted" => true,
+                 "locked" => false,
+                 "members" => [%{"connect_id" => "cnx1", "id" => "ou_rep"}]
+               },
+               "lead_principals" => [%{"connect_id" => "cnx1", "id" => "ou_lead"}]
+             } =
+               conn
+               |> patch(policy_path(org, project), %{
+                 "inbound_whitelist" => %{
+                   "restricted" => true,
+                   "members" => [%{"connect_id" => "cnx1", "id" => "ou_rep"}]
+                 }
+               })
+               |> json_response(200)
+               |> data()
+
+      assert_received {:update_group, group_id,
+                       %{
+                         "inbound_whitelist" => %{
+                           "restricted" => true,
+                           "members" => ["provider_user|cnx1|ou_rep"]
+                         }
+                       }}
+
+      assert group_id == project.salix_group_id
+
+      # Turning it on syncs the leads, so a Swarm from before the whitelist
+      # does not lock them out.
+      import Ecto.Query, only: [from: 2]
+
+      assert BridgeForTeams.Repo.exists?(
+               from(r in BridgeForTeams.Schema.ReconcileOutbox,
+                 where:
+                   r.op == "sync_inbound_principals" and r.aggregate_id == ^project.id and
+                     r.status == "pending"
+               )
+             )
+
+      # A person of another connect, or no switch, is refused.
+      for invalid <- [
+            %{"restricted" => true, "members" => [%{"connect_id" => "elsewhere", "id" => "ou"}]},
+            %{"members" => []}
+          ] do
+        assert conn
+               |> patch(policy_path(org, project), %{"inbound_whitelist" => invalid})
+               |> json_response(422)
+      end
+
+      refute_received {:update_group, _, _}
+    end
+
     test "anyone may write until an administrator turns the switch on",
          %{conn: conn, org: org, project: project} do
       assert %{"memory_writers" => %{"restricted" => false, "writers" => []}} =
                conn |> get(policy_path(org, project)) |> json_response(200) |> data()
+    end
+  end
+
+  # `BridgeForTeams.SwarmGovernance`: under strict governance an org admin who
+  # is not an owner reads and writes no Swarm's Data policy; its lead does.
+  test "under strict Swarm governance only the owner and the lead reach the Data policy",
+       %{conn: conn, org: org, user: owner, project: project} do
+    [admin, lead] = for _ <- 1..2, do: user_fixture()
+    {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+    {:ok, _} = Memberships.put_org_member(org.id, lead.id, "member")
+    {:ok, _} = Memberships.put_project_member(project.id, lead.id, "admin")
+    admin_conn = log_in_user(build_conn(), admin)
+
+    admin_conn |> get(policy_path(org, project)) |> json_response(200)
+
+    {:ok, _} =
+      BridgeForTeams.SwarmGovernance.set(org, true, actor_user_id: owner.id)
+
+    admin_conn |> get(policy_path(org, project)) |> json_response(404)
+    admin_conn |> patch(policy_path(org, project), @restrict) |> json_response(404)
+    refute_received {:update_group, _, _}
+
+    for user_conn <- [conn, log_in_user(build_conn(), lead)] do
+      user_conn |> get(policy_path(org, project)) |> json_response(200)
+      user_conn |> patch(policy_path(org, project), @restrict) |> json_response(200)
+      assert_received {:update_group, _, @restrict}
     end
   end
 

@@ -4,6 +4,7 @@ import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { useState, type ReactNode } from "react";
 import type { BftProjectOverview, BftSwarmWebsites } from "./api";
 import { formatCompact, formatInteger, formatRelative, humanize } from "./format";
+import { coverageMetric } from "./GroupCoverageMetric";
 import { MetricCards } from "./MetricCards";
 import { messages } from "./messages";
 import { orgHref, projectHref } from "./navSpec";
@@ -122,7 +123,17 @@ export function ProjectOverviewPage({
       ) : (
         <div className="bft-overview-grid">
           <div className="bft-overview-main">
-            <Metrics data={data} />
+            <Metrics
+              data={data}
+              coverageHref={
+                data?.project.role === "admin" && data.project.status !== "archived"
+                  ? orgHref(
+                      org,
+                      `/group-coverage?project=${encodeURIComponent(project)}`
+                    )
+                  : undefined
+              }
+            />
             <AgentsPanel agents={data?.agents} href={href} onRetry={onRetry} />
             <ConversationsPanel
               conversations={data?.recent_conversations}
@@ -147,10 +158,17 @@ export function ProjectOverviewPage({
   );
 }
 
-function Metrics({ data }: { data: BftProjectOverview | undefined }) {
+function Metrics({
+  data,
+  coverageHref,
+}: {
+  data: BftProjectOverview | undefined;
+  coverageHref: string | undefined;
+}) {
   const agents = data?.agents;
   return (
     <MetricCards
+      count={5}
       cards={
         data &&
         agents && [
@@ -178,6 +196,7 @@ function Metrics({ data }: { data: BftProjectOverview | undefined }) {
             label: t.metricConnectedApps,
             value: formatInteger(data.connected_providers.length),
           },
+          coverageMetric(data.group_coverage, coverageHref),
         ]
       }
     />

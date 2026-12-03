@@ -1515,3 +1515,459 @@ describe("a run of the meeting recorder, recorded", () => {
     expect(comparable(again.outputs)).toEqual(comparable(recorded.outputs));
   });
 });
+
+function audioBytes(size: number): Uint8Array {
+  const out = new Uint8Array(size);
+  for (let i = 0; i < size; i++) out[i] = (i * 31 + 7) & 0xff;
+  return out;
+}
+
+describe("meeting recording multipart upload (P1)", () => {
+  const UPLOAD_REF = `lfi1_${"a".repeat(43)}`;
+
+  function attachUploadServer(
+    host: FakeHost,
+    options: {
+      partSize?: number;
+      failPartOnce?: number;
+      failFinalizeWith503Once?: boolean;
+      failFinalizeWithMissingUploadOnce?: boolean;
+      failFinalizeWith400LegacyServer?: boolean;
+      failPartWith400Once?: number;
+    } = {}
+  ) {
+    const partSize = options.partSize ?? 2_000;
+    let nextUpload = 1;
+    let failedPartOnce = false;
+    let failedFinalize503Once = false;
+    let missingFinalizeOnce = false;
+    let failedPart400Once = false;
+    const uploads = new Map<
+      string,
+      { size: number; parts: Map<number, Uint8Array>; etags: Map<number, string> }
+    >();
+    const uploadedBlobs = new Map<string, Uint8Array>();
+    const log: string[] = [];
+    const finalizedFiles: Array<Record<string, unknown>> = [];
+
+    host.api.on("POST", "/v1/comma/groups/group/uploads", (request) => {
+      const body = request.body as { size: number };
+      const uploadId = `upl-${nextUpload++}`;
+      uploads.set(uploadId, { size: body.size, parts: new Map(), etags: new Map() });
+      log.push(`begin ${uploadId}`);
+      return json(201, { upload_id: uploadId, part_size: partSize });
+    });
+
+    host.api.on("PUT", "/v1/comma/groups/group/uploads/*", (request) => {
+      const segs = request.path.split("/");
+      const uploadId = segs[6]!;
+      const partNum = Number(segs[8]!);
+      log.push(`part ${uploadId} #${partNum}`);
+      if (options.failPartOnce === partNum && !failedPartOnce) {
+        failedPartOnce = true;
+        return json(503, { error: "unavailable" });
+      }
+      if (options.failPartWith400Once === partNum && !failedPart400Once) {
+        failedPart400Once = true;
+        return json(400, { error: "invalid_part" });
+      }
+      const u = uploads.get(uploadId);
+      if (!u) return json(404, { error: "not_found" });
+      const bytes =
+        request.body instanceof Uint8Array ? request.body : new Uint8Array();
+      u.parts.set(partNum, bytes);
+      const etag = `etag-${uploadId}-${partNum}`;
+      u.etags.set(partNum, etag);
+      return json(200, { etag });
+    });
+
+    host.api.on("POST", "/v1/comma/groups/group/uploads/*", (request) => {
+      const segs = request.path.split("/");
+      const uploadId = segs[6]!;
+      const body = request.body as { name: string; etags: string[] };
+      log.push(`complete ${uploadId}`);
+      const u = uploads.get(uploadId);
+      if (!u) return json(404, { error: "not_found" });
+      const expectedParts = Math.ceil(u.size / partSize);
+      if (body.etags.length !== expectedParts) return json(400, { error: "bad_etags" });
+      const merged = new Uint8Array(u.size);
+      let offset = 0;
+      for (let i = 1; i <= expectedParts; i++) {
+        if (u.etags.get(i) !== body.etags[i - 1])
+          return json(400, { error: "etag_mismatch" });
+        const chunk = u.parts.get(i)!;
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const token = `${uploadId}${"X".repeat(22)}`.slice(0, 22);
+      const path = `/uploads/${token}-${body.name}`;
+      uploadedBlobs.set(path, merged);
+      return json(201, { path, name: body.name, size: u.size });
+    });
+
+    const prevTasks = new Map<string, Receipt>();
+    host.api.on("POST", `${groups}/*`, (request) => {
+      const id = decodeURIComponent(request.path.split("/").at(-1)!);
+      const command = request.body as {
+        action: string;
+        version: number;
+        smart_summary?: boolean;
+        file?: Record<string, unknown>;
+      };
+      if (command.action === "finalize" && command.file) {
+        finalizedFiles.push(command.file);
+        if (options.failFinalizeWith503Once && !failedFinalize503Once) {
+          failedFinalize503Once = true;
+          return json(503, { error: "unavailable" });
+        }
+        if (options.failFinalizeWithMissingUploadOnce && !missingFinalizeOnce) {
+          missingFinalizeOnce = true;
+          return json(404, { error: "task_upload_unavailable" });
+        }
+        if (options.failFinalizeWith400LegacyServer && "uploadedPath" in command.file) {
+          return json(400, { error: "invalid_params" });
+        }
+      }
+      let task = prevTasks.get(id);
+      if (!task) {
+        task = {
+          group_id: "group",
+          task_id: "task-0",
+          status: "active",
+          meeting: {
+            occurrence_id: id,
+            name: "Standup",
+            archive_date: "2026-01-01",
+            started_at: 1_767_225_600_000,
+            phase: "awaiting_recording",
+            version: 0,
+          },
+        };
+      }
+      if (command.version <= task.meeting.version) return json(200, task);
+      const phase =
+        command.action === "finalize"
+          ? command.smart_summary
+            ? "processing"
+            : "saved"
+          : (({ dismiss: "dismissed", discard: "discarded" } as Record<string, string>)[
+              command.action
+            ] ?? command.action);
+      const next = {
+        ...task,
+        status: phase === "dismissed" ? "archived" : task.status,
+        meeting: { ...task.meeting, phase, version: command.version },
+      };
+      prevTasks.set(id, next);
+      return json(200, next);
+    });
+
+    return { log, uploadedBlobs, finalizedFiles };
+  }
+
+  it("uploads recording in parts via GroupFiles and finalizes with uploadedPath without Connector register/markBound", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const bytes = audioBytes(5_000);
+    host.localFiles.set(UPLOAD_REF, bytes);
+    const main = new FakeMeetingMain();
+    const ops: string[] = [];
+    main.on("register", () => {
+      ops.push("register");
+      return null;
+    });
+    main.on("markBound", () => {
+      ops.push("markBound");
+      return null;
+    });
+
+    const t = setup({ host, main });
+    const up = attachUploadServer(host, { partSize: 2_000 });
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+
+    expect(ops).toEqual([]);
+    expect(up.log).toEqual([
+      "begin upl-1",
+      "part upl-1 #1",
+      "part upl-1 #2",
+      "part upl-1 #3",
+      "complete upl-1",
+    ]);
+    expect(up.finalizedFiles).toHaveLength(1);
+    const sentFile = up.finalizedFiles[0]!;
+    expect(typeof sentFile.uploadedPath).toBe("string");
+    expect(sentFile.localFileRef).toBeUndefined();
+    expect(sentFile.size).toBe(5_000);
+    expect(up.uploadedBlobs.get(sentFile.uploadedPath as string)).toEqual(bytes);
+    expect(t.state().saved).toMatchObject({ summary: "queued" });
+  });
+
+  it("resumes mid-upload from persisted journal checkpoint without re-uploading completed parts", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const bytes = audioBytes(5_000);
+    host.localFiles.set(UPLOAD_REF, bytes);
+
+    const t = setup({ host });
+    const up = attachUploadServer(host, { partSize: 2_000, failPartOnce: 2 });
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+
+    // Part 1 succeeded and was checkpointed before part 2 returned 503.
+    expect(t.state().saved).toMatchObject({ summary: "error" });
+    const saved = JSON.parse(
+      new TextDecoder().decode(host.storage.get(MEETING_JOURNAL_KEY)!)
+    ) as Array<{ upload?: { uploadId: string; etags: string[] } }>;
+    expect(saved[0]?.upload?.uploadId).toBe("upl-1");
+    expect(saved[0]?.upload?.etags).toEqual(["etag-upl-1-1"]);
+
+    // Advance TestClock past the 5 s automatic retry backoff: resumes at part 2.
+    await t.settle(6_000);
+    expect(t.state().saved).toMatchObject({ summary: "queued" });
+    expect(up.log).toEqual([
+      "begin upl-1",
+      "part upl-1 #1",
+      "part upl-1 #2",
+      "part upl-1 #2",
+      "part upl-1 #3",
+      "complete upl-1",
+    ]);
+    expect(up.uploadedBlobs.get(up.finalizedFiles[0]!.uploadedPath as string)).toEqual(
+      bytes
+    );
+  });
+
+  it("restarts cleanly once when a resumed multipart upload expired (HTTP 404)", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const bytes = audioBytes(5_000);
+    host.localFiles.set(UPLOAD_REF, bytes);
+
+    const t = setup({ host });
+    const up = attachUploadServer(host, { partSize: 2_000 });
+    let part2Calls = 0;
+    host.api.on("PUT", "/v1/comma/groups/group/uploads/upl-1/parts/2", () => {
+      part2Calls += 1;
+      up.log.push(`part upl-1 #2 (call ${part2Calls})`);
+      if (part2Calls === 1) return json(503, { error: "unavailable" });
+      return json(404, { error: "not_found" });
+    });
+
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+    expect(t.state().saved).toMatchObject({ summary: "error" });
+
+    await t.settle(6_000);
+    expect(t.state().saved).toMatchObject({ summary: "queued" });
+    expect(up.log).toContain("begin upl-2");
+    expect(up.log).toContain("complete upl-2");
+    expect(up.uploadedBlobs.get(up.finalizedFiles[0]!.uploadedPath as string)).toEqual(
+      bytes
+    );
+  });
+
+  it("reuses persisted uploadedPath when finalize fails transiently without re-uploading", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const bytes = audioBytes(5_000);
+    host.localFiles.set(UPLOAD_REF, bytes);
+
+    const t = setup({ host });
+    const up = attachUploadServer(host, {
+      partSize: 2_500,
+      failFinalizeWith503Once: true,
+    });
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+    expect(t.state().saved).toMatchObject({ summary: "error" });
+
+    await t.settle(6_000);
+    expect(t.state().saved).toMatchObject({ summary: "queued" });
+    expect(up.finalizedFiles).toHaveLength(2);
+    expect(up.finalizedFiles[0]!.uploadedPath).toBe(up.finalizedFiles[1]!.uploadedPath);
+    expect(up.log).toEqual([
+      "begin upl-1",
+      "part upl-1 #1",
+      "part upl-1 #2",
+      "complete upl-1",
+    ]);
+  });
+
+  it("re-uploads once cleanly when finalize returns 404 task_upload_unavailable", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const bytes = audioBytes(5_000);
+    host.localFiles.set(UPLOAD_REF, bytes);
+
+    const t = setup({ host });
+    const up = attachUploadServer(host, {
+      partSize: 2_500,
+      failFinalizeWithMissingUploadOnce: true,
+    });
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+
+    expect(t.state().saved).toMatchObject({ summary: "queued" });
+    expect(up.finalizedFiles).toHaveLength(2);
+    expect(up.finalizedFiles[0]!.uploadedPath).not.toBe(
+      up.finalizedFiles[1]!.uploadedPath
+    );
+    expect(up.log).toEqual([
+      "begin upl-1",
+      "part upl-1 #1",
+      "part upl-1 #2",
+      "complete upl-1",
+      "begin upl-2",
+      "part upl-2 #1",
+      "part upl-2 #2",
+      "complete upl-2",
+    ]);
+  });
+
+  it("fails non-retryably when local snapshot slice is shorter than expected", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    host.localFiles.set(UPLOAD_REF, audioBytes(1_000));
+
+    const t = setup({ host });
+    const up = attachUploadServer(host, { partSize: 2_000 });
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+
+    expect(t.state().saved).toMatchObject({ summary: "error" });
+    expect(t.state().saved?.summaryError).toContain("Meeting submission (upload)");
+    expect(up.finalizedFiles).toHaveLength(0);
+    const countBefore = up.log.length;
+    await t.settle(30_000);
+    expect(up.log.length).toBe(countBefore);
+  });
+  it("falls back once to legacy localFileRef when an older server rejects uploadedPath with 400", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    host.localFiles.set(UPLOAD_REF, audioBytes(5_000));
+
+    const t = setup({ host });
+    const up = attachUploadServer(host, {
+      partSize: 2_500,
+      failFinalizeWith400LegacyServer: true,
+    });
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+
+    expect(t.state().saved).toMatchObject({ summary: "queued" });
+    expect(up.finalizedFiles).toHaveLength(2);
+    expect(up.finalizedFiles[0]).toHaveProperty("uploadedPath");
+    expect(up.finalizedFiles[1]).toMatchObject({ localFileRef: UPLOAD_REF });
+  });
+
+  it("discards a resumed upload session and restarts once when a resumed part returns 400", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const bytes = audioBytes(5_000);
+    host.localFiles.set(UPLOAD_REF, bytes);
+
+    const t = setup({ host });
+    const up = attachUploadServer(host, {
+      partSize: 2_000,
+      failPartOnce: 2,
+      failPartWith400Once: 2,
+    });
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+    expect(t.state().saved).toMatchObject({ summary: "error" });
+
+    // Retry resumes upl-1 at part 2, hits 400 invalid_part, resets upload, and completes upl-2 cleanly.
+    await t.settle(6_000);
+    expect(t.state().saved).toMatchObject({ summary: "queued" });
+    expect(up.log).toEqual([
+      "begin upl-1",
+      "part upl-1 #1",
+      "part upl-1 #2",
+      "part upl-1 #2",
+      "begin upl-2",
+      "part upl-2 #1",
+      "part upl-2 #2",
+      "part upl-2 #3",
+      "complete upl-2",
+    ]);
+  });
+
+  it("re-snapshots once from sourcePath when a persisted draft snapshot expired before upload", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const bytes = audioBytes(4_000);
+    const freshRef = "lf_ref_fresh_snapshot";
+    host.localFiles.set(freshRef, bytes);
+
+    let snapshotCalls = 0;
+    const main = new FakeMeetingMain();
+    main.on("snapshot", () => {
+      snapshotCalls += 1;
+      return {
+        localFileRef: snapshotCalls === 1 ? "lf_ref_expired_snapshot" : freshRef,
+        name: "recording.m4a",
+        mediaType: "audio/mp4",
+        size: bytes.byteLength,
+      };
+    });
+    const t = setup({ host, main });
+    const up = attachUploadServer(host, { partSize: 2_000 });
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+
+    expect(snapshotCalls).toBe(2);
+    expect(t.state().saved).toMatchObject({ summary: "queued" });
+    expect(up.finalizedFiles).toHaveLength(1);
+    expect(up.finalizedFiles[0]).toMatchObject({ size: 4_000 });
+  });
+
+  it("exposes failed upload progress in pendingSyncs and removes it on discardPendingSync", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const bytes = audioBytes(6_000);
+    host.localFiles.set(UPLOAD_REF, bytes);
+    const t = setup({ host });
+    attachUploadServer(host, { partSize: 2_000, failPartOnce: 2 });
+    // Also fail all retries of part 2 by overriding after first failure:
+    host.api.on("PUT", "/v1/comma/groups/group/uploads/*/parts/2", () =>
+      json(500, { error: "internal" })
+    );
+    await t.settle();
+    await t.act("start");
+    await t.act("stop");
+    await t.settle(1_000);
+
+    const pending = t.state().pendingSyncs ?? [];
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({
+      status: "error",
+      uploadProgress: { uploadedParts: 1, totalParts: 3 },
+    });
+
+    const discard = t.client.call("meetingRecorder.discardPendingSync", {
+      occurrenceId: pending[0]!.occurrenceId,
+    });
+    await t.settle(100);
+    await discard;
+    expect(t.state().pendingSyncs).toBeUndefined();
+  });
+});

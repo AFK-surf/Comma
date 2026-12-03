@@ -21,6 +21,7 @@
 //
 // Config: a shared profile has `share: {id, allow}` on its host and `share: {id, borrowed: true, host}` where copied
 // (made and removed only here). Shared skills are config.json `sharedSkills: {name: {id, allow}}`.
+import type { RuntimeKind } from "../agents/runtime.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
@@ -72,7 +73,7 @@ export type SharingDeps = {
   /// A Claude profile's current access token, renewed when about to run out (the accounts module's).
   claudeToken: (profile: Json) => Promise<MachineToken>;
   /// Whether the machine's own login of a runtime is in use (accounts/sources.ts): one not in use is never lent.
-  machineAllowed?: (runtime: "claude" | "codex") => boolean;
+  machineAllowed?: (runtime: RuntimeKind) => boolean;
   /// Whether a Codex app-server runs on a profile here now (its login must not be renewed under it).
   codexRunning: (profileId: string) => boolean;
   /// A profile's check and allowance as this station has them (for the stations borrowing it).

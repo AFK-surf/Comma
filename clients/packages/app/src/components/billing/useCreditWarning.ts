@@ -67,7 +67,8 @@ export function useCreditWarning(workspaceId: string | undefined, active: boolea
 
   const showToast = useCallback(
     (locale: CommaLocale) => {
-      if (!warning || !workspaceId || !key) return;
+      // A Team Workspace's stop is not a toast: it stays above the input (CreditWarningToast).
+      if (!warning || warning.scope || !workspaceId || !key) return;
       if (presented?.workspace === workspaceId && presented.warning === key) return;
       const shown = { workspace: workspaceId, warning: key };
       presented = shown;

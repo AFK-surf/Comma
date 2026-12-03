@@ -3,13 +3,14 @@ import { getNativeBridge, type HostMaintenanceState } from "@comma/native-bridge
 import { useCommaMessages } from "@comma/i18n/react";
 
 /** `clear` deletes the local data; `reinstall_reset` reinstalls on empty data; `uninstall_reset` removes components and data. */
-type MaintenanceAction =
+export type MaintenanceAction =
   | "update"
   | "reinstall"
   | "uninstall"
   | "uninstall_reset"
   | "clear"
-  | "reinstall_reset";
+  | "reinstall_reset"
+  | "force_recovery";
 
 /** Local owner state survives cloud account changes. Uses the existing visible read clock. */
 export function useHostMaintenanceCategory(
@@ -20,6 +21,7 @@ export function useHostMaintenanceCategory(
   const bridge = getNativeBridge();
   const m = useCommaMessages();
   const available = bridge.platform === "electron";
+  const forceAvailable = available && bridge.os === "macos";
   const [state, setState] = useState<HostMaintenanceState>();
   const [readingError, setReadingError] = useState(false);
   const [error, setError] = useState("");
@@ -131,6 +133,16 @@ export function useHostMaintenanceCategory(
                 ? m.compute_maintenance_installed()
                 : m.compute_maintenance_unknown();
   const submit = async (next: MaintenanceAction) => {
+    if (next === "force_recovery") {
+      if (!forceAvailable || pending) return;
+      return await mutate(() =>
+        bridge.computeNode.maintainHost({
+          action: "reinstall",
+          dataPolicy: "reset",
+          force: true,
+        })
+      );
+    }
     const resets =
       next === "clear" || next === "reinstall_reset" || next === "uninstall_reset";
     // Main decides which request the new one may supersede.
@@ -159,7 +171,7 @@ export function useHostMaintenanceCategory(
     );
   };
   const resume = () => {
-    if (!operation || pending) return;
+    if (!operation || operation.canResume === false || pending) return;
     if (readingError) return void refresh();
     void mutate(() =>
       bridge.computeNode.resumeHostMaintenance({ requestId: operation.requestId })
@@ -179,6 +191,7 @@ export function useHostMaintenanceCategory(
     blocked,
     uninstallBlocked,
     clearBlocked,
+    forceAvailable,
     error,
     readingError,
     submit,

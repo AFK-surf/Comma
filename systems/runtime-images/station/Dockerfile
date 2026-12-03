@@ -58,8 +58,10 @@ ARG DEBIAN_SUITE
 # Debian packages as of the locked snapshot (packageSnapshot in
 # runtime-dependencies.lock.json), so a rebuild installs the same versions.
 # npm has not yet released all fixed versions in its bundled dependency tree,
-# so the locked tarballs below replace them.
+# so the locked tarballs below replace them. npm 11 needs the tar 7 API and the
+# fixes are in tar 8, so npm's tar is the adapter in npm-tar over tar 8.
 RUN --mount=type=bind,source=systems/runtime-images/station/apt-package-recovery.mjs,target=/tmp/apt-package-recovery.mjs \
+    --mount=type=bind,source=systems/runtime-images/station/npm-tar,target=/tmp/npm-tar-adapter \
     set -eu; \
     fetch() { curl --fail --location --silent --show-error "$1" --output "$2"; }; \
     verify() { printf '%s' "${2#sha512-}" | base64 --decode >"$1.expected" \
@@ -88,15 +90,16 @@ RUN --mount=type=bind,source=systems/runtime-images/station/apt-package-recovery
     && npm_config_cache=/tmp/npm-cache npm install --global /tmp/npm.tgz \
     && test "$(npm --version)" = "${NPM_VERSION}" \
     && npm_modules=/usr/local/lib/node_modules/npm/node_modules \
-    && for patch in undici brace-expansion ip-address tar; do \
+    && for patch in undici brace-expansion ip-address; do \
          mkdir -p "/tmp/npm-$patch" \
          && tar -xzf "/tmp/npm-$patch.tgz" -C "/tmp/npm-$patch" --strip-components=1 \
          && rm -rf "$npm_modules/$patch" \
          && mv "/tmp/npm-$patch" "$npm_modules/$patch"; \
        done \
+    && sh /tmp/npm-tar-adapter/install.sh /usr/local/lib/node_modules/npm /tmp/npm-tar.tgz \
     && test "$(node -p "require('$npm_modules/brace-expansion/package.json').version")" = "${NPM_BRACE_EXPANSION_VERSION}" \
     && test "$(node -p "require('$npm_modules/ip-address/package.json').version")" = "${NPM_IP_ADDRESS_VERSION}" \
-    && test "$(node -p "require('$npm_modules/tar/package.json').version")" = "${NPM_TAR_VERSION}" \
+    && test "$(node -p "require('$npm_modules/tar/node_modules/tar/package.json').version")" = "${NPM_TAR_VERSION}" \
     && test "$(node -p "require('$npm_modules/undici/package.json').version")" = "${NPM_UNDICI_VERSION}" \
     && rm -rf /root/.npm /root/.claude /root/.claude.json \
               /tmp/npm-cache /tmp/node-compile-cache \

@@ -92,10 +92,27 @@ it("passes audio, marks and text in order, and the window's microphone and playe
   // The key is never in what the core or the window hears.
   expect(JSON.stringify([t.told, t.heard])).not.toContain("salix_vk_secret");
 
-  // Salix ends the call: the window stops and the core hears the close code.
+  // Salix ends the call: the core hears the close code and decides; the window's audio stops when the core closes.
   socket.emit("close", 1000, Buffer.from("completed"));
   expect(t.told.at(-1)).toEqual({ kind: "closed", code: 1000, reason: "completed" });
+  expect(t.heard.at(-1)).toEqual({ kind: "clear" });
+  t.voice.command({ op: "close" });
   expect(t.heard.at(-1)).toEqual({ kind: "stop" });
+});
+
+it("keeps the window's audio across a reopen of a dropped call", () => {
+  const t = setup();
+  t.voice.command({ op: "open", url, key: "salix_vk_secret" });
+  t.opened[0]!.socket.emit("open");
+  t.opened[0]!.socket.emit("close", 1006, Buffer.from(""));
+  t.voice.command({ op: "open", url, key: "salix_vk_secret" });
+  const again = t.opened[1]!.socket;
+  again.emit("open");
+  t.voice.command({ op: "send", text: '{"type":"session.resume"}' });
+  expect(again.sent).toEqual(['{"type":"session.resume"}']);
+  // One start for the whole call: the caller hears no restart.
+  expect(t.heard).toEqual([{ kind: "start" }]);
+  expect(t.told.map((event) => event.kind)).toEqual(["open", "closed", "open"]);
 });
 
 it("hangs up when the core closes it, without telling the core again", () => {

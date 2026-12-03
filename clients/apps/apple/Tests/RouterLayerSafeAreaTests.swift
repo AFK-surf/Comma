@@ -198,6 +198,65 @@ extension RouterLayerSafeAreaTests {
         }, "The reply swipe knows where the messages are")
     }
 
+    func testDisplayedReplyIDCountsPlatformRepliesAndTrailingUserMessages() async throws {
+        let harness = try StoreHarness()
+        harness.core.serve("chatView") { _ in
+            ["revision": 1, "state": ["status": "ready", "loaded": true,
+                "conversation": ["id": "router", "group_id": "g1", "title": "Comma", "status": "active", "kind": "user_chat"],
+                "serverMessages": [
+                    ["messageId": "u1", "seq": 1, "role": "user", "actorType": "user", "text": "Hello"],
+                    ["messageId": "a1", "seq": 2, "role": "assistant", "actorType": "agent", "text": "Direct reply"],
+                    ["messageId": "p1", "seq": 3, "role": "assistant", "actorType": "system", "platformSource": "feishu", "text": "Platform reply"],
+                    ["messageId": "sys1", "seq": 4, "role": "assistant", "actorType": "system", "text": "System notice"],
+                    ["messageId": "u2", "seq": 5, "role": "user", "actorType": "user", "text": "Thanks"],
+                ]]]
+        }
+        await harness.start()
+        let store = harness.store
+        let pane = try XCTUnwrap(store.router.pane)
+        pane.open()
+        try await waitUntil { pane.messages.count == 5 }
+
+        store.router.setSurfaceVisible(true)
+        store.router.messageVisibilityChanged(id: "u1", visible: true)
+        XCTAssertNil(store.router.displayedReplyID, "Unread replies below the viewport stay unseen")
+
+        store.router.messageVisibilityChanged(id: "p1", visible: true)
+        XCTAssertEqual(store.router.displayedReplyID, "p1", "Platform-bridged assistant replies count as Router replies")
+
+        store.router.messageVisibilityChanged(id: "u1", visible: false)
+        store.router.messageVisibilityChanged(id: "p1", visible: false)
+        store.router.messageVisibilityChanged(id: "u2", visible: true)
+        XCTAssertEqual(store.router.displayedReplyID, "p1",
+                       "Being at the bottom on newer user messages still acknowledges the latest Router reply above them, skipping plain system notices")
+    }
+
+    func testMinimizedTaskDockDoesNotObscureRouterVisibility() async throws {
+        let harness = try StoreHarness()
+        await harness.start()
+        let store = harness.store
+        let navigation = AppNavigation(routerOpen: true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: AppShellView(store: store, activity: TaskActivityCoordinator(), navigation: navigation))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        try await waitUntil { store.router.isVisible }
+        XCTAssertTrue(store.router.isVisible)
+
+        await store.openTask(id: "task-1")
+        try await waitUntil { navigation.taskRaised && !store.router.isVisible }
+        XCTAssertFalse(store.router.isVisible, "A raised Task sheet obscures the Router chat")
+
+        navigation.taskRaised = false
+        try await waitUntil { store.router.isVisible }
+        XCTAssertNotNil(store.task, "The Task remains docked at the bottom")
+        XCTAssertTrue(store.router.isVisible, "A minimized Task dock bar must not keep Router obscured")
+    }
+
     private func waitUntil(_ timeout: Duration = .seconds(3), _ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + timeout
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }

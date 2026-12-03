@@ -383,4 +383,79 @@ defmodule SalixVerifiedKernel.HandoverHostTest do
     assert byte_size(long) == 2048 and String.valid?(long)
     assert String.ends_with?(long, "...[truncated]")
   end
+
+  # A Session on an external runtime: input it absorbed (no model call read
+  # it), acknowledged up to `last_ack`, with one tool call around message 5.
+  defp external(count, last_ack, patch \\ %{}) do
+    messages =
+      Enum.flat_map(1..count, fn id ->
+        case id do
+          5 ->
+            [
+              %{
+                id: 5,
+                seq: 5,
+                role: "assistant",
+                content: "",
+                tool_calls: [%{"id" => "x1", "name" => "fs.read"}]
+              }
+            ]
+
+          7 ->
+            [%{id: 7, seq: 7, role: "tool", tool_call_id: "x1", content: "file"}]
+
+          _ ->
+            [
+              %{
+                id: id,
+                seq: id,
+                role: "user",
+                content: "input #{id}",
+                no_wake: true,
+                source_message_id: "src-#{id}",
+                trusted_origin: Map.put(@origin, "source_message_id", "src-#{id}")
+              }
+            ]
+        end
+      end)
+
+    Session.new("agent", "ses1_0000000000000000002")
+    |> Session.export()
+    |> Map.merge(%{
+      status: :idle,
+      next_message_id: count + 1,
+      last_seq: count,
+      last_ack_message_id: last_ack,
+      messages: messages
+    })
+    |> Map.merge(patch)
+    |> Session.open()
+  end
+
+  test "an external runtime's acknowledged input moves under a new generation; its current turn stays" do
+    # 8 acknowledged messages, `over` 8: nothing yet.
+    assert Session.query(external(12, 8), :external_handover, {2, 8}) == []
+
+    # 10 acknowledged: the cut is before the newest 2 of them (at 8), at the
+    # end of a tool-closed group.
+    assert [event] = Session.query(external(14, 10), :external_handover, {2, 8})
+    assert event["type"] == "handover" and event["compacted_through"] == 8
+    assert event["handover"]["reason"] == "external_runtime"
+    assert event["handover"]["mode"] == "afresh"
+
+    next = Session.apply_batch(external(14, 10), [event])
+    assert Session.get(next, :compacted_through) == 8
+    assert Session.get(next, :compacted_seq) == 8
+
+    assert [%{"source_message_id" => "src-14"}] =
+             Session.query(next, :current_turn_trusted_origins, ["src-14"])
+
+    assert Session.query(next, :external_handover, {2, 8}) == []
+
+    # A cut inside the tool call (at 6) moves back to the group's start.
+    assert [%{"compacted_through" => 4}] =
+             Session.query(external(12, 9), :external_handover, {3, 5})
+
+    assert Session.query(external(14, 10, %{status: :active}), :external_handover, {2, 8}) == []
+  end
 end

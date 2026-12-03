@@ -71,6 +71,19 @@ export const taskListItemBadges = "flex shrink-0 items-center gap-xs";
  */
 export const taskListItemSidebarBadges = `${taskListItemBadges} h-5`;
 
+/**
+ * A sidebar row stacks its lines: the title line keeps the row's own layout,
+ * and a subtitle starts under the title, past the icon slot (`size-5 mr-2`),
+ * and runs to the row's end. A row without a subtitle keeps the stack, so its
+ * title line stays mounted when a subtitle comes.
+ */
+export const taskListItemSidebarStack = "flex min-w-0 flex-1 flex-col gap-xxs";
+
+export const taskListItemSidebarLine = "flex w-full items-center gap-lg";
+
+export const taskListItemSubtitle =
+  "block truncate pl-7 text-left text-xs font-normal text-tertiary";
+
 export const taskListItemTailContents = "contents";
 
 export const taskListItemTailDate =

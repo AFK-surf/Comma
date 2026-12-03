@@ -28,14 +28,14 @@ No answer state is stored. Clients read the card's state from the transcript: th
 
 ## Task milestone content
 
-A `milestone` block is a Message value, not an entity. It carries a one-line `title` of at most 80 characters that names a step an Agent finished.
+A `milestone` block is a Message value, not an entity, carrying a one-line `title` (<= 80 chars) naming a finished step.
 Only an Agent records milestones. A Message carries at most 20, for steps finished together. Milestones only append; there is no status or later edit.
 Every append puts the blocks first and keeps each title on one line. A Message with only milestones gets an empty delivery filter, unless its sender supplied its own filter.
-Such a Message notifies no Participant, so it does not wake the Router. It has no text, and no transcript or provider shows it. Milestones do not change Task status.
+It has no text, notifies no Participant, does not wake the Router or change Task status, and stays hidden from transcripts and providers.
 A Worker records one milestone per item for a few items and one per batch for many, about eight per request at most. A Loop run that changed nothing records none.
 Clients show a Task's milestones only as its Activity: in order, each at its Message's time, grouped under what came before them.
 A group starts at the brief, at a person's later Message, or at a Loop run's wake Message (a system Message whose `agent_input.trusted_origin.provider` is `loop`).
-It also starts at a Router Message that hands the Task a request made elsewhere, such as in Home. The send path marks it with `metadata.task_request` when the delivery that woke the Router came from no Message of the Task, it replies to nothing, and it reaches the Task's Participants; a Router's own follow-up without a waking delivery is no request. A group without milestones is left out, except the brief.
+It also starts at a Router Message handing in an outside request (`metadata.task_request` when woken outside the Task, replying to nothing, reaching Participants; a single internal source also records `metadata.task_request_origin`). Empty groups are omitted, except the brief.
 A milestone opens the Agent's first shown Message from its own on, which shows the result, or the last shown Message before it while none has come.
 A group's first row hides or shows its milestones. A row names the day only when it differs from the row above.
 The Activity reads the Task's whole history. A client that holds only the latest transcript reads the rest for the Activity alone, through transcript pages with `view=activity`: each Message keeps its identity, sequence, time, sender, metadata and milestones, a request keeps its first 500 characters, and any other shown content becomes one empty text block.
@@ -75,7 +75,7 @@ Conditional writes keep CAS fences. The Group owner's Router address hint grants
 ## Message and visible reply
 
 Salix IM owns Message identity, reply relationships, ordered history, and explicit delivery.
-A reply inherits its target's thread root. Agent delivery quotes up to 1,000 target characters, only to a recipient that wrote or received it.
+A reply inherits its target's thread root. Single-Task wakes to `user_chat` without `reply_to_message_id` default to `task_request_origin` or `source_refs.parent_message_id` (fail-open; Loop/Schedule suppress fallback). Reads may opt in to off-window `reply_preview` excerpts. Agent delivery quotes <=1,000 chars only to writer/recipient.
 Model responses and internal Session records are not public Messages. Visible egress requires the explicit reply path and destination authority.
 Never expose internal planning, tool results, provider context, or private summaries through implicit assistant projection.
 File delivery preserves source and authorized audience. Local paths are not public URLs.

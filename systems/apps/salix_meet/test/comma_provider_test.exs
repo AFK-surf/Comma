@@ -35,30 +35,83 @@ defmodule SalixMeet.CommaProviderTest do
   defmodule Chat do
     use Agent
 
-    def start_link(_ \\ []), do: Agent.start_link(fn -> [] end, name: __MODULE__)
+    def start_link(_ \\ []) do
+      Agent.start_link(
+        fn -> %{posts: [], live_statuses: [], channel_replies: []} end,
+        name: __MODULE__
+      )
+    end
 
     def post(group_id, conversation_id, agent_id, key, text) do
-      Agent.update(__MODULE__, fn posts ->
-        if Enum.any?(posts, &(&1.key == key)),
-          do: posts,
-          else:
-            posts ++
-              [
-                %{
-                  group: group_id,
-                  conversation: conversation_id,
-                  agent: agent_id,
-                  key: key,
-                  text: text
-                }
-              ]
+      Agent.update(__MODULE__, fn state ->
+        if Enum.any?(state.posts, &(&1.key == key)) do
+          state
+        else
+          entry = %{
+            group: group_id,
+            conversation: conversation_id,
+            agent: agent_id,
+            key: key,
+            text: text
+          }
+
+          %{state | posts: state.posts ++ [entry]}
+        end
       end)
 
       {:ok, %{"message_id" => key}}
     end
 
-    def posts, do: Agent.get(__MODULE__, & &1)
+    def personal_settings(_group_id, _user_id) do
+      SystemsRuntime.get_env(
+        :salix_meet,
+        :comma_test_personal_settings,
+        {:ok, %{"enabled" => true}}
+      )
+    end
+
+    def ensure_meeting_task(_group_id, _attrs) do
+      {:ok, SystemsRuntime.get_env(:salix_meet, :comma_test_task_id)}
+    end
+
+    def sync_live_status(group_id, state, phase) do
+      Agent.update(__MODULE__, fn st ->
+        %{
+          st
+          | live_statuses:
+              st.live_statuses ++
+                [%{group: group_id, meeting_id: state["meeting_id"], phase: phase}]
+        }
+      end)
+
+      :ok
+    end
+
+    def post_channel_reply(group_id, channel_origin, agent_id, kind, text) do
+      Agent.update(__MODULE__, fn st ->
+        %{
+          st
+          | channel_replies:
+              st.channel_replies ++
+                [
+                  %{
+                    group: group_id,
+                    channel_origin: channel_origin,
+                    agent_id: agent_id,
+                    kind: kind,
+                    text: text
+                  }
+                ]
+        }
+      end)
+
+      {:ok, %{"sent" => true}}
+    end
+
+    def posts, do: Agent.get(__MODULE__, & &1.posts)
     def texts, do: Enum.map(posts(), & &1.text)
+    def live_statuses, do: Agent.get(__MODULE__, & &1.live_statuses)
+    def channel_replies, do: Agent.get(__MODULE__, & &1.channel_replies)
   end
 
   setup do
@@ -67,6 +120,7 @@ defmodule SalixMeet.CommaProviderTest do
       {:salix_agent, :llm, SalixAgent.LLM.Mock},
       {:salix_meet, :runtime_driver, RuntimeDriver},
       {:salix_meet, :comma_test_join_result, :ok},
+      {:salix_meet, :comma_test_personal_settings, {:ok, %{"enabled" => true}}},
       {:salix_meet, :meeting_dispatch_mod, NoSession},
       {:salix_meet, :agent_runtime_mod, SalixMeet.TestAgentRuntime},
       {:salix_meet, :comma_chat_mod, Chat},
@@ -91,6 +145,8 @@ defmodule SalixMeet.CommaProviderTest do
       do: start_supervised!(SalixStore.S3.Fake)
 
     SalixStore.S3.Fake.reset()
+    :ok = SalixStore.MeetingGroupProjections.mark_ready(%{"mode" => "test"})
+    :ok = SalixStore.MeetingGroupProjectionReadiness.refresh()
     start_supervised!(RuntimeDriver)
     start_supervised!(Chat)
 
@@ -296,6 +352,356 @@ defmodule SalixMeet.CommaProviderTest do
 
     assert {:ok, %{"state" => %{"delivery" => %{"status" => "published"}}}, _} =
              Store.get(meeting_id)
+  end
+
+  test "router join falls back to recent_user_texts when the current message has no link",
+       %{source: source} do
+    url = "https://meet.google.com/rec-entx-msg"
+
+    follow_up =
+      source
+      |> Map.put("text", "帮我加入刚才发的那场会议")
+      |> Map.put("recent_user_texts", ["待会开会链接 #{url}"])
+
+    assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
+             CommaProvider.join_from_router(follow_up, %{})
+
+    assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
+    assert state["meet_url"] == url
+  end
+
+  test "join_personal validates meet_url, applies custom bot_name, and stays idempotent on client_request_id",
+       %{source: source} do
+    assert {:error, :invalid_meet_url} =
+             CommaProvider.join_personal(source, %{"meet_url" => "https://example.com/not-meet"})
+
+    url = "https://meet.google.com/per-sona-lbt"
+
+    params = %{
+      "meet_url" => url,
+      "title" => "Design Sync",
+      "bot_name" => "Lin's Comma",
+      "caption_language" => "en-US",
+      "retain_audio" => false,
+      "client_request_id" => "req-123"
+    }
+
+    assert {:ok,
+            %{"meeting_id" => meeting_id, "status" => "joining", "bot_name" => "Lin's Comma"}} =
+             CommaProvider.join_personal(Map.put(source, "conversation_id", ""), params)
+
+    assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
+    assert state["bot_name"] == "Lin's Comma"
+    assert state["caption_language"] == "en-US"
+    assert state["retain_audio"] == false
+
+    assert {:ok, %{"meeting_id" => ^meeting_id, "status" => "already_in_meeting"}} =
+             CommaProvider.join_personal(Map.put(source, "conversation_id", ""), params)
+  end
+
+  test "router chat accepts scheme-less meet links, matches query-normalized meet_url, and rejects lookalike hosts",
+       %{source: source} do
+    lookalike = %{source | "text" => "evil-meet.google.com/abc-defg-hij"}
+
+    assert {:error, :meet_url_not_in_current_source} =
+             CommaProvider.join_from_router(lookalike, %{})
+
+    bare = %{source | "text" => "meet.google.com/bar-elin-kxy"}
+
+    assert {:ok, %{"meeting_id" => bare_id, "status" => "joining"}} =
+             CommaProvider.join_from_router(bare, %{})
+
+    assert {:ok, %{"state" => %{"meet_url" => "https://meet.google.com/bar-elin-kxy"}}, _} =
+             Store.get(bare_id)
+
+    with_query = %{
+      source
+      | "message_id" => "msg-query",
+        "text" => "帮我进 https://meet.google.com/qry-norm-xyz?hs=224"
+    }
+
+    assert {:ok, %{"meeting_id" => query_id, "status" => "joining"}} =
+             CommaProvider.join_from_router(with_query, %{
+               "meet_url" => "https://meet.google.com/qry-norm-xyz"
+             })
+
+    assert {:ok, %{"state" => query_state}, _} = Store.get(query_id)
+    assert query_state["meet_url"] == "https://meet.google.com/qry-norm-xyz?hs=224"
+  end
+
+  test "router chat joining status includes inline conversation_ref block when a Meeting Task is created",
+       %{source: source} do
+    prev = SystemsRuntime.get_env(:salix_meet, :comma_test_task_id)
+    SystemsRuntime.put_env(:salix_meet, :comma_test_task_id, "cnv1_meeting_task_99")
+
+    on_exit(fn ->
+      if prev,
+        do: SystemsRuntime.put_env(:salix_meet, :comma_test_task_id, prev),
+        else: SystemsRuntime.delete_env(:salix_meet, :comma_test_task_id)
+    end)
+
+    assert {:ok, %{"task_id" => "cnv1_meeting_task_99"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    origin_post = Enum.find(Chat.posts(), &(&1.conversation == source["conversation_id"]))
+
+    assert [
+             %{"type" => "text", "text" => _},
+             %{
+               "type" => "conversation_ref",
+               "conversation_id" => "cnv1_meeting_task_99",
+               "kind" => "agent_task",
+               "presentation" => "inline"
+             }
+           ] = origin_post.text
+  end
+
+  test "router join gates Telegram/Signal on opt-in while preserving legacy Comma chat fallback",
+       %{source: source} do
+    tg_source =
+      source
+      |> Map.put("conversation_id", "")
+      |> Map.put("channel_origin", %{
+        "provider" => "telegram",
+        "connect_id" => "cnt_tg_gate",
+        "chat_id" => "777002",
+        "message_id" => "11"
+      })
+
+    SystemsRuntime.put_env(
+      :salix_meet,
+      :comma_test_personal_settings,
+      {:ok, %{"enabled" => false}}
+    )
+
+    assert {:error, :personal_meeting_bot_disabled} = CommaProvider.join_from_router(tg_source, %{})
+
+    SystemsRuntime.put_env(:salix_meet, :comma_test_personal_settings, :none)
+    assert {:error, :personal_meeting_not_supported} = CommaProvider.join_from_router(tg_source, %{})
+
+    SystemsRuntime.put_env(:salix_meet, :comma_test_personal_settings, {:error, :unavailable})
+
+    assert {:error, :personal_meeting_settings_unavailable} =
+             CommaProvider.join_from_router(source, %{})
+
+    assert RuntimeDriver.calls() == []
+
+    # When opted out on Comma user_chat, falls back to legacy path without LiveStatus or Task.
+    SystemsRuntime.put_env(
+      :salix_meet,
+      :comma_test_personal_settings,
+      {:ok, %{"enabled" => false}}
+    )
+
+    assert {:ok, %{"status" => "joining"} = legacy} = CommaProvider.join_from_router(source, %{})
+    refute Map.has_key?(legacy, "task_id")
+    assert Chat.live_statuses() == []
+  end
+
+  test "concurrency cap scales past 25 historical meetings, excludes processing, and enforces active cap",
+       %{source: source} do
+    group_id = source["group_id"]
+    now = SystemsClock.system_time(:second)
+
+    # Seed 30 historical done meetings plus 1 post-call processing meeting (already left_at).
+    for idx <- 1..30 do
+      id = "mtg-hist-#{String.pad_leading(Integer.to_string(idx), 2, "0")}"
+
+      {:ok, _, _} =
+        Store.create_once(id,
+          state: %{
+            "tenant_id" => source["tenant_id"],
+            "group_id" => group_id,
+            "provider" => "comma",
+            "meet_url" => "https://meet.google.com/aaa-bbbb-ccc",
+            "title" => "History #{idx}",
+            "status" => "done",
+            "start_at" => now - 3600 + idx,
+            "updated_at" => now - 3600 + idx
+          }
+        )
+    end
+
+    {:ok, _, _} =
+      Store.create_once("mtg-processing-1",
+        state: %{
+          "tenant_id" => source["tenant_id"],
+          "group_id" => group_id,
+          "provider" => "comma",
+          "meet_url" => "https://meet.google.com/pro-cess-ing",
+          "title" => "Wrapping Up",
+          "status" => "processing",
+          "left_at" => now - 5,
+          "start_at" => now - 120,
+          "updated_at" => now - 5
+        }
+      )
+
+    # Inside an Ecto SQL sandbox transaction, NOW() is frozen at transaction start;
+    # backdate seeded projection rows so ORDER BY inserted_at DESC reflects real history.
+    SalixStore.Repo.query!(
+      "UPDATE meeting_group_projections SET inserted_at = NOW() - INTERVAL '1 hour' WHERE group_id = $1 AND meeting_id LIKE 'mtg-hist-%'",
+      [group_id]
+    )
+
+    SalixStore.Repo.query!(
+      "UPDATE meeting_group_projections SET inserted_at = NOW() - INTERVAL '2 minutes' WHERE group_id = $1 AND meeting_id = 'mtg-processing-1'",
+      [group_id]
+    )
+
+    # Back-to-back join succeeds with max_concurrency = 1 because done + processing are not in-call.
+    assert {:ok, %{"meeting_id" => active_id, "status" => "joining"}} =
+             CommaProvider.join_personal(Map.put(source, "conversation_id", ""), %{
+               "meet_url" => "https://meet.google.com/act-ivem-eet",
+               "max_concurrency" => 1,
+               "client_request_id" => "req-active-1"
+             })
+
+    # waiting_room join_phase is projected as status = "waiting_room".
+    runtime_status(active_id, %{"status" => "waiting_room"}, "wr-1")
+    assert {:ok, %{"meetings" => listed}} =
+             SalixMeet.list_recent_group_meetings(group_id, limit: 5)
+    assert Enum.any?(listed, &(&1["meeting_id"] == active_id and &1["status"] == "waiting_room"))
+
+    # A second different meeting hits the concurrency cap while the first is in waiting_room.
+    assert {:error, :personal_meeting_concurrency_limit} =
+             CommaProvider.join_personal(Map.put(source, "conversation_id", ""), %{
+               "meet_url" => "https://meet.google.com/sec-ondm-eet",
+               "max_concurrency" => 1,
+               "client_request_id" => "req-active-2"
+             })
+  end
+
+  test "direct UI join failure marks meeting failed and ends LiveStatus so retry works cleanly",
+       %{source: source} do
+    SystemsRuntime.put_env(:salix_meet, :comma_test_join_result, {:error, :runtime_busy})
+    direct_source = Map.put(source, "conversation_id", "")
+
+    assert {:error, {:join_failed, _}} =
+             CommaProvider.join_personal(direct_source, %{
+               "meet_url" => "https://meet.google.com/ret-ryme-now",
+               "client_request_id" => "req-fail-1"
+             })
+
+    assert Enum.any?(Chat.live_statuses(), &(&1.phase == "failed"))
+
+    SystemsRuntime.put_env(:salix_meet, :comma_test_join_result, :ok)
+
+    assert {:ok, %{"status" => "joining"}} =
+             CommaProvider.join_personal(direct_source, %{
+               "meet_url" => "https://meet.google.com/ret-ryme-now",
+               "client_request_id" => "req-fail-2"
+             })
+  end
+
+  test "list_recent_group_meetings projects allowlisted errors and watchdog runtime_lost without leaking raw error",
+       %{source: source} do
+    group_id = source["group_id"]
+    direct_source = Map.put(source, "conversation_id", "")
+
+    assert {:ok, %{"meeting_id" => rejected_id}} =
+             CommaProvider.join_personal(direct_source, %{
+               "meet_url" => "https://meet.google.com/err-reje-cta",
+               "client_request_id" => "req-err-1"
+             })
+
+    {:ok, _, _} =
+      Store.update_state_retrying(rejected_id, fn state ->
+        Map.merge(state, %{
+          "status" => "failed",
+          "error" => "Google Meet refused to let the assistant join."
+        })
+      end)
+
+    assert {:ok, %{"meeting_id" => lost_id}} =
+             CommaProvider.join_personal(direct_source, %{
+               "meet_url" => "https://meet.google.com/err-lost-rtb",
+               "client_request_id" => "req-err-2"
+             })
+
+    {:ok, _, _} =
+      Store.update_state_retrying(lost_id, fn state ->
+        Map.merge(state, %{
+          "status" => "failed",
+          "watchdog" => %{"reason" => "runtime_lost"}
+        })
+      end)
+
+    assert {:ok, %{"meeting_id" => secret_id}} =
+             CommaProvider.join_personal(direct_source, %{
+               "meet_url" => "https://meet.google.com/err-secr-etc",
+               "client_request_id" => "req-err-3"
+             })
+
+    {:ok, _, _} =
+      Store.update_state_retrying(secret_id, fn state ->
+        Map.merge(state, %{
+          "status" => "failed",
+          "error" => "internal-secret-token"
+        })
+      end)
+
+    assert {:ok, %{"meetings" => listed}} =
+             SalixMeet.list_recent_group_meetings(group_id, limit: 10)
+
+    rejected = Enum.find(listed, &(&1["meeting_id"] == rejected_id))
+    assert rejected["reason_code"] == nil
+    refute Map.has_key?(rejected, "error")
+    assert rejected["error_reason"] == "meet-rejected"
+
+    lost = Enum.find(listed, &(&1["meeting_id"] == lost_id))
+    assert lost["reason_code"] == nil
+    refute Map.has_key?(lost, "error")
+    assert lost["error_reason"] == "runtime_lost"
+
+    secret = Enum.find(listed, &(&1["meeting_id"] == secret_id))
+    refute Map.has_key?(secret, "error")
+    assert secret["error_reason"] == nil
+  end
+
+  test "telegram channel mirror chunks notes above 4000 chars and skips duplicate publishes",
+       %{source: source} do
+    tg_source =
+      source
+      |> Map.put("conversation_id", "")
+      |> Map.put("channel_origin", %{
+        "provider" => "telegram",
+        "connect_id" => "cnt_tg_chunk",
+        "chat_id" => "777001",
+        "message_id" => "10"
+      })
+
+    assert {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(tg_source, %{})
+    long_points = for i <- 1..140, do: "Key discussion item #{i}: " <> String.duplicate("x", 40)
+
+    {:ok, _, _} =
+      Store.update_state_retrying(meeting_id, fn state ->
+        Map.merge(state, %{
+          "status" => "done",
+          "summary" => %{
+            "title" => "Long Sync",
+            "key_points" => long_points,
+            "action_items" => []
+          }
+        })
+      end)
+
+    {:ok, _state, _etag, claim} = Store.claim_delivery(meeting_id, "test")
+    payload = %{"meeting_id" => meeting_id, "kind" => "summary", "delivery_claim" => claim}
+    assert {:ok, %{"published" => true}} = ProviderDispatcher.publish(%{}, payload)
+
+    note_replies =
+      Chat.channel_replies()
+      |> Enum.reject(&(&1.kind == :joining))
+
+    assert length(note_replies) >= 2
+    assert Enum.all?(note_replies, &(String.length(&1.text) <= 4_000))
+
+    # Re-running publish with the consumed claim is fenced and never duplicates Telegram replies.
+    count_before = length(Chat.channel_replies())
+    assert {:error, :fenced} = ProviderDispatcher.publish(%{}, payload)
+    assert {:error, :not_claimable} = Store.claim_delivery(meeting_id, "test-retry")
+    assert length(Chat.channel_replies()) == count_before
   end
 
   defp runtime_status(meeting_id, status, source_id) do

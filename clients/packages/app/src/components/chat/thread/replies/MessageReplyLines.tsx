@@ -5,12 +5,17 @@ import type { MessageReply } from "./messageRelationships";
 
 const ASSISTANT_ANCHOR_SELECTOR = [
   ".markdown-stream-bubble",
+  ".comma-chat-widget",
+  ".comma-chat-notice-card",
+  ".comma-chat-inline-video-frame",
+  ".comma-screen-card",
   ".comma-chat-block-extras",
   ".comma-chat-task-cards",
   ".comma-agent-card",
   ".comma-agent-receipt",
   ".comma-mac-item-list",
   '[data-testid="mini-app-message-card"]',
+  '[data-testid="mini-app-card-gone"]',
 ].join(", ");
 
 const BUBBLE_EDGE_GAP_PX = 8;

@@ -11,6 +11,7 @@ import type {
 } from "@comma/ui/components/settings-panel";
 import { Dropdown } from "@comma/ui/components/dropdown";
 import { openNativePlatformExternalUrlFromUserAction } from "../../nativePlatformActions";
+import { useActiveWorkspace } from "../activeWorkspace";
 
 type Policy = "unchanged" | "in_review" | "done";
 const POLICIES: readonly Policy[] = ["unchanged", "in_review", "done"];
@@ -22,7 +23,10 @@ const POLICIES: readonly Policy[] = ["unchanged", "in_review", "done"];
  * organization, choose what happens to an issue when its Task completes (its
  * Task runs where and on what the workspace's defaults say), reconnect, disconnect,
  * or, as the installer, remove Comma from the organization
- * (docs/architecture/DOMAIN_CONCEPTS.md#linear-agent-installation).
+ * (docs/architecture/DOMAIN_CONCEPTS.md#linear-agent-installation). In a Team
+ * Workspace that removal is an org owner's or admin's: a member's installation
+ * serves every colleague who links that Linear organization (the server checks
+ * the live role; `orgRole` only hides the action).
  *
  * The core follows the connect while this page is away; a login window this
  * window opened and then closed cancels it here.
@@ -33,6 +37,12 @@ export function useLinearIntegration(
 ): { item: SettingsPanelItem; overlay: ReactNode } {
   const m = useCommaMessages();
   const call = useCall();
+  const activeWorkspace = useActiveWorkspace()?.workspace;
+  const orgMember =
+    activeWorkspace?.id === workspaceId &&
+    activeWorkspace?.kind === "team" &&
+    activeWorkspace.orgRole !== "owner" &&
+    activeWorkspace.orgRole !== "admin";
   const { value: shown } = useTopic(
     active && workspaceId ? { topic: "linear", workspace: workspaceId } : null
   );
@@ -103,6 +113,7 @@ export function useLinearIntegration(
   const revoked = Boolean(installation?.revoked);
   const live = Boolean(member && installation && !revoked);
   const installer = Boolean(installation?.installer);
+  const mayUninstall = installer && !orgMember;
   const loaded = Boolean(state);
   const organization = installation
     ? (installation.organization_name ??
@@ -141,7 +152,7 @@ export function useLinearIntegration(
           tone: "destructive",
           onPress: () => disconnect("member"),
         },
-        ...(installer
+        ...(mayUninstall
           ? [
               {
                 id: "uninstall",
@@ -198,7 +209,7 @@ export function useLinearIntegration(
     );
   } else if (installer && !member && !attempt && organization) {
     // The person unlinked but their workspace still holds the organization's
-    // installation: it can be removed from here.
+    // installation: it can be removed from here, by whoever may.
     content = (
       <div
         className="flex flex-wrap items-center gap-md"
@@ -207,14 +218,16 @@ export function useLinearIntegration(
         <p className="m-0 min-w-0 flex-1 basis-40 text-xs leading-5 text-tertiary [overflow-wrap:anywhere]">
           {m.settings_linear_installed_by_you({ organization })}
         </p>
-        <Button
-          disabled={busy}
-          hierarchy="secondary-gray"
-          onPress={() => setDialog("uninstall")}
-          size="sm"
-        >
-          {m.settings_linear_uninstall()}
-        </Button>
+        {mayUninstall ? (
+          <Button
+            disabled={busy}
+            hierarchy="secondary-gray"
+            onPress={() => setDialog("uninstall")}
+            size="sm"
+          >
+            {m.settings_linear_uninstall()}
+          </Button>
+        ) : null}
       </div>
     );
   }
@@ -278,7 +291,7 @@ export function useLinearIntegration(
             },
           ]}
         />
-      ) : dialog === "uninstall" && active ? (
+      ) : dialog === "uninstall" && active && mayUninstall ? (
         <Dialog
           isOpen
           isDismissable

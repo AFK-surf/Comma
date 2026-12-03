@@ -548,3 +548,5 @@ export { MeetingRecorderWindowApp } from "./components/MeetingRecorderWindowApp"
 
 export { SitePermissionMenuApp } from "./components/SitePermissionMenuApp";
 export { TaskPanelApp } from "./components/tasks/TaskPanelApp";
+
+export { adoptCftLinkReturn } from "./components/tasks/cftPersonalLink";

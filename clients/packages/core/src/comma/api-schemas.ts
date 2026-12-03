@@ -192,12 +192,27 @@ export const commaGroupFileSchema = lazySchema(() =>
 
 export const salixMessageMetadataSchema = lazySchema(() => z.object({}).passthrough());
 
+export const salixReplyPreviewSchema = lazySchema(() =>
+  z
+    .object({
+      message_id: z.string().min(1),
+      role: z.enum(["user", "assistant"]),
+      actor_type: z.string().min(1),
+      actor_role: z.enum(["router", "worker"]).optional(),
+      user_id: z.string().min(1).optional(),
+      text: z.string(),
+      attachment_name: z.string().min(1).optional(),
+    })
+    .passthrough()
+);
+
 export const salixMessageSchema = lazySchema(() =>
   z
     .object({
       message_id: z.string().min(1),
       reply_to_message_id: z.string().min(1).optional(),
       thread_root_message_id: z.string().min(1).optional(),
+      reply_preview: salixReplyPreviewSchema.optional().catch(undefined),
       kind: z.string().min(1),
       actor_type: z.string().min(1),
       participant_id: z.string().min(1).optional(),
@@ -424,6 +439,12 @@ export const commaConversationSchema = lazySchema(() =>
       run: optionalTaskRunSchema,
       /** On a send's answer: the message the send made (sent again under its request, the same one). */
       accepted_message_id: z.string().min(1).optional(),
+      /** The parent conversation (e.g. Home) that originated this Task, when authorized. */
+      parent_conversation_id: z.string().min(1).optional(),
+      /** The originating user message from the parent conversation, when authorized. */
+      parent_message: salixMessageSchema.optional(),
+      /** Consecutive originating user messages from the parent conversation, when authorized. */
+      parent_messages: z.array(salixMessageSchema).optional(),
     })
     .passthrough()
 );

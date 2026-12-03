@@ -7,12 +7,16 @@ defmodule BridgeForTeamsWeb.DashboardPersonalLinks do
   The signed-in user sees and approves only their own memberships; Comma
   completes a link with the approved grant. The switches are read and written
   by organization owners and admins only (the controller's settings gate).
+
+  It also serves the organization's CXO global read switch
+  (`BridgeForTeams.CxoGlobalRead`): owners and admins read it, only owners
+  change it.
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
   import Ecto.Query
 
-  alias BridgeForTeams.{PersonalBridge, Repo}
+  alias BridgeForTeams.{CxoGlobalRead, PersonalBridge, Repo}
   alias BridgeForTeams.Schema.{OrgMembership, Organization}
 
   @max_orgs 50
@@ -43,9 +47,12 @@ defmodule BridgeForTeamsWeb.DashboardPersonalLinks do
   def describe(user, params) do
     case PersonalBridge.describe_personal_link_request(user, params["request"]) do
       {:ok, %{comma_email: email, orgs: orgs}} ->
+        origin = SystemsRuntime.get_env(:comma_web, :web_cookie_origin)
+
         {:ok,
          %{
            "comma_email" => email,
+           "comma_origin" => if(is_binary(origin), do: String.trim_trailing(origin, "/")),
            "orgs" => Enum.map(orgs, &Map.new(&1, fn {k, v} -> {Atom.to_string(k), v} end))
          }}
 
@@ -85,6 +92,20 @@ defmodule BridgeForTeamsWeb.DashboardPersonalLinks do
          ) do
       {:ok, policy} -> {:ok, public_policy(policy)}
       {:error, reason} -> error(reason)
+    end
+  end
+
+  @doc "The organization's CXO global read switch and since when it is on."
+  def cxo_global_read(org), do: {:ok, CxoGlobalRead.public(CxoGlobalRead.status(org))}
+
+  @doc "Turn CXO global read on or off; owners only (checked again under the org lock)."
+  def update_cxo_global_read(org, user, params) do
+    with enabled when is_boolean(enabled) <- params["enabled"],
+         {:ok, status} <- CxoGlobalRead.set_enabled(org, enabled, audit_opts(user)) do
+      {:ok, CxoGlobalRead.public(status)}
+    else
+      {:error, reason} -> error(reason)
+      _not_boolean -> error(:invalid_policy)
     end
   end
 

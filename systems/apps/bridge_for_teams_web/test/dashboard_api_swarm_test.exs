@@ -1218,6 +1218,125 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
     end
   end
 
+  # `BridgeForTeams.SwarmGovernance`: off, an org admin manages every Swarm
+  # (the tests above); on, only the org owner and the Swarm's one lead do.
+  describe "strict Swarm governance" do
+    test "org admins read the switch; only an owner turns it on or off", %{conn: conn, org: org} do
+      path = "/dashboard/api/v1/orgs/#{org.slug}/settings/swarm-governance"
+      admin = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+      admin_conn = log_in_user(build_conn(), admin)
+      member = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, member.id, "member")
+      member_conn = log_in_user(build_conn(), member)
+
+      assert %{"strict_swarm_governance" => false} =
+               admin_conn |> get(path) |> json_response(200) |> data()
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               admin_conn
+               |> put(path, %{"strict_swarm_governance" => true})
+               |> json_response(403)
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               member_conn
+               |> put(path, %{"strict_swarm_governance" => true})
+               |> json_response(403)
+
+      assert %{"strict_swarm_governance" => true} =
+               conn
+               |> put(path, %{"strict_swarm_governance" => true})
+               |> json_response(200)
+               |> data()
+
+      assert [audit] =
+               Observability.list_audit_logs(org.id,
+                 action: "org.swarm_governance.updated",
+                 result: "ok"
+               )
+
+      assert audit.actor_user_id != admin.id
+
+      # The admin's and the member's refused attempts are audited.
+      assert [_, _] =
+               Observability.list_audit_logs(org.id,
+                 action: "org.swarm_governance.updated",
+                 result: "denied"
+               )
+    end
+
+    test "only the owner and the one lead manage the swarm; an org admin cannot reach it", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      [admin, lead, other] = for _ <- 1..3, do: user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+
+      for user <- [lead, other],
+          do: {:ok, _} = Memberships.put_org_member(org.id, user.id, "member")
+
+      {:ok, _} = Memberships.put_project_member(project.id, lead.id, "admin")
+      {:ok, _} = Memberships.put_project_member(project.id, other.id, "user")
+
+      conn
+      |> put("/dashboard/api/v1/orgs/#{org.slug}/settings/swarm-governance", %{
+        "strict_swarm_governance" => true
+      })
+      |> json_response(200)
+
+      admin_conn = log_in_user(build_conn(), admin)
+      admin_conn |> get(swarm_path(org, project, "/settings")) |> json_response(404)
+
+      admin_conn
+      |> patch(swarm_path(org, project, "/settings"), %{"name" => "Taken over"})
+      |> json_response(404)
+
+      log_in_user(build_conn(), other)
+      |> patch(swarm_path(org, project, "/settings"), %{"name" => "Taken over"})
+      |> json_response(403)
+
+      assert %{"project" => %{"name" => "By the lead"}} =
+               log_in_user(build_conn(), lead)
+               |> patch(swarm_path(org, project, "/settings"), %{"name" => "By the lead"})
+               |> json_response(200)
+               |> data()
+
+      assert %{"project" => %{"name" => "By the owner"}} =
+               conn
+               |> patch(swarm_path(org, project, "/settings"), %{"name" => "By the owner"})
+               |> json_response(200)
+               |> data()
+
+      # One lead: a second admin grant is refused until the lead leaves.
+      assert %{"error" => %{"code" => "swarm_lead_exists"}} =
+               conn
+               |> patch(swarm_path(org, project, "/access/#{other.id}"), %{"role" => "admin"})
+               |> json_response(409)
+
+      assert {:ok, "user"} = Memberships.project_grant(project.id, other.id)
+
+      # A Swarm's daily brief: the admin without a grant gets 404, the owner
+      # does not.
+      brief = "/dashboard/api/v1/orgs/#{org.slug}/daily-brief"
+      settings = %{"project_id" => project.id, "enabled" => false}
+
+      admin_conn |> put(brief <> "/settings", settings) |> json_response(404)
+      admin_conn |> get(brief <> "?project_id=#{project.id}") |> json_response(404)
+      refute conn |> put(brief <> "/settings", settings) |> Map.get(:status) == 404
+
+      :ok = Memberships.remove_project_member(project.id, lead.id)
+      {:ok, _} = Memberships.put_project_member(project.id, admin.id, "admin")
+      refute admin_conn |> put(brief <> "/settings", settings) |> Map.get(:status) == 404
+
+      # Triage manages every Swarm's chat connects: only the owner reaches it.
+      for path <- ["/lark-triage", "/triage"] do
+        admin_conn |> get("/dashboard/api/v1/orgs/#{org.slug}#{path}") |> json_response(404)
+        refute conn |> get("/dashboard/api/v1/orgs/#{org.slug}#{path}") |> Map.get(:status) == 404
+      end
+    end
+  end
+
   defp swarm_path(org, project, rest),
     do: "/dashboard/api/v1/orgs/#{org.slug}/projects/#{project.id}#{rest}"
 

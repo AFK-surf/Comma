@@ -107,6 +107,8 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
     var onCopyCode: ((String) -> Unit)? = null
     /** A task brief was tapped open or closed; the host flips it and binds the row again. */
     var onToggleBrief: ((Long) -> Unit)? = null
+    /** A reply preview pill above an assistant reply was tapped: loaded entry key (if any) and target message id. */
+    var onReplyPreviewClick: ((String?, String) -> Unit)? = null
 
     private val density = resources.displayMetrics.density
     private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -312,7 +314,7 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
         lastVisibleBlock = -1
         // 格子本体不再是重试按钮：读一半失败回答随手一点就重发过一次请求。
         actionMessageId = item.message.id.takeIf { item.actions.isNotEmpty() }
-        isClickable = actionMessageId != null || item.imageSources.isNotEmpty() || item.brief?.expandable == true
+        isClickable = actionMessageId != null || item.imageSources.isNotEmpty() || item.brief?.expandable == true || item.replyPreview != null
         isLongClickable = true
         val stateDescription = when (item.message.status) {
             MessageStatus.FAILED -> ". Failed: ${item.message.statusDetail.orEmpty()}"
@@ -367,14 +369,26 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
         return null
     }
 
+    private fun replyPreviewAt(x: Float, y: Float): PreparedReplyPreview? {
+        val item = prepared ?: return null
+        val preview = item.replyPreview ?: return null
+        val left = columnLeftOf(item)
+        val top = preview.topPx.toFloat()
+        return preview.takeIf { x in left..(left + it.widthPx) && y in top..(top + it.heightPx) }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = actionHits.indexOfFirst { it.contains(event.x, event.y) }
         val copy = copyHits.indexOfFirst { it.contains(event.x, event.y) }
+        val preview = replyPreviewAt(event.x, event.y)
         return when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> action >= 0 || copy >= 0 || isLongClickable
+            MotionEvent.ACTION_DOWN -> action >= 0 || copy >= 0 || preview != null || isLongClickable
             MotionEvent.ACTION_UP -> {
                 if (copy >= 0) {
                     onCopyCode?.invoke(copyTexts[copy])
+                    performClick()
+                } else if (preview != null) {
+                    onReplyPreviewClick?.invoke(preview.targetKey, preview.targetMessageId)
                     performClick()
                 } else if (action >= 0) {
                     actionMessageId?.let { messageId ->
@@ -387,7 +401,7 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
                         performClick()
                     }
                 }
-                action >= 0 || copy >= 0
+                action >= 0 || copy >= 0 || preview != null
             }
             else -> super.onTouchEvent(event)
         }
@@ -562,6 +576,29 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
                 canvas.drawRoundRect(bubbleBounds, item.cornerRadiusPx, item.cornerRadiusPx, rulePaint)
                 bubbleBounds.inset(-stroke / 2f, -stroke / 2f)
                 rulePaint.style = Paint.Style.FILL
+            }
+        }
+
+        // Quoted reply preview pill over an assistant reply that resumes an earlier or interrupted thread.
+        item.replyPreview?.let { preview ->
+            val stroke = density
+            val border = color(R.color.token_border_primary)
+            rulePaint.color = border
+            rulePaint.alpha = (((border ushr 24) and 0xFF) * MessageLayoutPrecomputer.REPLY_PREVIEW_ALPHA).toInt()
+            rulePaint.style = Paint.Style.STROKE
+            rulePaint.strokeWidth = stroke
+            val inset = stroke / 2f
+            bubbleBounds.set(
+                columnLeft + inset,
+                preview.topPx.toFloat() + inset,
+                columnLeft + preview.widthPx - inset,
+                (preview.topPx + preview.heightPx).toFloat() - inset,
+            )
+            canvas.drawRoundRect(bubbleBounds, preview.cornerRadiusPx, preview.cornerRadiusPx, rulePaint)
+            rulePaint.style = Paint.Style.FILL
+            rulePaint.alpha = 255
+            canvas.withTranslation(columnLeft + preview.padHPx, (preview.topPx + preview.padVPx).toFloat()) {
+                preview.layout.draw(this)
             }
         }
 

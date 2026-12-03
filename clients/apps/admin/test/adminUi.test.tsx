@@ -164,6 +164,39 @@ describe("AdminConfirmationDialog", () => {
     );
     expect(run).not.toHaveBeenCalled();
   });
+
+  it("keeps focus in the reason input when an underlying AdminDrawer re-renders on keystrokes", async () => {
+    const { run } = command();
+    const view = mountConfirmation(run, {});
+    const onClose = vi.fn();
+
+    function DrawerWithInlineClose() {
+      const state = useAdminState(view.model.state);
+      return (
+        <>
+          <AdminDrawer
+            eyebrow="Swarm"
+            isDismissable={!(state?.open ?? false)}
+            onClose={() => onClose()}
+            title="Test Swarm"
+          >
+            <button type="button">Bind workspace</button>
+          </AdminDrawer>
+          <AdminConfirmationDialog confirmation={view.model} />
+        </>
+      );
+    }
+
+    view.render(<DrawerWithInlineClose />);
+    const user = userEvent.setup({ delay: null });
+
+    const reasonInput = screen.getByRole("textbox", { name: "Reason" });
+    await user.click(reasonInput);
+    await user.type(reasonInput, "Bind staging workspace");
+
+    expect(reasonInput).toHaveFocus();
+    expect(reasonInput).toHaveValue("Bind staging workspace");
+  });
 });
 
 function GuardedDrawer({

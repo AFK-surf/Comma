@@ -16,7 +16,7 @@ defmodule SalixWeb.TestSupport.CodingSandboxes do
   def park_left! do
     SalixStore.Repo.update_all(
       from(w in SalixStore.Compute.Workload,
-        where: w.kind == ^SalixStore.CodingSandboxes.kind(),
+        where: w.kind in ^SalixStore.CodingSandboxes.kinds(),
         update: [
           set: [
             spec:

@@ -106,6 +106,9 @@ defmodule SalixWeb.OAuthFlow do
             "comma_member" => Keyword.get(opts, :comma_member),
             "bft_member" => Keyword.get(opts, :bft_member),
             "app_source" => Keyword.get(opts, :app_source),
+            # Who connects the account (product code only, never HTTP
+            # params): strict Swarm governance uses it (`SalixAgent.SwarmGovernance`).
+            "authorized_by" => Keyword.get(opts, :authorized_by),
             "comma_operation" => Keyword.get(opts, :comma_operation),
             "mcp_binding_ids" => Keyword.get(opts, :mcp_binding_ids, []),
             "status" => "pending",
@@ -348,6 +351,7 @@ defmodule SalixWeb.OAuthFlow do
       "bft_member" => auth["bft_member"],
       "app_source" => auth["app_source"],
       "owner" => auth["owner"],
+      "authorized_by" => auth["authorized_by"],
       "provider_account_id" => account["provider_account_id"] || "",
       "provider_account_name" => account["provider_account_name"] || "",
       "metadata" => extra_metadata,
@@ -678,8 +682,11 @@ defmodule SalixWeb.OAuthFlow do
 
   @doc """
   Begins a Comma member's Feishu or Lark sign-in by a device code
-  (`SalixStore.OAuth.LarkDevice`) with the bot app their scan made (`source`,
-  kind `lark_im_connect`). The answer has the link the member confirms.
+  (`SalixStore.OAuth.LarkDevice`) with the app `source` names: the bot app
+  their scan made (kind `lark_im_connect`), or, in a Team Workspace, the
+  organization's own Feishu or Lark OAuth app (kind `tenant_oauth_app`, the
+  tenant's provider app and never the deployment default, with the member's
+  `member_email`). The answer has the link the member confirms.
   """
   def begin_member_device(tenant_id, provider, scopes, source)
       when provider in ~w(feishu lark) and is_map(source) do
@@ -694,9 +701,13 @@ defmodule SalixWeb.OAuthFlow do
   `alias_name` for `comma_member`, refreshed with the same bot app, and
   replaces that binding's earlier grant.
 
-  Only the person whose scan made the app can confirm it: a sign-in by
-  anyone else (the code forwarded to them) is refused. The binding belongs
-  to the member: an Agent uses it only for work done for them
+  Only the member's own account can confirm it: a sign-in by anyone else
+  (the code forwarded to them) is refused. With a bot app, that is the
+  person whose scan made the app. With the organization's app, it is the
+  account that app's directory names for the member's email
+  (`contact/v3/users/batch_get_id`): no email, no such account, or a failed
+  lookup refuses the sign-in. The binding belongs to the member: an Agent
+  uses it only for work done for them
   (`SalixAgent.OAuthCredentials.usable_by?/2`).
   """
   def poll_member_device(
@@ -712,7 +723,8 @@ defmodule SalixWeb.OAuthFlow do
     with {:ok, app} <- require_app(tenant_id, provider, source) do
       case SalixStore.OAuth.LarkDevice.poll(provider, app, device_code) do
         {:ok, %{"tokens" => tokens, "account" => account}} ->
-          if account["provider_account_id"] == app["owner_open_id"] do
+          if present?(app["owner_open_id"]) and
+               account["provider_account_id"] == app["owner_open_id"] do
             auth = %{
               "tenant" => tenant_id,
               "group_id" => group_id,
@@ -720,7 +732,7 @@ defmodule SalixWeb.OAuthFlow do
               "scopes" => [],
               "comma_member" => comma_member,
               "owner" => SalixAgent.Principal.encode!({:comma_user, comma_member["user_id"]}),
-              "app_source" => source
+              "app_source" => Map.delete(source, "member_email")
             }
 
             persist_connection_and_binding(auth, provider, tokens, account)
@@ -926,12 +938,71 @@ defmodule SalixWeb.OAuthFlow do
     end
   end
 
+  # A Team Workspace member's own sign-in with the organization's Feishu or
+  # Lark app: the org tenant's own provider app. Without one the sign-in
+  # fails closed: never the deployment default, never another tenant's app.
+  # A sign-in names the member's email: the app's own directory gives the
+  # account that may confirm it. A refresh names none and needs no owner.
+  defp require_app(tenant_id, provider, %{"kind" => "tenant_oauth_app"} = source)
+       when provider in ~w(feishu lark) do
+    case OAuthApps.get_own(tenant_id, provider) do
+      {:ok, app} ->
+        app = Map.put(app, "source", "tenant_oauth_app")
+
+        if Map.has_key?(source, "member_email"),
+          do: member_owner(tenant_id, provider, app, source["member_email"]),
+          else: {:ok, app}
+
+      {:error, :not_configured} ->
+        {:error, {:precondition_failed, "#{provider} organization app is not configured"}}
+
+      {:error, reason} ->
+        {:error, {:internal, format_reason(reason)}}
+    end
+  end
+
   defp require_app(_tenant_id, _provider, source) when not is_nil(source),
     do: {:error, {:bad_request, "unsupported app source"}}
 
   # A secret is typed into Salix's own form: there is no provider app.
   defp require_app(_tenant_id, "secret", nil), do: {:ok, %{}}
   defp require_app(tenant_id, provider, nil), do: require_provider_app(tenant_id, provider)
+
+  # The open_id the organization's app gives the member's email, read with
+  # that app's own tenant token (scope `contact:user.id:readonly`).
+  defp member_owner(tenant_id, provider, app, email) do
+    email = if is_binary(email), do: email |> String.trim() |> String.downcase(), else: ""
+
+    connect = %{
+      "provider" => provider,
+      "tenant_id" => tenant_id,
+      "app_id" => app["client_id"],
+      "app_secret" => app["client_secret"]
+    }
+
+    api = if provider == "lark", do: SalixIM.Provider.Lark.API, else: SalixIM.Provider.Feishu.API
+
+    with true <- email != "" || {:error, {:device_refused, "member_email_missing"}},
+         {:ok, data} <-
+           api.post(connect, "/contact/v3/users/batch_get_id?user_id_type=open_id", %{
+             "emails" => [email]
+           })
+           |> directory_answer() do
+      found =
+        for %{"email" => listed, "user_id" => "ou_" <> _ = open_id} <-
+              List.wrap(data["user_list"]),
+            is_binary(listed) and String.downcase(String.trim(listed)) == email,
+            do: open_id
+
+      case Enum.uniq(found) do
+        [open_id] -> {:ok, Map.put(app, "owner_open_id", open_id)}
+        _none -> {:error, {:device_refused, "member_not_in_directory"}}
+      end
+    end
+  end
+
+  defp directory_answer({:ok, data}) when is_map(data), do: {:ok, data}
+  defp directory_answer(_failed), do: {:error, {:device_refused, "directory_unavailable"}}
 
   defp tenant_app_client_id(tenant_id) do
     case OAuthApps.get(tenant_id, "slack") do

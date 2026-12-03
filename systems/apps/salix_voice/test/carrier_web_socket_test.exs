@@ -78,6 +78,45 @@ defmodule SalixVoice.Carrier.WebSocketTest do
                WebSocket.decode({:text, ~s({"type":"session.end"})}, state)
 
       assert {:ok, [], ^state} = WebSocket.decode({:text, ~s({"type":"later.feature"})}, state)
+
+      # Playback metrics keep whole non-negative numbers; malformed ones are ignored.
+      assert {:ok, [{:metrics, %{underruns: 2, jitter_ms: 18, rtt_ms: 62}}], _} =
+               WebSocket.decode(
+                 {:text,
+                  ~s({"type":"client.metrics","underruns":2,"jitter_ms":18.7,"buffer_ms":-1,"rtt_ms":62})},
+                 state
+               )
+
+      assert {:ok, [], _} =
+               WebSocket.decode({:text, ~s({"type":"client.metrics","underruns":"x"})}, state)
+    end
+
+    test "session.resume is the other first frame; it needs a token" do
+      resume =
+        Jason.encode!(%{
+          "type" => "session.resume",
+          "resume_token" => "vc_1.secret",
+          "audio_format" => "pcm16_24k",
+          "client" => "comma-desktop/1"
+        })
+
+      assert {:ok, [{:resume, info}], state} = WebSocket.decode({:text, resume}, WebSocket.new())
+
+      assert info == %{
+               audio_format: :pcm16_24k,
+               client: "comma-desktop/1",
+               resume_token: "vc_1.secret"
+             }
+
+      assert {:error, {:bad_frame, _}} = WebSocket.decode({:text, resume}, state)
+
+      assert {:error, {:bad_frame, _}} =
+               WebSocket.decode(
+                 {:text, ~s({"type":"session.resume","audio_format":"pcm16_24k","client":"x"})},
+                 WebSocket.new()
+               )
+
+      assert WebSocket.close_code(:resume_expired) == 4404
     end
 
     test "server messages encode to documented JSON and audio splits at 16 KB" do
@@ -93,7 +132,52 @@ defmodule SalixVoice.Carrier.WebSocketTest do
                "type" => "session.started",
                "call_id" => "vc_1",
                "audio_format" => "pcmu_8k",
-               "max_duration_s" => 1800
+               "max_duration_s" => 1800,
+               "resumed" => false
+             }
+
+      assert {[{:text, json}], _} =
+               WebSocket.encode(
+                 {:started,
+                  %{
+                    call_id: "vc_1",
+                    audio_format: :pcmu_8k,
+                    max_duration_s: 1800,
+                    agent_name: "Dot",
+                    router_call: true,
+                    resume_token: "vc_1.secret",
+                    resumed: true
+                  }},
+                 state
+               )
+
+      assert %{
+               "agent_name" => "Dot",
+               "router_call" => true,
+               "resume_token" => "vc_1.secret",
+               "resumed" => true
+             } = Jason.decode!(json)
+
+      assert {[{:text, identity}], _} = WebSocket.encode({:identity, "Dot", true}, state)
+
+      assert Jason.decode!(identity) == %{
+               "type" => "call.identity",
+               "agent_name" => "Dot",
+               "router_call" => true
+             }
+
+      assert {[{:text, call_state}], _} = WebSocket.encode({:call_state, :working}, state)
+      assert Jason.decode!(call_state) == %{"type" => "call.state", "state" => "working"}
+
+      update = %{delegation_id: "dlg_1", status: "progress", summary: "Checking.", task_id: nil}
+      assert {[{:text, delegation}], _} = WebSocket.encode({:delegation, update}, state)
+
+      # Empty optional fields are left out.
+      assert Jason.decode!(delegation) == %{
+               "type" => "delegation.updated",
+               "delegation_id" => "dlg_1",
+               "status" => "progress",
+               "summary" => "Checking."
              }
 
       {frames, _} = WebSocket.encode({:audio, :binary.copy(<<7>>, 40_000)}, state)
@@ -192,23 +276,23 @@ defmodule SalixVoice.Carrier.WebSocketTest do
       out =
         Enum.reduce(1..30, Pacing.outbound(:pcmu_8k), fn _, out -> Pacing.push(out, frame) end)
 
-      # 30 x 100 ms held; only 500 ms may be written at once.
+      # 30 x 100 ms held; only 1,200 ms may be written at once.
       {chunks, mark, out} = Pacing.take(out, 0)
-      assert length(chunks) == 5
+      assert length(chunks) == 12
       assert mark == "pace:1"
-      assert Pacing.held_ms(out) == 2_500
+      assert Pacing.held_ms(out) == 1_800
       assert {[], nil, ^out} = Pacing.take(out, 0)
       assert Pacing.next_due_ms(out, 0) == 0
 
       # The client confirms playback; nothing is overdue.
-      out = Pacing.played(out, "pace:1", 500)
+      out = Pacing.played(out, "pace:1", 1_200)
       refute Pacing.slow_reader?(out, 2_000)
 
-      {chunks, _mark, out} = Pacing.take(out, 500)
-      assert length(chunks) == 5
-      # That batch is due at 1 s; without output.played past 9 s it is overdue.
-      refute Pacing.slow_reader?(out, 8_900)
-      assert Pacing.slow_reader?(out, 9_100)
+      {chunks, _mark, out} = Pacing.take(out, 1_200)
+      assert length(chunks) == 12
+      # That batch is due at 2.4 s; without output.played past 12.4 s it is overdue.
+      refute Pacing.slow_reader?(out, 12_300)
+      assert Pacing.slow_reader?(out, 12_500)
 
       # The threshold is an option.
       strict = Pacing.outbound(:pcmu_8k, slow_reader_ms: 2_000) |> Pacing.push(frame)
@@ -216,9 +300,9 @@ defmodule SalixVoice.Carrier.WebSocketTest do
       refute Pacing.slow_reader?(strict, 2_100)
       assert Pacing.slow_reader?(strict, 2_200)
 
-      cleared = Pacing.clear(out, 9_100)
+      cleared = Pacing.clear(out, 12_500)
       assert Pacing.held_ms(cleared) == 0
-      refute Pacing.slow_reader?(cleared, 10_000)
+      refute Pacing.slow_reader?(cleared, 13_000)
       assert Pacing.pacing_mark?("pace:3")
       refute Pacing.pacing_mark?("router-mark")
     end
@@ -226,8 +310,8 @@ defmodule SalixVoice.Carrier.WebSocketTest do
     test "a 3 s downlink stall followed by on-time confirmations is not a slow reader" do
       frame = :binary.copy(<<0>>, 800)
 
-      out =
-        Enum.reduce(1..100, Pacing.outbound(:pcmu_8k), fn _, out -> Pacing.push(out, frame) end)
+      paced = Pacing.outbound(:pcmu_8k, lead_ms: 500, slow_reader_ms: 8_000)
+      out = Enum.reduce(1..100, paced, fn _, out -> Pacing.push(out, frame) end)
 
       # The socket keeps writing on schedule while the client receives nothing.
       out =
@@ -291,7 +375,7 @@ defmodule SalixVoice.Carrier.WebSocketTest do
           {out, max(max_overdue, overdue)}
         end)
 
-      # Past the old 2 s threshold, within the 8 s one.
+      # Past the old 2 s threshold, within the 10 s one.
       assert max_overdue > 5_000 and max_overdue <= 6_000
       assert Pacing.diagnostics(out, 20_000).pending_marks > 0
     end
@@ -299,8 +383,8 @@ defmodule SalixVoice.Carrier.WebSocketTest do
     test "a slow reader reports its cause, the oldest mark and a bounded trail" do
       frame = :binary.copy(<<0>>, 800)
 
-      out =
-        Enum.reduce(1..10, Pacing.outbound(:pcmu_8k), fn _, out -> Pacing.push(out, frame) end)
+      paced = Pacing.outbound(:pcmu_8k, lead_ms: 500, slow_reader_ms: 8_000)
+      out = Enum.reduce(1..10, paced, fn _, out -> Pacing.push(out, frame) end)
 
       {_chunks, "pace:1", out} = Pacing.take(out, 0)
       out = out |> Pacing.played("pace:1", 480) |> Pacing.played("pace:9", 490)
@@ -334,9 +418,9 @@ defmodule SalixVoice.Carrier.WebSocketTest do
 
       assert Pacing.slow_reader(held, 0) == :held_limit
 
-      # The trail keeps only the last 80 events.
-      chatty = Enum.reduce(1..200, cleared, fn i, out -> Pacing.played(out, "pace:x", i) end)
-      assert length(Pacing.diagnostics(chatty, 0).trail) == 80
+      # The trail keeps only the last 200 events: 8 s of 40 ms pieces.
+      chatty = Enum.reduce(1..300, cleared, fn i, out -> Pacing.played(out, "pace:x", i) end)
+      assert length(Pacing.diagnostics(chatty, 0).trail) == 200
     end
   end
 

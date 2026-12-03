@@ -7,6 +7,8 @@ defmodule BridgeForTeams.Schema.Project do
   use Ecto.Schema
   import Ecto.Changeset
 
+  @kinds ~w(standard privacy cxo)
+
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
   @timestamps_opts [
@@ -19,6 +21,11 @@ defmodule BridgeForTeams.Schema.Project do
     field :name, :string
     field :slug, :string
     field :status, :string, default: "active"
+    # What the Project is (`kinds/0`): set when it is created and never
+    # changed. An organization has at most one active `"cxo"` and one active
+    # `"privacy"` Project. Projected once onto the Salix Group as
+    # `project_kind` (`BridgeForTeams.Projects`).
+    field :kind, :string, default: "standard"
     # The Project <-> Salix link (design §2): the canonical Salix group id.
     field :salix_group_id, :string
     field :archived_at, :utc_datetime_usec
@@ -31,6 +38,12 @@ defmodule BridgeForTeams.Schema.Project do
     # `"full"`: Router and Workers). Both nil when no workspace is bound.
     field :cmft_workspace_device_id, :string
     field :cmft_workspace_mode, :string
+    # Whether other `"standard"` Swarms of the Organization may ask this one
+    # a question (`BridgeForTeams.CrossSwarmAsks`), and whether its lead
+    # approves each answer first (`"lead_approval"`) or it goes back at once
+    # (`"auto_reply"`). Only a lead or an Organization owner changes them.
+    field :cross_swarm_ask_enabled, :boolean, default: false
+    field :cross_swarm_ask_reply_mode, :string, default: "lead_approval"
 
     belongs_to :org, BridgeForTeams.Schema.Organization
     belongs_to :department, BridgeForTeams.Schema.Department
@@ -44,7 +57,14 @@ defmodule BridgeForTeams.Schema.Project do
     timestamps()
   end
 
-  @doc "Changeset for a project. unique(org_id, slug); archiving releases the slug."
+  @doc "Every Project `kind`: `\"standard\"` (the default), `\"privacy\"` and `\"cxo\"`."
+  @spec kinds() :: [String.t()]
+  def kinds, do: @kinds
+
+  @doc """
+  Changeset for a project. unique(org_id, slug); archiving releases the slug.
+  `kind` is taken only when the Project is created.
+  """
   @spec changeset(t() | Ecto.Changeset.t(), map()) :: Ecto.Changeset.t()
   def changeset(project, attrs) do
     project
@@ -55,10 +75,22 @@ defmodule BridgeForTeams.Schema.Project do
       :status,
       :salix_group_id,
       :archived_at,
-      :created_by_user_id
+      :created_by_user_id,
+      :kind
     ])
     |> reject_identity_update(attrs, :salix_group_id)
-    |> validate_required([:org_id, :name, :salix_group_id])
+    |> reject_identity_update(attrs, :kind)
+    |> validate_required([:org_id, :name, :salix_group_id, :kind])
+    |> validate_inclusion(:kind, @kinds)
+    |> check_constraint(:kind, name: :projects_kind_valid)
+    |> unique_constraint(:kind,
+      name: :projects_org_active_cxo_index,
+      message: "an organization has at most one active cxo project"
+    )
+    |> unique_constraint(:kind,
+      name: :projects_org_active_privacy_index,
+      message: "an organization has at most one active privacy project"
+    )
     |> validate_active_slug()
     # The unique index is (org_id, slug); report violations on :slug so forms
     # surface the error on the field the user actually typed.
@@ -67,7 +99,8 @@ defmodule BridgeForTeams.Schema.Project do
   end
 
   @doc """
-  Set the Project's department. Only Project creation and
+  Set the Project's department (none for a `"cxo"` or `"privacy"` Project).
+  Only Project creation and
   `BridgeForTeams.Departments` (under the organization lock, with search list
   reconciliation) write `department_id`; `changeset/2` does not cast it.
   """
@@ -75,7 +108,18 @@ defmodule BridgeForTeams.Schema.Project do
   def put_department(%Ecto.Changeset{} = changeset, department_id) do
     changeset
     |> put_change(:department_id, department_id)
+    |> validate_restricted_department()
     |> foreign_key_constraint(:department_id)
+  end
+
+  # A `"cxo"` or `"privacy"` Project belongs to no department.
+  defp validate_restricted_department(changeset) do
+    if get_field(changeset, :kind) in ~w(cxo privacy) and
+         not is_nil(get_field(changeset, :department_id)) do
+      add_error(changeset, :department_id, "must be empty for a cxo or privacy project")
+    else
+      changeset
+    end
   end
 
   @doc "Changeset that only moves an existing Project to `department_id` (or none)."

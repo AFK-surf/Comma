@@ -52,11 +52,12 @@ Site APIs are disabled by default. Enable them by writing:
 
 - `/.salix/websites/{site-name}/_api.json`
 
-`_api.json` is not publicly served. It controls two backend capabilities exposed from the website origin:
+`_api.json` is not publicly served. It controls the document storage API exposed from the website origin:
 
-- `POST /_api/llm/chat`
 - `GET|PUT|DELETE /_api/documents/{key}`
 - `GET /_api/documents?prefix=...&after=...&limit=...`
+
+Static sites do not expose an LLM proxy (`POST /_api/llm/chat` is disabled). If a web app needs AI capabilities, build it as a Mini App using `ai.chat` (see the `mini-app-builder` skill).
 
 Use relative paths like `fetch("/_api/documents/public/homepage")` from site JavaScript.
 
@@ -123,12 +124,6 @@ Use JSON like this:
         "max_value_size": 1048576
       }
     ]
-  },
-  "llm": {
-    "enabled": true,
-    "require_auth": true,
-    "rate_limit_rpm": 60,
-    "max_tokens": 1024
   }
 }
 ```
@@ -139,10 +134,6 @@ Important behavior:
 - Storage rules are evaluated in order. First matching `key_prefix` wins.
 - For document list requests, the `prefix` query parameter is what storage rules match against.
 - If no storage rule matches, `storage.default_policy` applies. Default to `"deny"` unless the user clearly wants public write access.
-- `llm.enabled` must be `true` to expose the LLM proxy.
-- The site LLM endpoint always uses the agent's configured template model. Clients cannot choose the model.
-- `llm.max_tokens` caps request output tokens. `0` means use the template default.
-- LLM rate limiting is per agent, per node.
 
 ## Document Storage Rules
 
@@ -153,21 +144,6 @@ Important behavior:
 - The default maximum document value size is 1 MB unless the matching rule sets `max_value_size`.
 - Each site gets its own persistent document namespace.
 - Agents can create at most 10 site document namespaces total.
-
-## LLM Proxy Rules
-
-Request body fields:
-
-- `messages` required
-- `max_tokens` optional
-- `stream` optional
-
-Keep LLM proxy request bodies minimal. Do not include `temperature` or `top_p`
-unless the user explicitly asks for sampling controls. Some template models
-reject explicit sampling parameters; omitting them lets the provider use its
-model defaults.
-
-When `stream` is `true`, the endpoint returns SSE in OpenAI-style `data: ...` chunks and finishes with `[DONE]` on successful completion.
 
 ## Workflow
 
@@ -206,7 +182,7 @@ the new current version at the same URL.
 ## Safe Defaults
 
 - Expose read-only public document prefixes such as `public/`.
-- Require bearer auth for writes, deletes, and LLM calls.
+- Require bearer auth for writes and deletes.
 - Anyone can read the HTML, JavaScript, and other files that a site serves. Never put a bearer token in them. Browser code can send a token only when the person who uses the page supplies it, for example in an admin form. A system that you or the user control can keep the token as a secret and call the site API directly.
 - Keep `default_policy` as `"deny"`.
 - Do not store secrets in public document keys.
@@ -229,19 +205,5 @@ await fetch("/_api/documents/private/profile", {
     Authorization: `Bearer ${adminToken}`,
   },
   body: JSON.stringify({ value: { name: "Ada" } }),
-});
-```
-
-```js
-await fetch("/_api/llm/chat", {
-  method: "POST",
-  headers: {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${adminToken}`,
-  },
-  body: JSON.stringify({
-    messages: [{ role: "user", content: "Summarize this page." }],
-    max_tokens: 512,
-  }),
 });
 ```

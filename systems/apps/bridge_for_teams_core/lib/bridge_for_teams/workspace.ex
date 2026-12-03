@@ -14,6 +14,9 @@ defmodule BridgeForTeams.Workspace do
   callback (see `BridgeForTeams.Sites.publish_project_site/3`) — `write_file/3` resolves the project agent identically to the reads
   so a reviewable work product (e.g. an edited email draft the user is about to
   send) can be flushed back to the workspace copy.
+
+  A `"privacy"` Project answers `{:error, :not_found}` to every call
+  (`BridgeForTeams.Memberships.conversations_readable?/1`).
   """
 
   alias BridgeForTeams.Agents
@@ -68,6 +71,9 @@ defmodule BridgeForTeams.Workspace do
       Client.impl().write_agent_file(agent.salix_agent_id, path, body)
     end
   end
+
+  # A `"privacy"` Project's agent files are read and written by nobody here.
+  defp resolve_agent(%Project{kind: "privacy"}, _opts), do: {:error, :not_found}
 
   defp resolve_agent(%Project{} = project, opts) do
     with {:ok, agents} <- Agents.fetch_agents(project.id) do

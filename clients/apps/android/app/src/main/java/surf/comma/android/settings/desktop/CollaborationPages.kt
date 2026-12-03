@@ -1,5 +1,7 @@
 package surf.comma.android.settings.desktop
 
+import android.icu.text.BreakIterator
+import android.net.Uri
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -18,7 +20,9 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import androidx.core.view.isVisible
 import org.json.JSONObject
+import surf.comma.android.BuildConfig
 import surf.comma.android.R
+import surf.comma.android.miniapps.MiniAppLinks
 import surf.comma.android.chat.render.BubbleTail
 import surf.comma.android.people.PersonAvatarView
 import surf.comma.android.settings.ConfirmDialog
@@ -160,6 +164,7 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
     private val senders = SettingsSection(activity, null)
     private val targets = SettingsSection(activity, null)
     private val sent = SettingsSection(activity, activity.getString(R.string.ds_requests_sent))
+    private val cftLinks = SettingsSection(activity, activity.getString(R.string.cft_link_organizations))
     private val links = SettingsSection(activity, activity.getString(R.string.ds_requests_links))
     private val ownAuto = SwitchRow(activity, activity.getString(R.string.ds_requests_own_auto), activity.getString(R.string.ds_requests_own_auto_description)) { on ->
         launch { model?.setOwnAutoAccept(on) }
@@ -177,6 +182,7 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
         layout.section(targets, top = 8)
         layout.section(sent)
         layout.section(links)
+        layout.section(cftLinks)
         model?.feed?.follow()
         start { model?.refresh() }
     }
@@ -208,15 +214,28 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
         val grants = model.grants
         senders.fill(grants.map(::grantRow).ifEmpty { if (loaded) listOf(activity.infoRow(activity.getString(R.string.ds_requests_senders_empty))) else emptyList() } +
             listOfNotNull(model.invite?.let { invite -> activity.actionRow(activity.getString(R.string.ds_requests_share_invite)) { activity.shareText(invite) } }))
-        targets.fill(model.rows("targets").map { target ->
+        val personalTargets = model.rows("targets").map { target ->
             val workspace = target.optJSONObject("workspace")
             val title = listOf(personName(workspace?.optJSONObject("owner")), workspace?.string("name").orEmpty()).filter(String::isNotEmpty).joinToString(" · ")
             activity.describedRow(title, activity.getString(R.string.ds_requests_sent_today, (target.int("sent_today") ?: 0).toInt(), (target.int("daily_limit") ?: 0).toInt()),
                 activity.getString(R.string.ds_requests_send), R.color.token_bg_brand_solid).apply {
                 setOnClickListener { ctx.open(SendRequestPage(ctx, model, target)) }
             }
-        }.ifEmpty { if (loaded) listOf(activity.infoRow(activity.getString(R.string.ds_requests_targets_empty))) else emptyList() })
-        sent.fill(model.rows("sent").map { request ->
+        }
+        val swarmTargets = model.rows("swarmTargets").flatMap { org ->
+            listOf(activity.noteRow(activity.getString(R.string.cft_swarm_group_organization, org.string("org_name").orEmpty()))) +
+                org.objects("swarms").map { swarm ->
+                    activity.describedRow(swarm.string("name").orEmpty(), activity.getString(R.string.cft_swarm_org_pays),
+                        activity.getString(R.string.ds_requests_send), R.color.token_bg_brand_solid).apply {
+                        setOnClickListener { ctx.open(SendRequestPage(ctx, model, swarm, org)) }
+                    }
+                }
+        }
+        targets.fill((personalTargets + swarmTargets).ifEmpty {
+            if (loaded) listOf(activity.infoRow(activity.getString(R.string.ds_requests_targets_empty))) else emptyList()
+        })
+        val swarmSent = model.feed.value?.optJSONObject("swarmSent")?.objects("data").orEmpty()
+        sent.fill((model.rows("sent").map { request ->
             val detail = listOf(personName(request.optJSONObject("workspace")?.optJSONObject("owner")),
                 activity.requestStatus(request.string("status"), request.string("task_status")),
                 request.string("decline_reason").orEmpty(), request.string("reply").orEmpty()).filter(String::isNotEmpty).joinToString(" · ")
@@ -240,7 +259,26 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
             activity.describedRow(request.string("title") ?: activity.getString(R.string.ds_requests_request), detail, control = action).apply {
                 setOnClickListener { ctx.open(RequestDetailPage(ctx, model, request, incoming = false)) }
             }
-        }.ifEmpty { if (loaded) listOf(activity.infoRow(activity.getString(R.string.ds_requests_sent_empty))) else emptyList() })
+        } + swarmSent.map { request ->
+            activity.describedRow(request.string("title").orEmpty(), activity.swarmSummary(request)).apply {
+                setOnClickListener { ctx.open(SwarmRequestDetailPage(ctx, model, request)) }
+            }
+        }).ifEmpty { if (loaded) listOf(activity.infoRow(activity.getString(R.string.ds_requests_sent_empty))) else emptyList() })
+        cftLinks.isVisible = model.feed.value?.has("cftPersonalLinks") == true
+        val organizationRows = model.rows("cftPersonalLinks").map { link ->
+            activity.describedRow(link.string("org_name").orEmpty(), activity.getString(R.string.cft_link_linked),
+                control = activity.inlineButton(activity.getString(R.string.ds_requests_unlink), destructive = true) {
+                    val org = link.string("org_id") ?: return@inlineButton
+                    ConfirmDialog(activity, activity.getString(R.string.cft_link_remove_title), "", activity.getString(R.string.ds_requests_unlink),
+                        destructive = true) { model.scope.launch("taskRequests.unlinkCft", json("org" to org), workspaceParameter = false) }.show()
+                })
+        }.ifEmpty { listOf(activity.infoRow(activity.getString(R.string.cft_link_empty))) }
+        val webHost = MiniAppLinks.webHost(Uri.parse(BuildConfig.BACKEND_BASE_URL))
+        cftLinks.fill(organizationRows + listOfNotNull(webHost?.let { host ->
+            activity.linkRow(activity.getString(R.string.cft_link_start)) {
+                activity.openLink("https://$host/#/settings?category=task-requests")
+            }
+        }))
         val linkRows = model.rows("links").map { account ->
             val detail = listOf(account.string("provider").orEmpty(), account.string("email").orEmpty(), account.string("workspace").orEmpty())
                 .filter(String::isNotEmpty).joinToString(" · ")
@@ -489,6 +527,10 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
             setPadding(activity.dp(4), activity.dp(12), activity.dp(4), 0)
         }, LinearLayout.LayoutParams(-1, -2))
     }
+    private val cftSection = SettingsSection(activity, null)
+    private var cftSnapshot: String? = null
+    private var editedCftReply: String? = null
+
     private val thread = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     private val barTitle = activity.text(Level.REGULAR, R.color.token_text_primary, DesignFonts.medium).apply {
         maxLines = 1
@@ -535,6 +577,7 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
             marginStart = activity.dp(56)
             marginEnd = activity.dp(56)
         })
+        layout.section(cftSection, top = 0)
         layout.section(reviewBody, top = 0)
         layout.section(thread, top = 0)
         layout.footer(reviewFooter)
@@ -571,6 +614,7 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
         if (!started) return
         super.render()
         val current = current
+        showCftReview(current.optJSONObject("cft"))
         val pendingIncoming = incoming && current.string("status") == "pending"
         more.isVisible = !incoming && id.isNotEmpty()
         layout.titleView.isVisible = pendingIncoming
@@ -606,6 +650,79 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
         } else {
             renderThread(current)
         }
+    }
+
+    private fun showCftReview(source: JSONObject?) {
+        cftSection.isVisible = source != null
+        val snapshot = source?.toString()
+        if (source == null || snapshot == cftSnapshot) return
+        cftSnapshot = snapshot
+        val rows = mutableListOf<View>(
+            activity.noteRow(activity.getString(R.string.cft_review_source)),
+            activity.infoRow(listOfNotNull(source.string("org_name"), source.string("swarm_name")).joinToString(" / ")),
+        )
+        source.optJSONObject("destination")?.let { destination ->
+            val chat = destination.string("chat_id")
+            val thread = destination.string("thread_id")
+            if (chat != null && thread != null) {
+                rows += activity.noteRow(activity.getString(R.string.cft_review_destination_ids, destination.string("provider").orEmpty(), chat, thread))
+            }
+        }
+        source.optJSONObject("reply")?.let { reply ->
+            val status = reply.string("status")
+            val frozen = reply.string("published_content")
+            val editable = status == "pending_review" && frozen == null
+            val draft = editedCftReply ?: reply.string("draft").orEmpty()
+            val statusText = when (status) {
+                "pending_review" -> R.string.cft_review_visibility
+                "publishing" -> R.string.cft_review_publishing
+                "published", "published_confirmed" -> R.string.cft_review_published
+                "suppressed" -> R.string.cft_review_suppressed
+                "publish_uncertain" -> R.string.cft_review_uncertain
+                else -> R.string.cft_review_draft
+            }
+            rows += activity.noteRow(activity.getString(statusText))
+            reply.int("published_at")?.let { rows += activity.noteRow(activity.dateTime(it)) }
+            val publish = activity.actionRow(activity.getString(R.string.cft_review_publish)) {
+                sendCftReply("publish", if (editable) editedCftReply ?: draft else null)
+            }
+            if (editable) {
+                val limit = activity.noteRow(activity.getString(R.string.cft_review_limit))
+                fun validate(text: String) {
+                    val value = text.trim()
+                    val exceeded = value.length > 4_000 && BreakIterator.getCharacterInstance().let { chars ->
+                        chars.setText(value)
+                        repeat(4_000) { if (chars.next() == BreakIterator.DONE) return@let false }
+                        chars.next() != BreakIterator.DONE
+                    }
+                    limit.isVisible = exceeded
+                    publish.isEnabled = value.isNotEmpty() && !exceeded
+                }
+                rows += activity.fieldRow(activity.getString(R.string.cft_review_draft), lines = 4) {
+                    editedCftReply = it
+                    validate(it)
+                }.apply { setText(draft) }
+                validate(draft)
+                rows += limit
+            } else {
+                (frozen ?: reply.string("draft"))?.let { rows += activity.noteRow(it) }
+            }
+            when (status) {
+                "pending_review" -> {
+                    rows += publish
+                    rows += activity.actionRow(activity.getString(R.string.cft_review_keep)) { sendCftReply("suppress") }
+                }
+                "publishing" -> rows += activity.actionRow(activity.getString(R.string.cft_review_retry)) { sendCftReply("publish") }
+                "publish_uncertain" -> rows += activity.actionRow(activity.getString(R.string.cft_review_confirm)) { sendCftReply("confirm") }
+            }
+        }
+        cftSection.fill(rows)
+    }
+
+    private fun sendCftReply(action: String, content: String? = null) {
+        val params = json("request" to id, "action" to action)
+        if (content != null) params.put("content", content)
+        model.scope.launch("taskRequests.cftReply", params)
     }
 
     private fun recipientChip(name: String, avatarSource: JSONObject?, label: CharSequence) = LinearLayout(activity).apply {
@@ -846,22 +963,84 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
 }
 
 /** Sends a request to another Workspace, within its daily and waiting limits; the key keeps a retry from repeating it. */
-internal class SendRequestPage(ctx: SettingsContext, private val model: TaskRequestsModel, private val target: JSONObject) :
+private fun android.content.Context.swarmSummary(request: JSONObject): String {
+    val recipient = request.optJSONObject("recipient")
+    val status = when (request.string("status")) {
+        "queued" -> R.string.cft_swarm_queued
+        "running" -> R.string.cft_swarm_running
+        "completed" -> R.string.cft_swarm_completed
+        "failed" -> R.string.cft_swarm_failed
+        "cancelled" -> R.string.cft_swarm_cancelled
+        "dispatch_uncertain" -> R.string.cft_swarm_uncertain
+        else -> R.string.ds_requests_pending
+    }
+    return listOfNotNull(recipient?.string("org_name"), recipient?.string("swarm_name"), getString(status)).joinToString(" / ")
+}
+
+private class SwarmRequestDetailPage(ctx: SettingsContext, private val model: TaskRequestsModel, initial: JSONObject) :
+    WorkspacePage(ctx, R.string.ds_requests_request, "requests.swarm-detail", model.scope) {
+    private var request = initial
+    private val details = SettingsSection(activity, null)
+
+    init {
+        layout.section(details, top = 0)
+        loading.isVisible = false
+        start(::refresh)
+        launch { refresh() }
+    }
+
+    private suspend fun refresh() {
+        val id = request.string("id") ?: return
+        val fresh = model.scope.perform("taskRequests.swarmDetail", json("request" to id))?.json ?: return
+        request = fresh
+        render()
+    }
+
+    override fun render() {
+        super.render()
+        val rows = mutableListOf<View>(
+            activity.infoRow(request.string("title").orEmpty()),
+            activity.noteRow(activity.swarmSummary(request)),
+            activity.noteRow(request.string("content").orEmpty()),
+        )
+        if (request.string("status") == "dispatch_uncertain") {
+            rows += activity.noteRow(activity.getString(R.string.cft_swarm_uncertain_detail))
+        }
+        request.string("report_content")?.let { report ->
+            rows += activity.infoRow(activity.getString(R.string.cft_swarm_report))
+            rows += activity.noteRow(report)
+        }
+        request.optJSONObject("recipient")?.string("dashboard_url")?.takeIf { it.startsWith("https://") }?.let { href ->
+            rows += activity.linkRow(activity.getString(R.string.cft_swarm_open)) { activity.openLink(href) }
+        }
+        details.fill(rows)
+    }
+}
+
+internal class SendRequestPage(ctx: SettingsContext, private val model: TaskRequestsModel, private val target: JSONObject, private val org: JSONObject? = null) :
     WorkspacePage(ctx, R.string.ds_requests_send_title, "requests.send", model.scope) {
     private val requestKey = UUID.randomUUID().toString()
     private var title = ""
     private var content = ""
     private var sent = false
     private val send = activity.actionRow(activity.getString(R.string.ds_requests_send_action)) {
-        launch { if (model.send(target, title, content, requestKey)) { sent = true; ctx.back() } }
+        launch {
+            val sentRequest = if (org == null) model.send(target, title, content, requestKey) else
+                model.scope.perform("taskRequests.sendSwarm", json(
+                    "org" to org.string("org_id"), "swarm" to target.string("swarm_id"),
+                    "title" to title, "content" to content, "key" to requestKey,
+                )) != null
+            if (sentRequest) { sent = true; ctx.back() }
+        }
     }
 
     init {
-        layout.section(SettingsSection(activity, target.optJSONObject("workspace")?.string("name") ?: activity.getString(R.string.settings_workspace))
-            .add(activity.fieldRow(activity.getString(R.string.ds_title)) { title = it })
+        layout.section(SettingsSection(activity, target.string("name") ?: target.optJSONObject("workspace")?.string("name") ?: activity.getString(R.string.settings_workspace))
+            .add(activity.fieldRow(activity.getString(R.string.ds_title)) { title = it; render() })
             .add(activity.fieldRow(activity.getString(R.string.ds_requests_content), lines = 4) { content = it; render() })
-            .add(activity.noteRow(activity.getString(R.string.ds_requests_sent_today, (target.int("sent_today") ?: 0).toInt(),
-                (target.int("daily_limit") ?: 0).toInt())))
+            .add(activity.noteRow(if (org != null) activity.getString(R.string.cft_swarm_group_organization, org.string("org_name").orEmpty())
+                else activity.getString(R.string.ds_requests_sent_today, (target.int("sent_today") ?: 0).toInt(),
+                    (target.int("daily_limit") ?: 0).toInt())))
             .add(send), top = 0)
         loading.isVisible = false
         start()
@@ -869,6 +1048,6 @@ internal class SendRequestPage(ctx: SettingsContext, private val model: TaskRequ
 
     override fun render() {
         super.render()
-        send.isEnabled = !sent && content.isNotBlank() && !TaskRequestsModel.full(target)
+        send.isEnabled = !sent && content.isNotBlank() && (if (org == null) !TaskRequestsModel.full(target) else title.isNotBlank())
     }
 }

@@ -17,6 +17,21 @@ printf '%s\n' '{"name":"local-tools-check","version":"1.0.0","main":"index.js"}'
 printf '%s\n' 'module.exports = 42' > pkg/index.js
 npm install --prefix /workspace/node --offline --ignore-scripts --no-audit --no-fund ./pkg
 node -e 'if (require("/workspace/node/node_modules/local-tools-check") !== 42) process.exit(1)'
+# npm's tar (the tar 7 API on tar 8): pack, install from the tarball, and diff.
+mkdir -p tarpkg/bin
+printf '%s\n' '{"name":"tar-check","version":"1.0.0","bin":{"tar-check":"bin/cli.js"},"files":["bin",".gitignore"]}' > tarpkg/package.json
+printf '#!/usr/bin/env node\nconsole.log("bin ran")\n' > tarpkg/bin/cli.js
+chmod 644 tarpkg/bin/cli.js
+printf 'ignored\n' > tarpkg/.gitignore
+npm pack ./tarpkg --ignore-scripts --dry-run --json | jq -e '.[0].files | map(.path) | index("bin/cli.js")'
+npm pack ./tarpkg --ignore-scripts --pack-destination /workspace
+npm install --prefix /workspace/tarnode --offline --ignore-scripts --no-audit --no-fund ./tar-check-1.0.0.tgz
+test -x /workspace/tarnode/node_modules/tar-check/bin/cli.js
+test -f /workspace/tarnode/node_modules/tar-check/.npmignore
+test "$(/workspace/tarnode/node_modules/.bin/tar-check)" = "bin ran"
+sed -i 's/1\.0\.0/1.0.1/' tarpkg/package.json
+npm pack ./tarpkg --ignore-scripts --pack-destination /workspace
+npm diff --diff=./tar-check-1.0.0.tgz --diff=./tar-check-1.0.1.tgz --diff-name-only | rg '^package\.json$'
 cat > hello.cpp <<'CPP'
 #include <iostream>
 int main() { std::cout << "compiled"; }

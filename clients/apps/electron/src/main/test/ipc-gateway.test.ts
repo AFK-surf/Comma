@@ -35,7 +35,12 @@ describe("IpcGateway", () => {
   it("validates input and output around a contract handler", async () => {
     const handle = vi.fn();
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       resolveCallerContext: () => callerContext,
       senderPolicy: { allow: () => true },
     });
@@ -63,6 +68,11 @@ describe("IpcGateway", () => {
         handlers.set(channel, handler);
       },
       removeHandler: (channel: string) => void handlers.delete(channel),
+      on: (channel: string, listener: unknown) => {
+        if (handlers.has(channel)) throw new Error(`second listener for ${channel}`);
+        handlers.set(channel, listener);
+      },
+      removeAllListeners: (channel: string) => void handlers.delete(channel),
     };
     const options = {
       ipcMain,
@@ -84,7 +94,12 @@ describe("IpcGateway", () => {
   it("returns a typed envelope when zod input validation fails", async () => {
     const handle = vi.fn();
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       resolveCallerContext: () => callerContext,
       senderPolicy: { allow: () => true },
     });
@@ -110,7 +125,12 @@ describe("IpcGateway", () => {
   it("rejects senders that are not allowed for the current build", async () => {
     const handle = vi.fn();
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       resolveCallerContext: () => callerContext,
       senderPolicy: { allow: () => false },
     });
@@ -141,7 +161,12 @@ describe("IpcGateway", () => {
       permission: "test.echo",
     });
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       permissionPolicy: { allow: () => false },
       resolveCallerContext: () => callerContext,
       senderPolicy: { allow: () => true },
@@ -167,7 +192,12 @@ describe("IpcGateway", () => {
   it("exposes caller context while a handler runs", async () => {
     const handle = vi.fn();
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       resolveCallerContext: () => callerContext,
       senderPolicy: { allow: () => true },
     });
@@ -191,7 +221,12 @@ describe("IpcGateway", () => {
     const handle = vi.fn();
     const observability = { record: vi.fn() };
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       observability,
       resolveCallerContext: () => callerContext,
       senderPolicy: { allow: () => true },
@@ -237,7 +272,12 @@ describe("IpcGateway", () => {
   it("returns only the Main owner's selected operation message", async () => {
     const handle = vi.fn();
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       resolveCallerContext: () => callerContext,
       senderPolicy: { allow: () => true },
     });
@@ -266,7 +306,12 @@ describe("IpcGateway", () => {
       error: vi.fn(),
     };
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       logger,
       resolveCallerContext: () => callerContext,
       senderPolicy: { allow: () => true },
@@ -301,7 +346,12 @@ describe("IpcGateway", () => {
   it("preserves token-free Session recovery metadata in admission failures", async () => {
     const handle = vi.fn();
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       resolveCallerContext: () => callerContext,
       senderPolicy: { allow: () => true },
     });
@@ -564,7 +614,12 @@ describe("NativePeerBrokerService", () => {
       registry,
     });
     const gateway = new IpcGateway({
-      ipcMain: { handle, removeHandler: vi.fn() },
+      ipcMain: {
+        handle,
+        removeHandler: vi.fn(),
+        on: vi.fn(),
+        removeAllListeners: vi.fn(),
+      },
       permissionPolicy,
       resolveCallerContext: (event) => registry.resolveCallerContext(event),
       senderPolicy: { allow: () => true },

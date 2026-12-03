@@ -309,7 +309,6 @@ export const ConversationView = memo(function ConversationView({
   state,
   surfaceActive = true,
   trailingPanel,
-  homeAccessory,
   variant = "route",
   workspaceId,
   skills = [],
@@ -359,8 +358,6 @@ export const ConversationView = memo(function ConversationView({
   surfaceActive?: boolean | undefined;
   skills?: CommaSkill[];
   trailingPanel?: ReactNode;
-  /** Home's own controls at the top right of its chat, beside the browser trigger (the desktop's call). */
-  homeAccessory?: ReactNode;
   variant?: "home" | "route" | "rail";
   workspaceId?: string | undefined;
 }) {
@@ -2807,6 +2804,10 @@ export const ConversationView = memo(function ConversationView({
                                           isTask ? undefined : responseFeedback
                                         }
                                         messages={state.messages}
+                                        originConversationId={
+                                          state.originConversationId
+                                        }
+                                        originMessages={state.originMessages}
                                         hasEarlier={state.history?.hasOlder === true}
                                         loadingEarlier={
                                           state.history?.loadingOlder === true
@@ -2908,6 +2909,7 @@ export const ConversationView = memo(function ConversationView({
               onRetryAttachment={actions.retryAttachment}
               onSend={handleSend}
               showVoiceButton={!isArchived}
+              keepAttachSlot={variant === "home"}
               {...(showHomeStarterControls
                 ? {
                     placeholder: messages.home_prompt_placeholder(),
@@ -3087,9 +3089,8 @@ export const ConversationView = memo(function ConversationView({
           <HomeLayout>
             {leadingPanel}
             <div className="comma-home-chat">
-              {browserTrigger || homeAccessory ? (
+              {browserTrigger ? (
                 <div className="flex h-11 shrink-0 items-center justify-end gap-sm px-xl">
-                  {homeAccessory}
                   {browserTrigger}
                 </div>
               ) : null}

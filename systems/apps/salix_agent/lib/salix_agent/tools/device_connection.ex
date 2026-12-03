@@ -34,7 +34,10 @@ defmodule SalixAgent.Tools.DeviceConnection do
       "additionalProperties" => false,
       "properties" => %{
         "device_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 256},
-        "runtime" => %{"type" => "string", "enum" => ["claude", "codex"]}
+        "runtime" => %{
+          "type" => "string",
+          "enum" => ~w(claude codex agy grok devin hermes kiro dsh pi cursor copilot)
+        }
       },
       "required" => ["device_id", "runtime"]
     }

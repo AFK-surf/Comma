@@ -26,6 +26,7 @@ import { RailResizeHandle, useRailWidth } from "../railResize";
 import { commaInboxConversationRailWidth } from "../shellGeometry";
 import {
   InboxRequestRowView,
+  InboxRequestLoadMore,
   InboxSentRowView,
   useInboxInvitationRows,
   useInboxJoinedRows,
@@ -353,6 +354,7 @@ export function InboxView({
           unreadMarks={unreadMarks}
           label={messages.inbox_list()}
         >
+          <InboxRequestLoadMore />
           {/* Source pages can contain only hidden notifications. Fetch them in
               the background. The error toast owns the retry action. */}
           {onLoadMore ? (
@@ -380,6 +382,7 @@ export function InboxView({
           edgeMask={{ endSize: 24, startSize: 16 }}
           viewportProps={{ "aria-label": messages.inbox_list() }}
         >
+          <InboxRequestLoadMore />
           {!result ? (
             <PageLoading label={messages.inbox_loading()} indicator="spinner" />
           ) : null}

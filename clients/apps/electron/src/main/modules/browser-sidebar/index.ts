@@ -499,6 +499,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
   readonly #composerUrl: string | undefined;
   readonly #getCallerWindowId: () => string;
   readonly #operationTailByOwnerWindowId = new Map<string, Promise<void>>();
+  readonly #clientOperationTailByTabId = new Map<string, Promise<void>>();
   readonly #releaseOwnerLifecycleByWindowId = new Map<string, () => void>();
   readonly #onStateChanged:
     | ((ownerWindowId: string, state: BrowserSidebarState) => Promise<void> | void)
@@ -1128,8 +1129,8 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     tabId: string;
   }) {
     assertClientCdpMethod(input.method);
-    const target = this.#requireClientTarget(input.tabId);
-    return this.#enqueueOwnerOperation(target.ownerWindowId, async () => {
+    this.#requireClientTarget(input.tabId);
+    return this.#enqueueClientOperation(input.tabId, async () => {
       const active = this.#requireClientTarget(input.tabId);
       return this.#withClientDebugger(active, (debuggerApi) =>
         debuggerApi.sendCommand(input.method, input.params)
@@ -1145,8 +1146,8 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     op: Op,
     input: BrowserAgentInput[Op]
   ) {
-    const target = this.#requireClientTarget(input.tabId);
-    return this.#enqueueOwnerOperation(target.ownerWindowId, async () => {
+    this.#requireClientTarget(input.tabId);
+    return this.#enqueueClientOperation(input.tabId, async () => {
       const active = this.#requireClientTarget(input.tabId);
       let session: BrowserAgentSession | undefined;
       try {
@@ -1213,8 +1214,8 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
   }
 
   async captureClientScreenshot(input: { tabId: string }) {
-    const target = this.#requireClientTarget(input.tabId);
-    return this.#enqueueOwnerOperation(target.ownerWindowId, async () => {
+    this.#requireClientTarget(input.tabId);
+    return this.#enqueueClientOperation(input.tabId, async () => {
       const active = this.#requireClientTarget(input.tabId);
       // capturePage() has no painted frame for a hidden WebContentsView on
       // macOS. CDP remains bound to this exact tab's WebContents, and captures
@@ -1604,11 +1605,14 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         )
       )
     );
-    await Promise.all(
-      Array.from(this.#operationTailByOwnerWindowId.values(), (operation) =>
+    await Promise.all([
+      ...Array.from(this.#operationTailByOwnerWindowId.values(), (operation) =>
         operation.catch(() => undefined)
-      )
-    );
+      ),
+      ...Array.from(this.#clientOperationTailByTabId.values(), (operation) =>
+        operation.catch(() => undefined)
+      ),
+    ]);
   }
 
   #closeActive(active: ActiveBrowserSidebar) {
@@ -1627,6 +1631,8 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
 
   async #performClose(active: ActiveBrowserSidebar) {
     active.closing = true;
+    active.agentSession?.stop();
+    active.agentSession = undefined;
     this.#invalidateNavigation(active);
     await this.#cancelInspection(active);
     this.#disposeInspectionComposerSurface(active);
@@ -2538,21 +2544,39 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     ownerWindowId: string,
     operation: () => Promise<T>
   ): Promise<T> {
-    const previous =
-      this.#operationTailByOwnerWindowId.get(ownerWindowId) ?? Promise.resolve();
-    const result = previous.catch(() => undefined).then(operation);
-    const tail = result.then(
-      () => undefined,
-      () => undefined
+    return enqueueKeyedOperation(
+      this.#operationTailByOwnerWindowId,
+      ownerWindowId,
+      operation
     );
-    this.#operationTailByOwnerWindowId.set(ownerWindowId, tail);
-    void tail.finally(() => {
-      if (this.#operationTailByOwnerWindowId.get(ownerWindowId) === tail) {
-        this.#operationTailByOwnerWindowId.delete(ownerWindowId);
-      }
-    });
-    return result;
   }
+
+  // Client agent, CDP and screenshot calls serialize per tab so their debugger
+  // attachments never collide, without blocking window UI updates (resizing,
+  // tab switching, overlay capture) on a long-running agent command.
+  #enqueueClientOperation<T>(tabId: string, operation: () => Promise<T>): Promise<T> {
+    return enqueueKeyedOperation(this.#clientOperationTailByTabId, tabId, operation);
+  }
+}
+
+function enqueueKeyedOperation<T>(
+  tails: Map<string, Promise<void>>,
+  key: string,
+  operation: () => Promise<T>
+): Promise<T> {
+  const previous = tails.get(key) ?? Promise.resolve();
+  const result = previous.catch(() => undefined).then(operation);
+  const tail = result.then(
+    () => undefined,
+    () => undefined
+  );
+  tails.set(key, tail);
+  void tail.finally(() => {
+    if (tails.get(key) === tail) {
+      tails.delete(key);
+    }
+  });
+  return result;
 }
 
 async function withWallTimeout<T>(

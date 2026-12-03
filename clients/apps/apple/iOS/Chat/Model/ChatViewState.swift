@@ -71,6 +71,13 @@ enum ChatEntry: Sendable {
     }
 }
 
+/// Compact excerpt of an off-window reply target supplied by the server.
+struct ChatReplyPreview: Sendable, Equatable {
+    let messageID: String
+    let text: String
+    let attachmentName: String?
+}
+
 /// A canonical message.
 struct ChatItem: Sendable, Equatable {
     let id: String
@@ -107,9 +114,12 @@ struct ChatItem: Sendable, Equatable {
     var platformSource: String? = nil
     /// The Participant row that authored this message (distinguishes worker sessions on multi-session Tasks).
     var participantID: String? = nil
+    /// Compact excerpt of an off-window reply target supplied by the server.
+    var replyPreview: ChatReplyPreview? = nil
 
     static func == (left: ChatItem, right: ChatItem) -> Bool {
-        left.id == right.id && left.participantID == right.participantID && left.text == right.text && left.parts == right.parts && left.attachments == right.attachments &&
+        left.id == right.id && left.participantID == right.participantID && left.replyPreview == right.replyPreview &&
+            left.text == right.text && left.parts == right.parts && left.attachments == right.attachments &&
             left.platformSource == right.platformSource &&
             left.attachedTexts == right.attachedTexts &&
             left.refs == right.refs && left.seq == right.seq && left.markdown?.value as AnyObject? === right.markdown?.value as AnyObject?
@@ -568,6 +578,11 @@ final class ChatViewReader: @unchecked Sendable {
             (markdown?.count ?? 0) == 0 && parts.allSatisfy({ if case .markdown(let words) = $0 { words.isEmpty } else { false } }) {
             return nil
         }
+        let replyPreview = json.object("replyPreview").flatMap { preview -> ChatReplyPreview? in
+            guard let targetID = preview.string("messageId") else { return nil }
+            return ChatReplyPreview(messageID: targetID, text: preview.text("text") ?? "",
+                                    attachmentName: preview.string("attachmentName"))
+        }
         return ChatItem(id: id, seq: json.int("seq") ?? 0, isUser: user, actorType: json.string("actorType") ?? (user ? "user" : "agent"),
                         actorID: json.string("actorId"), actorRole: json.string("actorRole"), createdBy: json.string("createdBy"),
                         clientRequestID: json.string("clientRequestId"), replyToMessageID: json.string("replyToMessageId"),
@@ -575,7 +590,7 @@ final class ChatViewReader: @unchecked Sendable {
                         text: text, command: display?.string("command"), quotes: display?.strings("quotes") ?? [], attachedTexts: attachedTexts, files: files,
                         parts: parts, attachments: attachments, refs: refs, brief: json.bool("brief"),
                         markdown: markdown.map { CoreJSON(value: $0) }, platformSource: json.string("platformSource"),
-                        participantID: json.string("participantId"))
+                        participantID: json.string("participantId"), replyPreview: replyPreview)
     }
 
     private func files(_ display: NSDictionary?) -> [ChatFile] {

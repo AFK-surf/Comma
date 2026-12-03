@@ -21,7 +21,8 @@ defmodule BridgeForTeams.Observability do
     MacMiniProvisioner,
     ObservabilityEvent,
     OperationRun,
-    Project
+    Project,
+    ProjectMembership
   }
 
   @default_limit 50
@@ -119,6 +120,7 @@ defmodule BridgeForTeams.Observability do
   def page_events(org_id, opts \\ []) do
     ObservabilityEvent
     |> where([e], e.org_id == ^org_id)
+    |> scope_project_kinds(org_id, opts[:kinds])
     |> maybe_filter(:domain, opts[:domain])
     |> maybe_filter_not(:domain, opts[:exclude_domain])
     |> maybe_filter(:severity, opts[:severity])
@@ -212,6 +214,7 @@ defmodule BridgeForTeams.Observability do
   def page_operation_runs(org_id, opts \\ []) do
     OperationRun
     |> where([r], r.org_id == ^org_id)
+    |> scope_project_kinds(org_id, opts[:kinds])
     |> maybe_filter(:id, opts[:run_record_id])
     |> maybe_filter(:run_type, opts[:run_type])
     |> maybe_filter(:status, opts[:status])
@@ -405,6 +408,7 @@ defmodule BridgeForTeams.Observability do
   def page_check_results(org_id, opts \\ []) do
     CheckResult
     |> where([c], c.org_id == ^org_id)
+    |> scope_project_kinds(org_id, opts[:kinds])
     |> maybe_filter(:id, opts[:check_result_id])
     |> maybe_filter(:check_family, opts[:check_family])
     |> maybe_filter(:surface, opts[:surface])
@@ -517,14 +521,19 @@ defmodule BridgeForTeams.Observability do
     |> Map.fetch!(:entries)
   end
 
-  @doc "Cursor-page audit logs inside one org."
+  @doc """
+  Cursor-page audit logs inside one org. `opts[:kinds]` and
+  `opts[:granted_to]` narrow it for a reader (`SwarmGovernance.audit_scope/3`).
+  """
   @spec page_audit_logs(Ecto.UUID.t(), keyword()) :: %{
           entries: [AuditLog.t()],
           next_cursor: String.t() | nil
         }
   def page_audit_logs(org_id, opts \\ []) do
-    AuditLog
+    from(a in AuditLog, as: :audit)
     |> where([a], a.org_id == ^org_id)
+    |> scope_audit_project_kinds(org_id, opts[:kinds])
+    |> scope_audit_project_grants(org_id, opts[:granted_to])
     |> maybe_filter(:id, opts[:audit_log_id])
     |> maybe_filter(:actor_user_id, opts[:actor_user_id])
     |> maybe_filter(:action, opts[:action])
@@ -969,6 +978,8 @@ defmodule BridgeForTeams.Observability do
   UI list pages may be filtered or cursor-paginated; this query path is kept
   separate so the org health badge cannot turn green because a critical fact was
   pushed past the first page or excluded by the current tab filters.
+  `opts[:kinds]` leaves out the facts of Projects of any other kind, as the
+  page reads do.
   """
   @spec org_health_summary_for_org(Ecto.UUID.t(), non_neg_integer(), list(), keyword()) :: %{
           health: String.t(),
@@ -978,7 +989,8 @@ defmodule BridgeForTeams.Observability do
       when is_binary(org_id) and is_integer(project_count) and is_list(runners) do
     now = Keyword.get(opts, :now, SystemsClock.utc_now())
     policy = Keyword.get(opts, :freshness_policy, freshness_policy())
-    reason_codes = org_health_reason_codes_for_org(org_id, project_count, runners, now, policy)
+    scope = {org_id, Keyword.get(opts, :kinds)}
+    reason_codes = org_health_reason_codes_for_org(scope, project_count, runners, now, policy)
 
     %{
       health: org_health_from_reasons(reason_codes, nil),
@@ -1216,6 +1228,60 @@ defmodule BridgeForTeams.Observability do
     else
       {:error, :audit_scope_mismatch}
     end
+  end
+
+  # `opts[:kinds]` (`Memberships.visible_kinds/1`) hides the rows of the
+  # org's Projects of any other kind; absent, nothing is hidden.
+  defp scope_project_kinds(query, _org_id, nil), do: query
+
+  defp scope_project_kinds(query, org_id, kinds) when is_list(kinds) do
+    hidden = hidden_project_ids(org_id, kinds)
+    where(query, [row], is_nil(row.project_id) or row.project_id not in subquery(hidden))
+  end
+
+  # An audit row names its Project as the resource or in `metadata.project_id`.
+  defp scope_audit_project_kinds(query, _org_id, nil), do: query
+
+  defp scope_audit_project_kinds(query, org_id, kinds) when is_list(kinds) do
+    where(
+      query,
+      [a],
+      not exists(
+        from(p in Project,
+          where:
+            p.org_id == ^org_id and p.kind not in ^kinds and
+              (fragment("?::text", p.id) == parent_as(:audit).resource_id or
+                 fragment("?::text", p.id) ==
+                   fragment("?->>'project_id'", parent_as(:audit).metadata))
+        )
+      )
+    )
+  end
+
+  # `opts[:granted_to]` (`SwarmGovernance.audit_scope/3`) also hides the rows
+  # of every Project of the org that user holds no explicit grant on.
+  defp scope_audit_project_grants(query, _org_id, nil), do: query
+
+  defp scope_audit_project_grants(query, org_id, user_id) do
+    where(
+      query,
+      [a],
+      not exists(
+        from(p in Project,
+          left_join: m in ProjectMembership,
+          on: m.project_id == p.id and m.user_id == ^user_id,
+          where:
+            p.org_id == ^org_id and is_nil(m.project_id) and
+              (fragment("?::text", p.id) == parent_as(:audit).resource_id or
+                 fragment("?::text", p.id) ==
+                   fragment("?->>'project_id'", parent_as(:audit).metadata))
+        )
+      )
+    )
+  end
+
+  defp hidden_project_ids(org_id, kinds) do
+    from(p in Project, where: p.org_id == ^org_id and p.kind not in ^kinds, select: p.id)
   end
 
   defp maybe_filter(query, _field, value) when value in [nil, ""], do: query
@@ -1475,24 +1541,31 @@ defmodule BridgeForTeams.Observability do
     recent_rows?(CheckResult, org_id, :ran_at, since, :status, statuses)
   end
 
-  defp recent_check_without?(org_id, statuses, since) do
+  defp recent_check_without?(scope, statuses, since) do
     CheckResult
-    |> where([row], row.org_id == ^org_id)
+    |> scoped(scope)
     |> maybe_since(:ran_at, since)
     |> maybe_filter_not_in(:status, statuses)
     |> Repo.exists?()
   end
 
-  defp recent_rows?(schema, org_id, since_field, since) do
+  # `scope` is `{org_id, kinds}`: `kinds` as `opts[:kinds]` of the page reads.
+  defp scoped(schema, {org_id, kinds}) do
     schema
     |> where([row], row.org_id == ^org_id)
+    |> scope_project_kinds(org_id, kinds)
+  end
+
+  defp recent_rows?(schema, scope, since_field, since) do
+    schema
+    |> scoped(scope)
     |> maybe_since(since_field, since)
     |> Repo.exists?()
   end
 
-  defp recent_rows?(schema, org_id, since_field, since, field, values) do
+  defp recent_rows?(schema, scope, since_field, since, field, values) do
     schema
-    |> where([row], row.org_id == ^org_id)
+    |> scoped(scope)
     |> maybe_since(since_field, since)
     |> maybe_filter_in(field, values)
     |> Repo.exists?()

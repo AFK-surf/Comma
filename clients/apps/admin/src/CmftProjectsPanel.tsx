@@ -27,6 +27,7 @@ import type {
   CmftSubscriptionAccount,
   CmftSubscriptionPool,
 } from "./adminApi";
+import { confirmationOpen } from "./adminModel";
 import { useAdminCommand, useAdminState } from "./adminRuntime";
 import {
   AdminDrawer,
@@ -103,7 +104,7 @@ export function CmftProjectsPanel({ model }: { model: CmftModel }) {
   const { orgFilter, pools, projectDetail, projects, search } = useAdminState(
     model.state
   );
-  const confirmationState = useAdminState(model.confirmation.state);
+  const isConfirmationOpen = useAdminState(model.confirmation.state, confirmationOpen);
   const [drawerModal, setDrawerModal] = useState<DrawerModalState>(undefined);
 
   const allProjects = projects.status === "ready" ? projects.projects : noProjects;
@@ -185,7 +186,7 @@ export function CmftProjectsPanel({ model }: { model: CmftModel }) {
       {projectDetail ? (
         <AdminDrawer
           eyebrow={openProject?.org_name ?? messages.admin_cmft_drawer_eyebrow()}
-          isDismissable={!drawerModal && !(confirmationState?.open ?? false)}
+          isDismissable={!drawerModal && !isConfirmationOpen}
           onClose={handleCloseDrawer}
           title={openProject?.project_name ?? projectDetail.projectId}
         >

@@ -40,6 +40,10 @@ export type ConversationThreadProps = {
   freezeContentInlineSizeOnWindowResize?: boolean;
   groupId: string;
   messages: ChatMessage[];
+  /** Originating user message(s) from the parent chat (e.g. Home) when Router opened this Task. */
+  originMessages?: readonly ChatMessage[] | undefined;
+  /** Parent conversation id of `originMessages`, used to resolve their attachments. */
+  originConversationId?: string | undefined;
   /** The conversation has messages before the first of `messages`, which `onLoadEarlier` reads. */
   hasEarlier?: boolean | undefined;
   /** `onLoadEarlier` is reading them. */

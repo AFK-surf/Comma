@@ -26,6 +26,7 @@ const RUNTIME_VENDORS: Record<string, string> = {
   claude: "anthropic",
   codex: "openai",
   gemini: "google",
+  agy: "google",
 };
 
 export function workerSessionVendor(

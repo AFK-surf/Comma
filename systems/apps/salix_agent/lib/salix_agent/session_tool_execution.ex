@@ -4,6 +4,12 @@ defmodule SalixAgent.SessionToolExecution do
   # Modeled in tla/salix/InternalToolCompletionOwner.tla. This value is part
   # of the durable running-call protocol, not only process-local poll state.
   @direct_poll_owner "direct_poll"
+  # The provider context keys that say where a send goes (connect, chat or
+  # channel), as every IM channel's default destination reads them, and its
+  # thread under whichever name the provider seals it; the sender and the
+  # message are not part of it (`reply_origin/1`).
+  @destination_keys ~w(connect_id chat_id channel_id)
+  @thread_keys ~w(message_thread_id root_message_id message_root_id thread_ts)
   @reader_tool "tool_call.get_result"
   @capability_tools ~w(permission.request location.request oauth.request_authorization runtime.auth)
   @tool_result_projection_key "_tool_result_projection"
@@ -24,8 +30,26 @@ defmodule SalixAgent.SessionToolExecution do
 
   require InternalSession
 
-  def execute(agent_id, session_id, runtime_kind, source_message_ids, tool_name, attrs) do
-    with {:ok, context} <- session_context(agent_id, session_id, runtime_kind),
+  @doc """
+  Runs one tool in the Session. `requester` names whose person the tool acts
+  for (`ctx.trusted_origin`: credentials, sign-ins, personal services):
+  `:sources` (the default) takes the last of the effective
+  `source_message_ids`; `{:requester, ids}` takes the last of `ids` only, and
+  no person when `ids` is empty, while `source_message_ids` keep their other
+  uses (reply placement, trusted origins, grants). `resident` is the Session
+  owner's current state; without it the Session is read from the store.
+  """
+  def execute(
+        agent_id,
+        session_id,
+        runtime_kind,
+        source_message_ids,
+        tool_name,
+        attrs,
+        requester \\ :sources,
+        resident \\ nil
+      ) do
+    with {:ok, context} <- session_context(agent_id, session_id, runtime_kind, resident),
          {:ok, config} <-
            AgentActor.runtime_session_config(agent_id, %{
              platform: context_value(context, :platform),
@@ -44,7 +68,12 @@ defmodule SalixAgent.SessionToolExecution do
             current
         end
 
-      trusted_origin = trusted_origin(context, source_message_ids)
+      trusted_origin =
+        case requester do
+          {:requester, ids} -> trusted_origin(context, normalize_source_ids(ids))
+          :sources -> trusted_origin(context, source_message_ids)
+        end
+
       tool_call = %{id: "http-tool:" <> random_id(), name: tool_name, args: attrs || %{}}
 
       ctx =
@@ -57,6 +86,7 @@ defmodule SalixAgent.SessionToolExecution do
           config,
           context
         )
+        |> put_requester_sources(requester, trusted_origin)
 
       with {:ok, admission} <- admit_direct_capability(tool_call, ctx, runtime_kind) do
         {[result], pending_async} =
@@ -740,7 +770,13 @@ defmodule SalixAgent.SessionToolExecution do
     SalixAgent.ToolTelemetry.emit_tool_call(result, attrs)
   end
 
-  defp session_context(agent_id, session_id, :internal),
+  # The Session owner hands in its resident state, so a tool call does not
+  # read the whole Session back (a full read hydrates every archived span
+  # after the last compaction).
+  defp session_context(_agent_id, _session_id, :internal, resident) when not is_nil(resident),
+    do: {:ok, resident}
+
+  defp session_context(agent_id, session_id, :internal, nil),
     do: InternalSessionStore.read(agent_id, session_id)
 
   defp tool_context(
@@ -758,6 +794,7 @@ defmodule SalixAgent.SessionToolExecution do
       source_message_id: List.last(source_message_ids),
       source_message_ids: source_message_ids,
       trusted_origins: trusted_origins(context, source_message_ids),
+      context_only_source_message_ids: context_only_source_ids(context, source_message_ids),
       triage_scopes:
         SalixAgent.OrganizationScopes.of(
           context,
@@ -782,22 +819,29 @@ defmodule SalixAgent.SessionToolExecution do
 
   defp stamp_direct_poll_ownership(result, pending, :internal) do
     result =
-      update_result_events(result, fn
-        %{"type" => "async_tool_call_started"} = event ->
-          Map.put(event, "completion_owner", @direct_poll_owner)
+      update_result_events(result, fn events ->
+        events
+        |> Enum.reject(&auto_wait_set?/1)
+        |> Enum.map(fn
+          %{"type" => "async_tool_call_started"} = event ->
+            Map.put(event, "completion_owner", @direct_poll_owner)
 
-        event ->
-          event
+          event ->
+            event
+        end)
       end)
 
     pending = Enum.map(pending, &Map.put(&1, :completion_owner, @direct_poll_owner))
     {result, pending}
   end
 
+  defp auto_wait_set?(%{"type" => "wait_set", "wait" => %{"source" => "auto_wait"}}), do: true
+  defp auto_wait_set?(_event), do: false
+
   defp update_result_events(result, fun) do
     cond do
-      is_list(result[:events]) -> Map.update!(result, :events, &Enum.map(&1, fun))
-      is_list(result["events"]) -> Map.update!(result, "events", &Enum.map(&1, fun))
+      is_list(result[:events]) -> Map.update!(result, :events, fun)
+      is_list(result["events"]) -> Map.update!(result, "events", fun)
       true -> result
     end
   end
@@ -838,10 +882,78 @@ defmodule SalixAgent.SessionToolExecution do
     |> Enum.uniq()
   end
 
+  # Staged `no_wake` context names no requester (`SalixAgent.Tools.GroupSearch`).
+  # Only a resident session can tell; any other context names none.
+  defp context_only_source_ids(context, [_ | _] = source_message_ids)
+       when InternalSession.is_session(context),
+       do: InternalSession.query(context, :context_only_source_ids, source_message_ids)
+
+  defp context_only_source_ids(_context, _source_message_ids), do: []
+
   defp maybe_put_trusted_origin(context, origin) when is_map(origin),
     do: Map.put(context, :trusted_origin, origin)
 
   defp maybe_put_trusted_origin(context, _origin), do: context
+
+  # A model-named source may become the acting person only when it is one of
+  # these (`SalixAgent.ToolCallProvenance`).
+  defp put_requester_sources(ctx, {:requester, ids}, origin),
+    do: bind_requester(ctx, ids, origin)
+
+  defp put_requester_sources(ctx, :sources, _origin), do: ctx
+
+  defp destination(context) when is_map(context) do
+    thread = Enum.find_value(@thread_keys, &present_value(context[&1]))
+    {Map.take(context, @destination_keys), thread}
+  end
+
+  defp destination(_context), do: nil
+
+  defp present_value(value) when value in [nil, ""], do: nil
+  defp present_value(value), do: value
+
+  # Where a send without a destination goes for such a call: the origin of
+  # its reply sources when they all name one destination (provider, connect,
+  # chat or channel, thread; never the sender), else none, and the caller
+  # names one. Never the bound person's origin.
+  defp reply_origin(origins) do
+    origins = origins |> List.wrap() |> Enum.filter(&is_map/1)
+
+    destinations =
+      origins
+      |> Enum.map(fn origin ->
+        context = origin["provider_context"] || %{}
+        {origin["provider"], destination(context)}
+      end)
+      |> Enum.uniq()
+
+    case destinations do
+      [_one] -> List.last(origins)
+      _none_or_many -> nil
+    end
+  end
+
+  # The person a call acts for, bound apart from the sources that place its
+  # replies: `origin` is the trusted origin of the last of `ids` (or nil), and
+  # `source_message_id` names that same input, so every check that pairs the
+  # two (Task execution grants, a person's turn) sees one input.
+  # `source_message_ids` keep the call's own sources for replies, and
+  # `reply_origin` their single destination.
+  @doc false
+  def bind_requester(ctx, ids, origin) do
+    ids = normalize_source_ids(ids)
+
+    ctx =
+      ctx
+      |> Map.put(:requester_source_message_ids, ids)
+      |> Map.put(:reply_origin, reply_origin(Map.get(ctx, :trusted_origins)))
+      |> Map.delete(:trusted_origin)
+      |> maybe_put_trusted_origin(origin)
+
+    if is_map(origin) and ids != [],
+      do: Map.put(ctx, :source_message_id, List.last(ids)),
+      else: ctx
+  end
 
   defp visible_reply_phase(:internal, context),
     do: InternalSession.visible_reply_phase(context)

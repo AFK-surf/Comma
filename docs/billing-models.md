@@ -60,6 +60,7 @@ Saves require authorization, confirmation, reason, and audit. Displayed revision
 Files and environment variables cannot configure this policy.
 
 A matching Comma Router main-model call does not require a positive model-credit balance and does not debit credits.
+A used-up organization spend cap does not stop it.
 The owner checks the actual Agent against the Workspace Router, tenant, and billing account.
 Workers, tools, auxiliary calls, compute, storage, account status, permissions, and interaction budgets keep their existing rules.
 Model selection and prices are unchanged. BYOK and subscription exemptions stay separate.
@@ -98,19 +99,17 @@ Cycle use compares the remaining credits of the subscription cycle grants with t
 
 The Workspace pays for the VM a [sandbox Task](compute-devices.md#coding-sandboxes) starts.
 Fee control authorizes `resource_kind = vm`, provider `l4es`, and SKU `sandbox-<size>` through `vm_authorization_mod` in `SalixWeb.CodingSandboxes.authorize/4`.
-Placement (`sandbox_place`) and wake (`sandbox_wake`) both require authorization for the sandbox's size.
-A refusal creates no Task at placement and reports the reason to the Router.
-Reasons include `insufficient_credits`, `account_inactive`, `sandbox_restricted`, and a temporary outage.
-At wake, a refusal leaves the sandbox stopped and posts one Task notice per reason and generation.
-A fee-control timeout counts as a temporary refusal. A later reply requests authorization again.
+Placement (`sandbox_place`) and wake (`sandbox_wake`) require authorization for the sandbox's size.
+A placement refusal makes no Task and tells the Router why (`insufficient_credits`, `account_inactive`, `sandbox_restricted`, outage).
+A wake refusal leaves the sandbox stopped with one Task notice per reason and generation. A timeout is temporary; a reply asks again.
 
-A Workspace with no billing account is neither authorized nor charged. The meter records time from `ready` to stop on the same SKU.
-The SKU starts without a catalog price (owner decision, 2026-10-27). Usage stays `pending_pricing` until a price exists.
+No billing account, no charge. Checks queue `ready`-to-stop time in fixed 15-minute segments, retried until metered.
+The first goes to the owner at `ready`, later ones to the owner at the check that began them. Fee control runs every 15 minutes.
+A refusal (`sandbox_keepalive`) releases all leases and stops the sandbox.
+The SKU has no catalog price yet (owner decision, 2026-10-27). Usage stays `pending_pricing` until a price exists.
 After 31 days, the sweep marks unpriced usage `expired_unpriced`.
-Set the first price's `effective_at` to the charging start.
-For `l4es`, a component's earliest price sets its charging start.
-An interval that ends by the charging start is `waived_pre_pricing`.
-If it crosses the charging start, billing charges only the time after that point.
+Set the first price's `effective_at` to the charging start; for `l4es`, a component's earliest price.
+An interval that ends by the charging start is `waived_pre_pricing`. One that crosses it is charged only after that point.
 Live retries and sweeps use the original pending usage facts.
 
 ## Runtime agent pages
@@ -198,9 +197,9 @@ Station and sandbox Tasks keep their runtime models. An explicit model keeps the
 For an internal Task without an explicit model, omit `model` and let the Group policy select it.
 In `explicit` mode, every internal Task creation path must supply an allowed model, reasoning effort and configured Profile pin.
 The common creation entry rejects missing or unsupported choices from Router tools, product APIs and scheduled callers.
-Station and sandbox Tasks keep their runtime model rules.
 An optional `profile_id` pins the normal tenant-owned Profile. It does not bypass model authorization or payment policy.
 The Conversation owner builds the Jev request from the exact delegated content and the Group policy.
+The Jev decision settles as `record` (0 credits), so an empty pool does not refuse it.
 Product-created Tasks need no active Router round. Their prepared delegator Participant supplies the Session identity and Group-owned billing context.
 `routes` mode classifies the Task against the entry descriptions and uses the selected entry's model.
 Request-local choice IDs support arbitrary user keys. Responses resolve against the same configuration snapshot.
@@ -210,7 +209,7 @@ Decision evidence retains the key, configuration revision and complete Model Cho
 `jev` mode asks for one configured candidate. Jev receives no model table or cost facts.
 A route table holds at most 32 entries in 8 KiB. It adds no per-child polling.
 Server-owned Task decisions accept at most 64 KiB of encoded input, including the complete Task command and question configuration.
-All internal selection failures use `{:task_model_selection_failed, message}`. Comma HTTP endpoints map these to client-facing statuses: `402` (`billing_unavailable` with allowlisted `reason`: `insufficient_credits`, `account_inactive`, `missing_account`, or `billing_unavailable`), `429` (`rate_limited`), `400` (`task_model_selection_failed` with `input_too_large` or `invalid_request`), and `503` (`task_model_selection_failed`) for provider/transient outages. An oversized request includes `input_too_large` before inference or Task commit. Shorten the content or routing descriptions, supply an authorized model explicitly, or disable routing.
+All internal selection failures use `{:task_model_selection_failed, message}`. Comma HTTP endpoints map them: `402` (`billing_unavailable` with allowlisted `reason`: `insufficient_credits`, `account_inactive`, `missing_account`, or `billing_unavailable`, plus any Team `exhaustion_scope`), `429` (`rate_limited`), `400` (`task_model_selection_failed` with `input_too_large` or `invalid_request`), and `503` (`task_model_selection_failed`) for provider/transient outages. An oversized request fails with `input_too_large` before inference or Task commit.
 The server does not truncate the command. A single-entry table makes no decision call and has no decision-input limit.
 The public `decide` tool keeps its 12 KiB limit.
 

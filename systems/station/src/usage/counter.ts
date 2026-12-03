@@ -8,6 +8,7 @@
 // Reads never overlap. The reading itself must not hold the main thread: files are read asynchronously in chunks cut
 // at whole lines, each chunk parsed and recorded on its own, with the event loop let through between chunks.
 // The prices (what a call costs) are the usage page's: src/read/usage.ts.
+import type { RuntimeKind } from "../agents/runtime.ts";
 import { Clock, Effect, Fiber, Queue } from "effect";
 import { liveClock } from "../ops/fibers.ts";
 import { createReadStream } from "node:fs";
@@ -31,7 +32,7 @@ export const SAFETY_MS = 10 * 60_000;
 /// How much of a transcript is read, parsed and recorded at a time before the event loop is let through.
 const CHUNK = 1 << 20;
 
-type Runtime = "claude" | "codex";
+type Runtime = RuntimeKind;
 
 /// What the counter reads of the station's config: where its data is, and each profile's home (absolute).
 export type UsageConfig = { dataDir: string; profiles: readonly { home: string }[] };
@@ -61,6 +62,38 @@ const n = (v: unknown): number => (typeof v === "number" && Number.isInteger(v) 
 /// calls_of: a transcript's lines read into calls; `state` carries the model and Codex id on.
 export function callsOf(runtime: Runtime, text: string, subagent: boolean, state: CallState): UsageCall[] {
   const out: UsageCall[] = [];
+  if (runtime !== "claude" && runtime !== "codex") {
+    for (let line of text.split("\n")) {
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (!line.includes('"type":"usage"') && !line.includes('"type": "usage"')) continue;
+      let r: unknown;
+      try {
+        r = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (str(get(r, "type")) !== "usage") continue;
+      const id = str(get(r, "run"));
+      const u = get(r, "usage");
+      const model = str(get(r, "model")) || runtime;
+      if (id === null || u === undefined) continue;
+      const stamp = str(get(r, "at"));
+      const at = (stamp === null ? null : parseIso(stamp)) ?? 0;
+      out.push({
+        id,
+        at,
+        model,
+        subagent,
+        fast: false,
+        input: n(get(u, "input")),
+        cacheRead: n(get(u, "cacheRead")),
+        cacheWrite: n(get(u, "cacheWrite")),
+        cacheWriteLong: 0,
+        output: n(get(u, "output")),
+      });
+    }
+    return out;
+  }
   const atIndex = new Map<string, number>();
   for (let line of text.split("\n")) {
     if (line.endsWith("\r")) line = line.slice(0, -1);

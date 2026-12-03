@@ -26,6 +26,8 @@ defmodule BridgeForTeams.TeamWorkspaceProjection do
   organization management write against `OrgMembership` (`Memberships`).
   """
 
+  require Logger
+
   import Ecto.Query
 
   alias BridgeForTeams.{Outbox, Repo}
@@ -216,6 +218,35 @@ defmodule BridgeForTeams.TeamWorkspaceProjection do
         {:error, :invalid_team_workspace_projection}
     end
   end
+
+  @doc """
+  Best-effort immediate settlement of pending org projection rows for `org_id`
+  after a committed org write, so an immediate workspace list read sees the new
+  org name, slug, icon hash, and model policy without waiting for the periodic
+  reconciler tick. A transient failure leaves the outbox row pending for
+  `BridgeForTeams.Salix.Reconciler`.
+  """
+  @spec settle_org(String.t()) :: :ok
+  def settle_org(org_id) when is_binary(org_id) and org_id != "" do
+    case BridgeForTeams.Salix.Reconciler.settle_aggregate(@aggregate, org_id) do
+      {:ok, _count} ->
+        :ok
+
+      other ->
+        Logger.warning("settle_org #{org_id} returned #{inspect(other)}")
+        :ok
+    end
+  rescue
+    error ->
+      Logger.warning("settle_org #{org_id} raised: #{Exception.message(error)}")
+      :ok
+  catch
+    kind, reason ->
+      Logger.warning("settle_org #{org_id} caught: #{inspect({kind, reason})}")
+      :ok
+  end
+
+  def settle_org(_org_id), do: :ok
 
   @doc "The org-level snapshot (no icon bytes)."
   @spec org_snapshot(Organization.t()) :: map()

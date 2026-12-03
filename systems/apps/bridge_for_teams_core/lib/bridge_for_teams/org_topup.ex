@@ -1,6 +1,8 @@
 defmodule BridgeForTeams.OrgTopup do
   @moduledoc "CFT prepaid credit purchases, saved cards, and auto top-up settings."
 
+  require Logger
+
   alias BillingCommerce.TeamWorkspacePool
   alias BillingCore.TeamWorkspacePools
   alias BillingStripe.Payments
@@ -121,38 +123,68 @@ defmodule BridgeForTeams.OrgTopup do
      }}
   end
 
+  @doc """
+  Saves the auto top-up settings. When the saved settings are enabled, checks
+  the pool once after commit: a pool already below its threshold is charged now,
+  not at the next debit. Returns the settings after that check and the job it
+  started (`triggered_topup`, or `nil`).
+  """
   def update_auto_topup(org, params, actor_user) do
     repo = repo()
 
-    with {:ok, _} <- TeamWorkspacePools.ensure_pool(org.id, org.billing_account_id, repo: repo) do
-      repo.transaction(fn ->
-        current = settings(org.id, " FOR UPDATE")
-        enabled = Map.get(params, "enabled", current.enabled)
-        threshold = Map.get(params, "threshold_credits", current.threshold_credits)
-        amount = Map.get(params, "amount_credits", current.amount_credits)
-        cap = Map.get(params, "monthly_cap_credits", current.monthly_cap_credits)
-
-        with :ok <- validate_settings(current, enabled, threshold, amount, cap),
-             clear_pause = params["enabled"] == true,
-             :ok <- store_settings(org.id, enabled, threshold, amount, cap, clear_pause),
-             updated = public_settings(settings(org.id)),
-             {:ok, _} <-
-               Observability.record_audit(%{
-                 org_id: org.id,
-                 actor_user_id: actor_user.id,
-                 actor_label: actor_user.id,
-                 action: "billing_auto_topup.updated",
-                 resource_type: "billing_auto_topup",
-                 resource_id: org.id,
-                 result: "ok",
-                 metadata: updated
-               }) do
-          updated
-        else
-          {:error, reason} -> repo.rollback(reason)
-        end
-      end)
+    with {:ok, _} <- TeamWorkspacePools.ensure_pool(org.id, org.billing_account_id, repo: repo),
+         {:ok, {updated, audit_id}} <- save_auto_topup(repo, org, params, actor_user) do
+      {:ok, after_save(org, updated, audit_id)}
     end
+  end
+
+  defp after_save(org, %{enabled: true}, audit_id) do
+    job = start_auto_topup(org.id, audit_id)
+    org.id |> settings() |> public_settings() |> Map.put(:triggered_topup, job)
+  end
+
+  defp after_save(_org, updated, _audit_id), do: Map.put(updated, :triggered_topup, nil)
+
+  defp start_auto_topup(org_id, audit_id) do
+    OrgAutoTopupWorker.run_after_settings(org_id, audit_id)
+  rescue
+    _ ->
+      Logger.warning("Organization auto top-up could not start after settings")
+      nil
+  catch
+    _, _ ->
+      Logger.warning("Organization auto top-up could not start after settings")
+      nil
+  end
+
+  defp save_auto_topup(repo, org, params, actor_user) do
+    repo.transaction(fn ->
+      current = settings(org.id, " FOR UPDATE")
+      enabled = Map.get(params, "enabled", current.enabled)
+      threshold = Map.get(params, "threshold_credits", current.threshold_credits)
+      amount = Map.get(params, "amount_credits", current.amount_credits)
+      cap = Map.get(params, "monthly_cap_credits", current.monthly_cap_credits)
+
+      with :ok <- validate_settings(current, enabled, threshold, amount, cap),
+           clear_pause = params["enabled"] == true,
+           :ok <- store_settings(org.id, enabled, threshold, amount, cap, clear_pause),
+           updated = public_settings(settings(org.id)),
+           {:ok, audit} <-
+             Observability.record_audit(%{
+               org_id: org.id,
+               actor_user_id: actor_user.id,
+               actor_label: actor_user.id,
+               action: "billing_auto_topup.updated",
+               resource_type: "billing_auto_topup",
+               resource_id: org.id,
+               result: "ok",
+               metadata: updated
+             }) do
+        {updated, to_string(audit.id)}
+      else
+        {:error, reason} -> repo.rollback(reason)
+      end
+    end)
   end
 
   defp validate_settings(current, enabled, threshold, amount, cap) do

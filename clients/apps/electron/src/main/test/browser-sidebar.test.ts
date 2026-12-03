@@ -901,6 +901,76 @@ describe("NativeBrowserSidebarService", () => {
     }
   });
 
+  it("resizes the sidebar view immediately while an agent command is in flight and still serializes CDP on the same tab", async () => {
+    const harness = await createHarness();
+    await harness.service.open({
+      sessionId: "host-a",
+      tabId: "tab-a",
+      bounds: { height: 720, width: 420, x: 860, y: 0 },
+      url: "https://linear.app/",
+    });
+    const view = harness.views[0]!;
+    const cdp = view.webContents.debugger;
+    let releaseAgentCdp!: (value: unknown) => void;
+    let agentCdpStarted!: () => void;
+    const agentStarted = new Promise<void>((resolve) => {
+      agentCdpStarted = resolve;
+    });
+    const pngImage = Buffer.from([137, 80, 78, 71]);
+    cdp.sendCommand.mockImplementation(async (method) => {
+      if (method === "Page.getFrameTree") {
+        agentCdpStarted();
+        return new Promise((resolve) => {
+          releaseAgentCdp = resolve;
+        });
+      }
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: {
+              next: 1,
+              text: '- heading "Linear"',
+              title: "Linear",
+              url: "https://linear.app/",
+            },
+          },
+        };
+      }
+      if (method === "Page.captureScreenshot") {
+        return { data: pngImage.toString("base64") };
+      }
+      return {};
+    });
+
+    const agentRequest = harness.service.runClientAgentCommand("snapshot", {
+      tabId: "tab-a",
+    });
+    await agentStarted;
+
+    // A second client command on the same tab queues behind the active debugger
+    // session instead of racing on debugger.attach.
+    const screenshotRequest = harness.service.captureClientScreenshot({
+      tabId: "tab-a",
+    });
+
+    // Meanwhile, resizing the browser sidebar must apply immediately rather
+    // than blocking behind the in-flight agent command.
+    const widened = { height: 720, width: 640, x: 640, y: 0 };
+    await harness.service.update({
+      bounds: widened,
+      sessionId: "host-a",
+    });
+    expect(view.getBounds()).toEqual(widened);
+
+    releaseAgentCdp({ frameTree: { frame: { id: "main", loaderId: "doc-1" } } });
+    await expect(agentRequest).resolves.toMatchObject({
+      snapshot: '- heading "Linear"',
+    });
+    await expect(screenshotRequest).resolves.toMatchObject({ pngImage });
+    expect(cdp.attach).toHaveBeenCalledTimes(2);
+    expect(cdp.detach).toHaveBeenCalledTimes(2);
+  });
+
   it("returns bounded inspected element context and can cancel selection", async () => {
     const harness = await createHarness();
     await harness.service.open({

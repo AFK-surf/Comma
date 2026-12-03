@@ -340,14 +340,15 @@ def activeHumanSourceIds (state : Term) : KernelM (List Term) := do
     return acc) []
   sorted (uniq (collected.filter (fun value => value.isBinary && value != b "")))
 
-/-- `current_source_runtime_queue_item?/3`. -/
+/-- `current_source_runtime_queue_item?/3`. The wake flag is not checked: a result whose
+wake `completion_wake` held for a running sibling still belongs to the activation, and
+the sibling's waking result must take it along. -/
 def currentSourceRuntimeItem (item : Term) (sourceIds : List Term) (wait : Term) : KernelM Bool := do
   let payload ← stringify ((← pickText item "payload").default empty)
   let origin ← access payload (b "trusted_origin")
   let carried ← if origin.isMap then do pure [← pickText origin "source_message_id"] else pure []
   let inherited := wrap (← access payload (b "trusted_origin_source_message_ids")) ++ carried
   if (← pickText item "kind") != b "runtime_message" then return false
-  if !(← queueWake item) then return false
   if inherited.any (fun value => sourceIds.any (· == value)) then return true
   currentWaitTimeout payload wait
 

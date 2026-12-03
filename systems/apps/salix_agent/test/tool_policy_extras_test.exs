@@ -486,6 +486,49 @@ defmodule SalixAgent.ToolPolicyExtrasTest do
     assert context["activation_source_message_ids"] == ["src-mention", "src-next"]
   end
 
+  test "a Task named for a later message keeps every source its activation holds" do
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, FakeIMProvider)
+
+    origin = fn source ->
+      %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "source_message_id" => source,
+        "agent_group_id" => "grp_1"
+      }
+    end
+
+    activation = %{
+      group_id: "grp_1",
+      source_message_id: "src-next",
+      source_message_ids: ["src-mention", "src-next"],
+      trusted_origin: origin.("src-next"),
+      trusted_origins: [origin.("src-mention"), origin.("src-next")]
+    }
+
+    create = %{
+      name: "im_api.internal.task.create",
+      args: %{"source_message_id" => "src-next"}
+    }
+
+    # The Task card that `task.create` publishes runs with the selected
+    # context (`SalixAgent.Tools.TaskCard`).
+    {:ok, selected} = SalixAgent.ToolCallProvenance.select(create, activation)
+
+    res =
+      run_tool(
+        "im_api.slack.post_message",
+        %{"connect_id" => "sl1", "channel" => "C1", "text" => "card", "thread_ts" => "123.45"},
+        selected
+      )
+
+    refute res.error
+    context = Jason.decode!(res.content)["args"]["tool_context"]
+
+    assert context["source_message_ids"] == ["src-next"]
+    assert context["activation_source_message_ids"] == ["src-mention", "src-next"]
+  end
+
   for {name, envelope} <- [
         {"call envelope does not discard sibling fields",
          %{

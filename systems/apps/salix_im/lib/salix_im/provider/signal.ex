@@ -212,7 +212,7 @@ defmodule SalixIM.Provider.Signal do
   # The trusted origin is the Signal message this Router round answers. Only
   # an origin of this connect supplies defaults.
   defp origin_context(connect) do
-    case SalixIM.Provider.current_tool_context()["trusted_origin"] do
+    case SalixIM.Provider.reply_origin() do
       %{"provider" => "signal", "provider_context" => %{} = context} ->
         if context["connect_id"] == connect["connect_id"], do: context, else: %{}
 

@@ -13,6 +13,7 @@
 // - `coding.pullRequest`, `coding.updatePullRequest`, `coding.mergePullRequest`: open, edit and merge the branch's pull
 //   request; what the core knows of it is the `codingPullRequest` topic (coding-pull-requests.ts).
 // - `coding.terminal`: the link to the sandbox's web terminal on L4ES, which the member opens signed in with Comma.
+// - `coding.keepalive`, `coding.releaseKeepalive`: the person's member sandbox keepalive, and releasing all its leases.
 //
 // Bounds: each call is one request, made when the person asks; reads of the same changes asked while one is on its way
 // (the Task's surfaces after a turn) share its answer.
@@ -35,6 +36,7 @@ import {
 import { CodingPullRequests } from "./coding-pull-requests.ts";
 import type {
   CodingChanges,
+  CodingKeepalive,
   CodingHistory,
   CodingRepo,
   CodingSession,
@@ -100,6 +102,26 @@ const repoSchema = lazySchema(() =>
     pushed_at: z.string().nullish(),
   })
 );
+
+const keepaliveFields = () => ({
+  active: z.boolean(),
+  until: z.string().nullable(),
+  task_count: z.number().int().min(0),
+  task_ids: z.array(z.string()),
+});
+
+const keepaliveSchema = lazySchema(() => z.object(keepaliveFields()));
+
+const releasedKeepaliveSchema = lazySchema(() =>
+  z.object({ ...keepaliveFields(), released: z.number().int().min(0) })
+);
+
+const toKeepalive = (k: z.infer<typeof keepaliveSchema>): CodingKeepalive => ({
+  active: k.active,
+  until: k.until,
+  taskCount: k.task_count,
+  taskIds: k.task_ids,
+});
 
 const pullRequestAnswer = lazySchema(() =>
   z.object({ pull_request: pullRequestSchema.nullable() })
@@ -610,6 +632,24 @@ export function registerCoding(ctx: Ctx): void {
     },
     "coding.screen": {
       run: (p) => askSandboxScreen(ctx, text(p, "workspaceId"), text(p, "taskId")),
+    },
+    "coding.keepalive": {
+      run: (p) =>
+        request(
+          "GET",
+          `${base(text(p, "workspaceId"))}/sandbox/keepalive`,
+          keepaliveSchema
+        ).pipe(Effect.map(toKeepalive)),
+    },
+    "coding.releaseKeepalive": {
+      doing: true,
+      run: (p) =>
+        request(
+          "POST",
+          `${base(text(p, "workspaceId"))}/sandbox/keepalive/release`,
+          releasedKeepaliveSchema,
+          {}
+        ).pipe(Effect.map((k) => ({ ...toKeepalive(k), released: k.released }))),
     },
   });
 }

@@ -344,13 +344,17 @@ defmodule CommaWeb.IMessagePhotonRuntime do
     texts =
       messages |> Enum.map(&(&1["text"] || "")) |> Enum.reject(&(String.trim(&1) == ""))
 
+    reply_source = Enum.find(messages, & &1["reply_to_message_id"])
+
     message =
       first["message"]
       |> Map.merge(%{
+        "message_id" =>
+          (reply_source && reply_source["message_id"]) || first["message"]["message_id"],
         "receipt_id" => "burst:" <> binary_part(digest, 0, 22),
         "text" => if(texts == [], do: nil, else: Enum.join(texts, "\n")),
         "attachments" => Enum.flat_map(messages, &List.wrap(&1["attachments"])),
-        "reply_to_message_id" => Enum.find_value(messages, & &1["reply_to_message_id"]),
+        "reply_to_message_id" => reply_source && reply_source["reply_to_message_id"],
         "source_message_ids" => ids
       })
 

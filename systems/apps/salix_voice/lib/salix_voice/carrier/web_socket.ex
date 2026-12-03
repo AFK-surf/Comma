@@ -6,9 +6,12 @@ defmodule SalixVoice.Carrier.WebSocket do
   frames are raw audio in the agreed format, at most 16 KB each; paced silence
   frames are audio too. The first client frame must be `session.start`
   `{audio_format, client, display_name?}`, where `client` names the client and
-  version (for example `comma-voice/1.0.0`). `error.code` is the integer close
-  code that follows the error. Unknown fields and message types are ignored in
-  both directions.
+  version (for example `comma-voice/1.0.0`), or `session.resume
+  {resume_token, audio_format, client}` to take over a live call after a lost
+  connection. `client.metrics {underruns, jitter_ms, buffer_ms, rtt_ms}` is
+  optional playback telemetry; a malformed one is ignored. `error.code` is the
+  integer close code that follows the error. Unknown fields and message types
+  are ignored in both directions.
 
   | Close code | Reason atoms |
   | --- | --- |
@@ -17,6 +20,7 @@ defmodule SalixVoice.Carrier.WebSocket do
   | 4401 | `:revoked` |
   | 4408 | `:start_timeout`, `:idle_timeout`, `:pong_timeout` |
   | 4409 | `:busy` |
+  | 4404 | `:resume_expired` |
   | 4410 | `:slow_reader` |
   | 4503 | `:draining`, `:model_error`, `:unavailable`, `:node_full`, `:disabled`, `:not_configured` |
   """
@@ -27,6 +31,12 @@ defmodule SalixVoice.Carrier.WebSocket do
   @max_frame_bytes 16 * 1024
   @max_text_bytes 16 * 1024
   @formats %{"pcmu_8k" => :pcmu_8k, "pcm16_24k" => :pcm16_24k}
+  @metrics [
+    {"underruns", :underruns},
+    {"jitter_ms", :jitter_ms},
+    {"buffer_ms", :buffer_ms},
+    {"rtt_ms", :rtt_ms}
+  ]
 
   @doc "The WebSocket subprotocol this codec speaks."
   def subprotocol, do: @subprotocol
@@ -89,8 +99,23 @@ defmodule SalixVoice.Carrier.WebSocket do
     end
   end
 
-  defp decode_message("session.start", _message, _state),
-    do: {:error, {:bad_frame, "session.start was already received"}}
+  defp decode_message("session.resume", message, %{phase: :await_start} = state) do
+    with {:ok, format} <- Map.fetch(@formats, message["audio_format"]),
+         client when is_binary(client) and client != "" and byte_size(client) <= 128 <-
+           message["client"],
+         token when is_binary(token) and token != "" and byte_size(token) <= 256 <-
+           message["resume_token"] do
+      {:ok, [{:resume, %{audio_format: format, client: client, resume_token: token}}],
+       %{state | phase: :started, audio_format: format}}
+    else
+      _ ->
+        {:error,
+         {:bad_frame, "session.resume needs resume_token, audio_format and a client name"}}
+    end
+  end
+
+  defp decode_message(type, _message, _state) when type in ["session.start", "session.resume"],
+    do: {:error, {:bad_frame, "#{type} after the session started"}}
 
   defp decode_message(_type, _message, %{phase: :await_start}),
     do: {:error, {:bad_frame, "the first frame must be session.start"}}
@@ -100,6 +125,17 @@ defmodule SalixVoice.Carrier.WebSocket do
 
   defp decode_message("session.end", _message, state),
     do: {:ok, [{:hangup, :caller_hangup}], state}
+
+  defp decode_message("client.metrics", message, state) do
+    metrics =
+      for {key, name} <- @metrics,
+          value = message[key],
+          is_number(value) and value >= 0,
+          into: %{},
+          do: {name, min(trunc(value), 3_600_000)}
+
+    if metrics == %{}, do: {:ok, [], state}, else: {:ok, [{:metrics, metrics}], state}
+  end
 
   defp decode_message(_type, _message, state), do: {:ok, [], state}
 
@@ -117,12 +153,44 @@ defmodule SalixVoice.Carrier.WebSocket do
   @impl SalixVoice.Carrier
   def encode({:started, info}, state) when is_map(info) do
     {[
+       json(
+         %{
+           "type" => "session.started",
+           "call_id" => info[:call_id],
+           "audio_format" => format_name(info[:audio_format]),
+           "max_duration_s" => info[:max_duration_s],
+           "resumed" => info[:resumed] == true
+         }
+         |> put_present("agent_name", info[:agent_name])
+         |> put_present("router_call", info[:router_call])
+         |> put_present("resume_token", info[:resume_token])
+       )
+     ], state}
+  end
+
+  def encode({:identity, agent_name, router_call?}, state) when is_binary(agent_name) do
+    {[
        json(%{
-         "type" => "session.started",
-         "call_id" => info[:call_id],
-         "audio_format" => format_name(info[:audio_format]),
-         "max_duration_s" => info[:max_duration_s]
+         "type" => "call.identity",
+         "agent_name" => agent_name,
+         "router_call" => router_call? == true
        })
+     ], state}
+  end
+
+  def encode({:call_state, call_state}, state)
+      when call_state in [:listening, :speaking, :thinking, :working],
+      do: {[json(%{"type" => "call.state", "state" => Atom.to_string(call_state)})], state}
+
+  def encode({:delegation, %{delegation_id: id, status: status} = update}, state)
+      when is_binary(id) and status in ["started", "progress", "done", "failed"] do
+    {[
+       json(
+         %{"type" => "delegation.updated", "delegation_id" => id, "status" => status}
+         |> put_text("summary", update[:summary])
+         |> put_text("task_id", update[:task_id])
+         |> put_text("task_title", update[:task_title])
+       )
      ], state}
   end
 
@@ -170,9 +238,10 @@ defmodule SalixVoice.Carrier.WebSocket do
   The WebSocket close code for an end or error reason. Unknown reasons map to
   1000 for a clean end.
   """
-  @spec close_code(atom()) :: 1000 | 4400 | 4401 | 4408 | 4409 | 4410 | 4503
+  @spec close_code(atom()) :: 1000 | 4400 | 4401 | 4404 | 4408 | 4409 | 4410 | 4503
   def close_code(reason) when reason in [:bad_frame, :too_fast], do: 4400
   def close_code(:revoked), do: 4401
+  def close_code(:resume_expired), do: 4404
   def close_code(reason) when reason in [:start_timeout, :idle_timeout, :pong_timeout], do: 4408
   def close_code(:busy), do: 4409
   def close_code(:slow_reader), do: 4410
@@ -209,4 +278,9 @@ defmodule SalixVoice.Carrier.WebSocket do
 
   defp put_present(map, _key, nil), do: map
   defp put_present(map, key, value), do: Map.put(map, key, value)
+
+  defp put_text(map, key, value) when is_binary(value) and value != "",
+    do: Map.put(map, key, value)
+
+  defp put_text(map, _key, _value), do: map
 end

@@ -101,6 +101,7 @@ internal class WorkspaceScope(
 
     companion object {
         fun describe(e: Exception): PageError =
+            if ((e as? CoreError)?.code == "cft_reply_in_flight") PageError.Text(R.string.cft_review_inflight) else
             (e as? CoreError)?.message?.takeIf { it.isNotBlank() }?.let(PageError::Message) ?: PageError.Text(R.string.ds_error_generic)
     }
 }

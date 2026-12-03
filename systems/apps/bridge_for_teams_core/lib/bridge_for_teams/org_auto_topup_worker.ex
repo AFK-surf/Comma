@@ -27,8 +27,28 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
     end)
   end
 
-  def run(org_id, ledger_id) do
-    with {:ok, job} <- claim(org_id, ledger_id),
+  def run(org_id, ledger_id), do: check(org_id, "teams:auto-topup:" <> ledger_id)
+
+  @doc """
+  Checks the pool once after an admin saves enabled settings, so a pool that is
+  already below its threshold is topped up without waiting for the next debit.
+  `trigger_id` names the saved settings change. The in-flight index and the live
+  balance check let concurrent saves start at most one charge. Returns the job
+  this check created, or `nil` when it created none.
+  """
+  def run_after_settings(org_id, trigger_id) do
+    key = "teams:auto-topup:settings:" <> trigger_id
+
+    case check(org_id, key) do
+      {:error, _} -> Logger.warning("Organization auto top-up could not complete")
+      _ -> :ok
+    end
+
+    job_by_key(org_id, key)
+  end
+
+  defp check(org_id, key) do
+    with {:ok, job} <- claim(org_id, key),
          {:ok, org} <- Orgs.get_org(org_id),
          :ok <- check_live_settings(org, job) do
       pay(org, job)
@@ -98,35 +118,48 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
     end
   end
 
+  @public_fields """
+  id, amount_credits, amount_cents, currency, status, failure_code,
+  triggered_balance_credits, inserted_at, updated_at
+  """
+
   def recent(org_id) do
     SQL.query!(
       repo(),
-      """
-      SELECT id, amount_credits, amount_cents, currency, status, failure_code,
-             triggered_balance_credits, inserted_at, updated_at
-      FROM org_auto_topup_jobs WHERE org_id = $1
-      ORDER BY inserted_at DESC, id DESC LIMIT 20
-      """,
+      "SELECT " <>
+        @public_fields <>
+        " FROM org_auto_topup_jobs WHERE org_id = $1 ORDER BY inserted_at DESC, id DESC LIMIT 20",
       [org_id]
     ).rows
-    |> Enum.map(fn [id, credits, cents, currency, status, code, balance, inserted_at, updated_at] ->
-      %{
-        id: id,
-        amount_credits: credits,
-        amount_cents: cents,
-        currency: currency,
-        status: status,
-        failure_code: code,
-        triggered_balance_credits: balance,
-        inserted_at: inserted_at,
-        updated_at: updated_at
-      }
-    end)
+    |> Enum.map(&public_job/1)
   end
 
-  defp claim(org_id, ledger_id) do
+  defp job_by_key(org_id, key) do
+    SQL.query!(
+      repo(),
+      "SELECT " <>
+        @public_fields <> " FROM org_auto_topup_jobs WHERE org_id = $1 AND idempotency_key = $2",
+      [org_id, key]
+    ).rows
+    |> Enum.map(&public_job/1)
+    |> List.first()
+  end
+
+  defp public_job([id, credits, cents, currency, status, code, balance, inserted_at, updated_at]),
+    do: %{
+      id: id,
+      amount_credits: credits,
+      amount_cents: cents,
+      currency: currency,
+      status: status,
+      failure_code: code,
+      triggered_balance_credits: balance,
+      inserted_at: inserted_at,
+      updated_at: updated_at
+    }
+
+  defp claim(org_id, key) do
     id = "oat_" <> SystemsRuntime.Proc.uuid()
-    key = "teams:auto-topup:" <> ledger_id
     now = SystemsClock.utc_now()
 
     case SQL.query!(

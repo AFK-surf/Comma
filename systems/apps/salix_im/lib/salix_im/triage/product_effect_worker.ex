@@ -152,7 +152,11 @@ defmodule SalixIM.Triage.ProductEffectWorker do
 
   defp failed_effect(claim, config, reason, retryable?, external_writes \\ 0) do
     kind = get_in(claim, [:payload, "communication", "kind"])
-    retry? = retryable? and claim.attempt < config.max_attempts
+    # Who may speak (`SalixIM.Ports.CmftVoice`) is unknown until the CMFT
+    # authority answers. Nothing was published, so the effect keeps retrying
+    # past the attempt limit while it waits.
+    retry? =
+      retryable? and (claim.attempt < config.max_attempts or reason == :cmft_voice_unavailable)
 
     %{
       adapter: adapter_name(config.adapter),

@@ -277,6 +277,80 @@ defmodule BridgeForTeams.PersonalBridgeTest do
     assert context.team_binding.comma_user_id == "cu_alice"
   end
 
+  test "Request their Comma lists a cxo Swarm only to an org owner and a privacy Swarm to nobody",
+       %{org: org, alice: alice, bob: bob} do
+    {:ok, _} = Memberships.put_org_member(org.id, alice.id, "owner")
+    {:ok, _} = Memberships.put_org_member(org.id, bob.id, "admin")
+
+    {:ok, standard} =
+      BridgeForTeams.Projects.create_project(org.id, %{name: "Ops", slug: "ops"})
+
+    {:ok, cxo} =
+      BridgeForTeams.Projects.create_project(org.id, %{name: "Board", slug: "board"}, kind: "cxo")
+
+    {:ok, privacy} =
+      BridgeForTeams.Projects.create_project(org.id, %{name: "Private", slug: "private"},
+        kind: "privacy"
+      )
+
+    {:ok, _} =
+      PersonalBridge.set_handoff_policy(org, %{"allow_personal_to_cft" => true},
+        actor_user_id: alice.id
+      )
+
+    {:ok, _} = link(org, alice, "cu_alice")
+    {:ok, _} = link(org, bob, "cu_bob")
+
+    swarm_ids = fn comma_user_id ->
+      {:ok, [%{swarms: swarms}]} = PersonalBridge.list_personal_dispatch_targets(comma_user_id)
+      swarms |> Enum.map(& &1.swarm_id) |> Enum.sort()
+    end
+
+    assert swarm_ids.("cu_alice") == Enum.sort([standard.id, cxo.id])
+    assert swarm_ids.("cu_bob") == [standard.id]
+
+    # By id, the restricted Swarms do not exist for the admin.
+    assert {:error, :project_not_found} =
+             PersonalBridge.personal_project_role(org.id, cxo.id, bob.id)
+
+    assert {:error, :project_not_found} =
+             PersonalBridge.personal_project_role(org.id, privacy.id, bob.id)
+
+    assert {:ok, "admin"} = PersonalBridge.personal_project_role(org.id, cxo.id, alice.id)
+  end
+
+  # `BridgeForTeams.SwarmGovernance`: under strict Swarm governance an org
+  # admin who is not an owner is offered only Swarms granted to them.
+  test "Request their Comma offers a non-owner admin only granted Swarms under strict governance",
+       %{org: org, alice: alice, bob: bob} do
+    {:ok, _} = Memberships.put_org_member(org.id, alice.id, "owner")
+    {:ok, _} = Memberships.put_org_member(org.id, bob.id, "admin")
+    {:ok, granted} = BridgeForTeams.Projects.create_project(org.id, %{name: "A", slug: "a-gov"})
+    {:ok, other} = BridgeForTeams.Projects.create_project(org.id, %{name: "B", slug: "b-gov"})
+    {:ok, _} = Memberships.put_project_member(granted.id, bob.id, "user")
+
+    {:ok, _} =
+      PersonalBridge.set_handoff_policy(org, %{"allow_personal_to_cft" => true},
+        actor_user_id: alice.id
+      )
+
+    {:ok, _} = link(org, alice, "cu_alice")
+    {:ok, _} = link(org, bob, "cu_bob")
+
+    swarms = fn comma_user_id ->
+      {:ok, [%{swarms: swarms}]} = PersonalBridge.list_personal_dispatch_targets(comma_user_id)
+      swarms |> Enum.map(&{&1.swarm_id, &1.role}) |> Enum.sort()
+    end
+
+    assert swarms.("cu_bob") == Enum.sort([{granted.id, "admin"}, {other.id, "admin"}])
+
+    {:ok, _} = BridgeForTeams.SwarmGovernance.set(org, true, actor_user_id: alice.id)
+
+    assert swarms.("cu_bob") == [{granted.id, "user"}]
+    assert swarms.("cu_alice") == Enum.sort([{granted.id, "admin"}, {other.id, "admin"}])
+    assert {:error, _} = PersonalBridge.personal_project_role(org.id, other.id, bob.id)
+  end
+
   test "a former member's leftover project grant gives no role; a stopped user or organization reads as gone",
        %{org: org, alice: alice, bob: bob} do
     project =
@@ -350,6 +424,69 @@ defmodule BridgeForTeams.PersonalBridgeTest do
              PersonalBridge.personal_conversation_audience(org.id, %{
                group_id: project.salix_group_id
              })
+  end
+
+  test "an organization's members with a personal link: active ones of this organization only, page by page",
+       %{org: org, alice: alice, bob: bob} do
+    {:ok, _} = link(org, alice, "cu_alice")
+    {:ok, _} = link(org, bob, "cu_bob")
+    _unlinked = member!(org, "dave")
+    other = org!("Other")
+    carol = member!(other, "carol")
+    {:ok, _} = link(other, carol, "cu_carol")
+    bob_membership = membership(org, bob)
+
+    assert {:ok, %{members: members, next: nil}} =
+             PersonalBridge.list_org_personal_link_members(org.id, nil)
+
+    assert Enum.sort(Enum.map(members, & &1.comma_user_id)) == ["cu_alice", "cu_bob"]
+
+    assert %{
+             bft_user_id: bob_id,
+             membership_id: bob_membership_id,
+             personal_link_version: version,
+             name: "bob"
+           } = Enum.find(members, &(&1.comma_user_id == "cu_bob"))
+
+    assert {bob_id, bob_membership_id, version} ==
+             {bob.id, bob_membership.id, bob_membership.personal_link_version}
+
+    # Pages follow the membership id: 200, then the rest.
+    for n <- 1..200, do: {:ok, _} = link(org, member!(org, "m#{n}"), "cu_m#{n}")
+
+    assert {:ok, %{members: first, next: cursor}} =
+             PersonalBridge.list_org_personal_link_members(org.id, nil)
+
+    assert length(first) == 200 and is_binary(cursor)
+
+    assert {:ok, %{members: second, next: nil}} =
+             PersonalBridge.list_org_personal_link_members(org.id, cursor)
+
+    assert length(second) == 2
+    assert MapSet.disjoint?(MapSet.new(first), MapSet.new(second))
+
+    # A stopped user, then a member who left, is nobody's colleague.
+    set_user_status!(bob, "disabled")
+    refute listed?(org, "cu_bob")
+    set_user_status!(bob, "active")
+    assert listed?(org, "cu_bob")
+    Repo.delete_all(from(m in OrgMembership, where: m.id == ^bob_membership.id))
+    refute listed?(org, "cu_bob")
+  end
+
+  defp listed?(org, account) do
+    Stream.unfold(nil, fn
+      :done ->
+        nil
+
+      cursor ->
+        {:ok, %{members: members, next: next}} =
+          PersonalBridge.list_org_personal_link_members(org.id, cursor)
+
+        {members, next || :done}
+    end)
+    |> Enum.concat()
+    |> Enum.any?(&(&1.comma_user_id == account))
   end
 
   test "a removed member's suspended binding keeps its account as history only",

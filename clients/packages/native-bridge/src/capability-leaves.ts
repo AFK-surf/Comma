@@ -46,8 +46,14 @@ export interface NativeCapabilityHandlerBinding {
   member: string;
 }
 
+/**
+ * How a command crosses from the renderer to Main: `ipc-rpc` waits for Main's answer; `ipc-send` is one way (the
+ * renderer is not told whether Main took it), for frequent, void commands a lost one of which costs nothing, such as
+ * a call's 20 ms microphone frames.
+ */
 export type NativeCapabilityTransport =
   | "ipc-rpc"
+  | "ipc-send"
   | "message-port"
   | "file-handle"
   | "native-stream";
@@ -245,6 +251,15 @@ export function defineNativeCapability<
     schema: output,
     value: mock,
   });
+
+  if (
+    transport === "ipc-send" &&
+    (preloadTransform || output.safeParse(undefined).success !== true)
+  ) {
+    throw new Error(
+      `One-way native capability ${id} must return nothing and take its input as it is.`
+    );
+  }
 
   if (sessionAdmission === "local_only" && !sessionAdmissionRationale?.trim()) {
     throw new Error(
@@ -1339,6 +1354,8 @@ export const commaClientSettingsSchema = z
     voiceLabsEnabled: z.boolean().default(false),
     // Debug: shows People in primary navigation and collaborative Task controls.
     peopleEnabled: z.boolean().default(false),
+    // Debug: shows personal cloud meeting bot settings, invite actions, and active bot bar.
+    personalMeetingBotEnabled: z.boolean().default(false),
     // Reaches this person's own computers over the mesh, which their screens' cards and views need: on by default, off
     // or through Salix alone (`salix`, to test that path) in Settings › Debug. Read when the app starts.
     computerMesh: z.enum(["off", "on", "salix"]).default("on"),
@@ -1388,6 +1405,7 @@ export const commaClientSettingsPatchSchema = z
     condensedWorkspaceSettingsVisible: z.boolean().optional(),
     voiceLabsEnabled: z.boolean().optional(),
     peopleEnabled: z.boolean().optional(),
+    personalMeetingBotEnabled: z.boolean().optional(),
     computerMesh: z.enum(["off", "on", "salix"]).optional(),
     meetingStartRecording: z.enum(["reminder", "auto"]).optional(),
     meetingHideRecorder: z.boolean().optional(),
@@ -2796,7 +2814,7 @@ export const connectorRuntimeCopyConnectCommandCapability = defineNativeCapabili
 // interface's token; the renderer sees only the view below. Remote devices'
 // accounts are not here: they stay on the mesh.
 
-export const localStationRuntimeSchema = z.enum(["codex", "claude"]);
+export const localStationRuntimeSchema = z.enum(["codex", "claude", "agy"]);
 export const localStationAccountSourceSchema = z.enum([
   "none",
   "local",
@@ -2851,6 +2869,8 @@ export const localStationAccountsSchema = z.object({
         runtimes: z.object({
           codex: localStationRuntimeAccountsSchema,
           claude: localStationRuntimeAccountsSchema,
+          /** Antigravity CLI, on this Mac's own sign-in only; a station from before sends none of it. */
+          agy: localStationRuntimeAccountsSchema.optional(),
         }),
       })
     )
@@ -5236,6 +5256,7 @@ export const transportStatusSchema = z.object({
     byTransport: z.object({
       "file-handle": z.number(),
       "ipc-rpc": z.number(),
+      "ipc-send": z.number(),
       "message-port": z.number(),
       "native-stream": z.number(),
     }),
@@ -5391,7 +5412,7 @@ export const computeNodeStateSchema = z.strictObject({
     ])
     .optional(),
   /**
-   * The actions for `issue`. `reset_local_record` calls `resetLocalRecord`. `update_host` calls `maintainHost`
+   * The actions for `issue`. `update_host` calls `maintainHost`
    * with update/preserve (reinstall/preserve when the Host is not installed). `reinstall_reset` calls `maintainHost` with reinstall/reset (Main confirms it natively).
    */
   recoveryActions: z
@@ -5483,9 +5504,28 @@ export const hostMaintenanceInputSchema = z
   .strictObject({
     action: z.enum(["update", "reinstall", "uninstall"]),
     dataPolicy: z.enum(["preserve", "reset"]),
+    force: z.boolean().optional(),
   })
-  .refine((value) => value.action !== "update" || value.dataPolicy === "preserve");
+  .superRefine(({ action, dataPolicy, force }, context) => {
+    if (action === "update" && dataPolicy !== "preserve")
+      context.addIssue({
+        code: "custom",
+        path: ["dataPolicy"],
+        message: "Update must preserve data.",
+      });
+    if (force !== undefined && (action !== "reinstall" || dataPolicy !== "reset"))
+      context.addIssue({
+        code: "custom",
+        path: ["force"],
+        message: "Force requires a reset reinstall.",
+      });
+  });
 export type HostMaintenanceInput = z.infer<typeof hostMaintenanceInputSchema>;
+/** The lifecycle owner also accepts IDs from other Host maintenance clients. */
+export const hostMaintenanceRequestIdSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{1,128}$/);
+
 export const hostMaintenanceStateSchema = z.strictObject({
   preparationPhase: computeNodeStateSchema.shape.preparation
     .unwrap()
@@ -5496,7 +5536,7 @@ export const hostMaintenanceStateSchema = z.strictObject({
   updateAvailable: z.boolean(),
   operation: z
     .strictObject({
-      requestId: z.string().uuid(),
+      requestId: hostMaintenanceRequestIdSchema,
       action: z.enum(["update", "reinstall", "uninstall"]),
       dataPolicy: z.enum(["preserve", "reset"]),
       phase: z.enum([
@@ -5508,6 +5548,8 @@ export const hostMaintenanceStateSchema = z.strictObject({
         "completed",
         "failed",
       ]),
+      /** Only Main can continue an intent confirmed and saved by this client. */
+      canResume: z.boolean().optional(),
       outcome: z.enum(["pending", "failed", "succeeded"]),
       /** The step at which a failed request stopped. The renderer shows it and its localized reason. */
       failedPhase: z
@@ -5519,7 +5561,16 @@ export const hostMaintenanceStateSchema = z.strictObject({
        * left. `target_older_than_data`: the Host's preflight refused this Mac's data, so the same request fails
        * again. The action for both is a confirmed reinstall/reset.
        */
-      failureCode: z.enum(["host_start_failed", "target_older_than_data"]).optional(),
+      failureCode: z
+        .enum([
+          "host_start_failed",
+          "target_older_than_data",
+          "prepare_failed",
+          "confirmation_required",
+          "maintenance_rejected",
+          "outcome_unknown",
+        ])
+        .optional(),
     })
     .optional(),
   /**
@@ -5531,8 +5582,10 @@ export const hostMaintenanceStateSchema = z.strictObject({
   hostStartFailure: z
     .enum(["STATE_SCHEMA_INCOMPATIBLE", "STATE_MIGRATION_FAILED"])
     .optional(),
-  /** Main's local maintenance receipt is unreadable. The action is `resetLocalRecord`. */
+  /** Main could not read its saved maintenance record. */
   recordUnreadable: z.boolean().optional(),
+  /** A confirmed regular reset or uninstall could not proceed. */
+  forceRecoveryRecommended: z.literal(true).optional(),
 });
 export type HostMaintenanceState = z.infer<typeof hostMaintenanceStateSchema>;
 const hostMaintenanceFallback: HostMaintenanceState = {
@@ -6001,6 +6054,7 @@ const unavailableTransportStatus: NativeTransportStatus = {
     byTransport: {
       "file-handle": 0,
       "ipc-rpc": 0,
+      "ipc-send": 0,
       "message-port": 0,
       "native-stream": 0,
     },
@@ -6460,6 +6514,16 @@ export const audioCaptureResumeCapability = defineNativeCapability({
 });
 
 const audioCaptureOpenSettingsResultSchema = z.object({ opened: z.boolean() }).strict();
+const audioCaptureOpenRecordingsFolderResultSchema = z
+  .object({
+    opened: z.boolean(),
+    repairedCount: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type AudioCaptureOpenRecordingsFolderResult = z.infer<
+  typeof audioCaptureOpenRecordingsFolderResultSchema
+>;
 
 export const audioCaptureOpenPermissionSettingsCapability = defineNativeCapability({
   bridge: { method: "openPermissionSettings", namespace: "audioCapture" },
@@ -6479,6 +6543,26 @@ export const audioCaptureOpenPermissionSettingsCapability = defineNativeCapabili
   sessionAdmissionRationale:
     "Opens the macOS Privacy pane for system audio recording; no Session state involved.",
   webFallback: { opened: false },
+});
+
+export const audioCaptureOpenRecordingsFolderCapability = defineNativeCapability({
+  bridge: { method: "openRecordingsFolder", namespace: "audioCapture" },
+  channel: "comma:audio-capture:open-recordings-folder",
+  handler: {
+    exportName: "AudioCaptureProvider",
+    member: "openRecordingsFolder",
+    module: "../../../apps/electron/src/main/modules/audio-capture/index",
+    provider: "audioCapture",
+  },
+  id: "audioCapture.openRecordingsFolder",
+  input: z.void(),
+  mock: { opened: false, repairedCount: 0 },
+  output: audioCaptureOpenRecordingsFolderResultSchema,
+  permission: "audio-capture.settings",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Opens the app's local recordings directory so the user can recover retained audio files; no Session state involved.",
+  webFallback: { opened: false, repairedCount: 0 },
 });
 
 export const audioCaptureStopCapability = defineNativeCapability({
@@ -8072,7 +8156,8 @@ export const applicationMenuCommandEvent = defineNativeEvent({
 // The desktop's voice call audio (the core's voice-call.ts runs the call). Main's `comma.voice.v1` socket hands the
 // main window what the Router says, in the order it came: the call's start, 24 kHz PCM16 frames, the marks Salix asks
 // to hear back once played, a clear when the caller interrupts, and the end. The window answers each mark when its
-// audio has played and hands Main its microphone, in frames of the same format. No key or transcript crosses.
+// audio has played and hands Main its microphone, in frames of the same format, one way (50 a second: no answer is
+// awaited for each). No key or transcript crosses.
 const voiceCallPcmSchema = z.custom<Uint8Array>(
   (value) =>
     value instanceof Uint8Array &&
@@ -8104,10 +8189,12 @@ export const voiceCallMicrophoneCapability = defineNativeCapability({
   input: voiceCallPcmSchema,
   mock: undefined,
   output: z.void(),
+  payloadClass: "binary",
   permission: "voice-call.audio",
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
     "Hands Main's open voice call socket one microphone frame; Main holds the call's key.",
+  transport: "ipc-send",
   webFallback: undefined,
 });
 
@@ -8257,6 +8344,7 @@ export const nativeCapabilityRegistry = [
   audioCapturePauseCapability,
   audioCaptureResumeCapability,
   audioCaptureOpenPermissionSettingsCapability,
+  audioCaptureOpenRecordingsFolderCapability,
   meetingPresenceStateCapability,
   meetingPresenceIconCapability,
   meetingRecorderSetInteractiveCapability,

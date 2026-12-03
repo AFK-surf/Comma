@@ -219,7 +219,7 @@ class CallService : Service() {
                             val progress = call.player.progress()
                             val receipts = call.session.playbackReceipts()
                             val uplink = call.session.uplink()
-                            event(id, "progress epoch=${progress.epoch} queued=${progress.queued} written=${progress.written} played=${progress.played} underruns=${progress.underruns} muted=${controller.state.value.muted} marks_in=${receipts.received} marks_ack=${receipts.acknowledged} marks_pending=${receipts.pending} socket_queued=${receipts.socketQueuedBytes} up_sent=${uplink.sent} up_stalled=${uplink.stalled} mic_dropped=${uplink.droppedMic}")
+                            event(id, "progress epoch=${progress.epoch} queued=${progress.queued} written=${progress.written} played=${progress.played} underruns=${progress.underruns} starved=${progress.starved} target_ms=${progress.targetMillis} resumes=${call.session.resumes()} muted=${controller.state.value.muted} marks_in=${receipts.received} marks_ack=${receipts.acknowledged} marks_pending=${receipts.pending} socket_queued=${receipts.socketQueuedBytes} up_sent=${uplink.sent} up_stalled=${uplink.stalled} mic_dropped=${uplink.droppedMic}")
                         }
                     }
                 }

@@ -263,12 +263,15 @@ defmodule CommaWeb.LinearIntegration do
   @doc """
   `member` (the default) removes the Workspace's link; the installation stays
   for its other members. `organization` removes the installation the
-  Workspace holds, with every link, and revokes its token.
+  Workspace holds, with every link, and revokes its token. In a Team
+  Workspace that also needs a live org owner or admin
+  (`authorize_uninstall/3`).
   """
   def disconnect(user, session, workspace_id, scope \\ "member")
 
   def disconnect(user, session, workspace_id, "organization") do
-    with {:ok, _workspace, installation} <-
+    with :ok <- authorize_uninstall(user, session, workspace_id),
+         {:ok, _workspace, installation} <-
            LinearInstallations.uninstall(user, session, workspace_id) do
       if installation, do: retire_connection(installation.connection_id)
       {:ok, %{"disconnected" => not is_nil(installation)}}
@@ -278,6 +281,27 @@ defmodule CommaWeb.LinearIntegration do
   def disconnect(user, session, workspace_id, _member) do
     with {:ok, _workspace, member} <- LinearInstallations.unlink(user, session, workspace_id) do
       {:ok, %{"disconnected" => not is_nil(member)}}
+    end
+  end
+
+  # A Team Workspace is one member's own, but the Linear installation it holds
+  # serves every colleague who links the same Linear organization: removing it
+  # is an org owner's or admin's decision, checked live in CFT and audited
+  # (`CommaWeb.TenantConfigWrites`). A member is refused and nothing changes.
+  # Unlinking their own account stays theirs. Other Workspace kinds keep the
+  # holder's rule.
+  defp authorize_uninstall(user, session, workspace_id) do
+    with {:ok, workspace} <- Comma.Workspaces.authorize(user, session, workspace_id) do
+      case CommaWeb.TenantConfigWrites.authorize_client(
+             user,
+             session,
+             workspace,
+             "uninstall_linear"
+           ) do
+        :ok -> :ok
+        {:error, :bft_subsystem_unavailable} -> {:error, :bft_subsystem_unavailable}
+        {:error, _refused} -> {:error, :forbidden}
+      end
     end
   end
 

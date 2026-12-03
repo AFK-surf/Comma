@@ -7,6 +7,7 @@ import type {
   BftDataPolicy,
   BftDataPolicyChange,
   BftDataPolicyPerson,
+  BftTaskHandoffPolicy,
 } from "./api";
 import { writeErrorMessage } from "./dialogs";
 import { messages } from "./messages";
@@ -132,68 +133,126 @@ export function DataPolicyPage({
       title={t.title}
       wide
     >
-      {(policy) =>
-        policy === null ? (
-          <NoSwarms body={t.noSwarms} />
-        ) : (
-          <PeopleContext.Provider value={people}>
-            {write.error ? (
-              <p className="bft-dialog-error" role="alert">
-                {write.error}
-              </p>
-            ) : null}
-            <MemoryWriters
-              busy={write.busy}
-              onChange={change}
-              onOpen={setOpen}
-              policy={policy}
-            />
-            <Supervisors
-              busy={write.busy}
-              onChange={change}
-              onOpen={setOpen}
-              policy={policy}
-            />
-            {policy.connects.length === 0 ? (
-              <p className="bft-quiet bft-quiet-inline">{t.noConnects}</p>
-            ) : null}
-            {open?.kind === "memory_writer" ? (
-              <PersonDialog
-                add={(entry) =>
-                  apply({
-                    kind: "memory_writers",
-                    restricted: policy.memory_writers.restricted,
-                    writers: [...policy.memory_writers.writers, entry],
-                  })
-                }
-                body={t.addMemoryWriterBody}
-                onClose={() => setOpen(null)}
-                org={org}
+      {(policy) => (
+        <>
+          <TaskHandoffPolicy key={org} org={org} />
+          {policy === null ? (
+            <NoSwarms body={t.noSwarms} />
+          ) : (
+            <PeopleContext.Provider value={people}>
+              {write.error ? (
+                <p className="bft-dialog-error" role="alert">
+                  {write.error}
+                </p>
+              ) : null}
+              <MemoryWriters
+                busy={write.busy}
+                onChange={change}
+                onOpen={setOpen}
                 policy={policy}
-                project={swarm?.id ?? ""}
-                title={t.addMemoryWriter}
               />
-            ) : null}
-            {open?.kind === "supervisor" ? (
-              <PersonDialog
-                add={(entry) =>
-                  apply({
-                    kind: "supervisors",
-                    supervisors: [...policy.supervisors, entry],
-                  })
-                }
-                body={t.addSupervisorBody}
-                onClose={() => setOpen(null)}
-                org={org}
+              <Supervisors
+                busy={write.busy}
+                onChange={change}
+                onOpen={setOpen}
                 policy={policy}
-                project={swarm?.id ?? ""}
-                title={t.addSupervisor}
               />
-            ) : null}
-          </PeopleContext.Provider>
-        )
-      }
+              {policy.connects.length === 0 ? (
+                <p className="bft-quiet bft-quiet-inline">{t.noConnects}</p>
+              ) : null}
+              {open?.kind === "memory_writer" ? (
+                <PersonDialog
+                  add={(entry) =>
+                    apply({
+                      kind: "memory_writers",
+                      restricted: policy.memory_writers.restricted,
+                      writers: [...policy.memory_writers.writers, entry],
+                    })
+                  }
+                  body={t.addMemoryWriterBody}
+                  onClose={() => setOpen(null)}
+                  org={org}
+                  policy={policy}
+                  project={swarm?.id ?? ""}
+                  title={t.addMemoryWriter}
+                />
+              ) : null}
+              {open?.kind === "supervisor" ? (
+                <PersonDialog
+                  add={(entry) =>
+                    apply({
+                      kind: "supervisors",
+                      supervisors: [...policy.supervisors, entry],
+                    })
+                  }
+                  body={t.addSupervisorBody}
+                  onClose={() => setOpen(null)}
+                  org={org}
+                  policy={policy}
+                  project={swarm?.id ?? ""}
+                  title={t.addSupervisor}
+                />
+              ) : null}
+            </PeopleContext.Provider>
+          )}
+        </>
+      )}
     </SettingsPage>
+  );
+}
+
+function TaskHandoffPolicy({ org }: { org: string }) {
+  const api = useApi();
+  const [resource, retry] = useResource(`task-handoff:${org}`, (signal) =>
+    api.taskHandoffPolicy(org, signal)
+  );
+  const [written, setWritten] = useState<{
+    base: typeof resource;
+    data: BftTaskHandoffPolicy;
+  }>();
+  const write = useWrite();
+  if (resource.state !== "ready") {
+    return resource.state === "error" ? (
+      <FormSection title={t.personalHandoff}>
+        <p className="bft-quiet bft-quiet-inline" role="alert">
+          {t.personalHandoffUnavailable}
+        </p>
+        <Button hierarchy="secondary-gray" onPress={retry} size="sm">
+          {messages.states.retry}
+        </Button>
+      </FormSection>
+    ) : null;
+  }
+  const policy = written?.base === resource ? written.data : resource.data;
+  const change = (field: keyof BftTaskHandoffPolicy, checked: boolean) =>
+    write.run(
+      () => api.setTaskHandoffPolicy(org, { [field]: checked }),
+      (data) => setWritten({ base: resource, data })
+    );
+  return (
+    <FormSection title={t.personalHandoff}>
+      <Toggle
+        checked={policy.allow_cft_to_personal}
+        disabled={write.busy}
+        hint={t.toPersonalHint}
+        label={t.toPersonal}
+        onChange={(event) => change("allow_cft_to_personal", event.target.checked)}
+        size="sm"
+      />
+      <Toggle
+        checked={policy.allow_personal_to_cft}
+        disabled={write.busy}
+        hint={t.toSwarmHint}
+        label={t.toSwarm}
+        onChange={(event) => change("allow_personal_to_cft", event.target.checked)}
+        size="sm"
+      />
+      {write.error ? (
+        <p className="bft-dialog-error" role="alert">
+          {write.error}
+        </p>
+      ) : null}
+    </FormSection>
   );
 }
 

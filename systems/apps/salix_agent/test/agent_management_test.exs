@@ -215,6 +215,54 @@ defmodule SalixAgent.AgentManagementTest do
     assert stored["purpose"] == ""
   end
 
+  # `SalixAgent.SwarmGovernance`: in a Group under strict Swarm governance only
+  # the lead renames a Worker or changes its purpose.
+  test "under strict Swarm governance only the lead renames a Worker", ctx do
+    {:ok, created} =
+      AgentManagement.run(
+        :create,
+        %{
+          "name" => "Reviewer",
+          "purpose" => "Review code",
+          "creation_reason" => "This test needs an independent Worker",
+          "runtime" => %{"kind" => "internal"}
+        },
+        ctx.ctx
+      )
+
+    id = created["agent"]["agent_id"]
+
+    origin = fn who ->
+      %{
+        "provider" => "feishu",
+        "principal_ref" => %{"connect_id" => "imc_f", "subject_id" => who}
+      }
+    end
+
+    lead = SalixAgent.OAuthCredentials.acting_for(%{trusted_origin: origin.("ou_lead")})
+
+    SalixAgent.TestSupport.create_control_group!(ctx.group, %{
+      "strict_governance" => true,
+      "lead_principals" => [lead]
+    })
+
+    for caller <- [ctx.ctx, Map.put(ctx.ctx, :trusted_origin, origin.("ou_other"))],
+        change <- [%{"name" => "Renamed"}, %{"purpose" => "Something else"}] do
+      assert {:error, %{"code" => "swarm_identity_locked"}} =
+               AgentManagement.run(:update, Map.put(change, "agent_id", id), caller)
+    end
+
+    assert {:ok, %{"agent" => %{"name" => "Reviewer"}}} =
+             AgentManagement.run(:get, %{"agent_id" => id}, ctx.ctx)
+
+    assert {:ok, %{"agent" => %{"name" => "Renamed"}}} =
+             AgentManagement.run(
+               :update,
+               %{"agent_id" => id, "name" => "Renamed"},
+               Map.put(ctx.ctx, :trusted_origin, origin.("ou_lead"))
+             )
+  end
+
   test "a hidden identity cannot be mistaken for an accepted but unapplied creation", ctx do
     {:ok, created} =
       AgentManagement.run(

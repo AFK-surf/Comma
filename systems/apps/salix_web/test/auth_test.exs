@@ -1,6 +1,7 @@
 defmodule SalixWeb.AuthTest do
   use SystemsClock.Case, async: false
 
+  import ExUnit.CaptureLog
   import Plug.Conn
   import Plug.Test
 
@@ -102,6 +103,54 @@ defmodule SalixWeb.AuthTest do
 
     # An unknown key misses in Postgres before any S3 read happens.
     assert SalixStore.S3.Fake.read_log(SystemsRuntime.Proc.self()) == []
+  end
+
+  test "workload connect returns 503 when signer secret is unavailable and 401 on invalid token without logging the token" do
+    previous_secret = SystemsRuntime.get_env(:salix_store, :compute_workload_credential_secret)
+
+    on_exit(fn ->
+      restore_env(:salix_store, :compute_workload_credential_secret, previous_secret)
+    end)
+
+    secret_token = "payload-secret-value.sig-secret-value"
+
+    SystemsRuntime.delete_env(:salix_store, :compute_workload_credential_secret)
+
+    {conn_503, log_503} =
+      with_log(fn ->
+        secret_token
+        |> request_conn("/v1/connect")
+        |> put_req_header("x-salix-credential-kind", "workload")
+        |> SalixWeb.Auth.call([])
+      end)
+
+    assert conn_503.halted
+    assert conn_503.status == 503
+    assert Jason.decode!(conn_503.resp_body) == %{"error" => "unavailable"}
+    assert log_503 =~
+             "workload connect rejected stage=auth status=503 reason=credential_signer_unavailable"
+    refute log_503 =~ secret_token
+
+    SystemsRuntime.put_env(
+      :salix_store,
+      :compute_workload_credential_secret,
+      String.duplicate("w", 32)
+    )
+
+    {conn_401, log_401} =
+      with_log([level: :info], fn ->
+        secret_token
+        |> request_conn("/v1/connect")
+        |> put_req_header("x-salix-credential-kind", "workload")
+        |> SalixWeb.Auth.call([])
+      end)
+
+    assert conn_401.halted
+    assert conn_401.status == 401
+    assert Jason.decode!(conn_401.resp_body) == %{"error" => "unauthorized"}
+    assert log_401 =~
+             "workload connect rejected stage=auth status=401 reason=invalid_workload_credential"
+    refute log_401 =~ secret_token
   end
 
   defp request_conn(token, path) do

@@ -324,8 +324,10 @@ describe("message thread layout", () => {
       presentation: "line",
     });
 
-    // A Router reply anchored to a user prompt keeps its user-height bracket line.
-    const fromUser = messageRelationships(
+    // A Router reply anchored to a user prompt past an unrelated left-side
+    // assistant message would draw its vertical drop through that bubble/card,
+    // so it falls back to a quoted preview in Home chat.
+    const fromUserObstructed = messageRelationships(
       [
         { ...message("U", "user"), role: "user" },
         message("W", "worker-a"),
@@ -334,8 +336,51 @@ describe("message thread layout", () => {
       new Set(),
       "router"
     );
-    expect(fromUser.replies.get("B")).toMatchObject({
+    expect(fromUserObstructed.replies.get("B")).toMatchObject({
       targetId: "U",
+      presentation: "preview",
+    });
+
+    // Only right-side user messages between a user prompt and a Router reply
+    // leave the left column clear, so the bracket line stays.
+    const fromUserClear = messageRelationships(
+      [
+        { ...message("U", "user"), role: "user" },
+        { ...message("U2", "user"), role: "user" },
+        routerMsg("B", "U", "U"),
+      ],
+      new Set(),
+      "router"
+    );
+    expect(fromUserClear.replies.get("B")).toMatchObject({
+      targetId: "U",
+      presentation: "line",
+    });
+  });
+
+  it("omits a cross-column connector line on a question-answer reply while keeping thread continuity", () => {
+    const answer: ChatMessage = {
+      ...message("A1", "user", "Q1", "Q1"),
+      role: "user",
+      parts: [
+        { kind: "markdown", text: "Dismissed." },
+        {
+          kind: "question-answer",
+          questionMessageId: "Q1",
+          choiceIds: [],
+          skipped: true,
+        },
+      ],
+    };
+    const { replies } = messageRelationships(
+      [message("Q1", "router"), answer, message("R1", "router", "A1", "Q1")],
+      new Set(),
+      "router"
+    );
+    expect(replies.has("A1")).toBe(false);
+    expect(replies.get("R1")).toMatchObject({
+      targetId: "Q1",
+      targetAnchorId: "Q1",
       presentation: "line",
     });
   });

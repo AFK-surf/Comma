@@ -453,7 +453,11 @@ The Salix subsystem alone does not serve Comma login or the Web client.
 
 ### L4ES sandboxes
 
-Coding and sandbox Tasks run on L4ES ([compute and devices](../docs/compute-devices.md#coding-sandboxes)). To deploy them:
+Coding and sandbox Tasks run on L4ES ([compute and devices](../docs/compute-devices.md#coding-sandboxes)).
+Deploy L4ES with terminal owner checks, per-repository push refs, and the `github_pending` response field before the shared sandbox release.
+These controls apply to each member's sandbox in its Group.
+
+To deploy sandboxes:
 
 1. Set `l4es` (`url`, `size`, `labels`, `maxSandboxes`) in the environment spec. It also needs `computeRuntimeBaseURL` and `oauthIdp: enabled`.
    `labels` names the node labels every sandbox requires. A sandbox whose labels no node with a free slot has waits as pending and fails after 5 minutes.

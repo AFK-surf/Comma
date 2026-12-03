@@ -72,27 +72,40 @@ it("shows the Task card under a reply that created one Task", async () => {
   expect(card).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
 });
 
-it("shrinks a finished Task's card to one line once the person has written twice since", async () => {
+it("keeps a finished Task's full card even after the person has written twice since", async () => {
   await renderCards(taskMessage(["Deploy report"], "completed"), [
     personMessage("ask-1"),
     personMessage("ask-2"),
   ]);
 
   const card = screen.getByTestId("chat-task-card-cnv_0");
-  expect(card).toHaveAttribute("data-compact", "true");
-  expect(card).toHaveTextContent(/^Deploy report$/);
+  expect(card).toHaveTextContent("Deploy report");
+  expect(card.querySelector('[data-slot="task-card-footer"]')).not.toBeNull();
   expect(card).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
 });
 
-it("keeps a running Task's full card however far the chat moves on", async () => {
-  await renderCards(taskMessage(["Deploy report"]), [
+it("keeps needs-review and archived Task cards visible in chat history", async () => {
+  await renderCards(taskMessage(["Review report"], "ready_for_review"), [
     personMessage("ask-1"),
     personMessage("ask-2"),
   ]);
 
-  expect(screen.getByTestId("chat-task-card-cnv_0")).not.toHaveAttribute(
-    "data-compact"
-  );
+  const reviewCard = screen.getByTestId("chat-task-card-cnv_0");
+  expect(reviewCard).toHaveTextContent("Review report");
+  expect(reviewCard.querySelector('[data-slot="task-card-footer"]')).not.toBeNull();
+  expect(reviewCard).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
+});
+
+it("keeps an archived Task's full card visible and clickable in chat history", async () => {
+  await renderCards(taskMessage(["Archived report"], "archived"), [
+    personMessage("ask-1"),
+    personMessage("ask-2"),
+  ]);
+
+  const archivedCard = screen.getByTestId("chat-task-card-cnv_0");
+  expect(archivedCard).toHaveTextContent("Archived report");
+  expect(archivedCard.querySelector('[data-slot="task-card-footer"]')).not.toBeNull();
+  expect(archivedCard).toHaveAttribute("href", "/tasks/wsp_1/grp_1/cnv_0");
 });
 
 it("keeps a reply that names several Tasks to its inline chips", async () => {

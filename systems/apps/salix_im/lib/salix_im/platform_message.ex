@@ -213,7 +213,7 @@ defmodule SalixIM.PlatformMessage do
          "connect_id" => connect_id
        })
        when provider in @personal_providers do
-    origin = SalixIM.Provider.current_tool_context()["trusted_origin"]
+    origin = SalixIM.Provider.reply_origin()
 
     not (is_map(origin) and value(origin, :provider) == provider and
            value(origin, :source_actor_type) == "provider_user" and
@@ -308,8 +308,12 @@ defmodule SalixIM.PlatformMessage do
 
   defp reply_source(scope, %{"provider" => provider} = connect, params, sent)
        when provider in @providers do
+    raw_target =
+      params["reply_to_message_id"] ||
+        (is_map(sent) && (sent["reply_to_message_id"] || sent["parentMessageId"]))
+
     target =
-      case params["reply_to_message_id"] do
+      case raw_target do
         value when is_binary(value) and value != "" -> value
         value when is_integer(value) -> Integer.to_string(value)
         _ -> nil
@@ -425,8 +429,8 @@ defmodule SalixIM.PlatformMessage do
 
   defp fallback_stream_key(connect, params) do
     pctx =
-      case SalixIM.Provider.current_tool_context() do
-        %{"trusted_origin" => %{"provider_context" => %{} = ctx}} -> ctx
+      case SalixIM.Provider.reply_origin() do
+        %{"provider_context" => %{} = ctx} -> ctx
         _ -> %{}
       end
 
@@ -462,8 +466,10 @@ defmodule SalixIM.PlatformMessage do
     allowed = List.wrap(context["source_message_ids"])
     batched = Enum.reverse(List.wrap(context["trusted_origins"]))
 
+    # The send's own reply source first: never the acting person's message
+    # when a call bound that person apart (`SalixIM.Provider.reply_origin/0`).
     origins =
-      (List.wrap(context["trusted_origin"]) ++ batched)
+      (List.wrap(SalixIM.Provider.reply_origin()) ++ batched)
       |> Enum.filter(&is_map/1)
       |> Enum.uniq()
 

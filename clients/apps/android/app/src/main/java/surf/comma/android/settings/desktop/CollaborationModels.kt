@@ -74,6 +74,10 @@ internal class TaskRequestsModel(scope: WorkspaceScope) {
     fun rows(key: String) = feed.value?.objects(key).orEmpty()
     val grants get() = rows("grants").filter { it.string("status") != "revoked" }
 
+    val hasMoreIncoming get() = feed.value?.string("incomingNextCursor") != null
+
+    suspend fun moreIncoming() { scope.perform("taskRequests.moreIncoming") }
+
     suspend fun refresh() { scope.perform("taskRequests.refresh", workspaceParameter = false) }
 
     suspend fun invitePerson(): String? {

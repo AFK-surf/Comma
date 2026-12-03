@@ -249,3 +249,47 @@ function toPcm16(sample: number) {
   const clamped = Math.max(-1, Math.min(1, sample));
   return Math.round(clamped * (clamped < 0 ? 0x8000 : 0x7fff));
 }
+
+/**
+ * Repairs a crash-interrupted PCM WAVE file whose header still reports zero or
+ * inconsistent RIFF/data sizes even though PCM samples were flushed to disk.
+ * Returns true when the header was patched in place.
+ */
+export async function repairIncompleteWavHeader(filePath: string): Promise<boolean> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(filePath, "r+");
+    const info = await handle.stat();
+    if (!info.isFile() || info.size <= WAV_HEADER_BYTES) return false;
+    const header = Buffer.allocUnsafe(WAV_HEADER_BYTES);
+    const { bytesRead } = await handle.read(header, 0, WAV_HEADER_BYTES, 0);
+    if (bytesRead < WAV_HEADER_BYTES) return false;
+    if (
+      header.toString("ascii", 0, 4) !== "RIFF" ||
+      header.toString("ascii", 8, 12) !== "WAVE" ||
+      header.toString("ascii", 36, 40) !== "data"
+    ) {
+      return false;
+    }
+    const maxDataBytes = 0xffffffff - (WAV_HEADER_BYTES - 8);
+    const actualDataBytes = Math.min(info.size - WAV_HEADER_BYTES, maxDataBytes);
+    const expectedRiffSize = WAV_HEADER_BYTES - 8 + actualDataBytes;
+    const storedRiffSize = header.readUInt32LE(WAV_RIFF_SIZE_OFFSET);
+    const storedDataSize = header.readUInt32LE(WAV_DATA_SIZE_OFFSET);
+    if (storedDataSize === actualDataBytes && storedRiffSize === expectedRiffSize) {
+      return false;
+    }
+    const riffBuf = Buffer.allocUnsafe(4);
+    riffBuf.writeUInt32LE(expectedRiffSize, 0);
+    await handle.write(riffBuf, 0, 4, WAV_RIFF_SIZE_OFFSET);
+    const dataBuf = Buffer.allocUnsafe(4);
+    dataBuf.writeUInt32LE(actualDataBytes, 0);
+    await handle.write(dataBuf, 0, 4, WAV_DATA_SIZE_OFFSET);
+    await handle.sync();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}

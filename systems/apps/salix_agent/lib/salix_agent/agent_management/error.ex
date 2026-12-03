@@ -16,14 +16,16 @@ defmodule SalixAgent.AgentManagement.Error do
     configuration_authority_transferred:
       "This Agent is owned by Salix. Submit the change through the canonical configuration API.",
     agent_archived: "This Worker is archived and cannot be changed by this tool.",
+    swarm_identity_locked:
+      "In this Agent Swarm only its lead may rename a Worker or change its purpose. Nothing changed. Tell the person to ask the Agent Swarm's lead.",
     agent_archiving: "Permanent archive is already accepted. Read agent.get for progress.",
     agent_permanently_archived: "This Worker is permanently archived and cannot be reactivated.",
     unsupported_agent_kind:
       "Rebinding only moves a Worker bound to a station to another station target, {kind: station, device_id} or {kind: cloud_vm}.",
     external_runtime_retired:
-      "External runtime Workers are retired. Create a Worker bound to a station instead: runtime {kind: station, device_id} or {kind: cloud_vm}, with model {kind: runtime, provider: codex | claude, model?}.",
+      "External runtime Workers are retired. Create a Worker bound to a station instead: runtime {kind: station, device_id} or {kind: cloud_vm}, with model {kind: runtime, provider: codex | claude | agy | grok | devin | hermes | kiro | dsh | pi | cursor | copilot, model?}.",
     station_model_required:
-      "A Worker bound to a station needs model {kind: runtime, provider: codex | claude}, with an optional model id that station runs (its task_models in device.get), and an optional reasoning_effort.",
+      "A Worker bound to a station needs model {kind: runtime, provider: codex | claude | agy | grok | devin | hermes | kiro | dsh | pi | cursor | copilot}, with an optional model id that station runs (its task_models in device.get), and an optional reasoning_effort.",
     target_not_found:
       "The existing runtime target is not available in this scope. Select it through environment management.",
     target_unavailable:

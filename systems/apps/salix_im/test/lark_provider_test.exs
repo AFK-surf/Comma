@@ -703,6 +703,15 @@ defmodule SalixIM.LarkProviderTest do
     })
   end
 
+  # A send of a call that bound the acting person apart (`"reply_origin"`).
+  defp bound_call(ctx, params, person, reply) do
+    Provider.call_api(ctx.router_id, "lark", "lark.send_message", %{
+      "connect_id" => ctx.connect["connect_id"],
+      "params" => params,
+      "tool_context" => %{"trusted_origin" => person, "reply_origin" => reply}
+    })
+  end
+
   # Sends each diagnostic to the test from here on.
   defp capture_diagnostics do
     test = SystemsRuntime.Proc.self()
@@ -1901,6 +1910,90 @@ defmodule SalixIM.LarkProviderTest do
                  "text" => "Corrected."
                })
     end
+  end
+
+  test "a call that binds the acting person apart sends by default to its reply sources' chat, never the person's",
+       ctx do
+    person = origin(ctx, "oc_person_chat", "om_person")
+    reply = origin(ctx, @group, "om_reply")
+    drain()
+
+    for acting <- [person, nil] do
+      assert {:ok, %{"chat_id" => @group}} = bound_call(ctx, %{"text" => "Done."}, acting, reply)
+    end
+
+    drain()
+
+    assert {:error, "chat_id is required outside a Lark source"} =
+             bound_call(ctx, %{"text" => "Done."}, person, nil)
+
+    refute_received {:lark_api, "POST", _path, _body, _params}
+  end
+
+  test "two people in one Lark thread are one default destination; another thread is none",
+       ctx do
+    # An origin as the Lark ingress seals it: the sender is part of it.
+    sealed = fn message_id, sender, thread ->
+      %{
+        "provider" => "lark",
+        "source_actor_type" => "provider_user",
+        "provider_context" => %{
+          "connect_id" => ctx.connect["connect_id"],
+          "chat_id" => @group,
+          "chat_type" => "group",
+          "message_id" => message_id,
+          "message_thread_id" => thread,
+          "message_root_id" => "om_root",
+          "sender_open_id" => sender,
+          "event_type" => "lark.message"
+        }
+      }
+    end
+
+    reply_origin = fn origins ->
+      %{trusted_origins: origins}
+      |> SalixAgent.SessionToolExecution.bind_requester([], nil)
+      |> Map.fetch!(:reply_origin)
+    end
+
+    same = reply_origin.([sealed.("om_1", "ou_ann", "omt_1"), sealed.("om_2", "ou_bob", "omt_1")])
+    assert same["provider_context"]["message_id"] == "om_2"
+    drain()
+    assert {:ok, %{"chat_id" => @group}} = bound_call(ctx, %{"text" => "Done."}, nil, same)
+
+    other =
+      reply_origin.([sealed.("om_1", "ou_ann", "omt_1"), sealed.("om_3", "ou_ann", "omt_2")])
+    assert other == nil
+
+    drain()
+
+    assert {:error, "chat_id is required outside a Lark source"} =
+             bound_call(ctx, %{"text" => "Done."}, nil, nil)
+
+    refute_received {:lark_api, "POST", _path, _body, _params}
+
+    # A reply sealed with its root only (no thread_id): the root is the thread.
+    rooted = fn message_id, sender, root ->
+      origin = sealed.(message_id, sender, nil)
+
+      context =
+        origin["provider_context"]
+        |> Map.delete("message_thread_id")
+        |> Map.put("root_message_id", root)
+
+      Map.put(origin, "provider_context", context)
+    end
+
+    one_root =
+      reply_origin.([rooted.("om_4", "ou_ann", "om_x"), rooted.("om_5", "ou_bob", "om_x")])
+
+    assert one_root["provider_context"]["message_id"] == "om_5"
+    assert {:ok, %{"chat_id" => @group}} = bound_call(ctx, %{"text" => "Done."}, nil, one_root)
+
+    two_roots =
+      reply_origin.([rooted.("om_4", "ou_ann", "om_x"), rooted.("om_6", "ou_ann", "om_y")])
+
+    assert two_roots == nil
   end
 
   describe "lark.forward_message" do

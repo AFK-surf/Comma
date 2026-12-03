@@ -64,6 +64,14 @@ defmodule SalixIM.GroupConversationSearchDedupTest do
       {:ok, %{messages: matched, has_more?: false, next_cursor: nil}}
     end
 
+    # The one-app group-chat read: every chat here has a typed row, so only
+    # the `p2p` chats drop out, as in the ClickHouse query.
+    def search_group_chats(%{"tenant_id" => tenant_id, "apps" => apps}, opts) do
+      [app_id] = Map.keys(apps)
+      {:ok, page} = search(%{"tenant_id" => tenant_id, "app_id" => app_id}, opts)
+      {:ok, %{page | messages: Enum.reject(page.messages, &(&1["chat_type"] == "p2p"))}}
+    end
+
     defp rows(dept) do
       [
         row("om_same_1", "oc_shared", "group", "budget review in the shared room", 1),

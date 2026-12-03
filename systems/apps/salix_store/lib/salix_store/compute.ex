@@ -127,6 +127,7 @@ defmodule SalixStore.Compute do
       field(:environment_id, :string)
       field(:allocation_id, :string)
       field(:kind, :string)
+      field(:task_id, :string, virtual: true)
       field(:spec, :map)
       field(:template_key, :string)
       field(:owner_ref, :map)

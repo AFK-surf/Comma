@@ -32,6 +32,8 @@ defmodule SalixAgent.SkillStore do
                        "skill_create",
                        "skill_delete",
                        "skill_control_plane_delete",
+                       "skill_control_plane_publish",
+                       "skill_control_plane_retract",
                        "skill_file_write",
                        "skill_file_delete"
                      ])
@@ -67,8 +69,12 @@ defmodule SalixAgent.SkillStore do
   @doc "Build the ordered scopes that participate in a session projection."
   @spec projection_scopes(ctx()) :: [scope()]
   def projection_scopes(ctx) when is_map(ctx) do
-    # A Collaborative Task's Worker sees none of the host's Tenant or Group skills.
-    shared? = not SalixAgent.CollaborationPolicy.restricted?(ctx)
+    # A Collaborative Task's Worker sees none of the host's Tenant or Group
+    # skills, nor does a privacy Agent of an external or unbound chat
+    # (`SalixAgent.PrivacyCftPolicy`).
+    shared? =
+      not SalixAgent.CollaborationPolicy.restricted?(ctx) and
+        SalixAgent.PrivacyCftPolicy.organization_context?(ctx)
 
     [
       normalize_scope(:global, nil),
@@ -223,6 +229,88 @@ defmodule SalixAgent.SkillStore do
 
   def prepare_group_control_plane_delete(_ctx, _skill_id, _actor),
     do: {:error, "control-plane actor is required"}
+
+  @doc """
+  Publish a read-only group skill on behalf of a control-plane source
+  (`source`, such as `"cxo_dreaming"`, and the `proposal_id` that decided
+  it). The skill is not editable: Agent tools and the dashboard's human
+  delete refuse to change or remove it (`"skill is read-only"`). Only
+  `prepare_control_plane_retract/4` with the same source and proposal id
+  removes it.
+
+  The store never replaces another skill: committing the event fails with
+  `:skill_conflict` when the Group already has a skill with this id or name
+  that the same source and proposal did not publish. Publishing again for the
+  same proposal changes nothing.
+
+  `attrs` carries `"skill_id"`, `"name"`, `"description"` and `"content"`
+  (the full `SKILL.md`).
+  """
+  @spec prepare_control_plane_publish(String.t(), map()) :: {:ok, map()} | {:error, term()}
+  def prepare_control_plane_publish(group_id, attrs) when is_binary(group_id) and is_map(attrs) do
+    with {:ok, group_id} <- require_non_empty("group_id", group_id),
+         {:ok, source} <- require_non_empty("source", attrs["source"]),
+         {:ok, proposal_id} <- require_non_empty("proposal_id", attrs["proposal_id"]),
+         {:ok, skill_id} <- normalize_skill_id(attrs["skill_id"]),
+         {:ok, name} <- require_non_empty("name", attrs["name"]),
+         content when is_binary(content) and content != "" <- attrs["content"],
+         {:ok, metadata} <-
+           SalixAgent.SkillFrontmatter.metadata(content, %{
+             "name" => name,
+             "description" => string(attrs["description"])
+           }),
+         {:ok, ref} <- Blob.put(group_id, content) do
+      now = SystemsClock.system_time(:second)
+
+      {:ok,
+       %{
+         "type" => "skill_control_plane_publish",
+         "scope" => %{"layer" => "group", "id" => group_id},
+         "skill" => %{
+           "skill_id" => skill_id,
+           "name" => name,
+           "normalized_name" => normalize_name(name),
+           "description" => string(attrs["description"]),
+           "activation" => metadata["activation"],
+           "origin" => "control_plane",
+           "source" => source,
+           "proposal_id" => proposal_id,
+           "created_by_agent_id" => "",
+           "editable" => false,
+           "version" => 1,
+           "created_at" => now,
+           "updated_at" => now,
+           "files" => %{"SKILL.md" => entry_from_ref(ref, media_type_for("SKILL.md"))}
+         }
+       }}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, "content is required"}
+    end
+  end
+
+  @doc """
+  Remove the group skill `skill_id` only when `source` and `proposal_id`
+  published it (`prepare_control_plane_publish/2`). A skill with this id
+  that someone else made, or one that is gone, is left as it is.
+  """
+  @spec prepare_control_plane_retract(String.t(), String.t(), String.t(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def prepare_control_plane_retract(group_id, skill_id, source, proposal_id) do
+    with {:ok, group_id} <- require_non_empty("group_id", group_id),
+         {:ok, skill_id} <- normalize_skill_id(skill_id),
+         {:ok, source} <- require_non_empty("source", source),
+         {:ok, proposal_id} <- require_non_empty("proposal_id", proposal_id) do
+      {:ok,
+       %{
+         "type" => "skill_control_plane_retract",
+         "scope" => %{"layer" => "group", "id" => group_id},
+         "skill_id" => skill_id,
+         "source" => source,
+         "proposal_id" => proposal_id
+       }}
+    end
+  end
 
   @doc "Copy a projected skill into a new group-level editable skill."
   @spec prepare_group_copy(ctx(), map(), map()) :: {:ok, map()} | {:error, term()}
@@ -460,7 +548,8 @@ defmodule SalixAgent.SkillStore do
     end
   end
 
-  defp apply_skill_event(%{"type" => "skill_create", "skill" => skill}, %State{} = state) do
+  defp apply_skill_event(%{"type" => type, "skill" => skill}, %State{} = state)
+       when type in ["skill_create", "skill_control_plane_publish"] do
     skill = normalize_skill_record(skill)
     skill_id = skill["skill_id"]
     normalized_name = skill["normalized_name"]
@@ -482,7 +571,7 @@ defmodule SalixAgent.SkillStore do
   end
 
   defp apply_skill_event(%{"type" => type, "skill_id" => skill_id}, %State{} = state)
-       when type in ["skill_delete", "skill_control_plane_delete"] do
+       when type in ["skill_delete", "skill_control_plane_delete", "skill_control_plane_retract"] do
     skill = Map.get(state.skills, skill_id)
     normalized_name = skill && skill["normalized_name"]
 
@@ -604,7 +693,9 @@ defmodule SalixAgent.SkillStore do
       existing_by_id == nil and existing_by_name == nil ->
         {:ok, apply_skill_event(event, state)}
 
-      upsert? and existing_by_id != nil and existing_by_name in [nil, skill_id] ->
+      # A control-plane skill is never replaced through an upsert.
+      upsert? and existing_by_id != nil and existing_by_name in [nil, skill_id] and
+          not control_plane?(existing_by_id) ->
         {:ok, apply_skill_event(event, state)}
 
       existing_by_id != nil ->
@@ -670,7 +761,47 @@ defmodule SalixAgent.SkillStore do
     end
   end
 
+  defp validate_event(
+         %State{} = state,
+         %{"type" => "skill_control_plane_publish", "skill" => skill} = event
+       ) do
+    skill = normalize_skill_record(skill)
+    skill_id = skill["skill_id"]
+    existing_by_id = Map.get(state.skills, skill_id)
+    existing_by_name = Map.get(state.name_index, skill["normalized_name"])
+
+    cond do
+      existing_by_id == nil and existing_by_name == nil ->
+        {:ok, apply_skill_event(event, state)}
+
+      # Published before for the same proposal: nothing to change.
+      existing_by_name in [nil, skill_id] and
+          published_by?(existing_by_id, skill["source"], skill["proposal_id"]) ->
+        {:ok, state}
+
+      true ->
+        {:error, :skill_conflict}
+    end
+  end
+
+  defp validate_event(%State{} = state, %{"type" => "skill_control_plane_retract"} = event) do
+    skill = Map.get(state.skills, string(event["skill_id"]))
+
+    if published_by?(skill, string(event["source"]), string(event["proposal_id"])),
+      do: {:ok, apply_skill_event(event, state)},
+      else: {:ok, state}
+  end
+
   defp validate_event(%State{} = state, event), do: {:ok, apply_skill_event(event, state)}
+
+  defp control_plane?(%{"source" => source}) when is_binary(source) and source != "", do: true
+  defp control_plane?(_skill), do: false
+
+  defp published_by?(%{"source" => source, "proposal_id" => proposal_id}, source, proposal_id)
+       when is_binary(source) and source != "" and is_binary(proposal_id) and proposal_id != "",
+       do: true
+
+  defp published_by?(_skill, _source, _proposal_id), do: false
 
   defp validate_mutating_file_event(%State{} = state, event) do
     skill_id = string(event["skill_id"] || event[:skill_id])
@@ -855,6 +986,19 @@ defmodule SalixAgent.SkillStore do
       "updated_at" => int(skill["updated_at"] || skill[:updated_at], 0),
       "files" => normalize_files(skill["files"] || skill[:files] || %{})
     }
+    |> put_control_plane_owner(skill)
+  end
+
+  # A control-plane skill keeps who published it; other skills carry neither key.
+  defp put_control_plane_owner(record, skill) do
+    case {string(skill["source"] || skill[:source]),
+          string(skill["proposal_id"] || skill[:proposal_id])} do
+      {"", _proposal_id} ->
+        record
+
+      {source, proposal_id} ->
+        Map.merge(record, %{"source" => source, "proposal_id" => proposal_id})
+    end
   end
 
   defp normalize_files(files) when is_map(files) do

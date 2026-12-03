@@ -32,16 +32,69 @@ defmodule SalixWeb.StationLLMTest do
         {:provider, conn.request_path, get_req_header(conn, "authorization"), Jason.decode!(body)}
       )
 
+      case SystemsRuntime.get_env(:salix_web, :station_llm_test_ending) do
+        :large_json -> large_json(conn)
+        _ -> stream(conn)
+      end
+    end
+
+    defp large_json(conn) do
+      conn = conn |> put_resp_content_type("application/json") |> send_chunked(200)
+      {:ok, conn} = chunk(conn, ~s({"output":[{"content":[{"text":"))
+
+      conn =
+        Enum.reduce(1..18, conn, fn _, conn ->
+          {:ok, conn} = chunk(conn, String.duplicate("x", 65_536))
+          conn
+        end)
+
+      {:ok, conn} =
+        chunk(conn, ~s("}]}],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}))
+
+      conn
+    end
+
+    defp stream(conn) do
       conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
       {:ok, conn} = chunk(conn, ~s(data: {"type":"response.output_text.delta","delta":"hi"}\n\n))
 
-      {:ok, conn} =
-        chunk(
-          conn,
-          ~s(data: {"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15,"input_tokens_details":{"cached_tokens":4}}}}\n\n)
-        )
+      # `:station_llm_test_ending`: how the stream ends after its first delta.
+      case SystemsRuntime.get_env(:salix_web, :station_llm_test_ending) do
+        nil ->
+          {:ok, conn} =
+            chunk(
+              conn,
+              ~s(data: {"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15,"input_tokens_details":{"cached_tokens":4}}}}\n\n)
+            )
 
-      conn
+          conn
+
+        :no_terminal_event ->
+          conn
+
+        :no_usage ->
+          {:ok, conn} = chunk(conn, ~s(data: {"type":"response.completed","response":{}}\n\n))
+          conn
+
+        # SSE allows a field with no space after its colon.
+        :no_space_after_colon ->
+          {:ok, conn} =
+            chunk(
+              conn,
+              ~s(data:{"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}}\n\n)
+            )
+
+          conn
+
+        :failed ->
+          {:ok, conn} =
+            chunk(
+              conn,
+              ~s(data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"},"usage":null}}\n\n)
+            )
+
+          conn
+      end
     end
   end
 
@@ -110,7 +163,15 @@ defmodule SalixWeb.StationLLMTest do
 
   defmodule Meter do
     @moduledoc false
-    def before_llm_call(fact), do: tell({:before, fact})
+    def before_llm_call(fact) do
+      tell({:before, fact})
+
+      case SystemsRuntime.get_env(:salix_web, :station_llm_test_admission, :ok) do
+        :timeout -> exit(:timeout)
+        result -> result
+      end
+    end
+
     def after_llm_call(fact), do: tell({:after, fact})
 
     defp tell(message) do
@@ -123,7 +184,7 @@ defmodule SalixWeb.StationLLMTest do
     end
   end
 
-  setup do
+  setup tags do
     platform = AccountPool.platform_tenant()
     # The settings outlive the test: put back what it found once its Profile is gone.
     {:ok, previous_models} = PlatformModels.get()
@@ -141,7 +202,13 @@ defmodule SalixWeb.StationLLMTest do
 
     {:ok, _} =
       PlatformModels.put(%{
-        "tiers" => %{"worker" => %{"profile_id" => profile["id"], "model" => "gpt-6-sol"}}
+        "tiers" => %{
+          "worker" => %{
+            "profile_id" => profile["id"],
+            "model" => "gpt-6-sol",
+            "max_tokens" => 12_345
+          }
+        }
       })
 
     previous_meter = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
@@ -152,6 +219,8 @@ defmodule SalixWeb.StationLLMTest do
       _ = PlatformModels.put(Map.put_new(previous_models, "tiers", %{}))
       Store.query("DELETE FROM subscription_accounts WHERE id=$1", [profile["id"]])
       SystemsRuntime.delete_env(:salix_web, :station_llm_test_pid)
+      SystemsRuntime.delete_env(:salix_web, :station_llm_test_ending)
+      SystemsRuntime.delete_env(:salix_web, :station_llm_test_admission)
 
       if previous_meter,
         do: SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, previous_meter),
@@ -159,7 +228,16 @@ defmodule SalixWeb.StationLLMTest do
     end)
 
     {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Station LLM"})
-    {:ok, group} = Salix.Control.Groups.create(%{"name" => "Station LLM"}, tenant["tenant_id"])
+    attrs = %{"name" => "Station LLM"}
+
+    attrs =
+      if tags[:billing_owner_missing] do
+        attrs
+      else
+        Map.put(attrs, "billing_owner", %{"billing_account_id" => "ba_station_test"})
+      end
+
+    {:ok, group} = Salix.Control.Groups.create(attrs, tenant["tenant_id"])
     device = SalixStore.RuntimeIds.cloud_vm_device_id(group["group_id"])
     run = connect!(tenant["tenant_id"], group["group_id"], device)
 
@@ -202,13 +280,34 @@ defmodule SalixWeb.StationLLMTest do
          connection: connection
        } do
     {:ok, [shared]} = SalixWeb.StationProfiles.profiles(connection)
+    authorized_at = ~U[2026-01-01 00:00:00Z]
+
+    SystemsRuntime.put_env(
+      :salix_web,
+      :station_llm_test_admission,
+      {:ok, %{authorized_at: authorized_at, binding_version: 7}}
+    )
+
+    tools = [
+      %{"type" => "function", "name" => "shell"},
+      %{"type" => "custom", "name" => "apply_patch"},
+      %{"type" => "tool_search", "execution" => "client"},
+      %{
+        "type" => "namespace",
+        "name" => "workspace",
+        "tools" => [
+          %{"type" => "function", "name" => "read"}
+        ]
+      }
+    ]
 
     conn =
       ask(shared["profile"]["key"], %{
         "model" => "gpt-6-sol",
         "input" => [%{"role" => "user", "content" => "hi"}],
-        "tools" => [%{"type" => "function", "name" => "shell"}],
-        "stream" => true
+        "tools" => tools,
+        "stream" => true,
+        "store" => false
       })
 
     assert conn.status == 200
@@ -217,10 +316,25 @@ defmodule SalixWeb.StationLLMTest do
 
     assert_received {:provider, "/v1/responses", ["Bearer sk-platform-0123456789"], sent}
     assert sent["model"] == "gpt-6-sol"
-    assert sent["tools"] == [%{"type" => "function", "name" => "shell"}]
+    assert sent["tools"] == tools
 
-    assert_received {:before, %{entrypoint: "station_llm", credential_scope: "platform"}}
-    assert_received {:after, %{status: "ok", usage: usage}}
+    assert sent["store"] == false
+    assert sent["max_output_tokens"] == 12_345
+
+    assert_received {:before,
+                     %{
+                       entrypoint: "station_llm",
+                       credential_scope: "platform",
+                       billing_account_id: "ba_station_test"
+                     }}
+
+    assert_received {:after,
+                     %{
+                       status: "ok",
+                       usage: usage,
+                       authorized_at: ^authorized_at,
+                       binding_version: 7
+                     }}
 
     assert usage == %{
              "prompt_tokens" => 12,
@@ -229,6 +343,191 @@ defmodule SalixWeb.StationLLMTest do
              "cache_read_input_tokens" => 4,
              "cache_write_input_tokens" => 0
            }
+  end
+
+  test "sets upstream service and storage options and clamps the output limit", %{
+    connection: connection
+  } do
+    {:ok, key} = SalixWeb.StationLLM.token(connection)
+
+    assert ask(key, %{
+             "input" => [],
+             "service_tier" => "priority",
+             "background" => false,
+             "store" => true,
+             "max_output_tokens" => 9_999_999
+           }).status == 200
+
+    assert_received {:provider, _, _, sent}
+    refute Map.has_key?(sent, "service_tier")
+    refute Map.has_key?(sent, "background")
+    assert sent["store"] == false
+    assert sent["max_output_tokens"] == 12_345
+
+    assert ask(key, %{"input" => [], "max_output_tokens" => 512}).status == 200
+    assert_received {:provider, _, _, %{"max_output_tokens" => 512}}
+  end
+
+  test "removes default Codex web search declarations before forwarding", %{
+    connection: connection
+  } do
+    {:ok, key} = SalixWeb.StationLLM.token(connection)
+    shell = %{"type" => "function", "name" => "shell"}
+    search = %{"type" => "tool_search", "execution" => "client"}
+
+    for type <- ~w(web_search web_search_preview) do
+      assert ask(key, %{
+               "input" => [],
+               "stream" => true,
+               "store" => false,
+               "tool_choice" => "auto",
+               "tools" => [shell, %{"type" => type}, search]
+             }).status == 200
+
+      assert_received {:provider, _, _, %{"tools" => [^shell, ^search], "tool_choice" => "auto"}}
+      assert_received {:after, %{status: "ok", usage: %{"total_tokens" => 15}}}
+    end
+  end
+
+  test "rejects explicit hosted or unknown tool choices before forwarding", %{
+    connection: connection
+  } do
+    {:ok, key} = SalixWeb.StationLLM.token(connection)
+
+    for tool <- ~w(web_search web_search_preview code_interpreter unrecognized) do
+      assert ask(key, %{
+               "input" => [],
+               "tools" => [%{"type" => "web_search"}],
+               "tool_choice" => %{"type" => tool}
+             }).status == 400
+    end
+
+    refute_received {:provider, _, _, _}
+    refute_received {:before, _}
+  end
+
+  test "rejects background responses and provider-executed or unknown tools", %{
+    connection: connection
+  } do
+    {:ok, key} = SalixWeb.StationLLM.token(connection)
+    assert ask(key, %{"input" => [], "background" => true}).status == 400
+
+    hosted_tools =
+      Enum.map(
+        ~w(code_interpreter image_generation file_search mcp unrecognized),
+        &%{"type" => &1}
+      )
+
+    tools = [
+      %{"type" => "tool_search", "execution" => "server"},
+      %{"type" => "namespace", "tools" => [%{"type" => "web_search"}]}
+      | hosted_tools
+    ]
+
+    for tool <- tools do
+      assert ask(key, %{"input" => [], "tools" => [tool]}).status == 400
+    end
+
+    refute_received {:provider, _, _, _}
+    refute_received {:before, _}
+  end
+
+  test "meters a non-streaming JSON response larger than 1 MiB", %{connection: connection} do
+    {:ok, key} = SalixWeb.StationLLM.token(connection)
+    SystemsRuntime.put_env(:salix_web, :station_llm_test_ending, :large_json)
+
+    conn = ask(key, %{"input" => [], "stream" => false})
+    assert conn.status == 200
+    assert byte_size(conn.resp_body) > 1_048_576
+    assert_received {:after, %{status: "ok", usage: %{"total_tokens" => 15}}}
+  end
+
+  test "records successful responses without usage for reconciliation", %{connection: connection} do
+    {:ok, key} = SalixWeb.StationLLM.token(connection)
+    SystemsRuntime.put_env(:salix_web, :station_llm_test_ending, :no_usage)
+
+    {conn, log} =
+      ExUnit.CaptureLog.with_log(fn -> ask(key, %{"input" => [], "stream" => true}) end)
+
+    assert conn.status == 200
+    assert log =~ "usage_missing"
+    assert_received {:after, %{status: "ok", quality: ["usage_missing"], usage: usage}}
+    assert usage == %{}
+  end
+
+  @tag billing_owner_missing: true
+  test "refuses an admitted station without a billing owner", %{connection: connection} do
+    {:ok, key} = SalixWeb.StationLLM.token(connection)
+    {conn, log} = ExUnit.CaptureLog.with_log(fn -> ask(key, %{"input" => []}) end)
+    assert conn.status == 403
+    assert log =~ "billing_owner_missing"
+    refute_received {:before, _}
+    refute_received {:provider, _, _, _}
+  end
+
+  test "distinguishes a billing denial from a metering failure", %{connection: connection} do
+    {:ok, key} = SalixWeb.StationLLM.token(connection)
+
+    SystemsRuntime.put_env(
+      :salix_web,
+      :station_llm_test_admission,
+      {:error, {:billing_unavailable, %{allowed?: false}}}
+    )
+
+    assert ask(key, %{"input" => []}).status == 402
+    assert_received {:before, _}
+
+    for failure <- [:timeout, {:error, :database_unavailable}] do
+      SystemsRuntime.put_env(:salix_web, :station_llm_test_admission, failure)
+      conn = ask(key, %{"input" => []})
+      assert conn.status == 503
+      assert [_retry_after] = get_resp_header(conn, "retry-after")
+      assert_received {:before, _}
+    end
+
+    refute_received {:provider, _, _, _}
+    refute_received {:after, _}
+  end
+
+  test "a stream that ends without its terminal event is metered as an error that says how it ended",
+       %{connection: connection} do
+    {:ok, [shared]} = SalixWeb.StationProfiles.profiles(connection)
+    SystemsRuntime.put_env(:salix_web, :station_llm_test_ending, :no_terminal_event)
+
+    {conn, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        ask(shared["profile"]["key"], %{"model" => "gpt-6-sol", "stream" => true})
+      end)
+
+    # Codex gets what came: it sees for itself that the stream has no end.
+    assert conn.status == 200
+    assert conn.resp_body =~ "response.output_text.delta"
+
+    assert_received {:after, %{status: "error", error_type: "stream_ended_early", usage: usage}}
+    assert usage == %{}
+    assert log =~ "station llm stream ended early"
+    assert log =~ "events=1 last=response.output_text.delta"
+  end
+
+  test "a stream whose data lines have no space after the colon is read the same", %{
+    connection: connection
+  } do
+    {:ok, [shared]} = SalixWeb.StationProfiles.profiles(connection)
+    SystemsRuntime.put_env(:salix_web, :station_llm_test_ending, :no_space_after_colon)
+
+    ask(shared["profile"]["key"], %{"model" => "gpt-6-sol", "stream" => true})
+
+    assert_received {:after, %{status: "ok", usage: %{"total_tokens" => 15}}}
+  end
+
+  test "a stream the provider ends as failed is metered as an error", %{connection: connection} do
+    {:ok, [shared]} = SalixWeb.StationProfiles.profiles(connection)
+    SystemsRuntime.put_env(:salix_web, :station_llm_test_ending, :failed)
+
+    conn = ask(shared["profile"]["key"], %{"model" => "gpt-6-sol", "stream" => true})
+
+    assert conn.resp_body =~ "response.failed"
+    assert_received {:after, %{status: "error", error_type: "provider_failed"}}
   end
 
   test "a reconnect keeps the key; a station that is not connected is refused", %{

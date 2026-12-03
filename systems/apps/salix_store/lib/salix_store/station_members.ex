@@ -48,6 +48,21 @@ defmodule SalixStore.StationMembers do
   @callback workspace_active?(tenant_id :: String.t(), group_id :: String.t()) ::
               boolean() | :none
 
+  @doc "Whether this product admits the user to a personal sandbox in the Group."
+  @callback personal_sandbox_owner?(String.t(), String.t(), String.t()) :: boolean()
+  @optional_callbacks personal_sandbox_owner?: 3
+
+  def personal_sandbox_owner?(tenant, group, user) when is_binary(user) and user != "" do
+    Enum.any?(implementations(), fn module ->
+      SystemsRuntime.Proc.ensure_loaded?(module)
+
+      function_exported?(module, :personal_sandbox_owner?, 3) and
+        module.personal_sandbox_owner?(tenant, group, user)
+    end)
+  end
+
+  def personal_sandbox_owner?(_tenant, _group, _user), do: false
+
   @doc "Map a sealed provider principal through the product's existing identity binding."
   @callback requester(String.t(), String.t(), map(), String.t()) :: {:ok, String.t()} | :none
   @optional_callbacks requester: 4

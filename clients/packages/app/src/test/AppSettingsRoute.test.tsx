@@ -213,6 +213,22 @@ describe("AppSettingsRoute", () => {
     expect(homeViewTrigger()).toHaveTextContent("Home (default)");
   });
 
+  it("gates Cloud meeting bot in Debug settings (off by default)", async () => {
+    renderSettings();
+    await user.click(screen.getByRole("button", { name: "Debug" }));
+    const toggle = setting("debug.personal-meeting-bot.enabled").getByRole("switch");
+    expect(toggle).not.toBeChecked();
+    expect(readStoredClientSettings().personalMeetingBotEnabled).toBe(false);
+
+    await user.click(toggle);
+    expect(toggle).toBeChecked();
+    expect(readStoredClientSettings().personalMeetingBotEnabled).toBe(true);
+
+    await user.click(toggle);
+    expect(toggle).not.toBeChecked();
+    expect(readStoredClientSettings().personalMeetingBotEnabled).toBe(false);
+  });
+
   it("saves the default home view and restores it when Settings reopens", async () => {
     const view = renderSettings();
     const trigger = () => setting("app.default-home-view").getByRole("button");
@@ -2972,10 +2988,11 @@ describe("AppSettingsRoute", () => {
     renderSettings(defaultAuth(), undefined, core);
     await flush();
 
-    // Sidebar explicitly distinguishes Account & General vs Current workspace (Acme Corp).
+    // Sidebar distinguishes the organization's pages, Account & General, and the member's own workspace.
     const sidebar = screen.getByRole("complementary", { name: "Settings sections" });
     expect(within(sidebar).getByText("Account & General")).toBeVisible();
-    expect(within(sidebar).getByText("Current workspace (Acme Corp)")).toBeVisible();
+    expect(within(sidebar).getByText("Organization (Acme Corp)")).toBeVisible();
+    expect(within(sidebar).getByText("Your workspace")).toBeVisible();
 
     // Routines and public Shared tasks are hidden in Team; Task requests, Apps, and Channels stay.
     expect(within(sidebar).queryByRole("button", { name: "Routines" })).toBeNull();
@@ -2988,17 +3005,23 @@ describe("AppSettingsRoute", () => {
 
     // Router style & custom instructions in General explain they apply only to Acme Corp.
     expect(
-      setting("replies.style").getByText(/Applies only to Acme Corp\./)
+      setting("replies.style").getByText(
+        /Applies only to your own workspace in Acme Corp\./
+      )
     ).toBeVisible();
     expect(
-      setting("router.instructions").getByText(/Applies only to Acme Corp\./)
+      setting("router.instructions").getByText(
+        /Applies only to your own workspace in Acme Corp\./
+      )
     ).toBeVisible();
 
     // Location sharing in Privacy explains it applies only to Acme Corp.
     await user.click(within(sidebar).getByRole("button", { name: "Privacy" }));
     await flush();
     expect(
-      setting("location.share").getByText(/Applies only to Acme Corp\./)
+      setting("location.share").getByText(
+        /Applies only to your own workspace in Acme Corp\./
+      )
     ).toBeVisible();
 
     // Channels in Team keeps Linear and hides personal IM channels without subscribing to Telegram.

@@ -13,8 +13,16 @@ export {
 export type { ProviderBrandLogoProps } from "./ProviderBrandLogos";
 export {
   normalizeProviderBrandName,
+  resolveMeetingPlatformLogo,
   resolveProviderBrandLogo,
 } from "./providerBrandLogoResolver";
+export {
+  FaceTimeProviderLogo,
+  GoogleMeetAppTileLogo,
+  GoogleMeetProviderLogo,
+  MicrosoftTeamsAppTileLogo,
+  MicrosoftTeamsProviderLogo,
+} from "./MeetingPlatformLogos";
 export { PiProviderLogo } from "./PiProviderLogo";
 export { TelegramProviderLogo } from "./TelegramProviderLogo";
 export { TailscaleProviderLogo } from "./TailscaleProviderLogo";

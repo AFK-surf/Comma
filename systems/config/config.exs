@@ -210,7 +210,11 @@ config :comma_core,
   # node outside prod; in prod `comma.cft_to_personal_handoff_enabled`,
   # once every Comma node runs the release that keeps their replies apart
   # from `task_reply`). test.exs turns it on.
-  cft_to_personal_handoff_enabled: false
+  cft_to_personal_handoff_enabled: false,
+  # The same to a colleague's personal Comma through their grant: its own
+  # switch (`comma.cft_to_personal_colleague_handoff_enabled` in prod), turned
+  # on only once every Comma node runs the release that knows such requests.
+  cft_to_personal_colleague_handoff_enabled: false
 
 config :comma_core, Comma.Repo,
   username: "postgres",
@@ -263,6 +267,9 @@ config :comma_core, Oban,
   shutdown_grace_period: 30_000
 
 config :comma_core, :comma_to_cft_swarm_requests_enabled, false
+# Swarm Task Requests to CMFT full Swarms: on only after every Comma, ingress
+# and MCP node runs `CommaWeb.CmftSwarmRequests`.
+config :comma_core, :cmft_swarm_task_requests_enabled, false
 config :comma_core, :start_oban, true
 config :comma_core, :chat_suggestions, true
 config :comma_core, :operation_claim_timeout_ms, operation_claim_timeout_ms
@@ -597,8 +604,17 @@ config :salix_agent, composio_store_mod: Salix.Bindings.AgentComposioStore
 config :salix_agent, plugin_store_mod: Salix.Bindings.AgentPluginStore
 # Durable Task primitives used by the internal IM owner.
 config :salix_im, task_create_mod: Salix.Bindings.AgentConversations
+config :salix_im, privacy_cft_workers_mod: Salix.Bindings.PrivacyCftWorkers
+config :salix_im, inbound_whitelist_mod: Salix.Bindings.InboundWhitelist
+config :salix_im, dreaming_skill_proposals_mod: Salix.Bindings.DreamingSkillProposals
+config :salix_im, cross_swarm_asks_mod: Salix.Bindings.CrossSwarmAsks
+config :salix_agent, cross_swarm_ask_mod: Salix.Bindings.CrossSwarmAsks
+config :salix_agent, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
+config :salix_im, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
 # Group chat triage's model call (SalixIM.GroupTriage).
 config :salix_im, group_triage_evaluator: SalixWeb.GroupTriageEvaluator
+# Stage-1 toolless intake pre-gate for ambient Slack Triage (`SalixIM.Ports.TriageIntakeGate`).
+config :salix_im, triage_intake_gate: SalixWeb.TriageIntakeGate
 # Dynamic Task title refinement once conversation content crosses the threshold
 # (SalixIM.TaskTitleRefinement), using the Task agent's analyze model.
 config :salix_im,

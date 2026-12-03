@@ -9,17 +9,51 @@ defmodule BridgeForTeams.Memberships do
   Org roles (ranked): `owner` > `admin` > `member`.
   Project roles (ranked): `admin` > `user`.
 
-  A user's *effective* project role is the higher of their explicit project
-  grant and the role their org membership implies (org owner/admin ⇒ project
-  admin; org member does not imply Agent Swarm access).
+  A user's *effective* project role on a `"standard"` Project is the higher of
+  their explicit project grant and the role their org membership implies (org
+  owner/admin ⇒ project admin; org member does not imply Agent Swarm access).
+  Under the organization's strict Swarm governance
+  (`BridgeForTeams.SwarmGovernance`) only an org owner's role implies it, and
+  a `"standard"` Project has at most one explicit `"admin"`.
+
+  ## Restricted kinds
+
+  A `"cxo"` or `"privacy"` Project (`restricted_kinds/0`) exists only for the
+  org `owner`. The owner is its admin; nobody else has a role on it, an
+  explicit grant included, and no grant may be written for anyone but an
+  owner (`"cxo"`) or for anyone at all (`"privacy"`). Every Project list,
+  detail and aggregate goes through `project_role/2`,
+  `visible_projects_query/2` or `kind_visible?/2`. The conversations of a
+  `"privacy"` Project are readable by nobody (`conversations_readable?/1`).
+
+  ## Inbound principals
+
+  A write that changes who holds an explicit `"admin"` grant, or who owns the
+  org, enqueues a sync of the affected Projects' inbound principals in its
+  own transaction (`BridgeForTeams.InboundPrincipals`).
   """
   import Ecto.Query
 
-  alias BridgeForTeams.{Observability, Repo, StationMembers, TeamWorkspaceProjection}
-  alias BridgeForTeams.Schema.{OrgMembership, OrgSsoIdentity, Project, ProjectMembership}
+  alias BridgeForTeams.{
+    InboundPrincipals,
+    Observability,
+    Repo,
+    StationMembers,
+    SwarmGovernance,
+    TeamWorkspaceProjection
+  }
+
+  alias BridgeForTeams.Schema.{
+    Organization,
+    OrgMembership,
+    OrgSsoIdentity,
+    Project,
+    ProjectMembership
+  }
 
   @org_rank %{"owner" => 3, "admin" => 2, "member" => 1}
   @project_rank %{"admin" => 2, "user" => 1}
+  @restricted_kinds ~w(cxo privacy)
 
   @doc """
   Add or update a user's org membership/role. Refuses `:last_owner` when the
@@ -42,13 +76,39 @@ defmodule BridgeForTeams.Memberships do
       with :ok <- available_seat(org, existing),
            :ok <- ensure_owner_kept(org_id, existing, role),
            {:ok, membership} <- do_put_org_member(org_id, user_id, role, opts),
-           :ok <- TeamWorkspaceProjection.after_member_role_change(existing, membership) do
+           :ok <- TeamWorkspaceProjection.after_member_role_change(existing, membership),
+           :ok <- after_owner_change(org_id, existing && existing.role, membership.role),
+           :ok <- after_member_joined(org_id, user_id, existing) do
         membership
       else
         {:error, reason} -> Repo.rollback(reason)
       end
     end)
   end
+
+  # Who owns the org is the whitelist of its `"cxo"` Project
+  # (`BridgeForTeams.InboundPrincipals`).
+  defp after_owner_change(_org_id, role, role), do: :ok
+
+  defp after_owner_change(org_id, old_role, new_role) when "owner" in [old_role, new_role],
+    do: InboundPrincipals.enqueue_org_cxo(org_id)
+
+  defp after_owner_change(_org_id, _old_role, _new_role), do: :ok
+
+  # A lead who left the org and comes back leads again: their grants stayed.
+  defp after_member_joined(org_id, user_id, nil),
+    do: InboundPrincipals.enqueue_led_by(org_id, user_id)
+
+  defp after_member_joined(_org_id, _user_id, _existing), do: :ok
+
+  # An explicit lead's grant is a lead principal of the Project
+  # (`BridgeForTeams.InboundPrincipals`).
+  defp after_lead_change(_project_id, role, role), do: :ok
+
+  defp after_lead_change(project_id, old_role, new_role) when "admin" in [old_role, new_role],
+    do: InboundPrincipals.enqueue(project_id)
+
+  defp after_lead_change(_project_id, _old_role, _new_role), do: :ok
 
   defp ensure_owner_kept(org_id, %OrgMembership{role: "owner"}, role) when role != "owner" do
     if count_org_owners(org_id) <= 1, do: {:error, :last_owner}, else: :ok
@@ -85,10 +145,55 @@ defmodule BridgeForTeams.Memberships do
     )
   end
 
-  @doc "Add or update a user's project membership/role."
+  @doc """
+  Add or update a user's project membership/role. Refuses
+  `:restricted_project_grant` for a `"privacy"` Project, and for a `"cxo"`
+  Project unless the user is an org owner. Under strict Swarm governance an
+  `"admin"` grant on a `"standard"` Project that someone else already leads
+  is `:swarm_lead_exists` (`SwarmGovernance.ensure_single_lead/2`).
+  """
   @spec put_project_member(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), keyword()) ::
-          {:ok, ProjectMembership.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, ProjectMembership.t()}
+          | {:error, Ecto.Changeset.t() | :restricted_project_grant | :swarm_lead_exists}
   def put_project_member(project_id, user_id, role, opts \\ []) do
+    with :ok <- grantable(project_id, user_id) do
+      if role == "admin",
+        do: put_project_lead(project_id, user_id, opts),
+        else: do_put_project_member(project_id, user_id, role, opts)
+    end
+  end
+
+  # The lead check and the grant commit together, under the locks the check
+  # takes.
+  defp put_project_lead(project_id, user_id, opts) do
+    Repo.transaction(fn ->
+      with :ok <- SwarmGovernance.ensure_single_lead(project_id, user_id),
+           {:ok, membership} <- do_put_project_member(project_id, user_id, "admin", opts) do
+        membership
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  # A `"privacy"` Project takes no grant; a `"cxo"` one only an org owner's.
+  defp grantable(project_id, user_id) do
+    from(p in Project,
+      left_join: m in OrgMembership,
+      on: m.org_id == p.org_id and m.user_id == ^user_id,
+      where: p.id == ^project_id,
+      select: {p.kind, m.role}
+    )
+    |> Repo.one()
+    |> case do
+      {"privacy", _role} -> {:error, :restricted_project_grant}
+      {"cxo", "owner"} -> :ok
+      {"cxo", _role} -> {:error, :restricted_project_grant}
+      _standard_or_missing -> :ok
+    end
+  end
+
+  defp do_put_project_member(project_id, user_id, role, opts) do
     existing = Repo.get_by(ProjectMembership, project_id: project_id, user_id: user_id)
 
     changeset =
@@ -100,6 +205,9 @@ defmodule BridgeForTeams.Memberships do
       opts,
       fn membership ->
         record_project_member_audit(project_id, user_id, existing, membership, opts)
+      end,
+      fn membership ->
+        after_lead_change(project_id, existing && existing.role, membership.role)
       end
     )
   end
@@ -125,27 +233,145 @@ defmodule BridgeForTeams.Memberships do
   end
 
   @doc """
-  Fetch a user's effective project role (explicit project grant plus org
-  owner/admin override). Returns the higher of the explicit project grant and
-  the org-derived role.
+  Fetch a user's effective project role. On a `"standard"` Project it is the
+  higher of the explicit project grant and the org-derived role (org
+  owner/admin ⇒ `"admin"`; under strict Swarm governance only an org owner
+  ⇒ `"admin"`, so an org admin without a grant has none). On a `"cxo"` or `"privacy"` Project it is
+  `"admin"` for an org owner and nothing for anyone else, whatever grant
+  they hold. One query.
   """
   @spec project_role(Ecto.UUID.t(), Ecto.UUID.t()) :: {:ok, String.t()} | {:error, :not_found}
   def project_role(project_id, user_id) do
-    explicit =
-      case project_grant(project_id, user_id) do
-        {:ok, role} -> role
-        {:error, :not_found} -> nil
-      end
+    from(p in Project,
+      left_join: om in OrgMembership,
+      on: om.org_id == p.org_id and om.user_id == ^user_id,
+      left_join: pm in ProjectMembership,
+      on: pm.project_id == p.id and pm.user_id == ^user_id,
+      left_join: o in Organization,
+      on: o.id == p.org_id,
+      where: p.id == ^project_id,
+      select: {p.kind, om.role, pm.role, o.strict_swarm_governance}
+    )
+    |> Repo.one()
+    |> case do
+      nil ->
+        nil
 
-    derived = org_derived_project_role(project_id, user_id)
-
-    case max_project_role(explicit, derived) do
+      {kind, org_role, explicit, strict} ->
+        effective_project_role(kind, org_role, explicit, strict)
+    end
+    |> case do
       nil -> {:error, :not_found}
       role -> {:ok, role}
     end
   end
 
-  @doc "Fetch a user's explicit Agent Swarm grant role, ignoring org-derived access."
+  defp effective_project_role(kind, org_role, explicit, strict) do
+    cond do
+      kind in @restricted_kinds -> if org_role == "owner", do: "admin"
+      org_role == "owner" -> max_project_role(explicit, "admin")
+      org_role == "admin" and strict != true -> max_project_role(explicit, "admin")
+      true -> explicit
+    end
+  end
+
+  @doc "Whether `user_id` has a role on the Project (`project_role/2`)."
+  @spec project_visible?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
+  def project_visible?(project_id, user_id),
+    do: match?({:ok, _}, project_role(project_id, user_id))
+
+  @doc "The Project kinds that exist only for the org owner: `\"cxo\"` and `\"privacy\"`."
+  @spec restricted_kinds() :: [String.t()]
+  def restricted_kinds, do: @restricted_kinds
+
+  @doc "Whether `kind` is a restricted kind (`restricted_kinds/0`)."
+  @spec restricted_kind?(term()) :: boolean()
+  def restricted_kind?(kind), do: kind in @restricted_kinds
+
+  @doc """
+  Whether a holder of `org_role` may see Projects of `kind` in org-wide lists
+  and aggregates: every kind for an org `owner`, only `"standard"` for anyone
+  else (`nil` for no membership).
+  """
+  @spec kind_visible?(String.t(), String.t() | nil) :: boolean()
+  def kind_visible?(kind, org_role), do: kind in visible_kinds(org_role)
+
+  @doc "The Project kinds `kind_visible?/2` admits for `org_role`."
+  @spec visible_kinds(String.t() | nil) :: [String.t()]
+  def visible_kinds("owner"), do: Project.kinds()
+  def visible_kinds(_org_role), do: ["standard"]
+
+  @doc """
+  The Project kinds a holder of `org_role` may converse with or send work
+  to (Team Workspace swarms, personal handoffs, Task Requests): those of
+  `visible_kinds/1` without `"privacy"`, whose conversations nobody reads.
+  """
+  @spec conversable_kinds(String.t() | nil) :: [String.t()]
+  def conversable_kinds(org_role), do: visible_kinds(org_role) -- ["privacy"]
+
+  @doc """
+  The non-archived Projects of `org_id` on which `user_id` has a role
+  (`project_role/2`), as a query with the named binding `:project`.
+  """
+  @spec visible_projects_query(Ecto.UUID.t(), Ecto.UUID.t()) :: Ecto.Query.t()
+  def visible_projects_query(org_id, user_id) do
+    from(p in Project,
+      as: :project,
+      where: p.org_id == ^org_id and is_nil(p.archived_at),
+      where:
+        (p.kind not in ^@restricted_kinds and
+           (exists(
+              from(m in OrgMembership,
+                join: o in Organization,
+                on: o.id == m.org_id,
+                where:
+                  m.org_id == ^org_id and m.user_id == ^user_id and
+                    (m.role == "owner" or
+                       (m.role == "admin" and not o.strict_swarm_governance))
+              )
+            ) or
+              exists(
+                from(m in ProjectMembership,
+                  where: m.project_id == parent_as(:project).id and m.user_id == ^user_id
+                )
+              ))) or
+          (p.kind in ^@restricted_kinds and
+             exists(
+               from(m in OrgMembership,
+                 where: m.org_id == ^org_id and m.user_id == ^user_id and m.role == "owner"
+               )
+             ))
+    )
+  end
+
+  @doc """
+  Whether anyone may read the Project's conversations through CFT. A
+  `"privacy"` Project's conversations are readable by nobody, its org owner
+  included; the owner keeps only its settings, app bindings and lifecycle.
+  """
+  @spec conversations_readable?(Project.t()) :: boolean()
+  def conversations_readable?(%Project{kind: "privacy"}), do: false
+  def conversations_readable?(%Project{}), do: true
+
+  @doc """
+  The user ids holding an explicit `"admin"` grant on the Project, ordered.
+  Reads only `project_memberships`: it never adds the org-derived role of
+  `project_role/2`. For callers that authorize by an explicit assignment.
+  """
+  @spec explicit_project_admin_ids(Ecto.UUID.t()) :: [Ecto.UUID.t()]
+  def explicit_project_admin_ids(project_id) do
+    from(m in ProjectMembership,
+      where: m.project_id == ^project_id and m.role == "admin",
+      order_by: [asc: m.created_at, asc: m.user_id],
+      select: m.user_id
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  Fetch a user's explicit Agent Swarm grant role, ignoring org-derived access
+  (the explicit counterpart of `project_role/2`).
+  """
   @spec project_grant(Ecto.UUID.t(), Ecto.UUID.t()) :: {:ok, String.t()} | {:error, :not_found}
   def project_grant(project_id, user_id) do
     case Repo.get_by(ProjectMembership, project_id: project_id, user_id: user_id) do
@@ -395,14 +621,10 @@ defmodule BridgeForTeams.Memberships do
   def remove_org_member_in_tx(org_id, user_id, opts \\ []) do
     Repo.transaction(fn ->
       lock_org!(org_id)
+      existing = Repo.get_by(OrgMembership, org_id: org_id, user_id: user_id)
 
       remove_result =
-        with :ok <-
-               ensure_owner_kept(
-                 org_id,
-                 Repo.get_by(OrgMembership, org_id: org_id, user_id: user_id),
-                 nil
-               ) do
+        with :ok <- ensure_owner_kept(org_id, existing, nil) do
           if audit_enabled?(opts) do
             remove_org_member_with_audit(org_id, user_id, opts)
           else
@@ -411,6 +633,8 @@ defmodule BridgeForTeams.Memberships do
         end
 
       with :ok <- remove_result,
+           :ok <- after_owner_change(org_id, existing && existing.role, nil),
+           :ok <- InboundPrincipals.enqueue_led_by(org_id, user_id),
            {:ok, cascade_sync} <-
              BridgeForTeams.TeamWorkspaceBindings.cascade_suspend_in_tx(org_id, user_id, opts) do
         %{
@@ -496,11 +720,17 @@ defmodule BridgeForTeams.Memberships do
       user_id,
       fn -> StationMembers.project_groups(project_id) end,
       fn ->
-        if audit_enabled?(opts) do
-          remove_project_member_with_audit(project_id, user_id, opts)
-        else
-          delete_project_member(project_id, user_id)
-        end
+        existing = Repo.get_by(ProjectMembership, project_id: project_id, user_id: user_id)
+
+        removed =
+          if audit_enabled?(opts) do
+            remove_project_member_with_audit(project_id, user_id, opts)
+          else
+            delete_project_member(project_id, user_id)
+          end
+
+        with :ok <- removed,
+             do: after_lead_change(project_id, existing && existing.role, nil)
       end
     )
   end
@@ -588,10 +818,16 @@ defmodule BridgeForTeams.Memberships do
   # Membership writes run in a transaction so the audit row and the Salix
   # owner-email reconcile row (transactional outbox) commit atomically with
   # the membership itself.
-  defp insert_or_update_with_optional_audit(changeset, opts, audit_fun) do
+  defp insert_or_update_with_optional_audit(
+         changeset,
+         opts,
+         audit_fun,
+         after_write \\ fn _membership -> :ok end
+       ) do
     Repo.transaction(fn ->
       with {:ok, membership} <- Repo.insert_or_update(changeset),
-           {:ok, _audit} <- maybe_audit(opts, audit_fun, membership) do
+           {:ok, _audit} <- maybe_audit(opts, audit_fun, membership),
+           :ok <- after_write.(membership) do
         membership
       else
         {:error, reason} -> Repo.rollback(reason)
@@ -838,26 +1074,7 @@ defmodule BridgeForTeams.Memberships do
     end
   end
 
-  # Org owner/admin membership on the project's org implies project admin.
-  # Ordinary org membership does not grant Agent Swarm access.
-  defp org_derived_project_role(project_id, user_id) do
-    from(p in Project,
-      join: m in OrgMembership,
-      on: m.org_id == p.org_id,
-      where: p.id == ^project_id and m.user_id == ^user_id,
-      select: m.role
-    )
-    |> Repo.one()
-    |> case do
-      nil -> nil
-      org_role when org_role in ["owner", "admin"] -> "admin"
-      "member" -> nil
-    end
-  end
-
-  defp max_project_role(nil, nil), do: nil
   defp max_project_role(nil, b), do: b
-  defp max_project_role(a, nil), do: a
 
   defp max_project_role(a, b) do
     if @project_rank[a] >= @project_rank[b], do: a, else: b

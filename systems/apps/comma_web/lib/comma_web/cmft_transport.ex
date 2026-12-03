@@ -27,7 +27,20 @@ defmodule CommaWeb.CmftTransport do
   @default_ack_timeout_ms 2_500
   @default_workspace_timeout_ms 5_000
 
-  @type target :: %{kind: :station | :workspace, id: String.t()}
+  @typedoc """
+  A dispatch target. A workspace target from `targets/3` also carries the
+  `run_id` of the connector run its readiness check just read, so a
+  `dispatch/4` in the same call path sends there without reading the device
+  again. It is never kept across calls: a stale run fails that one dispatch
+  as transient, like a disconnect.
+  """
+  @type target ::
+          %{kind: :station, id: String.t()}
+          | %{
+              required(:kind) => :workspace,
+              required(:id) => String.t(),
+              optional(:run_id) => String.t()
+            }
 
   @doc "Eligible targets of a Project for `thread_key`, affinity first."
   @spec targets(map(), String.t() | nil, keyword()) :: [target()]
@@ -65,18 +78,22 @@ defmodule CommaWeb.CmftTransport do
         :error -> group_id |> StationPresence.online() |> MapSet.to_list()
       end
 
-    CmftControl.eligible_station_ids(project_ctx.project_id, online_station_ids: online)
+    CmftControl.eligible_station_ids(project_ctx.project_id,
+      online_station_ids: online,
+      require_quota: Keyword.get(opts, :require_quota, false)
+    )
   end
 
   @doc """
-  The bound workspace as a target, when it is connected and said `cmft_v2`.
+  The bound workspace as a target, when it is connected and said `cmft_v2`,
+  with the `run_id` of its connector run.
   """
   def workspace_target(project_ctx, opts \\ []) do
     device_id = project_ctx[:cmft_workspace_device_id]
 
     with true <- is_binary(device_id) and device_id != "",
-         {:ok, _run_id} <- workspace_run(project_ctx, device_id, opts) do
-      %{kind: :workspace, id: device_id}
+         {:ok, run_id} <- workspace_run(project_ctx, device_id, opts) do
+      %{kind: :workspace, id: device_id, run_id: run_id}
     else
       _ -> nil
     end
@@ -134,11 +151,26 @@ defmodule CommaWeb.CmftTransport do
 
   @doc """
   The `session_mcp` a frame carries for `target`: the CFT MCP server, with the
-  station key (station) or a fresh scoped bearer token (workspace).
+  station key (station) or a fresh scoped bearer token (workspace). The token
+  signs `source_message_ids`, the ids of the input the frame carries, and
+  `request` (`%{srq_id: id, thread_key: "cft_req:" <> id}`) for a Swarm Task
+  Request's own thread.
   """
-  @spec session_mcp(target(), map(), map()) :: {:ok, map()} | {:error, term()}
-  def session_mcp(%{kind: :station, id: station_id}, project_ctx, identity) do
-    with {:ok, token} <- session_token(project_ctx, identity, station_id: station_id) do
+  @spec session_mcp(target(), map(), map(), [String.t()], map()) ::
+          {:ok, map()} | {:error, term()}
+  def session_mcp(target, project_ctx, identity, source_message_ids \\ [], request \\ %{})
+
+  def session_mcp(
+        %{kind: :station, id: station_id},
+        project_ctx,
+        identity,
+        source_message_ids,
+        request
+      ) do
+    with {:ok, token} <-
+           session_token(project_ctx, identity, source_message_ids, request,
+             station_id: station_id
+           ) do
       {:ok,
        %{
          "cft" => %{
@@ -154,8 +186,15 @@ defmodule CommaWeb.CmftTransport do
     end
   end
 
-  def session_mcp(%{kind: :workspace, id: device_id}, project_ctx, identity) do
-    with {:ok, token} <- session_token(project_ctx, identity, device_id: device_id) do
+  def session_mcp(
+        %{kind: :workspace, id: device_id},
+        project_ctx,
+        identity,
+        source_message_ids,
+        request
+      ) do
+    with {:ok, token} <-
+           session_token(project_ctx, identity, source_message_ids, request, device_id: device_id) do
       {:ok,
        %{
          "cft" => %{
@@ -170,16 +209,21 @@ defmodule CommaWeb.CmftTransport do
     end
   end
 
-  defp session_token(project_ctx, identity, [{target_key, target_id}]) do
+  defp session_token(project_ctx, identity, source_message_ids, request, [
+         {target_key, target_id}
+       ]) do
     claims =
       Map.put(
         %{
+          srq_id: request[:srq_id],
+          thread_key: request[:thread_key],
           tenant_id: project_ctx[:salix_tenant_id] || project_ctx[:tenant_id],
           group_id: project_ctx[:salix_group_id] || project_ctx[:group_id],
           project_id: project_ctx.project_id,
           agent_id: identity.agent_id,
           cft_session_id: identity.cft_session_id,
-          role: identity.role
+          role: identity.role,
+          source_message_ids: source_message_ids
         },
         target_key,
         target_id
@@ -274,10 +318,15 @@ defmodule CommaWeb.CmftTransport do
     end
   end
 
-  def dispatch(%{kind: :workspace, id: device_id}, %{"id" => _} = frame, project_ctx, opts) do
+  def dispatch(
+        %{kind: :workspace, id: device_id} = target,
+        %{"id" => _} = frame,
+        project_ctx,
+        opts
+      ) do
     timeout = Keyword.get(opts, :workspace_timeout_ms, @default_workspace_timeout_ms)
 
-    with {:ok, run_id} <- workspace_run(project_ctx, device_id, opts) do
+    with {:ok, run_id} <- target_run(target, project_ctx, device_id, opts) do
       params = Map.delete(frame, "type")
 
       case connector().request(run_id, "cmft.dispatch", params, timeout: timeout) do
@@ -305,6 +354,15 @@ defmodule CommaWeb.CmftTransport do
   catch
     :exit, _ -> {:error, :station_disconnected}
   end
+
+  # The run `targets/3` read for this target; a target built without one
+  # reads the device now.
+  defp target_run(%{run_id: run_id}, _project_ctx, _device_id, _opts)
+       when is_binary(run_id) and run_id != "",
+       do: {:ok, run_id}
+
+  defp target_run(_target, project_ctx, device_id, opts),
+    do: workspace_run(project_ctx, device_id, opts)
 
   @doc "Whether a dispatch failure is transient (retry later, maybe elsewhere)."
   def transient?({:error, reason}), do: transient?(reason)

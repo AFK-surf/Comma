@@ -10,8 +10,7 @@ defmodule SalixWeb.SiteServingTest do
       thumbnail probing
     * `/_api/` site APIs: `_api.json` gating, CORS, bearer auth, storage
       rules, document CRUD + list paging + the 10-namespace cap, and the
-      LLM proxy (sync + SSE streaming + rate limiting + billing) against a
-      mock OpenAI-compatible provider
+      disabled `/_api/llm/chat` endpoint
     * tenant API URLs flipping to the subdomain form when a sites domain is
       configured
   """
@@ -1184,37 +1183,9 @@ defmodule SalixWeb.SiteServingTest do
     assert resp.body =~ "too many site document namespaces"
   end
 
-  # ---- LLM proxy ----
+  # ---- LLM proxy (disabled) ----
 
-  defp setup_llm_agent(a, llm_config) do
-    start_supervised!(
-      {Bandit,
-       plug: MockProvider,
-       port: 0,
-       startup_log: false,
-       thousand_island_options: [supervisor_options: [name: __MODULE__.MockServer]]}
-    )
-
-    {:ok, {_addr, port}} = ThousandIsland.listener_info(__MODULE__.MockServer)
-
-    # The Agent follows the platform model of its role.
-    SalixAgent.TestSupport.configure_platform_tier!(
-      "worker",
-      "http://127.0.0.1:#{port}",
-      "mock-model",
-      %{"max_tokens" => 50}
-    )
-
-    write_files!(a, [
-      {"/.salix/websites/docs/index.html", "<html>ok</html>"},
-      {"/.salix/websites/docs/_api.json", Jason.encode!(%{"llm" => llm_config})}
-    ])
-  end
-
-  test "LLM proxy: model forced from the agent model, max_tokens clamped, billing recorded", %{
-    agent: a,
-    encoded: e
-  } do
+  defp put_billing_owner!(a) do
     {:ok, agent} = SalixAgent.Control.get(a)
 
     {:ok, _group} =
@@ -1229,170 +1200,81 @@ defmodule SalixWeb.SiteServingTest do
         }
       })
 
-    setup_llm_agent(a, %{"enabled" => true})
-    docs = site_host("docs", e)
-    json = [{"Content-Type", "application/json"}]
-
-    body =
-      Jason.encode!(%{
-        "model" => "attacker-chosen-model",
-        "messages" => [%{"role" => "user", "content" => "hi"}],
-        "max_tokens" => 9_999
-      })
-
-    resp = request("POST", docs, "/_api/llm/chat", json, body)
-    assert resp.status == 200
-
-    # The provider saw the agent model and its clamped max_tokens.
-    settle_receive({:provider_request, provider_req})
-    assert provider_req["model"] == "mock-model"
-    assert provider_req["max_tokens"] == 50
-    assert provider_req["prompt_cache_key"] == a
-
-    # Response is willow's ChatResponse projection (provider extras dropped).
-    decoded = Jason.decode!(resp.body)
-
-    assert decoded == %{
-             "id" => "resp-1",
-             "object" => "chat.completion",
-             "choices" => [
-               %{
-                 "index" => 0,
-                 "message" => %{
-                   "role" => "assistant",
-                   "content" => "model=mock-model max_tokens=50"
-                 },
-                 "finish_reason" => "stop"
-               }
-             ],
-             "usage" => %{
-               "prompt_tokens" => 10,
-               "completion_tokens" => 5,
-               "total_tokens" => 15,
-               "prompt_tokens_details" => %{"cached_tokens" => 4}
-             }
-           }
-
-    settle_receive(
-      {:site_meter_before,
-       %{
-         entrypoint: "site_llm",
-         salix_agent_id: ^a,
-         billing_account_id: "ba_site",
-         group_id: group_id
-       }}
-    )
-
-    assert group_id == agent["group_id"]
-
-    settle_receive(
-      {:site_meter_after,
-       %{
-         status: "ok",
-         entrypoint: "site_llm",
-         billing_account_id: "ba_site",
-         model: "mock-model",
-         usage: %{
-           "prompt_tokens" => 10,
-           "completion_tokens" => 5,
-           "total_tokens" => 15,
-           "cache_read_input_tokens" => 4
-         }
-       }}
-    )
-
-    # Validation: messages required.
-    resp = request("POST", docs, "/_api/llm/chat", json, Jason.encode!(%{"messages" => []}))
-    assert resp.status == 400
-    assert resp.body =~ "Messages required"
+    agent
   end
 
-  test "LLM proxy: disabled / auth", %{agent: a, encoded: e} do
-    setup_llm_agent(a, %{"enabled" => true, "require_auth" => true})
+  defp setup_llm_agent(a, api_config) do
+    start_supervised!(
+      {Bandit,
+       plug: MockProvider,
+       port: 0,
+       startup_log: false,
+       thousand_island_options: [supervisor_options: [name: __MODULE__.MockServer]]}
+    )
+
+    {:ok, {_addr, port}} = ThousandIsland.listener_info(__MODULE__.MockServer)
+
+    SalixAgent.TestSupport.configure_platform_tier!(
+      "worker",
+      "http://127.0.0.1:#{port}",
+      "mock-model",
+      %{"max_tokens" => 50}
+    )
 
     write_files!(a, [
-      {"/.salix/websites/off/_api.json", Jason.encode!(%{"llm" => %{"enabled" => false}})}
+      {"/.salix/websites/docs/index.html", "<html>ok</html>"},
+      {"/.salix/websites/docs/_api.json", Jason.encode!(api_config)}
     ])
+  end
+
+  test "LLM proxy is disabled even when _api.json enables it, while documents still work", %{
+    agent: a,
+    encoded: e
+  } do
+    put_billing_owner!(a)
+
+    setup_llm_agent(a, %{
+      "llm" => %{"enabled" => true, "require_auth" => false},
+      "storage" => %{
+        "default_policy" => "deny",
+        "rules" => [
+          %{
+            "key_prefix" => "public/",
+            "operations" => ["read", "write"],
+            "require_auth" => false
+          }
+        ]
+      }
+    })
 
     docs = site_host("docs", e)
     json = [{"Content-Type", "application/json"}]
     body = Jason.encode!(%{"messages" => [%{"role" => "user", "content" => "hi"}]})
 
-    # Disabled site.
-    resp = request("POST", site_host("off", e), "/_api/llm/chat", json, body)
-    assert resp.status == 404
-    assert resp.body =~ "LLM API not enabled"
-
-    # require_auth.
-    assert request("POST", docs, "/_api/llm/chat", json, body).status == 401
-
-    # _api.json bearer tokens are absent → any token fails.
-    assert request(
-             "POST",
-             docs,
-             "/_api/llm/chat",
-             json ++ [{"Authorization", "Bearer nope"}],
-             body
-           ).status == 401
-  end
-
-  test "LLM proxy: rate limit sliding window → 429 + Retry-After", %{agent: a, encoded: e} do
-    setup_llm_agent(a, %{"enabled" => true, "rate_limit_rpm" => 2})
-    docs = site_host("docs", e)
-    json = [{"Content-Type", "application/json"}]
-    body = Jason.encode!(%{"messages" => [%{"role" => "user", "content" => "hi"}]})
-
-    assert request("POST", docs, "/_api/llm/chat", json, body).status == 200
-    assert request("POST", docs, "/_api/llm/chat", json, body).status == 200
-
     resp = request("POST", docs, "/_api/llm/chat", json, body)
-    assert resp.status == 429
-    assert resp.headers["retry-after"] == "60"
-    assert resp.body =~ "Rate limit exceeded"
-  end
+    assert resp.status == 410
+    assert resp.body =~ "Site LLM API is disabled"
 
-  test "LLM proxy streaming: SSE forwarding with [DONE] + metering", %{agent: a, encoded: e} do
-    setup_llm_agent(a, %{"enabled" => true})
-    docs = site_host("docs", e)
-    json = [{"Content-Type", "application/json"}]
+    refute_received {:provider_request, _}
+    refute_received {:site_meter_before, _}
+    refute_received {:site_meter_after, _}
 
-    body =
-      Jason.encode!(%{
-        "messages" => [%{"role" => "user", "content" => "hi"}],
-        "stream" => true
-      })
+    SystemsRuntime.put_env(:salix_agent, :storage_authorization_mod, AllowingStorageAuthorizer)
 
-    resp = request("POST", docs, "/_api/llm/chat", json, body)
-    assert resp.status == 200
-    assert resp.headers["content-type"] =~ "text/event-stream"
+    put_resp =
+      request(
+        "PUT",
+        docs,
+        "/_api/documents/public/hello",
+        json,
+        Jason.encode!(%{"value" => %{"ok" => true}})
+      )
 
-    events =
-      resp.body
-      |> String.split("\n\n", trim: true)
-      |> Enum.map(&String.replace_prefix(&1, "data: ", ""))
+    assert put_resp.status == 200
 
-    assert List.last(events) == "[DONE]"
-
-    deltas =
-      events
-      |> Enum.drop(-1)
-      |> Enum.map(&Jason.decode!/1)
-      |> Enum.flat_map(fn chunk ->
-        for c <- chunk["choices"], text = c["delta"]["content"], is_binary(text), do: text
-      end)
-
-    assert Enum.join(deltas, "") == "Hello"
-
-    settle_receive(
-      {:site_meter_after,
-       %{
-         status: "ok",
-         usage: %{
-           "prompt_tokens" => 7,
-           "completion_tokens" => 2
-         }
-       }}
-    )
+    get_resp = request("GET", docs, "/_api/documents/public/hello")
+    assert get_resp.status == 200
+    assert Jason.decode!(get_resp.body)["value"] == %{"ok" => true}
   end
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)

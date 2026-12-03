@@ -103,4 +103,114 @@ defmodule SalixMeetNativeTest do
   test "a join without a meeting id is rejected" do
     assert SalixMeetNative.join(%{"meet_url" => "x"}, []) == {:error, :missing_meeting_id}
   end
+
+  test "different groups can join the same Google Meet concurrently as guests while same group is deduplicated" do
+    test = self()
+    url = "https://meet.google.com/mno-pqrs-tuv"
+
+    opts = [
+      deliver: fn event -> send(test, {:delivered, event}) && :ok end,
+      session_module: FakeSession,
+      session: [test_pid: test]
+    ]
+
+    first = "grp-a-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    second = "grp-b-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    dup_first = "grp-a-dup-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, pid1, :started} =
+             SalixMeetNative.join(
+               %{"meeting_id" => first, "group_id" => "grp_1", "meet_url" => url},
+               opts
+             )
+
+    assert {:ok, pid2, :started} =
+             SalixMeetNative.join(
+               %{"meeting_id" => second, "group_id" => "grp_2", "meet_url" => url},
+               opts
+             )
+
+    assert pid1 != pid2
+
+    assert {:error, :meet_in_use} =
+             SalixMeetNative.join(
+               %{"meeting_id" => dup_first, "group_id" => "grp_1", "meet_url" => url},
+               opts
+             )
+
+    assert :ok = SalixMeetNative.leave(first)
+    assert :ok = SalixMeetNative.leave(second)
+  end
+
+  test "authenticated profile lock prevents two groups from using the same Google profile on one Meet" do
+    test = self()
+    url = "https://meet.google.com/pro-file-lck"
+
+    first = "prof-a-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    second = "prof-b-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    third = "prof-c-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    opts_profile_a = [
+      deliver: fn event -> send(test, {:delivered, event}) && :ok end,
+      session_module: FakeSession,
+      session: [test_pid: test, profile: "bot-01"]
+    ]
+
+    opts_profile_b = [
+      deliver: fn event -> send(test, {:delivered, event}) && :ok end,
+      session_module: FakeSession,
+      session: [test_pid: test, profile: "bot-02"]
+    ]
+
+    assert {:ok, _pid1, :started} =
+             SalixMeetNative.join(
+               %{"meeting_id" => first, "group_id" => "grp_1", "meet_url" => url},
+               opts_profile_a
+             )
+
+    assert {:error, :meet_in_use} =
+             SalixMeetNative.join(
+               %{"meeting_id" => second, "group_id" => "grp_2", "meet_url" => url},
+               opts_profile_a
+             )
+
+    assert {:ok, _pid3, :started} =
+             SalixMeetNative.join(
+               %{"meeting_id" => third, "group_id" => "grp_2", "meet_url" => url},
+               opts_profile_b
+             )
+
+    assert :ok = SalixMeetNative.leave(first)
+    assert :ok = SalixMeetNative.leave(third)
+  end
+
+  test "max_duration_seconds leaves gracefully after admission and delivers done" do
+    test = self()
+    meeting_id = "maxdur-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    request = %{
+      "meeting_id" => meeting_id,
+      "group_id" => "grp_dur",
+      "meet_url" => "https://meet.google.com/dur-atio-ncp",
+      "max_duration_seconds" => 10
+    }
+
+    opts = [
+      deliver: fn event -> send(test, {:delivered, event}) && :ok end,
+      session_module: FakeSession,
+      session: [test_pid: test]
+    ]
+
+    assert {:ok, pid, :started} = SalixMeetNative.join(request, opts)
+    settle_receive({:fake_session, session, _})
+    FakeSession.emit(session, {:status, %{self: "joined"}})
+    settle_receive({:delivered, %{"joiner_event" => %{"status" => "in_meeting"}}})
+
+    SystemsClock.run_for(10_500)
+    settle_receive({:delivered, %{"event_id" => event_id, "status" => "done"}})
+    assert event_id == meeting_id <> ":runtime:done"
+
+    ref = Process.monitor(pid)
+    settle_receive({:DOWN, ^ref, :process, ^pid, _})
+  end
 end

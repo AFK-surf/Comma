@@ -192,7 +192,11 @@ defmodule SalixAgent.DecideFixture do
         {:decision_meter_before, fact}
       )
 
-      if SystemsRuntime.get_env(:salix_agent, :decide_test_deny), do: {:error, :denied}, else: :ok
+      case SystemsRuntime.get_env(:salix_agent, :decide_test_deny) do
+        %{} = decision -> {:error, {:billing_unavailable, decision}}
+        deny when deny in [nil, false] -> :ok
+        _deny -> {:error, :denied}
+      end
     end
 
     def after_llm_call(fact) do

@@ -1061,6 +1061,17 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  # A colleague's avatar on People, before the account connects to them.
+  get "/v1/comma/workspaces/:workspace_id/team-colleagues/:colleague_workspace_id/avatar/:avatar_id",
+    workspace_policy: :operation do
+    CommaWeb.TaskRequestEndpoints.colleague_avatar(
+      conn,
+      workspace_id,
+      colleague_workspace_id,
+      avatar_id
+    )
+  end
+
   # The CFT org icon of the caller's own Team Workspace. The workspace list
   # sends only `org_icon_url` (versioned by `?v=<org_icon_hash>`), never the
   # icon bytes.
@@ -1069,10 +1080,16 @@ defmodule CommaWeb.Router do
       case Comma.TeamWorkspaces.org_icon(user, session, workspace_id) do
         {:ok, %{content_type: content_type, body: body, etag: etag}} ->
           quoted = ~s("#{etag}")
+          conn = Plug.Conn.fetch_query_params(conn)
+
+          cache_control =
+            if conn.query_params["v"] == etag,
+              do: "private, max-age=86400",
+              else: "private, no-cache"
 
           conn =
             conn
-            |> put_resp_header("cache-control", "private, max-age=86400")
+            |> put_resp_header("cache-control", cache_control)
             |> put_resp_header("etag", quoted)
             |> put_resp_header("x-content-type-options", "nosniff")
 
@@ -2902,6 +2919,11 @@ defmodule CommaWeb.Router do
     CommaWeb.TaskRequestEndpoints.list_incoming(conn, workspace_id)
   end
 
+  get "/v1/comma/workspaces/:workspace_id/task-requests/:request_id",
+    workspace_policy: :operation do
+    CommaWeb.TaskRequestEndpoints.incoming_detail(conn, workspace_id, request_id)
+  end
+
   post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/accept",
     workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.accept(conn, workspace_id, request_id)
@@ -3042,6 +3064,16 @@ defmodule CommaWeb.Router do
   post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/pull-request/merge",
     workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.merge_pull_request(conn, workspace_id, task_id)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/coding/sandbox/keepalive",
+    workspace_policy: :operation do
+    CommaWeb.Coding.Endpoints.keepalive(conn, workspace_id)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/coding/sandbox/keepalive/release",
+    workspace_policy: :operation do
+    CommaWeb.Coding.Endpoints.release_keepalive(conn, workspace_id)
   end
 
   post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/terminal",
@@ -4280,6 +4312,59 @@ defmodule CommaWeb.Router do
              conn.body_params || %{}
            ) do
         {:ok, task} -> send_json(conn, 200, task)
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/groups/:group_id/personal-meetings/join" do
+    with_user(conn, fn user, session ->
+      case Comma.PersonalMeetings.join(user, session, group_id, conn.body_params || %{}) do
+        {:ok, meeting} -> send_json(conn, 200, meeting)
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/groups/:group_id/personal-meetings/:meeting_id/leave" do
+    with_user(conn, fn user, session ->
+      case Comma.PersonalMeetings.leave(user, session, group_id, meeting_id) do
+        {:ok, result} -> send_json(conn, 200, result)
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/v1/comma/groups/:group_id/personal-meetings" do
+    with_user(conn, fn user, session ->
+      limit = parse_int(conn.query_params["limit"], 25)
+      status = conn.query_params["status"] || "all"
+
+      case Comma.PersonalMeetings.list(user, session, group_id, limit: limit, status: status) do
+        {:ok, result} -> send_json(conn, 200, result)
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/v1/comma/groups/:group_id/personal-meetings/settings" do
+    with_user(conn, fn user, session ->
+      case Comma.PersonalMeetings.get_settings(user, session, group_id) do
+        {:ok, settings} -> send_json(conn, 200, settings)
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/groups/:group_id/personal-meetings/settings" do
+    with_user(conn, fn user, session ->
+      case Comma.PersonalMeetings.update_settings(
+             user,
+             session,
+             group_id,
+             conn.body_params || %{}
+           ) do
+        {:ok, settings} -> send_json(conn, 200, settings)
         {:error, reason} -> comma_error(conn, reason)
       end
     end)
@@ -5958,6 +6043,8 @@ defmodule CommaWeb.Router do
           |> with_station_tasks(conn.query_params["with"])
           |> with_task_requests(conn.query_params["with"], user)
           |> with_swarm_task_requests(conn.query_params["with"], user, session)
+          |> with_team_colleagues(conn.query_params["with"])
+          |> with_team_org(conn.query_params["with"])
 
         send_task_list_sse(conn, stream_context, wait_ms)
 
@@ -6000,6 +6087,32 @@ defmodule CommaWeb.Router do
   end
 
   defp with_task_requests(stream_context, _with, _user), do: stream_context
+
+  # `?with=team_colleagues`: in a team Workspace, the stream also says when a
+  # member of its org joined or left (`team_colleagues_invalidated`), so People
+  # reads its colleagues again.
+  defp with_team_colleagues(%{conversation_id: nil, workspace: workspace} = context, with)
+       when is_binary(with) do
+    if "team_colleagues" in String.split(with, ",") and
+         Comma.TeamWorkspaces.subscribe_colleagues(workspace) == :ok,
+       do: Map.put(context, :team_colleagues, workspace["org_id"]),
+       else: context
+  end
+
+  defp with_team_colleagues(context, _with), do: context
+
+  # `?with=team_org`: in a team Workspace, the stream also says when the org's
+  # projected profile (name, slug, icon, status, model policy) changed
+  # (`team_org_invalidated`), so the client reads its workspaces again.
+  defp with_team_org(%{conversation_id: nil, workspace: workspace} = context, with)
+       when is_binary(with) do
+    if "team_org" in String.split(with, ",") and
+         Comma.TeamWorkspaces.subscribe_org(workspace) == :ok,
+       do: Map.put(context, :team_org, workspace["org_id"]),
+       else: context
+  end
+
+  defp with_team_org(context, _with), do: context
 
   defp with_swarm_task_requests(
          %{conversation_id: nil, workspace: workspace} = context,
@@ -7675,6 +7788,39 @@ defmodule CommaWeb.Router do
   defp comma_error(conn, :not_found), do: send_error(conn, 404, :not_found)
   defp comma_error(conn, :forbidden), do: send_error(conn, 403, :forbidden)
 
+  defp comma_error(conn, reason)
+       when reason in [
+              :guest_workspace_not_supported,
+              :team_workspace_not_supported,
+              :personal_meeting_bot_disabled,
+              :personal_meeting_not_supported
+            ],
+       do: send_error(conn, 403, reason)
+
+  defp comma_error(conn, {:task_upload_unavailable, _name}),
+    do: send_error(conn, 404, :task_upload_unavailable)
+
+  defp comma_error(conn, :personal_meeting_concurrency_limit),
+    do: send_error(conn, 429, :personal_meeting_concurrency_limit)
+
+  defp comma_error(conn, :personal_meeting_settings_unavailable),
+    do: send_error(conn, 503, :personal_meeting_settings_unavailable)
+
+  defp comma_error(conn, reason)
+       when reason in [
+              :invalid_meet_url,
+              :invalid_personal_meeting_settings,
+              :invalid_personal_meeting_request,
+              :invalid_meeting_id
+            ],
+       do: send_error(conn, 400, reason)
+
+  defp comma_error(conn, :meeting_runtime_not_configured),
+    do: send_error(conn, 503, :meeting_runtime_not_configured)
+
+  defp comma_error(conn, :unsupported_leave_runtime),
+    do: send_error(conn, 422, :unsupported_leave_runtime)
+
   defp comma_error(conn, :model_not_user_selectable),
     do: send_error(conn, 403, :model_not_user_selectable)
 
@@ -7835,6 +7981,9 @@ defmodule CommaWeb.Router do
 
   defp linear_integration_error(conn, :linear_agent_unavailable),
     do: send_error(conn, 503, :linear_agent_unavailable)
+
+  defp linear_integration_error(conn, :bft_subsystem_unavailable),
+    do: send_error(conn, 503, :bft_subsystem_unavailable)
 
   defp linear_integration_error(conn, :invalid_linear_install_attempt),
     do: send_error(conn, 400, :invalid_linear_install_attempt)
@@ -8492,12 +8641,12 @@ defmodule CommaWeb.Router do
     %{
       "voice" => prefs["voice"],
       "custom_voice" => if(is_map(custom), do: public_custom_voice(custom)),
-      "router_calls" => prefs["router_calls"] == true
+      "router_calls" => prefs["router_calls"] != false
     }
   end
 
   defp public_voice_preferences(_prefs),
-    do: %{"voice" => nil, "custom_voice" => nil, "router_calls" => false}
+    do: %{"voice" => nil, "custom_voice" => nil, "router_calls" => true}
 
   # The provider's voice ID stays inside; `sample_key`, made from it, names
   # the voice's samples a client keeps (a new voice, a new key).
@@ -10214,6 +10363,50 @@ defmodule CommaWeb.Router do
               task_list_sse_loop(conn, deadline_ms, stream_context, owner_ref, heartbeat_at_ms)
             end
 
+          {:team_colleagues_changed, org_id} ->
+            if is_binary(org_id) and stream_context[:team_colleagues] == org_id do
+              case chunk_event(conn, "team_colleagues_invalidated", %{
+                     "type" => "team_colleagues_invalidated",
+                     "group_id" => stream_context.group_id
+                   }) do
+                {:ok, conn} ->
+                  task_list_sse_loop(
+                    conn,
+                    deadline_ms,
+                    stream_context,
+                    owner_ref,
+                    heartbeat_at_ms
+                  )
+
+                _error ->
+                  conn
+              end
+            else
+              task_list_sse_loop(conn, deadline_ms, stream_context, owner_ref, heartbeat_at_ms)
+            end
+
+          {:team_org_changed, org_id} ->
+            if is_binary(org_id) and stream_context[:team_org] == org_id do
+              case chunk_event(conn, "team_org_invalidated", %{
+                     "type" => "team_org_invalidated",
+                     "group_id" => stream_context.group_id
+                   }) do
+                {:ok, conn} ->
+                  task_list_sse_loop(
+                    conn,
+                    deadline_ms,
+                    stream_context,
+                    owner_ref,
+                    heartbeat_at_ms
+                  )
+
+                _error ->
+                  conn
+              end
+            else
+              task_list_sse_loop(conn, deadline_ms, stream_context, owner_ref, heartbeat_at_ms)
+            end
+
           {:task_requests_changed, workspace_id} ->
             if stream_context[:task_requests] == true and
                  workspace_id == stream_context.workspace["id"] do
@@ -10266,7 +10459,8 @@ defmodule CommaWeb.Router do
           # The Task's sandbox said something new of itself: its run is read
           # again and sent with the statuses (`Comma.Conversations.list_events/4`).
           {:coding_sandbox_said, conversation_id} ->
-            if conversation_id == stream_context[:conversation_id] do
+            if conversation_id == :subscribed_device or
+                 conversation_id == stream_context[:conversation_id] do
               next = Comma.Conversations.refresh_task_run(stream_context)
 
               continue_task_participant_stream(

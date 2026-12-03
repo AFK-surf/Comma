@@ -14,7 +14,7 @@ import { taskStatusIcon } from "@comma/ui/components/task-workspace";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useCall, type TaskFile, type TaskSearchResult } from "@comma/core-client";
-import { FileIcon, ImageIcon } from "@comma/ui/components/icons";
+import { FileIcon, ImageIcon, VideoIcon } from "@comma/ui/components/icons";
 import type { ChatSidebarActions } from "../chat-sidebar/ChatSidebarContext";
 import {
   runApplicationMenuCommand,
@@ -29,6 +29,9 @@ import {
 } from "../shortcuts/commaAppShortcuts";
 import { useWorkspaceTasks, type TaskViewModel } from "../tasks/useWorkspaceTasks";
 import { useNewTaskDialog } from "../tasks/station/NewTaskDialogContext";
+import { getWorkspaceCapabilities } from "@comma/core/contract";
+import { useActiveWorkspace, usePersonalMeetingBotEnabled } from "../activeWorkspace";
+import { useOptionalPersonalMeetingJoin } from "../meetings/PersonalMeetingJoinContext";
 import { normalizeUnixTimestampMs } from "./normalizeUnixTimestampMs";
 import { TaskConversationPreview } from "./TaskConversationPreview";
 import {
@@ -130,6 +133,7 @@ const menuPaletteActions = [
 
 const actionValuePrefix = "action:";
 const menuValuePrefix = "menu:";
+const personalMeetingJoinValue = "personal-meeting:join";
 const taskValuePrefix = "task:";
 const fileValuePrefix = "file:";
 
@@ -344,6 +348,15 @@ export function AppCommandPalette({
   const shortcutBindings = useOptionalAppShortcutBindings();
   const shortcutCopy = useAppShortcutCopy();
   const newTask = useNewTaskDialog();
+  const activeWorkspace = useActiveWorkspace();
+  const personalMeetingBotEnabled = usePersonalMeetingBotEnabled();
+  const personalMeetingJoin = useOptionalPersonalMeetingJoin();
+  const canInvitePersonalMeetingBot =
+    personalMeetingBotEnabled &&
+    Boolean(personalMeetingJoin) &&
+    getWorkspaceCapabilities(activeWorkspace?.workspace ?? null).has(
+      "personalMeetingBot"
+    );
   const enabledMenuCommands = useEnabledApplicationMenuCommands();
   const [query, setQuery] = useState("");
   const [activeValue, setActiveValue] = useState<string>();
@@ -445,10 +458,45 @@ export function AppCommandPalette({
       },
     ];
   });
+  const personalMeetingItems: CommandPaletteItem<string>[] = canInvitePersonalMeetingBot
+    ? (() => {
+        const title = m.search_palette_invite_meeting_bot();
+        const keywords = [
+          "meet",
+          "google meet",
+          "meeting",
+          "bot",
+          "cloud",
+          "会议",
+          "云端",
+          "录制",
+          "邀请",
+        ];
+        if (
+          normalizedQuery &&
+          !titleMatches(
+            normalizedQuery,
+            title,
+            messages.search_palette_invite_meeting_bot(undefined, {
+              locale: "en",
+            }),
+            ...keywords
+          )
+        )
+          return [];
+        return [
+          {
+            icon: <VideoIcon />,
+            title: highlightedText(title, findTextHighlights(title, normalizedQuery)),
+            value: personalMeetingJoinValue,
+          },
+        ];
+      })()
+    : [];
   const actionGroup: CommandPaletteGroup<string> = {
     heading: m.search_palette_actions(),
     id: "actions",
-    items: [...actionItems, ...menuItems],
+    items: [...actionItems, ...personalMeetingItems, ...menuItems],
   };
 
   const historyItems = recentTasks.map<CommandPaletteItem<string>>((task) => {
@@ -740,6 +788,11 @@ export function AppCommandPalette({
       onSelect={(item) => {
         if (item.value.startsWith(actionValuePrefix)) {
           runAction(item.value.slice(actionValuePrefix.length) as AppShortcutId);
+          return;
+        }
+        if (item.value === personalMeetingJoinValue) {
+          closeAfterAction();
+          personalMeetingJoin?.openJoinDialog();
           return;
         }
         if (item.value.startsWith(menuValuePrefix)) {

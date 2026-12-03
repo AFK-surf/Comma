@@ -12,7 +12,8 @@ defmodule CommaWeb.TaskRequestEndpoints do
       limits; revoke it.
     * `GET|PATCH /v1/comma/workspaces/:ws/task-request-own` `{mode}`: how the
       owner's own requests (from a chat app linked to them) are taken.
-    * `GET /v1/comma/workspaces/:ws/task-requests?status=pending|all`.
+    * `GET /v1/comma/workspaces/:ws/task-requests?status=pending|all&cursor=` returns
+      `{data, next_cursor}`. `GET …/task-requests/:id` reads a received request.
     * `POST …/task-requests/:id/accept` `{title?, content?, runs_on?, model?}`
       creates the Task; `POST …/task-requests/:id/decline` `{reason?}`.
 
@@ -82,13 +83,15 @@ defmodule CommaWeb.TaskRequestEndpoints do
 
   def list_incoming(conn, workspace_id) do
     run(conn, 200, fn user, session ->
-      with {:ok, requests} <-
-             TaskRequests.list_incoming(user, session, workspace_id,
-               status: conn.query_params["status"]
-             ),
-           do: {:ok, %{"data" => requests}}
+      TaskRequests.list_incoming(user, session, workspace_id,
+        status: conn.query_params["status"],
+        cursor: conn.query_params["cursor"]
+      )
     end)
   end
+
+  def incoming_detail(conn, workspace_id, request_id),
+    do: run(conn, 200, &TaskRequests.incoming_detail(&1, &2, workspace_id, request_id))
 
   def accept(conn, workspace_id, request_id),
     do: run(conn, 200, &TaskRequests.accept_request(&1, &2, workspace_id, request_id, body(conn)))
@@ -133,6 +136,19 @@ defmodule CommaWeb.TaskRequestEndpoints do
 
   def grant_avatar(conn, workspace_id, grant_id, avatar_id),
     do: avatar(conn, &TaskRequests.grant_avatar(&1, &2, workspace_id, grant_id, avatar_id))
+
+  def colleague_avatar(conn, workspace_id, colleague_workspace_id, avatar_id),
+    do:
+      avatar(
+        conn,
+        &Comma.TeamWorkspaces.colleague_avatar(
+          &1,
+          &2,
+          workspace_id,
+          colleague_workspace_id,
+          avatar_id
+        )
+      )
 
   defp avatar(conn, read) do
     case conn.assigns do
@@ -326,6 +342,16 @@ defmodule CommaWeb.TaskRequestEndpoints do
 
   defp error(conn, reason) when reason in [:not_found, :workspace_not_found],
     do: json(conn, 404, %{error: "not_found"})
+
+  # The Workspace is still being set up (a new member's Team Workspace): the
+  # client waits and asks again, as for any Workspace route.
+  defp error(conn, :workspace_provisioning) do
+    retry_after = Comma.WorkspaceBootstrap.retry_after_seconds()
+
+    conn
+    |> put_resp_header("retry-after", Integer.to_string(retry_after))
+    |> json(202, %{error: "workspace_provisioning", retry_after_seconds: retry_after})
+  end
 
   defp error(conn, _reason), do: json(conn, 503, %{error: "task_requests_unavailable"})
 

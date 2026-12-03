@@ -15,7 +15,10 @@ defmodule CommaWeb.TaskRequestTools do
       organization does not know, once confirmed privately;
       there the member also reaches their own personal Comma
       (`kind: "personal_link"`, `Comma.CftPersonalHandoff`), with or without a
-      Team binding;
+      Team binding, and a colleague's personal Comma through the grant that
+      colleague gave the member's personal Comma account
+      (`kind: "personal_link_grant"`); a `grant_id` there names only a grant
+      of the organization's domain, never a personal one;
     * a Comma user, only in their own Workspace's Group: the Workspace owner
       asking their own Router.
 
@@ -44,7 +47,9 @@ defmodule CommaWeb.TaskRequestTools do
   The targets the requester may send to. In an organization's Group a member
   whose organization allows it also reaches their own personal Comma
   (`kind: "personal_link"`, `Comma.CftPersonalHandoff`), with or without a
-  Team binding; their Team Comma is `kind: "team_workspace"`.
+  Team binding, and each colleague in the organization who gave their personal
+  Comma account a grant (`kind: "personal_link_grant"`); their Team Comma is
+  `kind: "team_workspace"`.
   """
   def targets(%{task_request_target_kind: "cft_swarm"} = ctx) do
     with {:ok, targets} <- SwarmTaskRequestTools.targets(ctx),
@@ -143,6 +148,9 @@ defmodule CommaWeb.TaskRequestTools do
 
       {["team_workspace", workspace_id], kind} when kind in [nil, "team_workspace"] ->
         send_own(workspace_id, args, ctx, :team_workspace)
+
+      {["personal_link_grant", grant_id], kind} when kind in [nil, "personal_link_grant"] ->
+        send_colleague(grant_id, args, ctx)
 
       _unknown_or_mismatched ->
         {:error, :invalid_task_request}
@@ -251,9 +259,79 @@ defmodule CommaWeb.TaskRequestTools do
           "review" =>
             "waits for the person's review; its result returns here only once they publish it"
         }
-      end)
+      end) ++ colleague_targets(sender)
     else
       _none -> []
+    end
+  end
+
+  # A colleague's personal Comma, by the grant they gave the member's
+  # personal Comma account: their name in the organization and an opaque ref,
+  # nothing of the personal account.
+  defp colleague_targets(sender) do
+    targets =
+      if CftPersonalHandoff.colleague_enabled?(),
+        do: CftPersonalHandoff.colleague_targets(sender),
+        else: []
+
+    for target <- targets do
+      %{
+        "kind" => CftPersonalHandoff.colleague_kind(),
+        "target_ref" => CftPersonalHandoff.colleague_kind() <> ":" <> target.grant_id,
+        "person" => target.name || "A colleague",
+        "workspace" => "Personal Comma",
+        "pays" => "personal",
+        "review" =>
+          "waits for that colleague's review; its result returns here only once they publish it"
+      }
+    end
+  end
+
+  # A colleague's personal Comma, through their grant: the same live checks
+  # as the member's own, for the colleague, the member and the grant.
+  defp send_colleague(grant_id, args, ctx) do
+    with true <-
+           CftPersonalHandoff.colleague_enabled?() || {:error, :cft_to_personal_unavailable},
+         {:ok, sender, origin_ref, origin_thread_id} <- resolve_personal_sender(ctx),
+         account when is_binary(account) <-
+           sender.personal_comma_user_id || {:error, :personal_link_required},
+         %{} = source <- Keyword.get(source(ctx), :source) || {:error, :requester_unknown},
+         {:ok, chat_link} <- chat_link(sender),
+         {:ok, target} <- CftPersonalHandoff.colleague_target(sender, grant_id),
+         snapshot =
+           CftPersonalHandoff.colleague_snapshot(
+             source,
+             sender,
+             target,
+             origin_ref,
+             origin_thread_id,
+             chat_link
+           ),
+         :ok <-
+           CftPersonalHandoff.verify(snapshot, target.recipient_user_id,
+             sender: account,
+             grant_id: target.grant_id,
+             workspace_id: target.workspace_id
+           ),
+         {:ok, sent} <-
+           TaskRequests.send_request(
+             %{"id" => account},
+             %{},
+             target.grant_id,
+             %{
+               "content" => args["content"],
+               "title" => args["title"],
+               "client_request_id" => request_key(ctx, args)
+             },
+             source: snapshot
+           ) do
+      {:ok,
+       %{
+         "status" => "sent",
+         "request_status" => sent["status"],
+         "to" => target.name || "A colleague",
+         "review" => "It waits for that colleague's review in their personal Comma."
+       }}
     end
   end
 

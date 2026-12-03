@@ -7,7 +7,7 @@ defmodule BridgeForTeams.MeetingDestination do
   name in its text.
 
   Anyone who writes to the bot may read it. Only an organization owner or
-  admin may change it, as on the dashboard (`BridgeForTeams.MeetingPreparation`).
+  admin may change it (only an owner for a `"cxo"` or `"privacy"` Group), as on the dashboard (`BridgeForTeams.MeetingPreparation`).
   The requester is found through the bindings that already exist: a Feishu or
   Lark sender through the Organization's single sign-on
   (`BridgeForTeams.StationMembers.requester/4`), a Slack user through the
@@ -82,7 +82,13 @@ defmodule BridgeForTeams.MeetingDestination do
 
   defp authorize(org, project, requester) do
     with {:ok, user_id} <- user(org, project, requester),
-         {:ok, role} when role in ["owner", "admin"] <- Memberships.org_role(org.id, user_id) do
+         {:ok, role} when role in ["owner", "admin"] <- Memberships.org_role(org.id, user_id),
+         # Only an org owner manages a `"cxo"` or `"privacy"` Group.
+         true <- Memberships.kind_visible?(project.kind, role),
+         # Under strict Swarm governance an org admin needs a grant on it.
+         true <-
+           project.kind != "standard" or
+             BridgeForTeams.SwarmGovernance.org_admin_manages?(project, user_id, role) do
       :ok
     else
       _ -> {:error, :admin_required}

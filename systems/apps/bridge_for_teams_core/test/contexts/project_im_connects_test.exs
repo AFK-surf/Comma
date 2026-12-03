@@ -4,6 +4,7 @@ defmodule BridgeForTeams.ProjectIMConnectsTest do
 
   alias BridgeForTeams.{Agents, Observability, Orgs, ProjectIMConnects, Projects, TestBandit}
   import ExUnit.CaptureLog
+  import Ecto.Query, only: [from: 2]
 
   defmodule RejectingSalixClient do
     @moduledoc false
@@ -189,6 +190,39 @@ defmodule BridgeForTeams.ProjectIMConnectsTest do
 
     assert {:error, :not_found} =
              ProjectIMConnects.enable_project_connect(org.id, project.id, "old-connect")
+  end
+
+  test "a cxo or privacy Project binds only Feishu or Lark", %{org: org} do
+    {:ok, cxo} = Projects.create_project(org.id, %{name: "Board", slug: "board"}, kind: "cxo")
+
+    {:ok, privacy} =
+      Projects.create_project(org.id, %{name: "Private", slug: "private"}, kind: "privacy")
+
+    drain_all()
+
+    others = [
+      {"slack", slack_creds()},
+      {"telegram", %{"bot_token" => "123:abc"}},
+      {"qq", %{"app_id" => "qq-app", "app_secret" => "qq-secret"}},
+      {"wecom", %{"app_id" => "wecom-bot", "app_secret" => "wecom-secret"}}
+    ]
+
+    for project <- [cxo, privacy], {provider, creds} <- others do
+      assert {:error, :unsupported_provider} =
+               ProjectIMConnects.create_project_connect(org.id, project.id, provider, creds)
+
+      assert {:error, :unsupported_provider} =
+               ProjectIMConnects.update_project_connect(
+                 org.id,
+                 project.id,
+                 provider,
+                 "conn_any",
+                 creds
+               )
+    end
+
+    assert {:ok, %{"connect_id" => _}} =
+             ProjectIMConnects.create_project_connect(org.id, cxo.id, "feishu", feishu_creds())
   end
 
   test "slack_manifest builds a paste-ready Slack App Manifest" do
@@ -405,6 +439,56 @@ defmodule BridgeForTeams.ProjectIMConnectsTest do
     # The project still has exactly one connect against that app_id.
     assert {:ok, [listed]} = ProjectIMConnects.list_project_connects(org.id, project.id, "feishu")
     assert listed["connect_id"] == first["connect_id"]
+  end
+
+  test "a Feishu connect made, given new credentials or enabled syncs the inbound principals; a Slack one does not",
+       %{org: org, project: project} do
+    drain_all()
+
+    sync_rows = fn status ->
+      from(r in BridgeForTeams.Schema.ReconcileOutbox,
+        where:
+          r.op == "sync_inbound_principals" and r.aggregate_id == ^project.id and
+            r.status == ^status
+      )
+      |> BridgeForTeams.Repo.aggregate(:count)
+    end
+
+    assert {:ok, _slack} =
+             ProjectIMConnects.create_project_connect(org.id, project.id, "slack", slack_creds())
+
+    assert sync_rows.("pending") == 0
+
+    assert {:ok, %{"connect_id" => connect_id}} =
+             ProjectIMConnects.create_project_connect(
+               org.id,
+               project.id,
+               "feishu",
+               feishu_creds()
+             )
+
+    assert sync_rows.("pending") == 1
+    drain_all()
+    assert sync_rows.("done") == 1
+
+    assert {:ok, _} =
+             ProjectIMConnects.update_project_connect(
+               org.id,
+               project.id,
+               "feishu",
+               connect_id,
+               feishu_creds()
+             )
+
+    assert sync_rows.("pending") == 1
+    drain_all()
+
+    assert {:ok, _} = ProjectIMConnects.disable_project_connect(org.id, project.id, connect_id)
+    assert sync_rows.("pending") == 0
+    assert {:ok, _} = ProjectIMConnects.enable_project_connect(org.id, project.id, connect_id)
+    assert sync_rows.("pending") == 1
+    drain_all()
+    assert sync_rows.("done") == 3
   end
 
   test "a tenant Feishu app cannot be connected to two projects", %{org: org, project: project} do

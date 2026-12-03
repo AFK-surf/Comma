@@ -9,7 +9,7 @@ import {
 import { useCommaMessages } from "@comma/i18n/react";
 import { Avatar } from "@comma/ui/components/avatar";
 import { Dialog } from "@comma/ui/components/dialog";
-import { CallIcon, CheckIcon, ChevronRightSmallIcon } from "@comma/ui/components/icons";
+import { CheckIcon, ChevronRightSmallIcon } from "@comma/ui/components/icons";
 import {
   Menu,
   MenuItem,
@@ -85,7 +85,7 @@ import { reconcileSidebarNavOrder, type SidebarNavItemId } from "./sidebarNavOrd
 import { useSidebarNavReorder } from "./useSidebarNavReorder";
 import { useHomeTabUnread } from "./CommaCenterStatusContext";
 import { useOnboardingAhead } from "../onboarding/useOnboardingAhead";
-import { useDesktopCall } from "../voice/DesktopCall";
+import { SidebarCallItem } from "../voice/DesktopCall";
 import { CreateTeamWorkspaceDialog } from "./CreateTeamWorkspaceDialog";
 
 type SidebarItem = {
@@ -206,7 +206,10 @@ export function SidebarChrome() {
           })}
         </nav>
       </div>
-      <SidebarAccountMenu {...(!isGuest ? { onCreateTeam: openCreateTeam } : {})} />
+      <div className="flex w-full flex-col items-center gap-xs">
+        {!isGuest ? <SidebarCallItem /> : null}
+        <SidebarAccountMenu {...(!isGuest ? { onCreateTeam: openCreateTeam } : {})} />
+      </div>
       {creatingTeam ? (
         <CreateTeamWorkspaceDialog
           onClose={() => setCreatingTeam(false)}
@@ -343,6 +346,8 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
       void call("teamWorkspaceInvitations.refresh", { minIntervalMs: 30_000 }).catch(
         () => undefined
       );
+      // What an admin changed meanwhile (the org's icon, its name) shows when the window comes back.
+      void call("workspace.refresh", { minIntervalMs: 30_000 }).catch(() => undefined);
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
@@ -688,26 +693,17 @@ function HomeSidebarNavLink({
   const { open: settingsOpen } = useCommaSettingsOverlay();
   const onboardingAhead = useOnboardingAhead();
   const unread = useHomeTabUnread(active && !settingsOpen && !onboardingAhead);
-  const inCall = useDesktopCall() !== null;
   return (
-    <SidebarNavLink
-      badge={unread && !inCall}
-      call={inCall}
-      item={item}
-      tooltipDisabled={tooltipDisabled}
-    />
+    <SidebarNavLink badge={unread} item={item} tooltipDisabled={tooltipDisabled} />
   );
 }
 
 function SidebarNavLink({
   badge = false,
-  call = false,
   item,
   tooltipDisabled,
 }: {
   badge?: boolean;
-  /** A call to the Router is up (Home's): a green receiver on the icon. */
-  call?: boolean;
   item: SidebarItem;
   tooltipDisabled: boolean;
 }) {
@@ -756,18 +752,7 @@ function SidebarNavLink({
           badge,
           className: cx("comma-sidebar-link", active && "comma-sidebar-link-active"),
           href: item.to === "/" ? "#/" : `#${item.to}`,
-          icon: call ? (
-            <span className="relative flex" data-testid="sidebar-home-call">
-              <AppIcon
-                className="comma-sidebar-icon"
-                filled={active}
-                name={item.icon}
-              />
-              <span aria-hidden className="comma-sidebar-call-badge">
-                <CallIcon />
-              </span>
-            </span>
-          ) : (
+          icon: (
             <AppIcon className="comma-sidebar-icon" filled={active} name={item.icon} />
           ),
           iconRef,

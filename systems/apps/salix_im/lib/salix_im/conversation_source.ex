@@ -328,6 +328,11 @@ defmodule SalixIM.ConversationSource do
       reason when reason in @recording_read_failures ->
         now - created_at < @recording_read_retry_ms
 
+      # ConversationDelivery.materialize_agent formats retryable attachment errors as
+      # strings (non-retryable attachment errors return retryable=false and never reach here).
+      reason when is_binary(reason) ->
+        now - created_at < @recording_read_retry_ms
+
       _ ->
         false
     end
@@ -341,7 +346,7 @@ defmodule SalixIM.ConversationSource do
         ConversationMessage.targets_participant?(participant, message)
 
   def reject(binding, message, reason) do
-    with {:ok, _} <- settle_failed_command(binding, message),
+    with {:ok, _} <- settle_failed_command(binding, message, reason),
          {:ok, scan} <- entry(binding, Map.put(message, "delivery_log_skip", true)) do
       rejection = %{
         "message_id" => message["message_id"],
@@ -394,7 +399,7 @@ defmodule SalixIM.ConversationSource do
       binding.conversation["task_worker_agent_id"] == binding.agent["agent_id"]
   end
 
-  defp settle_failed_command(binding, message) do
+  defp settle_failed_command(binding, message, reason \\ nil) do
     record =
       ConversationMessage.delivery_record(
         binding.conversation,
@@ -405,14 +410,30 @@ defmodule SalixIM.ConversationSource do
       |> Map.put("participant_agent_id", binding.agent["agent_id"])
       |> Map.put("participant_payload", %{"session_id" => binding.session_id})
 
-    if SalixIM.Triage.Investigation.worker_assignment?(record) do
-      SalixIM.ConversationServer.escalate_triage_command_delivery(
-        binding.group["group_id"],
-        binding.conversation["conversation_id"],
-        record
-      )
-    else
-      {:ok, nil}
+    cond do
+      SalixIM.Triage.Investigation.worker_assignment?(record) ->
+        SalixIM.ConversationServer.escalate_triage_command_delivery(
+          binding.group["group_id"],
+          binding.conversation["conversation_id"],
+          record
+        )
+
+      get_in(message, ["metadata", "message_type"]) == "meeting_recording" and
+          binding.conversation["task_worker_agent_id"] == binding.agent["agent_id"] ->
+        try do
+          SalixIM.ConversationServer.fail_desktop_meeting_delivery(
+            binding.group["group_id"],
+            binding.conversation["conversation_id"],
+            message,
+            reason
+          )
+        catch
+          :exit, {:undef, _} -> {:ok, nil}
+          :exit, {{:function_clause, _}, _} -> {:ok, nil}
+        end
+
+      true ->
+        {:ok, nil}
     end
   end
 

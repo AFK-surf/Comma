@@ -16,6 +16,7 @@ import {
 export type NavIconName =
   | "overview"
   | "swarms"
+  | "groupCoverage"
   | "meetings"
   | "dailyBrief"
   | "triage"
@@ -152,6 +153,13 @@ export function buildOrgNav({
   const items: (NavItem | false)[] = [
     page("overview", "overview", t.overview, ""),
     page("swarms", "swarms", t.agentSwarms, "/projects", projects.map(project)),
+    Boolean(capabilities.group_coverage) &&
+      page(
+        "group-coverage",
+        "groupCoverage",
+        messages.groupCoverage.title,
+        "/group-coverage"
+      ),
     capabilities.meetings &&
       page("meetings", "meetings", t.meetings, meetingsPaths.upcoming, [
         sub("meetings:upcoming", t.meetingsUpcoming, meetingsPaths.upcoming),

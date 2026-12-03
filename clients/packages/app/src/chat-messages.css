@@ -1614,8 +1614,21 @@ button.comma-chat-attachment-pill:hover {
 
 .comma-chat-message-assistant[data-reply-chain-state="active"]
   > .comma-chat-reply-preview
-  > :is(.comma-chat-reply-preview-bubble, .comma-chat-reply-preview-avatar) {
+  > :is(.comma-chat-reply-preview-bubble, .comma-chat-reply-preview-avatar),
+.comma-chat-message-user[data-reply-chain-state="active"]
+  > .comma-chat-reply-preview
+  > .comma-chat-reply-preview-bubble {
   opacity: 1;
+}
+
+.comma-chat-message-user > .comma-chat-reply-preview {
+  align-self: flex-end;
+  max-width: min(480px, 100cqi);
+  margin-bottom: var(--spacing-xs);
+}
+
+.comma-chat-message-other > .comma-chat-reply-preview {
+  align-self: flex-start;
 }
 
 .comma-chat-history-gap {

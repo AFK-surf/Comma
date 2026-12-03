@@ -478,10 +478,10 @@ defmodule CommaWeb.ProactiveReplayTest do
         "kai"
       )
 
-    assert Enum.map(input["previous"], &{&1["text"], &1["seen"]}) == [
-             {"duty: maintains PaymentsService", ~D[2026-11-10]},
-             {"duty: 维护计费引擎", ~D[2026-11-15]},
-             {"exclusion: payroll approvals", ~D[2026-06-01]}
+    assert Enum.map(input["previous"], &{&1["kind"], &1["text"], &1["seen"]}) == [
+             {"duty", "maintains PaymentsService", ~D[2026-11-10]},
+             {"duty", "维护计费引擎", ~D[2026-11-15]},
+             {"exclusion", "payroll approvals", ~D[2026-06-01]}
            ]
 
     {:ok, entries} =
@@ -519,11 +519,12 @@ defmodule CommaWeb.ProactiveReplayTest do
         ~D[2026-12-02]
       )
 
+    # Priority order puts exclusions ahead of duties, newest duties first.
     assert Enum.map(entries, &{&1["kind"], &1["text"], &1["seen"]}) == [
-             {"duty", "maintains PaymentsService", ~D[2026-11-10]},
-             {"duty", "维护计费引擎", ~D[2026-11-15]},
              {"exclusion", "payroll approvals", ~D[2026-06-01]},
-             {"duty", "owns BillingCLI", ~D[2026-12-02]}
+             {"duty", "owns BillingCLI", ~D[2026-12-02]},
+             {"duty", "维护计费引擎", ~D[2026-11-15]},
+             {"duty", "maintains PaymentsService", ~D[2026-11-10]}
            ]
 
     rendered = MemberPortrait.render_note(note, entries, "en")
@@ -533,41 +534,8 @@ defmodule CommaWeb.ProactiveReplayTest do
     refute rendered =~ "exclusion: exclusion:"
   end
 
-  test "MemberPortrait strips legacy polluted aliases, passive-alert duties, double prefixes on view, deduplicates, and caps total entries at 14 while preserving guards" do
-    legacy_note = """
-    <!-- comma:portrait: Comma keeps this section from your own messages; tell your Router to change it -->
-    - 关于你 · 职责: 职责：负责 desktop-shell Windows 客户端稳定性 · 2026-11-20
-    - About you · alias: Shared inbox support@acme.dev · 2026-11-20
-    - About you · alias: dependabot[bot] · 2026-11-20
-    - About you · alias: Personal accounts linwei@acme.dev and GitHub linwei · 2026-11-20
-    - About you · duty: Receives automated monitoring alerts and daily digests · 2026-11-20
-    - 关于你 · 职责: 被动接收监控告警通知 · 2026-11-20
-    - 关于你 · 不归你：财务报销审批 · 2026-11-01
-    <!-- /comma:portrait -->
-    """
-
-    statements = MemberPortrait.statements(legacy_note)
-    viewed = MemberPortrait.view(statements)
-
-    assert Enum.any?(viewed, &(&1 == "关于你 · 职责: 负责 desktop-shell Windows 客户端稳定性 · 2026-11-20"))
-    assert Enum.any?(viewed, &String.contains?(&1, "linwei@acme.dev"))
-    assert Enum.any?(viewed, &(&1 == "关于你 · 不归你: 财务报销审批 · 2026-11-01"))
-    refute Enum.any?(viewed, &String.contains?(&1, "职责: 职责"))
-    refute Enum.any?(viewed, &String.contains?(&1, "support@acme.dev"))
-    refute Enum.any?(viewed, &String.contains?(&1, "dependabot[bot]"))
-    refute Enum.any?(viewed, &String.contains?(&1, "Receives automated monitoring alerts"))
-    refute Enum.any?(viewed, &String.contains?(&1, "被动接收监控告警通知"))
-
-    # Legacy polluted entries are stripped from input["previous"] so they cannot be copied forward.
-    input = MemberPortrait.input([], [], statements, "linwei")
-    prev_texts = Enum.map(input["previous"], & &1["text"])
-    refute Enum.any?(prev_texts, &String.contains?(&1, "support@acme.dev"))
-    refute Enum.any?(prev_texts, &String.contains?(&1, "dependabot[bot]"))
-    refute Enum.any?(prev_texts, &String.contains?(&1, "Receives automated monitoring alerts"))
-    assert Enum.any?(prev_texts, &String.contains?(&1, "desktop-shell"))
-
-    # Build deduplicates and caps >14 entries while preserving exclusions and preferences.
-    home_input =
+  test "MemberPortrait enforces evidence-kind typing (personalSignals grounds interest only), word-boundary watch terms, deduplication, and priority capping at 14" do
+    passive_input =
       MemberPortrait.input(
         [],
         [
@@ -575,30 +543,54 @@ defmodule CommaWeb.ProactiveReplayTest do
             "kind" => "message",
             "actor_type" => "user",
             "metadata" => %{"message_type" => "text"},
-            "content" => [%{"type" => "text", "text" => "FluxNote desktop-shell #dev-ops"}]
+            "content" => [
+              %{"type" => "text", "text" => "FluxNote desktop-shell rescue plan #dev-ops"}
+            ]
           }
         ],
         [],
-        "linwei"
+        "linwei",
+        [],
+        %{
+          "personalSignals" => [
+            %{
+              "app" => "Gmail",
+              "title" => "Sentry daily error digest & Steam indie wishlist sale",
+              "excerpt" => "Automated digest and Steam sale",
+              "url" => "https://mail.google.com/mail/u/0/#inbox/passive1"
+            }
+          ]
+        }
       )
 
     raw_entries =
       [
         %{
-          "kind" => "alias",
-          "text" => "Shared ops@acme.dev mailbox",
-          "evidence" => ["home"]
+          "kind" => "duty",
+          "text" => "Receives Sentry daily error digest",
+          "evidence" => ["personalSignals", "https://mail.google.com/mail/u/0/#inbox/passive1"]
         },
         %{
-          "kind" => "duty",
-          "text" => "Receives automated nightly digest notifications",
-          "evidence" => ["home"]
+          "kind" => "ongoing",
+          "text" => "Monitors automated newsletter digests",
+          "evidence" => ["personalSignals"]
+        },
+        %{
+          "kind" => "alias",
+          "text" => "Shared support@acme.dev inbox",
+          "evidence" => ["personalSignals"]
+        },
+        %{
+          "kind" => "interest",
+          "text" => "Follows Steam indie wishlist sales",
+          "evidence" => ["personalSignals"],
+          "watch" => ["term:Steam"]
         },
         %{
           "kind" => "duty",
           "text" => "Owns desktop-shell stability",
           "evidence" => ["home"],
-          "watch" => ["term:desktop-shell"]
+          "watch" => ["term:desktop-shell", "term:Cue"]
         },
         %{
           "kind" => "duty",
@@ -625,61 +617,27 @@ defmodule CommaWeb.ProactiveReplayTest do
         ]
 
     assert {:ok, built} =
-             MemberPortrait.build(%{"entries" => raw_entries}, home_input, ~D[2026-12-02])
+             MemberPortrait.build(%{"entries" => raw_entries}, passive_input, ~D[2026-12-02])
 
     assert length(built) == 14
-    refute Enum.any?(built, &String.contains?(&1["text"], "ops@acme.dev"))
-    refute Enum.any?(built, &String.contains?(&1["text"], "Receives automated"))
+    # Passive inbox signals cannot ground duty, ongoing, or alias entries, only interest.
+    refute Enum.any?(built, &String.contains?(&1["text"], "Sentry"))
+    refute Enum.any?(built, &String.contains?(&1["text"], "automated newsletter"))
+    refute Enum.any?(built, &String.contains?(&1["text"], "support@acme.dev"))
+    assert Enum.any?(built, &(&1["kind"] == "interest" and String.contains?(&1["text"], "Steam")))
 
-    assert Enum.any?(
-             built,
-             &(&1["kind"] == "exclusion" and &1["text"] == "Payroll approvals are not mine")
-           )
+    # Guards stay at the front in priority order so render_note byte truncation never drops them.
+    assert Enum.take(Enum.map(built, & &1["kind"]), 2) == ["exclusion", "preference"]
 
-    assert Enum.any?(
-             built,
-             &(&1["kind"] == "preference" and &1["text"] == "Route replies in Home")
-           )
-
+    # Case-insensitive dedup merges watches, and ASCII word boundary rejects "Cue" from "rescue".
     deduped = Enum.filter(built, &(String.downcase(&1["text"]) == "owns desktop-shell stability"))
     assert [single] = deduped
     assert Enum.sort(single["watch"]) == ["term:FluxNote", "term:desktop-shell"]
   end
 
-  test "MemberPortrait filters Chinese and English passive-alert summaries without dropping active duties, and caps work newest-duty-first" do
+  test "MemberPortrait caps >14 entries keeping newest duties ahead of older ongoing work" do
     alias CommaWeb.MemberPortrait
 
-    legacy_note = """
-    <!-- comma:portrait -->
-    - 关于你 · 职责: 接收 Sentry 每日自动汇总邮件和每周异常趋势简报。 · 2026-11-18
-    - 关于你 · 职责: 收到 GitHub Actions 夜间全量构建流水线通知邮件。 · 2026-11-15
-    - 关于你 · 职责: 收到 PagerDuty 非值班抄送的测试环境磁盘水位日报。 · 2026-11-14
-    - 关于你 · 职责: 收到 Datadog 每日早晨自动生成的延迟统计摘要邮件。 · 2026-11-17
-    - 关于你 · 职责: 收到 Stripe 财务组自动抄送的月度对账单 PDF 汇总。 · 2026-11-19
-    - 关于你 · 职责: 接收 Linear 每周一自动生成的全团队积压任务汇总。 · 2026-11-20
-    - 关于你 · 职责: 收到 Cloudflare 每周流量统计简报邮件。 · 2026-11-23
-    - About you · duty: CC'd on Datadog weekly digest reports · 2026-11-18
-    - 关于你 · 职责: 负责处理线上 P0 告警和证书轮换 · 2026-12-01
-    - 关于你 · 职责: 维护支付结算对账模块 · 2026-12-01
-    - About you · duty: Owns on-call alert triage and incident response · 2026-12-01
-    <!-- /comma:portrait -->
-    """
-
-    viewed = legacy_note |> MemberPortrait.statements() |> MemberPortrait.view()
-
-    refute Enum.any?(viewed, &String.contains?(&1, "Sentry"))
-    refute Enum.any?(viewed, &String.contains?(&1, "GitHub Actions"))
-    refute Enum.any?(viewed, &String.contains?(&1, "PagerDuty"))
-    refute Enum.any?(viewed, &String.contains?(&1, "Datadog"))
-    refute Enum.any?(viewed, &String.contains?(&1, "Stripe"))
-    refute Enum.any?(viewed, &String.contains?(&1, "Linear"))
-    refute Enum.any?(viewed, &String.contains?(&1, "Cloudflare"))
-
-    assert Enum.any?(viewed, &String.contains?(&1, "负责处理线上 P0 告警和证书轮换"))
-    assert Enum.any?(viewed, &String.contains?(&1, "维护支付结算对账模块"))
-    assert Enum.any?(viewed, &String.contains?(&1, "Owns on-call alert triage"))
-
-    # When capping >14 entries, newer duty entries outrank older ongoing entries.
     older_statements =
       for i <- 1..10 do
         %{"text" => "关于你 · 进行中: 旧进行中事项 #{i} · 2026-11-0#{rem(i, 9) + 1}"}
@@ -719,7 +677,7 @@ defmodule CommaWeb.ProactiveReplayTest do
 
     assert {:ok, built} = MemberPortrait.build(%{"entries" => entries}, input, ~D[2026-12-02])
     assert length(built) == 14
-    assert Enum.any?(built, &(&1["text"] == "核心桌面端发版负责人"))
+    assert hd(built)["text"] == "核心桌面端发版负责人"
   end
 
   defp scenarios(kase, names),

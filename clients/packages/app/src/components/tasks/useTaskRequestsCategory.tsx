@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { getActiveCommaConfig } from "@comma/config";
+import { getNativeBridge } from "@comma/native-bridge";
+import type { SentSwarmRequest } from "@comma/core/contract";
+import { useCallback, useContext, useEffect, useState } from "react";
 import {
   useCall,
   useTopic,
@@ -24,11 +27,23 @@ import {
 } from "@comma/ui/components/settings";
 import { type SettingsPanelItem } from "@comma/ui/components/settings-panel";
 import { useWorkspacePreference } from "../activeWorkspace";
-import { nativePlatformClipboard } from "../../nativePlatformActions";
+import {
+  openNativePlatformExternalUrl,
+  nativePlatformClipboard,
+} from "../../nativePlatformActions";
 import { useNewTaskDialog } from "./station/NewTaskDialogContext";
+import { CommaAuthContext } from "../auth-context";
+import { TEAMS_ORIGINS } from "../billing/useUsageBillingCategory";
+import {
+  cftLinkSettingsPath,
+  completeCftLink,
+  startCftLink,
+  takeCftLinkResult,
+} from "./cftPersonalLink";
 import { useNearbyPeople } from "../nearby/useNearbyPeople";
 
 type Detail =
+  | { kind: "swarm"; request: SentSwarmRequest }
   | { kind: "review"; request: TaskRequestIncoming; title: string }
   /** An invite link: whose it is, once read (`gone` when it no longer works, `unread` when the read failed). */
   | { kind: "invite"; link: string; from?: InviteFrom | "gone" | "unread" | undefined }
@@ -87,6 +102,26 @@ export function useTaskRequestsCategory(
   const [busy, setBusy] = useState(false);
   const nearby = useNearbyPeople(workspace);
   const [detail, setDetail] = useState<Detail>();
+  const email = useContext(CommaAuthContext)?.userEmail ?? "";
+  const [linkedOrg, setLinkedOrg] = useState<string>();
+  useEffect(() => {
+    if (!enabled || !workspace) return;
+    const pending = completeCftLink(call);
+    if (!pending) return;
+    let visible = true;
+    void pending.then(
+      ({ link: organization }) => {
+        if (visible && takeCftLinkResult(pending)) setLinkedOrg(organization.org_name);
+      },
+      () => {
+        if (visible && takeCftLinkResult(pending))
+          toast.error(m.task_requests_failed());
+      }
+    );
+    return () => {
+      visible = false;
+    };
+  }, [call, enabled, m, workspace]);
 
   useEffect(() => {
     if (!enabled) setDetail(undefined);
@@ -337,6 +372,91 @@ export function useTaskRequestsCategory(
           }
         : {}),
   }));
+  const swarmStatus = (status: SentSwarmRequest["status"]) =>
+    ({
+      pending: m.task_requests_status_pending,
+      queued: m.cft_swarm_queued,
+      running: m.cft_swarm_running,
+      completed: m.cft_swarm_completed,
+      failed: m.cft_swarm_failed,
+      cancelled: m.cft_swarm_cancelled,
+      dispatch_uncertain: m.cft_swarm_uncertain,
+    })[status]();
+  const swarmPage = value?.swarmSent;
+  const [older, setOlder] = useState<{
+    workspace: string;
+    data: SentSwarmRequest[];
+    next_cursor: string | null;
+  }>();
+  const olderHere = older?.workspace === workspace ? older : undefined;
+  const cursor = olderHere ? olderHere.next_cursor : swarmPage?.next_cursor;
+  const uniqueSwarmItems = new Map(swarmPage?.data.map((item) => [item.id, item]));
+  if (swarmPage && olderHere) {
+    for (const item of olderHere.data) {
+      if (!uniqueSwarmItems.has(item.id)) uniqueSwarmItems.set(item.id, item);
+    }
+  }
+  for (const request of uniqueSwarmItems.values()) {
+    sentRows.push({
+      id: `task-requests.swarm.${request.id}`,
+      title: request.title,
+      description: [request.recipient.org_name, request.recipient.swarm_name].join(
+        " / "
+      ),
+      status: {
+        color:
+          request.status === "completed"
+            ? "success"
+            : request.status === "failed"
+              ? "error"
+              : request.status === "dispatch_uncertain"
+                ? "warning"
+                : "gray",
+        label: swarmStatus(request.status),
+      },
+      control: {
+        type: "button",
+        label: m.cft_swarm_sent_details(),
+        disabled: busy,
+        onPress: () => {
+          if (!workspace) return;
+          setDetail({ kind: "swarm", request });
+          void call("taskRequests.swarmDetail", {
+            workspace,
+            request: request.id,
+          }).then(
+            (fresh) =>
+              setDetail((current) =>
+                current?.kind === "swarm" && current.request.id === request.id
+                  ? { kind: "swarm", request: fresh }
+                  : current
+              ),
+            () => undefined
+          );
+        },
+      },
+    });
+  }
+  if (workspace && cursor) {
+    sentRows.push({
+      id: "task-requests.swarm.more",
+      title: m.cft_swarm_load_more(),
+      onPressTitle: () => {
+        if (busy) return;
+        void run(async () => {
+          const page = await call("taskRequests.moreSwarmSent", {
+            workspace,
+            before: cursor,
+          });
+          setOlder({
+            workspace,
+            data: [...(olderHere?.data ?? []), ...page.data],
+            next_cursor: page.next_cursor,
+          });
+        });
+      },
+    });
+  }
   if (value?.sent && sentRows.length === 0)
     sentRows.push({
       id: "task-requests.sent.empty",
@@ -469,6 +589,57 @@ export function useTaskRequestsCategory(
         items: targetRows,
       },
       { id: "task-requests.sent", title: m.task_requests_sent(), items: sentRows },
+      ...(value?.cftPersonalLinks
+        ? [
+            {
+              id: "task-requests.cft-links",
+              title: m.cft_link_organizations(),
+              ...(linkedOrg
+                ? { description: m.cft_link_success({ org: linkedOrg, email }) }
+                : {}),
+              titleAction: (
+                <Button
+                  hierarchy="secondary-gray"
+                  size="sm"
+                  isDisabled={busy}
+                  onPress={() => {
+                    const config = getActiveCommaConfig();
+                    if (getNativeBridge().platform === "electron") {
+                      void openNativePlatformExternalUrl(
+                        `${config.webBaseUrl}${cftLinkSettingsPath}`
+                      );
+                    } else {
+                      void run(() => startCftLink(call, TEAMS_ORIGINS[config.channel]));
+                    }
+                  }}
+                >
+                  {m.cft_link_start()}
+                </Button>
+              ),
+              items: value.cftPersonalLinks.length
+                ? value.cftPersonalLinks.map(
+                    (organization): SettingsPanelItem => ({
+                      id: `task-requests.cft-link.${organization.org_id}`,
+                      title: organization.org_name,
+                      description: m.cft_link_linked(),
+                      control: {
+                        type: "button",
+                        label: m.task_requests_unlink(),
+                        disabled: busy,
+                        onPress: () =>
+                          void run(() =>
+                            call("taskRequests.unlinkCft", { org: organization.org_id })
+                          ).then((done) => {
+                            if (done && linkedOrg === organization.org_name)
+                              setLinkedOrg(undefined);
+                          }),
+                      },
+                    })
+                  )
+                : [{ id: "task-requests.cft-links.empty", title: m.cft_link_empty() }],
+            },
+          ]
+        : []),
       {
         id: "task-requests.links",
         title: m.task_requests_links(),
@@ -479,7 +650,49 @@ export function useTaskRequestsCategory(
 
   const back = { backLabel: m.task_requests(), onBack: () => setDetail(undefined) };
   let view: SettingsCategoryDetail | undefined;
-  if (detail?.kind === "review") {
+  if (detail?.kind === "swarm") {
+    const { request } = detail;
+    const dashboard = request.recipient.dashboard_url;
+    view = {
+      id: "task-requests.swarm-detail",
+      title: request.title,
+      description: [
+        request.recipient.org_name,
+        request.recipient.swarm_name,
+        swarmStatus(request.status),
+      ].join(" / "),
+      ...back,
+      content: (
+        <div className="flex min-w-0 flex-col gap-sm">
+          <p className="whitespace-pre-wrap break-words">{request.content}</p>
+          {request.status === "dispatch_uncertain" ? (
+            <p>{m.cft_swarm_uncertain_detail()}</p>
+          ) : null}
+          {request.report_content ? (
+            <section>
+              <h2 className="font-medium">{m.cft_swarm_report()}</h2>
+              <p className="whitespace-pre-wrap break-words">
+                {request.report_content}
+              </p>
+            </section>
+          ) : null}
+        </div>
+      ),
+      ...(dashboard?.startsWith("https://")
+        ? {
+            actions: (
+              <Button
+                hierarchy="secondary-gray"
+                size="sm"
+                onPress={() => void openNativePlatformExternalUrl(dashboard)}
+              >
+                {m.cft_swarm_open()}
+              </Button>
+            ),
+          }
+        : {}),
+    };
+  } else if (detail?.kind === "review") {
     const accept = () =>
       workspace &&
       void run(() =>

@@ -95,7 +95,9 @@ export function useTeamWorkspaceSettingsGroup({
   if (!workspace) return null;
   return {
     id: "team-workspace",
-    label: m.settings_group_team_workspace(),
+    label: m.settings_group_team_workspace({
+      name: active?.orgName || active?.name || m.workspace_team_badge(),
+    }),
     categories: [general, members, permissions, security, plugins, mcp, usage],
   };
 }

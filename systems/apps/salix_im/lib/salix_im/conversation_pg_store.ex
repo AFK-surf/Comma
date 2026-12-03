@@ -357,6 +357,7 @@ defmodule SalixIM.ConversationPGStore do
       |> Map.put("message_head_seq", 1)
       |> Map.put("updated_at", append_time(pending.record, message))
       |> project_task_message(message)
+      |> SalixIM.TaskLatestText.project(message)
       |> project_message_summary(message)
       |> SalixIM.TaskFeed.project_cluster(message)
       |> then(&canonical(scope, &1))
@@ -1223,6 +1224,26 @@ defmodule SalixIM.ConversationPGStore do
     end
   end
 
+  def messages_by_ids(%__MODULE__{} = scope, message_ids) when is_list(message_ids) do
+    ids =
+      message_ids
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    if ids == [] do
+      {:ok, []}
+    else
+      with {:ok, snapshots} <-
+             message_snapshots(
+               scope,
+               "m.message_id = ANY($3::text[]) AND NOT m.tombstone ORDER BY m.seq",
+               [ids]
+             ) do
+        ConversationArchive.hydrate_many(snapshots)
+      end
+    end
+  end
+
   def message_from_snapshot(snapshot), do: ConversationArchive.hydrate(snapshot)
 
   def message_snapshots(scope, condition, values) do
@@ -1343,6 +1364,7 @@ defmodule SalixIM.ConversationPGStore do
       updated
       |> Map.put("updated_at", append_time(conversation, message))
       |> project_task_message(message)
+      |> SalixIM.TaskLatestText.project(message)
       |> project_message_summary(message)
       |> SalixIM.TaskFeed.project_cluster(message)
 
@@ -1650,11 +1672,17 @@ defmodule SalixIM.ConversationPGStore do
     )
   end
 
+  # A privacy chat's Task (`SalixIM.PrivacyCftRouter`) is never indexed: its
+  # words are that chat's alone. Nor is a cross-Swarm ask's Task
+  # (`SalixIM.CrossSwarmAskTask`): its drafts leave the Group only once a lead
+  # approves one.
   defp search_target!(scope, record, operation, message \\ nil) do
     operation =
-      if not is_nil(record["deleted_at"]) or record["kind"] != "agent_task",
-        do: :delete,
-        else: operation
+      if not is_nil(record["deleted_at"]) or record["kind"] != "agent_task" or
+           SalixIM.Conversations.privacy_task?(record) or
+           SalixIM.Conversations.cross_swarm_ask_task?(record),
+         do: :delete,
+         else: operation
 
     SalixStore.ConversationSearch.enqueue_source!(
       scope.group_id,

@@ -49,8 +49,8 @@ defmodule CommaWeb.DriveBrowse do
   end
 
   @doc """
-  Opens one file for streaming: `{:ok, stream, size}`, where the stream must
-  be consumed by the calling process.
+  Opens one file for streaming: `{:ok, stream, size}`, where the stream may
+  be consumed by any process.
   """
   @spec open_file(String.t(), term()) ::
           {:ok, Enumerable.t(), non_neg_integer() | nil} | {:error, term()}

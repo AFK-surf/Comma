@@ -7646,6 +7646,20 @@
       "repair": "transaction_rollback_then_exact_retry"
     },
     {
+      "id": "salix-20261202142800",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261202142800,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261202142800_add_dashboard_name_to_im_chat_presence.exs",
+      "checksum": "sha256:3016c31e986cfdbfee39dc074ee326333f4ac40ddeb142d09a09d4758a3caf62",
+      "postconditions": [
+        "postgres.column/im_chat_presence.dashboard_name=present-nullable",
+        "postgres.column/im_chat_presence.dashboard_name_verified_at=present-nullable"
+      ],
+      "repair": "transaction_rollback_then_exact_retry"
+    },
+    {
       "id": "comma-20261202160000",
       "owner": "comma_core",
       "store": "postgres",
@@ -7679,6 +7693,193 @@
         "postgres.constraint/comma_swarm_requests_source_check=present"
       ],
       "repair": "transaction_rollback_then_exact_retry"
+    },
+    {
+      "id": "salix-20261202154000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261202154000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261202154000_create_coding_sandbox_attachments.exs",
+      "checksum": "sha256:9776844a6668881e18adf3b4be0f65c7816f672969f603ecede09e87bb42ac91",
+      "postconditions": [
+        "postgres.table/coding_sandbox_attachments=present",
+        "postgres.index/coding_sandbox_attachments_pkey=valid",
+        "postgres.index/coding_sandbox_attachments_workload_id_status_next_check_at_ind=valid",
+        "postgres.index/coding_sandbox_attachments_workload_id_lost_generation_index=valid"
+      ]
+    },
+    {
+      "id": "comma-20261202180000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261202180000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261202180000_allow_null_login_identity_on_revoked_sessions.exs",
+      "checksum": "sha256:5906fe1cc7a44af161d861f0fe12236742e270acffa55318308c1c26f97dca06",
+      "postconditions": [
+        "postgres.constraint/comma_auth_sessions_ssh_identity_required=allows-null-when-revoked",
+        "postgres.constraint/comma_auth_sessions_apple_identity_required=allows-null-when-revoked"
+      ],
+      "repair": "transaction_rollback_then_exact_retry"
+    },
+    {
+      "id": "comma-20261202190000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261202190000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261202190000_create_comma_personal_meeting_settings.exs",
+      "checksum": "sha256:8f721dc8c635ff2023dafedad8eb9cacbc6b2f8805adfb3d3676764b33b9b9f6",
+      "postconditions": [
+        "comma_core.migration-ledger/20261202190000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "bridge-20261203060000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261203060000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261203060000_add_project_kind.exs",
+      "checksum": "sha256:787f8a27e5c12dc3eff5ea51c641e736aa64a43142164004337e9ff7b6db520e",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261203060000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "bridge-20261203120000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261203120000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261203120000_add_cxo_global_read.exs",
+      "checksum": "sha256:6187ae20e1ea0d76a44cb63cb40979cde6f46ad9751e40aaefa97d7200e8c220",
+      "postconditions": [
+        "postgres.column/organizations.cxo_global_read_enabled_at=present-nullable",
+        "postgres.column/org_member_comma_bindings.activated_at=present-nullable"
+      ]
+    },
+    {
+      "id": "salix-20261203120100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261203120100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261203120100_create_cxo_read_targets.exs",
+      "checksum": "sha256:8527817103cc9f906775225a3d7164a6df32655c0406c94a1f0ff30f1474e652",
+      "postconditions": [
+        "postgres.table/cxo_read_targets=present",
+        "postgres.index/cxo_read_targets_pkey=valid",
+        "postgres.constraint/cxo_read_targets_kind_valid=present"
+      ]
+    },
+    {
+      "id": "bridge-20261203140000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261203140000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261203140000_create_dreaming_skill_proposals.exs",
+      "checksum": "sha256:c4ad24fe2139aae8249018d402afaa8053673113f5683f4af86bb5e762d2ac50",
+      "postconditions": [
+        "postgres.table/dreaming_skill_proposals=present",
+        "postgres.index/dreaming_skill_proposals_org_window_index=valid",
+        "postgres.constraint/dreaming_skill_proposals_status_valid=present"
+      ]
+    },
+    {
+      "id": "bridge-20261203150000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261203150000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261203150000_add_org_strict_swarm_governance.exs",
+      "checksum": "sha256:36ed44b77636cdac9b766b876d716d262bb7f10f8514940327a1dd29bab26bbc",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261203150000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "salix-20261203151000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261203151000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261203151000_add_conversation_search_task_created_at.exs",
+      "checksum": "sha256:1bc86226f7f3cc3dd3525616ebbfae99141ed6019187a451eb1ab03bbbf0b0e8",
+      "postconditions": [
+        "postgres.column/conversation_search_states.task_created_at=present-nullable"
+      ]
+    },
+    {
+      "id": "salix-20261203151100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261203151100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261203151100_index_conversation_search_tenant.exs",
+      "checksum": "sha256:229e0eb86bb13ce147da18c699c0c56fbce4a2fae7d123ffe2a6d6dc1a8f0ed6",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 900
+      },
+      "postconditions": [
+        "postgres.index/conversation_search_documents_tenant_short_grams_idx=valid",
+        "postgres.index/conversation_search_documents_tenant_message_time_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "bridge-20261203160000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261203160000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261203160000_create_cross_swarm_asks.exs",
+      "checksum": "sha256:e9725cd99f2a51cf732694039308bce04699022dd2d3983e71fb124047f9cacc",
+      "postconditions": [
+        "postgres.column/projects.cross_swarm_ask_enabled=not-null-default-false",
+        "postgres.column/projects.cross_swarm_ask_reply_mode=not-null-default-lead-approval",
+        "postgres.constraint/projects_cross_swarm_ask_reply_mode_valid=present",
+        "postgres.table/cross_swarm_asks=present",
+        "postgres.constraint/cross_swarm_asks_status_valid=present",
+        "postgres.index/cross_swarm_asks_target_project_id_created_at_index=valid"
+      ]
+    },
+    {
+      "id": "bridge-20261203170000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261203170000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261203170000_create_dreaming_schedules.exs",
+      "checksum": "sha256:c4fdfaaf76e6d4ee76b6aa41cdf4fe4bd6784013dd37ca8603512aefc0484d24",
+      "postconditions": [
+        "postgres.table/dreaming_schedules=present",
+        "postgres.table/dreaming_runs=present",
+        "postgres.index/dreaming_schedules_due_index=valid",
+        "postgres.index/dreaming_runs_org_window_index=valid",
+        "postgres.index/dreaming_runs_conversation_index=valid",
+        "postgres.constraint/dreaming_schedules_period_valid=present",
+        "postgres.constraint/dreaming_runs_status_valid=present",
+        "postgres.constraint/dreaming_runs_trigger_valid=present"
+      ]
+    },
+    {
+      "id": "bridge-20261203180000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261203180000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261203180000_create_project_creation_requests.exs",
+      "checksum": "sha256:60af8768be622920cdd7578113e1e4740cc4e2debc0e806a91d971e6a561ef17",
+      "postconditions": [
+        "postgres.table/project_creation_requests=present",
+        "postgres.constraint/project_creation_requests_status_valid=present",
+        "postgres.index/project_creation_requests_org_id_status_created_at_index=valid"
+      ]
     }
   ],
   "orderingConstraints": [

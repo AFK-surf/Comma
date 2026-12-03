@@ -15,6 +15,8 @@ export interface SettingsDetailProps {
   onBack: () => void;
   /** Commit controls, kept in flow directly under the form they submit. */
   actions?: ReactNode;
+  /** A control for the page's subject as a whole (such as Uninstall), opposite its title. */
+  titleAction?: ReactNode;
   /** Content in the settings card grammar — the same rows as the page behind. */
   sections?: readonly SettingsPanelSection[];
   /** Runs when the reader presses Enter in a single-line text input. */
@@ -34,6 +36,7 @@ export const SettingsDetailView = ({
   backLabel,
   onBack,
   actions,
+  titleAction,
   sections,
   onSubmit,
   children,
@@ -125,12 +128,19 @@ export const SettingsDetailView = ({
                 {backLabel}
               </Button>
             </div>
-            <div className="flex flex-col gap-xs">
-              <h1 className="m-0 text-balance text-xl font-medium text-primary">
-                {title}
-              </h1>
-              {description ? (
-                <p className="m-0 text-pretty text-sm text-tertiary">{description}</p>
+            <div className="flex items-start gap-xl">
+              <div className="flex min-w-0 flex-1 flex-col gap-xs">
+                <h1 className="m-0 text-balance text-xl font-medium text-primary">
+                  {title}
+                </h1>
+                {description ? (
+                  <p className="m-0 text-pretty text-sm text-tertiary">{description}</p>
+                ) : null}
+              </div>
+              {titleAction ? (
+                <div className="flex shrink-0" data-slot="settings-detail-title-action">
+                  {titleAction}
+                </div>
               ) : null}
             </div>
           </div>

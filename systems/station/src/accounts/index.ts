@@ -13,6 +13,7 @@
 //   those of runtimes some Workspace chose the local sign-in for (sources.ts): nothing of them is read, checked, asked
 //   or used otherwise.
 // - a sign-in times out after 15 minutes; a finished sign-in for a new profile is kept 15 minutes for its page.
+import { isLocalOnlyRuntime, isRuntimeKind, runtimeLabel, runtimeLoginHint } from "../agents/runtime.ts";
 import type { Clock } from "effect";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
@@ -131,12 +132,12 @@ type Pending = { runtime: Runtime; home: string; by: Viewer; created: string | n
 
 const isObject = (v: unknown): v is Record<string, any> => v !== null && typeof v === "object" && !Array.isArray(v);
 const manages = (viewer: Viewer) => viewer.role === "owner" || viewer.role === "admin";
-const runtimeOf = (v: unknown): Runtime | undefined => (v === "claude" || v === "codex" ? v : undefined);
+const runtimeOf = (v: unknown): Runtime | undefined => (isRuntimeKind(v) ? v : undefined);
 const ACCESS_KINDS: AccessKind[] = ["subscription", "opencode-go", "anthropic-api", "env", "api-provider"];
 const accessKindOf = (v: unknown): AccessKind | undefined => (ACCESS_KINDS.includes(v as AccessKind) ? (v as AccessKind) : undefined);
 /// admin/mod.rs Input::text: JavaScript's String(x ?? "").
 const text = (v: unknown) => (v === undefined || v === null ? "" : typeof v === "string" ? v : JSON.stringify(v));
-const named = (runtime: Runtime) => (runtime === "claude" ? "Claude Code" : "Codex");
+const named = (runtime: Runtime) => runtimeLabel(runtime);
 /// A model server's address as a runtime is pointed at it: Anthropic's protocol at its root (the runtime adds `/v1`),
 /// Responses under `/v1` (added when the address has no path). Undefined unless it is an http(s) address.
 function serverAddress(given: string, protocol: "anthropic" | "responses"): string | undefined {
@@ -184,10 +185,10 @@ export class Accounts {
     this.logins = new LoginManager(deps.data, deps.loginCommands, undefined, deps.clock);
     this.sources = deps.sources ?? new AccountSources({ config: deps.config, data: deps.data, now: () => this.background.now(), managed: deps.managed });
     this.machine =
-      deps.machine !== undefined ? deps.machine : new MachineLogins(this.env, (runtime, env) => this.profiles().some((p) => isMachine(p) && p.runtime === runtime) ? machineUsage(runtime, env, this.urls) : Promise.resolve(null), undefined, deps.clock);
+      deps.machine !== undefined ? deps.machine : new MachineLogins(this.env, (runtime, env) => this.profiles().some((p) => isMachine(p) && p.runtime === runtime) ? machineUsage(runtime, env, this.urls) : Promise.resolve(null), undefined, deps.clock, deps.data);
     this.machine?.allow((runtime) => this.machineAllowed(runtime));
     this.checkFn =
-      deps.check ?? ((request, lang) => checkProfile({ ...request, env: this.env, machineToken: (env) => this.machineToken(env), urls: this.urls, lang }));
+      deps.check ?? ((request, lang) => checkProfile({ ...request, data: deps.data, env: this.env, machineToken: (env) => this.machineToken(env), urls: this.urls, lang }));
     this.quotaFn =
       deps.quota !== undefined
         ? deps.quota
@@ -543,6 +544,14 @@ export class Accounts {
 
   /// The machine's login of a runtime signed in by its own login command (in the person's browser).
   private startMachineSignIn(runtime: Runtime, by: string, lang: Lang): Promise<LoginJob> {
+    // Local-only CLI runtimes sign in in their own terminal UI, which the station does not drive.
+    if (isLocalOnlyRuntime(runtime)) {
+      const msg =
+        runtime === "agy"
+          ? tr(lang, "station.machine.agySignIn")
+          : tr(lang, "station.machine.terminalSignIn", { runtime: named(runtime), command: runtimeLoginHint(runtime) });
+      throw new Refusal(409, msg, "sign_in_in_terminal");
+    }
     const home = platform.home(this.env);
     if (!home) throw new Refusal(400, tr(lang, "station.machine.unreadable"));
     this.machineSignIns.set(runtime, { by, error: null });
@@ -745,6 +754,11 @@ export class Accounts {
     const r = this.localWorkspace(workspace, runtime, lang);
     const source = sourceOf(input.source);
     if (!source) throw new Refusal(400, `unknown source ${text(input.source)}`, "unknown_source");
+    // Local-only runtimes run on this computer's own sign-in only.
+    if (isLocalOnlyRuntime(r) && source !== "local" && source !== "none") {
+      const msg = r === "agy" ? tr(lang, "station.source.agyLocalOnly") : tr(lang, "station.source.localOnly", { runtime: named(r) });
+      throw new Refusal(409, msg, "unsupported_source");
+    }
     if (source === "workspace" && !this.sources.lent(this.profiles(), this.sources.hostOf(workspace)).some((p) => p.runtimes.includes(r))) {
       throw new Refusal(409, tr(lang, "station.source.workspaceUnavailable"), "workspace_accounts_unavailable");
     }
@@ -823,6 +837,13 @@ export class Accounts {
   async newLogin(input: Record<string, unknown>, viewer: Viewer, lang: Lang = stationLang()): Promise<{ id: string; job: LoginJob }> {
     const runtime = runtimeOf(input.runtime);
     if (!runtime) throw new Refusal(400, `unknown runtime ${text(input.runtime)}`);
+    if (isLocalOnlyRuntime(runtime)) {
+      const msg =
+        runtime === "agy"
+          ? tr(lang, "station.machine.agySignIn")
+          : tr(lang, "station.machine.terminalSignIn", { runtime: named(runtime), command: runtimeLoginHint(runtime) });
+      throw new Refusal(409, msg, "sign_in_in_terminal");
+    }
     const id = `login-${randomBytes(4).toString("hex")}`;
     const home = join(this.deps.data, "homes", id);
     this.pending.set(id, { runtime, home, by: viewer, created: null, error: null });
@@ -1299,6 +1320,8 @@ function lastOfRuntime(raw: Json, runtime: Runtime, id: string, lang: Lang) {
 
 /// The account a subscription home is signed in as, when its files say: Codex's id token, Claude's account record.
 export function accountEmail(runtime: Runtime, home: string): string | null {
+  // Local-only runtimes sign in on the machine's own login rather than in a profile home here.
+  if (isLocalOnlyRuntime(runtime)) return null;
   if (runtime === "codex") {
     const claims = codexClaims(home);
     const email = claims?.email ?? claims?.["https://api.openai.com/profile"]?.email;

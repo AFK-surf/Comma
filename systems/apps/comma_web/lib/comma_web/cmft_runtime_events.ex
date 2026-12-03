@@ -15,12 +15,18 @@ defmodule CommaWeb.CmftRuntimeEvents do
   surface, `idle` clears it. A draft is a hint: one that cannot be applied is
   dropped.
 
+  A Swarm Task Request's own thread (`cft_req:<srq_id>`,
+  `CommaWeb.CmftSwarmRequests`): a `working` draft from its mapped machine
+  makes the request `running`; its usage is stored and archived but settles
+  none of the Router Session's inputs.
+
   A report counts only for the reporter's own Project and that Project's
   agents: a station for the Project its sandbox belongs to, a workspace device
   for the Project it is bound to.
   """
 
   alias Comma.Ports.CmftControl
+  alias CommaWeb.CmftSwarmRequests
 
   @type source ::
           {:station, String.t()}
@@ -43,8 +49,11 @@ defmodule CommaWeb.CmftRuntimeEvents do
       # it started.
       started_at_ms = turn_started_at_ms(payload)
 
+      # A Swarm Task Request's own thread took none of the Router Session's
+      # inputs: its turn acknowledges nothing there.
       _ =
         stored == :inserted and is_binary(identity.session_id) and is_integer(started_at_ms) and
+          not CmftSwarmRequests.request_thread?(payload["thread_key"]) and
           safe(fn ->
             SalixAgent.AgentActor.settle_external_turn(
               identity.agent_id,
@@ -81,6 +90,26 @@ defmodule CommaWeb.CmftRuntimeEvents do
   @doc "Applies one draft state; never fails the reporter."
   @spec draft(source(), map()) :: :ok
   def draft(source, payload) when is_map(payload) do
+    if CmftSwarmRequests.request_thread?(payload["thread_key"]),
+      do: request_draft(source, payload),
+      else: session_draft(source, payload)
+  end
+
+  def draft(_source, _payload), do: :ok
+
+  # A Swarm Task Request's own thread: `working` from its mapped machine
+  # starts the request. It shows nothing in the Router Session, whose draft
+  # surface belongs to the people of its current turn.
+  defp request_draft(source, %{"thread_key" => key} = payload) do
+    with "working" <- payload["status"],
+         {:ok, ctx, _reporter} <- authorize(source, payload) do
+      _ = safe(fn -> CmftSwarmRequests.started(key, ctx.project_id, machine_id(source)) end)
+    end
+
+    :ok
+  end
+
+  defp session_draft(source, payload) do
     with {:ok, ctx, _reporter} <- authorize(source, payload),
          {:ok, identity} <- agent_identity(ctx, payload),
          :ok <- role_runs_here(source, ctx, identity),
@@ -103,7 +132,8 @@ defmodule CommaWeb.CmftRuntimeEvents do
     :ok
   end
 
-  def draft(_source, _payload), do: :ok
+  defp machine_id({:station, station_id}), do: station_id
+  defp machine_id({:workspace, %{device_id: device_id}}), do: device_id
 
   defp authorize({:station, station_id}, payload) when is_binary(station_id) do
     with {:ok, ctx} <- CmftControl.station_mcp_context(station_id),

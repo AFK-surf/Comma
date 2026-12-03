@@ -34,6 +34,7 @@
     <string name="home_filters_applied">%d applied</string>
     <string name="home_archived_tasks">Archived tasks</string>
     <string name="home_loading_tasks">Loading tasks</string>
+    <string name="inbox_load_more_requests">Load more requests</string>
     <string name="home_load_more">Load more</string>
     <string name="home_look_further">Look Further Back</string>
     <string name="home_no_tasks">No tasks</string>

@@ -141,10 +141,15 @@ defmodule SalixAgent.OrganizationDriveMount do
 
   defp relative(_), do: {:error, :invalid_organization_drive_path}
 
+  # A privacy Agent of an external or unbound chat reaches no `/org`
+  # (`SalixAgent.PrivacyCftPolicy`). Of the Collaborative Task Workers, only a
+  # Team Collaborative Task's Worker does (`SalixAgent.CollaborationPolicy`).
   defp authorize(ctx) do
     agent_id = ctx[:agent_id] || ctx["agent_id"]
 
-    with true <- Ids.valid_agent_id?(agent_id),
+    with true <- SalixAgent.PrivacyCftPolicy.organization_read?(ctx),
+         true <- SalixAgent.CollaborationPolicy.organization_read?(ctx),
+         true <- Ids.valid_agent_id?(agent_id),
          group_id = Ids.group_id_from_agent!(agent_id),
          true <- (ctx[:group_id] || ctx["group_id"] || group_id) == group_id,
          module when not is_nil(module) <-
@@ -157,7 +162,16 @@ defmodule SalixAgent.OrganizationDriveMount do
     end
   end
 
+  # No privacy Agent and no Collaborative Task Worker writes, edits or deletes
+  # in `/org`, whatever the tool.
   defp authorize_write(ctx, path, event_type) do
+    if SalixAgent.PrivacyCftPolicy.organization_write?(ctx) and
+         SalixAgent.CollaborationPolicy.organization_write?(ctx),
+       do: authorize_storage_write(ctx, path, event_type),
+       else: {:error, :forbidden}
+  end
+
+  defp authorize_storage_write(ctx, path, event_type) do
     StorageAuthorization.authorize_write(%{
       agent_id: ctx[:agent_id] || ctx["agent_id"],
       events: [%{"type" => event_type, "path" => path}],

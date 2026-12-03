@@ -30,8 +30,10 @@ defmodule SalixWeb.StationTasks do
       Salix starts (`give_all/0`) and when the station says hello. A station
       that is not connected is not asked again: it says hello when it is. The
       Group's Cloud VM comes back only when Salix wakes it, so its wake is
-      asked for then, once for each giving, as work for the VM asks
-      (`SalixWeb.GroupStationLifecycle.wake/1`). One
+      asked for then, once for each giving that has something for it, as work
+      for the VM asks (`SalixWeb.GroupStationLifecycle.wake/1`). A station
+      that had all of the Task is not woken: a Salix start gives every Task
+      again, and wakes none for that alone. One
       that was asked but did not answer is given again after 1 s, 2 s, 4 s… at
       most a minute, until it has it; a new Message or its hello gives at once.
       A station that has no thread of the Task (it lost it) answers `unknown`:
@@ -1103,7 +1105,8 @@ defmodule SalixWeb.StationTasks do
   def invite_with_run(%{tenant_id: tenant, group_id: group, device_id: device} = invitation) do
     multi? = invitation[:multi_session] == true or invitation[:join] == true
 
-    with :ok <- SalixStore.ComputeStation.admit_device(tenant, group, device),
+    with :ok <- sandbox_task_device(tenant, group, device, invitation.conversation_id),
+         :ok <- SalixStore.ComputeStation.admit_device(tenant, group, device),
          {:ok, start} <- start(invitation),
          :up <- cloud_vm_up(group, device),
          :ok <- maybe_check_multi_capability(tenant, group, device, multi?) do
@@ -1123,6 +1126,34 @@ defmodule SalixWeb.StationTasks do
       )
     end
   end
+
+  defp sandbox_task_device(tenant, group, "dev-sbx-member-" <> _ = device, conversation) do
+    case SalixStore.CodingSandboxes.get_by_conversation(tenant, conversation) do
+      {:ok,
+       %{spec: %{"group_id" => ^group, "device_id" => ^device, "attachment_status" => status}}}
+      when status in ["active", "idle"] ->
+        :ok
+
+      _ ->
+        {:error, :managed_station_not_authorized}
+    end
+  end
+
+  defp sandbox_task_device(_tenant, _group, _device, _conversation), do: :ok
+
+  defp sandbox_invite_ready(tenant, group, "dev-sbx-member-" <> _ = device, conversation) do
+    case SalixStore.CodingSandboxes.get_by_conversation(tenant, conversation) do
+      {:ok, %{spec: %{"group_id" => ^group, "device_id" => ^device} = spec}} ->
+        if SalixWeb.CodingSandboxes.shared_delivery_ready?(spec),
+          do: :ok,
+          else: {:error, :sandbox_github_pending}
+
+      _ ->
+        {:error, :managed_station_not_authorized}
+    end
+  end
+
+  defp sandbox_invite_ready(_tenant, _group, _device, _conversation), do: :ok
 
   defp maybe_check_multi_capability(_tenant, _group, _device, false), do: :ok
 
@@ -1195,7 +1226,11 @@ defmodule SalixWeb.StationTasks do
     claim_token = Keyword.get(opts, :claim_token)
     invite_id = Keyword.get(opts, :invite_id)
 
-    case admitted_run_with_device(tenant, group, device) do
+    admitted =
+      with :ok <- sandbox_invite_ready(tenant, group, device, conversation),
+           do: admitted_run_with_device(tenant, group, device)
+
+    case admitted do
       {:error, :device_offline} ->
         not_connected(group, device)
 
@@ -1736,10 +1771,15 @@ defmodule SalixWeb.StationTasks do
   def update_github(group, conversation, github),
     do: SalixWeb.CodingSandboxes.update_github(group, conversation, github)
 
-  @doc "Coding Tasks' terminal links (`SalixWeb.CodingSandboxes.terminal_urls/2`)."
+  @doc "A Task's keepalive lease (`SalixWeb.CodingSandboxes.Keepalive.set/3`)."
   @impl SalixIM.Ports.TaskStations
-  def terminal_urls(group, conversations),
-    do: SalixWeb.CodingSandboxes.terminal_urls(group, conversations)
+  def keepalive(group, conversation, days),
+    do: SalixWeb.CodingSandboxes.Keepalive.set(group, conversation, days)
+
+  @doc "Coding Tasks' terminal links (`SalixWeb.CodingSandboxes.terminal_urls/3`)."
+  @impl SalixIM.Ports.TaskStations
+  def terminal_urls(group, conversations, viewer),
+    do: SalixWeb.CodingSandboxes.terminal_urls(group, conversations, viewer)
 
   @doc "A coding Task's status changed (`SalixWeb.CodingSandboxes.task_status/3`)."
   @impl SalixIM.Ports.TaskStations
@@ -1854,10 +1894,11 @@ defmodule SalixWeb.StationTasks do
   @doc """
   Writes `text` into Task `conversation` as its Worker, as the station's
   Session would, for what Salix says about the Task's sandbox. Once per `key`.
-  It is for the person: on its own it wakes no sandbox
-  (`SalixWeb.CodingSandboxes.wake/2`). `kind` is the Message's
-  `metadata.kind`: `cloud_vm_notice` for the Cloud VM cutover
-  (`SalixWeb.Migrations.CloudVMCutover`).
+  It is for the person: `sandbox_notice` wakes neither the sandbox
+  (`SalixWeb.CodingSandboxes.wake/2`) nor the Task's Router
+  (`SalixIM.ConversationDelivery` stages it with `no_wake: true`). `kind` is
+  the Message's `metadata.kind`: `cloud_vm_notice` for the Cloud VM cutover
+  (`SalixWeb.Migrations.CloudVMCutover`), which remains wakeable.
   """
   def notice(group, conversation, agent_id, key, text, kind \\ "sandbox_notice") do
     row = %{conversation_id: conversation, agent_id: agent_id}
@@ -1907,6 +1948,41 @@ defmodule SalixWeb.StationTasks do
          do: {:ok, Map.new(rows, &{&1.device_id, &1.session})}
   end
 
+  @doc false
+  def detach_sandbox(tenant, group, conversation, device, repo, require_ack?) do
+    params = %{"task" => conversation, "release_worktree" => true}
+
+    params =
+      if is_map(repo),
+        do: Map.put(params, "repo", Map.take(repo, ~w(owner name branch))),
+        else: params
+
+    leave =
+      case online_run(tenant, group, device) do
+        run_id when is_binary(run_id) ->
+          case connector().request(
+                 run_id,
+                 "task.leave",
+                 params,
+                 timeout: @status_timeout_ms
+               ) do
+            {:ok, %{"worktree_released" => true}} -> {:ok, :released}
+            {:ok, _} -> {:ok, :unreleased}
+            {:error, reason} -> {:error, {:station_leave, reason}}
+          end
+
+        nil when require_ack? ->
+          {:error, :station_unreachable}
+
+        nil ->
+          {:ok, :unreleased}
+      end
+
+    with {:ok, release} <- leave,
+         :ok <- StationTaskSessions.leave(group, conversation, device),
+         do: {:ok, release}
+  end
+
   # Best effort: a station not connected now is not told, and is given
   # nothing more of the Task all the same.
   defp tell_left(tenant, group, conversation, device) do
@@ -1931,12 +2007,9 @@ defmodule SalixWeb.StationTasks do
   def appended(group, conversation) do
     SystemsRuntime.TaskSupervisor.start_child(SalixWeb.StationTasks.Supervisor, fn ->
       case StationTaskSessions.of_task(group, conversation) do
-        # A coding Task whose sandbox's station never took it: the Message
-        # asks for a sandbox that will.
-        {:ok, []} ->
+        {:ok, rows} ->
           SalixWeb.CodingSandboxes.appended(group, conversation)
 
-        {:ok, rows} ->
           rows
           |> Enum.map(& &1.device_id)
           |> Enum.uniq()
@@ -2481,8 +2554,11 @@ defmodule SalixWeb.StationTasks do
     tenant = SalixStore.Ids.tenant_id_from_group!(group)
 
     case SalixStore.ComputeStation.device_owner(tenant, group, device) do
-      {:workload, %{"owner" => "coding_task"}} -> SalixWeb.CodingSandboxes.wake(group, device)
-      _ -> wake_cloud_vm(group, conversation, device)
+      {:workload, %{"owner" => "coding_task"}} ->
+        SalixWeb.CodingSandboxes.wake(group, device, conversation)
+
+      _ ->
+        wake_cloud_vm(group, conversation, device)
     end
   end
 
@@ -2545,10 +2621,44 @@ defmodule SalixWeb.StationTasks do
   # sandbox keeps the model key of the generation before on its disk until
   # then, and `SalixWeb.StationLLM` refuses that key: a turn given earlier
   # fails. A Workload that cannot be read now is given as before.
+  defp give_once_started(group, conversation, "dev-sbx-member-" <> _ = device) do
+    tenant = SalixStore.Ids.tenant_id_from_group!(group)
+
+    case SalixStore.CodingSandboxes.get_by_conversation(tenant, conversation) do
+      {:ok, %{spec: %{"group_id" => ^group, "device_id" => ^device, "state" => "ready"} = spec}} ->
+        if SalixWeb.CodingSandboxes.shared_delivery_ready?(spec),
+          do: give_now(group, conversation, device, false),
+          else: :ok
+
+      _ ->
+        shared_offline_result(group, conversation, device)
+    end
+  end
+
   defp give_once_started(group, conversation, device) do
     if sandbox_starting?(group, device),
       do: :unreachable,
       else: give_now(group, conversation, device, false)
+  end
+
+  defp shared_offline_result(group, conversation, device) do
+    case StationTaskSessions.of_task(group, conversation) do
+      {:ok, rows} ->
+        case Enum.filter(rows, &(&1.device_id == device)) do
+          [] ->
+            :ok
+
+          device_rows ->
+            active_rows = Enum.reject(device_rows, &StationTaskSessions.awaited?/1)
+
+            if active_rows != [] and had_all?(active_rows, group, conversation),
+              do: :ok,
+              else: :unreachable
+        end
+
+      {:error, _} = error ->
+        error
+    end
   end
 
   defp sandbox_starting?(group, device) do
@@ -2638,8 +2748,9 @@ defmodule SalixWeb.StationTasks do
     %{tenant_id: tenant} = hd(active_rows)
 
     case admitted_run(tenant, group, device) do
+      # Not connected: woken (`:unreachable`) only when it has something to take.
       {:error, :device_offline} ->
-        :unreachable
+        if had_all?(active_rows, group, conversation), do: :ok, else: :unreachable
 
       {:error, reason} ->
         {:error, reason}
@@ -2752,6 +2863,28 @@ defmodule SalixWeb.StationTasks do
             {:error, reason}
         end
     end
+  end
+
+  # Whether the station had all of the Task: no Message after the least `sent`
+  # of its Sessions, and nothing else waits for it (a leave, a start, a claim
+  # to confirm). A `sent` that no connection stamped is not trusted, as
+  # `give_active_pinned/6` does not trust it. A Task that cannot be read now
+  # is not had.
+  defp had_all?(rows, group, conversation) do
+    sent = rows |> Enum.map(& &1.sent) |> Enum.min()
+
+    waiting? =
+      has_unconfirmed_claims?(rows) or
+        Enum.any?(rows, fn r ->
+          start = r.start || %{}
+
+          (r.sent > 0 and get_in(start, ["connector_run_id"]) in [nil, ""]) or
+            List.wrap(start["pending_multi_starts"]) != [] or
+            List.wrap(start["pending_orphan_leaves"]) != []
+        end)
+
+    not waiting? and
+      match?({:ok, []}, conversations().messages_after(group, conversation, sent, 1))
   end
 
   defp give_rows_once(rows, group, conversation, device, invited_again, opts) do
@@ -3918,7 +4051,7 @@ defmodule SalixWeb.StationTasks do
               tenant_id = SalixStore.Ids.tenant_id_from_group!(group_id)
 
               try do
-                case SalixStore.CodingSandboxes.get_by_device(tenant_id, device_id) do
+                case SalixStore.CodingSandboxes.get_by_conversation(tenant_id, conversation_id) do
                   {:ok, w} ->
                     by_slot = get_in(w.spec, ["pending_secondaries", "by_slot", slot]) || %{}
                     cur_start = Enum.find(List.wrap(w.spec["starts"]), &(&1["slot"] == slot))
@@ -5936,14 +6069,15 @@ defmodule SalixWeb.StationTasks do
   # Workload generation: a sandbox that was replaced has no authority
   # (`SalixEnv.StationConnection`), nor has any other station.
   defp sandbox_authority(view, row) do
-    if view[:device_id] == SalixStore.CodingSandboxes.device_id(row.conversation_id) do
-      case SalixEnv.StationConnection.authorize(view) do
-        {:ok, %{"owner" => "coding_task"}} -> :ok
-        {:ok, _other} -> {:error, :not_a_sandbox}
-        {:error, _} = error -> error
-      end
+    with {:ok, %{spec: %{"device_id" => device}}} <-
+           SalixStore.CodingSandboxes.get_by_conversation(view.tenant_id, row.conversation_id),
+         true <- view[:device_id] == device,
+         :ok <- sandbox_task_device(view.tenant_id, view.group_id, device, row.conversation_id),
+         {:ok, %{"owner" => "coding_task"}} <- SalixEnv.StationConnection.authorize(view) do
+      :ok
     else
-      {:error, :not_a_sandbox}
+      {:error, _} = error -> error
+      _ -> {:error, :not_a_sandbox}
     end
   end
 

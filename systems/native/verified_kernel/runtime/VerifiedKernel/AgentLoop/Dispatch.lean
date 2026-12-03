@@ -69,8 +69,8 @@ def invoke : Term → Term → Except String Term
     match (CallEnvelope.decode args).run' [] with
     | .ok result => .ok result
     | .error _ => .error "invalid_call_envelope"
-  | .atom "completion_wake", .tuple [own, siblings, events] =>
-    .ok (CompletionWake.decide own siblings events)
+  | .atom "completion_wake", .tuple [own, siblings, events, waiting] =>
+    .ok (CompletionWake.decide own siblings events waiting)
   | _, _ => .error "invalid_agent_loop_request"
 
 end VerifiedKernel.AgentLoop

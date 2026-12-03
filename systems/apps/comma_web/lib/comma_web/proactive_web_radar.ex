@@ -81,8 +81,7 @@ defmodule CommaWeb.ProactiveWebRadar do
              profile.workspace_id,
              :personal_recommendations
            ),
-         true <- workspace["owner_user_id"] == profile.user_id,
-         true <- personal?(workspace, profile.user_id),
+         true <- CommaWeb.ProactiveOwner.personal_workspace_owner?(workspace, profile.user_id),
          {:ok, true} <- Proactive.automatic?(workspace["default_group_id"], profile.user_id),
          {:ok, workspace, ctx, home} <-
            HomeMail.context(user, %{}, workspace["default_group_id"]),
@@ -99,12 +98,9 @@ defmodule CommaWeb.ProactiveWebRadar do
       else
         since_iso = now |> DateTime.add(-@published_window_s, :second) |> DateTime.to_iso8601()
         routed = MailInteraction.entries(conversation)
-        term_contexts = MemberPortrait.term_contexts(statements)
 
         search_fun = fn term ->
-          query = search_query(term, Map.get(term_contexts, String.downcase(term), []))
-
-          Web.search(query,
+          Web.search(search_query(term),
             start_published_date: since_iso,
             receive_timeout: 8_000,
             retry: false
@@ -200,58 +196,10 @@ defmodule CommaWeb.ProactiveWebRadar do
     end
   end
 
-  # Fixed allowlist of generic public product/software categories used solely to
-  # disambiguate short single-word watched terms (such as "Comma" or "Cue") in
-  # Exa queries. Raw portrait text, customer names, and handles never leave the
-  # system because only these static vocabulary tokens can be appended.
-  @category_hints [
-    {~r/\b(?:ai|llm|gpt)\b|人工智能/iu, "AI"},
-    {~r/\b(?:agents?|agentic)\b|智能体/iu, "agent"},
-    {~r/\b(?:assistants?)\b|助手|助理/iu, "assistant"},
-    {~r/\b(?:ios|iphone|ipad|testflight)\b/iu, "iOS"},
-    {~r/\b(?:macos|mac)\b/iu, "macOS"},
-    {~r/\b(?:android|apk)\b/iu, "Android"},
-    {~r/\b(?:browser|webview|electron)\b|浏览器/iu, "browser"},
-    {~r/\b(?:screenshots?|snipping)\b|截图/iu, "screenshot"},
-    {~r/\b(?:screen\s*record\w*|recorder)\b|录屏/iu, "screen recorder"},
-    {~r/\b(?:3d|svg|shader|medal)\b|奖章/iu, "3D"},
-    {~r/\b(?:hardware|esp32|firmware)\b|硬件/iu, "hardware"},
-    {~r/\b(?:plugins?|extensions?|mcp)\b|插件/iu, "plugin"},
-    {~r/\b(?:cli|sdk|ide|compiler)\b/iu, "developer tool"},
-    {~r/\b(?:app|apps|client|clients|desktop|mobile)\b|客户端|应用/iu, "app"},
-    {~r/\b(?:workspace|proactive|router|chat|messaging)\b|聊天|工作区/iu, "software"}
-  ]
-
-  @doc """
-  Builds the Exa search query for `term`. Already-distinctive terms (multi-word,
-  dotted/hyphenated, camelCase, CJK, or long words) are queried verbatim as
-  `"term"`. Short single-word ASCII product names (such as `"Comma"` or `"Cue"`)
-  append up to two allowlisted generic product-category hints derived from their
-  portrait entry lines so common English words do not crowd out product hits.
-  """
-  def search_query(term, context_lines \\ []) when is_binary(term) do
-    trimmed = String.trim(term)
-
-    hints =
-      if ambiguous_single_word?(trimmed) and is_list(context_lines) and context_lines != [] do
-        joined = context_lines |> Enum.filter(&is_binary/1) |> Enum.join("\n")
-
-        @category_hints
-        |> Enum.filter(fn {pattern, _label} -> Regex.match?(pattern, joined) end)
-        |> Enum.map(&elem(&1, 1))
-        |> Enum.uniq()
-        |> Enum.take(2)
-      else
-        []
-      end
-
-    case hints do
-      [] -> ~s("#{trimmed}")
-      list -> ~s("#{trimmed}") <> " " <> Enum.join(list, " ")
-    end
+  @doc "Builds the quoted Exa search query for `term`."
+  def search_query(term) when is_binary(term) do
+    ~s("#{String.trim(term)}")
   end
-
-  defp ambiguous_single_word?(term), do: Regex.match?(~r/^[A-Za-z][a-z]{1,8}$/, term)
 
   @doc "Builds replay candidates from recorded `web_radar` entries."
   def from_replay(entries, now) when is_list(entries) do
@@ -331,28 +279,10 @@ defmodule CommaWeb.ProactiveWebRadar do
 
   defp valid_hit?(%{"url" => url} = result, term) when is_binary(url) and is_binary(term) do
     text = (result["title"] || "") <> "\n" <> (result["text"] || "")
-    ProactiveEvidence.external_urls(url) != [] and term_matches?(text, term)
+    ProactiveEvidence.external_urls(url) != [] and Comma.ProactiveText.term_in_text?(term, text)
   end
 
   defp valid_hit?(_result, _term), do: false
-
-  defp term_matches?(text, term) when is_binary(text) and is_binary(term) do
-    trimmed = String.trim(term)
-
-    cond do
-      trimmed == "" ->
-        false
-
-      Regex.match?(~r/^[A-Za-z0-9._-]+$/, trimmed) ->
-        Regex.match?(
-          ~r/(?:^|[^\p{L}\p{N}_])#{Regex.escape(trimmed)}(?:$|[^\p{L}\p{N}_])/iu,
-          text
-        )
-
-      true ->
-        String.contains?(String.downcase(text), String.downcase(trimmed))
-    end
-  end
 
   defp to_candidate(term, result, now) do
     url = String.trim(result["url"])
@@ -378,9 +308,6 @@ defmodule CommaWeb.ProactiveWebRadar do
 
     Map.put(item, "members", [item])
   end
-
-  defp personal?(workspace, owner),
-    do: Enum.map(workspace["members"] || [], & &1["user_id"]) in [[], [owner]]
 
   @doc "Whether automatic Web Radar sweeps are enabled and Exa search is configured."
   def enabled? do

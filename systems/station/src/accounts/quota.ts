@@ -5,6 +5,7 @@
 // - Claude subscription: Claude Code's OAuth usage endpoint (what /usage shows), with the token Claude Code keeps in the
 //   profile's home (renewed first when about to run out, and once more when the provider says it is not good: oauth.ts);
 // - Anthropic API keys and other providers bill per use and have no allowance to show.
+import { isLocalOnlyRuntime, type RuntimeKind } from "../agents/runtime.ts";
 import { readFileSync } from "node:fs";
 import { loadMesh } from "../mesh/native.ts";
 import { codexAuthFile, type Env } from "../agents/machine-logins.ts";
@@ -147,6 +148,8 @@ export async function checkQuota(profile: Profile, env: Env, codexRateLimits: Co
     if (kind === "opencode-go") return await opencode(urls, keyOf(profile), lang);
     if (kind === "anthropic-api" || kind === "api-provider") return quota("unsupported", [], tr(lang, "station.quota.payAsYouGo"));
     if (kind === "env") return quota("unsupported", [], tr(lang, "station.quota.envUnsupported"));
+    // Local-only ACP runtimes report no remote allowance API here.
+    if (isLocalOnlyRuntime(profile.runtime)) return quota("unsupported", [], tr(lang, "station.quota.envUnsupported"));
     if (profile.runtime === "claude") return await claudeWithRefresh(env, isMachine(profile) ? null : profile.home, urls, lang);
     if (!codexRateLimits) throw new Error("no codex app-server to ask");
     return codexQuota(await codexRateLimits(profile), lang);
@@ -175,8 +178,9 @@ export async function codexUsage(authFile: string, urls: Urls = URLS, lang: Lang
 
 /// The allowance of the machine's own login of a runtime, read without starting anything of the station's. Null when
 /// there is nothing to read it with.
-export async function machineUsage(runtime: "claude" | "codex", env: Env, urls: Urls = URLS, lang: Lang = stationLang()): Promise<ProfileQuota | null> {
+export async function machineUsage(runtime: RuntimeKind, env: Env, urls: Urls = URLS, lang: Lang = stationLang()): Promise<ProfileQuota | null> {
   try {
+    if (isLocalOnlyRuntime(runtime)) return null;
     return runtime === "codex" ? await codexUsage(codexAuthFile(env), urls, lang) : await claudeWithRefresh(env, null, urls, lang);
   } catch (e) {
     return failed(e);

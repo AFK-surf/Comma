@@ -3,7 +3,7 @@
 // task.pull_request. "GitHub" is a local bare repository; gh is a script on PATH.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -96,6 +96,158 @@ test("a coding Session prepares its checkout before its first turn and leaves lo
   assert.equal(after.dirty, true);
   assert.equal(after.unpushed, true);
   await b.close();
+});
+
+test("one station keeps two Tasks' coding worktrees and leaves only the requested Task", async (t) => {
+  const { root, bare } = origin();
+  git(root, "clone", "--bare", bare, join(root, "acme", "web.git"));
+  const rig = new Rig();
+  t.after(() => rig.close());
+  coding(rig, root);
+  const tasks = new Tasks(rig.hub, () => null);
+  rig.hub.setTasks(tasks);
+  tasks.attachHost("salix", async () => ({}));
+
+  const apiStart = start("comma/api-fix");
+  const webStart = start("comma/web-fix");
+  webStart.repo.name = "web";
+  const [{ session: api }, { session: web }] = await Promise.all([
+    tasks.handle("salix", { method: "task.invite", task: "cnv_api", start: apiStart }),
+    tasks.handle("salix", { method: "task.invite", task: "cnv_web", start: webStart }),
+  ]);
+  await Promise.all([rig.hub.prepared(api), rig.hub.prepared(web)]);
+
+  const apiWorkspace = rig.store.getSession(api)!.workspace;
+  const webWorkspace = rig.store.getSession(web)!.workspace;
+  assert.notEqual(apiWorkspace, webWorkspace);
+  assert.equal(git(apiWorkspace, "rev-parse", "--abbrev-ref", "HEAD"), "comma/api-fix");
+  assert.equal(git(webWorkspace, "rev-parse", "--abbrev-ref", "HEAD"), "comma/web-fix");
+  writeFileSync(join(apiWorkspace, "README.md"), "api only\n");
+  assert.equal(readFileSync(join(webWorkspace, "README.md"), "utf8"), "hello\n");
+
+  await tasks.handle("salix", { method: "task.leave", task: "cnv_api" });
+  assert.equal((await tasks.handle("salix", { method: "task.status", task: "cnv_api" })).state, "gone");
+  const kept = await tasks.handle("salix", { method: "task.invite", task: "cnv_web", start: webStart });
+  assert.equal(kept.session, web);
+  assert.equal(git(webWorkspace, "rev-parse", "--abbrev-ref", "HEAD"), "comma/web-fix");
+});
+
+test("leaving a coding Task preserves its dirty worktree and releases its branch for the next Task", async (t) => {
+  const { root } = origin();
+  const rig = new Rig();
+  t.after(() => rig.close());
+  coding(rig, root);
+  const tasks = new Tasks(rig.hub, () => null);
+  rig.hub.setTasks(tasks);
+  tasks.attachHost("salix", async () => ({}));
+
+  const request = start("feature/shared");
+  const { session: previous } = await tasks.handle("salix", { method: "task.invite", task: "cnv_first", start: request });
+  await rig.hub.prepared(previous);
+  const oldTree = rig.store.getSession(previous)!.workspace;
+  writeFileSync(join(oldTree, "README.md"), "local commit\n");
+  git(oldTree, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-am", "local");
+  const head = git(oldTree, "rev-parse", "HEAD");
+  writeFileSync(join(oldTree, "README.md"), "staged edit\n");
+  git(oldTree, "add", "README.md");
+  writeFileSync(join(oldTree, "README.md"), "unstaged edit\n");
+  writeFileSync(join(oldTree, "draft.txt"), "untracked work\n");
+  const changes = git(oldTree, "status", "--porcelain");
+
+  await tasks.handle("salix", { method: "task.leave", task: "cnv_first", release_worktree: true });
+  assert.equal(git(oldTree, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD");
+  assert.equal(git(oldTree, "rev-parse", "HEAD"), head);
+  assert.equal(git(oldTree, "status", "--porcelain"), changes);
+  assert.equal(git(oldTree, "show", ":README.md"), "staged edit");
+  assert.equal(readFileSync(join(oldTree, "README.md"), "utf8"), "unstaged edit\n");
+  assert.equal(readFileSync(join(oldTree, "draft.txt"), "utf8"), "untracked work\n");
+
+  const { session: next } = await tasks.handle("salix", { method: "task.invite", task: "cnv_second", start: request });
+  await rig.hub.prepared(next);
+  const newTree = rig.store.getSession(next)!.workspace;
+  assert.notEqual(newTree, oldTree);
+  assert.equal(git(newTree, "rev-parse", "--abbrev-ref", "HEAD"), request.repo.branch);
+  assert.equal(git(newTree, "status", "--porcelain"), "");
+});
+
+test("ordinary task.leave frees a branch for a new coding Task", async (t) => {
+  const { root } = origin();
+  const rig = new Rig();
+  t.after(() => rig.close());
+  coding(rig, root);
+  const tasks = new Tasks(rig.hub, () => null);
+  rig.hub.setTasks(tasks);
+  tasks.attachHost("salix", async () => ({}));
+
+  const request = start("feature/reconnected");
+  const { session: first } = await tasks.handle("salix", { method: "task.invite", task: "cnv_first", start: request });
+  await rig.hub.prepared(first);
+  const oldTree = rig.store.getSession(first)!.workspace;
+  await tasks.handle("salix", { method: "task.leave", task: "cnv_first" });
+  assert.equal(git(oldTree, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD");
+  assert.deepEqual(
+    await tasks.handle("salix", { method: "task.leave", task: "cnv_first", release_worktree: true, repo: request.repo }),
+    { worktree_released: true },
+  );
+
+  const { session: next } = await tasks.handle("salix", { method: "task.invite", task: "cnv_second", start: request });
+  await rig.hub.prepared(next);
+  const nextTree = rig.store.getSession(next)!.workspace;
+  assert.equal(git(nextTree, "rev-parse", "--abbrev-ref", "HEAD"), request.repo.branch);
+  rmSync(nextTree, { recursive: true });
+  assert.deepEqual(
+    await tasks.handle("salix", { method: "task.leave", task: "cnv_second", release_worktree: true, repo: request.repo }),
+    { worktree_released: false },
+  );
+});
+
+test("strict task.leave preserves an unresolved merge and keeps the Task for retry", async (t) => {
+  const { root } = origin();
+  const rig = new Rig();
+  t.after(() => rig.close());
+  coding(rig, root);
+  const tasks = new Tasks(rig.hub, () => null);
+  rig.hub.setTasks(tasks);
+  tasks.attachHost("salix", async () => ({}));
+
+  const task = "cnv_conflict";
+  const request = start("feature/conflict");
+  const { session } = await tasks.handle("salix", { method: "task.invite", task, start: request });
+  await rig.hub.prepared(session);
+  const tree = rig.store.getSession(session)!.workspace;
+  const identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+  git(tree, "checkout", "-b", "conflicting");
+  writeFileSync(join(tree, "README.md"), "other branch\n");
+  git(tree, ...identity, "commit", "-am", "other");
+  git(tree, "checkout", request.repo.branch);
+  writeFileSync(join(tree, "README.md"), "current branch\n");
+  git(tree, ...identity, "commit", "-am", "current");
+  assert.throws(() => git(tree, ...identity, "merge", "conflicting"));
+  const index = git(tree, "ls-files", "-u");
+  const contents = readFileSync(join(tree, "README.md"), "utf8");
+  assert.equal(git(tree, "status", "--porcelain"), "UU README.md");
+
+  await assert.rejects(tasks.handle("salix", { method: "task.leave", task, release_worktree: true }));
+  assert.notEqual((await tasks.handle("salix", { method: "task.status", task })).state, "gone");
+  assert.equal(git(tree, "ls-files", "-u"), index);
+  assert.equal(readFileSync(join(tree, "README.md"), "utf8"), contents);
+  assert.equal(git(tree, "rev-parse", "--abbrev-ref", "HEAD"), request.repo.branch);
+
+  await tasks.handle("salix", { method: "task.leave", task });
+  assert.equal((await tasks.handle("salix", { method: "task.status", task })).state, "gone");
+  assert.equal(git(tree, "ls-files", "-u"), index);
+  const release = { method: "task.leave", task, release_worktree: true, repo: request.repo };
+  assert.deepEqual(await tasks.handle("salix", release), { worktree_released: false });
+  assert.equal(git(tree, "ls-files", "-u"), index);
+
+  git(tree, "merge", "--abort");
+  assert.throws(() => git(tree, ...identity, "rebase", "conflicting"));
+  assert.equal(git(tree, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD");
+  const rebasingIndex = git(tree, "ls-files", "-u");
+  assert.notEqual(rebasingIndex, "");
+  assert.deepEqual(await tasks.handle("salix", release), { worktree_released: false });
+  assert.equal(git(tree, "ls-files", "-u"), rebasingIndex);
+  git(tree, "rebase", "--abort");
 });
 
 test("a Task that continues a pull request checks out its head branch and lets the agent push to it", async () => {

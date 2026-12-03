@@ -17,6 +17,7 @@ const standardCapabilities = [
   "inheritLocationSharing",
   "localDrive",
   "preferredRecoveryWorkspace",
+  "personalMeetingBot",
 ] as const;
 
 const legacyStandardGrants = new Set(

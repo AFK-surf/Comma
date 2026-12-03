@@ -56,6 +56,17 @@ defmodule BridgeForTeams.Schema.Organization do
     # Swarms. Only `handoff_policy_changeset/2` writes them.
     field :allow_cft_to_personal, :boolean, default: false
     field :allow_personal_to_cft, :boolean, default: false
+    # Strict Agent Swarm governance (`BridgeForTeams.SwarmGovernance`), off by
+    # default: a `"standard"` Swarm has at most one explicit lead, and an org
+    # admin who is not an owner gets no role on a Swarm from that alone. Only
+    # `governance_changeset/2` writes it.
+    field :strict_swarm_governance, :boolean, default: false
+    # CXO global read (`BridgeForTeams.CxoGlobalRead`): nil while it is off;
+    # while it is on, the time it was turned on, from which the org's `"cxo"`
+    # Swarm may read its other Swarms and Team Workspaces, never earlier.
+    # Turning it off clears it; turning it on again writes the new time. Only
+    # `cxo_global_read_changeset/2` writes it.
+    field :cxo_global_read_enabled_at, :utc_datetime_usec
 
     has_many :memberships, BridgeForTeams.Schema.OrgMembership, foreign_key: :org_id
     has_many :projects, BridgeForTeams.Schema.Project, foreign_key: :org_id
@@ -107,6 +118,19 @@ defmodule BridgeForTeams.Schema.Organization do
     |> cast(attrs, [:allow_cft_to_personal, :allow_personal_to_cft])
     |> validate_required([:allow_cft_to_personal, :allow_personal_to_cft])
   end
+
+  @doc "Changeset for the strict Agent Swarm governance switch (owner only, audited by the caller)."
+  @spec governance_changeset(t(), map()) :: Ecto.Changeset.t()
+  def governance_changeset(org, attrs) do
+    org
+    |> cast(attrs, [:strict_swarm_governance])
+    |> validate_required([:strict_swarm_governance])
+  end
+
+  @doc "Changeset for the CXO global read time (owner only, audited by the caller)."
+  @spec cxo_global_read_changeset(t(), DateTime.t() | nil) :: Ecto.Changeset.t()
+  def cxo_global_read_changeset(org, enabled_at),
+    do: change(org, cxo_global_read_enabled_at: enabled_at)
 
   defp reject_identity_update(%Ecto.Changeset{data: %{id: nil}} = changeset, _attrs, _field),
     do: changeset

@@ -14,8 +14,10 @@ of creating duplicate events, documents, messages, or archives.
 When Comma's `meeting.*` tools handle a meeting step, their descriptions define the procedure,
 the output, and the destination. Follow them instead of the phases below:
 
-- To join the Google Meet from the current Slack or Feishu message, the Router calls
-  `meeting.join` directly. Do not create a Task or ask a Worker to join.
+- To join a Google Meet from the current Comma chat, Slack, Feishu, Lark, Telegram, or Signal
+  message (even a bare link), the Router calls `meeting.join` directly. Do not create a Task or
+  ask a Worker to join. When the person asks the bot to leave an active Google Meet, call
+  `meeting.leave` directly.
 - For a `meeting.summary_requested` event, read the evidence with
   `meeting.read_summary_materials` and submit the result with `meeting.submit_summary`. The
   server publishes the summary to the original meeting destination. Do not post it

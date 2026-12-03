@@ -286,6 +286,112 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     assert %{"grant" => %{"mode" => "review"}} = Jason.decode!(connect_conn.resp_body)
   end
 
+  # Serves one avatar image, whatever its key.
+  defmodule AvatarStorage do
+    @moduledoc false
+    @behaviour Comma.ProfileAvatar.Storage
+
+    def start_put(_key, _content_type), do: {:error, :unused}
+    def finish_put(_url, _path, _content_type, _size), do: {:error, :unused}
+    def cancel_put(_url), do: :ok
+    def get(_key), do: {:ok, "avatar-png"}
+    def delete(_key), do: :ok
+  end
+
+  test "a colleague's avatar shows on People before the account connects to them" do
+    previous = SystemsRuntime.get_env(:comma_core, :profile_avatar)
+    SystemsRuntime.put_env(:comma_core, :profile_avatar, adapter: AvatarStorage, bucket: "test")
+    on_exit(fn -> SystemsRuntime.put_env(:comma_core, :profile_avatar, previous) end)
+
+    {user, token} = create_user_and_token!("face_web")
+    org_id = unique("org_face")
+    team_ws = provision_active_team!(user, org_id, "Face Corp", "bft_face")
+    {colleague, _} = create_user_and_token!("face_colleague")
+
+    colleague_ws =
+      provision_active_team!(
+        colleague,
+        org_id,
+        "Face Corp",
+        "bft_face_colleague",
+        team_ws["salix_tenant_id"]
+      )
+
+    Repo.insert!(%Comma.Accounts.UserAvatar{
+      id: "avt_face",
+      user_id: colleague["id"],
+      object_key: "users/#{colleague["id"]}/avt_face.png",
+      content_type: "image/png",
+      byte_size: 10,
+      status: "active"
+    })
+
+    Repo.get!(Comma.Accounts.User, colleague["id"])
+    |> Ecto.Changeset.change(avatar_id: "avt_face")
+    |> Repo.update!()
+
+    list = call_router(:get, "/v1/comma/workspaces/#{team_ws["id"]}/team-colleagues", token)
+
+    assert %{"colleagues" => [%{"avatar_id" => "avt_face", "connected" => false}]} =
+             Jason.decode!(list.resp_body)
+
+    path =
+      "/v1/comma/workspaces/#{team_ws["id"]}/team-colleagues/#{colleague_ws["id"]}/avatar/avt_face"
+
+    face = call_router(:get, path, token)
+    assert face.status == 200
+    assert face.resp_body == "avatar-png"
+
+    # Someone of another organization reads no face through their own Team Workspace.
+    {stranger, stranger_token} = create_user_and_token!("face_stranger")
+    stranger_ws = provision_active_team!(stranger, unique("org_other"), "Other", "bft_other")
+
+    other =
+      call_router(
+        :get,
+        "/v1/comma/workspaces/#{stranger_ws["id"]}/team-colleagues/#{colleague_ws["id"]}/avatar/avt_face",
+        stranger_token
+      )
+
+    assert other.status == 404
+
+    # A colleague who left the organization (Workspace suspended) is listed no more, nor is their face read.
+    from(w in Workspace, where: w.id == ^colleague_ws["id"])
+    |> Repo.update_all(set: [status: "suspended"])
+
+    assert call_router(:get, path, token).status == 404
+  end
+
+  test "People's reads of a Team Workspace still being set up answer 202 workspace_provisioning, not 503" do
+    {user, token} = create_user_and_token!("people_provisioning")
+
+    {:ok, ws} =
+      TeamWorkspaces.provision_for_member(%{
+        org_id: unique("org_provisioning"),
+        org_name: "Example Org",
+        org_salix_tenant_id: Ids.new_tenant_id(),
+        bft_user_id: "bft_provisioning",
+        comma_user_id: user["id"],
+        binding_id: "bnd_provisioning",
+        binding_version: 1
+      })
+
+    assert ws["status"] == "provisioning"
+
+    for path <- [
+          "/v1/comma/workspaces/#{ws["id"]}/task-request-grants",
+          "/v1/comma/task-request-targets?workspace_id=#{ws["id"]}"
+        ] do
+      conn = call_router(:get, path, token)
+      assert conn.status == 202, path
+
+      assert %{"error" => "workspace_provisioning", "retry_after_seconds" => wait} =
+               Jason.decode!(conn.resp_body)
+
+      assert is_integer(wait) and wait > 0
+    end
+  end
+
   test "team workspace rejects personal LLM subscription accounts, API keys and model discovery" do
     {user, token} = create_user_and_token!("byok_web")
     team_ws = provision_active_team!(user, unique("org_byok"), "Byok Corp", "bft_byok")
@@ -897,6 +1003,55 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
              })
   end
 
+  test "a sandbox L4ES holds suspended in an active Team Workspace enqueues its resumption once" do
+    {user, _token} = create_user_and_token!("resume_fenced")
+    ws = provision_active_team!(user, unique("org_rf"), "RF Corp", unique("bft_rf"))
+    tenant_id = Ids.new_tenant_id()
+    group_id = Ids.new_group_id(tenant_id)
+    ws = Map.merge(ws, %{"salix_tenant_id" => tenant_id, "salix_group_id" => group_id})
+
+    from(w in Workspace, where: w.id == ^ws["id"])
+    |> Repo.update_all(
+      set: [salix_tenant_id: ws["salix_tenant_id"], salix_group_id: ws["salix_group_id"]]
+    )
+
+    jobs = fn ->
+      Repo.all(
+        from(j in Oban.Job,
+          where:
+            j.worker == "Comma.Workers.TeamWorkspaceResumption" and
+              j.args["workspace_id"] == ^ws["id"] and j.state == "available"
+        )
+      )
+    end
+
+    Repo.delete_all(
+      from(j in Oban.Job, where: j.worker == "Comma.Workers.TeamWorkspaceResumption")
+    )
+
+    for _ <- 1..2 do
+      assert :ok =
+               CommaWeb.Coding.SandboxAdmission.resume_fenced(
+                 ws["salix_tenant_id"],
+                 ws["salix_group_id"]
+               )
+    end
+
+    assert [_one] = jobs.()
+
+    # A suspended one is left to its suspension.
+    Repo.delete_all(
+      from(j in Oban.Job, where: j.worker == "Comma.Workers.TeamWorkspaceResumption")
+    )
+
+    from(w in Workspace, where: w.id == ^ws["id"]) |> Repo.update_all(set: [status: "suspended"])
+
+    :ok =
+      CommaWeb.Coding.SandboxAdmission.resume_fenced(ws["salix_tenant_id"], ws["salix_group_id"])
+
+    assert [] = jobs.()
+  end
+
   test "Team Workspace suspension deletes the group's inbound and voice keys, and a late job spares keys minted after rebinding" do
     alias Salix.Control.{GroupApiKeys, Groups, Tenants}
 
@@ -1254,13 +1409,24 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
         Process.get(:org_icon)
       end)
 
-      conn = call_router(:get, path <> "?v=x", token)
+      hash = sha256(png_data_url())
+      etag = ~s("#{hash}")
+
+      conn = call_router(:get, path <> "?v=" <> hash, token)
       assert conn.status == 200
       assert conn.resp_body == @png
       assert get_resp_header(conn, "content-type") == ["image/png"]
-      etag = ~s("#{sha256(png_data_url())}")
       assert get_resp_header(conn, "etag") == [etag]
       assert get_resp_header(conn, "cache-control") == ["private, max-age=86400"]
+
+      # Unversioned or stale `?v=` must not be cached for 24h so an updated icon is not stuck behind HTTP cache.
+      for unpinned <- [path, path <> "?v=stale"] do
+        conn = call_router(:get, unpinned, token)
+        assert conn.status == 200
+        assert conn.resp_body == @png
+        assert get_resp_header(conn, "etag") == [etag]
+        assert get_resp_header(conn, "cache-control") == ["private, no-cache"]
+      end
 
       conn =
         conn(:get, path)
@@ -1282,7 +1448,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
       Process.put(:org_icon, {:error, :bft_subsystem_unavailable})
       assert call_router(:get, path, token).status == 503
 
-      for _ <- 1..5, do: assert_received(:icon_read)
+      for _ <- 1..7, do: assert_received(:icon_read)
 
       # Another account's Team Workspace, and a personal workspace, never reach CFT.
       assert call_router(:get, path, other_token).status == 403

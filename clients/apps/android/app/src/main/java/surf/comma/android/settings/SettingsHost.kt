@@ -313,6 +313,7 @@ internal class SettingsHost(
             DevicesPage.KEY to { DevicesPage(it) },
             LicensesPage.KEY to { LicensesPage(it) },
             NotificationsPage.KEY to { NotificationsPage(it) },
+            DebugPage.KEY to { DebugPage(it) },
             WorkspacePage.KEY to { WorkspacePage(it) },
             surf.comma.android.settings.desktop.SharedTasksPage.KEY to { surf.comma.android.settings.desktop.SharedTasksPage(it) },
             surf.comma.android.settings.desktop.TaskRequestsPage.KEY to { surf.comma.android.settings.desktop.TaskRequestsPage(it) },

@@ -675,11 +675,12 @@ describe("HomeRoute startup draft", () => {
     expect(taken).toHaveBeenCalledTimes(1);
   });
 
-  it("hides the unavailable access control in the compact startup composer", () => {
+  it("hides the unavailable access control and keeps the add button disabled in the startup composer", () => {
     const view = render(homeUi());
 
     expect(screen.queryByRole("button", { name: "Full-access" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Add attachment" })).toBeNull();
+    // Before the chat is bound it takes no files: the add button holds its place, disabled, not a blank gap.
+    expect(screen.getByRole("button", { name: "Add attachment" })).toBeDisabled();
     expect(view.container.querySelector('input[type="file"]')).toBeNull();
     expect(screen.getByRole("button", { name: "Voice input" })).toBeVisible();
   });

@@ -45,6 +45,9 @@ defmodule CommaWeb.Coding.Endpoints do
       repository allows of squash, merge commit and rebase. Refused when the
       branch's open pull request is another one, or its head moved past
       `head_sha`;
+    * `GET …/coding/sandbox/keepalive`: the caller's member sandbox
+      keepalive; `POST …/coding/sandbox/keepalive/release` `{member_user_id?}`
+      releases all its leases (another member's: a Workspace manager only);
     * `POST …/coding/sessions/:task/terminal`: the sandbox's L4ES web
       terminal, `<L4ES>/t/comma:<group>/<sandbox>`. The Workspace's members
       are made L4ES members first (`SalixWeb.L4ES.set_members/2`); signed
@@ -136,7 +139,8 @@ defmodule CommaWeb.Coding.Endpoints do
                  "source_refs" => %{"origin_agent_id" => router}
                }
                |> put_present("model", model)
-               |> put_present("account_id", account(body["account_id"]))
+               |> put_present("account_id", account(body["account_id"])),
+               %{requester_user_id: user["id"]}
              ) do
         json(conn, 201, %{task_id: created["conversation_id"], group_id: group})
       end
@@ -689,13 +693,14 @@ defmodule CommaWeb.Coding.Endpoints do
   defp message_text(_message), do: nil
 
   def terminal(conn, workspace_id, task) do
-    with_workspace(conn, workspace_id, :write, fn workspace, _user ->
+    with_workspace(conn, workspace_id, :write, fn workspace, user ->
       with {:ok, _conversation} <- coding_task(workspace, task),
            %{url: url} <- SalixWeb.L4ES.config() || {:error, :sandbox_unavailable},
            {:ok, workload} <-
              SalixStore.CodingSandboxes.get_by_conversation(workspace.salix_tenant_id, task),
+           :ok <- terminal_owner(workspace.salix_group_id, workload.spec, user["id"]),
            %{"state" => "ready", "sandbox" => name} when is_binary(name) <-
-             workload.spec || {:error, :sandbox_not_running} do
+             workload.spec do
         sync_members(workspace)
 
         json(conn, 200, %{
@@ -703,11 +708,88 @@ defmodule CommaWeb.Coding.Endpoints do
             url <> "/t/" <> SalixWeb.L4ES.workspace_ref(workspace.salix_group_id) <> "/" <> name
         })
       else
+        {:error, :forbidden} -> json(conn, 403, %{error: "forbidden"})
         %{} -> json(conn, 409, %{error: "sandbox_not_running"})
         other -> other
       end
     end)
   end
+
+  @doc """
+  The caller's member sandbox keepalive in the Workspace
+  (`SalixWeb.CodingSandboxes.Keepalive.status/3`): `active` while the
+  sandbox runs and an active Task holds an unexpired lease, `until` (ISO
+  8601, the latest expiry), how many Tasks hold one (`task_count`) and the
+  first 200 of them (`task_ids`). Two indexed reads.
+  """
+  def keepalive(conn, workspace_id) do
+    with_workspace(conn, workspace_id, :read, fn workspace, user ->
+      status =
+        SalixWeb.CodingSandboxes.Keepalive.status(
+          workspace.salix_tenant_id,
+          workspace.salix_group_id,
+          user["id"]
+        )
+
+      json(conn, 200, keepalive_view(status))
+    end)
+  end
+
+  @doc """
+  Releases every keepalive lease of a member sandbox: the caller's own, or
+  with `member_user_id` another member's, which only a Workspace manager may
+  release. The sandbox then stops by its usual idle rules. Answers the
+  keepalive as `keepalive/2` does, with `released` (how many leases).
+  """
+  def release_keepalive(conn, workspace_id) do
+    with_workspace(conn, workspace_id, :write, fn workspace, user ->
+      tenant = workspace.salix_tenant_id
+      group = workspace.salix_group_id
+
+      member =
+        case conn.body_params do
+          %{"member_user_id" => id} when is_binary(id) and id != "" -> id
+          _ -> user["id"]
+        end
+
+      if member == user["id"] or SalixStore.StationMembers.manager?(tenant, group, user["id"]) do
+        case SalixWeb.CodingSandboxes.Keepalive.release_all(tenant, group, member) do
+          {:ok, released} ->
+            status = SalixWeb.CodingSandboxes.Keepalive.status(tenant, group, member)
+            json(conn, 200, Map.put(keepalive_view(status), :released, released))
+
+          {:error, :not_found} ->
+            status = SalixWeb.CodingSandboxes.Keepalive.status(tenant, group, member)
+            json(conn, 200, Map.put(keepalive_view(status), :released, 0))
+
+          {:error, reason} ->
+            Logger.warning("sandbox keepalive not released: #{inspect(reason)}")
+            json(conn, 503, %{error: "unavailable"})
+        end
+      else
+        json(conn, 403, %{error: "forbidden"})
+      end
+    end)
+  end
+
+  defp keepalive_view(status) do
+    %{
+      active: status.active,
+      until:
+        status.until &&
+          status.until |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+      task_count: status.task_count,
+      task_ids: status.task_ids
+    }
+  end
+
+  defp terminal_owner(group, %{"group_id" => group, "member_user_id" => user}, user), do: :ok
+
+  defp terminal_owner(group, %{"group_id" => group} = spec, _user)
+       when not is_map_key(spec, "member_user_id"),
+       do: :ok
+
+  defp terminal_owner(_group, _spec, _user), do: {:error, :forbidden}
 
   @doc """
   The Task's owner asks to see its sandbox's screen
@@ -739,10 +821,13 @@ defmodule CommaWeb.Coding.Endpoints do
   # A Workspace whose sandboxes all started before its members were synced
   # gets them now. Not synced, the member finds no workspace in L4ES: the
   # link is answered still, and the next sandbox syncs again.
+  # The epoch is read before the members, and the write names it: members
+  # read before a suspension are refused after it.
   defp sync_members(workspace) do
-    with {:ok, members} <-
+    with {:ok, epoch} <- SalixWeb.L4ES.workspace_epoch(workspace.salix_group_id),
+         {:ok, members} <-
            CommaWeb.Coding.Members.members(workspace.salix_tenant_id, workspace.salix_group_id),
-         :ok <- SalixWeb.L4ES.set_members(workspace.salix_group_id, members) do
+         :ok <- SalixWeb.L4ES.set_members(workspace.salix_group_id, members, epoch: epoch) do
       :ok
     else
       error -> Logger.warning("coding terminal: members not synced: #{inspect(error)}")

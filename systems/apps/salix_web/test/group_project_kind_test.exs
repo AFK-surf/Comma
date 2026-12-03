@@ -1,0 +1,199 @@
+defmodule Salix.Control.GroupProjectKindTest do
+  @moduledoc """
+  A Group's `project_kind`: set only when the owning Project creates its
+  preallocated Group, one of the known kinds, and never changed afterwards.
+  A `"cxo"` Group's inbound whitelist is on from its creation and cannot be
+  turned off.
+  """
+  use SystemsClock.Case, async: false
+
+  alias Salix.Control.{Groups, Tenants}
+  alias SalixStore.Ids
+
+  setup do
+    prev_store = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    on_exit(fn -> SystemsRuntime.put_env(:salix_store, :s3_backend, prev_store) end)
+
+    {:ok, tenant} = Tenants.create(%{"name" => "Default"})
+    %{tenant_id: tenant["tenant_id"]}
+  end
+
+  defp preallocate(tenant_id, attrs),
+    do: Groups.create_preallocated(attrs, tenant_id, Ids.new_group_id(tenant_id))
+
+  test "the Project's kind is stored once and cannot be changed", %{tenant_id: tenant_id} do
+    for kind <- ~w(standard privacy cxo) do
+      assert {:ok, %{"group_id" => group_id, "project_kind" => ^kind}} =
+               preallocate(tenant_id, %{"name" => kind, "project_kind" => kind})
+
+      assert {:ok, %{"project_kind" => ^kind}} = Groups.get(group_id, tenant_id)
+
+      assert {:error, {:bad_request, "project_kind is immutable"}} =
+               Groups.update(group_id, %{"project_kind" => "standard"}, tenant_id)
+
+      assert {:error, {:bad_request, "unsupported group update fields: " <> _}} =
+               Groups.update(group_id, %{"project_kind" => "cxo", "bogus" => 1}, tenant_id)
+
+      assert {:ok, %{"project_kind" => ^kind}} = Groups.get(group_id, tenant_id)
+    end
+  end
+
+  test "a Group created without a kind holds none", %{tenant_id: tenant_id} do
+    assert {:ok, group} = preallocate(tenant_id, %{"name" => "Legacy"})
+    refute Map.has_key?(group, "project_kind")
+  end
+
+  test "an unknown kind, and a kind on a Group no Project owns, are refused", %{
+    tenant_id: tenant_id
+  } do
+    assert {:error, {:bad_request, "project_kind must be one of: " <> _}} =
+             preallocate(tenant_id, %{"name" => "Odd", "project_kind" => "secret"})
+
+    assert {:error, {:bad_request, "project_kind is set by the group's project"}} =
+             Groups.create(%{"name" => "Direct", "project_kind" => "cxo"}, tenant_id)
+  end
+
+  test "a cxo Group is created with its inbound whitelist on and it stays on", %{
+    tenant_id: tenant_id
+  } do
+    assert {:ok, %{"group_id" => group_id, "inbound_whitelist" => whitelist}} =
+             preallocate(tenant_id, %{"name" => "Board", "project_kind" => "cxo"})
+
+    assert whitelist == %{"restricted" => true, "members" => []}
+
+    # It cannot be created unlocked.
+    assert {:error, {:bad_request, "inbound_whitelist of a cxo group is always restricted"}} =
+             preallocate(tenant_id, %{
+               "name" => "Board 2",
+               "project_kind" => "cxo",
+               "inbound_whitelist" => %{"restricted" => false, "members" => []}
+             })
+
+    owner = "provider_user|imc_f|ou_owner"
+
+    assert {:error, {:bad_request, "inbound_whitelist of a cxo group is always restricted"}} =
+             Groups.update(
+               group_id,
+               %{"inbound_whitelist" => %{"restricted" => false, "members" => [owner]}},
+               tenant_id
+             )
+
+    assert {:ok, _} =
+             Groups.update(
+               group_id,
+               %{
+                 "inbound_whitelist" => %{"restricted" => true, "members" => [owner]},
+                 "lead_principals" => [owner]
+               },
+               tenant_id
+             )
+
+    assert {:ok, %{"inbound_whitelist" => %{"restricted" => true, "members" => [^owner]}}} =
+             Groups.get(group_id, tenant_id)
+  end
+
+  test "a standard Group's inbound whitelist holds at most 500 provider users", %{
+    tenant_id: tenant_id
+  } do
+    assert {:ok, %{"group_id" => group_id} = group} =
+             preallocate(tenant_id, %{"name" => "Sales"})
+
+    refute Map.has_key?(group, "inbound_whitelist")
+
+    keys = for n <- 1..501, do: "provider_user|imc_f|ou_#{n}"
+
+    assert {:ok, %{"inbound_whitelist" => %{"restricted" => false}}} =
+             Groups.update(
+               group_id,
+               %{
+                 "inbound_whitelist" => %{
+                   "restricted" => false,
+                   "members" => Enum.take(keys, 500)
+                 }
+               },
+               tenant_id
+             )
+
+    for invalid <- [
+          %{"inbound_whitelist" => %{"restricted" => true, "members" => keys}},
+          %{"inbound_whitelist" => %{"restricted" => true, "members" => ["ou_bare"]}},
+          %{"inbound_whitelist" => %{"restricted" => "yes", "members" => []}},
+          %{"lead_principals" => ["comma_user|u1"]}
+        ] do
+      assert {:error, {:bad_request, _message}} = Groups.update(group_id, invalid, tenant_id)
+    end
+  end
+
+  # Strict Swarm governance (`BridgeForTeams.SwarmGovernance`): a new Group
+  # may start with memory writes locked and the switch on; only the CFT sync
+  # changes the switch later.
+  test "a governed Group starts with locked memory writes and holds the switch", %{
+    tenant_id: tenant_id
+  } do
+    locked = %{"restricted" => true, "writers" => []}
+
+    assert {:ok, %{"group_id" => group_id} = group} =
+             preallocate(tenant_id, %{
+               "name" => "Legal",
+               "memory_writers" => locked,
+               "strict_governance" => true
+             })
+
+    assert %{"memory_writers" => ^locked, "strict_governance" => true} = group
+
+    assert {:ok, %{"strict_governance" => false}} =
+             Groups.update(group_id, %{"strict_governance" => false}, tenant_id)
+
+    assert {:error, {:bad_request, _}} =
+             Groups.update(group_id, %{"strict_governance" => "on"}, tenant_id)
+
+    assert {:error, {:bad_request, _}} =
+             preallocate(tenant_id, %{"name" => "Bad", "memory_writers" => %{"restricted" => 1}})
+
+    assert {:ok, group} = preallocate(tenant_id, %{"name" => "Plain"})
+    refute Map.has_key?(group, "strict_governance")
+    refute Map.has_key?(group, "memory_writers")
+  end
+
+  test "an approved join adds one member, once, and only to a standard Group", %{
+    tenant_id: tenant_id
+  } do
+    {:ok, %{"group_id" => group_id}} = preallocate(tenant_id, %{"name" => "Sales"})
+    key = "provider_user|imc_f|ou_new"
+
+    assert :ok = Groups.add_inbound_whitelist_member(group_id, key)
+    assert :ok = Groups.add_inbound_whitelist_member(group_id, key)
+
+    assert {:ok, %{"inbound_whitelist" => %{"restricted" => false, "members" => [^key]}}} =
+             Groups.get(group_id, tenant_id)
+
+    full = for n <- 1..500, do: "provider_user|imc_f|ou_#{n}"
+
+    {:ok, _group} =
+      Groups.update(
+        group_id,
+        %{"inbound_whitelist" => %{"restricted" => true, "members" => full}},
+        tenant_id
+      )
+
+    assert {:error, :inbound_whitelist_full} =
+             Groups.add_inbound_whitelist_member(group_id, key)
+
+    assert {:ok, %{"inbound_whitelist" => %{"members" => ^full}}} =
+             Groups.get(group_id, tenant_id)
+
+    for kind <- ~w(cxo privacy) do
+      {:ok, %{"group_id" => locked}} =
+        preallocate(tenant_id, %{"name" => kind, "project_kind" => kind})
+
+      assert {:error, :inbound_whitelist_locked} =
+               Groups.add_inbound_whitelist_member(locked, key)
+    end
+  end
+end

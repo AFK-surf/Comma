@@ -13,6 +13,8 @@ defmodule SalixAgent.SkillCatalog do
 
   alias SalixAgent.{AgentRuntimeConfig, Control, PluginStore, SkillProjection, SkillStore}
 
+  @cxo_dreaming "cxo_dreaming"
+
   @doc """
   Every projected skill plus the group's persisted editable skills,
   dashboard-shaped:
@@ -101,6 +103,140 @@ defmodule SalixAgent.SkillCatalog do
        }}
     end
   end
+
+  @doc """
+  Publish a CXO-approved Skill into one Agent Swarm's Group
+  (`SalixAgent.SkillStore.prepare_control_plane_publish/2`, source
+  `"cxo_dreaming"`). The caller (CFT) has authorized the decision and the
+  target. `attrs` carries `"proposal_id"`, `"skill_id"`, `"name"`,
+  `"description"` and `"body"` (Markdown without frontmatter: the
+  frontmatter is built here from the name and description only). The
+  Tenant is the one `group_id` names (`SalixStore.Ids`); a `"tenant_id"` in
+  `attrs` must be that Tenant, or nothing is written.
+
+  `{:ok, "distributed"}` when the Group holds the skill now (also when it
+  already did for this proposal), `{:ok, "skipped_conflict"}` when the Group
+  has a skill with this id or name that this proposal did not publish, or
+  when a shared layer the Group's sessions see (built-in, global, or the
+  Tenant's `"tenant_id"`, plugin skills included) has one: a Group skill
+  would hide it, and the Group could not remove it. That skill is left as it
+  is. The session projection cache is dropped on commit.
+  """
+  @spec publish_cxo_dreaming(String.t(), map()) ::
+          {:ok, String.t()} | {:error, term()}
+  def publish_cxo_dreaming(group_id, attrs) when is_binary(group_id) and is_map(attrs) do
+    proposal_id = to_string(attrs["proposal_id"] || "")
+
+    content =
+      dreaming_skill_md(
+        to_string(attrs["name"] || ""),
+        to_string(attrs["description"] || ""),
+        to_string(attrs["body"] || "")
+      )
+
+    with {:ok, tenant_id} <- group_tenant(group_id, attrs["tenant_id"]),
+         {:ok, false} <- shared_skill?(tenant_id, attrs["skill_id"], attrs["name"]),
+         {:ok, event} <-
+           SkillStore.prepare_control_plane_publish(group_id, %{
+             "source" => @cxo_dreaming,
+             "proposal_id" => proposal_id,
+             "skill_id" => attrs["skill_id"],
+             "name" => attrs["name"],
+             "description" => attrs["description"],
+             "content" => content
+           }) do
+      case SkillStore.commit_operation(
+             "cxo-dreaming-publish:" <> proposal_id <> ":" <> event["skill"]["skill_id"],
+             "distributed",
+             [event]
+           ) do
+        {:ok, result} -> {:ok, result}
+        {:error, :skill_conflict} -> {:ok, "skipped_conflict"}
+        {:error, _reason} = error -> error
+      end
+    else
+      {:ok, true} -> {:ok, "skipped_conflict"}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # The Tenant comes from the Group id, not from the caller: a caller's
+  # `tenant_id` is only checked against it.
+  defp group_tenant(group_id, given) do
+    if SalixStore.Ids.valid_group_id?(group_id) do
+      tenant_id = SalixStore.Ids.tenant_id_from_group!(group_id)
+
+      cond do
+        given in [nil, ""] -> {:ok, tenant_id}
+        given == tenant_id -> {:ok, tenant_id}
+        true -> {:error, "tenant_id does not match the group"}
+      end
+    else
+      {:error, "group_id is invalid"}
+    end
+  end
+
+  # A skill of the same id or name in a layer below the Group (built-ins,
+  # global, the Tenant), whether or not a plugin shows it now.
+  defp shared_skill?(tenant_id, skill_id, name) do
+    skill_id = to_string(skill_id || "")
+    name = SkillStore.normalize_name(name)
+
+    with {:ok, builtin} <- SalixAgent.BuiltinSkills.snapshot(),
+         {:ok, global} <- SkillStore.read_scope(:global),
+         {:ok, tenant} <- SkillStore.read_scope(:tenant, tenant_id) do
+      {:ok,
+       Enum.any?([builtin, global, tenant], fn state ->
+         Enum.any?(state.skills, fn {id, skill} ->
+           id == skill_id or SkillStore.normalize_name(skill["name"]) == name
+         end)
+       end)}
+    end
+  end
+
+  @doc """
+  Remove the skill that `publish_cxo_dreaming/2` published for
+  `proposal_id` from one Group. A skill with the same id that this proposal
+  did not publish is left as it is. `{:ok, "revoked"}` also when nothing
+  was there. The session projection cache is dropped on commit.
+  """
+  @spec retract_cxo_dreaming(String.t(), String.t(), String.t()) ::
+          {:ok, String.t()} | {:error, term()}
+  def retract_cxo_dreaming(group_id, skill_id, proposal_id)
+      when is_binary(group_id) and is_binary(skill_id) and is_binary(proposal_id) do
+    with {:ok, event} <-
+           SkillStore.prepare_control_plane_retract(
+             group_id,
+             skill_id,
+             @cxo_dreaming,
+             proposal_id
+           ),
+         {:ok, _result} <-
+           SkillStore.commit_operation(
+             "cxo-dreaming-retract:" <> proposal_id <> ":" <> event["skill_id"],
+             "revoked",
+             [event]
+           ) do
+      {:ok, "revoked"}
+    end
+  end
+
+  # Only `name` and `description` reach the frontmatter, each on one line:
+  # a proposal cannot set activation, roles or any other field.
+  defp dreaming_skill_md(name, description, body) do
+    [
+      "---",
+      "name: " <> one_line(name),
+      "description: " <> one_line(description),
+      "---",
+      "",
+      String.trim(body),
+      ""
+    ]
+    |> Enum.join("\n")
+  end
+
+  defp one_line(text), do: text |> String.replace(~r/\s+/u, " ") |> String.trim()
 
   @doc false
   def miniskill_status(skills) do

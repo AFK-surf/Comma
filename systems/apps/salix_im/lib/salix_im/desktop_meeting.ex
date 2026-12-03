@@ -14,7 +14,7 @@ defmodule SalixIM.DesktopMeeting do
         {:error, {:bad_request, "A positive meeting version is required"}}
 
       is_map(meeting["pending_finalize"]) ->
-        if meeting["pending_finalize"] == command do
+        if same_finalize_intent?(meeting["pending_finalize"], command) do
           transition(Map.delete(meeting, "pending_finalize"), command)
         else
           {:error, {:conflict, "Audio delivery is pending. Retry the saved recording first."}}
@@ -87,4 +87,25 @@ defmodule SalixIM.DesktopMeeting do
         {:error, {:bad_request, "Invalid meeting transition"}}
     end
   end
+
+  # Retrying a pending finalize after a 404 re-upload (new uploadedPath) or
+  # client upgrade (localFileRef <-> uploadedPath) carries the same logical
+  # recording intent and must not wedge the Task in HTTP 409.
+  defp same_finalize_intent?(pending, command) when is_map(pending) and is_map(command) do
+    pending == command or
+      (pending["action"] == "finalize" and
+         command["action"] == "finalize" and
+         pending["version"] == command["version"] and
+         pending["smart_summary"] == command["smart_summary"] and
+         pending["recording"] == command["recording"] and
+         same_finalize_file_intent?(pending["file"], command["file"]))
+  end
+
+  defp same_finalize_intent?(_, _), do: false
+
+  defp same_finalize_file_intent?(%{} = a, %{} = b) do
+    Map.take(a, ["name", "mediaType", "size"]) == Map.take(b, ["name", "mediaType", "size"])
+  end
+
+  defp same_finalize_file_intent?(a, b), do: a == b
 end

@@ -1429,6 +1429,9 @@ export function cardEngine(env: CardEnv): CardEngine {
         (metric) => widthOf(metric.value) + widthOf(metric.unit ?? "") * 0.7
       )
     );
+    const hasDelta = metrics.some((metric) => metric.delta !== undefined);
+    const hasCaption = metrics.some((metric) => Boolean(metric.caption));
+    const tileRows = 2 + (hasDelta ? 1 : 0) + (hasCaption ? 1 : 0);
     const grid = h(
       "ul",
       "wc-metric-grid",
@@ -1439,12 +1442,13 @@ export function cardEngine(env: CardEnv): CardEngine {
           h("span", "wc-xs wc-c3", metric.label),
           value(metric, "wc-title-3"),
           metric.delta && delta(metric.delta),
-          metric.caption && h("span", "wc-xs wc-c3", metric.caption)
+          metric.caption && h("span", "wc-xs wc-c3 wc-tile-caption", metric.caption)
         )
       )
     );
     // A little over the estimate, so the widest value never breaks in its tile.
     grid.style.setProperty("--wc-tile-ems", (widest + 0.4).toFixed(2));
+    grid.style.setProperty("--wc-tile-rows", String(tileRows));
     // Four metrics sit four or two in a row, five or six sit three or two:
     // the wider count when a full-width card's tiles hold the widest value.
     const [many, room] = metrics.length > 4 ? [3, 7] : [4, 5];

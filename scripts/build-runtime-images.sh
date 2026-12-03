@@ -46,6 +46,9 @@ cp \
   "${repository_root}/systems/runtime-images/station/file-tools-packages" \
   "${repository_root}/systems/runtime-images/station/file-tools-requirements.txt" \
   "${build_context}/systems/runtime-images/station/"
+cp -R \
+  "${repository_root}/systems/runtime-images/station/npm-tar" \
+  "${build_context}/systems/runtime-images/station/npm-tar"
 
 lock_value() {
   jq -er "${1}" "${lock_file}"

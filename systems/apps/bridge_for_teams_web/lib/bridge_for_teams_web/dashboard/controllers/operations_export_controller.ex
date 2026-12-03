@@ -10,7 +10,7 @@ defmodule BridgeForTeamsWeb.Dashboard.OperationsExportController do
 
   require Logger
 
-  alias BridgeForTeams.{Memberships, Observability, Orgs}
+  alias BridgeForTeams.{Memberships, Observability, Orgs, SwarmGovernance}
 
   @audit_export_limit 500
   @audit_columns [
@@ -32,10 +32,12 @@ defmodule BridgeForTeamsWeb.Dashboard.OperationsExportController do
     user = conn.assigns.current_user
 
     with {:ok, org} <- Orgs.get_org_by_slug(slug),
-         :ok <- authorize_audit_export(org.id, user.id) do
+         {:ok, role} <- authorize_audit_export(org.id, user.id) do
       rows =
         org.id
-        |> Observability.list_audit_logs(audit_opts(params))
+        |> Observability.list_audit_logs(
+          audit_opts(params) ++ SwarmGovernance.audit_scope(org, user.id, role)
+        )
         |> Enum.map(&audit_row/1)
 
       csv = csv_encode([@audit_columns | rows])
@@ -60,7 +62,7 @@ defmodule BridgeForTeamsWeb.Dashboard.OperationsExportController do
 
   defp authorize_audit_export(org_id, user_id) do
     case Memberships.org_role(org_id, user_id) do
-      {:ok, role} when role in ["owner", "admin"] -> :ok
+      {:ok, role} when role in ["owner", "admin"] -> {:ok, role}
       {:ok, _role} -> {:error, :forbidden}
       {:error, _reason} -> {:error, :forbidden}
     end

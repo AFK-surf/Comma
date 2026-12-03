@@ -24,6 +24,7 @@ import {
   Stream,
 } from "effect";
 import type {
+  MeetingPendingSyncItem,
   MeetingRecorderAction,
   MeetingRecorderValue,
   MeetingTaskReference,
@@ -93,6 +94,8 @@ type StopResult = MeetingOps["stop"]["output"];
 type Input =
   | { kind: "event"; event: MeetingEvent }
   | { kind: "session" }
+  | { kind: "personalBotChanged" }
+  | { kind: "pendingChanged"; items: MeetingPendingSyncItem[] }
   | { kind: "task"; key: string; state: MeetingTaskState }
   | { kind: "taskError"; key: string; error: unknown }
   | {
@@ -203,6 +206,9 @@ export function registerNoMeetingRecorder(ctx: Ctx): void {
     "meetingRecorder.retryTaskSync": {
       run: () => Effect.succeed(unavailableMeetingRecorder),
     },
+    "meetingRecorder.discardPendingSync": {
+      run: () => Effect.succeed(unavailableMeetingRecorder),
+    },
     "meetingRecorder.acknowledgeSaved": { run: () => Effect.succeed(null) },
   });
 }
@@ -211,6 +217,7 @@ export class MeetingRecorder {
   readonly #ctx: Ctx;
   readonly #ports: MeetingPorts;
   readonly #locale: () => CommaLocale;
+  readonly #hasActivePersonalBot: () => boolean;
   readonly tasks: MeetingTasks;
   readonly #scope: Scoped;
   readonly #inputs = Effect.runSync(Queue.unbounded<Input>());
@@ -238,21 +245,29 @@ export class MeetingRecorder {
   #savedMeetingKey: string | undefined;
   #ending: Fiber.Fiber<unknown, unknown> | undefined;
   #account: string | undefined;
+  #pendingSyncs: MeetingPendingSyncItem[] = [];
   #closed = false;
   /** Answers the input in turn owes its callers; the fiber settles them once the input is taken. */
   #answers: [Reply, Exit.Exit<MeetingRecorderValue, CoreError>][] = [];
 
   /** `locale`: the language a new meeting's Task is named in. */
-  constructor(ctx: Ctx, ports: MeetingPorts, locale: () => CommaLocale) {
+  constructor(
+    ctx: Ctx,
+    ports: MeetingPorts,
+    locale: () => CommaLocale,
+    options?: { hasActivePersonalBot?: () => boolean }
+  ) {
     this.#ctx = ctx;
     this.#ports = ports;
     this.#locale = locale;
+    this.#hasActivePersonalBot = options?.hasActivePersonalBot ?? (() => false);
     this.#scope = ctx.runner.child();
     this.tasks = new MeetingTasks(
       ctx,
       ports,
       (key, state) => this.#offer({ kind: "task", key, state }),
-      locale
+      locale,
+      (items) => this.#offer({ kind: "pendingChanged", items })
     );
     this.#account = this.#userId();
     ctx.kernel.source("meetingRecorder", {
@@ -327,6 +342,17 @@ export class MeetingRecorder {
           Effect.ignore(this.tasks.retryPending(true)).pipe(
             Effect.map(() => this.#snapshot)
           ),
+      },
+      "meetingRecorder.discardPendingSync": {
+        run: (p) =>
+          Effect.suspend(() => {
+            const occurrenceId = (p as { occurrenceId?: unknown } | null)?.occurrenceId;
+            if (typeof occurrenceId !== "string" || !occurrenceId.trim())
+              return Effect.fail(CoreError.invalid("occurrenceId"));
+            return Effect.ignore(this.tasks.discardPending(occurrenceId)).pipe(
+              Effect.map(() => this.#snapshot)
+            );
+          }),
       },
       "meetingRecorder.acknowledgeSaved": {
         run: (p) =>
@@ -441,6 +467,14 @@ export class MeetingRecorder {
         return this.#event(input.event);
       case "session":
         return this.#sessionChanged();
+      case "personalBotChanged":
+        this.#set({});
+        this.#offerMeeting();
+        return;
+      case "pendingChanged":
+        this.#pendingSyncs = input.items;
+        this.#set({});
+        return;
       case "task":
         return this.#acceptTask(input.key, input.state);
       case "taskError":
@@ -593,6 +627,7 @@ export class MeetingRecorder {
         );
       }
       this.#owned = false;
+      this.#pendingSyncs = [];
       this.#set({
         phase: "idle",
         meeting: null,
@@ -1010,11 +1045,25 @@ export class MeetingRecorder {
     this.#answers.push([reply, Exit.succeed(this.#snapshot)]);
   }
 
+  /** Re-evaluates local auto-record/prompt suppression when the personal cloud bot state changes. */
+  personalBotChanged(): void {
+    this.#offer({ kind: "personalBotChanged" });
+  }
+
   #set(patch: Partial<MeetingRecorderValue>): void {
-    const next = {
-      ...this.#snapshot,
+    const cloudBotActive = this.#hasActivePersonalBot();
+    const pendingSyncs = this.#pendingSyncs;
+    const {
+      cloudBotActive: _prevCloudBot,
+      pendingSyncs: _prevPending,
+      ...base
+    } = this.#snapshot;
+    const next: MeetingRecorderValue = {
+      ...base,
       ...patch,
       hideRecorder: this.#preferences.meetingHideRecorder,
+      ...(cloudBotActive ? { cloudBotActive: true } : {}),
+      ...(pendingSyncs.length > 0 ? { pendingSyncs } : {}),
       revision: this.#snapshot.revision,
     };
     // A change that changes nothing is no new revision (two paths may say the same).
@@ -1032,6 +1081,16 @@ export class MeetingRecorder {
       this.#snapshot.phase === "error"
     )
       return;
+    if (this.#hasActivePersonalBot()) {
+      if (this.#snapshot.phase === "detected" && this.#snapshot.meeting) {
+        this.#task(
+          this.#snapshot.meeting.key,
+          this.tasks.change(this.#snapshot.meeting, "dismiss")
+        );
+        this.#set({ meeting: null, phase: "idle" });
+      }
+      return;
+    }
     const meeting = this.#meetings.find(
       (m) => m.status === "active" && !this.#answered.has(m.key)
     );

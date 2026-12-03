@@ -37,6 +37,16 @@ defmodule SalixAnalytics.FeishuMirror.Reader do
   def search(scope, opts \\ []), do: Reader.search(scope, opts, @region)
 
   @doc """
+  One keyword search over the group chats of many apps of one tenant, each
+  row at or after its app's floor, for the CXO global read
+  (`SalixAnalytics.LarkSuite.Reader.search_group_chats/3`).
+  """
+  @spec search_group_chats(map(), keyword()) ::
+          {:ok, %{messages: [map()], next_cursor: nil, has_more?: boolean()}}
+          | {:error, term()}
+  def search_group_chats(scope, opts \\ []), do: Reader.search_group_chats(scope, opts, @region)
+
+  @doc """
   The current state of named messages in one chat (at most 500), for the
   daily brief. Recalled and unknown messages are absent.
   """

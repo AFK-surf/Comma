@@ -12,6 +12,26 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+msgid "Access denied."
+msgstr "无权访问。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+msgid "Invalid coverage filter."
+msgstr "覆盖范围筛选条件无效。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+msgid "Wait before you refresh coverage again."
+msgstr "请稍后再刷新覆盖数据。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+msgid "Coverage refresh is unavailable."
+msgstr "暂时无法刷新覆盖数据。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
+msgid "Group coverage is unavailable."
+msgstr "暂时无法读取群聊覆盖数据。"
+
 #: lib/bridge_for_teams_web/dashboard/live/conversation_live/show.ex:416
 #: lib/bridge_for_teams_web/dashboard/live/conversation_session_live/show.ex:135
 #: lib/bridge_for_teams_web/dashboard/live/conversation_session_live/show.ex:266
@@ -2416,6 +2436,16 @@ msgstr "只有组织所有者和管理员可以更改部门。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
 #, elixir-autogen, elixir-format
+msgid "Only organization owners can change departments or search permissions."
+msgstr "只有组织所有者可以更改部门或跨 Swarm 搜索权限。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+#, elixir-autogen, elixir-format
+msgid "Only organization owners can manage departments."
+msgstr "只有组织所有者可以管理部门。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
+#, elixir-autogen, elixir-format
 msgid "Choose an existing department in this organization."
 msgstr "请选择本组织中已有的部门。"
 
@@ -3004,3 +3034,111 @@ msgstr "暂时无法完成，未做任何更改。"
 #: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
 msgid "Linking a personal Comma account is not available yet."
 msgstr "暂不支持关联个人 Comma 账号。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+msgid "This Agent Swarm's whitelist always holds the organization's owners and cannot be changed here."
+msgstr "此 Agent Swarm 的白名单始终为组织所有者，不能在此修改。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+msgid "Choose up to 500 people from this Agent Swarm's Feishu or Lark connects, and say whether the whitelist is on."
+msgstr "从此 Agent Swarm 的飞书或 Lark 连接中最多选择 500 人，并选择是否开启白名单。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_governance.ex
+msgid "Only organization owners can change Agent Swarm governance."
+msgstr "只有组织所有者可以更改 Agent Swarm 治理设置。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_governance.ex
+msgid "Some Agent Swarms have more than one admin. Keep one admin on each Agent Swarm, then try again."
+msgstr "有些 Agent Swarm 有不止一位管理员。请让每个 Agent Swarm 只保留一位管理员后再试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
+msgid "This Agent Swarm already has an admin. Remove that admin first."
+msgstr "此 Agent Swarm 已有管理员。请先移除该管理员。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming_skills.ex
+msgid "Skill proposal not found."
+msgstr "没有找到这个 Skill 提案。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming_skills.ex
+msgid "This Skill proposal cannot take this decision in its current state."
+msgstr "这个 Skill 提案当前的状态不能做这个决定。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming_skills.ex
+msgid "The Skill proposal is not valid."
+msgstr "Skill 提案无效。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming_skills.ex
+msgid "The Skill proposal could not be handled. Try again later."
+msgstr "没能处理这个 Skill 提案，请稍后再试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_cross_swarm_asks.ex
+msgid "This question cannot take this decision in its current state."
+msgstr "这条提问当前的状态不能做这个决定。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_cross_swarm_asks.ex
+msgid "Send enabled (true or false) or reply_mode (lead_approval or auto_reply)."
+msgstr "请发送 enabled（true 或 false）或 reply_mode（lead_approval 或 auto_reply）。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_cross_swarm_asks.ex
+msgid "The question could not be handled. Try again later."
+msgstr "没能处理这条提问，请稍后再试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming.ex
+msgid "The Dreaming schedule is not valid."
+msgstr "Dreaming 定时设置无效。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming.ex
+msgid "Dreaming needs an active CXO Agent Swarm with the CXO global read turned on."
+msgstr "Dreaming 需要一个运行中的 CXO Agent Swarm，并已打开 CXO 全局只读。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming.ex
+msgid "There is no new time to distill since the last window."
+msgstr "自上一个时间窗以来没有新的时间可以蒸馏。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_dreaming.ex
+msgid "The Dreaming schedule could not be handled. Try again later."
+msgstr "没能处理 Dreaming 定时设置，请稍后再试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "Check the Agent Swarm name and reason."
+msgstr "请检查 Agent Swarm 名称和申请说明。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "Only organization owners can approve or reject Agent Swarm requests."
+msgstr "只有组织所有者可以批准或驳回 Agent Swarm 申请。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "Request not found."
+msgstr "未找到该申请。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "Agent Swarm requests are used only under strict Agent Swarm governance."
+msgstr "只有开启严格 Agent Swarm 治理后才需要提交 Agent Swarm 申请。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "The lead must be an active organization member."
+msgstr "负责人必须是在职的组织成员。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "You already have 5 requests waiting. Wait for a decision, or cancel one."
+msgstr "你已有 5 个申请在等待处理。请等待决定，或取消其中一个。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "This organization has too many requests waiting. Try again later."
+msgstr "此组织等待处理的申请过多，请稍后再试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "This request was already decided."
+msgstr "此申请已处理。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "The requested lead is no longer an organization member. Reject this request."
+msgstr "申请的负责人已不是组织成员。请驳回此申请。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_project_creation_requests.ex
+msgid "Could not save the request. Please try again."
+msgstr "无法保存申请，请重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+msgid "Ask an organization owner to approve a new Agent Swarm."
+msgstr "请组织所有者批准新的 Agent Swarm。"

@@ -85,7 +85,8 @@ defmodule SalixCluster.TaskSchedules do
              target_agent_id,
              attrs
              |> Map.put("schedule", schedule)
-             |> Map.put("initial_message_attrs", initial_message)
+             |> Map.put("initial_message_attrs", initial_message),
+             initial_delivery_opts(attrs)
            ) do
         {:ok, result} ->
           finish_task_create(
@@ -101,6 +102,15 @@ defmodule SalixCluster.TaskSchedules do
       end
     end
   end
+
+  # A privacy chat's Task (`SalixIM.TaskPlacement.create_privacy_task_conversation/4`)
+  # opens with context only: its Worker wakes for the chat's first message,
+  # which comes in through the chat's Participant.
+  defp initial_delivery_opts(%{"conversation_metadata" => %{"privacy_cft" => %{} = chat}})
+       when map_size(chat) > 0,
+       do: [initial_delivery: :context]
+
+  defp initial_delivery_opts(_attrs), do: []
 
   defp carry_collaboration_uploads(source_agent_id, target_agent_id, conversation_id, attrs)
        when is_binary(source_agent_id) and source_agent_id != "" do

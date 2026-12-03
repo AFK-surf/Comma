@@ -169,21 +169,18 @@ An accepted join cannot move to another runtime. Explicit runtime selection keep
 A calendar read does not prove admission, nor a finished model request summary delivery; the owner status and error name the failed stage.
 
 If the Google account cannot sign in, the Meet bot joins as a guest; a Meeting refusing guests fails.
-One active bot per Group serves each Meet code: a join from another thread returns `already_in_meeting` instead of making a second Meeting, and a runtime session reused for another `meeting_id` is refused.
+One active bot per Group serves each Meet code (guest bots of different Groups may join the same Meet concurrently; signed-in bots lock their Google profile per Meet code).
 On node stop, bots leave and deliver results; a killed node loses unfinished recordings.
 Live ASR (`meetings.live_asr`) adds a transcript section per provider without failing the meeting.
 
-## Google Meet links in Comma chats
+## Personal Comma Google Meet bot
 
-A person can ask the Router to join a Google Meet from a Comma chat the Router takes part in, such as Home.
-The Router calls `meeting.join` ([CommaProvider](../systems/apps/salix_meet/lib/salix_meet/comma_provider.ex)); Worker and Task chats cannot join.
+A person can ask the Router (`meeting.join`) to join a Google Meet from a Comma chat. Opting in (`comma_personal_meeting_settings.enabled`, default `false`) enables personal bot features on personal Workspaces (Guest/Team rejected on HTTP and Telegram/Signal):
 
-- The tool rereads the committed Comma user message; its text must hold the link, and a model `meet_url` must be one of them.
-- The bot joins as a guest (`runtime_policy.join_as = guest`) on the selected runtime.
-- One message makes one join. While a Meeting of the same Meet code runs for the same chat, a later request reuses it (a refused join retries; a dispatched one stays). A request from another chat of the same Group returns `already_in_meeting`. After it ends, a new request makes a new Meeting.
-- Summary materials carry the chat's audience, and notes go back to that Conversation without transcript or audio files.
-- A refusal before the join goes back to the Router as the tool error.
-- After the join request, Router messages in the same chat report status in the sender's app language (`metadata.locale`): joining, waiting for a host, joined (only from `in_meeting`), and failure reason.
+- HTTP (`POST .../personal-meetings/join`) and Telegram/Signal joins require opt-in (`403 personal_meeting_bot_disabled` when off); opted-out or Team `user_chat` joins keep the legacy path (default name, notes in origin chat, no Task/LiveStatus).
+- Router `meeting.join` reads the current or recent (<15m) human message; `meeting.leave` works from `user_chat` and Meeting Tasks. Telegram/Signal mirror status/notes (plain text on Signal; <=4,000-char idempotent chunks on Telegram).
+- Personal bot joins (guest mode) run directly on `native_runtime` with configured `bot_name`, `caption_language`, active-call concurrency cap (`429`, excluding `processing`), and `max_duration_seconds`.
+- Opted-in joins sync `Comma.LiveStatuses`, track `metadata.cloud_meeting.phase` (closing the Task on terminal phase), post with empty `delivery_filter` (never waking Worker), and publish `summary.md`, `transcript.txt`, `transcript.json`, and optional `audio.ogg`.
 
 Keep online replay and provider checks off real meetings without owner approval.
 A replay fixture proves no provider permission or deployed network access.

@@ -140,7 +140,7 @@ enum ChatTranscriptModel {
             rows.append(ChatRow(id: identity.live, relationshipID: "draft:" + draft.id, content: .draft(text: draft.displayText),
                                 isUser: false, actorRole: isTask ? .worker : .router, threadRoot: root))
         }
-        var related = relate(rows)
+        var related = relate(rows, hidesRouterIdentity: !isTask)
         if draft != nil, let last = related.indices.last {
             related[last].activityLabel = String(localized: "Typing…")
         } else if let activity {
@@ -165,7 +165,7 @@ enum ChatTranscriptModel {
         }
     }
 
-    private static func relate(_ input: [ChatRow]) -> [ChatRow] {
+    private static func relate(_ input: [ChatRow], hidesRouterIdentity: Bool = false) -> [ChatRow] {
         var rows = input
         var groups: [[Int]] = []
         for index in rows.indices {
@@ -208,8 +208,18 @@ enum ChatTranscriptModel {
                 anchor = member.target
                 occupied = member.occupied
             }
-            // Extend a thread from its last group. Another thread's connector in the interval forces a preview.
-            let lined = anchor.map { $0 >= occupied } ?? false
+            // Beside a Router that hides its identity (Home chat), reply lines run at the bubbles' left inset rather
+            // than in an avatar gutter; an unrelated left-side bubble or card in between would be cut through
+            // (whether targeting an assistant row or a user bubble), so fall back to a quoted preview as desktop
+            // `messageRelationships` does.
+            let placedBy = rows[first].isUser ? anchor.map { rows[$0] } : rows[first]
+            let obstructedByLeftBubble = hidesRouterIdentity
+                && anchor != nil
+                && placedBy?.isUser == false
+                && placedBy?.actorRole == .router
+                && ((anchor! + 1)..<first).contains { !rows[$0].isUser }
+            // Extend a thread from its last group. Another thread's connector or an obstructing left bubble forces a preview.
+            let lined = anchor.map { $0 >= occupied && !obstructedByLeftBubble } ?? false
             // A member's reply has no preview slot: it connects only when the line is clear.
             if rows[first].isUser && !lined { continue }
             if rows[first].isUser, let anchor { memberReplies[last] = (first, anchor, occupiedThrough) }
@@ -218,8 +228,15 @@ enum ChatTranscriptModel {
                 rows[first].reply = ChatReply(sourceAnchorID: rows[last].id, targetID: rows[anchor].id, presentation: .line)
             } else {
                 let target = position[root].map { rows[$0] }
+                let targetText: String? = if let target {
+                    quote(ModelMention.project(TaskMention.project(target.text).text).text)
+                } else if let preview = rows[first].message?.replyPreview, preview.messageID == root {
+                    quote(preview.text.isEmpty ? (preview.attachmentName ?? "") : preview.text)
+                } else {
+                    nil
+                }
                 rows[first].reply = ChatReply(sourceAnchorID: rows[last].id, targetID: target?.id ?? root, presentation: .preview,
-                                              targetText: target.map { quote(ModelMention.project(TaskMention.project($0.text).text).text) })
+                                              targetText: targetText)
             }
         }
         return rows

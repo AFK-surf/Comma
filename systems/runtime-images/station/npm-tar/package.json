@@ -1,0 +1,8 @@
+{
+  "name": "@comma/npm-tar-adapter",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The tar 7 API that npm 11 calls, on tar 8.",
+  "license": "UNLICENSED",
+  "main": "index.js"
+}

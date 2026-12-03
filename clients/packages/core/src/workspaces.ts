@@ -79,6 +79,8 @@ export class Workspaces {
   #lease: SessionLease | null = null;
   #cachedList: Workspace[] | null = null;
   #cachedSummaries: WorkspaceSummary[] = [];
+  /** When the last read of the list began (`ctx.now()`), null before the first. */
+  #lastReadAt: number | null = null;
 
   constructor(ctx: Ctx) {
     this.#ctx = ctx;
@@ -128,8 +130,28 @@ export class Workspaces {
           );
         },
       },
+      // With `minIntervalMs` (a window coming to the front), nothing is read when the last read began that recently:
+      // what another member changed (the org's name, icon or role) shows here without a push, one list read per
+      // window focus at most every `minIntervalMs`.
       "workspace.refresh": {
-        run: () => this.refresh(Priority.shown).pipe(Effect.as(null)),
+        run: (p) => {
+          const minIntervalMs = (p as { minIntervalMs?: unknown } | null)
+            ?.minIntervalMs;
+          if (
+            minIntervalMs !== undefined &&
+            (typeof minIntervalMs !== "number" ||
+              !Number.isFinite(minIntervalMs) ||
+              minIntervalMs < 0)
+          )
+            throw CoreError.invalid("minIntervalMs must be a non-negative number");
+          if (
+            minIntervalMs !== undefined &&
+            this.#lastReadAt !== null &&
+            ctx.now() - this.#lastReadAt < minIntervalMs
+          )
+            return Effect.succeed(null);
+          return this.refresh(Priority.shown).pipe(Effect.as(null));
+        },
       },
     });
     ctx.session.onChange(() => {
@@ -149,11 +171,7 @@ export class Workspaces {
         this.#lease = lease;
         // One refresh on a new lease, including confirmation of a kept account. The list read started before
         // admission could not send a request. All live workspace views share the resulting account document.
-        const shown = ctx.kernel.store
-          .liveTopics()
-          .find((topic) => topic.topic === "workspace" || topic.topic === "workspaces");
-        if (lease && shown)
-          this.#live.run(shown, this.refresh(Priority.shown, true).pipe(Effect.ignore));
+        if (lease) this.#refreshIfShown();
       }
       this.#changed();
     });
@@ -304,6 +322,19 @@ export class Workspaces {
     for (const listener of this.#listeners) listener();
   }
 
+  #refreshIfShown(): void {
+    const shown = this.#ctx.kernel.store
+      .liveTopics()
+      .find((topic) => topic.topic === "workspace" || topic.topic === "workspaces");
+    if (shown)
+      this.#live.run(shown, this.refresh(Priority.shown, true).pipe(Effect.ignore));
+  }
+
+  /** Re-reads the list when a live team stream says the org's projected profile changed. */
+  orgChanged(): void {
+    this.#refreshIfShown();
+  }
+
   /** The workspaces as last read; null when they never were. */
   list(account: Account): Workspace[] | null {
     return account.doc<Workspace[]>(WORKSPACES_DOC)?.value ?? null;
@@ -323,6 +354,7 @@ export class Workspaces {
   ): Effect.Effect<void, CoreError> {
     const ctx = this.#ctx;
     return ctx.session.account().pipe(
+      Effect.tap(() => Effect.sync(() => (this.#lastReadAt = ctx.now()))),
       Effect.flatMap((account) =>
         ctx.scheduler.ask(
           API_LANE,

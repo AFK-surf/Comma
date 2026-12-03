@@ -181,6 +181,7 @@ defmodule SalixStore.Compute.WorkloadCredential do
            Repo.get(Compute.Workload, workload_id) do
       {:ok, workload}
     else
+      {:error, :credential_signer_unavailable} = error -> error
       _ -> {:error, :invalid_workload_credential}
     end
   end
@@ -232,6 +233,7 @@ defmodule SalixStore.Compute.WorkloadCredential do
          true <- claims["aud"] == "salix-compute-runtime" do
       {:ok, claims}
     else
+      {:error, :credential_signer_unavailable} = error -> error
       _ -> {:error, :invalid_workload_credential}
     end
   end

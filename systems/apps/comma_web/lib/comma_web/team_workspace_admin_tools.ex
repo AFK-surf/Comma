@@ -30,6 +30,8 @@ defmodule CommaWeb.TeamWorkspaceAdminTools do
   @cap_fields ~w(cap_credits reset_to_default)
   @general_fields ~w(name slug default_locale)
   @model_fields ~w(allowed_models default_router_model default_task_model)
+  @swarm_page_fields ~w(limit offset)
+  @swarm_model_fields ~w(swarm_id model clear)
 
   def overview(_args, ctx),
     do:
@@ -91,6 +93,38 @@ defmodule CommaWeb.TeamWorkspaceAdminTools do
   def update_models(args, ctx) do
     attrs = take(args, @model_fields)
     call(ctx, fn t -> CftBridge.update_org_models(t.principal, t.org_ref, attrs, t.request) end)
+  end
+
+  def swarm_usage(args, ctx) do
+    params = take(args, @swarm_page_fields)
+
+    call(ctx, fn t ->
+      CftBridge.get_team_swarm_usage(t.principal, t.org_ref, params, t.request)
+    end)
+  end
+
+  def swarm_models(args, ctx) do
+    with {:ok, swarm_id} <- string(args, "swarm_id", :invalid_params) do
+      call(ctx, fn t ->
+        CftBridge.get_team_swarm_models(t.principal, t.org_ref, swarm_id, t.request)
+      end)
+    end
+  end
+
+  def set_swarm_task_model(args, ctx) do
+    params = take(args, @swarm_model_fields)
+
+    call(ctx, fn t ->
+      CftBridge.set_team_swarm_task_model(t.principal, t.org_ref, params, t.request)
+    end)
+  end
+
+  def set_swarm_agent_model(args, ctx) do
+    params = take(args, @swarm_model_fields)
+
+    call(ctx, fn t ->
+      CftBridge.set_team_swarm_agent_model(t.principal, t.org_ref, params, t.request)
+    end)
   end
 
   defp call(ctx, fun) do

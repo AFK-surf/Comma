@@ -279,27 +279,14 @@ static void validate_llm(sf_handle parsed) {
         return;
     }
     sf_handle enabled = sf_json_get(llm, "enabled");
-    if (enabled >= 0 && !is_bool(enabled)) { message_reset(); append("llm.enabled must be a boolean"); add_error(); }
-    sf_handle require_auth = sf_json_get(llm, "require_auth");
-    if (require_auth >= 0 && !is_bool(require_auth)) {
-        message_reset(); append("llm.require_auth must be a boolean"); add_error();
-    }
-    sf_handle rpm = sf_json_get(llm, "rate_limit_rpm");
-    if (rpm >= 0 && !is_non_negative_integer(rpm)) {
-        message_reset(); append("llm.rate_limit_rpm must be a non-negative integer"); add_error();
-    }
-    if (rpm >= 0) sf_drop(rpm);
-    sf_handle max_tokens = sf_json_get(llm, "max_tokens");
-    if (max_tokens >= 0 && !is_non_negative_integer(max_tokens)) {
-        message_reset(); append("llm.max_tokens must be a non-negative integer"); add_error();
-    }
-    if (max_tokens >= 0) sf_drop(max_tokens);
-
-    if (is_bool(enabled) && sf_json_bool(enabled) == 1 && is_bool(require_auth) && sf_json_bool(require_auth) == 0) {
-        message_reset(); append("llm.enabled is true while llm.require_auth is false"); add_warning();
+    if (enabled >= 0 && !is_bool(enabled)) {
+        message_reset(); append("llm.enabled must be a boolean"); add_error();
+    } else if (is_bool(enabled) && sf_json_bool(enabled) == 1) {
+        message_reset();
+        append("llm.enabled is not supported: site LLM API is disabled; use Mini Apps ai.chat instead");
+        add_error();
     }
     if (enabled >= 0) sf_drop(enabled);
-    if (require_auth >= 0) sf_drop(require_auth);
     sf_drop(llm);
 }
 
@@ -332,21 +319,6 @@ static int any_rule_requires_auth(sf_handle parsed) {
     }
     if (storage >= 0) sf_drop(storage);
     return found;
-}
-
-static int llm_enabled_and_requires_auth(sf_handle parsed) {
-    sf_handle llm = sf_json_get(parsed, "llm");
-    int result = 0;
-    if (is_object(llm)) {
-        sf_handle enabled = sf_json_get(llm, "enabled");
-        sf_handle require_auth = sf_json_get(llm, "require_auth");
-        result = is_bool(enabled) && sf_json_bool(enabled) == 1 &&
-                 is_bool(require_auth) && sf_json_bool(require_auth) == 1;
-        if (enabled >= 0) sf_drop(enabled);
-        if (require_auth >= 0) sf_drop(require_auth);
-    }
-    if (llm >= 0) sf_drop(llm);
-    return result;
 }
 
 /* ---- result assembly ------------------------------------------------------ */
@@ -525,9 +497,6 @@ SF_MAIN sf_i64 main(void) {
         message_reset();
         append("Authenticated storage rules are configured, but auth.bearer_tokens is empty");
         add_warning();
-    }
-    if (error_count == 0 && llm_enabled_and_requires_auth(parsed) && bearer_tokens_empty(parsed)) {
-        message_reset(); append("llm.require_auth is true, but auth.bearer_tokens is empty"); add_warning();
     }
     sf_drop(parsed);
     return finish(result, api_json, 1, 1);

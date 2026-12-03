@@ -97,7 +97,7 @@ object IconSources {
         outlined("ic_media_file_image", "File card: images that are not shown inline", "IconImages1", note = "source sets no line cap"),
         outlined("ic_media_file_pdf", "File card: PDF", "IconFilePdf"),
         outlined("ic_media_file_text", "File card: text and documents", "IconFileText", note = "source sets no line join"),
-        outlined("ic_media_file_video", "File card: videos that are not shown inline", "IconVideo", note = "source sets no line cap"),
+        outlined("ic_media_file_video", "File card: videos that are not shown inline; Settings: Meetings", "IconVideo", note = "source sets no line cap"),
         outlined("ic_media_close", "Image viewer, video player: close", "IconCrossLarge", note = "source sets no line join"),
         filled("ic_media_pause", "Voice settings: stop a voice preview", "IconPause"),
         filled("ic_media_play", "Video cover: play", "IconPlay"),
@@ -235,7 +235,13 @@ object IconSources {
             note = "rendered at 32dp for each density with a transparent background" +
                 if (key in MONOCHROME_PROVIDERS) "; monochrome, so it is tinted with the text colour" else "",
         )
-    } + listOf("feishuproject", "meegle").map { key ->
+    } + BrandMark(
+        "provider_googlemeet", "Meetings: the cloud bot's Google Meet calls (Settings, the invite sheet, Home's meeting bar)",
+        source = "the desktop's Google Meet mark (`GoogleMeetProviderLogo` in `@comma/ui` meeting platform logos, from " +
+            "Wikimedia Commons \"Google Meet icon (2020)\"), rendered with Chromium",
+        terms = "the provider's own mark, used unmodified only to name the provider's meetings",
+        note = "rendered at 32dp for each density with a transparent background",
+    ) + listOf("feishuproject", "meegle").map { key ->
         BrandMark(
             "provider_$key", "Home and routines: the mark of a connected app",
             source = "the site icon project.feishu.cn and meegle.com publish (one mark for both), the same as the iOS app's `provider-$key` asset",

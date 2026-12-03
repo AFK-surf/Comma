@@ -113,6 +113,10 @@ const taskModel = {
 
 type Json = Record<string, unknown>;
 
+/** What a workspace still being set up answers on its own routes. */
+const provisioningAnswer = () =>
+  json(202, { error: "workspace_provisioning", retry_after_seconds: 3 });
+
 /**
  * The profile and Agent endpoints over `state`: writes change it, as the server would. Without `taskPlace` the Agents
  * read leaves the place out, as a server older than it does.
@@ -127,6 +131,8 @@ function setup(
     replyStyle?: string;
     routerName?: string;
     team?: boolean;
+    /** The workspace is still being set up: its own routes answer 202 `workspace_provisioning`. */
+    provisioning?: boolean;
   },
   host = new FakeHost()
 ) {
@@ -146,32 +152,38 @@ function setup(
       : json(200, catalog)
   );
   host.api.on("GET", profilesPath, () =>
-    json(200, { accounts: state.profiles, next: "" })
+    state.provisioning
+      ? provisioningAnswer()
+      : json(200, { accounts: state.profiles, next: "" })
   );
   host.api.on("GET", `${base}/agent-models`, () =>
-    json(200, {
-      workspace_id: WS,
-      agents: {
-        router: {
-          ...router,
-          ...(state.routerName ? { name: state.routerName } : {}),
-          ...(state.replyStyle ? { reply_style: state.replyStyle } : {}),
-        },
-      },
-      task_model: { selection: state.taskModel ?? taskModel },
-      ...(state.team ? { cloud_task_model_ids: ["gpt-5.5"] } : {}),
-      ...(state.taskPlace
-        ? {
-            task_place: {
-              place: state.taskPlace,
-              ...(state.sandboxes === undefined ? {} : { sandboxes: state.sandboxes }),
-              ...(state.sandboxRuntimes
-                ? { sandbox_runtimes: state.sandboxRuntimes }
-                : {}),
+    state.provisioning
+      ? provisioningAnswer()
+      : json(200, {
+          workspace_id: WS,
+          agents: {
+            router: {
+              ...router,
+              ...(state.routerName ? { name: state.routerName } : {}),
+              ...(state.replyStyle ? { reply_style: state.replyStyle } : {}),
             },
-          }
-        : {}),
-    })
+          },
+          task_model: { selection: state.taskModel ?? taskModel },
+          ...(state.team ? { cloud_task_model_ids: ["gpt-5.5"] } : {}),
+          ...(state.taskPlace
+            ? {
+                task_place: {
+                  place: state.taskPlace,
+                  ...(state.sandboxes === undefined
+                    ? {}
+                    : { sandboxes: state.sandboxes }),
+                  ...(state.sandboxRuntimes
+                    ? { sandbox_runtimes: state.sandboxRuntimes }
+                    : {}),
+                },
+              }
+            : {}),
+        })
   );
   host.api.on("PATCH", `${profilesPath}/*`, (request: SeenRequest) => {
     const id = request.path.split("/").at(-1)!;
@@ -320,6 +332,17 @@ describe("Settings › Model & API", () => {
     await refreshed;
     // What was read stays on the page next to the failure.
     expect(page()).toMatchObject({ error: true, agents: { workspace_id: WS } });
+  });
+
+  it("keeps a new team workspace's page loading while it is set up, then shows its models", async () => {
+    const t = setup({ profiles: [], team: true, provisioning: true });
+    const page = t.watch<ModelsValue>({ topic: "models", prefer: WS });
+    await t.time.pass(100);
+    expect(page()).toMatchObject({ error: false, agents: null });
+
+    t.state.provisioning = false;
+    await t.time.pass(3_000, 100);
+    expect(page()).toMatchObject({ error: false, agents: { workspace_id: WS } });
   });
 
   it("reads once for a page refreshed as it opens, and again for a refresh after that read", async () => {
@@ -658,7 +681,7 @@ describe("Settings › Model & API", () => {
     const account = { runtime: "codex", accountId: codex.id, accountName: codex.name };
     expect(shown().sandboxTaskRuns).toEqual([
       account,
-      { ...account, model: "gpt-5.5", modelName: "GPT-5.5" },
+      { ...account, model: "gpt-5.5", modelName: "GPT-5.5", modelFamily: "GPT" },
       { runtime: "claude" },
     ]);
   });

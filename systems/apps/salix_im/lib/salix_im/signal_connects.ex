@@ -121,6 +121,7 @@ defmodule SalixIM.SignalConnects do
 
     case CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), rec) do
       {:ok, rec} ->
+        SalixIM.ChatPresence.InstallationCache.changed(rec)
         {:ok, rec}
 
       other ->
@@ -753,8 +754,17 @@ defmodule SalixIM.SignalConnects do
         _other ->
           {:error, :not_found}
       end,
-      create: false
+      create: false,
+      return_previous: true
     )
+    |> case do
+      {:ok, {previous, rec}} ->
+        SalixIM.ChatPresence.InstallationCache.changed(previous, rec)
+        {:ok, rec}
+
+      result ->
+        result
+    end
   end
 
   defp signal_record?(rec, group_id, connect_id) do

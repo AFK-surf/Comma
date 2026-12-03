@@ -8,9 +8,9 @@ defmodule SalixAgent.Tools.Proactive do
         "tool" => %{
           "type" => "string",
           "description" =>
-            "composio.execute, im_api.internal.read_conversation, recommendation.read, or one plugin MCP read: mcp.slack.*, mcp.github.*, mcp.linear.* or mcp.notion.*",
+            "composio.execute, im_api.internal.read_conversation, recommendation.read, web.search, web.read_pages, or one plugin MCP read: mcp.slack.*, mcp.github.*, mcp.linear.* or mcp.notion.*",
           "pattern" =>
-            "^(composio\\.execute|im_api\\.internal\\.read_conversation|recommendation\\.read|mcp\\.(slack|github|linear|notion)\\.[A-Za-z0-9_-]+)$"
+            "^(composio\\.execute|im_api\\.internal\\.read_conversation|recommendation\\.read|web\\.(search|read_pages)|mcp\\.(slack|github|linear|notion)\\.[A-Za-z0-9_-]+)$"
         },
         "arguments" => %{"type" => "object"},
         "event_argument" => string(),
@@ -56,7 +56,7 @@ defmodule SalixAgent.Tools.Proactive do
       ),
       tool(
         "act",
-        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, link_task, resume or source. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. After a background handoff, record your decision on its key before replying: notify spends the user's notification budget for an automatic matter and fails when it is closed, quiet records why you stay quiet (with reason_kind new_evidence when you withhold a matter Comma's screening decided to interrupt with, because of evidence it did not have), and snooze with a reason rechecks the matter at run_at. Apply the user's reply to the same canonical reminder across App/Telegram/WeChat: draft starts the offered work in a Task, snooze reminds later, handled ends it, and link_task or resume repair state. Supply its key from state, handoff evidence, or watch key; snooze takes future Unix milliseconds run_at. Use source to inspect its fresh source. If an unquoted reply has several possible subjects, ask which one: omitting key only resolves a single active reminder. Handled does not close an external issue or complete a Task. Confirm only after success.",
+        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, link_task, resume or source. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. After a background handoff, record your decision on its key before replying: notify spends the user's notification budget for an automatic matter and fails when it is closed, quiet records why you stay quiet (when evidence screening did not have shows the matter is already resolved or answered), and snooze with a reason rechecks the matter at run_at. Apply the user's reply to the same canonical reminder across App/Telegram/WeChat: draft starts the offered work in a Task, snooze reminds later, handled ends it, and link_task or resume repair state. Supply its key from state, handoff evidence, or watch key; snooze takes future Unix milliseconds run_at. Use source to inspect its fresh source. If an unquoted reply has several possible subjects, ask which one: omitting key only resolves a single active reminder. Handled does not close an external issue or complete a Task. Confirm only after success.",
         %{
           "action" => %{
             "type" => "string",
@@ -71,8 +71,7 @@ defmodule SalixAgent.Tools.Proactive do
           "generation" => %{"type" => "integer", "minimum" => 1},
           "run_at" => %{"type" => "integer"},
           "task_id" => string(),
-          "reason" => string(),
-          "reason_kind" => %{"type" => "string", "enum" => ~w(new_evidence)}
+          "reason" => string()
         },
         ~w(action),
         :act,
@@ -138,7 +137,7 @@ defmodule SalixAgent.Tools.Proactive do
 
   defp hint(:proactive_source_required),
     do:
-      ". This read cannot be watched. Use a plugin MCP read (mcp.slack.*, mcp.github.*, mcp.linear.*, mcp.notion.*), a supported Composio read, an internal conversation or recommendation.read."
+      ". This read cannot be watched. Use a plugin MCP read (mcp.slack.*, mcp.github.*, mcp.linear.*, mcp.notion.*), a supported Composio read, web.search, web.read_pages, an internal conversation or recommendation.read."
 
   defp hint(:proactive_trigger_unavailable),
     do: ". This source has no provider trigger here; use poll_interval_ms instead."

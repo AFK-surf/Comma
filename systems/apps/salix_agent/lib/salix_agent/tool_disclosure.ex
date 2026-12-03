@@ -276,6 +276,9 @@ defmodule SalixAgent.ToolDisclosure do
       |> Enum.filter(&SalixAgent.RecommendationPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.GuestPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.CollaborationPolicy.allowed_disclosure?(ctx, &1))
+      |> Enum.filter(&SalixAgent.PrivacyCftPolicy.allowed_disclosure?(ctx, &1))
+      |> Enum.filter(&SalixAgent.CrossSwarmAskPolicy.allowed_disclosure?(ctx, &1))
+      |> Enum.filter(&SalixAgent.CxoDreamingPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.InspectorPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.map(&SalixAgent.InspectorPolicy.describe(&1, ctx))
       |> reject_unconfigured_capabilities(ctx)
@@ -685,6 +688,13 @@ defmodule SalixAgent.ToolDisclosure do
 
     candidates
     |> maybe_reject_family("group.", fn -> group_search_configured?(ctx) end)
+    |> maybe_reject_family("swarm.", fn -> Map.get(ctx, :cross_swarm_ask) == true end)
+    |> maybe_reject_family("cxo.", fn ->
+      SalixAgent.Tools.CxoTaskSearch.enabled?(tenant_id(ctx), group_id(ctx))
+    end)
+    |> maybe_reject_family("dreaming.", fn ->
+      SalixAgent.Tools.CxoDreaming.enabled?(tenant_id(ctx), group_id(ctx))
+    end)
     |> maybe_reject_family("station.", fn -> SalixAgent.Stations.offered?(ctx) end)
     |> maybe_reject_family("video.generate", fn -> video_configured?(ctx) end)
     |> reject_unconfigured_colab(ctx)
@@ -904,6 +914,12 @@ defmodule SalixAgent.ToolDisclosure do
   # Group-gated: `group.search_conversations` carries the authorized target
   # Groups (`GroupSearch.describe/2`), which a one-line entry would cut off.
   defp default_visibility(%{"name" => "group." <> _operation}), do: @manual
+
+  # Group-gated: only a `"cxo"` Group with its CXO global read on has them.
+  defp default_visibility(%{"name" => "cxo." <> _operation}), do: @manual
+
+  # Group-gated: only a `"cxo"` Group has them.
+  defp default_visibility(%{"name" => "dreaming." <> _operation}), do: @manual
 
   # Other dynamic entries, such as MCP tools, have their own discovery tools.
   defp default_visibility(%{"__source__" => :dynamic}), do: @hidden

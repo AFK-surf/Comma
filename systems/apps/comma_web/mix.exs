@@ -37,6 +37,7 @@ defmodule CommaWeb.MixProject do
       {:salix_mcp, in_umbrella: true},
       {:salix_web, in_umbrella: true},
       {:salix_verified_kernel, path: "../../native/verified_kernel"},
+      {:salix_meet, in_umbrella: true},
       {:salix_meet_native, in_umbrella: true},
       {:bandit, "~> 1.5"},
       {:plug, "~> 1.16"},

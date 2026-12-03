@@ -13,6 +13,7 @@ defmodule SalixIM.ConversationAttachments do
   @max_file_name_bytes 1_024
   @max_user_uploads 64
   @user_upload ~r/\(workspace file: (\/uploads\/[A-Za-z0-9_-]{22}-([A-Za-z0-9._-]{1,255}))\)/
+  @upload_path ~r|\A/uploads/[A-Za-z0-9_-]{22}-[A-Za-z0-9._-]{1,255}\z|
 
   @doc """
   Binds a user's composer uploads before the Conversation owner accepts a Task Message.
@@ -63,6 +64,77 @@ defmodule SalixIM.ConversationAttachments do
         {:error, {:task_upload_unavailable, name}}
     end
   end
+
+  @doc """
+  Binds an uploaded meeting recording referenced by a server-authored
+  `desktop_meeting` finalize message against the Group Router VFS.
+
+  Called exclusively by `SalixIM.ConversationActor` during `desktop_meeting`
+  finalization (never on raw user message sends). Verifies that the upload path
+  exists in the group's Router VFS and matches the declared byte size, returning
+  an owner-bound `owner_uploads` payload whose immutable `blob_ref` is later
+  projected zero-copy into the Task Worker's VFS on delivery.
+  """
+  def bind_meeting_upload(
+        group_id,
+        %{
+          "actor_type" => "user",
+          "content" => content,
+          "metadata" => %{"message_type" => "meeting_recording"}
+        }
+      )
+      when is_binary(group_id) and is_list(content) do
+    file_blocks = Enum.filter(content, &match?(%{"type" => "file"}, &1))
+
+    case file_blocks do
+      [] ->
+        {:ok, nil}
+
+      [block] ->
+        with path when is_binary(path) <- block["path"],
+             true <- Regex.match?(@upload_path, path),
+             expected_size when is_integer(expected_size) and expected_size > 0 <- block["size"],
+             {:ok, group} <- SalixIM.GroupDirectory.get_group(group_id),
+             router when is_binary(router) and router != "" <- group["router_agent_id"] do
+          name = file_name(block)
+
+          case AgentWorkspace.file_ref(router, path) do
+            {:ok, %{"size" => actual_size} = ref} when actual_size == expected_size ->
+              file =
+                %{
+                  "type" => "file",
+                  "path" => path,
+                  "file_name" => name,
+                  "size" => actual_size,
+                  "blob_ref" => ref
+                }
+                |> maybe_put_mime_type(block["mime_type"])
+
+              {:ok, %{"agent_id" => router, "files" => [file]}}
+
+            {:ok, %{"size" => _other}} ->
+              {:error, {:bad_request, "Uploaded recording size mismatch"}}
+
+            {:error, _reason} ->
+              {:error, {:task_upload_unavailable, name}}
+          end
+        else
+          {:error, _} = error -> error
+          false -> {:error, {:bad_request, "Invalid desktop meeting upload path"}}
+          _ -> {:error, {:bad_request, "Invalid desktop meeting upload"}}
+        end
+
+      _multiple ->
+        {:error, {:bad_request, "Meeting recording may attach at most one uploaded file"}}
+    end
+  end
+
+  def bind_meeting_upload(_group_id, _message), do: {:ok, nil}
+
+  defp maybe_put_mime_type(file, mime) when is_binary(mime) and mime != "",
+    do: Map.put(file, "mime_type", mime)
+
+  defp maybe_put_mime_type(file, _mime), do: file
 
   @doc """
   Reads one immutable attachment from an already authorized group's Message.
@@ -163,6 +235,114 @@ defmodule SalixIM.ConversationAttachments do
 
   def materialize_delivery(_agent_id, %{"message_content" => content}), do: {:ok, content}
 
+  @doc """
+  Projects owner-bound user upload `"file"` blocks (such as uploaded meeting
+  recordings) zero-copy into the receiving Agent's VFS on delivery.
+
+  Only blocks whose `"path"` matches an owner-bound entry in `owner_uploads`
+  (authorized at message acceptance from the Group Router VFS) are projected.
+  Caller-supplied `"blob_ref"` metadata is always stripped and never trusted.
+  """
+  def materialize_user_uploads(
+        agent_id,
+        %{
+          "source_actor_type" => "user",
+          "message_id" => message_id,
+          "message_content" => content,
+          "owner_uploads" => %{"agent_id" => source_agent_id, "files" => owner_files}
+        }
+      )
+      when is_binary(agent_id) and agent_id != "" and is_binary(message_id) and
+             is_list(content) and is_binary(source_agent_id) and is_list(owner_files) and
+             owner_files != [] do
+    bound_by_path =
+      for %{"path" => p, "blob_ref" => %{} = _ref} = file <- owner_files,
+          is_binary(p) and p != "",
+          into: %{},
+          do: {p, file}
+
+    if map_size(bound_by_path) == 0 do
+      {:ok, content, []}
+    else
+      content
+      |> Enum.with_index()
+      |> Enum.reduce_while({:ok, [], []}, fn {block, index}, {:ok, acc, refs} ->
+        case materialize_user_upload_block(
+               agent_id,
+               source_agent_id,
+               message_id,
+               index,
+               block,
+               bound_by_path
+             ) do
+          {:ok, mapped, nil} -> {:cont, {:ok, [mapped | acc], refs}}
+          {:ok, mapped, ref_block} -> {:cont, {:ok, [mapped | acc], [ref_block | refs]}}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+      |> case do
+        {:ok, mapped, refs} -> {:ok, Enum.reverse(mapped), Enum.reverse(refs)}
+        error -> error
+      end
+    end
+  end
+
+  def materialize_user_uploads(_agent_id, %{"message_content" => content}),
+    do: {:ok, content, []}
+
+  defp materialize_user_upload_block(
+         agent_id,
+         source_agent_id,
+         message_id,
+         index,
+         %{"type" => "file", "path" => source_path} = block,
+         bound_by_path
+       )
+       when is_binary(source_path) do
+    case Map.fetch(bound_by_path, source_path) do
+      {:ok, %{"blob_ref" => %{} = ref} = bound} ->
+        resolved_name = file_name(Map.put_new(block, "file_name", bound["file_name"]))
+
+        if source_agent_id == agent_id do
+          mapped =
+            block
+            |> Map.put("file_name", resolved_name)
+            |> Map.delete("blob_ref")
+
+          {:ok, mapped, mapped}
+        else
+          target = target_path(message_id, index, Map.put(block, "file_name", resolved_name))
+
+          case AgentWorkspace.put_ref(agent_id, target, ref, preserve_error: true) do
+            {:ok, _file} ->
+              mapped =
+                block
+                |> Map.put("path", target)
+                |> Map.put("file_name", resolved_name)
+                |> Map.delete("blob_ref")
+
+              {:ok, mapped, mapped}
+
+            {:error, reason} ->
+              {:error, {:conversation_attachment, source_path, reason}}
+          end
+        end
+
+      :error ->
+        {:ok, block, nil}
+    end
+  end
+
+  defp materialize_user_upload_block(
+         _agent_id,
+         _source_agent_id,
+         _message_id,
+         _index,
+         block,
+         _bound_by_path
+       ),
+       do: {:ok, block, nil}
+
   defp bind(_agent_id, block) when not is_map(block), do: {:ok, block}
 
   # ui_ref projects the original blob identity. A mutable VFS path must not
@@ -227,6 +407,37 @@ defmodule SalixIM.ConversationAttachments do
              materialize(agent_id, source_agent_id, message_id, index, block, mode)
            end),
          do: {:ok, Map.put(message, "content", content)}
+  end
+
+  defp materialize_message(
+         agent_id,
+         %{
+           "actor_type" => "user",
+           "message_id" => message_id,
+           "content" => content,
+           "owner_uploads" =>
+             %{"agent_id" => _source_agent_id, "files" => owner_files} = owner_uploads
+         } = message,
+         mode
+       )
+       when is_list(content) and is_list(owner_files) and owner_files != [] do
+    delivery = %{
+      "source_actor_type" => "user",
+      "message_id" => message_id,
+      "message_content" => content,
+      "owner_uploads" => owner_uploads
+    }
+
+    case materialize_user_uploads(agent_id, delivery) do
+      {:ok, mapped, _refs} ->
+        {:ok, Map.put(message, "content", mapped)}
+
+      {:error, {:conversation_attachment, source_path, reason}} when mode != :delivery ->
+        error(source_path, reason)
+
+      {:error, _} = error ->
+        error
+    end
   end
 
   defp materialize_message(_agent_id, message, _mode), do: {:ok, message}

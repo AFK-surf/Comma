@@ -361,13 +361,29 @@ defmodule CommaCoreTest do
         all_messages = get({:messages, conversation_id}, [])
         limit = Keyword.get(opts, :limit, 100)
         before_seq = Keyword.get(opts, :before)
+        around_seq = Keyword.get(opts, :around)
 
-        eligible =
-          if is_integer(before_seq),
-            do: Enum.filter(all_messages, &(is_integer(&1["seq"]) and &1["seq"] < before_seq)),
-            else: all_messages
+        page =
+          cond do
+            is_integer(before_seq) ->
+              all_messages
+              |> Enum.filter(&(is_integer(&1["seq"]) and &1["seq"] < before_seq))
+              |> Enum.take(-limit)
 
-        page = Enum.take(eligible, -limit)
+            is_integer(around_seq) ->
+              half = div(limit - 1, 2)
+
+              all_messages
+              |> Enum.filter(
+                &(is_integer(&1["seq"]) and &1["seq"] >= around_seq - half and
+                    &1["seq"] <= around_seq + half)
+              )
+              |> Enum.take(limit)
+
+            true ->
+              Enum.take(all_messages, -limit)
+          end
+
         head_seq = List.first(all_messages) && List.first(all_messages)["seq"]
         tail_seq = List.last(all_messages) && List.last(all_messages)["seq"]
         first_seq = List.first(page) && List.first(page)["seq"]
@@ -465,6 +481,14 @@ defmodule CommaCoreTest do
     @impl true
     def get_group_conversation_messages(_workspace, conversation_id),
       do: {:ok, get({:messages, conversation_id}, [])}
+
+    @impl true
+    def get_group_conversation_message(_workspace, conversation_id, message_id) do
+      case Enum.find(get({:messages, conversation_id}, []), &(&1["message_id"] == message_id)) do
+        nil -> {:error, :not_found}
+        message -> {:ok, message}
+      end
+    end
 
     @impl true
     def append_group_conversation_message(workspace, conversation_id, attrs) do
@@ -1429,7 +1453,8 @@ defmodule CommaCoreTest do
                after_seq: 2
              )
 
-    assert RuntimeFake.last_snapshot_opts(chat_id) == [tail: 24, after_seq: 2]
+    snapshot_opts = RuntimeFake.last_snapshot_opts(chat_id)
+    assert snapshot_opts == [tail: 24, after_seq: 2, reply_previews: true]
     assert caught_up["messages"] == []
     assert caught_up["final_message_id"] == full["final_message_id"]
 
@@ -1633,6 +1658,235 @@ defmodule CommaCoreTest do
     refute Map.has_key?(plain_detail, "run")
   end
 
+  test "Task snapshot includes originating Home user message only for authorized initial reads" do
+    {user, workspace, session} = setup_user_workspace("task-origin@example.com")
+    group_id = workspace["default_group_id"]
+    {:ok, home} = converge_assistant_chat(user, session, group_id)
+    home_id = home["id"]
+
+    [origin_msg, router_msg, tombstone_msg] =
+      RuntimeFake.put_messages(home_id, [
+        %{
+          "actor_type" => "user",
+          "user_id" => user["id"],
+          "content" => [%{"type" => "text", "text" => "帮我排查服务日志里的超时告警"}]
+        },
+        %{
+          "actor_type" => "agent",
+          "agent_id" => workspace["router_agent_id"],
+          "content" => [%{"type" => "text", "text" => "我来开个任务排查"}]
+        },
+        %{
+          "actor_type" => "user",
+          "user_id" => user["id"],
+          "tombstone" => true,
+          "content" => [%{"type" => "text", "text" => "已删除消息"}]
+        }
+      ])
+
+    task =
+      RuntimeFake.put_conversation(workspace, %{
+        "title" => "排查超时告警",
+        "source_refs" => %{
+          "parent_conversation_id" => home_id,
+          "parent_message_id" => origin_msg["message_id"]
+        }
+      })
+
+    task_id = task["conversation_id"]
+
+    assert {:ok, detail} = Comma.Conversations.get(user, session, group_id, task_id)
+    assert detail["parent_conversation_id"] == home_id
+    assert detail["parent_message"]["message_id"] == origin_msg["message_id"]
+    assert detail["parent_message"]["content"] == origin_msg["content"]
+    assert Enum.map(detail["parent_messages"], & &1["message_id"]) == [origin_msg["message_id"]]
+
+    # Resumed polls (after_seq) omit parent_message and parent_messages.
+    assert {:ok, resumed} =
+             Comma.Conversations.get(user, session, group_id, task_id, after_seq: 0)
+
+    refute Map.has_key?(resumed, "parent_message")
+    refute Map.has_key?(resumed, "parent_messages")
+    refute Map.has_key?(resumed, "parent_conversation_id")
+
+    # Restricted and channel_task_panel sessions never read parent Home messages.
+    restricted_session =
+      session
+      |> Map.put("restricted", true)
+      |> Map.put("group_id", group_id)
+      |> Map.put("conversation_id", task_id)
+
+    assert {:ok, restricted_detail} =
+             Comma.Conversations.get(user, restricted_session, group_id, task_id)
+
+    refute Map.has_key?(restricted_detail, "parent_message")
+
+    panel_session = Map.put(session, "session_source", "channel_task_panel")
+
+    assert {:ok, panel_detail} =
+             Comma.Conversations.get(user, panel_session, group_id, task_id)
+
+    refute Map.has_key?(panel_detail, "parent_message")
+
+    # Agent messages, tombstones, and non-router parent conversations are never attached.
+    agent_origin_task =
+      RuntimeFake.put_conversation(workspace, %{
+        "title" => "Agent origin",
+        "source_refs" => %{
+          "parent_conversation_id" => home_id,
+          "parent_message_id" => router_msg["message_id"]
+        }
+      })
+
+    assert {:ok, agent_origin_detail} =
+             Comma.Conversations.get(
+               user,
+               session,
+               group_id,
+               agent_origin_task["conversation_id"]
+             )
+
+    refute Map.has_key?(agent_origin_detail, "parent_message")
+
+    tombstone_origin_task =
+      RuntimeFake.put_conversation(workspace, %{
+        "title" => "Tombstone origin",
+        "source_refs" => %{
+          "parent_conversation_id" => home_id,
+          "parent_message_id" => tombstone_msg["message_id"]
+        }
+      })
+
+    assert {:ok, tombstone_detail} =
+             Comma.Conversations.get(
+               user,
+               session,
+               group_id,
+               tombstone_origin_task["conversation_id"]
+             )
+
+    refute Map.has_key?(tombstone_detail, "parent_message")
+
+    other_conv = RuntimeFake.put_conversation(workspace, %{"title" => "Other Task"})
+
+    [other_msg] =
+      RuntimeFake.put_messages(other_conv["conversation_id"], [
+        %{
+          "actor_type" => "user",
+          "user_id" => user["id"],
+          "content" => [%{"type" => "text", "text" => "别的任务的消息"}]
+        }
+      ])
+
+    other_origin_task =
+      RuntimeFake.put_conversation(workspace, %{
+        "title" => "Other parent",
+        "source_refs" => %{
+          "parent_conversation_id" => other_conv["conversation_id"],
+          "parent_message_id" => other_msg["message_id"]
+        }
+      })
+
+    assert {:ok, other_origin_detail} =
+             Comma.Conversations.get(
+               user,
+               session,
+               group_id,
+               other_origin_task["conversation_id"]
+             )
+
+    refute Map.has_key?(other_origin_detail, "parent_message")
+    refute Map.has_key?(other_origin_detail, "parent_messages")
+  end
+
+  test "Task snapshot includes consecutive Home user origin messages in the same burst" do
+    {user, workspace, session} = setup_user_workspace("task-origin-burst@example.com")
+    group_id = workspace["default_group_id"]
+    {:ok, home} = converge_assistant_chat(user, session, group_id)
+    home_id = home["id"]
+    base_ts = 1_764_513_500
+
+    [
+      _old_user,
+      _router_sep,
+      _stale_user,
+      burst_1,
+      burst_2,
+      burst_3,
+      _after_task_user
+    ] =
+      RuntimeFake.put_messages(home_id, [
+        %{
+          "seq" => 1,
+          "actor_type" => "user",
+          "user_id" => user["id"],
+          "created_at" => base_ts - 300,
+          "content" => [%{"type" => "text", "text" => "上一轮旧问题"}]
+        },
+        %{
+          "seq" => 2,
+          "actor_type" => "agent",
+          "agent_id" => workspace["router_agent_id"],
+          "created_at" => base_ts - 290,
+          "content" => [%{"type" => "text", "text" => "上一轮已回复"}]
+        },
+        %{
+          "seq" => 3,
+          "actor_type" => "user",
+          "user_id" => user["id"],
+          "created_at" => base_ts - 3_600,
+          "content" => [%{"type" => "text", "text" => "更早超过半小时的消息"}]
+        },
+        %{
+          "seq" => 4,
+          "actor_type" => "user",
+          "user_id" => user["id"],
+          "created_at" => base_ts,
+          "content" => [%{"type" => "text", "text" => "帮我排查接口偶发 504"}]
+        },
+        %{
+          "seq" => 5,
+          "actor_type" => "user",
+          "user_id" => user["id"],
+          "created_at" => base_ts + 8,
+          "content" => [%{"type" => "text", "text" => "重点看近 24 小时慢请求分布"}]
+        },
+        %{
+          "seq" => 6,
+          "actor_type" => "user",
+          "user_id" => user["id"],
+          "created_at" => base_ts + 15,
+          "content" => [%{"type" => "text", "text" => "顺便汇总 webhook 超时原因"}]
+        },
+        %{
+          "seq" => 7,
+          "actor_type" => "user",
+          "user_id" => user["id"],
+          "created_at" => base_ts + 120,
+          "content" => [%{"type" => "text", "text" => "建完任务后的新话题"}]
+        }
+      ])
+
+    burst_task =
+      RuntimeFake.put_conversation(workspace, %{
+        "title" => "排查连续需求",
+        "created_at" => base_ts + 20,
+        "source_refs" => %{
+          "parent_conversation_id" => home_id,
+          "parent_message_id" => burst_2["message_id"]
+        }
+      })
+
+    assert {:ok, burst_detail} =
+             Comma.Conversations.get(user, session, group_id, burst_task["conversation_id"])
+
+    assert Enum.map(burst_detail["parent_messages"], & &1["message_id"]) == [
+             burst_1["message_id"],
+             burst_2["message_id"],
+             burst_3["message_id"]
+           ]
+  end
+
   test "canonical Task long transcript, follow-up, and list stay Salix-owned" do
     {user, workspace, session} = setup_user_workspace("task@example.com")
     {:ok, chat} = converge_assistant_chat(user, session, workspace["default_group_id"])
@@ -1655,7 +1909,8 @@ defmodule CommaCoreTest do
     assert {:ok, detail} =
              Comma.Conversations.get(user, session, workspace["default_group_id"], task_id)
 
-    assert RuntimeFake.last_snapshot_opts(task["conversation_id"]) == [tail: 1_000]
+    task_snapshot_opts = RuntimeFake.last_snapshot_opts(task["conversation_id"])
+    assert task_snapshot_opts == [tail: 1_000, reply_previews: true]
     assert length(detail["messages"]) == 1_000
     assert detail["message_count"] == 1_005
     assert hd(detail["messages"])["content"] == [%{"type" => "text", "text" => "task-6"}]
@@ -1961,6 +2216,19 @@ defmodule CommaCoreTest do
       assert runs[ran] == 1_700_000_000_000
       assert Map.has_key?(runs, older) and runs[older] == nil
     end
+  end
+
+  test "a Task reaches clients with the text of its latest Agent Message, when Salix has one" do
+    {user, workspace, session} = setup_user_workspace("task-latest-text@example.com")
+    group_id = workspace["default_group_id"]
+    put = &RuntimeFake.put_conversation(workspace, &1)["conversation_id"]
+    answered = put.(%{"status" => "active", "latest_agent_text" => "Team is the cheapest."})
+    silent = put.(%{"status" => "active"})
+
+    assert {:ok, listed} = Comma.Conversations.list(user, session, group_id)
+    texts = Map.new(listed, &{&1["id"], &1["latest_agent_text"]})
+    assert texts[answered] == "Team is the cheapest."
+    refute Map.has_key?(Enum.find(listed, &(&1["id"] == silent)), "latest_agent_text")
   end
 
   test "Comma conversations preserve existing billing ownership and fee-control" do

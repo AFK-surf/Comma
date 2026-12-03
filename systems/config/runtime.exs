@@ -1,5 +1,15 @@
 import Config
 
+if value = System.get_env("SALIX_GROUP_COVERAGE_DASHBOARD_NAMES_SINCE") do
+  coverage_names_since =
+    case DateTime.from_iso8601(value) do
+      {:ok, since, 0} -> since
+      _ -> nil
+    end
+
+  config :salix_im, group_coverage_dashboard_names_since: coverage_names_since
+end
+
 config :salix_agent,
   # The user agent LMHub admits this deployment by (SalixAgent.ProviderAdapters).
   lmhub_user_agent: System.get_env("SALIX_LMHUB_USER_AGENT")
@@ -65,7 +75,10 @@ case System.get_env("SALIX_L4ES_URL") do
       image_manifest: System.get_env("SALIX_L4ES_IMAGE_MANIFEST"),
       size: System.get_env("SALIX_L4ES_SIZE"),
       labels: labels,
-      max_sandboxes: max_sandboxes
+      max_sandboxes: max_sandboxes,
+      persist_volumes_enabled:
+        System.get_env("SALIX_L4ES_PERSIST_VOLUMES_ENABLED", "true") == "true",
+      persist_bypass: System.get_env("SALIX_L4ES_PERSIST_BYPASS") == "true"
 
   _ ->
     :ok
@@ -202,6 +215,10 @@ config :comma_core, selfhost: comma_environment == "selfhost", environment: comm
 
 if value = System.get_env("COMMA_TO_CFT_SWARM_REQUESTS_ENABLED") do
   config :comma_core, :comma_to_cft_swarm_requests_enabled, value in ["1", "true"]
+end
+
+if value = System.get_env("COMMA_CMFT_SWARM_TASK_REQUESTS_ENABLED") do
+  config :comma_core, :cmft_swarm_task_requests_enabled, value in ["1", "true"]
 end
 
 # Enable staging's explicit preview-only Slack-history flow. Publication and
@@ -1044,6 +1061,19 @@ end
 config :comma_core,
   cft_to_personal_handoff_enabled:
     (case SalixStore.ConfigJson.boolean(salix_config, ~w(comma cft_to_personal_handoff_enabled)) do
+       nil -> config_env() != :prod
+       enabled -> enabled
+     end)
+
+# The same to a colleague's personal Comma (`Comma.CftPersonalHandoff`):
+# its own switch, off in prod until every Comma node runs the release that
+# knows such requests (a release without it would take one for a plain grant's).
+config :comma_core,
+  cft_to_personal_colleague_handoff_enabled:
+    (case SalixStore.ConfigJson.boolean(
+            salix_config,
+            ~w(comma cft_to_personal_colleague_handoff_enabled)
+          ) do
        nil -> config_env() != :prod
        enabled -> enabled
      end)

@@ -80,6 +80,7 @@ describe("PeopleRoute in team workspace", () => {
                 workspaceId: "ws_li",
                 name: "Li Wei",
                 email: "li@acme.test",
+                avatar: null,
                 connected: false,
               },
               {
@@ -88,6 +89,12 @@ describe("PeopleRoute in team workspace", () => {
                 workspaceId: "ws_priya",
                 name: "Priya Raman",
                 email: "priya@acme.test",
+                avatar: {
+                  source: "colleague-avatar",
+                  workspace: "ws_team",
+                  colleague: "ws_priya",
+                  revision: "avt_priya",
+                },
                 connected: false,
               },
             ],
@@ -127,6 +134,15 @@ describe("PeopleRoute in team workspace", () => {
     // Li Wei is already in `people` so must be deduplicated from the colleagues section.
     expect(within(colleaguesSection).queryByText("Li Wei")).toBeNull();
     expect(within(colleaguesSection).getByText("Priya Raman")).toBeInTheDocument();
+    // Her face is read as the list first shows her, before any Connect.
+    expect(core.sentTo("files.read")).toEqual([
+      {
+        source: "colleague-avatar",
+        workspace: "ws_team",
+        colleague: "ws_priya",
+        revision: "avt_priya",
+      },
+    ]);
 
     await user().click(
       within(colleaguesSection).getByRole("button", { name: "Connect" })
@@ -206,5 +222,63 @@ describe("PeopleRoute's add menu", () => {
     expect(
       screen.getByRole("menuitem", { name: "Copy invite link" })
     ).toBeInTheDocument();
+  });
+});
+
+describe("PeopleRoute's list", () => {
+  it("says a failed read and reads again on Retry, instead of loading forever", async () => {
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "workspace")
+          return {
+            status: "ready",
+            selected: true,
+            workspace: {
+              id: "ws_team",
+              groupId: "grp_team",
+              name: "Acme",
+              kind: "team",
+            },
+          };
+        if (topic.topic === "taskRequests")
+          return {
+            workspace: "ws_team",
+            people: null,
+            grants: null,
+            targets: null,
+            incoming: null,
+            sent: null,
+            links: null,
+            own: null,
+            error: true,
+          };
+        if (topic.topic === "teamColleagues")
+          return { status: "ready", workspaceId: "ws_team", colleagues: [] };
+        return undefined;
+      },
+      calls: () => null,
+    });
+    const root = createRootRoute({});
+    const people = createRoute({
+      getParentRoute: () => root,
+      path: "/people",
+      component: PeopleRoute,
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([people]),
+      history: createMemoryHistory({ initialEntries: ["/people"] }),
+    });
+    render(
+      <CommaAuthContext.Provider value={authValue}>
+        {core.wrap(<RouterProvider router={router} />)}
+      </CommaAuthContext.Provider>
+    );
+    await flush();
+
+    const failed = screen.getByTestId("people-load-failed");
+    expect(screen.queryByLabelText("Loading people…")).toBeNull();
+    await user().click(within(failed).getByRole("button", { name: "Retry" }));
+    await flush();
+    expect(core.sent).toContainEqual(["taskRequests.refresh", {}]);
   });
 });

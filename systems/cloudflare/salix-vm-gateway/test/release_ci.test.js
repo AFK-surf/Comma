@@ -110,6 +110,7 @@ describe("release CI helpers", () => {
         "systems/cloudflare/salix-vm-gateway/scripts/install-harnesses.mjs",
         "systems/cloudflare/salix-vm-gateway/scripts/build-connector.sh",
         "systems/runtime-images/station/silk2wav",
+        "systems/runtime-images/station/npm-tar/index.js",
         "systems/runtime-images/station/file-tools-packages",
         "systems/runtime-images/station/file-tools-requirements.txt",
       ]) {

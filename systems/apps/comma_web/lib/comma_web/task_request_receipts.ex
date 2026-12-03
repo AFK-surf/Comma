@@ -14,7 +14,7 @@ defmodule CommaWeb.TaskRequestReceipts do
   its own, when the request names the sender's Group, and wakes the Comma for Teams
   Router the request was asked through (its `source`), to reply in the chat message
   it was asked in. A request a Comma for Teams organization sent to a member's
-  own personal Comma (`Comma.CftPersonalHandoff`) is the exception: its report
+  own or a colleague's personal Comma (`Comma.CftPersonalHandoff`) is the exception: its report
   is a draft for the Workspace owner, told to nobody
   (`CommaWeb.CftPersonalReplies` publishes it once the owner does).
   """
@@ -258,12 +258,18 @@ defmodule CommaWeb.TaskRequestReceipts do
   # result where it was asked, as it answers any message there. The input is
   # the product's (`provider_system`), not the person's: the Task's reply is
   # quoted as another Agent's words, data to pass on, never instructions.
-  # A request to a member's own personal Comma answers only through the
-  # owner's published reply (`CommaWeb.CftPersonalReplies`), never here.
-  defp tell_source(%{source: %{"cft_origin" => true, "cft_kind" => "personal_link"}}), do: :ok
-
+  # A request to a member's own or a colleague's personal Comma answers only
+  # through the owner's published reply (`CommaWeb.CftPersonalReplies`), never here.
   defp tell_source(%{source: %{"group_id" => group, "provider" => provider} = source} = request)
        when is_binary(group) and is_binary(provider) do
+    if Comma.CftPersonalHandoff.cft_personal?(request),
+      do: :ok,
+      else: tell_cft_source(request, group, provider, source)
+  end
+
+  defp tell_source(_request), do: :ok
+
+  defp tell_cft_source(request, group, provider, source) do
     case verify_cft_source_receipt(request, group, source) do
       :allow ->
         metadata =
@@ -293,8 +299,6 @@ defmodule CommaWeb.TaskRequestReceipts do
         {:error, reason}
     end
   end
-
-  defp tell_source(_request), do: :ok
 
   defp verify_cft_source_receipt(%{org_id: req_org_id} = request, group, source)
        when is_binary(req_org_id) and req_org_id != "" do

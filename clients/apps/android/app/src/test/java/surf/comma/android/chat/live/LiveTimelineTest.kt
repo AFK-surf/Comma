@@ -394,4 +394,134 @@ class LiveTimelineTest {
         assertEquals("later", entryText(st, "r:req-3"))
         assertNull(entryText(st, "m:missing"))
     }
+
+    @Test fun `assistant reply quotes its target when another thread intervenes or target is off-page`() {
+        val ref = JSONObject().put("kind", "blob").put("uuid", "a".repeat(32)).put("hash", "b".repeat(64)).put("size", 200)
+        val st = state(
+            canonical(1, "user", text("Generate\n  two   light-mode screenshots"), requestId = "req-1"),
+            canonical(2, "agent", text("First answer"), configure = {
+                put("reply_to_message_id", "msg_1"); put("thread_root_message_id", "msg_1")
+            }),
+            canonical(3, "user", text("Does the private extension need review?"), requestId = "req-2"),
+            canonical(4, "agent", text("Second answer"), configure = {
+                put("reply_to_message_id", "msg_3"); put("thread_root_message_id", "msg_3")
+            }),
+            canonical(5, "agent", text("Here"),
+                block("image") { put("file_name", "shot.png"); put("mime_type", "image/png"); put("blob_ref", ref); put("width", 800); put("height", 600) },
+                configure = { put("reply_to_message_id", "msg_1"); put("thread_root_message_id", "msg_1") }),
+            canonical(6, "agent", text("Later answer"), configure = {
+                put("reply_to_message_id", "msg_1"); put("thread_root_message_id", "msg_1")
+            }),
+            canonical(7, "agent", text("Old answer"), configure = {
+                put("reply_to_message_id", "msg_old"); put("thread_root_message_id", "msg_old")
+            }),
+        )
+        val timeline = mapConversation(st)
+        val byText = timeline.rows.filter { it.text.isNotEmpty() }.associateBy { it.text }
+        // Uninterrupted replies immediately following their prompt show no preview.
+        assertNull(byText["First answer"]!!.replyPreviewText)
+        assertNull(byText["Second answer"]!!.replyPreviewText)
+        // Interrupted reply resuming msg_1 quotes msg_1 collapsed to one line and points at its entry key.
+        val resumed = byText["Here"]!!
+        assertEquals("Generate two light-mode screenshots", resumed.replyPreviewText)
+        assertEquals("r:req-1", resumed.replyPreviewTargetKey)
+        assertEquals("msg_1", resumed.replyPreviewTargetMessageId)
+        // Only the first row of a multi-row reply carries the preview; its attachment row does not.
+        val imageRow = timeline.rows.single { it.cardKind == LiveRowKinds.ATTACHMENT }
+        assertNull(imageRow.replyPreviewText)
+        // A second consecutive bubble in the same thread does not repeat the preview.
+        assertNull(byText["Later answer"]!!.replyPreviewText)
+        // Off-page target falls back to the load-earlier label and preserves target message id.
+        val offPage = byText["Old answer"]!!
+        assertEquals("加载更早的消息", offPage.replyPreviewText)
+        assertNull(offPage.replyPreviewTargetKey)
+        assertEquals("msg_old", offPage.replyPreviewTargetMessageId)
+        assertEquals("r:req-1", timeline.messageEntries["msg_1"])
+    }
+
+    @Test fun `reply preview collapses whitespace, caps at 180 chars, and labels attachment-only targets`() {
+        val long = "word \n\t ".repeat(60)
+        assertEquals(180, collapseReplyQuote(long).length)
+        assertEquals("one two three", collapseReplyQuote("  one\n\ntwo   three  "))
+
+        val ref = JSONObject().put("kind", "blob").put("uuid", "a".repeat(32)).put("hash", "b".repeat(64)).put("size", 200)
+        val st = state(
+            canonical(1, "user", block("file") { put("file_name", "spec.pdf"); put("mime_type", "application/pdf"); put("blob_ref", ref) }),
+            canonical(2, "agent", text("Hello")),
+            canonical(3, "agent", text("Answer"), configure = {
+                put("reply_to_message_id", "msg_1"); put("thread_root_message_id", "msg_1")
+            }),
+        )
+        val rows = mapConversation(st).rows
+        val reviewed = rows.single { it.text == "Answer" }
+        assertEquals("附件", reviewed.replyPreviewText)
+        assertEquals("m:msg_1", reviewed.replyPreviewTargetKey)
+    }
+
+    @Test fun `off-window reply uses server replyPreview excerpt and strips markdown framing`() {
+        assertEquals(
+            "Check docs and foo_bar_baz now",
+            collapseReplyQuote("# **Check** [docs](https://example.com) and `foo_bar_baz` *now*"),
+        )
+        assertEquals("Quoted line", collapseReplyQuote("> Quoted line"))
+
+        val st = state(
+            canonical(1, "agent", text("First answer"), configure = {
+                put("reply_to_message_id", "msg_old_1")
+                put("thread_root_message_id", "msg_old_1")
+                put(
+                    "reply_preview",
+                    JSONObject()
+                        .put("message_id", "msg_old_1")
+                        .put("role", "user")
+                        .put("actor_type", "user")
+                        .put("text", "帮我生成两张 App 浅色模式对比截图"),
+                )
+            }),
+            canonical(2, "agent", text("Second answer"), configure = {
+                put("reply_to_message_id", "msg_old_2")
+                put("thread_root_message_id", "msg_old_2")
+                put(
+                    "reply_preview",
+                    JSONObject()
+                        .put("message_id", "msg_old_2")
+                        .put("role", "user")
+                        .put("actor_type", "user")
+                        .put("text", "")
+                        .put("attachment_name", "spec.pdf"),
+                )
+            }),
+            canonical(3, "agent", text("Later answer"), configure = {
+                put("reply_to_message_id", "msg_old_3")
+                put("thread_root_message_id", "msg_old_3")
+                put(
+                    "reply_preview",
+                    JSONObject()
+                        .put("message_id", "msg_old_3")
+                        .put("role", "user")
+                        .put("actor_type", "user")
+                        .put("text", ""),
+                )
+            }),
+            canonical(4, "agent", text("Old answer"), configure = {
+                put("reply_to_message_id", "msg_old_4")
+                put("thread_root_message_id", "msg_old_4")
+                put(
+                    "reply_preview",
+                    JSONObject()
+                        .put("message_id", "msg_other")
+                        .put("role", "user")
+                        .put("actor_type", "user")
+                        .put("text", "Should ignore"),
+                )
+            }),
+        )
+        val byText = mapConversation(st).rows.filter { it.text.isNotEmpty() }.associateBy { it.text }
+        assertEquals("帮我生成两张 App 浅色模式对比截图", byText["First answer"]!!.replyPreviewText)
+        assertNull(byText["First answer"]!!.replyPreviewTargetKey)
+        assertEquals("msg_old_1", byText["First answer"]!!.replyPreviewTargetMessageId)
+        assertEquals("spec.pdf", byText["Second answer"]!!.replyPreviewText)
+        assertEquals("附件", byText["Later answer"]!!.replyPreviewText)
+        assertEquals("加载更早的消息", byText["Old answer"]!!.replyPreviewText)
+    }
 }

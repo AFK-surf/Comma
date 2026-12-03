@@ -17,6 +17,25 @@ import type { useReplyChainHighlight } from "./useReplyChainHighlight";
 import type { useReplyHistory } from "./useReplyHistory";
 import { useReplyPreviewAvatar } from "./useReplyPreviewAvatar";
 
+function questionAnswerTargetId(
+  message: ChatMessage | undefined,
+  messageById: ReadonlyMap<string, ChatMessage>
+): string | undefined {
+  if (!message || message.role !== "user") return undefined;
+  for (const part of message.parts ?? []) {
+    if (part.kind === "question-answer") return part.questionMessageId;
+  }
+  if (
+    message.replyToMessageId &&
+    messageById
+      .get(message.replyToMessageId)
+      ?.parts?.some((part) => part.kind === "question")
+  ) {
+    return message.replyToMessageId;
+  }
+  return undefined;
+}
+
 export function useThreadRelationships({
   assistantDraft,
   canonicalLayout,
@@ -107,8 +126,16 @@ export function useThreadRelationships({
       ),
       ...(draftRelationship && draftTimestamped ? [draftRelationship.messageId] : []),
     ];
+    const questionAnswerBreaks = visibleMessages
+      .filter(
+        (message) =>
+          message.role === "user" &&
+          Boolean(message.parts?.some((part) => part.kind === "question-answer"))
+      )
+      .map((message) => message.messageId);
     const groupBreaks = new Set([
       ...timestamped,
+      ...questionAnswerBreaks,
       ...(historyBoundaryMessageId ? [historyBoundaryMessageId] : []),
     ]);
     const layout = messageRelationships(
@@ -166,8 +193,19 @@ export function useThreadRelationships({
       const position = relationships.positions.get(relationshipId);
       const writer = messageById.get(relationshipId);
       const reply = relationships.replies.get(relationshipId);
+      const questionTargetId = questionAnswerTargetId(writer, messageById);
       const replyPreviewTargetId =
-        reply?.presentation === "preview" ? reply.targetId : undefined;
+        questionTargetId ??
+        (reply?.presentation === "preview" ? reply.targetId : undefined);
+      const replyPreviewTarget = replyPreviewTargetId
+        ? messageById.get(replyPreviewTargetId)
+        : undefined;
+      const replyPreview =
+        replyPreviewTargetId &&
+        !replyPreviewTarget &&
+        writer?.replyPreview?.messageId === replyPreviewTargetId
+          ? writer.replyPreview
+          : undefined;
       return {
         bubbleTail: relationships.tailMessageIds.has(relationshipId),
         ...(writer?.role === "user" && writer.createdBy
@@ -176,9 +214,8 @@ export function useThreadRelationships({
               groupLast: relationships.tailMessageIds.has(relationshipId),
             }
           : { groupFirst: position?.first, groupLast: position?.last }),
-        replyPreviewTarget: replyPreviewTargetId
-          ? messageById.get(replyPreviewTargetId)
-          : undefined,
+        replyPreview,
+        replyPreviewTarget,
         replyPreviewTargetId,
       };
     },

@@ -131,6 +131,8 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
     private val theme = SettingsRow(activity, R.drawable.ic_settings_theme, activity.getString(R.string.settings_theme))
     private val textSize = SettingsRow(activity, R.drawable.ic_settings_text_size, activity.getString(R.string.settings_font_size))
     private val glass = SettingsRow(activity, R.drawable.ic_settings_sparkles, activity.getString(R.string.settings_glass))
+    private val meetings = SettingsRow(activity, R.drawable.ic_media_file_video, activity.getString(R.string.ds_meetings))
+        .value(null, chevron = true).onClick { ctx.openFromList(surf.comma.android.settings.desktop.MeetingsSettingsPage(ctx)) }
     private var developer: (() -> Unit)? = null
     /** Rows that need a Workspace, hidden without one; a section left empty hides too. */
     private val workspaceRows = mutableListOf<SettingsRow>()
@@ -264,7 +266,10 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
         labels.value(null, chevron = true).onClick { ctx.openFromList(surf.comma.android.labels.TaskLabelsPage(ctx)) }
         val models = link(R.drawable.ic_history_thinking, R.string.ds_models, open { surf.comma.android.settings.desktop.ModelsPage(ctx) }).opens(surf.comma.android.settings.desktop.ModelsPage.KEY)
         workspaceRows += listOf(routines, channels, labels, models)
-        workSection.add(routines).add(channels).add(labels).add(models)
+        // The cloud meeting bot is a personal Workspace's own; team and guest Workspaces leave the row out.
+        meetings.id = R.id.settings_meetings
+        meetings.opens(surf.comma.android.settings.desktop.MeetingsSettingsPage.KEY)
+        workSection.add(routines).add(channels).add(labels).add(models).add(meetings)
         layout.section(workSection)
 
         val voice = link(R.drawable.ic_settings_info, R.string.ds_voice, open { surf.comma.android.settings.desktop.VoiceSettingsPage(ctx) }).opens(surf.comma.android.settings.desktop.VoiceSettingsPage.KEY)
@@ -302,7 +307,9 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
         val compute = link(R.drawable.ic_settings_devices, R.string.ds_compute, open { surf.comma.android.settings.desktop.ComputePage(ctx) })
             .opens(surf.comma.android.settings.desktop.ComputePage.KEY)
         workspaceRows += compute
-        layout.section(SettingsSection(activity, activity.getString(R.string.ds_group_advanced)).add(routerKeys).add(devices).add(compute))
+        val debug = link(R.drawable.ic_settings_build, R.string.ds_debug, open { DebugPage(ctx) }).opens(DebugPage.KEY)
+        debug.id = R.id.settings_debug
+        layout.section(SettingsSection(activity, activity.getString(R.string.ds_group_advanced)).add(routerKeys).add(devices).add(compute).add(debug))
 
         developer = DeveloperSettings.section(ctx)?.also { layout.section(it.first) }?.second
 
@@ -449,9 +456,11 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
             ReplyNotificationState.BLOCKED -> R.string.settings_reply_notifications_blocked
         }), chevron = true)
         val hasWorkspace = connected?.selection != null
-        workspaceRows.forEach { it.isVisible = hasWorkspace }
-        listOf(commaSection, workSection, archivedSection, sharedSection).forEach { it.isVisible = hasWorkspace }
         val local = ctx.local.state.value
+        workspaceRows.forEach { it.isVisible = hasWorkspace }
+        meetings.isVisible = local.personalMeetingBot &&
+            connected?.selection?.workspace?.let { surf.comma.android.settings.desktop.hasMeetingBot(it) } == true
+        listOf(commaSection, workSection, archivedSection, sharedSection).forEach { it.isVisible = hasWorkspace }
         language.value(languageLabel(local.language))
         theme.value(themeLabel(local.theme))
         textSize.value(textSizeLabel(local.textSize))
@@ -863,4 +872,55 @@ internal class NotificationsPage(private val ctx: SettingsContext) : SettingsPag
     }
 
     companion object { const val KEY = "notifications" }
+}
+
+/**
+ * Debug feature flags kept on this device, matching desktop Settings › Advanced › Debug. Off by default.
+ */
+internal class DebugPage(private val ctx: SettingsContext) : SettingsPage {
+    override val key = KEY
+    private val activity = ctx.activity
+    private val layout = SettingsPageLayout(activity, activity.getString(R.string.ds_debug)) { ctx.back() }
+    override val view: View = layout
+    private val meetingBotSwitch = SettingsSwitch(activity)
+    private val meetingBotRow = SettingsRow(activity, null, activity.getString(R.string.ds_debug_personal_meeting_bot))
+        .trailing(meetingBotSwitch)
+    private val meetingBotSection = SettingsSection(activity, activity.getString(R.string.ds_debug_personal_meeting_bot_title))
+        .add(meetingBotRow)
+        .footer(activity.getString(R.string.ds_debug_personal_meeting_bot_footer))
+
+    init {
+        meetingBotRow.id = R.id.settings_debug_personal_meeting_bot
+        meetingBotRow.onClick {
+            val nextEnabled = !meetingBotSwitch.checked
+            ctx.local.setPersonalMeetingBot(nextEnabled)
+            val workspace = (ctx.auth as? AuthState.Connected)?.selection?.workspace
+            val scope = if (workspace != null && surf.comma.android.settings.desktop.hasMeetingBot(workspace)) {
+                ctx.workspaceScope()
+            } else {
+                null
+            }
+            if (scope != null && scope.groupId.isNotEmpty()) {
+                activity.lifecycleScope.launch {
+                    try {
+                        scope.call(
+                            "personalMeetings.updateSettings",
+                            org.json.JSONObject().put("groupId", scope.groupId).put("enabled", nextEnabled),
+                            workspaceParameter = false,
+                        )
+                    } catch (_: Exception) {
+                        // Best-effort sync to server opt-in; local debug flag still updates immediately.
+                    }
+                }
+            }
+        }
+        layout.section(meetingBotSection, top = 0)
+        var first = true
+        ctx.onRender(this) {
+            meetingBotSwitch.set(ctx.local.state.value.personalMeetingBot, animate = !first)
+            first = false
+        }
+    }
+
+    companion object { const val KEY = "debug" }
 }

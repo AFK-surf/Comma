@@ -1,9 +1,12 @@
 defmodule SalixIM.TaskActivityProjection do
-  @moduledoc "The two latest running or attention Tasks from canonical PostgreSQL rows."
+  @moduledoc """
+  The latest running or attention Tasks from canonical PostgreSQL rows: two
+  for the Workspace activity, five for a voice call's startup context.
+  """
   alias SalixIM.ConversationPGStore
   alias SalixStore.Repo
 
-  def list(group_id) do
+  def list(group_id, limit \\ 2) when is_integer(limit) and limit in 1..20 do
     case Repo.query(
            """
            SELECT conversation_id,metadata,kind,status,updated_at,message_tail_seq,
@@ -12,9 +15,9 @@ defmodule SalixIM.TaskActivityProjection do
            WHERE group_id=$1 AND revision>0 AND deleted_at IS NULL AND kind='agent_task'
              AND status IN ('active','in_progress','running','working','needs_review',
                             'ready_for_review','escalated','review','waiting_for_review')
-           ORDER BY COALESCE(updated_at,to_timestamp(0)) DESC,conversation_id COLLATE "C" DESC LIMIT 2
+           ORDER BY COALESCE(updated_at,to_timestamp(0)) DESC,conversation_id COLLATE "C" DESC LIMIT $2
            """,
-           [group_id]
+           [group_id, limit]
          ) do
       {:ok, %{rows: rows}} ->
         records =

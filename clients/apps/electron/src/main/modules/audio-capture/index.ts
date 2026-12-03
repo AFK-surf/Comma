@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { mkdir, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type {
   AudioCaptureSource,
+  AudioCaptureOpenRecordingsFolderResult,
   AudioCaptureOpenSavedInput,
   AudioCaptureOpenSavedResult,
   AudioCaptureSourcesResult,
@@ -21,7 +22,7 @@ import {
   type NativeAudioCapture,
   type NativeAudioTap,
 } from "./native-audio";
-import { frameLevel, WavSink } from "./wav";
+import { frameLevel, repairIncompleteWavHeader, WavSink } from "./wav";
 import { mixMono, readWavPcm } from "./mix";
 import type { MicrophoneCapture, MicrophoneSession } from "./microphone";
 import type { AudioCaptureDriveStore, RecordingDriveTarget } from "./drive-recordings";
@@ -55,6 +56,7 @@ export type ScreenAccessStatus =
 export interface AudioCaptureProvider {
   cancel(input: void): Promise<AudioCaptureState>;
   openPermissionSettings(input: void): Promise<{ opened: boolean }>;
+  openRecordingsFolder(input: void): Promise<AudioCaptureOpenRecordingsFolderResult>;
   openSaved(input: AudioCaptureOpenSavedInput): Promise<AudioCaptureOpenSavedResult>;
   pause(input: void): Promise<AudioCaptureState>;
   resume(input: void): Promise<AudioCaptureState>;
@@ -117,6 +119,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
   readonly #clock: MainClock;
   readonly #onStateChanged: (state: AudioCaptureState) => void;
   readonly #openExternalUrl: (url: string) => Promise<void>;
+  readonly #openPath: (path: string) => Promise<string>;
   readonly #recordingsDir: string;
   readonly #drive: AudioCaptureDriveStore;
   readonly #encoder: RecordingEncoder;
@@ -149,6 +152,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
     openExternalUrl = async () => {
       throw new Error("Opening system settings is unavailable in this runtime.");
     },
+    openPath = async () => "Opening folders is unavailable in this runtime.",
     recordingsDir,
     screenAccessStatus,
     drive,
@@ -163,6 +167,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
     microphone?: MicrophoneCapture | undefined;
     onStateChanged: (state: AudioCaptureState) => void;
     openExternalUrl?: (url: string) => Promise<void>;
+    openPath?: (path: string) => Promise<string>;
     recordingsDir: string;
     /**
      * Electron `systemPreferences.getMediaAccessStatus("screen")`. Screen
@@ -184,6 +189,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
     this.#clock = clock;
     this.#onStateChanged = onStateChanged;
     this.#openExternalUrl = openExternalUrl;
+    this.#openPath = openPath;
     this.#recordingsDir = recordingsDir;
     this.#drive = drive;
     this.#encoder = encoder;
@@ -202,6 +208,31 @@ export class AudioCaptureService implements AudioCaptureProvider {
       return { opened: true };
     } catch {
       return { opened: false };
+    }
+  }
+
+  /**
+   * Repairs any crash-interrupted WAVE headers in Main's local recordings folder
+   * (excluding active capture files) and opens the folder in the OS file manager.
+   */
+  async openRecordingsFolder(): Promise<AudioCaptureOpenRecordingsFolderResult> {
+    let repairedCount = 0;
+    try {
+      await mkdir(this.#recordingsDir, { recursive: true });
+      const activePaths = new Set(
+        [this.#active?.path, this.#active?.micPath].filter(Boolean)
+      );
+      const entries = await readdir(this.#recordingsDir);
+      for (const name of entries) {
+        if (!name.toLowerCase().endsWith(".wav")) continue;
+        const fullPath = join(this.#recordingsDir, name);
+        if (activePaths.has(fullPath)) continue;
+        if (await repairIncompleteWavHeader(fullPath)) repairedCount += 1;
+      }
+      const failure = await this.#openPath(this.#recordingsDir);
+      return { opened: !failure, repairedCount };
+    } catch {
+      return { opened: false, repairedCount };
     }
   }
 
@@ -370,7 +401,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
     afterSaved = this.#onSaved
   ): Promise<AudioCaptureStopResult> {
     const admission = getCurrentNativeSessionAdmission();
-    // Stop saves frames accepted during initialization; cancel/close discard them.
+    // Stop and close preserve captured audio; cancel discards it.
     await this.#starting?.catch(() => undefined);
     const capture = this.#active;
     if (!capture) return { status: "unavailable" };
@@ -560,10 +591,41 @@ export class AudioCaptureService implements AudioCaptureProvider {
     else system.write(new Float32Array(frames * capture.channels));
   }
 
-  /** Drops any in-flight recording. Main must not leave a tap open on exit. */
+  /**
+   * Releases the audio tap on Main exit while preserving any captured audio on
+   * disk as a finalized WAVE file so an unexpected quit or update never erases
+   * an in-flight meeting recording.
+   */
   async close() {
     this.#closed = true;
-    await this.cancel();
+    this.#startCancelled = true;
+    const capture = this.#active;
+    if (!capture && !this.#starting) return;
+    this.#publish({ status: "finalizing" });
+    this.#active = undefined;
+    if (capture) this.#stopTap(capture);
+    await this.#starting?.catch(() => undefined);
+    if (capture) await this.#teardownPreservingAudio(capture);
+    this.#publish({ reason: undefined, status: "idle" });
+  }
+
+  async #teardownPreservingAudio(capture: ActiveCapture) {
+    capture.micGeneration += 1;
+    capture.micLevel = 0;
+    const micSession = capture.micSession;
+    capture.micSession = undefined;
+    await micSession?.stop().catch(() => undefined);
+    await capture.micTask?.catch(() => undefined);
+    for (const sink of [capture.sink, capture.micSink]) {
+      if (!sink) continue;
+      if (sink.byteLength > 0) {
+        await sink.finalize().catch(() => undefined);
+      } else {
+        await sink.discard().catch(() => undefined);
+      }
+    }
+    capture.sink = undefined;
+    capture.micSink = undefined;
   }
 
   async microphones(): Promise<AudioCaptureMicrophones> {

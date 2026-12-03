@@ -269,6 +269,8 @@ class LiveChatScreen(
         replyErrorTitle = activity.getString(R.string.chat_reply_error_title),
         replyErrorDetail = activity.getString(R.string.chat_reply_error_detail),
         historyGap = activity.getString(R.string.chat_history_gap),
+        replyAttachment = activity.getString(R.string.chat_reply_attachment),
+        replyLoadEarlier = activity.getString(R.string.chat_reply_load_earlier),
     )
     private val actionLabels = MessageActionLabels(
         retry = activity.getString(R.string.chat_retry),
@@ -312,6 +314,7 @@ class LiveChatScreen(
     private var retryTargets: Map<Long, String> = emptyMap()
     private var entryRows: Map<String, Long> = emptyMap()
     private var rowEntries: Map<Long, String> = emptyMap()
+    private var messageEntries: Map<String, String> = emptyMap()
     /** An entry to scroll to once it is on the list, and until when to keep waiting for it. */
     private var pendingReveal: Pair<String, Long>? = null
     /** The follow-ups shown for the settled turn, read only while the chat is on screen. */
@@ -548,6 +551,7 @@ class LiveChatScreen(
         retryTargets = mapped.retryTargets
         entryRows = mapped.entryRows
         rowEntries = mapped.rowEntries
+        messageEntries = mapped.messageEntries
         tasks.onConversation(state)
         sendFlow.showConversation(state.conversationId)
         if (prepared.isEmpty() && rows.size > FIRST_SCREEN_MIN_ROWS) {
@@ -691,7 +695,7 @@ class LiveChatScreen(
 
     private fun revealPending() {
         val (key, until) = pendingReveal ?: return
-        val row = entryRows[key]
+        val row = entryRows[key] ?: messageEntries[key]?.let(entryRows::get)
         if (row == null) {
             if (SystemClock.uptimeMillis() > until) pendingReveal = null
             return
@@ -799,6 +803,17 @@ class LiveChatScreen(
             MessageActionsPopup.show(anchor, item, blocks ?: item.contents)
         }
         timeline.onCopyCode = { MessageActionsPopup.copyCode(activity, it) }
+        timeline.onReplyPreviewClick = { entryKey, targetMessageId ->
+            val resolvedKey = entryKey ?: messageEntries[targetMessageId]
+            if (resolvedKey != null && entryRows[resolvedKey] != null) {
+                reveal(resolvedKey)
+            } else {
+                reveal(targetMessageId)
+                if (lastState?.hasOlder == true && lastState?.loadingOlder != true) {
+                    owner.lifecycleScope.launch { repository.loadOlder() }
+                }
+            }
+        }
         timeline.onLoadOlderHistory = { owner.lifecycleScope.launch { repository.loadOlder() } }
         timeline.onSendFailed = { rowId ->
             if (failedSends.has(rowId)) FailedSendSheet(activity) { failedSends.choose(rowId, it) }.show()

@@ -640,6 +640,186 @@ defmodule BridgeForTeamsWeb.DashboardAPIDepartmentsTest do
              |> json_response(201)
   end
 
+  # `BridgeForTeams.SwarmGovernance`: with the switch on, an org admin who is
+  # not an owner gets no department or search power from that role, even as
+  # the lead of a Swarm, and reads only the audit rows of the Swarms they hold
+  # a grant on. With it off they keep both.
+  describe "strict Swarm governance" do
+    setup %{conn: conn, org: org} do
+      ours = create!(org, "Ours")
+      theirs = create!(org, "Theirs")
+
+      %{"departments" => [%{"id" => dept_id}]} =
+        conn
+        |> post(~p"/dashboard/api/v1/orgs/#{org.slug}/departments", %{"name" => "Engineering"})
+        |> json_response(201)
+        |> data()
+
+      admin = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+      {:ok, _} = Memberships.put_project_member(ours.id, admin.id, "admin")
+      drain_all()
+
+      %{
+        ours: ours,
+        theirs: theirs,
+        dept_id: dept_id,
+        admin: admin,
+        admin_conn: log_in_user(build_conn(), admin)
+      }
+    end
+
+    test "only the owner manages departments and cross-Swarm search grants", %{
+      conn: owner_conn,
+      org: org,
+      ours: ours,
+      theirs: theirs,
+      dept_id: dept_id,
+      admin: admin,
+      admin_conn: admin_conn
+    } do
+      settings = ~p"/dashboard/api/v1/orgs/#{org.slug}/projects/#{ours.id}/settings"
+      departments = ~p"/dashboard/api/v1/orgs/#{org.slug}/departments"
+      dept = departments <> "/#{dept_id}"
+      projects = ~p"/dashboard/api/v1/orgs/#{org.slug}/projects"
+
+      # Off: the admin manages them.
+      assert get(admin_conn, projects)
+             |> json_response(200)
+             |> data()
+             |> get_in(["viewer", "can_manage_departments"])
+
+      put_grants!(admin_conn, org, ours, [%{"kind" => "project", "id" => theirs.id}])
+      admin_conn |> patch(dept, %{"name" => "Eng"}) |> json_response(200)
+
+      owner_conn
+      |> put(~p"/dashboard/api/v1/orgs/#{org.slug}/settings/swarm-governance", %{
+        "strict_swarm_governance" => true
+      })
+      |> json_response(200)
+
+      grants_before = Departments.list_search_grants(org.id)
+
+      # On: every write of the admin is refused with 403 and audited as denied.
+      for {conn_fun, action} <- [
+            {&put(&1, settings <> "/search-grants", %{"targets" => []}),
+             "project.search_grants_updated"},
+            {&put(&1, settings <> "/department", %{"department_id" => dept_id}),
+             "project.department_changed"},
+            {&post(&1, departments, %{"name" => "Shadow"}), "department.created"},
+            {&patch(&1, dept, %{"name" => "Taken", "targets" => [%{"kind" => "self"}]}),
+             "department.updated"},
+            {&delete(&1, dept), "department.deleted"}
+          ] do
+        assert %{"error" => %{"code" => "forbidden"}} =
+                 admin_conn |> conn_fun.() |> json_response(403)
+
+        assert [_] =
+                 Observability.list_audit_logs(org.id,
+                   actor_user_id: admin.id,
+                   action: action,
+                   result: "denied"
+                 )
+      end
+
+      assert Departments.list_search_grants(org.id) == grants_before
+      assert {:ok, %{name: "Eng"}} = Departments.get_department(org.id, dept_id)
+      assert Repo.reload!(ours).department_id == nil
+
+      # The admin's pages show the member view.
+      list = admin_conn |> get(projects) |> json_response(200) |> data()
+      assert list["viewer"]["can_manage_departments"] == false
+      assert list["catalog_swarms"] == []
+
+      page = admin_conn |> get(settings) |> json_response(200) |> data()
+      assert page["cross_search"]["can_manage"] == false
+      assert page["cross_search"]["catalog_swarms"] == []
+
+      # The owner still manages them.
+      assert get(owner_conn, projects)
+             |> json_response(200)
+             |> data()
+             |> get_in(["viewer", "can_manage_departments"])
+
+      put_grants!(owner_conn, org, ours, [])
+
+      owner_conn
+      |> put(settings <> "/department", %{"department_id" => dept_id})
+      |> json_response(200)
+
+      owner_conn |> delete(dept) |> json_response(200)
+    end
+
+    test "an org admin reads only the audit rows of Swarms they hold a grant on", %{
+      conn: owner_conn,
+      org: org,
+      ours: ours,
+      theirs: theirs,
+      admin_conn: admin_conn
+    } do
+      for {project, label} <- [{ours, "ours-row"}, {theirs, "theirs-row"}] do
+        {:ok, _} =
+          Observability.record_audit(%{
+            org_id: org.id,
+            action: "project.renamed",
+            resource_type: "project",
+            resource_id: project.id,
+            resource_label: label,
+            result: "ok"
+          })
+
+        {:ok, _} =
+          Observability.record_audit(%{
+            org_id: org.id,
+            action: "integration.feishu.created",
+            resource_type: "integration",
+            resource_label: label <> "-meta",
+            result: "ok",
+            metadata: %{"project_id" => project.id}
+          })
+      end
+
+      labels = fn conn ->
+        %{"data" => %{"entries" => entries}} =
+          conn |> get(~p"/dashboard/api/v1/orgs/#{org.slug}/audit") |> json_response(200)
+
+        entries |> Enum.map(& &1["resource"]) |> MapSet.new()
+      end
+
+      csv = fn conn ->
+        conn |> get(~p"/orgs/#{org.slug}/operations/audit.csv") |> response(200)
+      end
+
+      all = MapSet.new(~w(ours-row ours-row-meta theirs-row theirs-row-meta))
+
+      # Off: the admin reads every row.
+      assert MapSet.subset?(all, labels.(admin_conn))
+
+      owner_conn
+      |> put(~p"/dashboard/api/v1/orgs/#{org.slug}/settings/swarm-governance", %{
+        "strict_swarm_governance" => true
+      })
+      |> json_response(200)
+
+      admin_rows = labels.(admin_conn)
+      assert MapSet.subset?(MapSet.new(~w(ours-row ours-row-meta)), admin_rows)
+
+      refute "theirs-row" in admin_rows
+      refute "theirs-row-meta" in admin_rows
+
+      # Organization-level rows stay visible.
+      assert Enum.any?(admin_rows, &(&1 == org.name))
+
+      admin_csv = csv.(admin_conn)
+      assert admin_csv =~ "ours-row"
+      refute admin_csv =~ "theirs-row"
+
+      # The owner reads every row.
+      assert MapSet.subset?(all, labels.(owner_conn))
+      assert csv.(owner_conn) =~ "theirs-row"
+    end
+  end
+
   defp create!(org, name, department_id \\ nil) do
     attrs =
       %{"name" => name, "slug" => name |> String.downcase() |> String.replace(" ", "-")}

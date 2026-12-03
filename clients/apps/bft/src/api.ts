@@ -1,14 +1,23 @@
+import {
+  connectionCoverageSchema,
+  coverageChatsSchema,
+  coverageRefreshSchema,
+  coverageSummarySchema,
+  type CoverageChats,
+  type CoverageQuery,
+  type CoverageRefresh,
+} from "./groupCoverageApi";
 import { z } from "zod";
 import { messages } from "./messages";
 import {
-  autoTopupSchema,
+  autoTopupSaveSchema,
   billingAuditSchema,
   billingControlsSchema,
   billingOverviewSchema,
   type BillingAudit,
   type BillingAuditFilters,
   type BillingAuditQuery,
-  type BillingAutoTopup,
+  type BillingAutoTopupSaved,
   type BillingAutoTopupUpdate,
   type BillingControls,
   type BillingControlsUpdate,
@@ -48,6 +57,7 @@ export const orgContextSchema = z.object({
   }),
   capabilities: z.object({
     operations: z.boolean(),
+    group_coverage: z.boolean().optional(),
     triage: z.boolean(),
     data_policy: z.boolean(),
     meetings: z.boolean(),
@@ -66,6 +76,7 @@ export const projectStatuses = [
 ] as const;
 
 export const overviewSchema = z.object({
+  group_coverage: coverageSummarySchema.nullish().catch(null),
   project_count: z.number().int(),
   used_project_count: z.number().int(),
   conversation_count: z.number().int(),
@@ -105,6 +116,7 @@ export const overviewSchema = z.object({
 });
 
 export const projectOverviewSchema = z.object({
+  group_coverage: coverageSummarySchema.nullish().catch(null),
   project: z.object({
     id: z.string(),
     name: z.string(),
@@ -1167,6 +1179,10 @@ export const larkRegistrationPollSchema = z.object({
 });
 export type BftLarkRegistrationPoll = z.infer<typeof larkRegistrationPollSchema>;
 
+const personalCommaSourceSchema = z
+  .object({ member_name: z.string().nullable() })
+  .nullish();
+
 /** One page of 100 tasks, most recently updated first; `next_cursor` continues it. */
 export const swarmTasksSchema = z.object({
   project: swarmPageProjectSchema,
@@ -1179,6 +1195,7 @@ export const swarmTasksSchema = z.object({
       kind: nullableText,
       scheduled: z.boolean().catch(false),
       updated_at: nullableText,
+      personal_comma_source: personalCommaSourceSchema,
       href: z.string(),
     })
   ),
@@ -1222,6 +1239,7 @@ export const taskTargetsSchema = z.object({
  * each write and poll; messages carry server-sanitized HTML for their text.
  */
 export const taskHeaderSchema = z.object({
+  personal_comma_source: personalCommaSourceSchema,
   id: z.string(),
   title: nullableText,
   status: z.string().catch("active"),
@@ -1749,6 +1767,7 @@ export const connectPeopleSchema = z.object({
 });
 
 export const swarmConnectionsSchema = z.object({
+  group_coverage: connectionCoverageSchema.nullish().catch(null),
   project: swarmPageProjectSchema,
   /** Owner or admin of the organization: may open its settings. */
   org_admin: z.boolean().catch(false),
@@ -3045,6 +3064,28 @@ export type BftDailyBriefSaved = z.infer<typeof dailyBriefSavedSchema>;
 export type BftDailyBriefSync = z.infer<typeof dailyBriefSyncSchema>;
 export type BftDailyBriefChannels = z.infer<typeof dailyBriefChannelsSchema>;
 export type BftDailyBriefRun = BftDailyBrief["runs"][number];
+const personalLinkRequestSchema = z.object({
+  comma_email: z.string(),
+  comma_origin: z.string().nullable().optional(),
+  orgs: z.array(
+    z.object({
+      org_slug: z.string(),
+      org_name: z.string(),
+      linked: z.boolean(),
+      linked_to_this_account: z.boolean(),
+    })
+  ),
+});
+const personalLinkApprovalSchema = z.object({ grant: z.string() });
+export type BftPersonalLinkRequest = z.infer<typeof personalLinkRequestSchema>;
+
+const taskHandoffPolicySchema = z.object({
+  allow_cft_to_personal: z.boolean(),
+  allow_personal_to_cft: z.boolean(),
+});
+
+export type BftTaskHandoffPolicy = z.infer<typeof taskHandoffPolicySchema>;
+
 export type BftDataPolicy = z.infer<typeof dataPolicySchema>;
 export type BftDataPolicyConnect = BftDataPolicy["connects"][number];
 export type BftDataPolicyPerson = z.infer<typeof dataPolicyPersonSchema>;
@@ -3135,7 +3176,14 @@ const errorEnvelopeSchema = z.object({
   error: z.object({
     code: z.string(),
     message: z.string(),
-    details: z.object({ fields: z.unknown() }).partial().optional().catch(undefined),
+    details: z
+      .object({
+        fields: z.unknown(),
+        retry_after_seconds: z.number().int().nonnegative(),
+      })
+      .partial()
+      .optional()
+      .catch(undefined),
   }),
 });
 
@@ -3170,18 +3218,21 @@ export class BftApiError extends Error {
   readonly status: number;
   readonly code: string | undefined;
   readonly fields: BftFieldErrors;
+  readonly retryAfterSeconds: number | undefined;
 
   constructor(
     status: number,
     message: string,
     code?: string,
-    fields: BftFieldErrors = {}
+    fields: BftFieldErrors = {},
+    retryAfterSeconds?: number
   ) {
     super(message);
     this.name = "BftApiError";
     this.status = status;
     this.code = code;
     this.fields = fields;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -3241,6 +3292,12 @@ export interface BftApi {
   session(signal?: AbortSignal): Promise<BftSession>;
   orgContext(org: string, signal?: AbortSignal): Promise<BftOrgContext>;
   overview(org: string, signal?: AbortSignal): Promise<BftOverview>;
+  coverageChats(
+    org: string,
+    query: CoverageQuery,
+    signal?: AbortSignal
+  ): Promise<CoverageChats>;
+  refreshCoverage(org: string): Promise<CoverageRefresh>;
   onboarding(org: string, signal?: AbortSignal): Promise<BftOnboarding>;
   /** Skips the checklist for good, or acknowledges it when every step is done. */
   dismissOnboarding(org: string): Promise<BftOnboarding>;
@@ -4032,6 +4089,13 @@ export interface BftApi {
     agent: string,
     signal?: AbortSignal
   ): Promise<BftTriageKnowledge>;
+  describePersonalLink(request: string): Promise<BftPersonalLinkRequest>;
+  approvePersonalLink(org: string, request: string): Promise<{ grant: string }>;
+  taskHandoffPolicy(org: string, signal?: AbortSignal): Promise<BftTaskHandoffPolicy>;
+  setTaskHandoffPolicy(
+    org: string,
+    change: Partial<BftTaskHandoffPolicy>
+  ): Promise<BftTaskHandoffPolicy>;
   dataPolicy(
     org: string,
     project: string,
@@ -4102,7 +4166,7 @@ export interface BftApi {
   updateBillingAutoTopup(
     org: string,
     settings: BillingAutoTopupUpdate
-  ): Promise<BillingAutoTopup>;
+  ): Promise<BillingAutoTopupSaved>;
   billingControls(org: string, signal?: AbortSignal): Promise<BillingControls>;
   updateBillingControls(
     org: string,
@@ -4369,7 +4433,8 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
           response.status,
           message,
           code,
-          fieldErrors(details?.fields, message)
+          fieldErrors(details?.fields, message),
+          details?.retry_after_seconds
         );
       }
       if (direct) {
@@ -4485,6 +4550,20 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       getJson(`${orgPath(org)}/context`, orgContextSchema, signal),
     overview: (org, signal) =>
       getJson(`${orgPath(org)}/overview`, overviewSchema, signal),
+    coverageChats: (org, query, signal) =>
+      getJson(
+        `${orgPath(org)}/group-coverage/chats?${searchOf(query)}`,
+        coverageChatsSchema,
+        signal
+      ),
+    refreshCoverage: (org) =>
+      send(
+        "POST",
+        `${orgPath(org)}/group-coverage/refresh`,
+        coverageRefreshSchema,
+        undefined,
+        false
+      ),
     onboarding: (org, signal) =>
       getJson(`${orgPath(org)}/onboarding`, onboardingSchema, signal),
     dismissOnboarding: (org) =>
@@ -5286,6 +5365,26 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       ),
     triageKnowledge: (org, agent, signal) =>
       getJson(triagePath(org, "/knowledge", { agent }), triageKnowledgeSchema, signal),
+    describePersonalLink: (sealedRequest) =>
+      send("POST", "/personal-links/describe", personalLinkRequestSchema, {
+        request: sealedRequest,
+      }),
+    approvePersonalLink: (org, sealedRequest) =>
+      send(
+        "POST",
+        `${orgPath(org)}/personal-link/approve`,
+        personalLinkApprovalSchema,
+        { request: sealedRequest }
+      ),
+    taskHandoffPolicy: (org, signal) =>
+      getJson(`${orgPath(org)}/settings/task-handoff`, taskHandoffPolicySchema, signal),
+    setTaskHandoffPolicy: (org, change) =>
+      send(
+        "PUT",
+        `${orgPath(org)}/settings/task-handoff`,
+        taskHandoffPolicySchema,
+        change
+      ),
     dataPolicy: (org, project, signal) =>
       getJson(dataPolicyPath(org, project), dataPolicySchema, signal),
     dataPolicyPeople: (org, project, connect, query) =>
@@ -5402,7 +5501,7 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         false
       ),
     updateBillingAutoTopup: (org, settings) =>
-      send("PATCH", billingPath(org, "/auto-topup"), autoTopupSchema, settings),
+      send("PATCH", billingPath(org, "/auto-topup"), autoTopupSaveSchema, settings),
     billingControls: (org, signal) =>
       request(
         billingPath(org, "/controls"),

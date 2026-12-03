@@ -40,7 +40,7 @@ import { type Connect, type HubConfig, runtimeNamed } from "./config.ts";
 import { INTERNAL_CONNECT, type InternalChat, nextTsAt } from "./internal.ts";
 import { TASK_CONNECT, TASK_SURFACE } from "../tasks/names.ts";
 import type { Coding } from "../tasks/coding.ts";
-import { browserInstructions, codingInstructions, salixToolsInstructions } from "../agents/instructions.ts";
+import { browserInstructions, codingInstructions, salixToolsInstructions, sandboxPersistInstructions } from "../agents/instructions.ts";
 import { ChainTail, LiveHub, type TranscriptUsage, type UsageCounts } from "./live.ts";
 import type { Jobs } from "./neighbours.ts";
 import { agentHomePaths } from "./agent-home.ts";
@@ -371,9 +371,9 @@ export class Hub {
     for (const row of this.store.listSessions()) {
       if (taken.has(row.key)) continue;
       const runtime = runtimeNamed(row.runtime);
-      // Claude's runner is the session's own (an idle one is taken up too); codex sessions share their profile's host,
+      // Non-codex runners are per-session (an idle one is taken up too); codex sessions share their profile's host,
       // which its driver finds, for a turn that was running.
-      if (!runtime || (runtime === "claude" ? !(await kept(runnerId("claude", row.key))) : !row.running)) continue;
+      if (!runtime || (runtime !== "codex" ? !(await kept(runnerId(runtime, row.key))) : !row.running)) continue;
       const turn = row.running ? this.store.listTurns(row.key).at(-1) : undefined;
       const snap: Snapshot = {
         key: row.key,
@@ -593,13 +593,13 @@ export class Hub {
 
   // ── warm processes ─────────────────────────────────────────────────────────────────────────────────────────────
 
-  /// Ends idle claude processes beyond the warm limit, oldest first, once they have idled past warmMs. Codex threads
-  /// share a process and stay. Runs when a process goes idle (the count grew) and at each idle process's deadline.
+  /// Ends idle per-session runtime processes beyond the warm limit, oldest first, once they have idled past
+  /// warmMs. Codex threads share a process and stay. Runs when a process goes idle (the count grew) and at each idle process's deadline.
   private evictIdle() {
     const config = this.config();
     const now = this.now();
     const idle = [...this.actors.values()]
-      .filter((a) => a.runtime === "claude")
+      .filter((a) => a.runtime !== "codex")
       .flatMap((a) => {
         const ms = a.idleMs(now);
         return ms === null ? [] : [[a, ms] as const];
@@ -897,6 +897,7 @@ export class Hub {
               })
             : null,
           this.tasks?.salixHost?.(key) ? salixToolsInstructions : null,
+          process.env.COMMA_PERSIST_DIR === "/persist" ? sandboxPersistInstructions : null,
           this.drivers.get(this.store.getSession(key)?.runtime ?? "")?.browser?.() ? browserInstructions : null,
         ].filter((p): p is string => p !== null);
         return parts.length === 0 ? null : parts.join("\n\n");

@@ -448,7 +448,11 @@ defmodule SalixAgent.Tools.Memory do
   can let only named people change it (`memory_writers` on the Group record,
   set on the CFT Data policy page). The person is whoever this activation acts
   for: the sender, or the person a schedule or Loop was made by. With nobody
-  to name, the write is refused.
+  to name, the write is refused. The Group's leads (`lead_principals`, written
+  only by the CFT sync) may always write, as the inbound whitelist admits
+  them, whether or not the organization's strict Swarm governance is on: a
+  Swarm made locked under governance (`writers: []`) keeps a writer after the
+  switch is turned off.
   """
   @spec authorize_writer!(map()) :: :ok
   def authorize_writer!(ctx) do
@@ -476,7 +480,7 @@ defmodule SalixAgent.Tools.Memory do
         end
 
       case SalixAgent.GroupContext.get(group_id, tenant_id) do
-        {:ok, group} -> group["memory_writers"]
+        {:ok, group} -> with_leads(group["memory_writers"], group)
         {:error, :not_found} -> nil
         {:error, _reason} -> raise "who may change memory could not be read just now; try again"
       end
@@ -484,6 +488,12 @@ defmodule SalixAgent.Tools.Memory do
       _no_group -> nil
     end
   end
+
+  defp with_leads(%{"restricted" => true, "writers" => writers} = settings, group)
+       when is_list(writers),
+       do: %{settings | "writers" => writers ++ List.wrap(group["lead_principals"])}
+
+  defp with_leads(settings, _group), do: settings
 
   defp requester_key(ctx),
     do: ctx |> Map.get(:trusted_origin) |> SalixAgent.Principal.from_origin() |> person_key()

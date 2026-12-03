@@ -23,6 +23,8 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
   alias SalixStore.SlackRouterThreadParticipations
 
   @agent_body_subtypes ["", "bot_message", "thread_broadcast", "file_share"]
+  @human_body_subtypes ["", "thread_broadcast"]
+  @human_file_subtypes ["", "file_share", "thread_broadcast"]
 
   @doc "True only for an authoritative human app mention or App Home DM command callback."
   def human_command?(connect, envelope) when is_map(connect) and is_map(envelope) do
@@ -342,12 +344,20 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
       "connect_generation" => trim(connect["connect_generation"]),
       "workspace_id" => trim(connect["workspace_id"]),
       "channel_id" => first_nonblank([event["channel"], event["channel_id"]]),
-      "root_thread_ts" => first_nonblank([event["thread_ts"], message_ts])
+      "root_thread_ts" => first_nonblank([event_thread_ts(event), message_ts])
     }
   end
 
-  defp human_app_mention?(connect, event),
-    do: trim(event["type"]) == "app_mention" and mentions_bot?(connect, event)
+  # Slack delivers a broadcasted thread reply ("Also send to #channel") as a
+  # `message` event with `subtype: "thread_broadcast"` and may omit a separate
+  # `app_mention` callback (or carry the same subtype on it). Admit a human
+  # `thread_broadcast` mentioning this bot as an explicit command in its parent
+  # thread.
+  defp human_app_mention?(connect, event) do
+    (trim(event["type"]) == "app_mention" or
+       (trim(event["type"]) == "message" and trim(event["subtype"]) == "thread_broadcast")) and
+      mentions_bot?(connect, event)
+  end
 
   defp human_direct_message?(event),
     do: trim(event["type"]) == "message" and trim(event["channel_type"]) == "im"
@@ -355,13 +365,13 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
   defp admissible_human_command?(event) do
     admissible_message?(event) or
       (actor_id(event) != "" and trim(event["text"]) != "" and
-         trim(event["subtype"]) in ["", "file_share"] and
+         trim(event["subtype"]) in @human_file_subtypes and
          Enum.any?(List.wrap(event["files"]), &is_map/1))
   end
 
   defp admissible_message?(event) do
-    trim(event["subtype"]) == "" and actor_id(event) != "" and trim(event["text"]) != "" and
-      List.wrap(event["files"]) == []
+    trim(event["subtype"]) in @human_body_subtypes and actor_id(event) != "" and
+      trim(event["text"]) != "" and List.wrap(event["files"]) == []
   end
 
   # An app that posts with its own name or icon, or through an incoming
@@ -382,8 +392,22 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
   end
 
   defp thread_reply?(event) do
-    thread_ts = trim(event["thread_ts"])
+    thread_ts = event_thread_ts(event)
     thread_ts != "" and thread_ts != trim(event["ts"])
+  end
+
+  defp event_thread_ts(event) do
+    case trim(event["thread_ts"]) do
+      "" ->
+        if trim(event["subtype"]) == "thread_broadcast" and is_map(event["root"]) do
+          first_nonblank([event["root"]["thread_ts"], event["root"]["ts"]])
+        else
+          ""
+        end
+
+      thread_ts ->
+        thread_ts
+    end
   end
 
   defp mentions_bot?(connect, event), do: Addressee.mentions_self?(connect, event)

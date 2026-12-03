@@ -5,6 +5,7 @@ import java.io.IOException
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
@@ -65,6 +66,7 @@ class VoiceSession internal constructor(
     private val calls: Call.Factory = calls ?: client
     private val sockets: WebSocket.Factory = sockets ?: client
     private val startMessage = VoiceProtocol.start(versionName, displayName)
+    private val versionName = versionName
     private val mutableState = MutableStateFlow(CallState())
     val state = mutableState.asStateFlow()
     private val mutableTranscripts = MutableSharedFlow<VoiceMessage.Transcript>(extraBufferCapacity = 32)
@@ -91,6 +93,24 @@ class VoiceSession internal constructor(
     private var sentFrames = 0L
     private var stalledFrames = 0L
     private var droppedMicFrames = 0L
+    private var resumes = 0L
+    /** Where the socket connects; a resume reuses it without a readiness check (the call makes the Group busy). */
+    private var endpoint: VoiceEndpoint? = null
+    /** A secret from `session.started`; never logged. */
+    private var resumeToken: String? = null
+    /** The open socket is a resume: its first frame is `session.resume`. */
+    private var resuming = false
+    private var resumeDeadline: Long? = null
+    private var resumeAttempt = 0
+    private var resumer: Job? = null
+    private var resumeWindow: Job? = null
+    private var metricsJob: Job? = null
+    /** Downlink interarrival jitter (RFC 3550 style), in nanoseconds. */
+    private var jitter = 0.0
+    private var lastArrival: Long? = null
+    private var lastArrivalFrames = 0
+    /** Whether [jitter] holds a measurement, for `client.metrics`. */
+    private var jitterMeasured = false
 
     fun playbackReceipts(): VoicePlaybackReceipts = synchronized(lock) {
         VoicePlaybackReceipts(receivedMarks, acknowledgedMarks, marks.size, socket?.queueSize() ?: 0)
@@ -99,6 +119,9 @@ class VoiceSession internal constructor(
     fun uplink(): VoiceUplinkStats = synchronized(lock) {
         VoiceUplinkStats(sentFrames, stalledFrames, droppedMicFrames)
     }
+
+    /** Times the connection dropped during this call and was reattached. */
+    fun resumes(): Long = synchronized(lock) { resumes }
 
     init {
         ownerJob.invokeOnCompletion {
@@ -125,13 +148,19 @@ class VoiceSession internal constructor(
         sentFrames = 0
         stalledFrames = 0
         droppedMicFrames = 0
+        resumes = 0
+        endpoint = null
+        resumeToken = null
+        jitter = 0.0
+        jitterMeasured = false
+        lastArrival = null
         muted = false
         prepare(next.generation, invalidate = false)
     }
 
     /** One 20 ms frame. Returns false for invalid size, a full 100 ms queue, mute or an inactive call. */
     fun offerAudio(pcm: ByteArray): Boolean = synchronized(lock) {
-        if (pcm.size != VoiceProtocol.FRAME_BYTES || muted || !opened ||
+        if (pcm.size != VoiceProtocol.FRAME_BYTES || muted || !opened || resuming ||
             state.value.phase !in setOf(CallPhase.Calling, CallPhase.Connected)) return false
         if (uplink.size >= 5) { droppedMicFrames++; return false }
         uplink.addLast(pcm.toByteString())
@@ -154,6 +183,7 @@ class VoiceSession internal constructor(
         if (!opened || ws == null) {
             finish(generation, CallResult.Ended)
         } else {
+            if (state.value.started != null) sendMetrics(ws)
             if (!ws.send(VoiceProtocol.end())) {
                 finish(generation, CallResult.Ended)
                 return@synchronized
@@ -188,10 +218,8 @@ class VoiceSession internal constructor(
                 synchronized(lock) {
                     if (!current(generation) || state.value.phase != CallPhase.Preparing) return@synchronized
                     transition(CallSignal.Ready(generation))
-                    val request = Request.Builder().url(endpoint.sessionsUrl)
-                        .header("Authorization", "Bearer ${endpoint.bearer}")
-                        .header("Sec-WebSocket-Protocol", VoiceProtocol.SUBPROTOCOL).build()
-                    socket = sockets.newWebSocket(request, listener(generation))
+                    this@VoiceSession.endpoint = endpoint
+                    connect(generation, endpoint)
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -200,6 +228,13 @@ class VoiceSession internal constructor(
                 }
             }
         }
+    }
+
+    private fun connect(generation: Long, endpoint: VoiceEndpoint) {
+        val request = Request.Builder().url(endpoint.sessionsUrl)
+            .header("Authorization", "Bearer ${endpoint.bearer}")
+            .header("Sec-WebSocket-Protocol", VoiceProtocol.SUBPROTOCOL).build()
+        socket = sockets.newWebSocket(request, listener(generation))
     }
 
     private suspend fun readiness(endpoint: VoiceEndpoint) = suspendCancellableCoroutine { continuation ->
@@ -236,12 +271,24 @@ class VoiceSession internal constructor(
                 return@synchronized
             }
             // First frame, sent directly from onOpen; no audio or asynchronous work can precede it.
-            if (!webSocket.send(startMessage)) {
+            val token = resumeToken
+            val first = if (resuming && token != null) VoiceProtocol.resume(token, versionName) else startMessage
+            if (!webSocket.send(first)) {
                 diagnose(VoiceDiagnostic.Kind.SendFailed)
-                failed(generation, CallResult.Interrupted)
+                if (resuming) lost(generation) else failed(generation, CallResult.Interrupted)
                 return@synchronized
             }
             opened = true
+            metricsJob?.cancel()
+            metricsJob = work.launch {
+                while (true) {
+                    delay(METRICS_MILLIS)
+                    synchronized(lock) {
+                        if (!current(generation, webSocket) || state.value.phase == CallPhase.Ending) return@launch
+                        if (state.value.phase == CallPhase.Connected && !resuming) sendMetrics(webSocket)
+                    }
+                }
+            }
             pacer = work.launch {
                 // Absolute deadlines: a relative delay per frame runs slower than the microphone,
                 // which then overflows the queue and drops caller audio. After a long delay the
@@ -257,11 +304,13 @@ class VoiceSession internal constructor(
                         val audio = if (muted || uplink.isEmpty()) silence else uplink.removeFirst()
                         // During a network stall, skip frames instead of queueing them: the server
                         // tolerates stalls but caps the catch-up burst. OkHttp's ping detects a dead link.
-                        if (webSocket.queueSize() > MAX_UPLINK_BYTES) stalledFrames++
+                        // A resume sends no audio until the server has reattached the call.
+                        if (resuming) Unit
+                        else if (webSocket.queueSize() > MAX_UPLINK_BYTES) stalledFrames++
                         else if (webSocket.send(audio)) sentFrames++
                         else {
                             diagnose(VoiceDiagnostic.Kind.SendFailed)
-                            failed(generation, CallResult.Interrupted)
+                            if (canResume(null, "")) lost(generation) else failed(generation, CallResult.Interrupted)
                             return@launch
                         }
                     }
@@ -279,6 +328,7 @@ class VoiceSession internal constructor(
             if (bytes.size == 0) return@synchronized
             try {
                 if (!state.value.receivedAudio) diagnose(VoiceDiagnostic.Kind.FirstAudio)
+                measureArrival(bytes.size / 2)
                 sink.audio(bytes.toByteArray())
                 transition(CallSignal.Audio(generation))
             } catch (_: Exception) {
@@ -296,6 +346,21 @@ class VoiceSession internal constructor(
                         if (message.audioFormat != VoiceProtocol.AUDIO_FORMAT) {
                             diagnose(VoiceDiagnostic.Kind.AudioFormatRejected)
                             failed(generation, CallResult.Interrupted)
+                            return@synchronized
+                        }
+                        message.resumeToken?.let { resumeToken = it }
+                        if (resuming) {
+                            if (!message.resumed) {
+                                diagnose(VoiceDiagnostic.Kind.ResumeRejected)
+                                failed(generation, CallResult.Interrupted)
+                                return@synchronized
+                            }
+                            resuming = false
+                            resumeDeadline = null
+                            resumeWindow?.cancel(); resumeWindow = null
+                            resumes++
+                            diagnose(VoiceDiagnostic.Kind.Resumed)
+                            // The call never left Connected: a reconnect is the session's own business.
                             return@synchronized
                         }
                         transition(CallSignal.Started(generation, message))
@@ -320,6 +385,7 @@ class VoiceSession internal constructor(
                     VoiceMessage.Clear -> {
                         diagnose(VoiceDiagnostic.Kind.OutputClear)
                         sink.clear()
+                        lastArrival = null
                         acknowledge(webSocket)
                     }
                     is VoiceMessage.Transcript -> mutableTranscripts.tryEmit(message)
@@ -330,7 +396,10 @@ class VoiceSession internal constructor(
                     }
                     is VoiceMessage.Error -> {
                         diagnose(VoiceDiagnostic.Kind.ServerError, message.code)
-                        failed(generation, VoiceProtocol.errorResult(message.code, message.message))
+                        // A stalled connection's close follows at once; its reason decides whether to resume.
+                        if (!(VoiceProtocol.mayPrecedeResumableClose(message.code) && canResume(null, ""))) {
+                            failed(generation, VoiceProtocol.errorResult(message.code, message.message))
+                        }
                     }
                     null -> Unit
                 }
@@ -346,11 +415,15 @@ class VoiceSession internal constructor(
                 diagnose(VoiceDiagnostic.Kind.SocketClose, code, reason = VoiceProtocol.diagnosticReason(reason))
             }
             webSocket.close(code, null)
-            if (current(generation, webSocket)) failed(generation, VoiceProtocol.closeResult(code, reason))
+            if (current(generation, webSocket)) {
+                if (canResume(code, reason)) lost(generation) else failed(generation, VoiceProtocol.closeResult(code, reason))
+            }
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = synchronized(lock) {
-            if (current(generation, webSocket)) failed(generation, VoiceProtocol.closeResult(code, reason))
+            if (current(generation, webSocket)) {
+                if (canResume(code, reason)) lost(generation) else failed(generation, VoiceProtocol.closeResult(code, reason))
+            }
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -364,7 +437,7 @@ class VoiceSession internal constructor(
                     else -> VoiceDiagnostic.TransportFailure.Other
                 }
                 diagnose(VoiceDiagnostic.Kind.TransportFailure, response?.code, failure)
-                failed(generation, result)
+                if (response == null && canResume(null, "")) lost(generation) else failed(generation, result)
             } }
         }
     }
@@ -374,7 +447,7 @@ class VoiceSession internal constructor(
             val mark = marks.removeFirst()
             if (!ws.send(VoiceProtocol.played(mark.name))) {
                 diagnose(VoiceDiagnostic.Kind.SendFailed)
-                failed(state.value.generation, CallResult.Interrupted)
+                if (canResume(null, "")) lost(state.value.generation) else failed(state.value.generation, CallResult.Interrupted)
                 return
             }
             acknowledgedMarks++
@@ -382,9 +455,91 @@ class VoiceSession internal constructor(
         }
     }
 
+    /**
+     * The jitter of the downlink's arrival against the audio it carries: a steady stream arrives as fast as it plays.
+     * Only within one stretch of speech: a gap longer than the audio plus [TALK_SPURT_GAP_NANOS] is a pause, not jitter.
+     */
+    private fun measureArrival(frames: Int) {
+        val now = nanoTime()
+        lastArrival?.let { last ->
+            val expected = lastArrivalFrames * 1_000_000_000.0 / 24_000
+            val elapsed = (now - last).toDouble()
+            if (elapsed <= expected + TALK_SPURT_GAP_NANOS) {
+                jitter += (kotlin.math.abs(elapsed - expected) - jitter) / 16
+                jitterMeasured = true
+            }
+        }
+        lastArrival = now
+        lastArrivalFrames = frames
+    }
+
+    private fun sendMetrics(ws: WebSocket) {
+        val playback = sink.metrics()
+        ws.send(VoiceProtocol.metrics(playback?.underruns ?: 0, playback?.bufferMillis ?: 0,
+            if (jitterMeasured) (jitter / 1_000_000).roundToInt() else null))
+    }
+
+    /**
+     * A connected call whose transport failed without the server ending it may reattach, within the window. The call
+     * stays Connected while it does: [resumeDeadline] is set from the drop until the server reattaches it.
+     */
+    private fun canResume(code: Int?, reason: String): Boolean {
+        if (state.value.phase != CallPhase.Connected) return false
+        if (resumeToken == null || endpoint == null || VoiceProtocol.fatalClose(code) || VoiceProtocol.isEndReason(reason)) return false
+        val deadline = resumeDeadline
+        return deadline == null || nanoTime() < deadline
+    }
+
+    /** Drops the dead socket and the audio queued for it, then tries `session.resume` with backoff until the window closes. */
+    private fun lost(generation: Long) {
+        diagnose(VoiceDiagnostic.Kind.ConnectionLost)
+        val old = socket
+        socket = null
+        old?.cancel()
+        opened = false
+        pacer?.cancel(); pacer = null
+        metricsJob?.cancel(); metricsJob = null
+        uplink.clear()
+        marks.clear()
+        lastArrival = null
+        // The server clears its own pacing on resume; stale agent audio would play out of turn.
+        try { sink.clear() } catch (_: Exception) { /* The next resume or the window's end decides. */ }
+        if (state.value.phase == CallPhase.Connected && resumeDeadline == null) {
+            resumeAttempt = 0
+            resumeDeadline = nanoTime() + RESUME_WINDOW_MILLIS * 1_000_000
+            resumeWindow?.cancel()
+            resumeWindow = work.launch {
+                delay(RESUME_WINDOW_MILLIS)
+                synchronized(lock) {
+                    if (current(generation) && state.value.phase == CallPhase.Connected && resumeDeadline != null) {
+                        diagnose(VoiceDiagnostic.Kind.ResumeExpired)
+                        failed(generation, CallResult.Interrupted)
+                    }
+                }
+            }
+        }
+        val deadline = resumeDeadline ?: return
+        if (state.value.phase != CallPhase.Connected) return
+        val wait = RESUME_BACKOFF_MILLIS[minOf(resumeAttempt, RESUME_BACKOFF_MILLIS.size - 1)]
+        // No attempt fits before the window closes; the window's own end fails the call.
+        if (nanoTime() + wait * 1_000_000 >= deadline) return
+        resumeAttempt++
+        resumer?.cancel()
+        resumer = work.launch {
+            delay(wait)
+            synchronized(lock) {
+                val target = endpoint
+                if (!current(generation) || state.value.phase != CallPhase.Connected || socket != null || target == null) return@launch
+                resuming = true
+                connect(generation, target)
+            }
+        }
+    }
+
     private fun failed(generation: Long, result: CallResult) {
         if (result == CallResult.CredentialsExpired) {
-            val canRetry = !retried && state.value.phase != CallPhase.Ending
+            // Only while connecting: a key revoked during a call ends it rather than redialing with a new one.
+            val canRetry = !retried && state.value.phase != CallPhase.Ending && state.value.started == null
             cleanup()
             if (canRetry) {
                 retried = true
@@ -421,6 +576,11 @@ class VoiceSession internal constructor(
         preparing?.cancel(); preparing = null
         pacer?.cancel(); pacer = null
         ending?.cancel(); ending = null
+        resumer?.cancel(); resumer = null
+        resumeWindow?.cancel(); resumeWindow = null
+        metricsJob?.cancel(); metricsJob = null
+        resuming = false
+        resumeDeadline = null
         uplink.clear()
         marks.clear()
         if (cancelSocket) old?.cancel()
@@ -450,5 +610,12 @@ class VoiceSession internal constructor(
         /** The microphone queue holds five frames; never send more than that late. */
         private const val MAX_PACER_LAG_NANOS = FRAME_NANOS * 5
         private val ongoing = setOf(CallPhase.Preparing, CallPhase.Calling, CallPhase.Connected, CallPhase.Ending)
+        /** How long after a drop the server keeps the call for `session.resume`. */
+        internal const val RESUME_WINDOW_MILLIS = 15_000L
+        /** Waits before each resume attempt; the last repeats until the window closes. */
+        internal val RESUME_BACKOFF_MILLIS = longArrayOf(500, 1_500, 3_000)
+        internal const val METRICS_MILLIS = 10_000L
+        /** Downlink audio this much later than the audio before it lasts starts a new stretch of speech. */
+        private const val TALK_SPURT_GAP_NANOS = 250_000_000.0
     }
 }

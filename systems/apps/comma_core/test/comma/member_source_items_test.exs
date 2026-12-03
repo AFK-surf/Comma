@@ -747,6 +747,88 @@ defmodule Comma.MemberSourceItemsTest do
     assert id == m1.id
   end
 
+  test "pending/2 prioritizes direct human obligations ahead of high-volume CI and file-edit backlogs" do
+    {profile, _workspace} = profile_fixture!()
+    start = ~U[2026-11-20 02:00:00.000000Z]
+    enabled = ["ca-gh", "ca-slack", "ca-drive"]
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(
+      sources: Enum.map(enabled, &%{"connectionId" => &1, "enabled" => true})
+    )
+    |> Repo.update!()
+
+    record_multi = fn gh_items, slack_items, drive_items, at ->
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca-gh" => %{"toolkit" => "github", "app" => "GitHub", "items" => gh_items},
+            "ca-slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => slack_items},
+            "ca-drive" => %{
+              "toolkit" => "googledrive",
+              "app" => "Google Drive",
+              "items" => drive_items
+            }
+          }
+        },
+        enabled,
+        at
+      )
+    end
+
+    {:ok, _} = record_multi.([], [], [], start)
+
+    ci_burst =
+      for n <- 1..30 do
+        %{
+          "toolkit" => "github",
+          "item_key" => "ci-#{n}",
+          "url" => "https://github.com/org/repo/actions/runs/#{n}",
+          "title" => "CI failed ##{n}",
+          "relationship" => "failed_in_your_repo"
+        }
+      end
+
+    drive_burst =
+      for n <- 1..30 do
+        %{
+          "toolkit" => "googledrive",
+          "item_key" => "doc-#{n}",
+          "url" => "https://drive.google.com/file/d/#{n}",
+          "title" => "Edited doc #{n}",
+          "relationship" => "your_recently_changed_file"
+        }
+      end
+
+    {:ok, _} = record_multi.(ci_burst, [], drive_burst, DateTime.add(start, 60))
+
+    # A brand-new Slack DM and a GitHub PR review request arrive AFTER the 60-item noise backlog.
+    dm = %{
+      "toolkit" => "slack",
+      "item_key" => "dm-urgent",
+      "url" => "https://team.slack.com/archives/D1/p1",
+      "title" => "Need deploy sign-off now",
+      "relationship" => "direct_message_to_you"
+    }
+
+    pr_review = %{
+      "toolkit" => "github",
+      "item_key" => "pr-review-1",
+      "url" => "https://github.com/org/repo/pull/99",
+      "title" => "Please review PR #99",
+      "relationship" => "review_requested_from_you"
+    }
+
+    {:ok, _} =
+      record_multi.([pr_review | ci_burst], [dm], drive_burst, DateTime.add(start, 3_600))
+
+    pending = MemberSourceItems.pending(profile.id, 10)
+    top_two = pending |> Enum.take(2) |> Enum.map(& &1.item_key) |> Enum.sort()
+    assert top_two == ["dm-urgent", "pr-review-1"]
+    assert length(pending) == 10
+  end
+
   test "the 400-item sweep keeps first only the items that can still wait for a consumer" do
     {profile, _workspace} = profile_fixture!()
     start = ~U[2026-11-20 02:00:00.000000Z]

@@ -12,7 +12,7 @@ defmodule SalixIM.ProviderTest do
 
   defmodule TerminalLinks do
     @moduledoc "Coding Tasks' terminal links, as the product gives them: the one Task's."
-    def terminal_urls(_group, ids) do
+    def terminal_urls(_group, ids, _viewer) do
       task = SystemsRuntime.get_env(:salix_im, :terminal_link_task)
       if task in ids, do: %{task => "https://l4es.test/t/comma:g/t-code-g1"}, else: %{}
     end
@@ -12623,6 +12623,683 @@ defmodule SalixIM.ProviderTest do
       # Without a waking delivery, such as on a timer, it hands in nothing.
       own = send.("Checking the room size.", %{})
       refute Map.has_key?(own["metadata"], "task_request")
+    end
+
+    @tag :message_replies
+    test "single-Task wake replying to user_chat links parent or follow-up",
+         %{group_id: group_id, agent_id: router_id, tenant: tenant} do
+      {:ok, worker} =
+        create_control_agent(
+          %{"name" => "Task reply worker", "group_id" => group_id, "role" => "worker"},
+          tenant
+        )
+
+      worker_id = worker["agent_id"]
+
+      home_id = seed_group_conversation(group_id, router_id, %{})["conversation_id"]
+
+      {:ok, %{"participants" => home_participants}} =
+        Conversations.list_group_conversation_participants(group_id, home_id, limit: 20)
+
+      home_router_ptp =
+        Enum.find(home_participants, &(&1["agent_id"] == router_id))["participant_id"]
+
+      append_home_user = fn text ->
+        {:ok, %{"message_id" => msg_id}} =
+          SalixIM.ConversationServer.append_group_conversation_message(group_id, home_id, %{
+            "actor_type" => "user",
+            "user_id" => "current",
+            "content" => text,
+            "delivery_filter" => %{"participant_ids" => []}
+          })
+
+        {:ok, msg} = Conversations.get_group_conversation_message(group_id, home_id, msg_id)
+        msg
+      end
+
+      home_origin = append_home_user.("Generate two light-mode screenshots.")
+      home_other = append_home_user.("Does the private extension need review?")
+
+      task_participants = [
+        %{
+          "actor_type" => "user",
+          "user_id" => "current",
+          "state" => "active",
+          "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+        },
+        %{
+          "actor_type" => "agent",
+          "agent_id" => router_id,
+          "role_label" => "delegator",
+          "state" => "active",
+          "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+        },
+        %{
+          "actor_type" => "agent",
+          "agent_id" => worker_id,
+          "role_label" => "worker",
+          "state" => "active",
+          "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+        }
+      ]
+
+      task_id =
+        seed_group_conversation(group_id, router_id, %{
+          "kind" => "agent_task",
+          "participants" => task_participants,
+          "source_refs" => %{
+            "parent_conversation_id" => home_id,
+            "parent_message_id" => home_origin["message_id"]
+          }
+        })["conversation_id"]
+
+      {:ok, %{"participants" => seeded_participants}} =
+        Conversations.list_group_conversation_participants(group_id, task_id, limit: 20)
+
+      delegator_ptp =
+        Enum.find(seeded_participants, &(&1["role_label"] == "delegator"))["participant_id"]
+
+      # Initial Task brief (seq 1)
+      {:ok, %{"message_id" => _brief_id}} =
+        SalixIM.ConversationServer.append_group_conversation_agent_message(
+          group_id,
+          task_id,
+          router_id,
+          %{
+            "content" => "Generate two light-mode screenshots.",
+            "delivery_filter" => %{"participant_ids" => []}
+          }
+        )
+
+      append_worker_msg = fn attrs ->
+        base = %{
+          "content" => "Worker update",
+          "delivery_filter" => %{"participant_ids" => []}
+        }
+
+        {:ok, %{"message_id" => msg_id}} =
+          SalixIM.ConversationServer.append_group_conversation_agent_message(
+            group_id,
+            task_id,
+            worker_id,
+            Map.merge(base, attrs)
+          )
+
+        {:ok, msg} = Conversations.get_group_conversation_message(group_id, task_id, msg_id)
+        msg
+      end
+
+      send_internal = fn cid, params, tool_context ->
+        {:ok, %{"message_id" => message_id}} =
+          call(
+            router_id,
+            "internal",
+            "internal.send_message",
+            "internal",
+            Map.put(params, "conversation_id", cid),
+            %{"tool_context" => tool_context}
+          )
+
+        {:ok, message} = Conversations.get_group_conversation_message(group_id, cid, message_id)
+        message
+      end
+
+      # 1. Initial standalone Station/Sandbox reply (answered_through_seq: 1) links to home_origin.
+      worker_initial =
+        append_worker_msg.(%{
+          "content" => "Screenshots ready.",
+          "metadata" => %{"answered_through_seq" => 1}
+        })
+
+      {:ok, task_src_1} =
+        SalixIM.ConversationSourceIdentity.encode(
+          task_id,
+          worker_initial["message_id"],
+          delegator_ptp
+        )
+
+      delivered_1 =
+        send_internal.(
+          home_id,
+          %{"content" => [%{"type" => "text", "text" => "Here are the screenshots."}]},
+          %{"source_message_id" => task_src_1}
+        )
+
+      assert delivered_1["reply_to_message_id"] == home_origin["message_id"]
+      assert delivered_1["thread_root_message_id"] == home_origin["message_id"]
+
+      # 2. Home follow-up handed into the Task records both task_request and task_request_origin.
+      home_followup = append_home_user.("Also make the corners slightly rounder.")
+
+      {:ok, home_followup_src} =
+        SalixIM.ConversationSourceIdentity.encode(
+          home_id,
+          home_followup["message_id"],
+          home_router_ptp
+        )
+
+      handed_in =
+        send_internal.(
+          task_id,
+          %{"content" => [%{"type" => "text", "text" => "Make corners rounder."}]},
+          %{"source_message_id" => home_followup_src}
+        )
+
+      assert handed_in["metadata"]["task_request"] == true
+
+      assert handed_in["metadata"]["task_request_origin"] == %{
+               "conversation_id" => home_id,
+               "message_id" => home_followup["message_id"]
+             }
+
+      # 2a. Salix Worker reply with explicit reply_to_message_id links back to home_followup.
+      worker_salix =
+        append_worker_msg.(%{
+          "content" => "Updated the radius.",
+          "reply_to_message_id" => handed_in["message_id"]
+        })
+
+      {:ok, task_src_2a} =
+        SalixIM.ConversationSourceIdentity.encode(
+          task_id,
+          worker_salix["message_id"],
+          delegator_ptp
+        )
+
+      delivered_2a =
+        send_internal.(
+          home_id,
+          %{"content" => [%{"type" => "text", "text" => "Corners updated."}]},
+          %{"source_message_id" => task_src_2a}
+        )
+
+      assert delivered_2a["reply_to_message_id"] == home_followup["message_id"]
+      assert delivered_2a["thread_root_message_id"] == home_followup["message_id"]
+
+      # 2b. Coding Sandbox / Station Worker standalone reply with answered_through_seq links back to home_followup.
+      worker_station =
+        append_worker_msg.(%{
+          "content" => "Re-rendered with rounder corners.",
+          "metadata" => %{"answered_through_seq" => handed_in["seq"]}
+        })
+
+      {:ok, task_src_2b} =
+        SalixIM.ConversationSourceIdentity.encode(
+          task_id,
+          worker_station["message_id"],
+          delegator_ptp
+        )
+
+      delivered_2b =
+        send_internal.(
+          home_id,
+          %{"content" => [%{"type" => "text", "text" => "New render ready."}]},
+          %{"source_message_id" => task_src_2b}
+        )
+
+      assert delivered_2b["reply_to_message_id"] == home_followup["message_id"]
+
+      # 2c. Standalone progress post without answered_through_seq resolves via bounded seq scan.
+      worker_progress = append_worker_msg.(%{"content" => "Uploading assets now."})
+
+      {:ok, task_src_2c} =
+        SalixIM.ConversationSourceIdentity.encode(
+          task_id,
+          worker_progress["message_id"],
+          delegator_ptp
+        )
+
+      delivered_2c =
+        send_internal.(
+          home_id,
+          %{"content" => [%{"type" => "text", "text" => "Uploading now."}]},
+          %{"source_message_id" => task_src_2c}
+        )
+
+      assert delivered_2c["reply_to_message_id"] == home_followup["message_id"]
+
+      # 2d. Explicit answered_through_seq: 0 skips follow-up scan and falls back to home_origin.
+      worker_seq_zero =
+        append_worker_msg.(%{
+          "content" => "Background status update.",
+          "metadata" => %{"answered_through_seq" => 0}
+        })
+
+      {:ok, task_src_zero} =
+        SalixIM.ConversationSourceIdentity.encode(
+          task_id,
+          worker_seq_zero["message_id"],
+          delegator_ptp
+        )
+
+      delivered_zero =
+        send_internal.(
+          home_id,
+          %{"content" => [%{"type" => "text", "text" => "Background update."}]},
+          %{"source_message_id" => task_src_zero}
+        )
+
+      assert delivered_zero["reply_to_message_id"] == home_origin["message_id"]
+
+      # 3. Router answering a Worker question inside the Task with reply_to_message_id
+      # still records task_request_origin (without task_request) so the Worker's answer links back.
+      home_answer = append_home_user.("Use option B.")
+
+      {:ok, home_answer_src} =
+        SalixIM.ConversationSourceIdentity.encode(
+          home_id,
+          home_answer["message_id"],
+          home_router_ptp
+        )
+
+      handed_in_reply =
+        send_internal.(
+          task_id,
+          %{
+            "reply_to_message_id" => worker_salix["message_id"],
+            "content" => [%{"type" => "text", "text" => "User picked option B."}]
+          },
+          %{"source_message_id" => home_answer_src}
+        )
+
+      refute Map.has_key?(handed_in_reply["metadata"], "task_request")
+
+      assert handed_in_reply["metadata"]["task_request_origin"] == %{
+               "conversation_id" => home_id,
+               "message_id" => home_answer["message_id"]
+             }
+
+      worker_after_answer =
+        append_worker_msg.(%{
+          "content" => "Applied option B.",
+          "reply_to_message_id" => handed_in_reply["message_id"]
+        })
+
+      {:ok, task_src_3} =
+        SalixIM.ConversationSourceIdentity.encode(
+          task_id,
+          worker_after_answer["message_id"],
+          delegator_ptp
+        )
+
+      delivered_3 =
+        send_internal.(
+          home_id,
+          %{"content" => [%{"type" => "text", "text" => "Option B applied."}]},
+          %{"source_message_id" => task_src_3}
+        )
+
+      assert delivered_3["reply_to_message_id"] == home_answer["message_id"]
+
+      # 4. Direct user message typed inside the Task stops climbing and falls back to home_origin.
+      {:ok, %{"message_id" => direct_task_user_id}} =
+        SalixIM.ConversationServer.append_group_conversation_message(group_id, task_id, %{
+          "actor_type" => "user",
+          "user_id" => "current",
+          "content" => "Direct comment inside the Task",
+          "delivery_filter" => %{"participant_ids" => []}
+        })
+
+      worker_after_direct =
+        append_worker_msg.(%{
+          "content" => "Handled direct comment.",
+          "reply_to_message_id" => direct_task_user_id
+        })
+
+      {:ok, task_src_4} =
+        SalixIM.ConversationSourceIdentity.encode(
+          task_id,
+          worker_after_direct["message_id"],
+          delegator_ptp
+        )
+
+      delivered_4 =
+        send_internal.(
+          home_id,
+          %{"content" => [%{"type" => "text", "text" => "Direct comment handled."}]},
+          %{"source_message_id" => task_src_4}
+        )
+
+      assert delivered_4["reply_to_message_id"] == home_origin["message_id"]
+
+      # 5. Explicit reply_to_message_id (null or another canonical ID) overrides the default.
+      standalone =
+        send_internal.(
+          home_id,
+          %{
+            "reply_to_message_id" => nil,
+            "content" => [%{"type" => "text", "text" => "Independent notice."}]
+          },
+          %{"source_message_id" => task_src_1}
+        )
+
+      assert is_nil(standalone["reply_to_message_id"])
+      assert standalone["thread_root_message_id"] == standalone["message_id"]
+
+      explicit =
+        send_internal.(
+          home_id,
+          %{
+            "reply_to_message_id" => home_other["message_id"],
+            "content" => [%{"type" => "text", "text" => "Explicit target."}]
+          },
+          %{"source_message_id" => task_src_1}
+        )
+
+      assert explicit["reply_to_message_id"] == home_other["message_id"]
+    end
+
+    @tag :message_replies
+    test "mixed wake or unsafe target fails open on Task parent reply target",
+         %{group_id: group_id, agent_id: router_id, tenant: tenant} do
+      {:ok, worker} =
+        create_control_agent(
+          %{"name" => "Task failopen worker", "group_id" => group_id, "role" => "worker"},
+          tenant
+        )
+
+      worker_id = worker["agent_id"]
+      home_id = seed_group_conversation(group_id, router_id, %{})["conversation_id"]
+      other_home_id = seed_group_conversation(group_id, router_id, %{})["conversation_id"]
+
+      {:ok, %{"message_id" => home_origin_id}} =
+        SalixIM.ConversationServer.append_group_conversation_message(group_id, home_id, %{
+          "actor_type" => "user",
+          "user_id" => "current",
+          "content" => "Origin request",
+          "delivery_filter" => %{"participant_ids" => []}
+        })
+
+      {:ok, %{"participants" => home_participants}} =
+        Conversations.list_group_conversation_participants(group_id, home_id, limit: 20)
+
+      home_router_ptp =
+        Enum.find(home_participants, &(&1["agent_id"] == router_id))["participant_id"]
+
+      {:ok, %{"message_id" => question_msg_id}} =
+        SalixIM.ConversationServer.append_group_conversation_agent_message(
+          group_id,
+          home_id,
+          router_id,
+          %{
+            "content" => "Question card",
+            "metadata" => %{"station_task_question" => %{"id" => "q1"}},
+            "delivery_filter" => %{"participant_ids" => []}
+          }
+        )
+
+      seed_task = fn parent_msg_id ->
+        task_id =
+          seed_group_conversation(group_id, router_id, %{
+            "kind" => "agent_task",
+            "participants" => [
+              %{
+                "actor_type" => "agent",
+                "agent_id" => router_id,
+                "role_label" => "delegator",
+                "state" => "active",
+                "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+              },
+              %{
+                "actor_type" => "agent",
+                "agent_id" => worker_id,
+                "role_label" => "worker",
+                "state" => "active",
+                "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+              }
+            ],
+            "source_refs" => %{
+              "parent_conversation_id" => home_id,
+              "parent_message_id" => parent_msg_id
+            }
+          })["conversation_id"]
+
+        {:ok, %{"participants" => ptps}} =
+          Conversations.list_group_conversation_participants(group_id, task_id, limit: 10)
+
+        delegator_ptp = Enum.find(ptps, &(&1["role_label"] == "delegator"))["participant_id"]
+
+        {:ok, %{"message_id" => worker_msg_id}} =
+          SalixIM.ConversationServer.append_group_conversation_agent_message(
+            group_id,
+            task_id,
+            worker_id,
+            %{
+              "content" => "Done",
+              "delivery_filter" => %{"participant_ids" => []}
+            }
+          )
+
+        {:ok, source} =
+          SalixIM.ConversationSourceIdentity.encode(task_id, worker_msg_id, delegator_ptp)
+
+        source
+      end
+
+      task_a_src = seed_task.(home_origin_id)
+      task_b_src = seed_task.(home_origin_id)
+      missing_target_src = seed_task.(SalixStore.Ids.new_message_id())
+      question_target_src = seed_task.(question_msg_id)
+
+      {:ok, home_src} =
+        SalixIM.ConversationSourceIdentity.encode(home_id, home_origin_id, home_router_ptp)
+
+      send_to = fn cid, text, tool_context ->
+        {:ok, %{"message_id" => msg_id}} =
+          call(
+            router_id,
+            "internal",
+            "internal.send_message",
+            "internal",
+            %{"conversation_id" => cid, "content" => [%{"type" => "text", "text" => text}]},
+            %{"tool_context" => tool_context}
+          )
+
+        {:ok, msg} = Conversations.get_group_conversation_message(group_id, cid, msg_id)
+        msg
+      end
+
+      # Mixed wake from two Tasks leaves default reply_to_message_id nil.
+      mixed_tasks =
+        send_to.(home_id, "Two updates", %{
+          "source_message_ids" => [task_a_src, task_b_src],
+          "source_message_id" => task_b_src
+        })
+
+      assert is_nil(mixed_tasks["reply_to_message_id"])
+
+      # Mixed wake from Home + Task leaves default reply_to_message_id nil when latest is the Task.
+      mixed_home_task =
+        send_to.(home_id, "Combined update", %{
+          "source_message_ids" => [home_src, task_a_src],
+          "source_message_id" => task_a_src
+        })
+
+      assert is_nil(mixed_home_task["reply_to_message_id"])
+
+      # Sending to a different user_chat than parent_conversation_id leaves reply_to_message_id nil.
+      other_chat = send_to.(other_home_id, "Other chat", %{"source_message_id" => task_a_src})
+      assert is_nil(other_chat["reply_to_message_id"])
+
+      # Missing parent_message_id fails open to nil instead of failing send.
+      missing_target =
+        send_to.(home_id, "Missing target", %{"source_message_id" => missing_target_src})
+
+      assert is_nil(missing_target["reply_to_message_id"])
+
+      # station_task_question target fails open to nil instead of hitting conflict.
+      question_target =
+        send_to.(home_id, "Question target", %{"source_message_id" => question_target_src})
+
+      assert is_nil(question_target["reply_to_message_id"])
+
+      # Loop and Schedule wakes suppress parent_message_id fallback for both explicit
+      # reply chains and standalone station/sandbox Worker posts.
+      {:ok, loop_task} =
+        SalixIM.ConversationInput.create_group_conversation(group_id, %{
+          "kind" => "agent_task",
+          "title" => "Loop suppression",
+          "participants" => [
+            %{
+              "actor_type" => "agent",
+              "agent_id" => router_id,
+              "role_label" => "delegator",
+              "state" => "active",
+              "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+            },
+            %{
+              "actor_type" => "agent",
+              "agent_id" => worker_id,
+              "role_label" => "worker",
+              "state" => "active",
+              "notification_filter" => %{"messages" => "none", "statuses" => "none"}
+            }
+          ],
+          "source_refs" => %{
+            "parent_conversation_id" => home_id,
+            "parent_message_id" => home_origin_id
+          }
+        })
+
+      loop_task_id = loop_task["conversation_id"]
+
+      {:ok, %{"participants" => loop_ptps}} =
+        Conversations.list_group_conversation_participants(group_id, loop_task_id, limit: 10)
+
+      loop_delegator_ptp =
+        Enum.find(loop_ptps, &(&1["role_label"] == "delegator"))["participant_id"]
+
+      loop_worker_session_id =
+        loop_ptps
+        |> Enum.find(&(&1["agent_id"] == worker_id))
+        |> get_in(["payload", "session_id"])
+
+      assert {:ok, :created} =
+               ConversationServer.task_loop_wake(
+                 group_id,
+                 loop_task_id,
+                 %{
+                   "id" => "lop_suppress_1",
+                   "agent_id" => worker_id,
+                   "session_id" => loop_worker_session_id
+                 },
+                 %{content: "Loop iteration"},
+                 "loop:lop_suppress_1:run-1"
+               )
+
+      {:ok, loop_messages} =
+        Conversations.list_group_conversation_messages(group_id, loop_task_id)
+      loop_wake = List.last(loop_messages)
+      loop_wake_id = loop_wake["message_id"]
+      loop_wake_seq = loop_wake["seq"]
+
+      {:ok, %{"message_id" => loop_reply_id}} =
+        ConversationServer.append_group_conversation_agent_message(
+          group_id,
+          loop_task_id,
+          worker_id,
+          %{
+            "content" => "Loop reply",
+            "reply_to_message_id" => loop_wake_id,
+            "delivery_filter" => %{"participant_ids" => []}
+          }
+        )
+
+      {:ok, %{"message_id" => loop_standalone_id}} =
+        ConversationServer.append_group_conversation_agent_message(
+          group_id,
+          loop_task_id,
+          worker_id,
+          %{
+            "content" => "Loop standalone",
+            "metadata" => %{"answered_through_seq" => loop_wake_seq},
+            "delivery_filter" => %{"participant_ids" => []}
+          }
+        )
+
+      sched_id = Ids.new_schedule_id()
+
+      {:ok, sched_task_id} =
+        ConversationServer.reserve_task_conversation_id(group_id, router_id, worker_id, %{
+          "content" => "Scheduled run",
+          "client_request_id" => "sched-suppress-task"
+        })
+
+      {:ok, _created} =
+        SalixIM.TaskConversationInput.create_with_id(
+          group_id,
+          sched_task_id,
+          router_id,
+          worker_id,
+          %{
+            "content" => "Scheduled run",
+            "client_request_id" => "sched-suppress-task",
+            "source_refs" => %{
+              "parent_conversation_id" => home_id,
+              "parent_message_id" => home_origin_id
+            },
+            "schedule" => %{"schedule_id" => sched_id, "command" => "Scheduled run"},
+            "initial_message_attrs" => %{
+              "kind" => "message",
+              "actor_type" => "agent",
+              "agent_id" => router_id,
+              "content" => "Scheduled run",
+              "metadata" => %{"message_type" => "task_command"},
+              "client_request_id" => "delegate-" <> sched_task_id
+            }
+          }
+        )
+
+      {:ok, %{"participants" => sched_ptps}} =
+        Conversations.list_group_conversation_participants(group_id, sched_task_id, limit: 10)
+
+      sched_delegator_ptp =
+        Enum.find(sched_ptps, &(&1["role_label"] == "delegator"))["participant_id"]
+
+      {:ok, %{"message_id" => schedule_wake_id, "seq" => schedule_wake_seq}} =
+        ConversationServer.notify_task_schedule(
+          group_id,
+          sched_task_id,
+          sched_id,
+          1_700_000_000_000
+        )
+
+      {:ok, %{"message_id" => schedule_reply_id}} =
+        ConversationServer.append_group_conversation_agent_message(
+          group_id,
+          sched_task_id,
+          worker_id,
+          %{
+            "content" => "Schedule reply",
+            "reply_to_message_id" => schedule_wake_id,
+            "delivery_filter" => %{"participant_ids" => []}
+          }
+        )
+
+      {:ok, %{"message_id" => schedule_standalone_id}} =
+        ConversationServer.append_group_conversation_agent_message(
+          group_id,
+          sched_task_id,
+          worker_id,
+          %{
+            "content" => "Schedule standalone",
+            "metadata" => %{"answered_through_seq" => schedule_wake_seq},
+            "delivery_filter" => %{"participant_ids" => []}
+          }
+        )
+
+      for {task_cid, wake_msg_id, delegator_ptp} <- [
+            {loop_task_id, loop_reply_id, loop_delegator_ptp},
+            {loop_task_id, loop_standalone_id, loop_delegator_ptp},
+            {sched_task_id, schedule_reply_id, sched_delegator_ptp},
+            {sched_task_id, schedule_standalone_id, sched_delegator_ptp}
+          ] do
+        {:ok, src} =
+          SalixIM.ConversationSourceIdentity.encode(task_cid, wake_msg_id, delegator_ptp)
+
+        delivered = send_to.(home_id, "Periodic update", %{"source_message_id" => src})
+        assert is_nil(delivered["reply_to_message_id"])
+      end
     end
 
     @tag :message_replies

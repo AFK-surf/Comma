@@ -65,6 +65,7 @@ import { registerTaskFiles } from "./task-files.ts";
 import { CORE_LIMITS, type CoreLimits } from "./limits.ts";
 import { Marks } from "./marks.ts";
 import { MeetingRecorder, registerNoMeetingRecorder } from "./meeting/recorder.ts";
+import { PersonalMeetings } from "./meeting/personal-meetings.ts";
 import { registerNoVoiceCall, VoiceCall } from "./voice-call.ts";
 import { Recommendations } from "./recommendations.ts";
 import { RecommendationMock } from "./recommendation-mock.ts";
@@ -173,6 +174,7 @@ export class Core {
   readonly locationSharing: LocationSharing;
   readonly condensed: Condensed;
   readonly voice: Voice;
+  readonly personalMeetings: PersonalMeetings;
   readonly notifications: Notifications;
   readonly devices: Devices;
   readonly stations: Stations;
@@ -350,6 +352,8 @@ export class Core {
     this.teamAdmin = new TeamAdmin(ctx, this.workspaces);
     this.collaborations = new Collaborations(ctx, this.workspaces);
     this.tasks.onTaskRequestsChanged = () => this.taskRequests.changed();
+    this.tasks.onTeamColleaguesChanged = (workspace) =>
+      this.teamWorkspaces.colleaguesChanged(workspace);
     this.tailnet = new Tailnet(ctx, this.workspaces);
     this.labels = new Labels(ctx);
     this.agentRequests = new AgentRequests(ctx);
@@ -361,6 +365,7 @@ export class Core {
     );
     this.condensed = new Condensed(ctx, this.workspaces);
     this.voice = new Voice(ctx, this.workspaces);
+    this.personalMeetings = new PersonalMeetings(ctx, this.workspaces);
     this.notifications = new Notifications(ctx);
     const deviceSetup = new DeviceSetup(ctx, registerConnectorCredentials(ctx));
     this.devices = new Devices(ctx, this.workspaces, deviceSetup);
@@ -491,9 +496,12 @@ export class Core {
     this.desktopPages = new DesktopPages(ctx);
     this.drive = new DriveFiles(ctx, this.workspaces, this.skills);
     reportActivity(ctx);
-    if (host.meeting)
-      this.meeting = new MeetingRecorder(ctx, host.meeting, () => this.chat.locale);
-    else registerNoMeetingRecorder(ctx);
+    if (host.meeting) {
+      this.meeting = new MeetingRecorder(ctx, host.meeting, () => this.chat.locale, {
+        hasActivePersonalBot: () => this.personalMeetings.suppressesLocalDetection(),
+      });
+      this.personalMeetings.onActiveChanged(() => this.meeting?.personalBotChanged());
+    } else registerNoMeetingRecorder(ctx);
     if (host.voiceCall)
       this.voiceCall = new VoiceCall(ctx, host.voiceCall, this.workspaces);
     else registerNoVoiceCall(ctx);

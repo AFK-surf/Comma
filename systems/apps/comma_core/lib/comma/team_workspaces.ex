@@ -5,7 +5,9 @@ defmodule Comma.TeamWorkspaces do
   - `provision_for_member/1`: idempotently creates or reactivates a member's
     Team Comma Workspace strictly by their accepted `comma_user_id` (never by
     email lookup), fenced by `(org_id, bft_user_id)` binding version watermark,
-    and ensures their `BillingCore.TeamWorkspacePools` member cap.
+    and ensures their `BillingCore.TeamWorkspacePools` member cap. A
+    reactivation enqueues `Comma.Workers.TeamWorkspaceResumption` in the same
+    transaction.
   - `suspend_for_member/1`: fences via `comma_team_binding_watermarks` (even
     before any workspace exists to prevent resurrection by stale replays),
     marks workspace `"suspended"`, membership `"removed"`, revokes ONLY the
@@ -67,6 +69,8 @@ defmodule Comma.TeamWorkspaces do
       # Broadcast collaborator revocations immediately after commit so a
       # transient BillingCore failure never drops disconnect notifications.
       Enum.each(guest_ids, &CollaborationGuests.broadcast_revoked/1)
+      # A reactivated Workspace is active at once; a new one when its convergence ends.
+      if workspace.status == "active", do: colleagues_changed(req.org_id)
 
       with :ok <- ensure_billing_cap(req, workspace) do
         Workspaces.get(workspace.id)
@@ -86,6 +90,7 @@ defmodule Comma.TeamWorkspaces do
          {:ok, %{workspace_id: ws_id, guest_collaborator_ids: guest_ids, stale_reclaim?: stale?}} <-
            suspend_in_comma(req) do
       Enum.each(guest_ids, &CollaborationGuests.broadcast_revoked/1)
+      unless stale?, do: colleagues_changed(req.org_id)
 
       if stale? do
         :ok
@@ -128,16 +133,71 @@ defmodule Comma.TeamWorkspaces do
   def apply_org_projection(params) when is_map(params) do
     with {:ok, req} <- validate_projection_params(params) do
       now = SystemsClock.timestamp(:utc_datetime_usec)
+      org_rows = apply_org_snapshot(req.org_id, req.version, req.org, now)
+      member_rows = apply_member_role(req.org_id, req.version, req.member, now)
 
-      {:ok,
-       %{
-         org_rows: apply_org_snapshot(req.org_id, req.version, req.org, now),
-         member_rows: apply_member_role(req.org_id, req.version, req.member, now)
-       }}
+      if org_rows > 0 do
+        org_changed(req.org_id)
+      end
+
+      {:ok, %{org_rows: org_rows, member_rows: member_rows}}
     end
   end
 
   def apply_org_projection(_params), do: {:error, :invalid_org_projection}
+
+  @cxo_read_chunk 500
+
+  @doc """
+  The Salix Groups of the named `kind: "team"` Workspaces of `org_id` that
+  CFT's CXO global read may target (`BridgeForTeams.CxoGlobalRead`): only a
+  Workspace of that org whose Group is in the org's tenant
+  (`org_salix_tenant_id` and `salix_tenant_id` both equal to it). `"active"`
+  maps each such Workspace that is `active` to its Group; `"provisioning"`
+  lists those still being made, so the caller syncs again once they are
+  active. Every other id (another org or tenant, a personal Workspace, a
+  suspended, failed or deleted one, an unknown id) is left out. One query per
+  #{@cxo_read_chunk} ids.
+  """
+  @spec cxo_read_workspace_groups(String.t(), String.t(), [String.t()]) ::
+          {:ok, %{String.t() => map() | [String.t()]}} | {:error, :invalid_cxo_read_request}
+  def cxo_read_workspace_groups(org_id, tenant_id, workspace_ids)
+      when is_binary(org_id) and is_binary(tenant_id) and is_list(workspace_ids) do
+    if Ids.valid_tenant_id?(tenant_id) do
+      rows =
+        workspace_ids
+        |> Enum.filter(&(is_binary(&1) and &1 != ""))
+        |> Enum.uniq()
+        |> Enum.chunk_every(@cxo_read_chunk)
+        |> Enum.flat_map(fn ids ->
+          from(w in Workspace,
+            where:
+              w.id in ^ids and w.kind == "team" and w.org_id == ^org_id and
+                w.org_salix_tenant_id == ^tenant_id and w.salix_tenant_id == ^tenant_id and
+                w.status in ["active", "provisioning"],
+            select: {w.id, w.salix_group_id, w.status}
+          )
+          |> Repo.all()
+        end)
+
+      active =
+        for {id, group_id, "active"} <- rows,
+            is_binary(group_id) and Ids.valid_group_id_for_tenant?(group_id, tenant_id),
+            into: %{},
+            do: {id, group_id}
+
+      {:ok,
+       %{
+         "active" => active,
+         "provisioning" => for({id, _group_id, "provisioning"} <- rows, do: id) |> Enum.sort()
+       }}
+    else
+      {:error, :invalid_cxo_read_request}
+    end
+  end
+
+  def cxo_read_workspace_groups(_org_id, _tenant_id, _workspace_ids),
+    do: {:error, :invalid_cxo_read_request}
 
   defp apply_org_snapshot(_org_id, _version, nil, _now), do: 0
 
@@ -440,7 +500,8 @@ defmodule Comma.TeamWorkspaces do
               user_id: u.id,
               bft_user_id: w.bft_user_id,
               name: u.name,
-              email: u.email
+              email: u.email,
+              avatar_id: u.avatar_id
             }
           )
         )
@@ -473,6 +534,8 @@ defmodule Comma.TeamWorkspaces do
             "bft_user_id" => row.bft_user_id,
             "name" => row.name,
             "email" => row.email,
+            # Read at `colleague_avatar/5`: no grant is needed to see a colleague's face.
+            "avatar_id" => row.avatar_id,
             "connected" => not is_nil(grant_id),
             "grant_id" => grant_id
           }
@@ -484,6 +547,58 @@ defmodule Comma.TeamWorkspaces do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  @doc """
+  Sends the calling process `{:team_colleagues_changed, org_id}` each time a
+  member's Team Workspace in the org becomes active or is suspended (the
+  `list_colleagues/3` rows change). The caller has already authorized the
+  Workspace (its Group's task list stream).
+  """
+  def subscribe_colleagues(%{"kind" => "team", "org_id" => org_id})
+      when is_binary(org_id) and org_id != "",
+      do: Phoenix.PubSub.subscribe(pubsub(), colleagues_topic(org_id))
+
+  def subscribe_colleagues(_workspace), do: {:error, :not_found}
+
+  @doc """
+  Tells the org's open task list streams that its colleague list changed: one
+  broadcast per member change, whose subscribers are only the streams open now.
+  """
+  def colleagues_changed(org_id) when is_binary(org_id) and org_id != "",
+    do:
+      Phoenix.PubSub.broadcast(
+        pubsub(),
+        colleagues_topic(org_id),
+        {:team_colleagues_changed, org_id}
+      )
+
+  def colleagues_changed(_org_id), do: :ok
+
+  defp colleagues_topic(org_id), do: "team_colleagues:" <> org_id
+
+  @doc """
+  Sends the calling process `{:team_org_changed, org_id}` each time the org's
+  projected profile (`name`, `slug`, `icon_hash`, `status`, `model_policy`)
+  updates on its Team Workspaces.
+  """
+  def subscribe_org(%{"kind" => "team", "org_id" => org_id})
+      when is_binary(org_id) and org_id != "",
+      do: Phoenix.PubSub.subscribe(pubsub(), org_topic(org_id))
+
+  def subscribe_org(_workspace), do: {:error, :not_found}
+
+  @doc """
+  Tells the org's open task list streams that its projected org profile changed:
+  one broadcast per org projection change, whose subscribers are only open streams.
+  """
+  def org_changed(org_id) when is_binary(org_id) and org_id != "",
+    do: Phoenix.PubSub.broadcast(pubsub(), org_topic(org_id), {:team_org_changed, org_id})
+
+  def org_changed(_org_id), do: :ok
+
+  defp org_topic(org_id), do: "team_org:" <> org_id
+
+  defp pubsub, do: SystemsRuntime.get_env(:comma_core, :pubsub_server, CommaWeb.PubSub)
 
   @doc """
   Connects the current user to a colleague's active Team Workspace in the same
@@ -521,6 +636,45 @@ defmodule Comma.TeamWorkspaces do
   def connect_colleague(_user, _session, _workspace_id, _target_workspace_id),
     do: {:error, {:bad_request, "colleague_workspace_id is required"}}
 
+  @doc """
+  The avatar of a colleague listed by `list_colleagues/3` (the owner of
+  another active Team Workspace in the same organization), at revision
+  `avatar_id`: `{:ok, content_type, body}`.
+  """
+  def colleague_avatar(user, session, workspace_id, colleague_workspace_id, avatar_id)
+      when is_binary(colleague_workspace_id) and is_binary(avatar_id) do
+    with {:ok, %{"kind" => "team", "org_id" => org_id}} <-
+           Workspaces.authorize(user, session, workspace_id),
+         # The same rows `list_colleagues/3` lists, and only those.
+         owner when is_binary(owner) <-
+           Repo.one(
+             from(w in Workspace,
+               join: u in User,
+               on: u.id == w.owner_user_id,
+               join: m in WorkspaceMembership,
+               on:
+                 m.workspace_id == w.id and m.user_id == w.owner_user_id and
+                   m.role == "owner" and m.status == "active",
+               where:
+                 w.id == ^colleague_workspace_id and w.kind == "team" and
+                   w.org_id == ^org_id and w.status == "active" and
+                   not is_nil(w.bft_user_id) and w.owner_user_id != ^user["id"] and
+                   u.status == "active",
+               limit: 1,
+               select: u.id
+             )
+           ) do
+      Comma.ProfileAvatar.fetch(owner, avatar_id)
+    else
+      {:ok, _non_team} -> {:error, :forbidden}
+      nil -> {:error, :not_found}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  def colleague_avatar(_user, _session, _workspace_id, _colleague_workspace_id, _avatar_id),
+    do: {:error, :not_found}
+
   # ---- Internal provisioning & suspension ----
 
   @doc false
@@ -547,12 +701,15 @@ defmodule Comma.TeamWorkspaces do
   end
 
   @doc false
-  def with_workspace_lifecycle_lock(workspace_id, fun)
+  def with_workspace_lifecycle_lock(workspace_id, fun, opts \\ [])
       when is_binary(workspace_id) and is_function(fun, 0) do
-    Repo.transaction(fn ->
-      advisory_lock_workspace_lifecycle!(workspace_id)
-      fun.()
-    end)
+    Repo.transaction(
+      fn ->
+        advisory_lock_workspace_lifecycle!(workspace_id)
+        fun.()
+      end,
+      opts
+    )
   end
 
   defp provision_in_comma(req) do
@@ -707,6 +864,11 @@ defmodule Comma.TeamWorkspaces do
             {:ok, _} -> :ok
             {:error, _step, reason, _changes} -> Repo.rollback(reason)
           end
+        end
+
+        # A suspension fenced its L4ES workspaces: they take writes again.
+        if ws.status == "suspended" do
+          Comma.Workers.TeamWorkspaceResumption.enqueue(ws.id, req.binding_version)
         end
 
         ensure_owner_membership_active!(ws.id, req.comma_user_id, now)

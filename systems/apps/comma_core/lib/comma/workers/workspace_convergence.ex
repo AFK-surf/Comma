@@ -199,6 +199,10 @@ defmodule Comma.Workers.WorkspaceConvergence do
         {:complete, superseded}
 
       {:ok, {:ok, succeeded, became_ready?}} ->
+        # A new member's Team Workspace is now listed to the org's colleagues.
+        if became_ready? and workspace.kind == "team",
+          do: Comma.TeamWorkspaces.colleagues_changed(workspace.org_id)
+
         if became_ready? do
           Comma.Analytics.capture(
             workspace.owner_user_id,

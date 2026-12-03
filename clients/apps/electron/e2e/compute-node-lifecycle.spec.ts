@@ -15,6 +15,18 @@ const electronMain = resolve(electronAppDir, ".vite/build/main.js");
 // mock keychain keeps Safe Storage in the process.
 const TEMPORARY_HOME_KEYCHAIN_ARGS = ["--use-mock-keychain"];
 
+interface MaintenancePrompt {
+  buttons: string[] | undefined;
+  cancelId: number | undefined;
+  defaultId: number | undefined;
+  message: string | undefined;
+  type: string | undefined;
+}
+
+type MaintenancePromptGlobal = typeof globalThis & {
+  commaMaintenancePrompt?: Promise<MaintenancePrompt> | undefined;
+};
+
 test("signed-out desktop can inspect local resources without cloud authority", async () => {
   const directory = await mkdtemp(join(tmpdir(), "comma-local-resources-e2e-"));
   const lifecycle = defaultAgentVMMHostLifecyclePath(directory);
@@ -101,12 +113,38 @@ esac
       page.getByRole("button", { name: "Uninstall…", exact: true })
     ).toBeEnabled();
     await expect(page.getByText("Workspace workloads", { exact: true })).toHaveCount(0);
+    await app.evaluate(({ dialog }) => {
+      let resolvePrompt: ((prompt: MaintenancePrompt) => void) | undefined;
+      const nextPrompt = new Promise<MaintenancePrompt>((done) => {
+        resolvePrompt = done;
+      });
+      (globalThis as MaintenancePromptGlobal).commaMaintenancePrompt = nextPrompt;
+      dialog.showMessageBox = ((first: unknown, second?: unknown) => {
+        const options = (second ?? first) as Partial<MaintenancePrompt>;
+        resolvePrompt?.({
+          buttons: options.buttons,
+          cancelId: options.cancelId,
+          defaultId: options.defaultId,
+          message: options.message,
+          type: options.type,
+        });
+        return Promise.resolve({ checkboxChecked: false, response: 0 });
+      }) as typeof dialog.showMessageBox;
+    });
+    const promptPromise = app.evaluate(
+      () => (globalThis as MaintenancePromptGlobal).commaMaintenancePrompt
+    );
     await page.getByRole("button", { name: "Reset environment…", exact: true }).click();
+    expect(await promptPromise).toEqual({
+      buttons: ["Cancel", "Delete data"],
+      cancelId: 0,
+      defaultId: 0,
+      message: "Delete shared local Host data?",
+      type: "warning",
+    });
     await expect(
-      page
-        .getByRole("dialog", { name: "Reset sandbox environment", exact: true })
-        .getByRole("button", { name: "Reset environment", exact: true })
-    ).toBeVisible();
+      page.getByRole("dialog", { name: "Reset sandbox environment", exact: true })
+    ).toHaveCount(0);
   } finally {
     await closeElectronTestApp(app).catch(() => {});
     await rm(directory, { force: true, recursive: true });

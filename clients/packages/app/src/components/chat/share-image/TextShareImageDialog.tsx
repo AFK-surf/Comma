@@ -290,7 +290,7 @@ export function TextShareImageDialog({
                     onPress={() => void handleCopyImage()}
                     size="sm"
                   >
-                    {/* Both labels share one cell so the button keeps its width. */}
+                    {/* Both labels share one cell so they cross-fade in place. */}
                     <span className="comma-text-share-label-stack">
                       <span
                         aria-hidden={copied}

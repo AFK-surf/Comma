@@ -50,6 +50,7 @@ export type LarkTriageView = "overview" | "timeline";
 export type BftRoute =
   | { name: "root" }
   | { name: "org-overview"; org: string }
+  | { name: "org-group-coverage"; org: string }
   | { name: "org-health"; org: string; tab?: string }
   | { name: "org-members"; org: string }
   | { name: "org-runners"; org: string }
@@ -115,6 +116,7 @@ export type BftRoute =
       /** The task (conversation) id. */
       task: string;
     }
+  | { name: "personal-link" }
   | { name: "cli-login"; code?: string }
   | { name: "onboarding"; step: BftWizardStep }
   | { name: "unknown" };
@@ -127,6 +129,7 @@ const orgPages = {
   plugins: "org-plugins",
   "data-policy": "org-data-policy",
   "daily-brief": "org-daily-brief",
+  "group-coverage": "org-group-coverage",
 } as const;
 
 /** Agent Swarm pages by their last path segment, and whether the address is retired. */
@@ -157,6 +160,7 @@ export function normalizePath(pathname: string) {
 
 export function matchRoute(pathname: string): BftRoute {
   const path = normalizePath(pathname);
+  if (path === "/personal-link") return { name: "personal-link" };
   if (path === "/" || path === "/orgs") return { name: "root" };
   try {
     const org = /^\/orgs\/([^/]+)$/.exec(path)?.[1];
@@ -170,7 +174,7 @@ export function matchRoute(pathname: string): BftRoute {
       };
     }
     const page =
-      /^\/orgs\/([^/]+)\/(members|fin|projects|plugins|data-policy|daily-brief)$/.exec(
+      /^\/orgs\/([^/]+)\/(members|fin|projects|plugins|data-policy|daily-brief|group-coverage)$/.exec(
         path
       );
     if (page?.[1] && page[2]) {

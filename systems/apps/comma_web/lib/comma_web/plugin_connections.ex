@@ -232,7 +232,8 @@ defmodule CommaWeb.PluginConnections do
   # A member's own Lark or Feishu bot is a source only while its app lacks a
   # scope a connect needs now: Reconnect is a new scan that updates the app.
   # Beside it, the owner's own sign-in with that app (`<plugin>-member`) is
-  # what their Routine reads; Connect is its code to confirm.
+  # what their Routine reads; Connect is its code to confirm. A Team
+  # Workspace's sign-in uses the organization's app, with or without a bot.
   defp personal_source(
          %{"kind" => "im_connect", "provider" => provider} = connection,
          workspace,
@@ -259,6 +260,9 @@ defmodule CommaWeb.PluginConnections do
 
       {:ok, %{}} ->
         member_sign_in_source(workspace, user_id, provider)
+
+      {:ok, nil} ->
+        if team?(workspace), do: member_sign_in_source(workspace, user_id, provider), else: []
 
       _none ->
         []
@@ -1046,10 +1050,13 @@ defmodule CommaWeb.PluginConnections do
   # Router. The device code goes to the client sealed. A scan that connected
   # its bot but did not get to install the plugin is finished here, not made
   # again.
+  # A Team Workspace whose organization has its own app of the provider
+  # needs no bot: the plugin installs and the member signs in with that app.
   defp begin_scan(user, session, workspace_id, plugin_id, plugin) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
-         {:ok, connected?} <- owner_bot?(workspace, plugin_id) do
-      if connected? do
+         {:ok, connected?} <- owner_bot?(workspace, plugin_id),
+         {:ok, org_app?} <- org_app?(workspace, plugin_id) do
+      if connected? or org_app? do
         with {:ok, installed} <- Plugins.install(user, session, workspace_id, plugin_id) do
           member_sign_in(user, workspace, plugin_id, installed)
         end
@@ -1078,6 +1085,27 @@ defmodule CommaWeb.PluginConnections do
 
   defp owner_bot?(workspace, plugin_id) do
     with {:ok, connect} <- owner_connect(workspace, plugin_id), do: {:ok, connect != nil}
+  end
+
+  defp team?(workspace), do: workspace["kind"] == "team"
+
+  defp present?(value), do: is_binary(value) and value != ""
+
+  # Whether a Team Workspace's organization configured its own Feishu or Lark
+  # OAuth app (`BridgeForTeams.OrgOAuthApps`, kept as the org tenant's
+  # provider app). The deployment's default app never counts, and a
+  # Workspace whose tenant is not its organization's has none.
+  defp org_app?(workspace, plugin_id) do
+    if team?(workspace) and present?(workspace["salix_tenant_id"]) and
+         workspace["salix_tenant_id"] == workspace["org_salix_tenant_id"] do
+      case OAuthApps.get_own(workspace["salix_tenant_id"], plugin_id) do
+        {:ok, _app} -> {:ok, true}
+        {:error, :not_configured} -> {:ok, false}
+        {:error, _reason} -> {:error, :plugins_unavailable}
+      end
+    else
+      {:ok, false}
+    end
   end
 
   defp owner_connect(workspace, plugin_id) do
@@ -1149,17 +1177,22 @@ defmodule CommaWeb.PluginConnections do
   # Routine reads for them. With `rescan_on_refusal`, an app made before it
   # asked for the user scopes is updated by a new scan first, which then asks
   # for the sign-in.
+  #
+  # A Team Workspace signs its member in with the organization's own app when
+  # it has one (`member_app/2`), with the Workspace's own bot app when it has
+  # none, and fails closed and says so without either: never with a default
+  # app or another organization's.
   defp member_sign_in(user, workspace, plugin_id, plugin, opts \\ []) do
     with true <- workspace["owner_user_id"] == user["id"],
          true <-
            opts[:again] == true or
              member_sign_in_state(workspace, user["id"], plugin_id) != "ready",
-         {:ok, %{"connect_id" => connect_id} = connect} <- owner_connect(workspace, plugin_id) do
+         {:ok, app} <- member_app(workspace, plugin_id) do
       case SalixWeb.OAuthFlow.begin_member_device(
              workspace["salix_tenant_id"],
              plugin_id,
              SalixIM.Provider.Lark.Registration.member_scopes(plugin_id),
-             member_app_source(workspace, connect_id)
+             member_app_source(workspace, user, app)
            ) do
         {:ok, begun} ->
           {:ok,
@@ -1169,73 +1202,139 @@ defmodule CommaWeb.PluginConnections do
              "url" => begun.url,
              "intervalS" => begun.interval_s,
              "expiresInS" => begun.expires_in_s,
-             "token" => seal_member_sign_in(plugin_id, connect_id, begun.device_code)
+             "token" =>
+               seal_member_sign_in(plugin_id, sealed_app(workspace, app), begun.device_code)
            })}
 
         {:error, reason} ->
-          if match?({:device_refused, _}, reason) and opts[:rescan_on_refusal] do
-            scan_link(plugin, plugin_id, user, app_id: connect["app_id"])
-          else
-            Logger.warning("#{plugin_id} member sign-in not begun: #{inspect(reason)}")
-            {:ok, install_result(plugin, nil)}
+          cond do
+            app == :organization ->
+              failed_member_sign_in(plugin, plugin_id, reason)
+
+            match?({:device_refused, _}, reason) and opts[:rescan_on_refusal] ->
+              {:bot, connect} = app
+              scan_link(plugin, plugin_id, user, app_id: connect["app_id"])
+
+            true ->
+              Logger.warning("#{plugin_id} member sign-in not begun: #{inspect(reason)}")
+              {:ok, install_result(plugin, nil)}
           end
       end
     else
-      _not_asked -> {:ok, install_result(plugin, nil)}
+      {:error, :no_member_app} ->
+        failed_member_sign_in(
+          plugin,
+          plugin_id,
+          {:precondition_failed, "#{plugin_id} organization app is not configured"}
+        )
+
+      _not_asked ->
+        {:ok, install_result(plugin, nil)}
     end
   end
 
-  defp ask_member_sign_in(user, session, workspace, plugin_id, connect_id, code) do
+  defp failed_member_sign_in(plugin, plugin_id, reason) do
+    Logger.warning("#{plugin_id} member sign-in not begun: #{inspect(reason)}")
+
+    {:ok,
+     registration_result(plugin, %{
+       "state" => "failed",
+       "step" => "member",
+       "error" => member_sign_in_error(reason)
+     })}
+  end
+
+  # A registration with the organization's app seals its Team Workspace in
+  # place of a bot's connect: only that Workspace asks it, with that app.
+  # One with a bot's connect is asked with that bot's app, which must still
+  # be this Workspace's (`SalixWeb.OAuthFlow`).
+  defp ask_member_sign_in(user, session, workspace, plugin_id, sealed, code) do
     with {:ok, plugin} <- installed_plugin(user, session, workspace["id"], plugin_id),
          true <- workspace["owner_user_id"] == user["id"] || {:error, :not_found} do
-      answer =
-        SalixWeb.OAuthFlow.poll_member_device(
-          workspace["salix_tenant_id"],
-          workspace["default_group_id"],
-          plugin_id,
-          code,
-          member_app_source(workspace, connect_id),
-          %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
-          CommaWeb.RecommendationPreviewCatalog.binding_alias(plugin_id)
-        )
+      app = if team?(workspace) and sealed == workspace["id"], do: :organization, else: sealed
+      poll_member_sign_in(user, workspace, plugin_id, plugin, app, code)
+    end
+  end
 
-      case answer do
-        # The Routine finds the new source by its discovery, as after an install.
-        {:ok, _completion} ->
-          with :ok <- enqueue_recommendation_discovery(user, workspace["id"]),
-               do: {:ok, install_result(plugin, nil)}
+  defp poll_member_sign_in(user, workspace, plugin_id, plugin, app, code) do
+    answer =
+      SalixWeb.OAuthFlow.poll_member_device(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        plugin_id,
+        code,
+        member_app_source(workspace, user, app),
+        %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        CommaWeb.RecommendationPreviewCatalog.binding_alias(plugin_id)
+      )
 
-        kind when kind in [:pending, :slow_down] ->
-          {:ok,
-           registration_result(plugin, %{
-             "state" => "waiting",
-             "step" => "member",
-             "slowDown" => kind == :slow_down,
-             "token" => seal_member_sign_in(plugin_id, connect_id, code)
-           })}
+    case answer do
+      # The Routine finds the new source by its discovery, as after an install.
+      {:ok, _completion} ->
+        with :ok <- enqueue_recommendation_discovery(user, workspace["id"]),
+             do: {:ok, install_result(plugin, nil)}
 
-        {:error, state} when state in [:denied, :expired] ->
-          {:ok,
-           registration_result(plugin, %{"state" => Atom.to_string(state), "step" => "member"})}
+      kind when kind in [:pending, :slow_down] ->
+        {:ok,
+         registration_result(plugin, %{
+           "state" => "waiting",
+           "step" => "member",
+           "slowDown" => kind == :slow_down,
+           "token" => seal_member_sign_in(plugin_id, sealed_app(workspace, app), code)
+         })}
 
-        {:error, reason} ->
-          Logger.warning("#{plugin_id} member sign-in failed: #{inspect(reason)}")
+      {:error, state} when state in [:denied, :expired] ->
+        {:ok,
+         registration_result(plugin, %{"state" => Atom.to_string(state), "step" => "member"})}
 
-          {:ok,
-           registration_result(plugin, %{
-             "state" => "failed",
-             "step" => "member",
-             "error" => member_sign_in_error(reason)
-           })}
-      end
+      {:error, reason} ->
+        Logger.warning("#{plugin_id} member sign-in failed: #{inspect(reason)}")
+
+        {:ok,
+         registration_result(plugin, %{
+           "state" => "failed",
+           "step" => "member",
+           "error" => member_sign_in_error(reason)
+         })}
     end
   end
 
   defp member_sign_in_error({:device_refused, code}), do: code
   defp member_sign_in_error({_kind, message}) when is_binary(message), do: message
   defp member_sign_in_error(message) when is_binary(message), do: message
+  defp member_sign_in_error(_reason), do: "sign_in_unavailable"
 
-  defp member_app_source(workspace, connect_id),
+  # The app a member signs in with: `:organization` for a Team Workspace whose
+  # organization has its own app, else `{:bot, connect}` for the Workspace's
+  # own bot. A Team Workspace with neither has none (`:no_member_app`).
+  defp member_app(workspace, plugin_id) do
+    with {:ok, org_app?} <- org_app?(workspace, plugin_id) do
+      if org_app? do
+        {:ok, :organization}
+      else
+        case owner_connect(workspace, plugin_id) do
+          {:ok, %{"connect_id" => _} = connect} -> {:ok, {:bot, connect}}
+          {:ok, nil} -> if team?(workspace), do: {:error, :no_member_app}, else: :none
+          error -> error
+        end
+      end
+    end
+  end
+
+  defp sealed_app(workspace, :organization), do: workspace["id"]
+  defp sealed_app(_workspace, {:bot, %{"connect_id" => connect_id}}), do: connect_id
+  defp sealed_app(_workspace, connect_id) when is_binary(connect_id), do: connect_id
+
+  # The organization's app confirms only the member's own account: the one
+  # its directory names for the member's verified email, which their Team
+  # binding was claimed with (`SalixWeb.OAuthFlow`).
+  defp member_app_source(_workspace, user, :organization),
+    do: %{"kind" => "tenant_oauth_app", "member_email" => user["email"]}
+
+  defp member_app_source(workspace, user, {:bot, %{"connect_id" => connect_id}}),
+    do: member_app_source(workspace, user, connect_id)
+
+  defp member_app_source(workspace, _user, connect_id),
     do: %{
       "kind" => "lark_im_connect",
       "group_id" => workspace["default_group_id"],

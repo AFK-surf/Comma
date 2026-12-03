@@ -48,5 +48,8 @@ describe("replyExcerpt", () => {
     expect(replyExcerpt(target, messagesApi)).toBe(
       "Review the options Choose the interaction mode"
     );
+    expect(replyExcerpt(target, messagesApi, { preferQuestion: true })).toBe(
+      "Choose the interaction mode"
+    );
   });
 });

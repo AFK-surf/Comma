@@ -159,6 +159,16 @@ defmodule Comma.Stations.Members do
   end
 
   @impl true
+  def personal_sandbox_owner?(tenant, group, user) do
+    case role(tenant, group, user) do
+      {:ok, role} -> not read_only_role?(role)
+      :none -> false
+    end
+  rescue
+    DBConnection.OwnershipError -> false
+  end
+
+  @impl true
   def member(tenant_id, group_id, user_id) do
     with {:ok, _role} <- role(tenant_id, group_id, user_id),
          {:ok, user} <- Comma.Accounts.get_user(user_id) do

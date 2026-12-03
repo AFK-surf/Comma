@@ -21,57 +21,6 @@ defmodule CommaWeb.ProactiveExecutionTest do
     }
   ]
 
-  @station_rows [
-    %{
-      station_id: "stn_mini",
-      device_id: "dev_mini",
-      thread: "CHAT/1795577429.312000",
-      title: "Fix Cue PR #5590 billing sandbox allowlist",
-      status: "in_progress",
-      created_by: "kai@example.com",
-      last_activity_at: @now_ms - 600_000,
-      waits_for: [],
-      note: "Investigating AFK-surf/Cue PR #5590 staging smoke-test allowlist",
-      url: "https://still.fail/chats/c_pr5590"
-    },
-    %{
-      station_id: "stn_offline",
-      device_id: "dev_offline",
-      thread: "CHAT/offline_1",
-      title: "Cue PR #5590 old thread",
-      status: "in_progress",
-      created_by: "kai@example.com",
-      last_activity_at: @now_ms - 300_000,
-      waits_for: [],
-      note: "Offline machine chat",
-      url: "https://still.fail/chats/c_offline"
-    },
-    %{
-      station_id: "stn_mini",
-      device_id: "dev_mini",
-      thread: "CHAT/other_user",
-      title: "Fix Cue PR #5590 billing sandbox",
-      status: "in_progress",
-      created_by: "teammate@example.com",
-      last_activity_at: @now_ms - 100_000,
-      waits_for: [],
-      note: "Another person's chat must not leak",
-      url: "https://still.fail/chats/c_other"
-    },
-    %{
-      station_id: "stn_mini",
-      device_id: "dev_mini",
-      thread: "CHAT/archived",
-      title: "Fix Cue PR #5590 billing sandbox",
-      status: "archived",
-      created_by: "kai@example.com",
-      last_activity_at: @now_ms - 100_000,
-      waits_for: [],
-      note: "Archived chat must not be suggested",
-      url: "https://still.fail/chats/c_archived"
-    }
-  ]
-
   describe "ProactiveExecution.extract_github_target/3" do
     test "uses canonical item URL, structured GitHub linked/research URLs, or portrait-watched repos; ignores arbitrary body links" do
       # Arbitrary third-party GitHub URL inside email body or web_page must NOT be adopted as a repo target.
@@ -122,11 +71,28 @@ defmodule CommaWeb.ProactiveExecutionTest do
                %{}
              ) ==
                nil
+
+      # Speculative research matches (such as local_context pool snippets) never bind sandbox_pr.
+      research_only_ev = %{
+        "research" => [
+          %{
+            "source" => "local_context",
+            "matches" => [
+              %{
+                "app" => "GitHub",
+                "url" => "https://github.com/AFK-surf/Cue/pull/5590"
+              }
+            ]
+          }
+        ]
+      }
+
+      assert ProactiveExecution.extract_github_target(random_body, research_only_ev) == nil
     end
   end
 
   describe "ProactiveExecution.build/3" do
-    test "matches connected owner station chat and GitHub PR sandbox in priority order" do
+    test "grounds GitHub PR sandbox and connected station actions while excluding offline stations" do
       item = %{
         "decision" => "interrupt",
         "role" => "act",
@@ -139,10 +105,7 @@ defmodule CommaWeb.ProactiveExecutionTest do
 
       exec =
         ProactiveExecution.build(item, %{}, %{
-          stations: @stations,
-          station_rows: @station_rows,
-          owner_email: "kai@example.com",
-          now_ms: @now_ms
+          stations: @stations
         })
 
       assert exec["actionable"] == true
@@ -156,61 +119,20 @@ defmodule CommaWeb.ProactiveExecutionTest do
       assert [%{"device_id" => "dev_mini", "name" => "Pengs-Mac-Mini-2"}] =
                exec["connected_stations"]
 
-      # Connected owner chat ranks first; other user and archived rows are excluded.
-      task_ids = Enum.map(exec["station_tasks"], & &1["task_id"])
-      assert hd(task_ids) == "station:stn_mini:CHAT/1795577429.312000"
-      refute Enum.any?(task_ids, &String.contains?(&1, "other_user"))
-      refute Enum.any?(task_ids, &String.contains?(&1, "archived"))
+      refute Map.has_key?(exec, "station_tasks")
 
-      # Suggested actions never offer an offline station; they offer continue_station_task + sandbox_pr.
       assert [
-               %{
-                 "kind" => "continue_station_task",
-                 "tool" => "im_api.internal.send_message",
-                 "conversation_id" => "station:stn_mini:CHAT/1795577429.312000"
-               },
                %{
                  "kind" => "sandbox_pr",
                  "tool" => "im_api.internal.task.create",
                  "runs_on" => %{"kind" => "sandbox"},
                  "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 5590}
-               }
-             ] = exec["suggested_actions"]
-    end
-
-    test "falls back to sandbox_pr and new_station_task when no active station chat matches" do
-      item = %{
-        "decision" => "interrupt",
-        "role" => "act",
-        "toolkit" => "github",
-        "title" => "PR #12 failing Android shader test",
-        "url" => "https://github.com/motion-space/medalsmith/pull/12",
-        "assessment" => %{"role" => "act", "code" => false, "cost" => "Release blocked"}
-      }
-
-      exec =
-        ProactiveExecution.build(item, %{}, %{
-          stations: @stations,
-          station_rows: @station_rows,
-          owner_email: "kai@example.com",
-          now_ms: @now_ms
-        })
-
-      assert exec["actionable"] == true
-      assert exec["station_tasks"] == nil
-
-      assert [
-               %{
-                 "kind" => "sandbox_pr",
-                 "repo" => %{
-                   "owner" => "motion-space",
-                   "name" => "medalsmith",
-                   "pull_request" => 12
-                 }
                },
                %{
                  "kind" => "new_station_task",
-                 "runs_on" => %{"kind" => "station", "device_id" => "dev_mini"}
+                 "tool" => "im_api.internal.task.create",
+                 "runs_on" => %{"kind" => "station", "device_id" => "dev_mini"},
+                 "station" => "Pengs-Mac-Mini-2"
                }
              ] = exec["suggested_actions"]
     end
@@ -231,99 +153,8 @@ defmodule CommaWeb.ProactiveExecutionTest do
           }
         }
 
-        assert ProactiveExecution.build(item, %{}, %{
-                 stations: @stations,
-                 station_rows: [],
-                 owner_email: "kai@example.com",
-                 now_ms: @now_ms
-               }) == nil
+        assert ProactiveExecution.build(item, %{}, %{stations: @stations}) == nil
       end
-    end
-
-    test "fails closed on nil owner/creator, excludes done chats, and does not substring-match short repo names" do
-      item = %{
-        "decision" => "interrupt",
-        "role" => "act",
-        "toolkit" => "github",
-        "title" => "Cue PR #5590 needs allowlist review",
-        "url" => "https://github.com/AFK-surf/Cue/pull/5590",
-        "assessment" => %{"role" => "act", "code" => false, "cost" => "Blocks release"}
-      }
-
-      extra_rows = [
-        %{
-          station_id: "stn_mini",
-          device_id: "dev_mini",
-          thread: "CHAT/done_row",
-          title: "Fix AFK-surf/Cue PR #5590",
-          status: "done",
-          created_by: "kai@example.com",
-          last_activity_at: @now_ms - 60_000,
-          note: "Already completed"
-        },
-        %{
-          station_id: "stn_mini",
-          device_id: "dev_mini",
-          thread: "CHAT/nil_creator",
-          title: "Fix AFK-surf/Cue PR #5590",
-          status: "in_progress",
-          created_by: nil,
-          last_activity_at: @now_ms - 60_000,
-          note: "Missing creator must fail closed"
-        },
-        %{
-          station_id: "stn_mini",
-          device_id: "dev_mini",
-          thread: "CHAT/rescue_false_pos",
-          title: "Mountain rescue checklist",
-          status: "in_progress",
-          created_by: "kai@example.com",
-          last_activity_at: @now_ms - 60_000,
-          note: "Prepare rescue gear"
-        }
-      ]
-
-      # Unknown owner_email fails closed (no station tasks matched).
-      exec_nil_owner =
-        ProactiveExecution.build(item, %{}, %{
-          stations: @stations,
-          station_rows: @station_rows,
-          owner_email: nil
-        })
-
-      assert exec_nil_owner["station_tasks"] == nil
-
-      # Done row, nil-creator row, and substring "rescue" row are all excluded.
-      exec =
-        ProactiveExecution.build(item, %{}, %{
-          stations: @stations,
-          station_rows: extra_rows,
-          owner_email: "kai@example.com"
-        })
-
-      assert exec["station_tasks"] == nil
-
-      # Bound device owner email is matched fail-closed.
-      bound_row = %{
-        station_id: "stn_mini",
-        device_id: "dev_mini",
-        thread: "CHAT/bound_owner",
-        title: "Fix AFK-surf/Cue PR #5590 allowlist",
-        status: "in_progress",
-        created_by: "peng@stillfail.example",
-        last_activity_at: @now_ms - 60_000,
-        note: "Working on AFK-surf/Cue PR #5590"
-      }
-
-      exec_bound =
-        ProactiveExecution.build(item, %{}, %{
-          stations: @stations,
-          station_rows: [bound_row],
-          owner_email: "kai@example.com",
-          device_owner_emails: %{"dev_mini" => "peng@stillfail.example"}
-        })
-
-      assert [%{"task_id" => "station:stn_mini:CHAT/bound_owner"}] = exec_bound["station_tasks"]
     end
 
     test "marks pre-meeting brief signal and cross-source draft conflict signal as actionable" do
@@ -336,8 +167,7 @@ defmodule CommaWeb.ProactiveExecutionTest do
         "assessment" => %{"role" => "calendar", "signal" => true, "code" => false, "cost" => ""}
       }
 
-      exec_meeting =
-        ProactiveExecution.build(meeting, %{}, %{stations: [], station_rows: [], now_ms: @now_ms})
+      exec_meeting = ProactiveExecution.build(meeting, %{}, %{stations: []})
 
       assert exec_meeting["actionable"] == true
 
@@ -357,8 +187,7 @@ defmodule CommaWeb.ProactiveExecutionTest do
         }
       }
 
-      exec_conflict =
-        ProactiveExecution.build(conflict, %{}, %{stations: [], station_rows: [], now_ms: @now_ms})
+      exec_conflict = ProactiveExecution.build(conflict, %{}, %{stations: []})
 
       assert exec_conflict["actionable"] == true
       assert [%{"kind" => "draft_task"}] = exec_conflict["suggested_actions"]
@@ -372,12 +201,7 @@ defmodule CommaWeb.ProactiveExecutionTest do
         "assessment" => %{"role" => "act", "code" => true, "cost" => "Expires in 10 minutes"}
       }
 
-      assert ProactiveExecution.build(otp, %{}, %{
-               stations: @stations,
-               station_rows: @station_rows,
-               now_ms: @now_ms
-             }) ==
-               nil
+      assert ProactiveExecution.build(otp, %{}, %{stations: @stations}) == nil
     end
 
     test "ConversationQuestion validates a Router-authored one-tap execution card" do
@@ -444,38 +268,75 @@ defmodule CommaWeb.ProactiveExecutionTest do
              }
     end
 
-    test "rejects station chats naming a conflicting repo owner even when repo name and PR number collide" do
-      item = %{
-        "decision" => "interrupt",
-        "role" => "act",
-        "toolkit" => "github",
-        "title" => "Medalsmith PR #12 blocked on shader export regression",
-        "url" => "https://github.com/motion-space/medalsmith/pull/12",
-        "excerpt" => "Fix transparent PNG export in motion-space/medalsmith PR #12.",
-        "assessment" => %{"role" => "act", "code" => false, "cost" => "Blocks demo"}
+    test "skips closed and merged GitHub PRs in linked evidence and watched excerpts instead of offering sandbox_pr" do
+      meeting_item = %{
+        "decision" => "signal",
+        "role" => "calendar",
+        "relationship" => "upcoming_meeting_prep",
+        "toolkit" => "googlecalendar",
+        "title" => "Cue Team's Stand-up Meeting",
+        "url" => "https://www.google.com/calendar/event?eid=standup",
+        "excerpt" =>
+          "Agenda links: https://github.com/AFK-surf/synchronicity/pull/156 and https://github.com/AFK-surf/Cue/pull/1717",
+        "assessment" => %{"role" => "calendar", "signal" => true, "code" => false, "cost" => ""}
       }
 
-      conflicting_row = %{
-        station_id: "stn_mini",
-        device_id: "dev_mini",
-        thread: "CHAT/conflict-1",
-        title: "Fix otherorg/medalsmith PR #12 shader export",
-        status: "in_progress",
-        created_by: "kai@example.com",
-        last_activity_at: @now_ms - 10_000,
-        note: "Working on otherorg/medalsmith PR #12",
-        url: "https://still.fail/chats/c_conflict"
+      closed_evidence = %{
+        "linked" => [
+          %{
+            "kind" => "github_pull_request",
+            "url" => "https://github.com/AFK-surf/synchronicity/pull/156",
+            "state" => "closed",
+            "merged" => true,
+            "author" => "akinazuki",
+            "merged_at" => "2026-09-13T17:19:19Z"
+          },
+          %{
+            "kind" => "github_pull_request",
+            "url" => "https://github.com/AFK-surf/Cue/pull/1717",
+            "state" => "closed",
+            "merged" => true,
+            "author" => "akinazuki",
+            "merged_at" => "2026-09-14T01:34:16Z"
+          }
+        ]
       }
+
+      assert ProactiveExecution.extract_github_target(meeting_item, closed_evidence, [
+               "AFK-surf/Cue",
+               "AFK-surf/synchronicity"
+             ]) == nil
 
       exec =
-        ProactiveExecution.build(item, %{}, %{
+        ProactiveExecution.build(meeting_item, closed_evidence, %{
           stations: @stations,
-          station_rows: [conflicting_row],
+          station_rows: [],
           owner_email: "kai@example.com",
+          portrait_repos: ["AFK-surf/Cue", "AFK-surf/synchronicity"],
           now_ms: @now_ms
         })
 
-      refute Map.has_key?(exec, "station_tasks")
+      refute Map.has_key?(exec, "github_repo")
+      refute Enum.any?(exec["suggested_actions"], &(&1["kind"] == "sandbox_pr"))
+
+      # When an open PR accompanies closed PRs, only the open PR is selected.
+      mixed_evidence = %{
+        "linked" =>
+          closed_evidence["linked"] ++
+            [
+              %{
+                "kind" => "github_pull_request",
+                "url" => "https://github.com/AFK-surf/Cue/pull/6114",
+                "state" => "open",
+                "merged" => false,
+                "author" => "pengx17"
+              }
+            ]
+      }
+
+      assert ProactiveExecution.extract_github_target(meeting_item, mixed_evidence, [
+               "AFK-surf/Cue"
+             ]) == %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 6114}
     end
   end
 end

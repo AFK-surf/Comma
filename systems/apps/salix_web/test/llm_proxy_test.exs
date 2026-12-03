@@ -186,7 +186,7 @@ defmodule SalixWeb.LLMProxyTest do
 
     SystemsRuntime.put_env(:salix_web, :llm_proxy_before_result, {:error, :metering_failed})
 
-    assert {:error, :metering_failed} =
+    assert {:error, {:billing_check_unavailable, :metering_failed}} =
              LLMProxy.complete(
                agent["agent_id"],
                resolved,
@@ -205,8 +205,10 @@ defmodule SalixWeb.LLMProxyTest do
       {fn -> throw(:provider_throw) end, {:throw, :provider_throw}}
     ]
 
+    ctx = %{entrypoint: "test", billing_account_id: "billing-test"}
+
     for {call, expected_reason} <- cases do
-      assert {:error, ^expected_reason} = LLMProxy.metered(%{entrypoint: "test"}, call)
+      assert {:error, ^expected_reason} = LLMProxy.metered(ctx, call)
       settle_receive({:meter_before, %{entrypoint: "test"}})
       settle_receive({:meter_after, %{entrypoint: "test", status: "error"} = after_fact})
       assert is_binary(after_fact.error)

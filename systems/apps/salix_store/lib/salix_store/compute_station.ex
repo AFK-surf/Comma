@@ -7,22 +7,22 @@ defmodule SalixStore.ComputeStation do
   Workload generation they proved; a current Device alone cannot prove it.
   """
   import Ecto.Query
-  alias SalixStore.{Compute, ComputeGroupStation, Repo}
+  alias SalixStore.{CodingSandboxes, Compute, ComputeGroupStation, Repo}
 
-  def record(%Compute.Workload{kind: "coding_sandbox", spec: spec} = workload) do
-    with %Compute.Environment{owner_type: "task", owner_id: conversation, tenant_id: tenant} <-
+  require CodingSandboxes
+
+  def record(%Compute.Workload{kind: kind, spec: spec} = workload)
+      when CodingSandboxes.is_kind(kind) do
+    with %Compute.Environment{owner_type: type, owner_id: key, tenant_id: tenant} <-
            Repo.get(Compute.Environment, workload.environment_id),
          %Compute.Allocation{} = allocation <-
            Repo.get(Compute.Allocation, workload.allocation_id),
          %Compute.ProviderBinding{provider: "l4es"} <-
            Repo.get(Compute.ProviderBinding, allocation.provider_binding_id),
          true <-
-           spec["tenant_id"] == tenant and spec["conversation_id"] == conversation and
-             workload.owner_ref == %{
-               "kind" => "task",
-               "group_id" => spec["group_id"],
-               "conversation_id" => conversation
-             } do
+           spec["tenant_id"] == tenant and CodingSandboxes.owner_key(type, spec) == key and
+             spec["device_id"] == CodingSandboxes.device_id(key) and
+             workload.owner_ref == CodingSandboxes.owner_ref(type, spec["group_id"], spec) do
       {:ok,
        %{
          "tenant_id" => tenant,
@@ -55,7 +55,7 @@ defmodule SalixStore.ComputeStation do
   end
 
   def device_owner(tenant, group, "dev-sbx-" <> _ = device) do
-    with {:ok, workload} <- SalixStore.CodingSandboxes.get_by_device(tenant, device),
+    with {:ok, workload} <- CodingSandboxes.get_by_device(tenant, device),
          {:ok, %{"tenant_id" => ^tenant, "group_id" => ^group, "device_id" => ^device} = record} <-
            record(workload) do
       {:workload, record}
@@ -227,10 +227,20 @@ defmodule SalixStore.ComputeStation do
              is_nil(w.deletion) and
              w.spec["state"] in ["starting", "ready"] and e.desired_state == "ready" and
              w.generation == e.generation and a.generation == w.generation and
-             a.environment_id == e.id and a.status in ["allocating", "ready"] do
+             a.environment_id == e.id and a.status in ["allocating", "ready"],
+         true <- member_admitted?(w.spec) do
       :ok
     else
       _ -> {:error, :managed_station_not_authorized}
     end
   end
+
+  defp member_admitted?(%{
+         "member_user_id" => member,
+         "tenant_id" => tenant,
+         "group_id" => group
+       }),
+       do: SalixStore.StationMembers.personal_sandbox_owner?(tenant, group, member)
+
+  defp member_admitted?(_spec), do: true
 end

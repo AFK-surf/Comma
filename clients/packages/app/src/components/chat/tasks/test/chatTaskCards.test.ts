@@ -1,10 +1,6 @@
 import type { ChatMessage } from "@comma/core/chat";
 import { expect, it, vi } from "vitest";
-import {
-  ChatTaskCards,
-  settledTaskAnnouncements,
-  taskAnnouncements,
-} from "../chatTaskCards";
+import { ChatTaskCards, taskAnnouncements } from "../chatTaskCards";
 
 function message(
   messageId: string,
@@ -158,32 +154,4 @@ it("notifies no row when a message without a new Task arrives", () => {
 
   expect(cards.taskOf("one")).toBe("a");
   expect(listener).not.toHaveBeenCalled();
-});
-
-it("settles a Task card once the person has written twice since its message", () => {
-  const messages = [
-    message("first", ["a"]),
-    message("ask-1", [], "user"),
-    message("second", ["b"]),
-    message("ask-2", [], "user"),
-    message("reply", []),
-  ];
-
-  expect([...settledTaskAnnouncements(messages, taskAnnouncements(messages))]).toEqual([
-    "first",
-  ]);
-});
-
-it("tells the rows when the person's next message settles a card", () => {
-  const cards = new ChatTaskCards();
-  const first = [message("one", ["a"]), message("ask-1", [], "user")];
-  cards.update(first, true);
-  const listener = vi.fn();
-  cards.subscribe(listener);
-  expect(cards.isSettled("one")).toBe(false);
-
-  cards.update([...first, message("ask-2", [], "user")], true);
-
-  expect(cards.isSettled("one")).toBe(true);
-  expect(listener).toHaveBeenCalledTimes(1);
 });

@@ -105,37 +105,38 @@ A reset advances the Workload generation. Sessions keep input with an unknown ou
 
 ## Coding sandboxes
 
-A sandbox Task (`runs_on {kind: sandbox}`) has its own L4ES VM. Coding Tasks add `repo {owner, name, base_ref?, branch?}`. Use them for GitHub work that needs no named machine or local files. Tasks without `repo` have no checkout, GitHub grant, git identity, diff or pull request.
-Other places and retries reject `repo`. A sandbox-bound Worker's Tasks each take a live-sandbox slot and need configured sandboxes.
+A sandbox Task (`runs_on {kind: sandbox}`) uses a managed L4ES machine. A writable Comma member's Tasks share one machine per Group.
+Collaboration Tasks, requests without a writable Comma member, Tasks with a selected `account_id`, and a second Task on the same repository branch use isolated sandboxes.
+A coding Task adds `repo {owner, name, base_ref?, branch?}` and uses its own worktree.
 
-`SalixWeb.CodingSandboxes` owns lifecycle and turn `facts`. `SalixStore.CodingSandboxes` stores them on the Workload.
-Group Stations and Task sandboxes share execution and connection authorization. Disk/resource policies differ.
+[The domain contract](architecture/DOMAIN_CONCEPTS.md#coding-sandboxes) defines the scope and Task facts.
+`SalixWeb.CodingSandboxes` owns the lifecycle. `SalixStore.CodingSandboxes` stores the Workload and each shared Task attachment.
 
-- Identity: the Task owns an Environment on the tenant's `l4es` Pool, a ProviderBinding, and a `coding_sandbox` Workload.
-  Each run gets an Allocation and advances the Environment and Workload generation.
-  Device `dev-sbx-<task>` is stable. Commands, credentials, account profiles and the platform model need the current authorized Workload connection; old-generation and terminal connections get none.
-- Creation: placement checks a coding Task's repository through the Group's GitHub binding, and the live-sandbox limit: the Workspace's admin override or `SALIX_L4ES_MAX_SANDBOXES` (default 5).
-  A `starting` Workload reserves the sandbox. Creation uses `SALIX_L4ES_IMAGE`, node labels `SALIX_L4ES_LABELS` (none yet), its connect credential and, for coding Tasks, a GitHub grant and the owner's git identity.
-  Its Station connects, gets accounts, then the Task, and checks out a coding Task's branch before the first turn.
-- Calls: L4ES takes a 300-second assertion from `CommaWeb.Coding.L4ESAssertions`. Before a create or terminal, Salix makes non-viewers L4ES members, who sign in with Comma.
-- Checks: each node takes at most 20 Workloads per 15 seconds, with a 2-minute lease. Ready ones: each 5 minutes.
-  A turn without follow-up puts the Task in review; a follow-up makes it active. The sandbox stops after 3 idle minutes in review or ended, else 2 hours, even with local work.
-  Idle shutdown reports unpublished work. Neither it nor turn completion commits or pushes.
-  5 minutes with no heartbeat, or no Task status read after a wake, makes it `failed`. A sandbox L4ES no longer runs is `lost`; an active Task gets one notice.
-- Recovery: a Message resumes a `stopped`, `lost`, `failed` or `ended` sandbox, unless the Task ended: the Router answers. So does a reopen with an unanswered Message. Not a notice, event, or Message in a failed start. L4ES starts it from its disk.
-  A 409-refused start, a failed one on an unused disk (2x) or one pending on its disk 150 s is remade unless stopping; the last is told.
-  Replacement waits until L4ES says the old run stopped. An unknown invite or stop result authorizes no second carrier.
-  A new Station resumes from the pushed branch.
-- Completion: completed, cancelled, failed and archived Tasks end their sandbox. Failed stops retry each minute by name.
-- GitHub (coding Tasks): L4ES holds and Salix renews the token. Initial grants allow repo-wide reads and Task-branch writes. See [Router ACL updates](architecture/DOMAIN_CONCEPTS.md#coding-sandboxes).
-  The agent controls Git writes. Explicit PR creation pushes commits. Mini App deployment also commits.
-- Accounts: a selected `account_id` limits subscription profiles to that account, also when lookup fails.
-- Billing: a start needs the Workspace's credits; VM time is metered ([billing](billing-models.md#sandbox-starts)).
+- Identity. Each machine uses one stable Device and Workload. Each run advances the generation and replaces the connection credential.
+- Creation. Placement checks the repository through the Group's GitHub binding. Each live Workload takes one slot, even one serving several Tasks.
+  The Workspace override or `SALIX_L4ES_MAX_SANDBOXES` sets the limit (default 5).
+  The Station receives its profiles before Salix invites its Tasks. A ready machine accepts another Task without a restart.
+- Access. L4ES takes a 300-second assertion from `CommaWeb.Coding.L4ESAssertions`. Only the owner can open a shared sandbox's terminal.
+- Checks. Each node claims up to 20 Workloads per 15 seconds. Ready Workloads get a five-minute health check.
+  Each Task idles out after three minutes in review or two hours while active, even when its Session waits. The machine stays up while another attached Task needs it.
+  A failed or lost sandbox posts a `sandbox_notice` to active Tasks without waking the Router. Idle shutdown keeps Git work on disk.
+- Keepalive. A Worker can lease its own Task's machine for 1 to 30 days (`internal.task.keepalive`), overriding idle limits ([lease](architecture/DOMAIN_CONCEPTS.md#coding-sandboxes)).
+- Recovery. New work can wake a stopped sandbox for an active Task: not a notice, event, or Message its Station has.
+  L4ES starts it from retained disk once stopped. A fresh Station rebuilds a checkout from the pushed branch.
+- Completion. Ending a shared Task removes its GitHub grant and asks the Station to leave it. Salix retries unconfirmed detachments. Ending an isolated Task stops its sandbox.
+- GitHub. The shared proxy combines the ACL fragments of active Tasks. A coding Task's fragment starts with write access to its repository and branch, a plain Task's empty. The Router can replace or clear it.
+  L4ES holds the token. Salix refreshes it and waits for proxy confirmation before a coding Task starts. Permanent ACL refusals and expired proxy confirmations give the waiting Task a failure notice.
+- Accounts. A selected `account_id` limits the isolated sandbox's profiles to that account, also when lookup fails.
+- Workspace lifecycle. Suspension stops and fences all runs, shared ones too, keeping disks; resumption lets new work restart them at the new L4ES epoch. Retirement deletes disks and blocks starts.
+- Billing: a start needs the Workspace's credits; VM time is metered per 15 minutes ([billing](billing-models.md#sandbox-starts)).
 - Tools: its Session calls Salix as the Worker ([agent runtime](agent-runtime.md#tool-calls-from-a-tasks-station)).
 
-Sandbox disks are unarchived; L4ES can evict stopped ones.
+L4ES can evict stopped NVMe disks. Member sandboxes mount 20 GiB of JuiceFS on R2 at `/persist`. Verify the mount. Keep SQLite local and copy snapshots there.
+A clean stop commits writes. After a crash, L4ES restores the last checkpoint (every 60 to 300 seconds).
+Set `SALIX_L4ES_PERSIST_BYPASS=true` for a separate sandbox on next start. Clear it to reuse the volume.
+Set `SALIX_L4ES_PERSIST_VOLUMES_ENABLED=false` without a volume service.
 
-Session state, changes, history, token use, PRs and terminals use `/v1/comma/workspaces/:id/coding`.
+Session state, changes, history, token use, PRs and terminals: `/v1/comma/workspaces/:id/coding`.
 Deployment and image: [L4ES sandboxes](../systems/DEPLOYMENT.md#l4es-sandboxes).
 
 ## Managed runtime credential binding

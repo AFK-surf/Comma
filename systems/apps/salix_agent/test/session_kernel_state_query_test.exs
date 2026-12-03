@@ -9,6 +9,7 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
   """
   use SystemsClock.Case, async: false
 
+  alias SalixAgent.InternalSession
   alias SalixAgent.InternalSession.State
   alias SalixAgent.Waits
   alias SalixVerifiedKernel.Session, as: Resident
@@ -490,6 +491,61 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
 
     assert ask(fixture("async completed"), :lookup_async_call, "gone") == {:archived, 9}
     assert ask(fixture("async completed"), :lookup_async_call, "nope") == :not_found
+  end
+
+  # Settles one round-owned background result of the active source through the
+  # kernel's completion_wake, as the Session owner commits it.
+  defp settle(session, tool_call_id, siblings) do
+    pending = %{
+      "session_id" => "session-1",
+      "tool_call_id" => tool_call_id,
+      "tool_name" => "search",
+      "trusted_origin_source_message_ids" => ["slack-1"]
+    }
+
+    {events, true, _speculate?} =
+      SalixVerifiedKernel.AgentLoop.completion_wake(
+        nil,
+        siblings,
+        SalixAgent.AsyncToolResults.internal_events(pending, %{"content" => tool_call_id}),
+        InternalSession.query(session, :waiting?)
+      )
+
+    InternalSession.apply_events(session, Enum.filter(events, &(&1["type"] == "queue_append")))
+  end
+
+  test "a sibling's waking result takes along the result whose wake was held for it" do
+    # A Router runs a round with two calls of its current activation while a
+    # scheduled input is queued. The first call settles while its sibling still
+    # runs, so completion_wake holds its wake; the sibling's result wakes.
+    session =
+      InternalSession.open(%{fixture("yieldable provider wait") | wait: nil, status: :active})
+      |> settle("call-first", [nil])
+      |> settle("call-sibling", [])
+
+    {events, true, _hwm} = InternalSession.query(session, :materialize_pending_input_events, 100)
+
+    assert for(%{"type" => "runtime_message"} = event <- events, do: event["runtime_message_id"]) ==
+             ["tool-call-result:call-first", "tool-call-result:call-sibling"]
+
+    assert for(%{"type" => "queue_consume"} = event <- events, do: event["queue_id"]) == [3, 4]
+  end
+
+  for source <- ["wait_for", "auto_wait"] do
+    test "in a #{source} wait the first result wakes while its sibling still runs" do
+      session =
+        InternalSession.open(%{
+          fixture("yieldable provider wait")
+          | wait: Map.put(wait_for_wait(), "source", unquote(source))
+        })
+        |> settle("call-first", [nil])
+
+      {events, true, _hwm} =
+        InternalSession.query(session, :materialize_pending_input_events, 100)
+
+      ids = for %{"type" => "runtime_message"} = event <- events, do: event["runtime_message_id"]
+      assert ids == ["tool-call-result:call-first"]
+    end
   end
 
   test "provider_wait_yield_events refuses a stale snapshot" do

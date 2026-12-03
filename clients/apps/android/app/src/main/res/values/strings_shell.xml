@@ -34,6 +34,7 @@
     <string name="home_filters_applied">已应用 %d 个</string>
     <string name="home_archived_tasks">已归档任务</string>
     <string name="home_loading_tasks">正在加载任务</string>
+    <string name="inbox_load_more_requests">加载更多请求</string>
     <string name="home_load_more">加载更多</string>
     <string name="home_look_further">查看更早的任务</string>
     <string name="home_no_tasks">暂无任务</string>

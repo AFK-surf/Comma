@@ -252,6 +252,42 @@ defmodule Comma.Ports.CftBridge do
               opts :: %{optional(:request_id) => String.t()}
             ) :: {:ok, map()} | {:error, term()}
 
+  @doc """
+  One page (`limit`, `offset`) of the principal's org Agent Swarms with their
+  usage. CFT authorizes the org `owner` live; a `privacy` swarm carries token
+  usage only.
+  """
+  @callback get_team_swarm_usage(
+              principal :: admin_principal(),
+              org_ref :: org_ref(),
+              params :: map(),
+              opts :: %{optional(:request_id) => String.t()}
+            ) :: {:ok, map()} | {:error, term()}
+
+  @doc "One swarm's default Task model, Router model and offered choices (org `owner` only)."
+  @callback get_team_swarm_models(
+              principal :: admin_principal(),
+              org_ref :: org_ref(),
+              swarm_id :: String.t(),
+              opts :: %{optional(:request_id) => String.t()}
+            ) :: {:ok, map()} | {:error, term()}
+
+  @doc "Set or clear a swarm's default Task model (`swarm_id`, `model`; org `owner` only)."
+  @callback set_team_swarm_task_model(
+              principal :: admin_principal(),
+              org_ref :: org_ref(),
+              params :: map(),
+              opts :: %{optional(:request_id) => String.t()}
+            ) :: {:ok, map()} | {:error, term()}
+
+  @doc "Set or clear the model of a swarm's Router (`swarm_id`, `model`; org `owner` only)."
+  @callback set_team_swarm_agent_model(
+              principal :: admin_principal(),
+              org_ref :: org_ref(),
+              params :: map(),
+              opts :: %{optional(:request_id) => String.t()}
+            ) :: {:ok, map()} | {:error, term()}
+
   @doc "The principal's org icon: `%{\"content_type\", \"data\", \"etag\"}` or `{:error, :not_found}`."
   @callback get_team_admin_icon(
               principal :: admin_principal(),
@@ -386,6 +422,15 @@ defmodule Comma.Ports.CftBridge do
   """
   @callback verify_personal_recipient(map()) :: {:ok, map()} | {:error, term()}
 
+  @doc """
+  One page of the active members of `org_id` who have a personal link
+  (`comma_user_id`, `bft_user_id`, `membership_id`, `personal_link_version`
+  and the organization's `name` of the member), after the cursor `next` of
+  the page before (`nil` first): `{:ok, %{members: [...], next: cursor | nil}}`.
+  """
+  @callback list_org_personal_link_members(org_id :: String.t(), cursor :: String.t() | nil) ::
+              {:ok, %{members: [map()], next: String.t() | nil}} | {:error, term()}
+
   @callback personal_project_role(
               org_id :: String.t(),
               project_id :: String.t(),
@@ -415,6 +460,10 @@ defmodule Comma.Ports.CftBridge do
                       get_team_admin_overview: 3,
                       list_team_admin_members: 4,
                       get_team_admin_icon: 3,
+                      get_team_swarm_usage: 4,
+                      get_team_swarm_models: 4,
+                      set_team_swarm_task_model: 4,
+                      set_team_swarm_agent_model: 4,
                       leave_org: 3,
                       get_org_icon: 1,
                       verify_provider_link: 1,
@@ -427,6 +476,7 @@ defmodule Comma.Ports.CftBridge do
                       resolve_personal_sender: 1,
                       personal_member_context: 2,
                       verify_personal_recipient: 1,
+                      list_org_personal_link_members: 2,
                       personal_project_role: 3,
                       personal_conversation_audience: 2,
                       list_personal_dispatch_targets: 1
@@ -513,6 +563,18 @@ defmodule Comma.Ports.CftBridge do
   def get_team_admin_icon(principal, org_ref, opts),
     do: dispatch(:get_team_admin_icon, [principal, org_ref, opts])
 
+  def get_team_swarm_usage(principal, org_ref, params, opts),
+    do: dispatch(:get_team_swarm_usage, [principal, org_ref, params, opts])
+
+  def get_team_swarm_models(principal, org_ref, swarm_id, opts),
+    do: dispatch(:get_team_swarm_models, [principal, org_ref, swarm_id, opts])
+
+  def set_team_swarm_task_model(principal, org_ref, params, opts),
+    do: dispatch(:set_team_swarm_task_model, [principal, org_ref, params, opts])
+
+  def set_team_swarm_agent_model(principal, org_ref, params, opts),
+    do: dispatch(:set_team_swarm_agent_model, [principal, org_ref, params, opts])
+
   def leave_org(principal, org_ref, opts),
     do: dispatch(:leave_org, [principal, org_ref, opts])
 
@@ -550,6 +612,9 @@ defmodule Comma.Ports.CftBridge do
     do: dispatch(:personal_member_context, [org_id, bft_user_id])
 
   def verify_personal_recipient(params), do: dispatch(:verify_personal_recipient, [params])
+
+  def list_org_personal_link_members(org_id, cursor),
+    do: dispatch(:list_org_personal_link_members, [org_id, cursor])
 
   def personal_project_role(org_id, project_id, bft_user_id),
     do: dispatch(:personal_project_role, [org_id, project_id, bft_user_id])

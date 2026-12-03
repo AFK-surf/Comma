@@ -16,7 +16,9 @@ defmodule BridgeForTeams.ProjectIMConnects do
   Salix polls it, and serves no chat until an admin allows one. A WeCom AI bot
   needs its Bot ID and Secret, which its connect owns; Salix holds the bot's
   long connection, so it has no callback address. Connect lifecycle
-  (disable/enable/delete) is provider-neutral.
+  (disable/enable/delete) is provider-neutral. A `"cxo"` or `"privacy"`
+  Project takes only Feishu and Lark connects
+  (`:unsupported_provider`).
   """
   require Logger
 
@@ -244,6 +246,7 @@ defmodule BridgeForTeams.ProjectIMConnects do
       with {:ok, org, project} <- fetch_org_project(org_id, project_id),
            :ok <- ensure_group_ready(project),
            :ok <- validate_provider(provider),
+           :ok <- validate_provider_for_kind(project, provider),
            {:ok, credentials} <- validate_required(provider, attrs),
            :ok <- validate_inbound_agent(project, provider, credentials),
            {:ok, connects} <- list_from_salix(project, provider) do
@@ -261,6 +264,8 @@ defmodule BridgeForTeams.ProjectIMConnects do
 
         case result do
           {:ok, connect} ->
+            sync_inbound_principals(project, provider)
+
             maybe_record_project_im_audit(
               project_im_action(provider, connect_action(connect, "updated")),
               org,
@@ -437,6 +442,7 @@ defmodule BridgeForTeams.ProjectIMConnects do
       with {:ok, org, project} <- fetch_org_project(org_id, project_id),
            :ok <- ensure_group_ready(project),
            :ok <- validate_provider(provider),
+           :ok <- validate_provider_for_kind(project, provider),
            {:ok, credentials} <- validate_required(provider, attrs),
            :ok <- validate_inbound_agent(project, provider, credentials) do
         result =
@@ -454,6 +460,9 @@ defmodule BridgeForTeams.ProjectIMConnects do
 
         case result do
           {:ok, connect} ->
+            # New credentials may name another app, whose open_ids differ.
+            sync_inbound_principals(project, provider)
+
             maybe_record_project_im_audit(
               project_im_action(provider, "updated"),
               org,
@@ -969,6 +978,8 @@ defmodule BridgeForTeams.ProjectIMConnects do
 
         case result do
           {:ok, _} ->
+            if fun == :enable_im_connect, do: sync_inbound_principals(project, provider)
+
             maybe_record_project_im_audit(
               project_im_action(provider, lifecycle),
               org,
@@ -1260,6 +1271,35 @@ defmodule BridgeForTeams.ProjectIMConnects do
       other -> other
     end
   end
+
+  # A `"cxo"` or `"privacy"` Swarm binds only Feishu or Lark: those inbound
+  # paths pass `SalixIM.LarkSuiteInboundGate`, and no other provider has one.
+  # A Feishu or Lark connect the Group gains (made, resynced, given new
+  # credentials or enabled) needs
+  # its lead principals, and a `"cxo"` Group's owner whitelist, projected onto
+  # it (`BridgeForTeams.InboundPrincipals`). The outbox row retries on its own;
+  # a failed insert only waits for the next membership write.
+  defp sync_inbound_principals(%Project{kind: kind} = project, provider)
+       when kind in ["standard", "cxo"] and provider in ["feishu", "lark"] do
+    case BridgeForTeams.InboundPrincipals.enqueue(project.id) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("project_im_connect_inbound_sync_enqueue_failed",
+          project_id: project.id,
+          reason: inspect(reason)
+        )
+    end
+  end
+
+  defp sync_inbound_principals(_project, _provider), do: :ok
+
+  defp validate_provider_for_kind(%Project{kind: kind}, provider)
+       when kind in ["cxo", "privacy"] and provider not in ["feishu", "lark"],
+       do: {:error, :unsupported_provider}
+
+  defp validate_provider_for_kind(_project, _provider), do: :ok
 
   defp ensure_group_ready(%Project{salix_group_id: group_id}) do
     if blank?(group_id), do: {:error, :group_not_ready}, else: :ok

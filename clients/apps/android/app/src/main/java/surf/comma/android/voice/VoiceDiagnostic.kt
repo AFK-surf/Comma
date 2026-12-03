@@ -14,6 +14,8 @@ data class VoiceDiagnostic(
         Started, FirstAudio, OutputClear, ServerError, SessionEnded, SocketClose, TransportFailure, PlaybackRejected,
         // Calls the client itself ends, so a terminal result always names its cause.
         SubprotocolRejected, AudioFormatRejected, InvalidDownlink, MarkOverflow, SendFailed,
+        // A connected call's transport dropped, and what came of reattaching it.
+        ConnectionLost, Resumed, ResumeRejected, ResumeExpired,
     }
 }
 

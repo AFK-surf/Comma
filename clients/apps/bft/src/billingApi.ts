@@ -13,6 +13,18 @@ export const autoTopupSchema = z.object({
   paused_at: optionalText,
 });
 
+const autoTopupJobSchema = z.object({
+  id: z.string(),
+  amount_credits: credits,
+  amount_cents: z.number().int(),
+  currency: z.string(),
+  status: z.string(),
+  failure_code: optionalText,
+  triggered_balance_credits: optionalCredits,
+  inserted_at: z.string(),
+  updated_at: z.string(),
+});
+
 export const billingOverviewSchema = z.object({
   remaining_credits: credits,
   expiring_credits: credits,
@@ -23,19 +35,12 @@ export const billingOverviewSchema = z.object({
     last4: optionalText,
   }),
   auto_topup: autoTopupSchema,
-  recent_auto_topups: z.array(
-    z.object({
-      id: z.string(),
-      amount_credits: credits,
-      amount_cents: z.number().int(),
-      currency: z.string(),
-      status: z.string(),
-      failure_code: optionalText,
-      triggered_balance_credits: optionalCredits,
-      inserted_at: z.string(),
-      updated_at: z.string(),
-    })
-  ),
+  recent_auto_topups: z.array(autoTopupJobSchema),
+});
+
+/** Saved settings, and the top-up the save started at once (below the threshold). */
+export const autoTopupSaveSchema = autoTopupSchema.extend({
+  triggered_topup: autoTopupJobSchema.nullable().optional(),
 });
 
 export const billingChatChannels = ["slack", "feishu", "lark"] as const;
@@ -143,6 +148,7 @@ export const billingAuditSchema = z.object({
 
 export type BillingOverview = z.infer<typeof billingOverviewSchema>;
 export type BillingAutoTopup = z.infer<typeof autoTopupSchema>;
+export type BillingAutoTopupSaved = z.infer<typeof autoTopupSaveSchema>;
 export type BillingAutoTopupUpdate = Omit<
   BillingAutoTopup,
   "paused_reason" | "paused_at"

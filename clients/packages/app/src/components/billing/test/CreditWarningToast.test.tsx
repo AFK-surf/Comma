@@ -127,3 +127,16 @@ it("reads again on focus while the page shows, not while it is hidden, and follo
   view.rerender(t.show(<CreditWarningToast workspaceId="other" active />));
   await waitFor(() => expect(t.watching).toContain("other"));
 });
+
+it("keeps a Team Workspace's spent pool above the input instead of a toast, until the core lifts it", async () => {
+  const t = setup({ percent: 0, threshold: 0, scope: "team_pool_exhausted" });
+  render(t.show(<CreditWarningToast workspaceId="team" active />));
+  const notice = await screen.findByTestId("team-credits-notice");
+  expect(notice).toHaveTextContent("Organization credit pool depleted");
+  expect(within(notice).getByRole("button", { name: "View usage" })).toBeVisible();
+  expect(screen.queryByTestId("out-of-credits")).toBeNull();
+
+  act(() => t.core.emit("creditWarning", null));
+  await waitFor(() => expect(screen.queryByTestId("team-credits-notice")).toBeNull());
+  expect(t.named("billing.dismissWarning")).toEqual([]);
+});

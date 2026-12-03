@@ -18,6 +18,7 @@ defmodule Comma.ReleaseAdapterE2ETest do
   @product_state_cutover 20_260_723_000_003
   @external_activity_revision_cutover 20_260_807_000_101
   @pending_binding_repair 20_990_101_000_007
+  @slow_statement 20_990_101_000_009
   @analytics_a 20_990_102_000_001
   @analytics_b 20_990_102_000_002
   @analytics_partial 20_990_102_000_003
@@ -137,6 +138,8 @@ defmodule Comma.ReleaseAdapterE2ETest do
   end
 
   test "cold aggregate Salix migration leaves cutovers a supervised Repo" do
+    assert {:ok, _} = Application.ensure_all_started(:salix_im)
+    im_supervisor = SystemsRuntime.Proc.whereis(SalixIM.Supervisor)
     previous_subsystems = SystemsRuntime.get_env(:comma, :enabled_subsystems)
     SystemsRuntime.put_env(:comma, :enabled_subsystems, [:salix])
 
@@ -155,6 +158,7 @@ defmodule Comma.ReleaseAdapterE2ETest do
 
     assert :ok = Comma.Release.migrate()
     assert SystemsRuntime.Proc.whereis(SalixStore.Repo)
+    assert SystemsRuntime.Proc.whereis(SalixIM.Supervisor) == im_supervisor
 
     assert Enum.any?(Supervisor.which_children(SalixStore.Supervisor), fn
              {_id, pid, _type, [SalixStore.Repo]} when SystemsRuntime.Proc.is_process(pid) -> true
@@ -617,6 +621,49 @@ defmodule Comma.ReleaseAdapterE2ETest do
     refute ecto_applied?(@ecto_b)
     assert clickhouse_applied?(clickhouse_database, @analytics_a)
     refute clickhouse_applied?(clickhouse_database, @analytics_b)
+  end
+
+  test "a step's statements run under the manifest timeoutSeconds, not the Repo default" do
+    dir = Process.get(:comma_release_adapter_e2e_migration_dir)
+
+    # A direct `repo().query!` statement of 2 s, like the concurrent index
+    # builds of salix-20261203151100. The test Repo default (15 s) would let
+    # it pass.
+    File.write!(Path.join(dir, "#{@slow_statement}_comma_release_e2e_slow.exs"), """
+    defmodule Comma.ReleaseE2E.SlowStatement do
+      use Ecto.Migration
+      @disable_ddl_transaction true
+      @disable_migration_lock true
+      def up, do: repo().query!("SELECT pg_sleep(2)", [])
+    end
+    """)
+
+    id = "billing-#{@slow_statement}"
+
+    manifest = fn seconds ->
+      %{"steps" => [%{"id" => id, "execution" => %{"timeoutSeconds" => seconds}}]}
+    end
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "DELETE FROM schema_migrations WHERE version = $1",
+        [@slow_statement]
+      )
+    end)
+
+    # The pool deadline cancels the statement on the server. The client sees
+    # either the cancel or the closed connection, whichever arrives first.
+    error =
+      catch_error(Comma.Release.execute_authorized_schema_steps([id], manifest: manifest.(1)))
+
+    assert match?(%Postgrex.Error{postgres: %{code: :query_canceled}}, error) or
+             match?(%DBConnection.ConnectionError{}, error)
+
+    refute ecto_applied?(@slow_statement)
+
+    assert :ok = Comma.Release.execute_authorized_schema_steps([id], manifest: manifest.(10))
+    assert ecto_applied?(@slow_statement)
   end
 
   test "manifest-authorized stages can apply a lower Ecto version after a higher version" do

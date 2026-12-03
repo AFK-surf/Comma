@@ -221,4 +221,30 @@ defmodule Comma.TeamWorkspaceOrgProjectionTest do
       assert {:error, :invalid_org_projection} = TeamWorkspaces.apply_org_projection(params)
     end
   end
+
+  test "apply_org_projection broadcasts team_org_changed only when org rows advance", ctx do
+    org_id = ctx.org_id
+    assert :ok = TeamWorkspaces.subscribe_org(%{"kind" => "team", "org_id" => org_id})
+
+    hash = String.duplicate("cd", 32)
+
+    assert {:ok, %{org_rows: 2, member_rows: 0}} =
+             TeamWorkspaces.apply_org_projection(%{
+               org_id: org_id,
+               version: 1,
+               org: org_snapshot("Acme", %{"icon_hash" => hash})
+             })
+
+    assert_received {:team_org_changed, ^org_id}
+
+    # Stale/same-version replay updates zero rows and must not broadcast.
+    assert {:ok, %{org_rows: 0, member_rows: 0}} =
+             TeamWorkspaces.apply_org_projection(%{
+               org_id: org_id,
+               version: 1,
+               org: org_snapshot("Acme", %{"icon_hash" => hash})
+             })
+
+    refute_received {:team_org_changed, ^org_id}
+  end
 end

@@ -1,10 +1,11 @@
 defmodule SalixWeb.L4ESRecent do
   @moduledoc """
   What this node recently made true in an L4ES workspace (`SalixWeb.L4ES`):
-  that it has the release's sandbox image, and that its members are a given
-  set. Each sandbox create asks for both; while an entry is fresh (10
-  minutes), the calls that would find it so are skipped. A changed member
-  set replaces that workspace's remembered set after sync. Another image has its own entry.
+  that it has the release's sandbox image, that its members are a given set
+  at an epoch, and what its epoch is. Each sandbox create asks for them;
+  while an entry is fresh (10 minutes), the calls that would find it so are
+  skipped. A changed member set replaces that workspace's remembered set
+  after sync. Another image, or another epoch's members, has its own entry.
 
   L4ES stays the source of truth: a change made in L4ES itself is found at
   the latest when the entry expires, and a create L4ES refuses forgets the

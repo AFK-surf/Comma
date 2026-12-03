@@ -11,11 +11,17 @@ defmodule SalixAgent.Tools.GroupSearch do
   Only a supervisor of the caller Group (`ifc.supervisors`, set on the Data
   policy page) may have the agent search or read, directly or through a
   schedule or Loop they created. Every call checks that each input of the turn
-  (`source_message_ids`) has a sealed origin naming it, and that every origin's
-  person (`SalixAgent.Principal.from_origin/1`; a schedule's or Loop's sealed
-  creator) is a current supervisor. A turn with an input that has no sealed origin, with
-  anyone else's message, an automation whose creator is not a supervisor, or a
-  Group record that cannot be read is refused.
+  that asks something (`source_message_ids` less the staged `no_wake` context in
+  `context_only_source_message_ids`) has a sealed origin naming it, and that
+  every origin's person (`SalixAgent.Principal.from_origin/1`; a schedule's or
+  Loop's sealed creator) is a current supervisor, and in a `"cxo"` Group also
+  an Organization owner now (in its `inbound_whitelist.members`, written only
+  by the CFT owner sync). Staged context (a
+  context-only Telegram or API message the agent overhears) asks nothing, so it
+  names no requester, as it would not once an earlier turn had taken it in.
+  A turn with an asking input that has no sealed origin, with anyone else's
+  request, an automation whose creator is not a supervisor, or a Group record
+  that cannot be read is refused, and the refusal says which.
 
   Execution dispatches through `SalixAgent.GroupRuntime` to
   `SalixIM.GroupConversationSearch`.
@@ -195,43 +201,137 @@ defmodule SalixAgent.Tools.GroupSearch do
     end
   end
 
-  # Every input of the turn must be attributable to one of the caller Group's
-  # supervisors: each of the turn's source ids needs a sealed origin naming
-  # that id, and every origin of the turn must name a supervisor, a schedule
-  # or Loop acting for its creator. An input
-  # with no sealed origin (a system post, a member's message batched with a
-  # supervisor's) leaves its id uncovered and refuses the call. Checked on
-  # every call, so removing a supervisor takes effect at once.
+  # Every input of the turn that asks something must be attributable to one of
+  # the caller Group's supervisors: each such source id needs a sealed origin
+  # naming it, and every origin of those inputs must name a supervisor, a
+  # schedule or Loop acting for its creator. Staged `no_wake` context that rode
+  # in with the activation (`context_only_source_message_ids`: a context-only
+  # Telegram or API message, a context note) asks nothing and names no
+  # requester. An asking input with no sealed origin (a system post, a member's
+  # message batched with a supervisor's) leaves its id uncovered and refuses
+  # the call. Checked on every call, so removing a supervisor takes effect at
+  # once.
+  #
+  # In a `"cxo"` Group every such tool (`group.*`, `cxo.*`, `dreaming.*`) also
+  # needs each requester in the Group's `inbound_whitelist.members`: there
+  # only the CFT owner sync writes it, with the Organization owners as they
+  # are now (`BridgeForTeams.InboundPrincipals`). A supervisor who is no owner
+  # any more, and a schedule or Loop they made, is refused at once, though the
+  # Supervisors list still names them.
+  @doc false
+  def admit_supervisor!(tool, ctx), do: admit!(tool, ctx)
+
   defp admit!(tool, ctx) do
-    case supervisor_requesters?(ctx) do
-      true ->
+    case supervisor_requesters(ctx) do
+      :ok ->
         :ok
 
-      false ->
-        raise "#{tool} is only for this group's supervisors: the person who asked is not one"
+      :not_supervisor ->
+        raise "#{tool} is only for this group's supervisors: the person who asked is not on " <>
+                "this group's Supervisors list (Data policy page)"
+
+      :not_owner ->
+        raise "#{tool} is only for this group's supervisors who own the organization now: " <>
+                "the person who asked, or who made this schedule or Loop, is not an " <>
+                "Organization owner any more"
+
+      :other_requester ->
+        raise "#{tool} is only for this group's supervisors: this turn also carries a request " <>
+                "from someone who is not a supervisor, or from nobody; the supervisor can ask " <>
+                "again in a message of their own"
 
       :unavailable ->
         raise "#{tool} is unavailable: this group's supervisors could not be read"
     end
   end
 
-  defp supervisor_requesters?(ctx) do
-    origins = origins(ctx)
+  @doc """
+  The people who asked for the turn (provider users, or the provider user
+  who created the schedule or Loop that fired), one per asking input. Call
+  it after `admit_supervisor!/2`, which checks that each is a supervisor.
+  """
+  @spec requesting_people(map()) :: [{:provider_user, String.t(), String.t()}]
+  def requesting_people(ctx) do
+    context_only = context_only_ids(ctx)
+
+    ctx
+    |> origins()
+    |> Enum.reject(&context_only?(&1, ctx, context_only))
+    |> Enum.map(&(&1 |> SalixAgent.Principal.from_origin() |> person()))
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+  end
+
+  defp supervisor_requesters(ctx) do
+    context_only = context_only_ids(ctx)
+    origins = ctx |> origins() |> Enum.reject(&context_only?(&1, ctx, context_only))
     principals = Enum.map(origins, &(&1 |> SalixAgent.Principal.from_origin() |> person()))
+    attributed? = covered?(ctx, origins, context_only) and Enum.all?(principals, &(&1 != nil))
 
-    if covered?(ctx, origins) and Enum.all?(principals, &(&1 != nil)) do
-      case GroupContext.get(ctx_string(ctx, :group_id), ctx_string(ctx, :tenant_id)) do
-        {:ok, %{"ifc" => %{"supervisors" => supervisors}}} when is_list(supervisors) ->
-          Enum.all?(principals, &(SalixAgent.Principal.encode!(&1) in supervisors))
+    case GroupContext.get(ctx_string(ctx, :group_id), ctx_string(ctx, :tenant_id)) do
+      {:ok, group} ->
+        supervisors =
+          case group do
+            %{"ifc" => %{"supervisors" => keys}} when is_list(keys) -> keys
+            _group -> []
+          end
 
-        {:ok, _group} ->
-          false
+        supervisor? = &(&1 != nil and SalixAgent.Principal.encode!(&1) in supervisors)
 
-        _error ->
-          :unavailable
-      end
-    else
-      false
+        owner? =
+          &(group["project_kind"] != "cxo" or
+              SalixAgent.Principal.encode!(&1) in owner_keys(group))
+
+        cond do
+          attributed? and Enum.all?(principals, supervisor?) and Enum.all?(principals, owner?) ->
+            :ok
+
+          attributed? and Enum.all?(principals, supervisor?) ->
+            :not_owner
+
+          # A supervisor asked, but another request rode in with theirs.
+          Enum.any?(principals, supervisor?) ->
+            :other_requester
+
+          true ->
+            :not_supervisor
+        end
+
+      _error ->
+        :unavailable
+    end
+  end
+
+  defp owner_keys(%{"inbound_whitelist" => %{"members" => keys}}) when is_list(keys), do: keys
+  defp owner_keys(_group), do: []
+
+  defp context_only_ids(ctx) do
+    ctx
+    |> Map.get(:context_only_source_message_ids)
+    |> List.wrap()
+    |> Enum.map(&text/1)
+    |> Enum.reject(&(&1 == ""))
+  end
+
+  # An origin that names staged context and none of the turn's asking inputs.
+  defp context_only?(_origin, _ctx, []), do: false
+
+  defp context_only?(origin, ctx, context_only) do
+    Enum.any?(context_only, &names?(origin, &1)) and
+      not Enum.any?(asking_ids(ctx, context_only), &names?(origin, &1))
+  end
+
+  defp asking_ids(ctx, context_only) do
+    case Map.fetch(ctx, :source_message_ids) do
+      {:ok, ids} ->
+        ids
+        |> List.wrap()
+        |> Enum.map(&text/1)
+        |> Enum.reject(&(&1 == "" or &1 in context_only))
+        |> Enum.uniq()
+
+      :error ->
+        []
     end
   end
 
@@ -239,10 +339,10 @@ defmodule SalixAgent.Tools.GroupSearch do
   # turn's inputs in `source_message_ids`; each needs an origin sealed for it.
   # A station Task's call (`SalixAgent.StationToolCalls`) has no Session: its
   # one input is the call itself, sealed with the Task requester's origin.
-  defp covered?(ctx, origins) do
+  defp covered?(ctx, origins, context_only) do
     case Map.fetch(ctx, :source_message_ids) do
-      {:ok, ids} ->
-        ids = ids |> List.wrap() |> Enum.map(&text/1) |> Enum.reject(&(&1 == "")) |> Enum.uniq()
+      {:ok, _ids} ->
+        ids = asking_ids(ctx, context_only)
         ids != [] and Enum.all?(ids, fn id -> Enum.any?(origins, &names?(&1, id)) end)
 
       :error ->

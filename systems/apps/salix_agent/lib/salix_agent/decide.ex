@@ -171,11 +171,16 @@ defmodule SalixAgent.Decide do
     )
   end
 
-  @doc "A server-owned Task decision, with at most 64 KiB of policy and complete Task content."
+  @doc """
+  A server-owned Task decision, with at most 64 KiB of policy and complete
+  Task content. Recorded with `settlement: "record"`: the platform routing
+  call stays attributed in metering without charging the Group's credits.
+  """
   def task_model_selection_call(args, ctx) do
     run(args, ctx, nil,
       entrypoint: "task_model_selection",
       actor_type: "system",
+      settlement: "record",
       profile: :task_model_selection
     )
   end
@@ -214,6 +219,20 @@ defmodule SalixAgent.Decide do
   def collaboration_wake_gate_call(args, ctx, deadline) when is_integer(deadline) do
     run(args, ctx, deadline,
       entrypoint: "collaboration_wake_gate",
+      actor_type: "system",
+      settlement: "record",
+      deadline: deadline
+    )
+  end
+
+  @doc """
+  Lightweight Stage-1 ambient Slack Triage classification. Recorded with
+  `settlement: "record"` so the gate stays attributed in metering without
+  charging host credits, and bounded by `deadline` (monotonic ms).
+  """
+  def triage_intake_gate_call(args, ctx, deadline) when is_integer(deadline) do
+    run(args, ctx, deadline,
+      entrypoint: "slack_triage_gate",
       actor_type: "system",
       settlement: "record",
       deadline: deadline
@@ -262,9 +281,13 @@ defmodule SalixAgent.Decide do
     end
   end
 
-  defp error_code({:billing_unavailable, %{reason: reason}}, :task_model_selection)
-       when reason in ["insufficient_credits", "account_inactive", "missing_account"],
-       do: {:billing_unavailable, reason}
+  defp error_code({:billing_unavailable, %{reason: reason} = decision}, :task_model_selection)
+       when reason in ["insufficient_credits", "account_inactive", "missing_account"] do
+    case exhaustion_scope(decision) do
+      nil -> {:billing_unavailable, reason}
+      scope -> {:billing_unavailable, reason, scope}
+    end
+  end
 
   defp error_code(reason, _profile), do: error_code(reason)
 
@@ -288,6 +311,16 @@ defmodule SalixAgent.Decide do
        do: Atom.to_string(code)
 
   defp error_code(_), do: "unavailable"
+
+  # Which pool or cap refused the call (`BillingCore.FeeControl.Decision`),
+  # so a client can tell a Team Workspace stop from a personal top-up.
+  @exhaustion_scopes ~w(team_pool_exhausted team_member_cap org_spend_cap_exceeded)
+
+  defp exhaustion_scope(decision) do
+    scope = Map.get(decision, :exhaustion_scope) || Map.get(decision, "exhaustion_scope")
+    scope = if is_atom(scope) and not is_nil(scope), do: Atom.to_string(scope), else: scope
+    if scope in @exhaustion_scopes, do: scope
+  end
 
   def config do
     cfg = SystemsRuntime.get_env(:salix_agent, :decide, [])

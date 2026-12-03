@@ -10,7 +10,11 @@ import { taskRunLabel, taskRunPlace } from "./taskRunLabel";
 
 type CommaMessages = ReturnType<typeof useCommaMessages>;
 
-const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex" };
+const RUNTIME_NAMES: Record<string, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  agy: "Antigravity CLI",
+};
 
 /** An option's model in reader words: its name, or the default it stands for. */
 function optionLabel(messages: CommaMessages, option: TaskRunOption): string {

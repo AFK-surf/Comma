@@ -93,6 +93,36 @@ defmodule SalixIM.Triage.ProductEffectWorkerTest do
                     }}
   end
 
+  test "an effect waiting for the CMFT voice keeps retrying past the attempt limit" do
+    claim = claim("reply", 5)
+    test_pid = SystemsRuntime.Proc.self()
+
+    run = fn adapter ->
+      ProductEffectWorker.process_once(
+        adapter: adapter,
+        holder: "pod-a",
+        claim_fun: fn _holder, _opts -> {:ok, [claim]} end,
+        settle_fun: fn ^claim, effect ->
+          SystemsRuntime.Proc.send(test_pid, {:settled, effect})
+          {:ok, %{status: :settled, state: if(effect.retry, do: :pending, else: :failed)}}
+        end
+      )
+    end
+
+    assert {:ok, %{retried: 1}} = run.(__MODULE__.VoiceUnavailableAdapter)
+    assert_received {:settled, %{outcome: :failed, retry: true, external_writes: 0}}
+
+    # Any other retryable failure still stops at the limit.
+    assert {:ok, %{failed: 1}} = run.(__MODULE__.FailingAdapter)
+    assert_received {:settled, %{outcome: :failed, retry: false}}
+  end
+
+  defmodule VoiceUnavailableAdapter do
+    @behaviour SalixIM.Triage.ProductEffectAdapter
+    @impl true
+    def apply(_claim, _opts), do: {:error, :cmft_voice_unavailable, true}
+  end
+
   defmodule FailingAdapter do
     @behaviour SalixIM.Triage.ProductEffectAdapter
     @impl true

@@ -53,4 +53,23 @@ defmodule SalixMeet.CalendarPreparationTest do
     assert {:ok, ^original} =
              CalendarPreparation.human_description(legacy <> description)
   end
+
+  test "strip_legacy_block removes complete and truncated pre-rename blocks while keeping human and comma blocks" do
+    full =
+      "Human agenda\n" <>
+        "<!-- cue:meeting-preparation:begin --><h3>Meeting preparation</h3><p>Old PR #1717</p><!-- cue:meeting-preparation:end -->\n" <>
+        "<!-- comma:meeting-preparation:begin --><p>Fresh notes</p><!-- comma:meeting-preparation:end -->"
+
+    cleaned = CalendarPreparation.strip_legacy_block(full)
+    assert cleaned =~ "Human agenda"
+    assert cleaned =~ "Fresh notes"
+    refute cleaned =~ "cue:meeting-preparation"
+    refute cleaned =~ "#1717"
+
+    truncated =
+      "Agenda notes\n<!-- cue:meeting-preparation:begin --><h3>Meeting preparation</h3><p>Truncated"
+
+    assert CalendarPreparation.strip_legacy_block(truncated) == "Agenda notes"
+    assert CalendarPreparation.strip_legacy_block(nil) == nil
+  end
 end

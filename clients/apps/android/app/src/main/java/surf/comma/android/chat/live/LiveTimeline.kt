@@ -122,6 +122,10 @@ data class LiveLabels(
     /** A task in running text that cannot be opened. */
     val taskUnavailable: String = "任务不可用",
     val historyGap: String = "正在加载错过的消息…",
+    /** Quoted reply preview when the target message has only attachments and no text. */
+    val replyAttachment: String = "附件",
+    /** Quoted reply preview when the target message is not yet in the loaded history window. */
+    val replyLoadEarlier: String = "加载更早的消息",
 )
 
 /**
@@ -135,6 +139,8 @@ class LiveTimeline(
     val entryRows: Map<String, Long> = emptyMap(),
     /** The timeline entry each message row came from; see [entryText]. */
     val rowEntries: Map<Long, String> = emptyMap(),
+    /** Canonical message id to its timeline entry key, so reply previews find sends keyed by `r:<requestId>`. */
+    val messageEntries: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -172,10 +178,11 @@ fun mapConversation(
         QuestionCardPayload.of(question, state.questionAttachments[question.messageId].orEmpty(), questionImages)
     }
     val placed = placeRequests(state.timeline, requests)
+    val replyPreviews = resolveReplyPreviews(state.timeline, tasks, labels)
     for (entry in state.timeline) {
         when (entry) {
             is TimelineEntry.Message -> {
-                builder.message(entry.key, entry.message, labels)
+                builder.message(entry.key, entry.message, labels, replyPreviews[entry.key])
                 placed.byEntry[entry.key]?.let(builder::requests)
             }
             is TimelineEntry.Pending -> builder.pending(entry.key, entry.pending, labels)
@@ -194,7 +201,7 @@ fun mapConversation(
         reply.pending -> builder.typing()
     }
     markSpeakerRuns(builder.rows)
-    return LiveTimeline(builder.rows, builder.retryTargets, builder.entryRows, builder.rowEntries)
+    return LiveTimeline(builder.rows, builder.retryTargets, builder.entryRows, builder.rowEntries, builder.messageEntries)
 }
 
 /**
@@ -270,6 +277,7 @@ private class RowBuilder(
     val retryTargets = HashMap<Long, String>()
     val entryRows = HashMap<String, Long>()
     val rowEntries = HashMap<Long, String>()
+    val messageEntries = HashMap<String, String>()
     private var turn = ""
     /** The chat platform of the person's message whose rows are being added; null for every other row. */
     private var platform: String? = null
@@ -281,10 +289,20 @@ private class RowBuilder(
     /** The Participant row that authored the current message, if present. */
     private var messageParticipantId: String? = null
 
-    fun message(key: String, message: LiveMessage, labels: LiveLabels) {
+    fun message(key: String, message: LiveMessage, labels: LiveLabels, replyPreview: ReplyPreviewRef? = null) {
         val start = rows.size
+        messageEntries[message.messageId] = key
         messageRows(key, message, labels)
-        if (rows.size > start) entryRows[key] = rows[start].id
+        if (rows.size > start) {
+            entryRows[key] = rows[start].id
+            if (replyPreview != null && rows[start].cardKind == null) {
+                rows[start] = rows[start].copy(
+                    replyPreviewText = replyPreview.text,
+                    replyPreviewTargetKey = replyPreview.targetKey,
+                    replyPreviewTargetMessageId = replyPreview.targetMessageId,
+                )
+            }
+        }
         for (index in start until rows.size) rowEntries[rows[index].id] = key
     }
 
@@ -562,6 +580,139 @@ private class RowBuilder(
 }
 
 private const val SYSTEM_ACTOR = "system"
+private const val REPLY_QUOTE_MAX_CHARS = 180
+
+private data class ReplyPreviewRef(
+    val text: String,
+    val targetKey: String?,
+    val targetMessageId: String,
+)
+
+/**
+ * Quotes the thread target over an assistant reply that does not immediately follow its own thread
+ * (another thread intervened, a history gap sits in between, or the target is off-page).
+ * Android draws no vertical reply connectors, so any thread jump surfaces as a compact quoted pill.
+ */
+private fun resolveReplyPreviews(
+    timeline: List<TimelineEntry>,
+    tasks: KnownTasks,
+    labels: LiveLabels,
+): Map<String, ReplyPreviewRef> {
+    val byMessageId = HashMap<String, TimelineEntry.Message>()
+    for (entry in timeline) {
+        if (entry is TimelineEntry.Message) byMessageId[entry.message.messageId] = entry
+    }
+    val previews = HashMap<String, ReplyPreviewRef>()
+    var previousThreadRoot: String? = null
+    for (entry in timeline) {
+        when (entry) {
+            is TimelineEntry.Draft -> Unit
+            is TimelineEntry.Gap -> previousThreadRoot = null
+            is TimelineEntry.Pending -> previousThreadRoot = entry.key
+            is TimelineEntry.Message -> {
+                val message = entry.message
+                val rootId = message.threadRootMessageId?.takeIf { it.isNotEmpty() }
+                    ?: message.replyToMessageId?.takeIf { it.isNotEmpty() }
+                    ?: message.messageId
+                val isAssistantReply = message.role != surf.comma.android.conversation.ChatRole.USER &&
+                    message.actorType != SYSTEM_ACTOR &&
+                    rootId != message.messageId
+                if (isAssistantReply && previousThreadRoot != rootId) {
+                    val target = byMessageId[rootId] ?: message.replyToMessageId?.let(byMessageId::get)
+                    if (target != null) {
+                        val quoted = collapseReplyQuote(entryText(target, tasks, labels))
+                            .ifEmpty { labels.replyAttachment }
+                        previews[entry.key] = ReplyPreviewRef(quoted, target.key, target.message.messageId)
+                    } else {
+                        val preview = message.replyPreview?.takeIf {
+                            it.messageId == rootId || it.messageId == message.replyToMessageId
+                        }
+                        val quoted = if (preview != null) {
+                            collapseReplyQuote(preview.text)
+                                .ifEmpty { preview.attachmentName?.trim().orEmpty() }
+                                .ifEmpty { labels.replyAttachment }
+                        } else {
+                            labels.replyLoadEarlier
+                        }
+                        previews[entry.key] = ReplyPreviewRef(quoted, null, rootId)
+                    }
+                }
+                previousThreadRoot = rootId
+            }
+        }
+    }
+    return previews
+}
+
+private const val REPLY_CODE_SENTINEL = '\u0001'
+private val REPLY_CODE_SENTINEL_REGEX = Regex("${REPLY_CODE_SENTINEL}(\\d+)${REPLY_CODE_SENTINEL}")
+private val REPLY_FENCED_CODE_REGEX = Regex("```[^\\n]*\\n?([\\s\\S]*?)```")
+private val REPLY_INLINE_CODE_REGEX = Regex("`([^`\\n]+)`")
+private val REPLY_HR_REGEX = Regex("^\\s*([-*_])(?:\\s*\\1){2,}\\s*$")
+private val REPLY_QUOTE_PREFIX_REGEX = Regex("^\\s*(?:>\\s*)+")
+private val REPLY_HEADING_PREFIX_REGEX = Regex("^\\s*#{1,6}\\s+")
+private val REPLY_TASK_BULLET_REGEX = Regex("^\\s*[-*+]\\s+\\[[ xX]]\\s+")
+private val REPLY_BULLET_REGEX = Regex("^\\s*[-*+]\\s+")
+private val REPLY_IMAGE_REGEX = Regex("!\\[([^\\]]*)]\\([^)\\n]+\\)")
+private val REPLY_LINK_REGEX = Regex("\\[([^\\]]+)]\\([^)\\n]+\\)")
+private val REPLY_BOLD_STAR_REGEX = Regex("\\*\\*([^*\\n]+?)\\*\\*")
+private val REPLY_BOLD_UNDER_REGEX = Regex("(^|[^\\w])__([^_\\n]+?)__(?=[^\\w]|$)")
+private val REPLY_STRIKE_REGEX = Regex("~~([^~\\n]+?)~~")
+private val REPLY_ITALIC_STAR_REGEX = Regex("(^|[^\\w*])\\*([^\\s*](?:[^*\\n]*?[^\\s*])?)\\*(?=[^\\w*]|$)")
+private val REPLY_ITALIC_UNDER_REGEX = Regex("(^|[^\\w])_([^\\s_](?:[^_\\n]*?[^\\s_])?)_(?=[^\\w]|$)")
+private val REPLY_ESCAPED_PUNCT_REGEX = Regex("\\\\([\\\\`*_{}\\[\\]()#+\\-.!~|>])")
+
+private fun stripMarkdownForReplyQuote(markdown: String): String {
+    val codeSpans = ArrayList<String>()
+    fun placeholder(body: String): String {
+        val index = codeSpans.size
+        codeSpans.add(body)
+        return "$REPLY_CODE_SENTINEL$index$REPLY_CODE_SENTINEL"
+    }
+    var text = markdown.replace(REPLY_CODE_SENTINEL.toString(), "")
+    text = REPLY_FENCED_CODE_REGEX.replace(text) { " ${placeholder(it.groupValues[1])} " }
+    text = REPLY_INLINE_CODE_REGEX.replace(text) { placeholder(it.groupValues[1]) }
+    text = text.lineSequence().joinToString(" ") { line ->
+        if (REPLY_HR_REGEX.matches(line)) {
+            ""
+        } else {
+            line
+                .replace(REPLY_QUOTE_PREFIX_REGEX, "")
+                .replace(REPLY_HEADING_PREFIX_REGEX, "")
+                .replace(REPLY_TASK_BULLET_REGEX, "")
+                .replace(REPLY_BULLET_REGEX, "")
+        }
+    }
+    text = REPLY_IMAGE_REGEX.replace(text, "$1")
+    text = REPLY_LINK_REGEX.replace(text, "$1")
+    text = REPLY_BOLD_STAR_REGEX.replace(text, "$1")
+    text = REPLY_BOLD_UNDER_REGEX.replace(text, "$1$2")
+    text = REPLY_STRIKE_REGEX.replace(text, "$1")
+    text = REPLY_ITALIC_STAR_REGEX.replace(text, "$1$2")
+    text = REPLY_ITALIC_UNDER_REGEX.replace(text, "$1$2")
+    text = REPLY_ESCAPED_PUNCT_REGEX.replace(text, "$1")
+    return REPLY_CODE_SENTINEL_REGEX.replace(text) {
+        codeSpans.getOrNull(it.groupValues[1].toIntOrNull() ?: -1).orEmpty()
+    }
+}
+
+/** Strips Markdown framing and flattens [text] onto one line with single spaces, capped at [limit] characters. */
+internal fun collapseReplyQuote(text: String, limit: Int = REPLY_QUOTE_MAX_CHARS): String {
+    val plain = stripMarkdownForReplyQuote(text)
+    val out = StringBuilder(minOf(plain.length, limit))
+    var gap = false
+    for (ch in plain) {
+        if (ch.isWhitespace()) {
+            gap = out.isNotEmpty()
+            continue
+        }
+        if (gap && out.length < limit) out.append(' ')
+        gap = false
+        if (out.length >= limit) break
+        out.append(ch)
+    }
+    return out.toString()
+}
 
 /**
  * Nothing new can arrive: the stream is down with a problem (offline, or stopped by the server).

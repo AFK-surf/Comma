@@ -5,6 +5,7 @@ defmodule BillingCommerce.CycleSchedulerTest do
 
   setup do
     :ok = Ecto.Adapters.SQL.Sandbox.checkout(BillingCore.Repo)
+    Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, {:shared, self()})
     :ok
   end
 
@@ -146,8 +147,6 @@ defmodule BillingCommerce.CycleSchedulerTest do
          limit: 2,
          run_team_pools: fn _ -> {:ok, %{processed: 0, issued: 0, failed: 0}} end}
       )
-
-    Ecto.Adapters.SQL.Sandbox.allow(BillingCore.Repo, self(), pid)
 
     SystemsClock.advance(0)
     _ = :sys.get_state(pid)

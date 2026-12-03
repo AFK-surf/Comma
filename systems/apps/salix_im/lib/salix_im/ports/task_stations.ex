@@ -45,7 +45,14 @@ defmodule SalixIM.Ports.TaskStations do
   `account_id` it runs on (nil for the default) and its `requester` (a user
   id or nil).
   """
-  @callback sandbox(reservation :: map()) :: :ok | {:error, term()}
+  @callback sandbox(reservation :: map()) :: :ok | {:ok, String.t()} | {:error, term()}
+
+  @doc """
+  Sets (`days`) or releases (`false`) the runtime keepalive lease of a Task on
+  a member sandbox (`SalixWeb.CodingSandboxes.Keepalive.set/3`).
+  """
+  @callback keepalive(String.t(), String.t(), pos_integer() | false) ::
+              {:ok, map()} | {:error, term()}
 
   @doc "Replaces an existing coding sandbox's GitHub ACL. L4ES owns validation and storage."
   @callback update_github(String.t(), String.t(), map() | false) ::
@@ -56,7 +63,11 @@ defmodule SalixIM.Ports.TaskStations do
   have a sandbox, by Task id, in one read: what a member opens to work in
   the sandbox while it runs. A link is no credential.
   """
-  @callback terminal_urls(group_id :: String.t(), conversation_ids :: [String.t()]) :: %{
+  @callback terminal_urls(
+              group_id :: String.t(),
+              conversation_ids :: [String.t()],
+              viewer :: String.t() | nil
+            ) :: %{
               String.t() => String.t()
             }
 
@@ -132,8 +143,9 @@ defmodule SalixIM.Ports.TaskStations do
                       leave_session: 8,
                       moved: 1,
                       sessions: 2,
-                      terminal_urls: 2,
+                      terminal_urls: 3,
                       update_github: 3,
+                      keepalive: 3,
                       check_multi_session: 3,
                       add_session: 1,
                       session_statuses: 2,
@@ -225,12 +237,20 @@ defmodule SalixIM.Ports.TaskStations do
     end
   end
 
-  @spec sandbox(map()) :: :ok | {:error, term()}
+  @spec sandbox(map()) :: :ok | {:ok, String.t()} | {:error, term()}
   def sandbox(reservation) when is_map(reservation) do
     case impl() do
       nil -> {:error, :task_stations_not_configured}
       module -> module.sandbox(reservation)
     end
+  end
+
+  def keepalive(group_id, conversation_id, days) do
+    module = impl()
+
+    if module && function_exported?(module, :keepalive, 3),
+      do: module.keepalive(group_id, conversation_id, days),
+      else: {:error, :task_stations_not_configured}
   end
 
   def update_github(group_id, conversation_id, github) do
@@ -241,14 +261,14 @@ defmodule SalixIM.Ports.TaskStations do
       else: {:error, :task_stations_not_configured}
   end
 
-  @spec terminal_urls(String.t(), [String.t()]) :: %{String.t() => String.t()}
-  def terminal_urls(_group_id, []), do: %{}
+  @spec terminal_urls(String.t(), [String.t()], String.t() | nil) :: %{String.t() => String.t()}
+  def terminal_urls(_group_id, [], _viewer), do: %{}
 
-  def terminal_urls(group_id, conversation_ids) when is_list(conversation_ids) do
+  def terminal_urls(group_id, conversation_ids, viewer) when is_list(conversation_ids) do
     module = impl()
 
-    if module && function_exported?(module, :terminal_urls, 2),
-      do: module.terminal_urls(group_id, conversation_ids),
+    if module && function_exported?(module, :terminal_urls, 3),
+      do: module.terminal_urls(group_id, conversation_ids, viewer),
       else: %{}
   end
 

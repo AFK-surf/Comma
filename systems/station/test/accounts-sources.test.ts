@@ -380,7 +380,14 @@ test("the local admin interface: refused without its token; each Workspace's run
     assert.deepEqual(await ask(socket, "GET", "/local/accounts", null), [401, { error: "unauthorized" }]);
     assert.deepEqual(await ask(socket, "GET", "/local/accounts", "wrong"), [401, { error: "unauthorized" }]);
     const none = { source: "none", chosen: false, workspaceAvailable: false, workspaceAccounts: [], local: null, endpoint: null };
-    assert.deepEqual(await ask(socket, "GET", "/local/accounts", token), [200, { workspaces: [{ workspaceId: "ws-a", name: "ws-a", runtimes: { codex: none, claude: none } }] }]);
+    assert.deepEqual(await ask(socket, "GET", "/local/accounts", token), [
+      200,
+      { workspaces: [{ workspaceId: "ws-a", name: "ws-a", runtimes: { codex: none, claude: none, agy: none, grok: none, devin: none, hermes: none, kiro: none, dsh: none, pi: none, cursor: none, copilot: none } }] },
+    ]);
+    // Local-only runtimes run on this computer's own sign-in only.
+    for (const rt of ["agy", "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot"]) {
+      assert.deepEqual((await ask(socket, "PUT", `/local/accounts/ws-a/${rt}`, token, { source: "endpoint", endpoint: "http://127.0.0.1:1" }))[1].error, "unsupported_source");
+    }
     const [unavailable, why] = await ask(socket, "PUT", "/local/accounts/ws-a/claude", token, { source: "workspace" });
     assert.deepEqual([unavailable, why.error], [409, "workspace_accounts_unavailable"]);
     assert.deepEqual((await ask(socket, "POST", "/local/accounts/ws-a/codex/sign-in", token))[1].error, "source_not_local");

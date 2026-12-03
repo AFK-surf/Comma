@@ -177,7 +177,11 @@ export function useWorkspaceTasks({
     } catch (error) {
       // The core says why with the list's own error code.
       setLoadMoreState({
-        error: productInboxErrorMessage((error as { code?: string }).code, locale),
+        error: productInboxErrorMessage(
+          (error as { code?: string }).code,
+          locale,
+          (error as { status?: number }).status
+        ),
         pending: false,
       });
     }
@@ -189,11 +193,11 @@ export function useWorkspaceTasks({
   }, [activeWorkspaceId, refresh]);
   const taskLoadError =
     result?.source === "error" || result?.source === "unavailable"
-      ? productInboxErrorMessage(result.errorCode, locale)
+      ? productInboxErrorMessage(result.errorCode, locale, result.errorStatus)
       : undefined;
   const taskSyncError =
     result?.source === "cache" && result.errorCode
-      ? productInboxErrorMessage(result.errorCode, locale)
+      ? productInboxErrorMessage(result.errorCode, locale, result.errorStatus)
       : undefined;
 
   return {

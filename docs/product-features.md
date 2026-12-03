@@ -199,21 +199,23 @@ The reconciler starts it and reports failures.
 
 ## Compute Node settings and initialization
 
-**Devices** groups local Compute and Workspace Workloads. Old Compute links open it. Its card lists agents, access and sandbox without waiting for Shell.
+**Devices** shows local Compute and Workspace Workloads. Old Compute links open it. It lists agents, access and sandbox before Shell.
 Codex and Claude Code each select Mac login, local model server, Workspace account, or none. Read Mac logins only after selection. Local server addresses stay on the station and must be reachable from this Mac. Their Tasks run here.
 One short-lived ticket authorizes a Registration. The Host saves credentials before claim. Lost replies repeat the claim. No enrollment token, material handoff or installation ACK exists. Salix creates one Shell with a stable key on first connection. Reads and deletion never recreate it.
 
-The card has one status/action. Continue retains its target across restart. Pending enable permits cancel/removal. Failed removal never enables. Software/storage share a page. Diagnostics stay collapsed. Disk splits images/runtime, build cache and private data. Missing categories stay unknown.
-Visible Workloads refresh after binding changes/mutations, including unknown replies. Shared-clock reads serialize one page plus at most one pending/selected off-page target.
-Show one row status. Scope errors to their read or action, once; matching owner results clear them. Unknown deletion retains ID/generation. Legacy ID-only deletion needs fresh consent and exact generation/permission checks. Reuse its ID. Only owner receipts supply its original generation. Post-write 403/404 proves neither refusal nor deletion.
+The card shows one status and action. Continue keeps its target after restart. Pending enable permits removal. Failed removal never enables.
+Software and storage share a page. Diagnostics stay collapsed. Disk shows images, runtime, cache and private data. Missing data is unknown.
+Visible Workloads refresh after binding changes or writes, including unknown replies. Reads serialize one page and at most one off-page target.
+Show row status. Match errors to actions. Unknown deletion keeps its ID and generation. Legacy ID-only deletion needs fresh consent and exact generation and permission checks. Reuse its ID. Only owner receipts supply the original generation. A 403 or 404 after a write proves neither refusal nor deletion.
+Local actions need no login. Other connections cannot authorize disposal. Only native plans give full deletion scope. Main uses exact IDs and confirms once. Unknowns stay neutral. Local revocation prompts cloud disconnection. Cloud deletion confirms separately.
+Keep known setup facts. Omit absent usage. Internet access excludes LAN. Rename retains its last name. Retry and deletion fence generation. Business Workloads require their owner. Owners can read, rename or request Shell deletion offline.
+Before disposal, close input and settle accepted work. Updates must finish or cancel first. Offline deletion waits for the original Mac. New connections cannot clean its target.
+Default pages omit completed deletions and cloud-retired rows before pagination. Keep recoverable failures and cleanup. Exact details retain terminal outcomes and unconfirmed local data. Cloud retirement is not file deletion. Owners, receipts and unknowns survive list removal. Only exact Host disposal receipts or proven dispatch absence prove **Deleted**. Missing rows and 404s do not. See [authorization](architecture/DOMAIN_CONCEPTS.md#7-devices-and-compute).
 
-Local data groups use neutral headings/menu actions. Another connection never authorizes disposal. Main uses exact IDs. Unknowns stay neutral. Only native plans give complete deletion scope/count. Local deletion/Host clearing use one trusted Main/native confirmation. Repeats retain receipts. Local revocation prompts explicit cloud disconnection. Local management needs no cloud login. Cloud deletion confirms separately.
-
-Details keep known names/facts during setup. Omit absent usage. Internet policy grants no LAN access. Rename retains the last name. Retry/deletion fence generation. Owners can read, rename or request Shell deletion offline. Business Workloads require their owner.
-Deletion closes input and settles accepted work before exclusive Allocation disposal. Updates must finish/cancel first. Offline deletion waits for the original Mac. New connections cannot clean its target.
-Default pages omit completed deletions/cloud-retired rows before pagination. Recoverable failure/cleanup stays. Exact details retain terminal outcomes and unconfirmed local data. Cloud retirement is not file deletion. Owners, receipts and unknowns survive list removal. Only exact Host disposal receipts or proven dispatch absence prove **Deleted**. Missing rows/404s do not. See [authorization](architecture/DOMAIN_CONCEPTS.md#7-devices-and-compute).
-
-Native owns locks/receipts. An idle failed claim cannot lock the Host. Main retains one intent with bounded backoff and a 45-minute automatic window. Expiry pauses automatic work, explicit Continue keeps the request. Stop retains Registration. Removal revokes it and keeps files. Unknown work retains its exact target, never replays as new work.
+Native owns locks and receipts. An idle failed claim cannot lock the Host. Expiry pauses automatic work after 45 minutes. Continue keeps its ID.
+If a confirmed reset or uninstall is rejected or unknown, the card and settings offer **Force wipe & reinstall**. Settings always offers it on supported Macs.
+A native dialog confirms the wipe of shared local Host data and state and the reinstall. For confirmed destructive maintenance, Main isolates damaged `comma.json` as private `comma.unreadable.json` under the maintenance lock.
+Stop keeps the Registration. Removal revokes it and keeps files. Unknown work keeps its target and never replays as new work.
 After seven days without authenticated Host contact, reject the credential. Login expiry alone does not. Current product permission plus original-root proof recovers the same Registration, Workloads and files. Revoked/disposed/retired targets cannot recover. BFT keeps one live Host per stable Project across Group changes. Comma permits separate authorized Macs.
 
 Update/repair/uninstall preserve data. Only explicit confirmed clearing may erase it, never failure counts, version mismatch or unreadable state. Unsupported operations fail at their owner. Remote too_old offers Host update. Too_new waits for service compatibility. Newer unsupported helpers require Comma update. Reads never download bundles. New repair artifacts supersede exact requests. Original artifacts stay fixed. Workspace removal retires its Registration. Local detachment does not prove cloud revocation.

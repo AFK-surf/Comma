@@ -697,7 +697,16 @@ internal class ChatViewReader(private val scope: ConversationScope, private val 
             messageId = id, seq = json.optLongOrNull("seq") ?: 0, role = if (user) ChatRole.USER else ChatRole.ASSISTANT,
             actorType = json.string("actorType") ?: if (user) "user" else "agent", agentId = json.string("actorId"),
             clientRequestId = json.string("clientRequestId"), replyToMessageId = json.string("replyToMessageId"),
-            threadRootMessageId = json.string("threadRootMessageId"), createdAt = json.optLongOrNull("createdAt"),
+            threadRootMessageId = json.string("threadRootMessageId"),
+            replyPreview = json.optJSONObject("replyPreview")?.let { preview ->
+                val targetId = preview.string("messageId") ?: return@let null
+                ReplyPreviewData(
+                    messageId = targetId,
+                    text = preview.optString("text"),
+                    attachmentName = preview.string("attachmentName"),
+                )
+            },
+            createdAt = json.optLongOrNull("createdAt"),
             parts = parts, attachments = attachments, refs = refs, workspaceFiles = files,
             brief = json.optBoolean("brief"),
             createdTaskIds = objects(json.optJSONArray("createdTasks")).mapNotNull { it.string("conversationId") },

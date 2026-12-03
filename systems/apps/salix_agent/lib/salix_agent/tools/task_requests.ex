@@ -21,7 +21,7 @@ defmodule SalixAgent.Tools.TaskRequests do
     [
       {"task_request.targets",
        "List the Comma Workspaces the requester (the person who sent the message you are answering) may send Task requests to: their own (own: true, a workspace_id), which is their Comma, and other people's (a grant_id), with how many they may still send today. " <>
-         "In a Comma for Teams organization's chat their own targets also have a kind and a target_ref: team_workspace (their Team Comma, the organization pays) or personal_link (their personal Comma, they pay; it waits for their review, and its result comes back to this chat only once they publish it). When they have more than one own target, ask them which one, naming where it goes and who pays; never choose for them. " <>
+         "In a Comma for Teams organization's chat their own targets also have a kind and a target_ref: team_workspace (their Team Comma, the organization pays) or personal_link (their personal Comma, they pay; it waits for their review, and its result comes back to this chat only once they publish it). A colleague who gave their personal Comma a grant is kind personal_link_grant, by the colleague's name (that colleague pays; it waits for the colleague's review, and its result comes back here only once the colleague publishes it). When they have more than one own target, ask them which one, naming where it goes and who pays; never choose for them. " <>
          "For a Workspace owner's direct Comma conversation, kind cft_swarm lists the allowed Swarms, their organization, and the payer. " <>
          "A requester from a chat app who has not linked a Comma account gets status link_required: the link was sent to them privately, never to you. Tell them briefly to open it in the private message from this bot and confirm; never ask them for a link, account or email in the chat. The call then waits until they confirm, and returns linked: go on with what they asked, without asking them again. With delivery unavailable, give them the instructions instead.",
        targets_schema(), &__MODULE__.targets/2, @user_interaction_auto_wait_seconds,
@@ -168,7 +168,7 @@ defmodule SalixAgent.Tools.TaskRequests do
       "properties" => %{
         "kind" => %{
           "type" => "string",
-          "enum" => ["team_workspace", "personal_link", "cft_swarm"]
+          "enum" => ["team_workspace", "personal_link", "personal_link_grant", "cft_swarm"]
         },
         "target_ref" => %{"type" => "string", "minLength" => 1, "maxLength" => 512},
         "grant_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 64},

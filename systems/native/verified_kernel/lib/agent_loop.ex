@@ -6,10 +6,12 @@ defmodule SalixVerifiedKernel.AgentLoop do
 
   @doc """
   `{events, continue?, speculate?}` for a settling background result, given the
-  completion owner of that call and of each sibling still in flight in this actor.
+  completion owner of that call and of each sibling still in flight in this actor,
+  and whether the session is idle in a wait (the session query `waiting?`).
   """
-  def completion_wake(own_owner, sibling_owners, events),
-    do: call(:completion_wake, {own_owner, sibling_owners, events})
+  def completion_wake(own_owner, sibling_owners, events, waiting?)
+      when is_boolean(waiting?),
+      do: call(:completion_wake, {own_owner, sibling_owners, events, waiting?})
 
   @doc """
   `{:ok, args, binding | nil}` or `{:error, reason}` for one call against the

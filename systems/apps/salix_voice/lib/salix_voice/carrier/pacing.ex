@@ -11,18 +11,19 @@ defmodule SalixVoice.Carrier.Pacing do
   time for long enough to spend the credit is too fast (close 4400).
 
   Outbound (`outbound/1`, `push/2`, `take/2`, `played/3`, `slow_reader?/2`):
-  agent audio is written at most `lead_ms` (500 ms) ahead of real-time
-  playback, so a burst from the model waits in Salix, not in the client. After
+  agent audio is written at most `lead_ms` (1,200 ms) ahead of real-time
+  playback, so a burst from the model waits in Salix, not in the client, while
+  the client keeps enough queued to ride out network jitter. After
   each written batch the socket sends `output.mark` with the name `take/2`
   returns; the client answers `output.played`. A client whose playback falls
-  more than `slow_reader_ms` (8 s) behind the schedule of written audio, or
+  more than `slow_reader_ms` (10 s) behind the schedule of written audio, or
   whose held audio exceeds `max_held_ms`, is a slow reader (close 4410). The
   threshold tolerates downlink stalls of several seconds, after which the
   client plays the delayed audio and confirms its marks. `clear/2` drops held
   audio and restarts the schedule after a barge-in.
 
   For diagnosis, the outbound state keeps the last confirmed mark and a
-  bounded trail of the last 80 mark, played and clear events (timing and
+  bounded trail of the last 200 mark, played and clear events (timing and
   counts only); `diagnostics/2` reports them with the slow-reader cause.
   """
 
@@ -30,10 +31,10 @@ defmodule SalixVoice.Carrier.Pacing do
 
   @burst_ms 5_000
   @max_ratio 1.25
-  @lead_ms 500
-  @slow_reader_ms 8_000
+  @lead_ms 1_200
+  @slow_reader_ms 10_000
   @max_held_ms 120_000
-  @trail_max 80
+  @trail_max 200
 
   # -- Inbound -----------------------------------------------------------------
 

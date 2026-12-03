@@ -178,16 +178,28 @@ defmodule CommaWeb.AgentManagement do
           workspace(id, group, scope)
 
         _ ->
-          :other_product
+          # Legacy organization-paid Collaborative Task Groups name their host.
+          case CommaWeb.SalixClient.collaboration_host_workspace_id(group) do
+            {:ok, id} -> workspace(id, group, scope)
+            {:error, :not_found} -> :other_product
+          end
       end
     end
   end
 
-  # Every round asks for its Group's policy, so only a Team Workspace's Group
-  # (billed to its member account, `BillingCore.TeamWorkspacePools`) reads
-  # the Workspace row. A Group that is gone has no policy to apply.
   defp team_policy(scope) do
     case group_for(scope) do
+      {:ok,
+       %{
+         "purpose" => "collaboration",
+         "billing_owner" => %{
+           "surface" => "bridge",
+           "product_owner_type" => "organization",
+           "host_workspace_id" => id
+         }
+       }} ->
+        active_host_team_policy(id, scope.tenant_id)
+
       {:ok,
        %{
          "billing_owner" => %{
@@ -196,10 +208,12 @@ defmodule CommaWeb.AgentManagement do
            "product_owner_id" => id,
            "billing_account_id" => account
          }
-       }} ->
-        if BillingCore.TeamWorkspacePools.team_workspace_account?(account),
-          do: TeamModelPolicy.for_workspace(id, scope.tenant_id),
-          else: :not_team
+       } = group} ->
+        case {BillingCore.TeamWorkspacePools.team_workspace_account?(account), group["purpose"]} do
+          {true, "collaboration"} -> active_host_team_policy(id, scope.tenant_id)
+          {true, _} -> TeamModelPolicy.for_workspace(id, scope.tenant_id)
+          {false, _} -> :not_team
+        end
 
       {:ok, _group} ->
         :not_team
@@ -209,6 +223,13 @@ defmodule CommaWeb.AgentManagement do
 
       {:error, _reason} = error ->
         error
+    end
+  end
+
+  defp active_host_team_policy(id, tenant_id) do
+    case Comma.Workspaces.get(id) do
+      {:ok, %{"status" => "active"}} -> TeamModelPolicy.for_workspace(id, tenant_id)
+      _ -> {:error, :host_workspace_inactive}
     end
   end
 

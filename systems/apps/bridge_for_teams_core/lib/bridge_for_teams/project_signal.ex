@@ -17,8 +17,16 @@ defmodule BridgeForTeams.ProjectSignal do
   def status(%Organization{} = org, %Project{} = project),
     do: Client.call_optional(:get_group_signal, [project.salix_group_id, org.salix_tenant_id])
 
-  @doc "Creates a one-time connection code; the result carries it in `claim`."
+  @doc """
+  Creates a one-time connection code; the result carries it in `claim`. A
+  `"cxo"` or `"privacy"` Project binds no Signal chat (`{:error, :unsupported}`):
+  it takes only Feishu and Lark (`BridgeForTeams.ProjectIMConnects`).
+  """
   @spec start_claim(Organization.t(), Project.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def start_claim(%Organization{}, %Project{kind: kind}, _user_id)
+      when kind in ["cxo", "privacy"],
+      do: {:error, :unsupported}
+
   def start_claim(%Organization{} = org, %Project{} = project, user_id),
     do:
       Client.call_optional(:start_group_signal_claim, [

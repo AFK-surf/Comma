@@ -148,6 +148,9 @@ export type Platform = {
   // What only some machines have.
   /// The macOS keychain (Claude Code keeps its login there).
   hasKeychain: boolean;
+  /// The freedesktop Secret Service (Linux desktops: GNOME Keyring, KWallet), where go-keyring keeps Antigravity CLI's
+  /// sign-in.
+  hasSecretService: boolean;
   /// QuickLook's thumbnails (qlmanage).
   hasQuickLook: boolean;
   /// Privacy permissions a folder can be denied by (macOS's).

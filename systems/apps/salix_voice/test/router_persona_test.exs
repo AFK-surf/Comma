@@ -126,6 +126,123 @@ defmodule SalixVoice.RouterPersonaTest do
     assert persona.input == []
   end
 
+  test "the Router's memory and today's notes join the call's context, within bounds", ctx do
+    seed!(ctx, %{"name" => "Dot"}, [{:user, "Hello."}])
+    today = SystemsClock.utc_now() |> DateTime.to_date() |> Date.to_iso8601()
+
+    writes =
+      for {path, body} <- [
+            {"/memory/semantic/user.md", "Prefers tea."},
+            {"/memory/semantic/agent.md", "I keep answers short."},
+            {"/memory/semantic/people.md", String.duplicate("Ann is the CFO. ", 200)},
+            {"/memory/episodes/#{today}.md",
+             "Old entry.\n" <> String.duplicate("x", 3_000) <> "\nCalled the bank."}
+          ] do
+        {:ok, write} = AgentWorkspace.prepare_write(ctx.router_id, path, body)
+        write
+      end
+
+    {:ok, _} = AgentWorkspace.seed_operation(ctx.router_id, "seed-memory", %{}, writes)
+
+    assert {:ok, persona} = RouterPersona.resolve(ctx.group_id)
+    assert persona.notes == "Prefers tea."
+    sections = Map.new(persona.sections)
+    assert sections["Your notes about yourself"] == "I keep answers short."
+    assert byte_size(sections["People the caller works with"]) <= 1_500
+    # The end of today's notes is kept.
+    assert String.ends_with?(sections["What you noted today"], "Called the bank.")
+    assert byte_size(sections["What you noted today"]) <= 1_500
+    refute Map.has_key?(sections, "The caller's terms and names")
+
+    instructions = RouterPersona.instructions(persona, "Rules.")
+    assert instructions =~ "Ann is the CFO."
+    assert instructions =~ "Called the bank."
+  end
+
+  test "late context never loses the Router's identity", ctx do
+    seed!(ctx, %{"name" => "Dot", "router_system_prompt" => "Call the user boss."}, [
+      {:user, "Hello."}
+    ])
+
+    test = SystemsRuntime.Proc.self()
+
+    # The deadline has passed: every context read is cut off.
+    assert {:ok, persona} =
+             RouterPersona.resolve(ctx.group_id,
+               deadline_ms: SystemsClock.monotonic_time(:millisecond),
+               on_identity: &SystemsRuntime.Proc.send(test, {:identity, &1})
+             )
+
+    assert_received {:identity, %{name: "Dot", persona: "Call the user boss."}}
+    assert persona.name == "Dot"
+    assert persona.persona == "Call the user boss."
+    assert persona.sections == []
+    assert persona.input == []
+  end
+
+  test "Chinese text weighs more of the startup budget than English of the same bytes" do
+    instructions = String.duplicate("r", 10_000)
+
+    english =
+      for i <- 1..20, do: %{"role" => "user", "text" => "#{i} " <> String.duplicate("h", 597)}
+
+    # 200 characters, 600 bytes, about 200 tokens.
+    chinese =
+      for i <- 1..20, do: %{"role" => "user", "text" => "#{i} " <> String.duplicate("好", 199)}
+
+    kept_english = RouterPersona.fit_history(instructions, english)
+    kept_chinese = RouterPersona.fit_history(instructions, chinese)
+    assert length(kept_chinese) < length(kept_english)
+
+    total =
+      RouterPersona.token_bytes(instructions) +
+        Enum.sum(Enum.map(kept_chinese, &RouterPersona.token_bytes(&1["text"])))
+
+    assert total <= RouterPersona.max_startup_bytes()
+  end
+
+  test "instructions and history together fit the startup budget" do
+    persona = %{
+      name: "Dot",
+      persona: String.duplicate("p", 4_000),
+      notes: String.duplicate("n", 3_000),
+      sections: for(i <- 1..6, do: {"Section #{i}", String.duplicate("s", 1_500)}),
+      input: []
+    }
+
+    instructions = RouterPersona.instructions(persona, String.duplicate("r", 1_500))
+
+    history =
+      for i <- 1..20, do: %{"role" => "user", "text" => "#{i} " <> String.duplicate("h", 390)}
+
+    kept = RouterPersona.fit_history(instructions, history)
+
+    total =
+      RouterPersona.token_bytes(instructions) +
+        Enum.sum(Enum.map(kept, &RouterPersona.token_bytes(&1["text"])))
+
+    assert total <= RouterPersona.max_startup_bytes()
+    assert kept != [] and length(kept) < 20
+    # The newest texts are kept.
+    assert List.last(kept) == List.last(history)
+  end
+
+  test "a call's transcript is archived to the Router's VFS", ctx do
+    seed!(ctx, %{"name" => "Dot"}, [{:user, "Hello."}])
+    path = "/memory/calls/2026-11-30-vc_TEST.md"
+
+    assert :ok =
+             RouterPersona.archive_call(
+               ctx.router_id,
+               ctx.group_id,
+               ctx.tenant_id,
+               path,
+               "# Voice call\n\n**Caller:** Hi\n"
+             )
+
+    assert {:ok, "# Voice call\n\n**Caller:** Hi\n"} = AgentWorkspace.read(ctx.router_id, path)
+  end
+
   test "a Group without a Router has no persona", ctx do
     assert {:error, "router_unavailable"} = RouterPersona.resolve(ctx.group_id)
   end

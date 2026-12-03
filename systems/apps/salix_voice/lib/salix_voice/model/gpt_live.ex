@@ -30,8 +30,17 @@ defmodule SalixVoice.Model.GptLive do
   caller's first one starts while its audio is still playing. Only a new caller
   utterance counts: a fragment that starts before the run began, or that
   continues the caller's speech with less than 500 ms of silence (the caller
-  finishing a sentence the agent answered early), is not a barge-in. Output audio deltas carry no timing. An explicit
+  finishing a sentence the agent answered early), is not a barge-in. An
+  utterance of only filler sounds ("嗯", "啊", "uh", "mm", "hmm", any case and
+  punctuation) never cuts the agent off. Any other utterance does once it
+  holds a CJK character ("停"), two letters or digits, or lasts 350 ms, so a
+  lone echo click or single letter does not. Output audio deltas carry no
+  timing. An explicit
   `*.speech_started` event, if the service sends one, is honored too.
+
+  Caller audio is sent in appends of at least 40 ms (two 20 ms frames): a
+  shorter remainder waits at most 40 ms, and is sent before the session
+  closes.
 
   `session.usage.updated` keeps the latest cumulative usage, so a transport
   loss without `session.closed` still reports the last known billed seconds.
@@ -47,6 +56,12 @@ defmodule SalixVoice.Model.GptLive do
   # Caller silence before a fragment that makes it a new utterance. Live
   # transcripts put words within a sentence at most a few hundred ms apart.
   @new_utterance_gap_ms 500
+  # Letters or digits a non-CJK caller utterance needs to count as a
+  # barge-in, unless it lasts `@barge_in_ms`.
+  @barge_in_graphemes 2
+  @barge_in_ms 350
+  # Caller audio per `session.input_audio.append`.
+  @uplink_ms 40
 
   @impl SalixVoice.Model
   def start_link(opts) do
@@ -63,6 +78,11 @@ defmodule SalixVoice.Model.GptLive do
       usage: %{},
       output_run_start_ms: nil,
       input_end_ms: nil,
+      barge: nil,
+      uplink: [],
+      uplink_bytes: 0,
+      uplink_min: uplink_bytes(opts[:audio_format]),
+      uplink_timer?: false,
       event_seq: 0
     }
 
@@ -155,12 +175,33 @@ defmodule SalixVoice.Model.GptLive do
   end
 
   def handle_info(:close_timeout, state), do: {:close, state}
+
+  def handle_info(:flush_uplink, state) do
+    state = %{state | uplink_timer?: false}
+    if state.uplink_bytes > 0, do: flush_uplink(state), else: {:ok, state}
+  end
+
   def handle_info(_message, state), do: {:ok, state}
 
   @impl WebSockex
   def handle_cast({:audio, audio}, state) do
-    {:reply, text(%{"type" => "session.input_audio.append", "audio" => Base.encode64(audio)}),
-     state}
+    state = %{
+      state
+      | uplink: [state.uplink | audio],
+        uplink_bytes: state.uplink_bytes + byte_size(audio)
+    }
+
+    cond do
+      state.uplink_bytes >= state.uplink_min ->
+        flush_uplink(state)
+
+      state.uplink_timer? ->
+        {:ok, state}
+
+      true ->
+        SystemsClock.send_after(SystemsRuntime.Proc.self(), :flush_uplink, @uplink_ms)
+        {:ok, %{state | uplink_timer?: true}}
+    end
   end
 
   def handle_cast({:append, kind, delegation_id, content}, state) do
@@ -176,6 +217,12 @@ defmodule SalixVoice.Model.GptLive do
   end
 
   def handle_cast(:close, %{closing?: true} = state), do: {:ok, state}
+
+  # The held caller audio goes out before the session closes.
+  def handle_cast(:close, %{uplink_bytes: bytes} = state) when bytes > 0 do
+    WebSockex.cast(SystemsRuntime.Proc.self(), :close)
+    flush_uplink(state)
+  end
 
   def handle_cast(:close, state) do
     SystemsClock.send_after(SystemsRuntime.Proc.self(), :close_timeout, @close_timeout_ms)
@@ -212,7 +259,8 @@ defmodule SalixVoice.Model.GptLive do
   # status never shows; the module state holds no secret. The long session
   # instructions are left out.
   @impl WebSockex
-  def format_status(_opt, [_pdict, state]), do: [data: [{"State", Map.delete(state, :session)}]]
+  def format_status(_opt, [_pdict, state]),
+    do: [data: [{"State", Map.drop(state, [:session, :uplink])}]]
 
   # -- Server events ---------------------------------------------------------
 
@@ -236,7 +284,7 @@ defmodule SalixVoice.Model.GptLive do
   defp handle_event("session.input_transcript.delta", %{"delta" => delta} = event, state)
        when is_binary(delta) do
     start_ms = integer(event["start_ms"])
-    state = maybe_barge_in(state, start_ms)
+    state = maybe_barge_in(state, start_ms, delta, integer(event["end_ms"]))
     state = %{state | input_end_ms: integer(event["end_ms"]) || start_ms || state.input_end_ms}
     notify(state, {:input_transcript, delta, true, start_ms})
     {:ok, state}
@@ -281,7 +329,7 @@ defmodule SalixVoice.Model.GptLive do
   defp handle_event(type, _event, state) do
     if String.ends_with?(type, "speech_started") do
       notify(state, :speech_started)
-      {:ok, %{state | output_run_start_ms: nil}}
+      {:ok, %{state | output_run_start_ms: nil, barge: nil}}
     else
       {:ok, state}
     end
@@ -291,26 +339,66 @@ defmodule SalixVoice.Model.GptLive do
   # a speaking run.
   defp track_output_run(%{output_run_start_ms: nil} = state, event) do
     case integer(event["start_ms"]) do
-      start_ms when is_integer(start_ms) -> %{state | output_run_start_ms: start_ms}
-      _ -> state
+      start_ms when is_integer(start_ms) ->
+        %{state | output_run_start_ms: start_ms, barge: nil}
+
+      _ ->
+        state
     end
   end
 
   defp track_output_run(state, _event), do: state
 
   # One `:speech_started` per speaking run: the first new caller utterance
-  # that starts at or after the run's start.
-  defp maybe_barge_in(%{output_run_start_ms: run_start} = state, start_ms)
+  # that starts at or after the run's start, once it holds enough speech.
+  # Its fragments count while they continue it; a pause starts a new count.
+  defp maybe_barge_in(%{output_run_start_ms: run_start} = state, start_ms, delta, end_ms)
        when is_integer(run_start) and is_integer(start_ms) and start_ms >= run_start do
-    if new_utterance?(state.input_end_ms, start_ms) do
-      notify(state, :speech_started)
-      %{state | output_run_start_ms: nil}
-    else
-      state
+    utterance =
+      cond do
+        new_utterance?(state.input_end_ms, start_ms) -> {start_ms, ""}
+        is_tuple(state.barge) -> state.barge
+        true -> nil
+      end
+
+    case utterance do
+      nil ->
+        state
+
+      {first_ms, text} ->
+        text = text <> " " <> delta
+
+        if barge_in?(text, (end_ms || start_ms) - first_ms) do
+          notify(state, :speech_started)
+          %{state | output_run_start_ms: nil, barge: nil}
+        else
+          %{state | barge: {first_ms, text}}
+        end
     end
   end
 
-  defp maybe_barge_in(state, _start_ms), do: state
+  defp maybe_barge_in(state, _start_ms, _delta, _end_ms), do: state
+
+  defp barge_in?(text, duration_ms) do
+    words =
+      text
+      |> String.downcase()
+      |> String.split(~r/[\p{P}\p{S}\p{Z}\s]+/u, trim: true)
+
+    speech = Enum.join(words)
+
+    cond do
+      speech == "" -> false
+      Enum.all?(words, &filler?/1) -> false
+      String.match?(speech, ~r/\p{Han}|\p{Hiragana}|\p{Katakana}|\p{Hangul}/u) -> true
+      String.length(speech) >= @barge_in_graphemes -> true
+      true -> duration_ms >= @barge_in_ms
+    end
+  end
+
+  # A filler sound, not an interruption.
+  defp filler?(word),
+    do: String.match?(word, ~r/^(?:嗯|啊|呃|哦|额|唔|u+h+|u+m+|m+|h+m+|a+h+|o+h+|e+r+|e+h+)+$/u)
 
   defp new_utterance?(nil, _start_ms), do: true
 
@@ -318,6 +406,16 @@ defmodule SalixVoice.Model.GptLive do
     do: start_ms - input_end_ms >= @new_utterance_gap_ms
 
   # -- Helpers ----------------------------------------------------------------
+
+  defp flush_uplink(state) do
+    audio = IO.iodata_to_binary(state.uplink)
+
+    {:reply, text(%{"type" => "session.input_audio.append", "audio" => Base.encode64(audio)}),
+     %{state | uplink: [], uplink_bytes: 0}}
+  end
+
+  defp uplink_bytes(:pcmu_8k), do: div(8_000 * @uplink_ms, 1000)
+  defp uplink_bytes(_pcm16_24k), do: div(48_000 * @uplink_ms, 1000)
 
   defp notify(state, event),
     do: SystemsRuntime.Proc.send(state.owner, {:voice_model, state.ref, event})

@@ -158,6 +158,10 @@ defmodule BridgeForTeams.TeamWorkspaceAdminGeneral do
     opts = Keyword.put(opts, :lock_org, true)
 
     case TeamWorkspaceAdminAuth.run_org_action(principal, org_ref, capability, action, opts) do
+      {:ok, %Organization{} = org} ->
+        TeamWorkspaceProjection.settle_org(org.id)
+        {:ok, org}
+
       {:error, {__MODULE__, :refused, org, attrs, audit_opts, reason}} ->
         :ok = Orgs.record_update_failure(org, attrs, reason, audit_opts)
         {:error, refusal(reason)}

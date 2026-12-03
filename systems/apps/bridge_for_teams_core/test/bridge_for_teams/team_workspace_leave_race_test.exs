@@ -169,7 +169,7 @@ defmodule BridgeForTeams.TeamWorkspaceLeaveRaceTest do
     binding_ids =
       Repo.all(from(b in OrgMemberCommaBinding, where: b.org_id == ^org.id, select: b.id))
 
-    Repo.delete_all(from(r in ReconcileOutbox, where: r.aggregate_id in ^binding_ids))
+    Repo.delete_all(from(r in ReconcileOutbox, where: r.aggregate_id in ^[org.id | binding_ids]))
     Repo.delete_all(from(e in ObservabilityEvent, where: e.org_id == ^org.id))
     Repo.delete_all(from(l in AuditLog, where: l.org_id == ^org.id))
     Repo.delete_all(from(b in OrgMemberCommaBinding, where: b.org_id == ^org.id))

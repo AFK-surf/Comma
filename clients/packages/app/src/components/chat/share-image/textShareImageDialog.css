@@ -267,13 +267,23 @@
   justify-content: center;
 }
 
+/*
+ * Only the active label sizes the cell, so the icon and the label stay
+ * centered as one group. The outgoing label overlays it while it fades out.
+ */
 .comma-text-share-label-stack {
+  position: relative;
   display: inline-grid;
-  justify-items: start;
+  justify-items: center;
 }
 
 .comma-text-share-label-stack > span {
   grid-area: 1 / 1;
+}
+
+.comma-text-share-label-stack > span[data-active="false"] {
+  position: absolute;
+  white-space: nowrap;
 }
 
 .comma-text-share-swap-stack > span,

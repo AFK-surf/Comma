@@ -289,6 +289,23 @@ describe("the plan's usage, as the menu-bar item shows it", () => {
   });
 });
 
+/** A Team Workspace member's summary: the org pays, so only the pool and the member's cap say anything. */
+function team(pool: number, member: number, status = "active"): BillingSummary {
+  return {
+    billing_account_id: "member-1",
+    current_credits: Math.min(pool, member),
+    managed_by_org: true,
+    active_grants: [],
+    team_pool: {
+      status,
+      pool_total_credits: 0,
+      pool_remaining_credits: pool,
+      member_cap_credits: 80_000_000,
+      member_remaining_credits: member,
+    },
+  };
+}
+
 describe("the low-credit warning", () => {
   it("warns at each lower threshold, stays closed once dismissed, and comes back for new grants", async () => {
     const t = setup();
@@ -385,6 +402,45 @@ describe("the low-credit warning", () => {
     current = summary(0, "grant-unknown");
     current.active_grants[0]!.package_code = null;
     await t.client.call("billing.refresh", { workspace: WS });
+    await t.time.pass(100);
+    expect(warning()).toBeNull();
+  });
+
+  it("holds a Team Workspace's stop while its org pool or the member's cap is spent, and cannot be dismissed", async () => {
+    const t = setup();
+    let current = team(0, 80_000_000);
+    t.api.on("GET", summaryPath("ws-2"), () => json(200, current));
+    const warning = t.watch<CreditWarning | null>({
+      topic: "creditWarning",
+      workspace: "ws-2",
+    });
+    await t.time.pass(100);
+    expect(warning()).toEqual({
+      percent: 0,
+      threshold: 0,
+      scope: "team_pool_exhausted",
+    });
+    await t.client.call("billing.dismissWarning", { workspace: "ws-2" });
+    await t.time.pass(100);
+    expect(warning()).toEqual({
+      percent: 0,
+      threshold: 0,
+      scope: "team_pool_exhausted",
+    });
+
+    current = team(1_000, 0);
+    await t.client.call("billing.refresh", { workspace: "ws-2" });
+    await t.time.pass(100);
+    expect(warning()).toEqual({ percent: 0, threshold: 0, scope: "team_member_cap" });
+
+    current = team(1_000, 500);
+    await t.client.call("billing.refresh", { workspace: "ws-2" });
+    await t.time.pass(100);
+    expect(warning()).toBeNull();
+
+    // A member no longer in the org: the pool says nothing about them.
+    current = team(0, 0, "suspended");
+    await t.client.call("billing.refresh", { workspace: "ws-2" });
     await t.time.pass(100);
     expect(warning()).toBeNull();
   });

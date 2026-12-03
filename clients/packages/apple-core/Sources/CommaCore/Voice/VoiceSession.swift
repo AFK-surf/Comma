@@ -9,6 +9,12 @@ public protocol VoicePlaybackSink: AnyObject, Sendable {
     func mark(_ onPlayed: @escaping @Sendable () -> Void) throws
     /// Discards queued audio now.
     func clear()
+    /// Counters for `client.metrics`; nil when the sink keeps none.
+    var playbackMetrics: VoicePlaybackMetrics? { get }
+}
+
+public extension VoicePlaybackSink {
+    var playbackMetrics: VoicePlaybackMetrics? { nil }
 }
 
 /// When the session's timers fire: the uplink pacer and the hang-up grace. Tests drive a manual one.
@@ -36,6 +42,8 @@ public struct VoiceSessionStats: Sendable, Equatable {
     public var droppedMicrophoneFrames = 0
     public var receivedMarks = 0
     public var acknowledgedMarks = 0
+    /// Times the connection dropped during the call and was reattached.
+    public var resumes = 0
 }
 
 /// Owns one call's protocol: credentials, readiness, the socket, uplink pacing and playback receipts.
@@ -47,6 +55,13 @@ public final class VoiceSession: @unchecked Sendable {
     /// a stall but limits the catch-up burst.
     static let maxQueuedUplinkBytes = 48_000
     static let hangUpGrace: UInt64 = 2_000_000_000
+    /// How long after a drop the server keeps the call for `session.resume`.
+    static let resumeWindow: UInt64 = 15_000_000_000
+    /// Waits before each resume attempt; the last repeats until the window closes.
+    static let resumeBackoff: [UInt64] = [500_000_000, 1_500_000_000, 3_000_000_000]
+    static let metricsInterval: UInt64 = 10_000_000_000
+    /// Downlink audio this much later than the audio before it lasts is a new stretch of speech, in nanoseconds.
+    static let talkSpurtGap: Double = 250_000_000
 
     public let queue: DispatchQueue
     /// Called on `queue` after every state change.
@@ -62,6 +77,7 @@ public final class VoiceSession: @unchecked Sendable {
     private let sink: any VoicePlaybackSink
     private let scheduler: any VoiceScheduler
     private let startMessage: String
+    private let version: String
     private var current = VoiceCallState()
     private var socket: (any VoiceSocket)?
     private var preparing: Task<Void, Never>?
@@ -74,6 +90,21 @@ public final class VoiceSession: @unchecked Sendable {
     private var nextMark = 0
     private var counters = VoiceSessionStats()
     private let silence = Data(count: VoiceProtocol.frameBytes)
+    /// Where the call's socket connects; a resume reuses it without a new readiness check (the call itself makes the
+    /// Group busy).
+    private var endpoint: VoiceEndpoint?
+    private var resumeToken: String?
+    /// The open socket is a resume: its first frame is `session.resume`.
+    private var resuming = false
+    /// When the current reconnect gives up, and which reconnect a timer belongs to.
+    private var resumeDeadline: UInt64?
+    private var resumeAttempt = 0
+    private var resumeCycle = 0
+    /// Downlink interarrival jitter (RFC 3550 style), in nanoseconds.
+    private var jitter: Double = 0
+    private var lastArrival: (time: UInt64, frames: Int)?
+    /// Whether `jitter` holds a measurement, for `client.metrics`.
+    private var jitterMeasured = false
 
     public init(credentials: any VoiceCredentialSource, transport: any VoiceTransport = URLSessionVoiceTransport(),
                 sink: any VoicePlaybackSink, version: String, displayName: String? = nil,
@@ -82,6 +113,7 @@ public final class VoiceSession: @unchecked Sendable {
         self.credentials = credentials; self.transport = transport; self.sink = sink; self.queue = queue
         self.scheduler = scheduler
         startMessage = try VoiceProtocol.start(version: version, displayName: displayName)
+        self.version = version
     }
 
     /// For tests and diagnostics; never call from `queue`.
@@ -96,6 +128,7 @@ public final class VoiceSession: @unchecked Sendable {
             cleanup()
             retried = false; muted = false
             counters = VoiceSessionStats()
+            endpoint = nil; resumeToken = nil; resumeDeadline = nil; jitter = 0; lastArrival = nil; jitterMeasured = false
             publish(next)
             prepare(next.generation, invalidate: false)
         }
@@ -104,7 +137,7 @@ public final class VoiceSession: @unchecked Sendable {
     /// One 20 ms frame from the microphone. Dropped while muted, before the socket opens, or when the queue is full.
     public func offerAudio(_ pcm: Data) {
         queue.async { [self] in
-            guard pcm.count == VoiceProtocol.frameBytes, !muted, opened,
+            guard pcm.count == VoiceProtocol.frameBytes, !muted, opened, !resuming,
                   current.phase == .calling || current.phase == .connected else { return }
             guard uplink.count < Self.uplinkFrames else { counters.droppedMicrophoneFrames += 1; return }
             uplink.append(pcm)
@@ -127,6 +160,7 @@ public final class VoiceSession: @unchecked Sendable {
             preparing?.cancel(); preparing = nil
             uplink.removeAll()
             guard opened, let socket else { finish(generation, .ended); return }
+            if current.startedByServer { sendMetrics(socket) }
             guard socket.send(text: VoiceProtocol.end) else { finish(generation, .ended); return }
             scheduler.schedule(at: scheduler.now + Self.hangUpGrace, on: queue) { [self] in
                 if isCurrent(generation, socket), current.phase == .ending { finish(generation, .ended, forceClose: true) }
@@ -176,7 +210,12 @@ public final class VoiceSession: @unchecked Sendable {
     private func connect(_ generation: Int, _ endpoint: VoiceEndpoint) {
         guard isCurrent(generation), current.phase == .preparing else { return }
         preparing = nil
+        self.endpoint = endpoint
         transition(.ready(generation))
+        open(generation, endpoint)
+    }
+
+    private func open(_ generation: Int, _ endpoint: VoiceEndpoint) {
         // Assigned before any event can arrive: events hop onto this queue behind this block.
         let holder = SocketHolder()
         let socket = transport.connect(endpoint) { [weak self] event in
@@ -195,30 +234,59 @@ public final class VoiceSession: @unchecked Sendable {
         case .opened(let subprotocol):
             guard subprotocol == VoiceProtocol.subprotocol else { failed(generation, .interrupted, "subprotocol_rejected"); return }
             // The first frame; no audio can precede it.
-            guard socket.send(text: startMessage) else { failed(generation, .interrupted, "start_send_failed"); return }
+            let first: String
+            if resuming {
+                // A resume that cannot be said must not start a second call on the server.
+                guard let token = resumeToken, let message = try? VoiceProtocol.resume(token: token, version: version) else {
+                    failed(generation, .interrupted, "resume_encode_failed"); return
+                }
+                first = message
+            } else {
+                first = startMessage
+            }
+            guard socket.send(text: first) else {
+                if resuming { lost(generation, "resume_send_failed") } else { failed(generation, .interrupted, "start_send_failed") }
+                return
+            }
             opened = true
-            pace(generation, socket, due: scheduler.now + VoiceProtocol.frameNanoseconds)
+            let now = scheduler.now
+            pace(generation, socket, due: now + VoiceProtocol.frameNanoseconds)
+            reportMetrics(generation, socket, due: now + Self.metricsInterval)
         case .binary(let data):
             guard VoiceProtocol.validAudio(data.count) else { failed(generation, .interrupted, "invalid_downlink bytes=\(data.count)"); return }
             guard !data.isEmpty else { return }
+            measureArrival(frames: data.count / 2)
             do { try sink.play(data) } catch { failed(generation, .interrupted, "playback_rejected"); return }
             transition(.audio(generation))
         case .text(let text):
             receive(text, generation, socket)
         case .closed(let code, let reason):
-            failed(generation, VoiceProtocol.closeResult(code: code, reason: reason),
-                   "socket_closed code=\(code.map(String.init) ?? "none") reason=\(VoiceProtocol.diagnosticReason(reason))")
+            let cause = "socket_closed code=\(code.map(String.init) ?? "none") reason=\(VoiceProtocol.diagnosticReason(reason))"
+            if canResume(code: code, reason: reason) { lost(generation, cause); return }
+            failed(generation, VoiceProtocol.closeResult(code: code, reason: reason), cause)
         case .failed(let status, let error, let stage):
-            failed(generation, status.map { VoiceProtocol.result(code: $0) } ?? .interrupted,
-                   "\(stage?.rawValue ?? "socket")_failed status=\(status.map(String.init) ?? "none") error=\(error.map(String.init) ?? "none")")
+            let cause = "\(stage?.rawValue ?? "socket")_failed status=\(status.map(String.init) ?? "none") error=\(error.map(String.init) ?? "none")"
+            if status == nil, canResume(code: nil, reason: "") { lost(generation, cause); return }
+            failed(generation, status.map { VoiceProtocol.result(code: $0) } ?? .interrupted, cause)
         }
     }
 
     private func receive(_ text: String, _ generation: Int, _ socket: any VoiceSocket) {
         switch VoiceProtocol.decode(text) {
-        case .started(_, let format, let limit)?:
-            guard format == VoiceProtocol.audioFormat else { failed(generation, .interrupted, "audio_format_rejected"); return }
-            transition(.started(generation, maxDurationSeconds: limit))
+        case .started(let info)?:
+            guard info.audioFormat == VoiceProtocol.audioFormat else { failed(generation, .interrupted, "audio_format_rejected"); return }
+            if let token = info.resumeToken { resumeToken = token }
+            if resuming {
+                guard info.resumed else { failed(generation, .interrupted, "resume_rejected"); return }
+                resuming = false
+                resumeDeadline = nil
+                resumeCycle += 1
+                counters.resumes += 1
+                onDiagnostic?("resumed attempt=\(resumeAttempt)")
+                // The call never left `connected`: a reconnect is the session's own business.
+                return
+            }
+            transition(.started(generation, maxDurationSeconds: info.maxDurationSeconds))
         case .mark(let name)?:
             guard marks.count < 1024 else { failed(generation, .interrupted, "mark_overflow"); return }
             nextMark += 1
@@ -235,6 +303,7 @@ public final class VoiceSession: @unchecked Sendable {
             } catch { failed(generation, .interrupted, "mark_rejected") }
         case .clear?:
             sink.clear()
+            lastArrival = nil
             acknowledge(socket, through: nil)
         case .transcript(let role, let text, let final)?:
             onTranscript?(role, text, final)
@@ -243,6 +312,11 @@ public final class VoiceSession: @unchecked Sendable {
             onDiagnostic?("session_ended reason=\(VoiceProtocol.diagnosticReason(reason))")
             if result == .ended { finish(generation, .ended) } else { failed(generation, result, "session_ended") }
         case .error(let code, let message)?:
+            // A stalled connection's close follows at once; its reason decides whether to resume.
+            if VoiceProtocol.mayPrecedeResumableClose(code), canResume(code: nil, reason: "") {
+                onDiagnostic?("server_error code=\(code)")
+                return
+            }
             failed(generation, VoiceProtocol.errorResult(code: code, message: message), "server_error code=\(code)")
         case nil:
             break
@@ -253,7 +327,11 @@ public final class VoiceSession: @unchecked Sendable {
     private func acknowledge(_ socket: any VoiceSocket, through id: Int?) {
         while !marks.isEmpty {
             let mark = marks.removeFirst()
-            guard socket.send(text: VoiceProtocol.played(mark.name)) else { failed(current.generation, .interrupted, "played_send_failed"); return }
+            guard socket.send(text: VoiceProtocol.played(mark.name)) else {
+                if canResume(code: nil, reason: "") { lost(current.generation, "played_send_failed") }
+                else { failed(current.generation, .interrupted, "played_send_failed") }
+                return
+            }
             counters.acknowledgedMarks += 1
             if mark.id == id { return }
         }
@@ -265,14 +343,97 @@ public final class VoiceSession: @unchecked Sendable {
         scheduler.schedule(at: due, on: queue) { [weak self] in
             guard let self, self.isCurrent(generation, socket), self.current.phase != .ending else { return }
             let frame = self.muted || self.uplink.isEmpty ? self.silence : self.uplink.removeFirst()
-            if socket.isAudioBackpressured { self.counters.stalledFrames += 1 }
+            if socket.isAudioBackpressured || self.resuming { self.counters.stalledFrames += self.resuming ? 0 : 1 }
             else if socket.send(audio: frame) { self.counters.sentFrames += 1 }
-            else { self.failed(generation, .interrupted, "uplink_send_failed"); return }
+            else {
+                if self.canResume(code: nil, reason: "") { self.lost(generation, "uplink_send_failed") }
+                else { self.failed(generation, .interrupted, "uplink_send_failed") }
+                return
+            }
             let step = VoiceProtocol.frameNanoseconds
             var next = due + step
             let now = self.scheduler.now
             if now > next + step * UInt64(Self.uplinkFrames) { next = now + step }
             self.pace(generation, socket, due: next)
+        }
+    }
+
+    // MARK: Metrics
+
+    /// The jitter of the downlink's arrival against the audio it carries: a steady stream arrives as fast as it plays.
+    /// Only within one stretch of speech: a gap longer than the audio plus `talkSpurtGap` is a pause, not jitter.
+    private func measureArrival(frames: Int) {
+        let now = scheduler.now
+        if let last = lastArrival {
+            let expected = Double(last.frames) / VoiceProtocol.sampleRate * 1e9
+            let elapsed = Double(now &- last.time)
+            if elapsed <= expected + Self.talkSpurtGap {
+                jitter += (abs(elapsed - expected) - jitter) / 16
+                jitterMeasured = true
+            }
+        }
+        lastArrival = (now, frames)
+    }
+
+    private func sendMetrics(_ socket: any VoiceSocket) {
+        let playback = sink.playbackMetrics
+        _ = socket.send(text: VoiceProtocol.metrics(underruns: playback?.underruns ?? 0,
+                                                    bufferMilliseconds: playback?.bufferMilliseconds ?? 0,
+                                                    jitterMilliseconds: jitterMeasured ? Int((jitter / 1e6).rounded()) : nil))
+    }
+
+    /// Every `metricsInterval` while the call is connected on this socket. Bound: one message per call per interval.
+    private func reportMetrics(_ generation: Int, _ socket: any VoiceSocket, due: UInt64) {
+        scheduler.schedule(at: due, on: queue) { [weak self] in
+            guard let self, self.isCurrent(generation, socket), self.current.phase != .ending else { return }
+            if self.current.phase == .connected, !self.resuming { self.sendMetrics(socket) }
+            self.reportMetrics(generation, socket, due: due + Self.metricsInterval)
+        }
+    }
+
+    // MARK: Reconnect
+
+    /// A connected call whose transport failed without the server ending it may reattach, within the window. The call
+    /// stays `connected` while it does: `resumeDeadline` is set from the drop until the server reattaches it.
+    private func canResume(code: Int?, reason: String) -> Bool {
+        guard current.phase == .connected, resumeToken != nil, endpoint != nil,
+              !VoiceProtocol.fatalClose(code), !VoiceProtocol.isEndReason(reason) else { return false }
+        if let deadline = resumeDeadline, scheduler.now >= deadline { return false }
+        return true
+    }
+
+    /// Drops the dead socket and the audio queued for it, then tries `session.resume` with backoff until the window closes.
+    private func lost(_ generation: Int, _ cause: String) {
+        onDiagnostic?("connection_lost \(cause)")
+        if let old = socket { socket = nil; old.cancel() }
+        opened = false
+        uplink.removeAll()
+        marks.removeAll()
+        // The server clears its own pacing on resume; stale agent audio would play out of turn.
+        sink.clear()
+        lastArrival = nil
+        if current.phase == .connected, resumeDeadline == nil {
+            resumeCycle += 1
+            resumeAttempt = 0
+            let deadline = scheduler.now + Self.resumeWindow
+            resumeDeadline = deadline
+            let cycle = resumeCycle
+            scheduler.schedule(at: deadline, on: queue) { [weak self] in
+                guard let self, self.isCurrent(generation), self.resumeCycle == cycle, self.current.phase == .connected else { return }
+                self.failed(generation, .interrupted, "resume_timeout")
+            }
+        }
+        guard current.phase == .connected, let deadline = resumeDeadline else { return }
+        let delay = Self.resumeBackoff[min(resumeAttempt, Self.resumeBackoff.count - 1)]
+        let due = scheduler.now + delay
+        guard due < deadline else { failed(generation, .interrupted, "resume_timeout"); return }
+        resumeAttempt += 1
+        let cycle = resumeCycle, attempt = resumeAttempt
+        scheduler.schedule(at: due, on: queue) { [weak self] in
+            guard let self, self.isCurrent(generation), self.resumeCycle == cycle, self.resumeAttempt == attempt,
+                  self.current.phase == .connected, self.socket == nil, let endpoint = self.endpoint else { return }
+            self.resuming = true
+            self.open(generation, endpoint)
         }
     }
 
@@ -315,6 +476,9 @@ public final class VoiceSession: @unchecked Sendable {
     private func cleanup() {
         if let old = socket { socket = nil; old.cancel() }
         opened = false
+        resuming = false
+        resumeDeadline = nil
+        resumeCycle += 1
         preparing?.cancel(); preparing = nil
         uplink.removeAll()
         marks.removeAll()

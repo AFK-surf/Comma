@@ -111,10 +111,15 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
     use Agent
 
     def start_link(_opts) do
-      Agent.start_link(fn -> %{connects: %{}, audiences: %{}, deliveries: []} end,
+      Agent.start_link(fn -> %{connects: %{}, audiences: %{}, deliveries: [], groups: %{}} end,
         name: __MODULE__
       )
     end
+
+    def put_group(group_id, group),
+      do: Agent.update(__MODULE__, &put_in(&1, [:groups, group_id], group))
+
+    def get_group(group_id), do: {:ok, Agent.get(__MODULE__, &Map.get(&1.groups, group_id, %{}))}
 
     def put_connects(group_id, connects) do
       Agent.update(__MODULE__, &put_in(&1, [:connects, group_id], connects))
@@ -3015,6 +3020,43 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
                })
     end
 
+    # `BridgeForTeams.SwarmGovernance`: under strict Swarm governance an org
+    # admin who is not an owner lists only the Swarms granted to them.
+    test "list_accessible_swarms: a non-owner org admin sees ungranted Swarms only while governance is off",
+         %{org: org, owner: owner, member: admin} do
+      {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+      {:ok, granted} = Projects.create_project(org.id, %{name: "Granted", slug: "granted-gov"})
+      {:ok, other} = Projects.create_project(org.id, %{name: "Other", slug: "other-gov"})
+      {:ok, _} = Memberships.put_project_member(granted.id, admin.id, "user")
+
+      for {user, cu} <- [{admin, "cu_a_gov"}, {owner, "cu_o_gov"}] do
+        {:ok, binding, :bound} =
+          TeamWorkspaceBindings.bind_member(org, user.id, "#{cu}@example.com",
+            comma_user_id: cu,
+            actor_user_id: owner.id
+          )
+
+        {:ok, _} =
+          TeamWorkspaceBridge.accept_member_binding(%{
+            comma_user_id: cu,
+            binding_id: binding.id,
+            binding_version: 1
+          })
+      end
+
+      ids = fn user ->
+        {:ok, swarms} = TeamWorkspaceBridge.list_accessible_swarms(org.id, user.id)
+        swarms |> Enum.map(& &1.swarm_id) |> Enum.sort()
+      end
+
+      assert ids.(admin) == Enum.sort([granted.id, other.id])
+
+      {:ok, _} = BridgeForTeams.SwarmGovernance.set(org, true, actor_user_id: owner.id)
+
+      assert ids.(admin) == [granted.id]
+      assert ids.(owner) == Enum.sort([granted.id, other.id])
+    end
+
     test "list_accessible_swarms and send_to_swarm require active binding, enforce project_role RBAC, normalize {:ok, :created}, and bill to ba_teams_<org.id>",
          %{org: org, owner: owner, member: member} do
       {:ok, p_allowed} =
@@ -3111,6 +3153,49 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
       assert delivery.payload["billing_context"]["surface"] == "bridge"
       assert delivery.payload["source_message_id"] == "msg_idem_1"
       assert Keyword.get(delivery.opts, :source_message_id) == "msg_idem_1"
+    end
+
+    test "send_to_swarm to a Swarm whose inbound whitelist is on takes only an owner or an explicit grant",
+         %{org: org, owner: owner, member: member} do
+      {:ok, project} = Projects.create_project(org.id, %{name: "Locked Swarm", slug: "locked"})
+      {:ok, _router} = Agents.create_agent(project.id, %{role: "router", name: "Router"})
+      {:ok, _} = Memberships.put_org_member(org.id, member.id, "admin")
+
+      StubSalixClient.put_group(project.salix_group_id, %{
+        "inbound_whitelist" => %{"restricted" => true, "members" => []}
+      })
+
+      for {user, key} <- [{member, "cu_admin_locked"}, {owner, "cu_owner_locked"}] do
+        {:ok, binding, :bound} =
+          TeamWorkspaceBindings.bind_member(org, user.id, "#{key}@example.com",
+            comma_user_id: key,
+            actor_user_id: owner.id
+          )
+
+        {:ok, _} =
+          TeamWorkspaceBridge.accept_member_binding(%{
+            comma_user_id: key,
+            binding_id: binding.id,
+            binding_version: 1
+          })
+      end
+
+      send = fn user, id ->
+        TeamWorkspaceBridge.send_to_swarm(org.id, user.id, project.id, %{
+          "content" => "hello",
+          "source_message_id" => id
+        })
+      end
+
+      # An org admin's derived role is not enough while the whitelist is on.
+      assert {:error, :inbound_whitelist_denied} = send.(member, "msg_locked_admin")
+      assert StubSalixClient.deliveries() == []
+
+      assert {:ok, %{"delivered" => true}} = send.(owner, "msg_locked_owner")
+
+      {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
+      assert {:ok, %{"delivered" => true}} = send.(member, "msg_locked_granted")
+      assert length(StubSalixClient.deliveries()) == 2
     end
 
     test "a member with no Team binding is still the member asking for their own personal Comma",

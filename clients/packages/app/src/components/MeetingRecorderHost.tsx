@@ -1,23 +1,33 @@
 import { useApplicationMenu } from "./application-menu/useApplicationMenu";
 import { useCommaMessages } from "@comma/i18n/react";
 import { useCall } from "@comma/core-client";
+import { getNativeBridge } from "@comma/native-bridge";
 import {
   DraggableRecorder,
   MeetingRecordingBlock,
 } from "@comma/ui/components/meeting-recorder";
 import { toast } from "@comma/ui/components/toast";
-import { useEffect, useRef } from "react";
+import { useRouter } from "@tanstack/react-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { PersonalMeetingBotBar } from "./meetings/PersonalMeetingBotBar";
+import { usePersonalMeetings } from "./meetings/usePersonalMeetings";
+import { openTaskTarget } from "./tasks/openTaskTarget";
 import { useMeetingRecorder } from "./useMeetingRecorder";
 import { useRecordingFileActions } from "./useRecordingFileActions";
 
-/** Client projection: live block at bottom left; completion uses the regular Toaster. */
+/**
+ * Client projection: bottom-left local recording/upload recovery block and
+ * personal cloud meeting bot bar; completion receipts use the regular Toaster.
+ */
 export function MeetingRecorderHost({
   containment,
 }: { containment?: HTMLElement | null | undefined } = {}) {
   const { state, action, startManual, error } = useMeetingRecorder();
+  const personalMeetings = usePersonalMeetings();
   const { showSaved } = useRecordingFileActions();
   const messages = useCommaMessages();
   const call = useCall();
+  const router = useRouter({ warn: false });
   const visible = state.clientVisible;
   const shownReceipt = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -84,19 +94,148 @@ export function MeetingRecorderHost({
           },
         ]
   );
-  if (state.phase !== "recording" && state.phase !== "paused") return null;
+  const [dismissedSyncKey, setDismissedSyncKey] = useState<string>();
+  const openRecordingsFolder = useCallback(() => {
+    void getNativeBridge()
+      .audioCapture.openRecordingsFolder()
+      .then((result) => {
+        if (!result.opened) {
+          toast.error(messages.settings_meeting_recovery_folder_failed(), {
+            id: "meeting-recovery-open-folder",
+          });
+        } else if (result.repairedCount > 0) {
+          toast.success(
+            messages.settings_meeting_recovery_repaired_toast({
+              count: String(result.repairedCount),
+            }),
+            { id: "meeting-recovery-repaired" }
+          );
+        }
+      })
+      .catch(() =>
+        toast.error(messages.settings_meeting_recovery_folder_failed(), {
+          id: "meeting-recovery-open-folder",
+        })
+      );
+  }, [messages]);
+  const retrySync = useCallback(() => {
+    void call("meetingRecorder.retryTaskSync", {}).catch(() =>
+      toast.error(messages.recording_summary_failed(), {
+        id: "meeting-recorder-retry-sync",
+      })
+    );
+  }, [call, messages]);
+  const localActive = state.phase === "recording" || state.phase === "paused";
+  const uploadingSync = state.pendingSyncs?.find((item) => item.status === "uploading");
+  const failedSync = state.pendingSyncs?.find((item) => item.status === "error");
+  const failedSyncKey = failedSync
+    ? `${failedSync.occurrenceId}:${failedSync.error ?? ""}`
+    : undefined;
+  const showFailedSync =
+    Boolean(failedSync) && failedSyncKey !== dismissedSyncKey && !localActive;
+  const localSaving =
+    !localActive && (state.phase === "saving" || Boolean(uploadingSync));
+  const localError =
+    !localActive && !localSaving && (state.phase === "error" || showFailedSync);
+  const showLocalBlock = localActive || localSaving || localError;
+  const cloudMeeting = personalMeetings.supported
+    ? (personalMeetings.activeMeeting ?? personalMeetings.failedMeeting)
+    : null;
+  if (!showLocalBlock && !cloudMeeting) return null;
+  const localBlockPhase: "recording" | "paused" | "saving" | "error" = localActive
+    ? state.phase === "paused"
+      ? "paused"
+      : "recording"
+    : localSaving
+      ? "saving"
+      : "error";
+  const localIssue = localActive
+    ? (state.capture.reason ?? state.error)
+    : state.phase === "error"
+      ? (state.error ?? state.capture.reason)
+      : failedSync?.error;
   return (
     <DraggableRecorder
       label={messages.ui_meeting_recorder_label()}
       containment={containment}
     >
-      <MeetingRecordingBlock
-        paused={state.phase === "paused"}
-        level={state.capture.level}
-        onPause={() => action("pause")}
-        onResume={() => action("resume")}
-        onStop={() => action("stop")}
-      />
+      <div className="flex flex-col gap-sm">
+        {showLocalBlock && (
+          <MeetingRecordingBlock
+            paused={state.phase === "paused"}
+            phase={localBlockPhase}
+            level={state.capture.level}
+            permission={state.capture.permission}
+            microphone={state.capture.microphone}
+            {...(localIssue ? { issue: localIssue } : {})}
+            syncError={state.phase !== "error" && showFailedSync}
+            {...(uploadingSync?.uploadProgress
+              ? { uploadProgress: uploadingSync.uploadProgress }
+              : {})}
+            onPause={() => action("pause")}
+            onResume={() => action("resume")}
+            onStop={() => action("stop")}
+            onOpenPermissionSettings={() =>
+              void getNativeBridge().audioCapture.openPermissionSettings()
+            }
+            onOpenRecordingsFolder={openRecordingsFolder}
+            {...(showFailedSync ? { onRetry: retrySync } : {})}
+            onDismiss={() => {
+              if (state.phase === "error") action("dismiss");
+              else if (failedSyncKey) setDismissedSyncKey(failedSyncKey);
+            }}
+          />
+        )}
+        {cloudMeeting && (
+          <PersonalMeetingBotBar
+            meeting={cloudMeeting}
+            connectionStale={personalMeetings.meetingsError}
+            {...(cloudMeeting.conversationId &&
+            personalMeetings.workspaceId &&
+            personalMeetings.groupId &&
+            router
+              ? {
+                  onViewTask: () =>
+                    void router.navigate(
+                      openTaskTarget({
+                        workspaceId: personalMeetings.workspaceId!,
+                        groupId: personalMeetings.groupId!,
+                        conversationId: cloudMeeting.conversationId!,
+                      })
+                    ),
+                }
+              : {})}
+            onLeave={() => personalMeetings.leave(cloudMeeting.meetingId)}
+            {...(cloudMeeting.status === "failed"
+              ? {
+                  onDismiss: () => {
+                    void personalMeetings.dismissFailed(cloudMeeting.meetingId);
+                  },
+                  ...(cloudMeeting.meetUrl
+                    ? {
+                        onRetry: async () => {
+                          await personalMeetings.join({
+                            meetUrl: cloudMeeting.meetUrl!,
+                            ...(cloudMeeting.title
+                              ? { title: cloudMeeting.title }
+                              : {}),
+                          });
+                        },
+                      }
+                    : {}),
+                  ...(canStart
+                    ? {
+                        onRecordLocally: () => {
+                          void personalMeetings.dismissFailed(cloudMeeting.meetingId);
+                          startManual();
+                        },
+                      }
+                    : {}),
+                }
+              : {})}
+          />
+        )}
+      </div>
     </DraggableRecorder>
   );
 }

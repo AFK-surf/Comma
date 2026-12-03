@@ -15,6 +15,12 @@ defmodule BridgeForTeams.Departments do
   (`effective_search_group_ids_for_group/1`), not the list in the row's payload,
   so a delayed or retried row never writes an older list over a newer one.
 
+  A `"cxo"` or `"privacy"` Project (`Memberships.restricted_kinds/0`) is never
+  in a department, never a search target (`all_departments` and department
+  targets cannot reach it, and an explicit target naming it is refused), and
+  a `"privacy"` Project searches nothing. A `"cxo"` Project may search the
+  `"standard"` Projects its own rules name.
+
   A write that would give any active Project more than 64 distinct target
   Groups is refused (`:effective_target_limit_exceeded`), and an organization
   holds at most 200 departments (`:department_limit_reached`).
@@ -22,7 +28,7 @@ defmodule BridgeForTeams.Departments do
 
   import Ecto.Query
 
-  alias BridgeForTeams.{Observability, Outbox, Repo}
+  alias BridgeForTeams.{Memberships, Observability, Outbox, Repo}
   alias BridgeForTeams.Schema.{Department, OrgMembership, Organization, Project, SearchGrant}
 
   @max_effective_targets 64
@@ -89,11 +95,14 @@ defmodule BridgeForTeams.Departments do
        else: :ok
   end
 
-  @doc "Whether `user_id` is an owner or admin of `org_id`."
+  @doc """
+  Whether `user_id` manages the departments of `org_id`: an owner, or an admin
+  while strict Swarm governance is off (`SwarmGovernance.org_derived_admin?/2`).
+  """
   @spec org_admin?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
   def org_admin?(org_id, user_id) do
     case Repo.get_by(OrgMembership, org_id: org_id, user_id: user_id) do
-      %{role: role} when role in ["owner", "admin"] -> true
+      %{role: role} -> BridgeForTeams.SwarmGovernance.org_derived_admin?(org_id, role)
       _ -> false
     end
   end
@@ -109,13 +118,17 @@ defmodule BridgeForTeams.Departments do
     |> Repo.all()
   end
 
-  @doc "All non-archived Projects in `org_id` ordered by name, for admin grant pickers."
+  @doc """
+  All non-archived `"standard"` Projects in `org_id` ordered by name, for
+  admin grant pickers (a restricted Project is never a department member or
+  search target).
+  """
   @spec list_org_project_catalog(Ecto.UUID.t()) :: [
           %{id: Ecto.UUID.t(), name: String.t(), department_id: Ecto.UUID.t() | nil}
         ]
   def list_org_project_catalog(org_id) do
     from(p in Project,
-      where: p.org_id == ^org_id and is_nil(p.archived_at),
+      where: p.org_id == ^org_id and is_nil(p.archived_at) and p.kind == "standard",
       order_by: [asc: p.name, asc: p.id],
       limit: ^@max_catalog_projects,
       select: %{id: p.id, name: p.name, department_id: p.department_id}
@@ -284,6 +297,7 @@ defmodule BridgeForTeams.Departments do
         before = effective_search_group_ids_by_project(project.org_id)
 
         with {:ok, project} <- active_project(project),
+             :ok <- department_assignable(project, resolved_id),
              {:ok, updated} <- Repo.update(Project.department_changeset(project, resolved_id)),
              :ok <- check_effective_target_limit(project.org_id),
              :ok <- sync_changed_projects(org, before),
@@ -315,6 +329,7 @@ defmodule BridgeForTeams.Departments do
         before = effective_search_group_ids_by_project(project.org_id)
 
         with {:ok, project} <- active_project(project),
+             :ok <- searchable_subject(project, raw_targets),
              :ok <- replace_subject_targets(project.org_id, "project", project.id, raw_targets),
              :ok <- check_effective_target_limit(project.org_id),
              :ok <- sync_changed_projects(org, before),
@@ -364,6 +379,8 @@ defmodule BridgeForTeams.Departments do
         end
 
         with {:ok, current} <- active_project(project),
+             :ok <- department_assignable(current, resolved_dept),
+             :ok <- searchable_subject(current, Map.get(attrs, "targets", [])),
              {:ok, updated} <- dept_step.(current),
              :ok <- maybe_replace_subject_targets(project.org_id, "project", updated.id, attrs),
              :ok <- check_effective_target_limit(project.org_id),
@@ -398,7 +415,12 @@ defmodule BridgeForTeams.Departments do
     projects =
       from(p in Project,
         where: p.org_id == ^org_id and is_nil(p.archived_at),
-        select: %{id: p.id, department_id: p.department_id, salix_group_id: p.salix_group_id}
+        select: %{
+          id: p.id,
+          kind: p.kind,
+          department_id: p.department_id,
+          salix_group_id: p.salix_group_id
+        }
       )
       |> Repo.all()
 
@@ -406,13 +428,18 @@ defmodule BridgeForTeams.Departments do
     compile_effective_group_ids(projects, grants)
   end
 
-  @doc "Pure compiler shared with dashboard presenters."
+  @doc """
+  Pure compiler shared with dashboard presenters. A project map without
+  `:kind` is `"standard"`. Restricted Projects are never targets, and a
+  `"privacy"` Project's list is empty.
+  """
   @spec compile_effective_group_ids([map()], [SearchGrant.t()]) :: %{
           Ecto.UUID.t() => [String.t()]
         }
   def compile_effective_group_ids(projects, grants) do
-    by_id = Map.new(projects, &{&1.id, &1})
-    by_dept = Enum.group_by(projects, & &1.department_id)
+    targets = Enum.reject(projects, &restricted?/1)
+    by_id = Map.new(targets, &{&1.id, &1})
+    by_dept = Enum.group_by(targets, & &1.department_id)
 
     dept_grants =
       grants
@@ -431,9 +458,10 @@ defmodule BridgeForTeams.Departments do
           else: []
 
       explicit = Map.get(proj_grants, proj.id, [])
+      rules = if Map.get(proj, :kind) == "privacy", do: [], else: inherited ++ explicit
 
       group_ids =
-        (inherited ++ explicit)
+        rules
         |> Enum.flat_map(&expand_target(&1, by_id, by_dept))
         |> Enum.reject(&(&1.id == proj.id or is_nil(&1.salix_group_id)))
         |> Enum.map(& &1.salix_group_id)
@@ -518,6 +546,20 @@ defmodule BridgeForTeams.Departments do
   end
 
   # ---- internal ----
+
+  defp restricted?(project), do: Memberships.restricted_kind?(Map.get(project, :kind))
+
+  defp department_assignable(%Project{} = project, department_id) do
+    if restricted?(project) and not is_nil(department_id),
+      do: {:error, :restricted_project_department},
+      else: :ok
+  end
+
+  # A `"privacy"` Project searches nothing.
+  defp searchable_subject(%Project{kind: "privacy"}, targets) when targets not in [nil, []],
+    do: {:error, :restricted_project_search}
+
+  defp searchable_subject(_project, _targets), do: :ok
 
   defp sync_changed_projects(%Organization{} = org, before) do
     after_map = effective_search_group_ids_by_project(org.id)
@@ -612,7 +654,9 @@ defmodule BridgeForTeams.Departments do
 
     proj_ids =
       from(p in Project,
-        where: p.org_id == ^org_id and is_nil(p.archived_at),
+        where:
+          p.org_id == ^org_id and is_nil(p.archived_at) and
+            p.kind not in ^Memberships.restricted_kinds(),
         select: p.id
       )
       |> Repo.all()

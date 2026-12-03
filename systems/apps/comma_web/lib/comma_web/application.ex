@@ -115,6 +115,7 @@ defmodule CommaWeb.Application do
     # Salix gives stations the links of the Tasks they take part in (CommaWeb.TaskLinkPort).
     SystemsRuntime.put_env(:salix_web, :task_links, CommaWeb.TaskLinkPort)
     SystemsRuntime.put_env(:salix_web, :composio_signal_mod, CommaWeb.MemberSourceTriggers)
+    SystemsRuntime.put_env(:salix_meet, :comma_chat_mod, CommaWeb.PersonalMeetingPort)
 
     children =
       maybe_pubsub_child(pubsub_server()) ++

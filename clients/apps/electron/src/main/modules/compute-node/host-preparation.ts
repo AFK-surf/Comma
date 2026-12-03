@@ -395,6 +395,20 @@ export class AgentVMMHostPreparation implements HostPreparation {
     }
   }
 
+  /** Removes one settled request's bundle while holding the preparation lock. */
+  async cleanupMaintenanceRequest(requestId: string) {
+    const lock = await this.tryLock();
+    if (!lock) return;
+    try {
+      await rm(join(this.config.directory, `.maintenance-${requestId}`), {
+        recursive: true,
+        force: true,
+      });
+    } finally {
+      lock.close();
+    }
+  }
+
   /** The names that {@link cleanupMaintenance} would remove. Reads one directory listing. */
   async maintenanceLeftovers(keep: string | undefined, prepared: boolean) {
     let names: string[];

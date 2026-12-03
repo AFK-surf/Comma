@@ -23,10 +23,18 @@ final class RouterChatModel {
     @ObservationIgnored private var scrollNotice: Task<Void, Never>?
     static let scrollSettle: Duration = .milliseconds(400)
 
-    /// The newest router reply the member is looking at, if any.
+    /// The newest router reply the member is looking at, or has already scrolled past to newer messages, if any.
     var displayedReplyID: String? {
-        guard isVisible else { return nil }
-        return pane?.messages.last(where: { visibleMessageIDs.contains($0.id) && !$0.isUser && $0.actorType == "agent" })?.id
+        guard isVisible, let messages = pane?.messages,
+              let lastVisibleIndex = messages.lastIndex(where: { visibleMessageIDs.contains($0.id) }) else {
+            return nil
+        }
+        return messages[...lastVisibleIndex].last(where: Self.isRouterReply)?.id
+    }
+
+    /// A committed Router reply: either a direct agent message or a platform-bridged assistant reply (`provider.message`).
+    private static func isRouterReply(_ item: ChatItem) -> Bool {
+        !item.isUser && (item.actorType == "agent" || (item.actorType == "system" && item.platformSource != nil))
     }
 
     /// A new pane for the selected Workspace; nothing of the previous transcript counts as seen.

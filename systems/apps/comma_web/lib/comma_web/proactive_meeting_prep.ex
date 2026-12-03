@@ -67,7 +67,10 @@ defmodule CommaWeb.ProactiveMeetingPrep do
       url = event["htmlLink"] || event["webUrl"] || event["url"] || "calendar://#{event["id"]}"
       title = event["summary"] || event["subject"] || event["title"] || "Upcoming meeting"
       attendees = format_attendees(event["attendees"])
-      desc = event["description"] || event["bodyPreview"] || ""
+      desc =
+        SalixMeet.CalendarPreparation.strip_legacy_block(
+          event["description"] || event["bodyPreview"] || ""
+        )
       start_iso = DateTime.from_unix!(start_ms, :millisecond) |> DateTime.to_iso8601()
 
       excerpt =
@@ -159,6 +162,8 @@ defmodule CommaWeb.ProactiveMeetingPrep do
        ) do
     start_iso = DateTime.from_unix!(start_ms, :millisecond) |> DateTime.to_iso8601()
     ctx_text = get_in(record.context || %{}, ["text"]) || ""
+    record_excerpt = record.excerpt
+    prompt_context = record.prompt_context
     attendees_summary = get_in(record.facts || %{}, ["attendeesSummary"]) || ""
 
     excerpt =
@@ -167,8 +172,9 @@ defmodule CommaWeb.ProactiveMeetingPrep do
         if(is_binary(attendees_summary) and attendees_summary != "",
           do: "Attendees: #{attendees_summary}"
         ),
-        if(is_binary(record.excerpt) and record.excerpt != "" and record.excerpt != record.title,
-          do: record.excerpt
+        if(
+          is_binary(record_excerpt) and record_excerpt != "" and record_excerpt != record.title,
+          do: record_excerpt
         ),
         if(is_binary(ctx_text) and ctx_text != "", do: ctx_text)
       ]
@@ -188,7 +194,7 @@ defmodule CommaWeb.ProactiveMeetingPrep do
       "context" =>
         (record.context || %{})
         |> Map.put("text", excerpt),
-      "promptContext" => record.prompt_context,
+      "promptContext" => prompt_context,
       "relationship" => "upcoming_meeting_prep",
       "recipient" => record.recipient,
       "facts" =>

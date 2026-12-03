@@ -32,6 +32,9 @@ defmodule SalixIM.Ports.AgentWorkspace do
   @callback file_ref(agent_id :: String.t(), path :: String.t()) ::
               {:ok, map()} | {:error, term()}
 
+  @callback delete(agent_id :: String.t(), path :: String.t()) ::
+              {:ok, map()} | {:error, term()}
+
   @callback read_stream(agent_id :: String.t(), path :: String.t()) ::
               {:ok, Enumerable.t(), non_neg_integer(), String.t()} | {:error, term()}
 
@@ -51,7 +54,7 @@ defmodule SalixIM.Ports.AgentWorkspace do
   @callback entries(agent_id :: String.t(), prefix :: String.t()) ::
               {:ok, [{String.t(), non_neg_integer()}]} | {:error, term()}
 
-  @optional_callbacks read_ref_stream: 4, entries: 2
+  @optional_callbacks read_ref_stream: 4, entries: 2, delete: 2
 
   @spec read_upload(String.t() | nil, term(), term()) :: {:ok, map()} | {:error, term()}
   def read_upload(agent_id, path, title \\ "") do
@@ -108,6 +111,17 @@ defmodule SalixIM.Ports.AgentWorkspace do
   @spec file_ref(String.t() | nil, term()) :: {:ok, map()} | {:error, term()}
   def file_ref(agent_id, path) do
     impl().file_ref(to_string(agent_id || ""), to_string(path || ""))
+  end
+
+  @spec delete(String.t() | nil, term()) :: {:ok, map()} | {:error, term()}
+  def delete(agent_id, path) do
+    mod = impl()
+
+    if function_exported?(mod, :delete, 2) do
+      mod.delete(to_string(agent_id || ""), to_string(path || ""))
+    else
+      {:ok, %{"deleted" => 0}}
+    end
   end
 
   @spec read_stream(String.t() | nil, term()) ::

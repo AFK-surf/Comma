@@ -1,137 +1,160 @@
-/* The desktop's call to the Router (DesktopCall.tsx): the phone button at the top right of Home's chat, and the call
-   card over the chat from the same corner. */
-.comma-call-anchor {
-  position: relative;
-  z-index: 20;
-  display: inline-flex;
-  width: var(--spacing-4xl);
-  height: var(--spacing-4xl);
-}
-
-/* Over everything in the window, at the phone button's corner. */
+/* The desktop's call to the Router (DesktopCall.tsx): the phone item in the left rail, and the call surface over the
+   route area's top right. The surface is the meeting recorder's card: its painted `.comma-recorder-surface`, title,
+   subtitle and timer (meeting-recorder.css, which has no side effects on what is around them), and controls of the
+   same size and corner. Its mark carries the voices as ripples, as on the phones. Below the row, folds open for the
+   work in hand (compact) or the panel (expanded): the Tasks, the captions and the devices. */
+/* Over the route area's top right; a menu opened from the surface (z-50, later in the document) shows over it. */
 .comma-call-float {
   position: fixed;
-  z-index: 60;
+  z-index: 50;
 }
 
-/* The meeting recorder's surface (meeting-recorder.css): its border, fill and shadow, and its controls' colours. */
-.comma-call-card {
+/* The recorder's card: its width, padding and gap, a column of the row and its folds. */
+.comma-call {
+  --call-agent-level: 0;
+  --call-user-level: 0;
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-lg);
-  width: 300px;
-  padding: var(--spacing-lg);
-  border-radius: var(--radius-2xl);
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  background: var(--color-bg-popup-primary);
-  box-shadow: var(--shadow-lg);
+  width: var(--meeting-recorder-width);
+  max-width: calc(100vw - var(--spacing-xl) * 2);
+  padding: var(--spacing-lg) var(--spacing-xl);
+  color: var(--color-text-primary);
+  outline: none;
   cursor: grab;
   touch-action: none;
   user-select: none;
+  /* Over the window's title bar it is a card to drag, not the window. */
+  -webkit-app-region: no-drag;
 }
 
-.comma-call-card:active {
+.comma-call:active {
   cursor: grabbing;
 }
 
-.comma-call-card-who {
+.comma-call-row {
   display: flex;
   align-items: center;
-  gap: var(--spacing-md);
+  gap: var(--spacing-lg);
+  min-width: 0;
 }
 
-.comma-call-card-avatar {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
+.comma-call-title {
   overflow: hidden;
-  border-radius: var(--radius-full);
-  background: var(--color-avatar-bg);
-}
-
-.comma-call-card-avatar > * {
-  width: 22px;
-  height: 22px;
-}
-
-.comma-call-card-name {
-  overflow: hidden;
-  font-weight: 600;
-  color: var(--color-text-primary);
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-/* The call's own workspace and who pays, while the account has several. */
-.comma-call-card-workspace {
+.comma-call-subtitle {
+  display: flex;
+  gap: var(--spacing-xs);
+  min-width: 0;
+}
+
+/* The call's own workspace and who pays, while the account has several; it gives way to the status. */
+.comma-call-workspace {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
-  font-size: var(--text-xs);
   color: var(--color-text-tertiary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.comma-call-card-status {
-  color: var(--color-text-secondary);
-  font-variant-numeric: tabular-nums;
+.comma-call-subtitle-dot {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
 }
 
-.comma-call-card-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--spacing-md);
+.comma-call-status {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.comma-call-card-mute,
-.comma-call-card-end {
+.comma-call-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
+.comma-call-timer {
+  min-width: 0;
+  margin: 0 var(--spacing-xs);
+}
+
+/* Controls: the recorder's square step and corner, one press, one focus ring, one set of transitions. */
+.comma-call-control {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  height: 40px;
-  border-radius: var(--radius-full);
-  border: none;
-  cursor: pointer;
+  width: var(--spacing-4xl);
+  height: var(--spacing-4xl);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
   outline: none;
-  /* The recorder's press; mute's colour flips at once. */
-  transition: transform var(--motion-duration-state-change)
-    var(--motion-easing-smooth-out);
+  cursor: default;
+  transform-origin: center;
+  transition:
+    transform var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    background-color var(--motion-duration-state-change) ease,
+    color var(--motion-duration-state-change) ease;
 }
 
-.comma-call-card-mute[data-pressed],
-.comma-call-card-end[data-pressed] {
+.comma-call-control[data-pressed] {
   transform: scale(var(--motion-scale-pressed));
 }
 
-.comma-call-card-mute {
+.comma-call-control[data-focus-visible] {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-call-control[data-kind="ghost"] {
+  background: transparent;
+  color: var(--color-fg-quaternary);
+}
+
+.comma-call-control[data-kind="ghost"][data-hovered],
+.comma-call-control[data-kind="ghost"][aria-expanded="true"] {
   background: var(--color-bg-quaternary);
   color: var(--color-text-primary);
 }
 
-.comma-call-card-mute[data-hovered] {
+.comma-call-control[data-kind="ghost"][aria-pressed="true"] {
+  color: var(--color-text-primary);
+}
+
+.comma-call-control[data-kind="mute"] {
+  background: var(--color-bg-quaternary);
+  color: var(--color-text-primary);
+}
+
+.comma-call-control[data-kind="mute"][data-hovered] {
   background: var(--color-bg-quaternary-hover);
 }
 
-.comma-call-card-mute-on {
+.comma-call-control[data-kind="mute"][aria-pressed="true"] {
   background: var(--color-bg-primary-solid, var(--color-fg-primary));
   color: var(--color-bg-primary);
 }
 
-.comma-call-card-end {
+.comma-call-control[data-kind="hang-up"] {
   background: var(--color-button-primary-error-bg);
   color: var(--color-button-primary-error-fg);
   box-shadow: var(--shadow-xs);
 }
 
-.comma-call-card-end[data-hovered] {
+.comma-call-control[data-kind="hang-up"][data-hovered] {
   background: var(--color-button-primary-error-bg-hover);
 }
 
-.comma-call-card-mute[data-focus-visible],
-.comma-call-card-end[data-focus-visible] {
-  box-shadow: var(--shadow-focus-gray);
+.comma-call-control[data-kind="hang-up"][data-focus-visible] {
+  box-shadow: var(--shadow-focus-gray), var(--shadow-xs);
 }
 
 /* The receiver turned on its side: the phones' hang-up glyph. */
@@ -139,22 +162,496 @@
   transform: rotate(135deg);
 }
 
-/* Home's rail icon while a call is up. */
-.comma-sidebar-call-badge {
-  position: absolute;
-  right: -4px;
-  bottom: -4px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-  border-radius: var(--radius-full);
-  background: var(--color-bg-success-solid);
-  color: var(--color-fg-white);
+/* A fold grows from nothing below the row and shrinks back; its body clips only while it moves, past the focus ring. */
+.comma-call-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--motion-duration-dialog-enter)
+      var(--motion-easing-surface-smooth-out),
+    opacity var(--motion-duration-state-change) ease;
 }
 
-.comma-sidebar-call-badge > svg {
-  width: 9px;
-  height: 9px;
+.comma-call-fold[data-open] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+@starting-style {
+  .comma-call-fold[data-open] {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+
+/* A grid item takes its content's width unless told otherwise: long titles would widen the card. */
+.comma-call-fold-body {
+  min-width: 0;
+  min-height: 0;
+  overflow: clip;
+  overflow-clip-margin: var(--spacing-lg);
+}
+
+/* The compact row's work sits a step below the row, bleeding into the card's padding as the Task list's rows do. */
+.comma-call-fold-body > .comma-call-work {
+  width: calc(100% + var(--spacing-md) * 2);
+  margin: var(--spacing-md) calc(var(--spacing-md) * -1) 0;
+}
+
+/* The panel: the Tasks, the captions and the devices, one column under the row. A short window scrolls it;
+   its padding leaves room for focus rings at its edges. */
+.comma-call-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  max-height: calc(100vh - var(--spacing-10xl));
+  margin: 0 calc((var(--spacing-md) + var(--spacing-xs)) * -1);
+  padding: var(--spacing-md) calc(var(--spacing-md) + var(--spacing-xs))
+    var(--spacing-xs);
+  overflow-y: auto;
+}
+
+/* The mark: the Comma mark on its disc over two filled ripples in its colour, as on the phones (`CallRipples`). Each
+   ripple is the disc's size, grown past it by up to its reach at full voice (`--ripple-level`, 0 to 1): the inner one
+   follows the voice closely, the outer one is larger and trails. Silence leaves only the mark. The reach is scaled by
+   `--ripple-spread`, less in the compact row so the ripples stay clear of the title; they only draw, the row's layout
+   is the disc's. */
+.comma-call-mark {
+  --ripple-spread: 0.6;
+  --ripple-level: 0;
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: var(--spacing-4xl);
+  height: var(--spacing-4xl);
+  color: var(--color-text-primary);
+  pointer-events: none;
+}
+
+.comma-call[data-expanded] .comma-call-mark {
+  --ripple-spread: 0.75;
+}
+
+.comma-call-mark > * {
+  grid-area: 1 / 1;
+}
+
+.comma-call-ripple {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: currentColor;
+  opacity: var(--ripple-opacity);
+  transform: scale(calc(1 + var(--ripple-reach) * var(--ripple-level)));
+  transition: transform var(--ripple-follow) ease-out;
+}
+
+.comma-call-ripple[data-ripple="outer"] {
+  --ripple-reach: calc(0.5 * var(--ripple-spread));
+  --ripple-opacity: 0.08;
+  /* 0.35 s: a soft trail behind the voice. */
+  --ripple-follow: calc(
+    var(--motion-duration-dialog-enter) + var(--motion-duration-reveal-item)
+  );
+}
+
+.comma-call-ripple[data-ripple="inner"] {
+  --ripple-reach: calc(0.26 * var(--ripple-spread));
+  --ripple-opacity: 0.14;
+  /* 0.12 s: close behind each syllable. */
+  --ripple-follow: var(--motion-duration-feedback-in);
+}
+
+/* Over the ripples: each paints in its own layer (its transform), so the disc must be raised past them. */
+.comma-call-mark-disc {
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-tertiary);
+}
+
+.comma-call-mark-disc > svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+}
+
+/* Speaking: the Router's voice drives the ripples; listening: the caller's (muted, they rest). */
+.comma-call[data-state="speaking"] .comma-call-mark {
+  --ripple-level: var(--call-agent-level);
+}
+
+.comma-call[data-state="listening"] .comma-call-mark {
+  --ripple-level: var(--call-user-level);
+}
+
+/* Calling, reconnecting, thinking and working: no voice, the ripples breathe slowly (3.6 s, 1.8 s a keyframe segment:
+   the span `--motion-loop-thinking-breathe` steps at 60 a second), the outer one a little behind. */
+.comma-call:is(
+    [data-phase="calling"],
+    [data-phase="reconnecting"],
+    [data-state="thinking"],
+    [data-state="working"]
+  )
+  .comma-call-ripple {
+  animation: comma-call-ripple-breathe 3.6s var(--motion-loop-thinking-breathe) infinite;
+}
+
+.comma-call:is(
+    [data-phase="calling"],
+    [data-phase="reconnecting"],
+    [data-state="thinking"],
+    [data-state="working"]
+  )
+  .comma-call-ripple[data-ripple="outer"] {
+  animation-delay: -3.25s;
+}
+
+@keyframes comma-call-ripple-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(calc(1 + var(--ripple-reach) * 0.4));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-call-fold,
+  .comma-call-control {
+    transition: none;
+  }
+
+  .comma-call-control[data-pressed] {
+    transform: none;
+  }
+
+  /* The ripples keep one size and only brighten with the voice. */
+  .comma-call-ripple {
+    opacity: calc(var(--ripple-opacity) * var(--ripple-level) * 2);
+    transform: scale(calc(1 + var(--ripple-reach) * 0.6));
+    transition: opacity var(--ripple-follow) ease-out;
+    animation: none !important;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-call-fold,
+:root[data-comma-reduced-motion="true"] .comma-call-control {
+  transition: none;
+  animation: none !important;
+}
+
+:root[data-comma-reduced-motion="true"] .comma-call-control[data-pressed] {
+  transform: none;
+}
+
+:root[data-comma-reduced-motion="true"] .comma-call-ripple {
+  opacity: calc(var(--ripple-opacity) * var(--ripple-level) * 2);
+  transform: scale(calc(1 + var(--ripple-reach) * 0.6));
+  transition: opacity var(--ripple-follow) ease-out;
+  animation: none !important;
+}
+
+/* Tasks: rows like the Task list's, flush with the card's text; the state is the icon. The list bleeds into the
+   panel's padding (a step of it left for focus rings), so its rows fill it without overflowing their scroller. */
+.comma-call-work-list {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(var(--spacing-10xl) + var(--spacing-3xl));
+  margin: 0 calc((var(--spacing-md) + var(--spacing-xs)) * -1);
+  /* A step on every side, so the first and last rows' focus rings are not cut by the scroller. */
+  padding: var(--spacing-xs);
+  overflow-x: hidden;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.comma-call-work {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-md);
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: var(--spacing-sm) var(--spacing-md);
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  text-align: left;
+  outline: none;
+  cursor: default;
+  transition: background-color var(--motion-duration-state-change) ease;
+}
+
+.comma-call-work[data-hovered] {
+  background: var(--color-bg-quaternary);
+}
+
+.comma-call-work[data-focus-visible] {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-call-work[data-compact] {
+  align-items: center;
+}
+
+/* The icon box is one line tall: it sits on the title's first line. */
+.comma-call-work-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  height: var(--text-sm--line-height);
+  color: var(--color-fg-quaternary);
+}
+
+.comma-call-work-icon[data-status="done"] {
+  color: var(--color-fg-success-primary);
+}
+
+.comma-call-work-icon[data-status="failed"] {
+  color: var(--color-fg-error-primary);
+}
+
+.comma-call-work-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.comma-call-work-title {
+  overflow: hidden;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-call-work-detail {
+  overflow: hidden;
+  font-size: var(--text-mini);
+  line-height: var(--text-mini--line-height);
+  color: var(--color-text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-call-work-chevron {
+  flex-shrink: 0;
+  align-self: center;
+  color: var(--color-fg-quaternary);
+  opacity: 0;
+  transition: opacity var(--motion-duration-state-change) ease;
+}
+
+.comma-call-work[data-hovered] .comma-call-work-chevron,
+.comma-call-work[data-focus-visible] .comma-call-work-chevron {
+  opacity: 1;
+}
+
+/* Captions: the newest lines at the bottom, older ones fading out at the top, as a phone's live captions. New lines
+   rise in from under a short fade at the foot; at rest the last line sits clear of it. */
+.comma-call-captions-scroll {
+  /* Where the content's offsets are measured from (restingScrollTop). */
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: calc(var(--spacing-10xl) + var(--spacing-2xl));
+  padding: var(--spacing-3xl) 0 var(--spacing-md);
+  overflow-y: auto;
+  cursor: auto;
+  user-select: text;
+  scrollbar-width: none;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 var(--spacing-4xl),
+    #000 calc(100% - var(--spacing-md)),
+    transparent
+  );
+}
+
+/* On the captions' foot while they are shorter than it; it is what glides up as words come. */
+.comma-call-captions-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-lg);
+  margin-top: auto;
+}
+
+.comma-call-captions-empty {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  color: var(--color-text-tertiary);
+}
+
+.comma-call-turn {
+  --turn-who: var(--color-text-tertiary);
+  --turn-text: var(--color-text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xxs);
+}
+
+/* The person's own words: a bubble on the right, as their messages in the chat; Comma's stay plain on the left. */
+.comma-call-turn[data-role="caller"] {
+  align-items: flex-end;
+  transition: opacity var(--motion-duration-reply-thread-enter)
+    var(--motion-easing-light-sweep);
+}
+
+.comma-call-turn[data-role="caller"] .comma-call-turn-text {
+  --turn-text: var(--color-text-white);
+  max-width: 80%;
+  padding: var(--spacing-xs) var(--spacing-lg);
+  border-radius: var(--radius-3xl);
+  background: var(--color-bg-brand-solid);
+}
+
+.comma-call-turn[data-role="caller"]:not([data-current]) {
+  opacity: 0.5;
+}
+
+/* The bubble comes in whole with the person's first words, and their words show as they come instead of being
+   written out: an empty or half-drawn bubble reads as a glitch. */
+.comma-call-turn[data-role="caller"][data-arrives] .comma-call-turn-text {
+  translate: 0 0;
+  opacity: 1;
+  transition:
+    color var(--motion-duration-reply-thread-enter) var(--motion-easing-light-sweep),
+    opacity var(--motion-duration-reply-thread-enter) var(--motion-easing-light-sweep),
+    translate var(--motion-duration-reply-thread-enter) var(--motion-easing-light-sweep);
+}
+
+.comma-call-turn[data-role="caller"] .comma-call-words[data-arrives] > span {
+  transition-delay: 0s;
+}
+
+.comma-call-captions-scroll:hover .comma-call-turn[data-role="caller"] {
+  opacity: 1;
+}
+
+/* The turn being spoken is lit; earlier ones recede, and come back while the pointer reads them. */
+.comma-call-turn:not([data-current]) {
+  --turn-who: var(--color-text-quaternary);
+  --turn-text: var(--color-text-quaternary);
+}
+
+.comma-call-captions-scroll:hover .comma-call-turn:not([data-current]) {
+  --turn-who: var(--color-text-tertiary);
+  --turn-text: var(--color-text-secondary);
+}
+
+.comma-call-turn-who,
+.comma-call-turn-text {
+  transition: color var(--motion-duration-reply-thread-enter)
+    var(--motion-easing-light-sweep);
+}
+
+.comma-call-turn-who {
+  font-size: var(--text-mini);
+  line-height: var(--text-mini--line-height);
+  color: var(--turn-who);
+}
+
+.comma-call-turn-text {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  color: var(--turn-text);
+  overflow-wrap: anywhere;
+}
+
+/* Words still being spoken; a turn cut off unfinished recedes with the rest once it is no longer current. */
+.comma-call-turn[data-current] .comma-call-turn-text:not([data-final]) {
+  color: var(--color-text-tertiary);
+}
+
+.comma-call-turn[data-role="caller"][data-current]
+  .comma-call-turn-text:not([data-final]) {
+  color: color-mix(in srgb, var(--color-text-white) 72%, transparent);
+}
+
+/* A new speaker's name fades in with their first words. */
+.comma-call-turn[data-arrives] .comma-call-turn-who {
+  opacity: 1;
+  transition:
+    color var(--motion-duration-reply-thread-enter) var(--motion-easing-light-sweep),
+    opacity var(--motion-duration-reply-thread-enter) var(--motion-easing-light-sweep);
+}
+
+/* The words are written out: each character (a Latin word whole) fades in a stagger after the one before, without
+   moving. The pace is set per stretch of words (`--words-delay`, `--words-stagger`, DesktopCall.tsx `pace`). */
+.comma-call-words[data-arrives] > span {
+  --word-surface: var(--motion-duration-reply-thread-enter);
+  opacity: 1;
+  transition: opacity var(--word-surface) var(--motion-easing-light-sweep);
+  transition-delay: calc(var(--words-delay) + var(--unit) * var(--words-stagger));
+}
+
+@starting-style {
+  .comma-call-turn[data-arrives] .comma-call-turn-who {
+    opacity: 0;
+  }
+
+  .comma-call-words[data-arrives] > span {
+    opacity: 0;
+  }
+
+  .comma-call-turn[data-role="caller"][data-arrives] .comma-call-turn-text {
+    translate: 0 var(--spacing-xs);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-call-turn[data-role="caller"],
+  .comma-call-turn-who,
+  .comma-call-turn-text,
+  .comma-call-turn[data-arrives] .comma-call-turn-who,
+  .comma-call-turn[data-role="caller"][data-arrives] .comma-call-turn-text,
+  .comma-call-words[data-arrives] > span {
+    transition: none;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-call-turn[data-role="caller"],
+:root[data-comma-reduced-motion="true"] .comma-call-turn-who,
+:root[data-comma-reduced-motion="true"] .comma-call-turn-text,
+:root[data-comma-reduced-motion="true"]
+  .comma-call-turn[data-arrives]
+  .comma-call-turn-who,
+:root[data-comma-reduced-motion="true"]
+  .comma-call-turn[data-role="caller"][data-arrives]
+  .comma-call-turn-text,
+:root[data-comma-reduced-motion="true"] .comma-call-words[data-arrives] > span {
+  transition: none;
+}
+
+/* The devices and captions, under a hairline at the panel's foot. */
+.comma-call-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  margin: var(--spacing-xxs) calc(var(--spacing-md) * -1) 0;
+  padding-top: var(--spacing-md);
+  border-top: var(--border-width-0-5) solid var(--color-border-secondary);
+}
+
+/* The rail's call item while a call is up: the receiver in the colour of a live line. */
+.comma-sidebar-call-active .comma-sidebar-icon {
+  color: var(--color-fg-success-primary);
+}
+
+/* Lit as a selected item is, without saying it is the current page (`selected` would add `aria-current`). */
+.comma-sidebar-call-active [data-slot="left-rail-item-icon"] {
+  background-color: var(--color-sidebar-bg-item);
 }

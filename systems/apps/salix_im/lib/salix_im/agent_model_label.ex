@@ -18,7 +18,7 @@ defmodule SalixIM.AgentModelLabel do
   alias SalixStore.{Keys, S3}
 
   @max_label_length 80
-  @own_login_runtimes ~w(codex claude)
+  @own_login_runtimes ~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot)
 
   @doc """
   `session_model` is the Task Session's own model choice

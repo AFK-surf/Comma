@@ -48,14 +48,11 @@ const frontDesk: VoiceKey = {
  * Settings › Voice over a core holding `numbers` and `keys`. Each call is
  * noted; a code other than 246810 is refused as the server refuses it.
  */
-async function openVoice(
-  state: {
-    numbers: CallerNumber[];
-    keys: VoiceKey[];
-    preferences?: VoicePreferences;
-  },
-  calls = false
-) {
+async function openVoice(state: {
+  numbers: CallerNumber[];
+  keys: VoiceKey[];
+  preferences?: VoicePreferences;
+}) {
   let customVoices = 0;
   let preferences: VoicePreferences = state.preferences ?? {
     voice: null,
@@ -141,7 +138,7 @@ async function openVoice(
     }
   };
   const user = userEvent.setup();
-  render(core.wrap(<VoicePage calls={calls} />));
+  render(core.wrap(<VoicePage />));
   await waitFor(() =>
     expect(setting("voice.readiness.status")).toHaveTextContent("Ready")
   );
@@ -152,8 +149,8 @@ async function openVoice(
   };
 }
 
-function VoicePage({ calls }: { calls: boolean }) {
-  return <SettingsCategory category={useVoiceSettingsCategory(true, calls)} />;
+function VoicePage() {
+  return <SettingsCategory category={useVoiceSettingsCategory(true)} />;
 }
 
 const setting = (id: string) =>
@@ -295,14 +292,24 @@ it("disables a voice key, then deletes it once confirmed", async () => {
   expect(t.called("voice.deleteKey")).toEqual([{ workspace, key: "gak_voice" }]);
 });
 
-it("shows no call settings without voice labs", async () => {
+it("shows the calls with the Router first, above the phone line and the API keys", async () => {
   await openVoice({ numbers: [], keys: [] });
-  expect(setting("voice.calls.router")).toBeNull();
-  expect(setting("voice.calls.voice")).toBeNull();
+  const order = [
+    "voice.calls.voice",
+    "voice.calls.router",
+    `voice.line.${line}`,
+    "voice.keys.new",
+  ].map((id) => setting(id));
+  expect(order.every(Boolean)).toBe(true);
+  for (let i = 1; i < order.length; i++)
+    expect(
+      order[i - 1]!.compareDocumentPosition(order[i]!) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
 });
 
-it("with voice labs, calls the Router and makes a custom voice", async () => {
-  const t = await openVoice({ numbers: [], keys: [] }, true);
+it("calls the Router and makes a custom voice", async () => {
+  const t = await openVoice({ numbers: [], keys: [] });
   const router = setting("voice.calls.router")!;
   expect(router).toHaveTextContent("Call Router");
   await t.user.click(within(router).getByRole("switch"));
@@ -330,25 +337,22 @@ it("with voice labs, calls the Router and makes a custom voice", async () => {
   );
 });
 
-it("with voice labs, plays a sample of the chosen voice, stops it, and plays it again without asking twice", async () => {
+it("plays a sample of the chosen voice, stops it, and plays it again without asking twice", async () => {
   const play = vi
     .spyOn(window.HTMLMediaElement.prototype, "play")
     .mockResolvedValue(undefined);
   const pause = vi
     .spyOn(window.HTMLMediaElement.prototype, "pause")
     .mockReturnValue(undefined);
-  const t = await openVoice(
-    {
-      numbers: [],
-      keys: [],
-      preferences: {
-        voice: { kind: "preset", name: "gleam" },
-        custom_voice: null,
-        router_calls: false,
-      },
+  const t = await openVoice({
+    numbers: [],
+    keys: [],
+    preferences: {
+      voice: { kind: "preset", name: "gleam" },
+      custom_voice: null,
+      router_calls: false,
     },
-    true
-  );
+  });
   const row = () => within(setting("voice.calls.preview")!);
 
   await t.user.click(row().getByRole("button", { name: "Play" }));
@@ -365,10 +369,10 @@ it("with voice labs, plays a sample of the chosen voice, stops it, and plays it 
   expect(t.called("voice.preview")).toHaveLength(1);
 });
 
-it("with voice labs, asks for a sample of a custom voice made again, a new voice even from the same description", async () => {
+it("asks for a sample of a custom voice made again, a new voice even from the same description", async () => {
   vi.spyOn(window.HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
   vi.spyOn(window.HTMLMediaElement.prototype, "pause").mockReturnValue(undefined);
-  const t = await openVoice({ numbers: [], keys: [] }, true);
+  const t = await openVoice({ numbers: [], keys: [] });
   const row = () => within(setting("voice.calls.preview")!);
   const makeVoice = async (button: string) => {
     await t.user.click(
@@ -401,7 +405,7 @@ it("with voice labs, asks for a sample of a custom voice made again, a new voice
   expect(t.called("voice.preview")).toHaveLength(2);
 });
 
-it("with voice labs, keeps each voice's sample on the device and plays it on the next visit without asking", async () => {
+it("keeps each voice's sample on the device and plays it on the next visit without asking", async () => {
   vi.spyOn(window.HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
   vi.spyOn(window.HTMLMediaElement.prototype, "pause").mockReturnValue(undefined);
   const kept = new Map<string, Blob>();
@@ -417,18 +421,15 @@ it("with voice labs, keeps each voice's sample on the device and plays it on the
     }),
   });
   const visit = async (name: string) => {
-    const t = await openVoice(
-      {
-        numbers: [],
-        keys: [],
-        preferences: {
-          voice: { kind: "preset", name },
-          custom_voice: null,
-          router_calls: false,
-        },
+    const t = await openVoice({
+      numbers: [],
+      keys: [],
+      preferences: {
+        voice: { kind: "preset", name },
+        custom_voice: null,
+        router_calls: false,
       },
-      true
-    );
+    });
     const row = within(setting("voice.calls.preview")!);
     await t.user.click(row.getByRole("button", { name: "Play" }));
     await t.user.click(await row.findByRole("button", { name: "Stop" }));

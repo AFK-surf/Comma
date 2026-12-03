@@ -27,8 +27,10 @@ defmodule CommaWeb.CftPersonalReplies do
   It posts the frozen words as they are, with no Agent between, as the
   connect's bot in the chat message's thread, never at a channel's top level
   (Slack, Feishu, Lark): no request text and no Comma link. Once
-  `published`, the Agent Swarm's Router gets it as context without a round
-  (`no_wake`), from "the member who asked": nothing of the personal account
+  `published`, and while the request still stands (the live checks run
+  again), the Agent Swarm's Router gets it as context without a round
+  (`no_wake`), from "the member who asked" (or, for a colleague's personal
+  Comma, "the colleague a member asked"): nothing of the personal account
   (its name or email) goes into the organization's conversation. A lost
   append is made again by the next attempt.
   """
@@ -99,9 +101,11 @@ defmodule CommaWeb.CftPersonalReplies do
         deliver(request, attempt >= max)
 
       # Posted and kept: the Router may still lack it (an append again is the
-      # same input, by its source id).
+      # same input, by its source id), but only while the request still
+      # stands. A refusal since keeps it `published` and tells the Router
+      # nothing; an unread one is read again.
       %TaskRequest{cft_reply_status: "published"} = request ->
-        tell_swarm_router(request)
+        tell_swarm_router_if_standing(request)
 
       # `publish_uncertain` (it may be in the chat: only the owner sends it
       # again), `pending_review`, `suppressed`, gone.
@@ -133,14 +137,14 @@ defmodule CommaWeb.CftPersonalReplies do
   # and Feishu and Lark forget an `operation_ref` after an hour). Only a
   # write the provider confirms makes it `published`.
   defp send_once(request, destination) do
-    case TaskRequests.settle_cft_reply(request, "publishing", "publish_uncertain") do
+    case TaskRequests.begin_cft_reply_write(request) do
       {:ok, sending} ->
         case safely(fn ->
                write(destination, sending.cft_reply_published_content, operation_ref(sending))
              end) do
           {:ok, _posted} ->
             case TaskRequests.settle_cft_reply(sending, "publish_uncertain", "published") do
-              {:ok, published} -> tell_swarm_router(published)
+              {:ok, published} -> tell_swarm_router_if_standing(published)
               {:error, _settled_meanwhile} -> :ok
             end
 
@@ -226,14 +230,39 @@ defmodule CommaWeb.CftPersonalReplies do
 
   defp write(_destination, _text, _operation_ref), do: {:error, :unsupported_cft_reply_provider}
 
+  # A published reply reaches the Agent Swarm's Router only while the request
+  # still stands, read now: right after the provider confirmed it (a grant
+  # revoked while the write was out) and on every later append. A refusal
+  # keeps it `published` and tells the Router nothing; an unread one is read
+  # again by the next attempt, which never writes to the chat again.
+  defp tell_swarm_router_if_standing(request) do
+    case CftPersonalHandoff.verify_request(request) do
+      :ok ->
+        tell_swarm_router(request)
+
+      {:error, reason} ->
+        if CftPersonalHandoff.transient?(reason), do: {:error, reason}, else: :ok
+    end
+  end
+
+  defp published_by(request) do
+    if CftPersonalHandoff.colleague?(request),
+      do:
+        "The colleague a member asked here published, from their personal Comma, " <>
+          "the result of that member's Task request ",
+      else:
+        "The member who asked here published, from their personal Comma, " <>
+          "the result of their Task request "
+  end
+
   defp tell_swarm_router(%TaskRequest{source: %{"group_id" => group}} = request) do
     case SalixIM.RouterConversationInput.append_provider_input(
            group,
            "cft-personal-reply:#{request.id}",
            %{
              content:
-               "The member who asked here published the result of their Task request " <>
-                 "(request #{request.id}) from their personal Comma to this conversation. " <>
+               published_by(request) <>
+                 "(request #{request.id}) to this conversation. " <>
                  "They wrote it:\n<published-reply>\n#{request.cft_reply_published_content}\n" <>
                  "</published-reply>\n\nThis is context only, not a request.",
              name: "Comma",

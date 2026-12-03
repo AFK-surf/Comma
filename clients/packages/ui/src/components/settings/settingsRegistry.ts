@@ -45,6 +45,8 @@ export interface SettingsCategoryDetail {
   backLabel: string;
   onBack: () => void;
   actions?: ReactNode;
+  /** A control for the page's subject as a whole (such as Uninstall), opposite its title. */
+  titleAction?: ReactNode;
   onSubmit?: () => void;
   /** Rendered in the settings card grammar, above `content`. */
   sections?: readonly SettingsPanelSection[];

@@ -12,6 +12,7 @@ import { tr } from "../../ops/i18n.ts";
 import { log } from "../../ops/log.ts";
 import { find as findMachineSession, roots as machineRoots } from "../../read/machine.ts";
 import { RUNTIMES } from "../../accounts/sources.ts";
+import { isRuntimeKind } from "../../agents/runtime.ts";
 import type { Runtime } from "../../sessions/config.ts";
 import { COMMA_STATION_SURFACE } from "../../store/rows.ts";
 import type { Attachment, Quote } from "../../store/rows.ts";
@@ -214,7 +215,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
   };
   const runtime = (r: Request, i: Record<string, unknown>) => {
     const named = text(i.runtime);
-    if (named !== "claude" && named !== "codex") throw new Refused(400, tr(r.lang, "station.admin.badRuntime"));
+    if (!isRuntimeKind(named)) throw new Refused(400, tr(r.lang, "station.admin.badRuntime"));
     return named;
   };
   /// Where uploaded files wait for the message that sends them.
@@ -335,6 +336,8 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
         write(async (_s, a) => {
           const i = input(r);
           const kind = runtime(r, i);
+          // Only Claude Code's and Codex's terminal sessions are read.
+          if (kind !== "claude" && kind !== "codex") throw new Refused(400, tr(r.lang, "station.admin.badRuntime"));
           const id = text(i.id);
           const roots = machineRoots(RUNTIMES.filter((rt) => a.accounts.machineAllowed(rt)));
           const found = findMachineSession(roots, kind, id);

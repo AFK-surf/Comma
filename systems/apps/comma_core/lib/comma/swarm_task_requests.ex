@@ -11,6 +11,7 @@ defmodule Comma.SwarmTaskRequests do
   @recoverable_dispatch_statuses ~w(pending dispatch_uncertain)
   @in_flight_statuses ~w(pending queued running)
   @terminal_statuses ~w(completed failed cancelled)
+  @cmft_open_statuses ~w(pending dispatch_uncertain queued running)
   @page_size 100
   @reconcile_batch_size 20
   @reconcile_interval_seconds 5 * 60
@@ -38,9 +39,27 @@ defmodule Comma.SwarmTaskRequests do
       else: {:error, :swarm_task_requests_disabled}
   end
 
+  @doc """
+  Whether a Swarm whose Router runs on CMFT (`full`) may take new requests
+  now: `:comma_core, :cmft_swarm_task_requests_enabled`. Keep it off until
+  every Comma, ingress and MCP node runs the CMFT request path (an older node
+  would settle a request thread's turn as the Router's). Off,
+  `cmft_swarm_requests_disabled`; Cloud and `workers_only` Swarms are not
+  affected.
+  """
+  def admit_cmft(%{cmft: true}) do
+    if SystemsRuntime.get_env(:comma_core, :cmft_swarm_task_requests_enabled, false),
+      do: :ok,
+      else: {:error, :cmft_swarm_requests_disabled}
+  end
+
+  def admit_cmft(_verified), do: :ok
+
   defp new_request(user_id, workspace, fields) do
     with {:ok, target} <- selected_target(user_id, workspace, fields),
-         {:ok, %{dashboard_url: url}} <- CftBridge.verify_swarm_task_request(target, :dispatch) do
+         {:ok, %{dashboard_url: url} = verified} <-
+           CftBridge.verify_swarm_task_request(target, :dispatch),
+         :ok <- admit_cmft(verified) do
       target = Map.put(target, :dashboard_url, url)
 
       result =
@@ -202,6 +221,29 @@ defmodule Comma.SwarmTaskRequests do
       workspace_id: workspace_id,
       client_request_id: key
     )
+  end
+
+  @doc "Organization-scoped Personal Comma attribution for one dashboard task page."
+  def personal_dashboard_origins(org_id, project_id, refs) when is_list(refs) do
+    pairs = refs |> Enum.take(100) |> Map.new()
+
+    names =
+      from(r in Request,
+        where:
+          r.id in ^Map.keys(pairs) and r.org_id == ^org_id and r.project_id == ^project_id and
+            r.source_kind == "personal_link" and not is_nil(r.task_conversation_id),
+        select: {r.id, r.task_conversation_id, r.bft_user_id}
+      )
+      |> Repo.all()
+      |> Map.new(fn {request, task, user} -> {request, {task, user}} end)
+
+    matched =
+      for {request, task} <- pairs,
+          {^task, user} <- [names[request]],
+          into: %{},
+          do: {task, user}
+
+    {:ok, matched}
   end
 
   def list(user_id, workspace_id, cursor) do
@@ -370,7 +412,86 @@ defmodule Comma.SwarmTaskRequests do
 
   def terminal?(status), do: status in @terminal_statuses
 
-  def save_report(request, body, notice) do
+  @doc """
+  Binds a pending request to its CMFT thread before anything is sent, so
+  every retry and reconciliation after this point stays on CMFT (never a
+  Cloud Task). `:ok` when bound to `thread_key`, `{:error, :conflict}` when
+  the request is no longer pending or holds another binding.
+  """
+  def cmft_bind(%Request{id: id}, thread_key) when is_binary(thread_key) do
+    Repo.update_all(
+      from(r in Request,
+        where:
+          r.id == ^id and r.status == "pending" and
+            (is_nil(r.task_conversation_id) or r.task_conversation_id == ^thread_key)
+      ),
+      set: [task_conversation_id: thread_key, updated_at: SystemsClock.utc_now()]
+    )
+    |> case do
+      {1, _} -> :ok
+      _ -> {:error, :conflict}
+    end
+  end
+
+  @doc """
+  A CMFT request's machine started work (`working` draft on its own request
+  thread): an open request not yet running (`pending`, `dispatch_uncertain`,
+  `queued`; the draft may come before the ACK) becomes `running`. Never moves
+  a running or ended request.
+  """
+  def cmft_running(id, thread_key) when is_binary(id) and is_binary(thread_key) do
+    {count, rows} =
+      Repo.update_all(
+        from(r in Request,
+          where:
+            r.id == ^id and r.task_conversation_id == ^thread_key and
+              r.status in ["pending", "dispatch_uncertain", "queued"],
+          select: r
+        ),
+        set: [status: "running", updated_at: SystemsClock.utc_now()]
+      )
+
+    if count == 1, do: changed(hd(rows))
+    :ok
+  end
+
+  @doc """
+  Ends an open CMFT request without a report: `"cancelled"` when its machine
+  binding is gone (as a deleted Cloud Task cancels its request), or
+  `"failed"` with `error_reason` (`cmft_request_timed_out`). It leaves
+  reconciliation and the in-flight limit.
+  """
+  def cmft_settle(%Request{id: id, task_conversation_id: thread_key} = request, status, reason)
+      when status in ["cancelled", "failed"] and is_binary(thread_key) do
+    {count, _} =
+      Repo.update_all(
+        from(r in Request,
+          where:
+            r.id == ^id and r.task_conversation_id == ^thread_key and is_nil(r.reported_at) and
+              r.status in ^@cmft_open_statuses
+        ),
+        set: [
+          status: status,
+          error_reason: reason,
+          next_reconcile_at: nil,
+          updated_at: SystemsClock.utc_now()
+        ]
+      )
+
+    if count == 1, do: changed(request)
+    :ok
+  end
+
+  @doc """
+  Saves the one report of `request`, once. With `complete: thread_key` (a
+  CMFT request, which has no Cloud Task status to observe) the report also
+  ends the request: it must still be bound to that thread and open
+  (`pending`, `dispatch_uncertain`, `queued` or `running`: a report may come
+  before the ACK), and becomes `completed`.
+  """
+  def save_report(request, body, notice, opts \\ []) do
+    complete = Keyword.get(opts, :complete)
+
     with {:ok, content} <- bounded_text(body, 16_000) do
       result =
         Repo.transaction(fn ->
@@ -381,12 +502,15 @@ defmodule Comma.SwarmTaskRequests do
               {current, :repeated}
 
             %Request{reported_at: nil} ->
-              with {:ok, saved} <-
+              with :ok <- completable(current, complete),
+                   {:ok, saved} <-
                      current
                      |> Ecto.Changeset.change(
-                       report_content: content,
-                       reported_at: SystemsClock.utc_now(),
-                       next_reconcile_at: nil
+                       [
+                         report_content: content,
+                         reported_at: SystemsClock.utc_now(),
+                         next_reconcile_at: nil
+                       ] ++ if(complete, do: [status: "completed"], else: [])
                      )
                      |> Repo.update(),
                    {:ok, _job} <- Oban.insert(Comma.Oban, notice) do
@@ -412,6 +536,14 @@ defmodule Comma.SwarmTaskRequests do
       :error -> {:error, :invalid_report}
     end
   end
+
+  defp completable(_request, nil), do: :ok
+
+  defp completable(%Request{task_conversation_id: thread_key, status: status}, thread_key)
+       when status in @cmft_open_statuses,
+       do: :ok
+
+  defp completable(_request, _thread_key), do: {:error, :forbidden}
 
   def subscribe(user_id, workspace_id),
     do: Phoenix.PubSub.subscribe(pubsub(), topic(user_id, workspace_id))

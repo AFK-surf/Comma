@@ -204,6 +204,24 @@ defmodule CommaWeb.RecommendationRuntimeTest do
     assert length(all_enqueued(worker: Comma.Workers.RecommendationGenerate)) == 1
   end
 
+  test "reconcile_profile succeeds when a schedule already has last_run and no sources are enabled yet" do
+    {_user, _workspace, profile} = fixture!()
+    assert :ok = RecommendationRuntime.reconcile_profile(profile.id)
+    profile = Comma.Repo.get!(Comma.Data.RecommendationProfile, profile.id)
+    accepted_at = SystemsClock.system_time(:millisecond) - 60_000
+
+    assert {:ok, _} =
+             SalixStore.Schedules.update(profile.schedule_id, fn current ->
+               updated = Map.put(current, "last_run", accepted_at)
+               {:ok, updated, SalixCluster.Schedules.next_fire_ms(updated)}
+             end)
+
+    # Without enabled sources, recover_schedule_receipt/2 must not poison the outer
+    # reconcile transaction with a nested Repo.rollback/1.
+    assert :ok = RecommendationRuntime.reconcile_profile(profile.id)
+    assert all_enqueued(worker: Comma.Workers.RecommendationGenerate) == []
+  end
+
   defp fixture! do
     {:ok, user} =
       Comma.Accounts.create_user(%{

@@ -1,6 +1,7 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { toast } from "@comma/ui/components/toast";
 import { memo, useContext, useState } from "react";
+import type { ChatReplyPreview } from "@comma/chat-contract";
 import type { ChatMessage } from "@comma/core/chat";
 import { replyExcerpt } from "../../replies/replyExcerpt";
 import {
@@ -12,30 +13,45 @@ import { MessageAvatar } from "../MessageAvatar";
 // Memoized: inside a streaming row it would otherwise render for every
 // revision of text it does not show.
 export const MessageReplyPreview = memo(function MessageReplyPreview({
+  preferQuestion = false,
+  preview,
   sourceId,
   target,
   targetId,
+  variant = "assistant",
 }: {
+  /** Prefer a question card's prompt over surrounding prose when citing that card. */
+  preferQuestion?: boolean | undefined;
+  /** Compact server excerpt used when `target` is outside the loaded window. */
+  preview?: ChatReplyPreview | undefined;
   sourceId: string;
   /** Absent when the target is not loaded in this transcript. */
   target: ChatMessage | undefined;
   targetId: string;
+  variant?: "assistant" | "user" | undefined;
 }) {
   const context = useContext(ThreadReplyActionsContext);
   const defaultRole = useContext(ThreadDefaultActorRoleContext);
   const messagesApi = useCommaMessages();
   const [loading, setLoading] = useState(false);
+  const avatarSource = target ?? preview;
+  const showAvatar = variant !== "user" && defaultRole !== "router";
   const text = target
-    ? replyExcerpt(target, messagesApi)
-    : context?.canLoad
-      ? messagesApi.chat_reply_load_earlier()
-      : messagesApi.chat_reply_unavailable();
+    ? replyExcerpt(target, messagesApi, { preferQuestion })
+    : preview
+      ? preview.text.trim() ||
+        preview.attachmentName?.trim() ||
+        messagesApi.chat_reply_attachment()
+      : context?.canLoad
+        ? messagesApi.chat_reply_load_earlier()
+        : messagesApi.chat_reply_unavailable();
   return (
     <button
       className="comma-chat-reply-preview"
       type="button"
       data-reply-preview-target={targetId}
-      data-preview-avatar-hidden={defaultRole === "router" || undefined}
+      data-reply-preview-variant={variant === "user" ? "user" : undefined}
+      data-preview-avatar-hidden={!showAvatar || undefined}
       aria-label={messagesApi.chat_reply_view({ message: text })}
       disabled={loading || (!target && !context?.canLoad)}
       aria-busy={loading || undefined}
@@ -64,17 +80,17 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
         }
       }}
     >
-      {defaultRole !== "router" ? (
+      {showAvatar ? (
         <MessageAvatar
-          createdBy={target?.createdBy}
+          createdBy={avatarSource?.createdBy}
           actorRole={
-            target && target.role !== "user"
-              ? (target.actorRole ?? defaultRole)
+            avatarSource && avatarSource.role !== "user"
+              ? (avatarSource.actorRole ?? defaultRole)
               : undefined
           }
-          system={target?.actorType === "system"}
-          user={target?.role === "user"}
-          unavailable={!target}
+          system={avatarSource?.actorType === "system"}
+          user={avatarSource?.role === "user"}
+          unavailable={!avatarSource}
           preview
         />
       ) : null}

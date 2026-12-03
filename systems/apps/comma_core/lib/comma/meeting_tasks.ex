@@ -76,12 +76,7 @@ defmodule Comma.MeetingTasks do
          true <-
            is_binary(path) and byte_size(path) in 1..1024 and
              String.starts_with?(path, "recording/"),
-         %{"localFileRef" => ref, "name" => name, "mediaType" => "audio/mp4", "size" => size} <-
-           file,
-         true <- is_binary(ref) and Regex.match?(~r/^lfi1_[A-Za-z0-9_-]{43}$/, ref),
-         true <- is_binary(name) and byte_size(name) in 1..512,
-         true <- is_integer(size) and size > 0 and size <= 512 * 1024 * 1024,
-         true <- map_size(file) == 4,
+         true <- valid_recording_file?(file),
          true <- byte_size(Jason.encode!(recording)) <= 4096 do
       :ok
     else
@@ -90,6 +85,42 @@ defmodule Comma.MeetingTasks do
   end
 
   defp recording(_), do: invalid()
+
+  defp valid_recording_file?(
+         %{
+           "uploadedPath" => upload_path,
+           "name" => name,
+           "mediaType" => "audio/mp4",
+           "size" => size
+         } = file
+       ) do
+    map_size(file) == 4 and
+      is_binary(upload_path) and
+      Regex.match?(~r|\A/uploads/[A-Za-z0-9_-]{22}-[A-Za-z0-9._-]{1,255}\z|, upload_path) and
+      valid_file_meta?(name, size)
+  end
+
+  defp valid_recording_file?(
+         %{
+           "localFileRef" => ref,
+           "name" => name,
+           "mediaType" => "audio/mp4",
+           "size" => size
+         } = file
+       ) do
+    map_size(file) == 4 and
+      is_binary(ref) and
+      Regex.match?(~r/^lfi1_[A-Za-z0-9_-]{43}$/, ref) and
+      valid_file_meta?(name, size)
+  end
+
+  defp valid_recording_file?(_), do: false
+
+  defp valid_file_meta?(name, size) do
+    is_binary(name) and byte_size(name) in 1..512 and
+      is_integer(size) and size > 0 and size <= 512 * 1024 * 1024
+  end
+
   defp valid_id?(id), do: is_binary(id) and Regex.match?(~r/^[A-Za-z0-9_-]{16,64}$/, id)
   defp invalid, do: {:error, {:bad_request, "Invalid desktop meeting command"}}
 

@@ -31,6 +31,7 @@ defmodule Salix.Drive.Files do
 
   alias Salix.Drive.Handle
 
+  @stream_supervisor Salix.Drive.Files.StreamSupervisor
   @read_timeout 60_000
   # How long a read waits for the second view. The control plane gives up on a
   # hung tunnel only after 15 s, and every read would wait for it.
@@ -108,9 +109,9 @@ defmodule Salix.Drive.Files do
   end
 
   @doc """
-  A lazy stream of the bytes of one path, and its size. The stream must be
-  consumed by the calling process (the download's chunks are delivered to
-  it) and is cancelled when halted early.
+  A lazy stream of the bytes of one path, and its size. The download runs in its
+  own unlinked process so callers may enumerate the stream from another process
+  (such as a bounded worker task), and halting or exiting cancels it cleanly.
   """
   @spec stream(Handle.t(), String.t()) ::
           {:ok, Enumerable.t(), non_neg_integer() | nil} | error()
@@ -327,13 +328,15 @@ defmodule Salix.Drive.Files do
   defp with_fallback_error({:ok, _entries} = hosted, _reason), do: hosted
   defp with_fallback_error({:error, _hosted_reason}, reason), do: {:error, reason}
 
-  # Opens the path from the device, unless `cloud-1` has a newer version or the
-  # device has none. Whichever reader fails, the other one is asked.
+  # Opens the path from `cloud-1` whenever the hosted replica is at least as
+  # new as the device (or the device has none), avoiding slow device tunnels
+  # for synced files. Falls back to the device when it has a strictly newer
+  # copy, and if either reader fails, asks the other one.
   defp open_newest(drive, path) do
     case hosted_reader(drive) do
       {:ok, origin} ->
         {first, second} =
-          if hosted_is_newer?(drive, path, origin),
+          if prefer_hosted?(drive, path, origin),
             do: {[origin: origin], []},
             else: {[], [origin: origin]}
 
@@ -352,7 +355,7 @@ defmodule Salix.Drive.Files do
     end
   end
 
-  defp hosted_is_newer?(drive, path, origin) do
+  defp prefer_hosted?(drive, path, origin) do
     case {newest_mtime(drive, path, []), newest_mtime(drive, path, hosted_view(origin))} do
       {local, hosted} when is_integer(hosted) -> is_nil(local) or hosted > local
       _ -> false
@@ -421,44 +424,266 @@ defmodule Salix.Drive.Files do
     end
   end
 
-  # Opens the download and hands back a lazy stream over its chunks. The
-  # response headers have arrived when this returns, so a refusal is
-  # classified here; only the body is deferred.
+  # Opens the download in an unlinked owner process and hands back a lazy stream
+  # over its chunks. Response headers have arrived when this returns, so a
+  # refusal is classified here while the body can be consumed from any process
+  # without cross-process mailbox stalls or `:shutdown` exits on cancellation.
   defp open_stream(drive, path, reader) do
+    opener = SystemsRuntime.Proc.self()
+    open_ref = SystemsRuntime.Proc.make_ref()
+    timeout = read_timeout(drive)
+
+    with {:ok, owner} <-
+           start_stream_owner(fn ->
+             stream_owner(drive, path, reader, opener, open_ref, timeout)
+           end) do
+      mon = SystemsRuntime.Proc.monitor(owner)
+
+      SystemsClock.vreceive do
+        {^open_ref, {:ok, {:body, body}, size}} ->
+          SystemsRuntime.Proc.demonitor(mon, [:flush])
+          {:ok, chunk_stream_body(body), size}
+
+        {^open_ref, {:ok, :async, size}} ->
+          SystemsRuntime.Proc.demonitor(mon, [:flush])
+          {:ok, owner_chunk_stream(owner, timeout), size}
+
+        {^open_ref, {:error, _} = error} ->
+          SystemsRuntime.Proc.demonitor(mon, [:flush])
+          error
+
+        {:DOWN, ^mon, :process, ^owner, reason} ->
+          {:error, {:retryable, {:stream_owner_down, reason}}}
+      after
+        timeout + 5_000 ->
+          SystemsRuntime.Proc.exit(owner, :kill)
+
+          SystemsClock.vreceive do
+            {:DOWN, ^mon, :process, ^owner, _reason} -> :ok
+          after
+            1_000 -> SystemsRuntime.Proc.demonitor(mon, [:flush])
+          end
+
+          flush_open_reply(open_ref)
+          {:error, {:retryable, :timeout}}
+      end
+    end
+  end
+
+  defp start_stream_owner(fun) do
+    if SystemsRuntime.Proc.whereis(@stream_supervisor) do
+      case SystemsRuntime.TaskSupervisor.start_child(@stream_supervisor, fun) do
+        {:ok, pid} -> {:ok, pid}
+        {:error, reason} -> {:error, {:retryable, {:stream_owner, reason}}}
+      end
+    else
+      {:ok, SystemsRuntime.Proc.spawn(fun)}
+    end
+  end
+
+  defp flush_open_reply(open_ref) do
+    SystemsClock.vreceive do
+      {^open_ref, _} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp stream_owner(drive, path, reader, opener, open_ref, timeout) do
+    SystemsRuntime.Proc.trap_exit(true)
+    opener_mon = SystemsRuntime.Proc.monitor(opener)
+
     case request(drive, :get, "browse/file",
            params: [space: drive.space, path: path] ++ reader,
            into: :self
          ) do
-      {:ok, %Req.Response{status: 200} = response} ->
-        {:ok, chunk_stream(response), content_length(response)}
+      {:ok, %Req.Response{status: 200, body: %Req.Response.Async{}} = response} ->
+        SystemsRuntime.Proc.send(opener, {open_ref, {:ok, :async, content_length(response)}})
+        serve_async_stream(response, opener_mon, opener, timeout)
+
+      {:ok, %Req.Response{status: 200, body: body} = response} ->
+        SystemsRuntime.Proc.demonitor(opener_mon, [:flush])
+        reply = {:ok, {:body, body}, content_length(response)}
+        SystemsRuntime.Proc.send(opener, {open_ref, reply})
 
       {:ok, %Req.Response{status: status} = response} ->
-        {:error, classify(status, drain_text(response))}
+        text = drain_text(response, timeout)
+        SystemsRuntime.Proc.demonitor(opener_mon, [:flush])
+        SystemsRuntime.Proc.send(opener, {open_ref, {:error, classify(status, text)}})
 
       {:error, reason} ->
-        {:error, {:retryable, transport_reason(reason)}}
+        SystemsRuntime.Proc.demonitor(opener_mon, [:flush])
+        reply = {:error, {:retryable, transport_reason(reason)}}
+        SystemsRuntime.Proc.send(opener, {open_ref, reply})
     end
   end
 
-  defp chunk_stream(%Req.Response{body: %Req.Response.Async{}} = response) do
+  defp serve_async_stream(response, watch_mon, watched_pid, timeout) do
+    SystemsClock.vreceive do
+      {:next, from, req_ref} ->
+        {watch_mon, watched_pid} =
+          if from == watched_pid do
+            {watch_mon, watched_pid}
+          else
+            SystemsRuntime.Proc.demonitor(watch_mon, [:flush])
+            {SystemsRuntime.Proc.monitor(from), from}
+          end
+
+        case next_chunks_from_req(response, watch_mon, watched_pid, timeout) do
+          {:ok, data, :done} ->
+            SystemsRuntime.Proc.send(from, {req_ref, {:ok, data, :done}})
+            SystemsRuntime.Proc.demonitor(watch_mon, [:flush])
+            :ok
+
+          {:ok, data, :open} ->
+            SystemsRuntime.Proc.send(from, {req_ref, {:ok, data, :open}})
+            serve_async_stream(response, watch_mon, watched_pid, timeout)
+
+          {:error, message} ->
+            cancel_response(response)
+            SystemsRuntime.Proc.send(from, {req_ref, {:error, message}})
+            SystemsRuntime.Proc.demonitor(watch_mon, [:flush])
+            :ok
+
+          :stop ->
+            cancel_response(response)
+            SystemsRuntime.Proc.demonitor(watch_mon, [:flush])
+            :ok
+        end
+
+      :cancel ->
+        cancel_response(response)
+        SystemsRuntime.Proc.demonitor(watch_mon, [:flush])
+        :ok
+
+      {:DOWN, ^watch_mon, :process, ^watched_pid, _reason} ->
+        cancel_response(response)
+        :ok
+
+      {:EXIT, _pid, _reason} ->
+        serve_async_stream(response, watch_mon, watched_pid, timeout)
+    after
+      timeout ->
+        cancel_response(response)
+        SystemsRuntime.Proc.demonitor(watch_mon, [:flush])
+        :ok
+    end
+  end
+
+  defp next_chunks_from_req(response, watch_mon, watched_pid, timeout) do
+    SystemsClock.vreceive do
+      :cancel ->
+        :stop
+
+      {:DOWN, ^watch_mon, :process, ^watched_pid, _reason} ->
+        :stop
+
+      message ->
+        case Req.parse_message(response, message) do
+          {:ok, parts} ->
+            data = for {:data, chunk} <- parts, do: chunk
+
+            if :done in parts do
+              {:ok, data, :done}
+            else
+              drain_buffered_chunks(response, Enum.reverse(data))
+            end
+
+          {:error, reason} ->
+            {:error, format_stream_error(reason)}
+
+          :unknown ->
+            next_chunks_from_req(response, watch_mon, watched_pid, timeout)
+        end
+    after
+      timeout ->
+        {:error, "synchronicity download stalled"}
+    end
+  end
+
+  defp drain_buffered_chunks(%Req.Response{body: %Req.Response.Async{ref: ref}} = response, acc) do
+    SystemsClock.vreceive do
+      {^ref, _} = message ->
+        case Req.parse_message(response, message) do
+          {:ok, parts} ->
+            data = for {:data, chunk} <- parts, do: chunk
+            next_acc = Enum.reverse(data) ++ acc
+
+            if :done in parts do
+              {:ok, Enum.reverse(next_acc), :done}
+            else
+              drain_buffered_chunks(response, next_acc)
+            end
+
+          {:error, reason} ->
+            {:error, format_stream_error(reason)}
+
+          :unknown ->
+            drain_buffered_chunks(response, acc)
+        end
+    after
+      0 ->
+        {:ok, Enum.reverse(acc), :open}
+    end
+  end
+
+  defp drain_buffered_chunks(_response, acc), do: {:ok, Enum.reverse(acc), :open}
+
+  defp owner_chunk_stream(owner, timeout) do
     Stream.resource(
-      fn -> {response, :open} end,
-      fn
-        {response, :open} -> next_chunks(response)
-        {response, :done} -> {:halt, {response, :done}}
+      fn ->
+        mon = SystemsRuntime.Proc.monitor(owner)
+        {owner, mon, :open}
       end,
       fn
-        {response, :open} -> Req.cancel_async_response(response)
-        {_response, :done} -> :ok
+        {owner, mon, :done} ->
+          {:halt, {owner, mon, :done}}
+
+        {owner, mon, :open} ->
+          req_ref = SystemsRuntime.Proc.make_ref()
+          SystemsRuntime.Proc.send(owner, {:next, SystemsRuntime.Proc.self(), req_ref})
+
+          SystemsClock.vreceive do
+            {^req_ref, {:ok, data, state}} ->
+              {data, {owner, mon, state}}
+
+            {^req_ref, {:error, message}} ->
+              raise message
+
+            {:DOWN, ^mon, :process, ^owner, _reason} ->
+              raise "synchronicity download terminated"
+          after
+            timeout + 5_000 ->
+              raise "synchronicity download stalled"
+          end
+      end,
+      fn {owner, mon, state} ->
+        if state == :open, do: SystemsRuntime.Proc.send(owner, :cancel)
+        SystemsRuntime.Proc.demonitor(mon, [:flush])
+        :ok
       end
     )
   end
 
   # A non-async body (a test transport that answered whole) streams as one chunk.
-  defp chunk_stream(%Req.Response{body: body}) when is_binary(body), do: [body]
-  defp chunk_stream(%Req.Response{body: body}), do: [IO.iodata_to_binary(body)]
+  defp chunk_stream_body(body) when is_binary(body), do: [body]
+  defp chunk_stream_body(body), do: [IO.iodata_to_binary(body)]
 
-  defp next_chunks(response) do
+  defp direct_chunk_stream(%Req.Response{body: %Req.Response.Async{}} = response, timeout) do
+    Stream.resource(
+      fn -> {response, :open} end,
+      fn
+        {response, :open} -> next_direct_chunks(response, timeout)
+        {response, :done} -> {:halt, {response, :done}}
+      end,
+      fn
+        {response, :open} -> cancel_response(response)
+        {_response, :done} -> :ok
+      end
+    )
+  end
+
+  defp next_direct_chunks(response, timeout) do
     SystemsClock.vreceive do
       message ->
         case Req.parse_message(response, message) do
@@ -467,23 +692,60 @@ defmodule Salix.Drive.Files do
             state = if :done in parts, do: :done, else: :open
             {data, {response, state}}
 
+          {:error, reason} ->
+            raise format_stream_error(reason)
+
           :unknown ->
-            next_chunks(response)
+            next_direct_chunks(response, timeout)
         end
     after
-      @read_timeout ->
+      timeout ->
         raise "synchronicity download stalled"
     end
   end
 
-  defp drain_text(%Req.Response{body: %Req.Response.Async{}} = response) do
-    case collect_bounded(chunk_stream(response), 64 * 1024) do
+  defp drain_text(%Req.Response{body: %Req.Response.Async{}} = response, timeout) do
+    case collect_bounded(direct_chunk_stream(response, timeout), 64 * 1024) do
       {:ok, text, _truncated} -> text
       _ -> ""
     end
   end
 
-  defp drain_text(%Req.Response{body: body}), do: body
+  defp drain_text(%Req.Response{body: body}, _timeout), do: body
+
+  defp cancel_response(response) do
+    _ = Req.cancel_async_response(response)
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp read_timeout(%Handle{req_options: req_options}) when is_list(req_options) do
+    case Keyword.get(req_options, :receive_timeout, @read_timeout) do
+      ms when is_integer(ms) and ms > 0 -> ms
+      _ -> @read_timeout
+    end
+  end
+
+  defp read_timeout(_drive), do: @read_timeout
+
+  defp format_stream_error(%{__exception__: true, reason: :timeout}),
+    do: "synchronicity download stalled"
+
+  defp format_stream_error(:timeout),
+    do: "synchronicity download stalled"
+
+  defp format_stream_error(%{__exception__: true} = error) do
+    case Exception.message(error) do
+      "timeout" -> "synchronicity download stalled"
+      message -> "synchronicity download failed: " <> message
+    end
+  end
+
+  defp format_stream_error(reason),
+    do: "synchronicity download failed: " <> inspect(reason)
 
   defp collect_bounded(stream, max_bytes) do
     {chunks, size, truncated} =

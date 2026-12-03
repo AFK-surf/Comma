@@ -3,12 +3,12 @@
 // what only a station has beside it: `home` (where its runtime keeps its login), `key` (an API key's), `share` (lent or
 // borrowed between the workspace's stations), `fast`, `background_on_message`. How it reaches its runtimes is the
 // Profiles' logic too. The admin API still speaks of an access kind (`accessOf`, `storedAccess`): the pages' words.
-import type { Profile } from "./runtime.ts";
+import { isLocalOnlyRuntime, isRuntimeKind, type Profile, type RuntimeKind } from "./runtime.ts";
 import { cleanEndpoint, endpoints, find, type Endpoints, type Source } from "./providers.ts";
 import { profilesNative, unified } from "./unified.ts";
 
 export type AccessKind = "subscription" | "opencode-go" | "anthropic-api" | "env" | "api-provider";
-export type Runtime = "claude" | "codex";
+export type Runtime = RuntimeKind;
 export type Credential = "subscription" | "api_key" | "machine" | "env";
 
 /// Which provider an API-provider profile is on, and where.
@@ -58,7 +58,7 @@ export function accessOf(p: Profile): ProfileAccess {
 /// What a profile stores for an access kind as the admin API says it (`machine`: on the machine's own login): its
 /// credential, source and where it speaks, and its key.
 export function storedAccess(runtime: unknown, kind: string, via: Via & { key?: string }, machine = false): Record<string, unknown> {
-  const rt = runtime === "claude" || runtime === "codex" ? runtime : undefined;
+  const rt = isRuntimeKind(runtime) ? runtime : undefined;
   const key = str(via.key?.trim());
   switch (kind) {
     case "subscription":
@@ -110,12 +110,16 @@ export function codexOverrides(kind: AccessKind, model: string | undefined, via:
 /// The runtimes an account runs: an OpenCode Go key both, an Anthropic key Claude Code, a provider's what it speaks; a
 /// subscription (and custom variables) the runtime it was made for.
 export function profileRuntimes(p: Profile): Runtime[] {
+  // Antigravity CLI runs on the machine's own sign-in alone; other local-only runtimes run on machine, subscription or env profiles.
+  if (p.runtime === "agy") return isMachine(p) ? ["agy"] : [];
+  if (isLocalOnlyRuntime(p.runtime)) return isMachine(p) || p.credential === "subscription" || p.credential === "env" ? [p.runtime] : [];
   return profilesNative().profileRuntimes(JSON.stringify(unified(p))) as Runtime[];
 }
 
 /// The environment for a profile's processes of `runtime`: none for a runtime it does not run. In values, `{route}` is
 /// still to be expanded.
 export function profileEnv(p: Profile, runtime: Runtime): Record<string, string> {
+  if (isLocalOnlyRuntime(runtime) || isLocalOnlyRuntime(p.runtime)) return {};
   return JSON.parse(profilesNative().profileRuntimeConfig(JSON.stringify(unified(p)), runtime, keyOf(p))).env;
 }
 

@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { Effect, Fiber, Layer, SubscriptionRef } from "effect";
+import { Deferred, Effect, Exit, Fiber, Layer, SubscriptionRef } from "effect";
 import { enroll, id, status } from "./cli.ts";
 import { MeshLive } from "./mesh/mesh.ts";
 import { ScreenHelpersService } from "./screens/helper.ts";
@@ -127,7 +127,26 @@ function run() {
   const paths = Layer.succeed(Paths)({ data, app });
   const base = Layer.mergeAll(Key.layer, Readers.layer, Store.layer, MeshNative.layer, Up.layer).pipe(Layer.provideMerge(paths));
   const parts = Layer.mergeAll(ControlPlane.layer, SalixRelay.layer, ScreenHelpersService.layer).pipe(Layer.provideMerge(base));
-  const station = Layer.mergeAll(MeshLive, Loopback(control), ConnectorLive(args, workloadCredential), LocalAdminLive).pipe(
+  const ownConnectorEnded = Deferred.makeUnsafe<Error>();
+  const onOwnConnectorFatal = (error: Error) => {
+    if (Deferred.doneUnsafe(ownConnectorEnded, Exit.succeed(error))) {
+      // Bound self-exit teardown so a stuck finalizer (e.g. blocked I/O or Agents door close) cannot keep a dead
+      // station alive indefinitely; normal stop/handover and desktop instances do not take this path.
+      const forceExit = setTimeout(() => {
+        if (!stopping) {
+          log.error("station", "station shutdown timed out after connector failure; exiting", { error: error.message });
+          process.exit(1);
+        }
+      }, 10_000);
+      forceExit.unref();
+    }
+  };
+  const station = Layer.mergeAll(
+    MeshLive,
+    Loopback(control),
+    ConnectorLive(args, workloadCredential, onOwnConnectorFatal),
+    LocalAdminLive,
+  ).pipe(
     Layer.provideMerge(AdminApi.layer),
     Layer.provideMerge(AndroidDevicesService.layer),
     Layer.provideMerge(SimulatorsService.layer),
@@ -148,7 +167,8 @@ function run() {
         log.info("memory", "now", Object.fromEntries(Object.entries(m).map(([k, v]) => [k, Math.round(v / 1048576)])));
       });
     }
-    return yield* Effect.never;
+    const error = yield* Deferred.await(ownConnectorEnded);
+    return yield* Effect.fail(error);
   }).pipe(Effect.provide(station));
   const fiber = Effect.runFork(main);
 

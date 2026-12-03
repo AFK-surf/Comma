@@ -5,6 +5,7 @@
 // live in memory until they end, and the transcript stays the record, read as it grows and kept in memory while someone
 // watches. Redesigned on one point (docs/station-ts.md, push not poll): a watched transcript is followed by the file
 // system's change events (fs.watch), not looked at every 250 ms.
+import type { RuntimeKind } from "../agents/runtime.ts";
 import type { Clock } from "effect";
 import { closeSync, existsSync, type FSWatcher, openSync, readFileSync, readSync, statSync, watch } from "node:fs";
 import { zstdDecompressSync } from "node:zlib";
@@ -46,7 +47,7 @@ const takeChars = (text: string, n: number) => Array.from(text).slice(0, n).join
 /// written since the last one, and the usage so far. Everything read is kept, so watchers joining later are served from
 /// memory.
 export class TranscriptTail {
-  readonly runtime: "claude" | "codex";
+  readonly runtime: RuntimeKind;
   readonly path: string;
   private offset = 0;
   private packedStamp: string | null = null;
@@ -59,7 +60,7 @@ export class TranscriptTail {
   /// runtime session, so a transcript's calls are one account's. Null: not known.
   profile: string | null;
 
-  constructor(runtime: "claude" | "codex", path: string, profile: string | null = null) {
+  constructor(runtime: RuntimeKind, path: string, profile: string | null = null) {
     this.runtime = runtime;
     this.path = path;
     this.profile = profile;
@@ -144,10 +145,10 @@ export class TranscriptTail {
   readonly byModel: Record<string, { modelCalls: number; inputTokens: number; cachedTokens: number; outputTokens: number }> = {};
   unreadable = false;
 
-  private addModelUsage(model: string | null, input: number, cached: number, output: number) {
+  private addModelUsage(model: string | null, input: number, cached: number, output: number, calls = 1) {
     if (!model || model === "<synthetic>") return;
     const m = (this.byModel[model] ??= { modelCalls: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 });
-    m.modelCalls++;
+    m.modelCalls += calls;
     m.inputTokens += input;
     m.cachedTokens += cached;
     m.outputTokens += output;
@@ -155,6 +156,30 @@ export class TranscriptTail {
 
   private addUsage(records: Json[]) {
     const n = (v: Json) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0);
+    if (this.runtime !== "claude" && this.runtime !== "codex") {
+      for (const r of records) {
+        if (r?.type !== "usage") continue;
+        const run = typeof r.run === "string" ? r.run : null;
+        if (run !== null) {
+          if (this.seen.has(run)) continue;
+          this.seen.add(run);
+        }
+        const u = r.usage;
+        if (!u || typeof u !== "object") continue;
+        const input = n(u.input) + n(u.cacheRead) + n(u.cacheWrite);
+        const cachedRead = n(u.cacheRead);
+        const output = n(u.output);
+        const calls = Math.max(1, n(r.calls));
+        this.usage.modelCalls += calls;
+        this.usage.inputTokens += input;
+        this.usage.cachedTokens += cachedRead;
+        this.usage.outputTokens += output;
+        const model = typeof r.model === "string" && r.model !== "" ? r.model : null;
+        if (model !== null) this.usage.model = model;
+        this.addModelUsage(model ?? this.usage.model, input, cachedRead, output, calls);
+      }
+      return;
+    }
     for (const r of records) {
       if (this.runtime === "claude") {
         const m = r?.type === "assistant" ? r.message : undefined;

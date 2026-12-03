@@ -102,11 +102,14 @@ struct AppShellView: View {
             if !docked { dockSettled = false }
             // A Task opens raised; its sheet says when it settles minimized.
             navigation.taskRaised = docked
-            store.router.setObscured("task", docked)
+        }
+        .onChange(of: navigation.taskRaised) { _, raised in
+            store.router.setObscured("task", raised)
         }
         .onAppear {
+            if docked { navigation.taskRaised = true }
             store.router.setSurfaceVisible(navigation.routerOpen)
-            store.router.setObscured("task", docked)
+            store.router.setObscured("task", navigation.taskRaised)
             PerformanceRecord.shared.pageSummaryProvider = { [weak store, weak navigation] in
                 guard let store, let navigation else { return nil }
                 var parts = ["tab=\(navigation.tab.rawValue)"]

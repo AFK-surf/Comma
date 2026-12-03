@@ -70,7 +70,7 @@ import { imageSize } from "../sessions/image-size.ts";
 import { newSessionAtomic } from "../sessions/lifecycle.ts";
 import { Refused, Unreachable } from "../sessions/neighbours.ts";
 import { TASK_CHANNEL, TASK_CONNECT, TASK_SURFACE } from "./names.ts";
-import { type Repo, repoOf } from "./coding.ts";
+import { type Repo, repoBranchOf, repoOf } from "./coding.ts";
 
 type Json = any;
 
@@ -1148,6 +1148,14 @@ export class Tasks implements ChatSurface {
       throw new Error("slot or session is required when claim_token is set");
     }
     const isFenced = targetSession !== "" || targetSlot !== "";
+    const releaseRequired = request.release_worktree === true;
+    const coding = this.hub.coding;
+    const releaseAnswer = async () => {
+      if (!releaseRequired) return {};
+      if (request.repo == null) return { worktree_released: true };
+      const repo = repoBranchOf(request);
+      return { worktree_released: coding !== null && repo !== null && await coding.branchReleased(repo) };
+    };
     const thread = this.elsewhere(peer, task);
     if (thread === null) {
       if (isFenced) {
@@ -1156,7 +1164,7 @@ export class Tasks implements ChatSurface {
         }
         return { ok: true, removed: false, kept: false };
       }
-      return {};
+      return releaseAnswer();
     }
     if (isFenced) {
       const outcome = this.hub.store.leaveTaskSlotFenced(thread, targetSession, targetSlot, claimToken, peer, task);
@@ -1184,10 +1192,24 @@ export class Tasks implements ChatSurface {
       return { ok: true, removed: outcome.removed, kept: false };
     }
     const sessions = this.hub.store.threadSessions(thread).map((m) => m.session);
-    for (const session of sessions) this.quit(thread, session);
+    for (const session of sessions) {
+      const row = this.hub.store.getSession(session);
+      const otherThread = this.hub.store.sessionThreads(session).some((t) => t.thread.id !== thread);
+      if (coding !== null && row && !otherThread) {
+        await this.hub.prepared(session);
+        if (coding.get(row.workspace) !== null) {
+          const release = this.hub.stop(session, true).then(() => coding.detach(row.workspace));
+          // With a strict request, keep the membership on failure for the next retry.
+          await (releaseRequired ? release : release.catch(() => undefined));
+          this.hub.store.leaveThread(thread, session);
+          continue;
+        }
+      }
+      this.quit(thread, session);
+    }
     this.db.prepare("DELETE FROM task_invite_decisions WHERE group_id = ? AND conversation_id = ?").run(peer, task);
     log.info("tasks", "sessions left a task that runs elsewhere now", { station: peer, task, sessions });
-    return {};
+    return releaseAnswer();
   }
 
   /// task.put from the host `peer`: Messages of a Task Sessions here take part in, written into its thread here and

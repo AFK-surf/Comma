@@ -147,7 +147,8 @@ Failed persistence cancels speculative dependencies and withholds results. No ex
 The owner joins the fence before another mailbox entry can change the revision.
 
 Provider output stays gated until the fence succeeds.
-A completion queues without a wake while a batch sibling still runs. The last settlement wakes and materializes every queued result.
+While a batch sibling still runs and the session is not idle in a wait, a completion queues without a wake. The last settlement wakes and materializes every queued result.
+In a session idle in a wait (`wait_for` or `auto_wait`), each completion wakes the session when it settles.
 Speculation needs no due sibling settlement, a quiet mailbox, and no LLM or reply-backoff hold.
 
 Terminal results without workspace or skill events use the Session checkpoint as their receipt.

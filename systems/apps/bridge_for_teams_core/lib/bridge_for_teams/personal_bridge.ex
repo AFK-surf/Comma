@@ -68,8 +68,9 @@ defmodule BridgeForTeams.PersonalBridge do
   ## Live reads
 
   `resolve_personal_sender/1`, `personal_member_context/2`,
-  `verify_personal_recipient/1`, `personal_project_role/3`, `personal_conversation_audience/2`,
-  `list_personal_links/1` and `list_personal_dispatch_targets/1` read the
+  `verify_personal_recipient/1`, `list_org_personal_link_members/2`, `personal_project_role/3`,
+  `personal_conversation_audience/2`, `list_personal_links/1` and
+  `list_personal_dispatch_targets/1` read the
   switches, the membership, the Team binding, the project role and the
   conversation audience at the time of the call. Nothing is cached.
   """
@@ -99,6 +100,8 @@ defmodule BridgeForTeams.PersonalBridge do
   # A member belongs to few organizations, and Comma lists one page.
   @max_orgs 50
   @max_swarms 200
+  # A page of an organization's members with a personal link.
+  @link_page 200
 
   @type link :: %{
           org_id: Ecto.UUID.t(),
@@ -584,8 +587,59 @@ defmodule BridgeForTeams.PersonalBridge do
   def verify_personal_recipient(_params), do: {:error, :invalid_params}
 
   @doc """
+  One page (#{@link_page}, by membership id) of the members of `org_id` who
+  have a personal link, for a member's Task request to a colleague's personal
+  Comma: `{:ok, %{members: [%{comma_user_id, bft_user_id, membership_id,
+  personal_link_version, name}], next: cursor | nil}}`, only for an active
+  organization, member and member user. `after` is the `next` of the page
+  before. Comma asks for the organization's members, never about an account
+  of its own: an account outside the organization never reaches here. `name`
+  is the organization's own name of the member (or `nil`).
+  """
+  @spec list_org_personal_link_members(Ecto.UUID.t(), Ecto.UUID.t() | nil) ::
+          {:ok, %{members: [map()], next: Ecto.UUID.t() | nil}} | {:error, :invalid_params}
+  def list_org_personal_link_members(org_id, after_id \\ nil) do
+    with {:ok, org_id} <- cast_uuid(org_id),
+         {:ok, after_id} <- cast_cursor(after_id) do
+      query =
+        from(m in OrgMembership,
+          join: o in Organization,
+          on: o.id == m.org_id,
+          join: u in User,
+          on: u.id == m.user_id,
+          where:
+            m.org_id == ^org_id and not is_nil(m.personal_comma_user_id) and
+              o.status == "active" and u.status == "active",
+          order_by: [asc: m.id],
+          limit: ^(@link_page + 1),
+          select: %{
+            comma_user_id: m.personal_comma_user_id,
+            bft_user_id: m.user_id,
+            membership_id: m.id,
+            personal_link_version: m.personal_link_version,
+            name: u.name
+          }
+        )
+
+      query = if after_id, do: from(m in query, where: m.id > ^after_id), else: query
+      {page, rest} = query |> Repo.all() |> Enum.split(@link_page)
+
+      {:ok,
+       %{
+         members: page,
+         next: if(rest != [], do: List.last(page).membership_id)
+       }}
+    end
+  end
+
+  defp cast_cursor(nil), do: {:ok, nil}
+  defp cast_cursor(cursor), do: cast_uuid(cursor)
+
+  @doc """
   The member's live role in an active Agent Swarm of the active organization:
   `{:error, :forbidden}` unless they are still a member with an active user.
+  A `"privacy"` Swarm, and a `"cxo"` one for anyone but an org owner, answer
+  `{:error, :project_not_found}`.
   """
   @spec personal_project_role(Ecto.UUID.t(), Ecto.UUID.t(), Ecto.UUID.t()) ::
           {:ok, String.t()} | {:error, :project_not_found | :forbidden | :invalid_params}
@@ -595,17 +649,29 @@ defmodule BridgeForTeams.PersonalBridge do
          {:ok, bft_user_id} <- cast_uuid(bft_user_id),
          # A former member's leftover project grant gives nothing.
          true <- match?({:ok, _}, active_membership(org_id, bft_user_id)) || {:error, :forbidden},
-         true <-
-           Repo.exists?(
+         kind when is_binary(kind) <-
+           Repo.one(
              from(p in Project,
                where:
                  p.id == ^project_id and p.org_id == ^org_id and p.status == "active" and
-                   is_nil(p.archived_at)
+                   is_nil(p.archived_at),
+               select: p.kind
              )
            ) || {:error, :project_not_found} do
       case Memberships.project_role(project_id, bft_user_id) do
-        {:ok, role} -> {:ok, role}
-        {:error, :not_found} -> {:error, :forbidden}
+        # Nobody hands work to or from a `"privacy"` Project, its owner included
+        # (`Memberships.conversable_kinds/1`, as `swarms/2` lists).
+        {:ok, _role} when kind == "privacy" ->
+          {:error, :project_not_found}
+
+        {:ok, role} ->
+          {:ok, role}
+
+        # A restricted Project the member cannot see does not exist for them.
+        {:error, :not_found} ->
+          if Memberships.restricted_kind?(kind),
+            do: {:error, :project_not_found},
+            else: {:error, :forbidden}
       end
     end
   end
@@ -807,9 +873,19 @@ defmodule BridgeForTeams.PersonalBridge do
     })
   end
 
-  defp swarms(org_id, %OrgMembership{role: role}) when role in ["owner", "admin"] do
+  defp swarms(org_id, %OrgMembership{role: role} = membership) do
+    if BridgeForTeams.SwarmGovernance.org_derived_admin?(org_id, role),
+      do: org_swarms(org_id, role),
+      else: granted_swarms(org_id, membership)
+  end
+
+  # An org owner, and an org admin outside strict Swarm governance, is admin
+  # of every Swarm (`Memberships.project_role/2`).
+  defp org_swarms(org_id, role) do
     from(p in Project,
-      where: p.org_id == ^org_id and p.status == "active" and is_nil(p.archived_at),
+      where:
+        p.org_id == ^org_id and p.status == "active" and is_nil(p.archived_at) and
+          p.kind in ^Memberships.conversable_kinds(role),
       order_by: [asc: p.name, asc: p.id],
       limit: @max_swarms
     )
@@ -817,13 +893,13 @@ defmodule BridgeForTeams.PersonalBridge do
     |> Enum.map(&swarm_dto(&1, "admin"))
   end
 
-  defp swarms(org_id, %OrgMembership{user_id: user_id}) do
+  defp granted_swarms(org_id, %OrgMembership{user_id: user_id}) do
     from(p in Project,
       join: pm in ProjectMembership,
       on: pm.project_id == p.id,
       where:
         p.org_id == ^org_id and pm.user_id == ^user_id and p.status == "active" and
-          is_nil(p.archived_at),
+          is_nil(p.archived_at) and p.kind == "standard",
       order_by: [asc: p.name, asc: p.id],
       limit: @max_swarms,
       select: {p, pm.role}

@@ -8,6 +8,7 @@
 // names; its Tasks come through the instance's host `salix:<id>`.
 //
 // The machine's own login of a runtime is read and used only while some Workspace has `local` for it.
+import { runtimeLabel } from "../agents/runtime.ts";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isMachine, type Runtime } from "../agents/profiles.ts";
@@ -21,7 +22,7 @@ type Json = any;
 export type Source = "none" | "local" | "endpoint" | "workspace";
 export type SourceChoice = { source: Source; by: string; at: number };
 export const SOURCES: readonly Source[] = ["none", "local", "endpoint", "workspace"];
-export const RUNTIMES: readonly Runtime[] = ["codex", "claude"];
+export const RUNTIMES: readonly Runtime[] = ["codex", "claude", "agy", "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot"];
 
 /// The desktop app's connections, one per signed-in Workspace: a desktop config file each, named `<id>.json`.
 export const INSTANCES_DIR = join("connector", "instances");
@@ -35,7 +36,7 @@ export const localModelId = (runtime: Runtime) => `local-model-${runtime}`;
 
 const isObject = (v: unknown): v is Record<string, any> => v !== null && typeof v === "object" && !Array.isArray(v);
 export const sourceOf = (v: unknown): Source | undefined => (SOURCES.includes(v as Source) ? (v as Source) : undefined);
-const title = (r: Runtime) => (r === "claude" ? "Claude Code" : "Codex");
+const title = (r: Runtime) => runtimeLabel(r);
 
 /// A Session refused for its Workspace's source: the reason is the person's to read.
 export class SourceRefusal extends Error {}

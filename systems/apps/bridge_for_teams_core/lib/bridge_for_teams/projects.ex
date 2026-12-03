@@ -7,7 +7,7 @@ defmodule BridgeForTeams.Projects do
   """
   import Ecto.Query
 
-  alias BridgeForTeams.{Departments, Models, Observability, Repo}
+  alias BridgeForTeams.{Departments, Memberships, Models, Observability, Repo}
   alias BridgeForTeams.Outbox
   alias BridgeForTeams.Salix.{Client, Identity}
 
@@ -37,15 +37,37 @@ defmodule BridgeForTeams.Projects do
   #{@member_project_quota} non-archived project(s) created by them may exist in
   the org — beyond that this returns `{:error, :project_quota_reached}`.
   Owners/admins (and callers without a creator, e.g. seeds) are unlimited.
+
+  `opts[:kind]` sets the Project's immutable `kind` (`Project.kinds/0`,
+  `"standard"` when absent); `attrs` cannot set it. A `"cxo"` or `"privacy"`
+  Project takes no department (`:restricted_project_department`), and its
+  creator, when given, must be an org owner (`:restricted_project_forbidden`).
+  A `"privacy"` Project's creator gets no grant on it.
+
+  While the Organization's strict Swarm governance is on
+  (`BridgeForTeams.SwarmGovernance`), a creator who is not an org `owner`
+  under the organization row lock creates no Project of any kind:
+  `{:error, :swarm_creation_approval_required}`, audited as denied. They ask
+  for one instead (`BridgeForTeams.ProjectCreationRequests`). Calls without a
+  creator (seeds, system paths) are not affected.
+
+  An approved creation request creates its Swarm through
+  `create_approved_project/4`, never through this function: an
+  `opts[:approved_by]` given here is dropped.
   """
   @spec create_project(Ecto.UUID.t(), map(), keyword()) ::
           {:ok, Project.t()} | {:error, Ecto.Changeset.t() | term()}
   def create_project(org_id, attrs, opts \\ []) do
+    opts = Keyword.delete(opts, :approved_by)
     creator_user_id = Keyword.get(opts, :creator_user_id)
     opts = put_actor_from_creator(opts, creator_user_id)
     org = Repo.get(Organization, org_id)
 
-    attrs = attrs |> normalize() |> ensure_slug()
+    attrs =
+      attrs
+      |> normalize()
+      |> ensure_slug()
+      |> Map.put("kind", Keyword.get(opts, :kind, "standard"))
 
     result =
       case org do
@@ -69,7 +91,9 @@ defmodule BridgeForTeams.Projects do
       Departments.lock_organization!(org_id)
       before_search = Departments.effective_search_group_ids_by_project(org_id)
 
-      with :ok <- check_member_quota(org_id, creator_user_id),
+      with :ok <- check_strict_direct_create(org, creator_user_id, opts),
+           :ok <- check_member_quota(org_id, creator_user_id, opts),
+           :ok <- check_restricted_create(org_id, attrs, creator_user_id),
            {:ok, dept_id} <-
              authorize_and_resolve_create_department(org_id, creator_user_id, raw_dept),
            %Organization{} = org <- org,
@@ -92,9 +116,11 @@ defmodule BridgeForTeams.Projects do
         {initial_search_group_ids, :ok} =
           Departments.reconcile_after_project_created(org, project, before_search)
 
-        enqueue_create(project, org, router, initial_search_group_ids)
+        enqueue_create(project, org, router, initial_search_group_ids, opts)
 
-        with {:ok, _audit} <- maybe_record_project_audit("project.created", project, opts) do
+        # After the Group's create row, so it runs once the Group exists.
+        with :ok <- enqueue_cxo_global_read(project),
+             {:ok, _audit} <- maybe_record_project_audit("project.created", project, opts) do
           project
         else
           {:error, reason} -> Repo.rollback(reason)
@@ -105,6 +131,71 @@ defmodule BridgeForTeams.Projects do
       end
     end)
   end
+
+  @doc """
+  Create the `"standard"` Project of an approved creation request
+  (`BridgeForTeams.ProjectCreationRequests.approve/4`), with `lead_user_id`
+  as its creator and only explicit lead. Call it inside the approval's
+  transaction, after it locked the organization, the approver's and the
+  lead's memberships and the request. `opts` must carry `:approved_by` (the
+  owner) and `:slug_suffix` (from the request id, so that two Swarms of the
+  same name get distinct slugs). The creator then needs no owner role and no
+  member quota, and the Group is made with its inbound whitelist and memory
+  writes locked. On `{:error, _}` the transaction is rolled back: the caller
+  rolls back at once and runs no further query.
+  """
+  @spec create_approved_project(Ecto.UUID.t(), String.t(), Ecto.UUID.t(), keyword()) ::
+          {:ok, Project.t()} | {:error, Ecto.Changeset.t() | term()}
+  def create_approved_project(org_id, name, lead_user_id, opts) do
+    true = is_binary(Keyword.fetch!(opts, :approved_by))
+    suffix = Keyword.fetch!(opts, :slug_suffix)
+
+    slug =
+      case slugify(name) do
+        "" -> "swarm-" <> suffix
+        base -> base <> "-" <> suffix
+      end
+
+    attrs = %{"name" => name, "slug" => slug, "kind" => "standard"}
+    org = Repo.get(Organization, org_id)
+    create_project_once(org_id, attrs, org, lead_user_id, opts)
+  end
+
+  # Under strict Swarm governance only a current org owner creates a Project
+  # directly; anyone else asks for one. Runs under the organization row lock,
+  # which turning the switch on or off also takes.
+  defp check_strict_direct_create(_org, nil, _opts), do: :ok
+
+  defp check_strict_direct_create(%Organization{} = org, creator_user_id, opts) do
+    cond do
+      Keyword.get(opts, :approved_by) != nil -> :ok
+      not BridgeForTeams.SwarmGovernance.strict?(org.id) -> :ok
+      match?({:ok, "owner"}, Memberships.org_role(org.id, creator_user_id)) -> :ok
+      true -> {:error, :swarm_creation_approval_required}
+    end
+  end
+
+  defp check_strict_direct_create(nil, _creator_user_id, _opts), do: :ok
+
+  # Only the org owner creates a restricted Project, and never in a department.
+  defp check_restricted_create(org_id, %{"kind" => kind} = attrs, creator_user_id)
+       when kind in ["cxo", "privacy"] do
+    cond do
+      attrs["department_id"] not in [nil, ""] ->
+        {:error, :restricted_project_department}
+
+      is_nil(creator_user_id) ->
+        :ok
+
+      match?({:ok, "owner"}, Memberships.org_role(org_id, creator_user_id)) ->
+        :ok
+
+      true ->
+        {:error, :restricted_project_forbidden}
+    end
+  end
+
+  defp check_restricted_create(_org_id, _attrs, _creator_user_id), do: :ok
 
   defp authorize_and_resolve_create_department(_org_id, _creator_user_id, dept)
        when dept in [nil, ""],
@@ -142,12 +233,24 @@ defmodule BridgeForTeams.Projects do
     end
   end
 
-  @doc "List projects in an org (excludes archived), by name. `:limit` caps the rows."
+  @doc """
+  List projects in an org (excludes archived), by name. `:limit` caps the
+  rows. `:kinds` picks the Project kinds: `["standard"]` when absent, so an
+  org-wide list never shows a `"cxo"` or `"privacy"` Project unless the
+  caller asks for it (`Memberships.visible_kinds/1` for an org role, or
+  `:all` for system work that is not shown to a person).
+  """
   @spec list_projects(Ecto.UUID.t(), keyword()) :: [Project.t()]
   def list_projects(org_id, opts \\ []) do
+    kinds =
+      case Keyword.get(opts, :kinds, ["standard"]) do
+        :all -> Project.kinds()
+        kinds when is_list(kinds) -> kinds
+      end
+
     query =
       from(p in Project,
-        where: p.org_id == ^org_id and is_nil(p.archived_at),
+        where: p.org_id == ^org_id and is_nil(p.archived_at) and p.kind in ^kinds,
         order_by: [asc: p.name, asc: p.id]
       )
 
@@ -158,26 +261,17 @@ defmodule BridgeForTeams.Projects do
   end
 
   @doc """
-  List projects in an org visible to a user. Org owners/admins see all Agent
-  Swarms as admins; ordinary org members see only projects with explicit ACL
-  grants.
+  List projects in an org visible to a user (`Memberships.visible_projects_query/2`):
+  org owners/admins see every `"standard"` Agent Swarm, ordinary org members
+  only those with explicit ACL grants, and only an org owner sees the
+  `"cxo"` and `"privacy"` ones.
   """
   @spec list_projects_for_user(Ecto.UUID.t(), Ecto.UUID.t()) :: [Project.t()]
   def list_projects_for_user(org_id, user_id) do
-    case Repo.get_by(OrgMembership, org_id: org_id, user_id: user_id) do
-      %{role: role} when role in ["owner", "admin"] ->
-        list_projects(org_id)
-
-      _ ->
-        from(p in Project,
-          join: m in ProjectMembership,
-          on: m.project_id == p.id,
-          where: p.org_id == ^org_id and m.user_id == ^user_id and is_nil(p.archived_at),
-          order_by: [asc: p.name],
-          distinct: true
-        )
-        |> Repo.all()
-    end
+    org_id
+    |> Memberships.visible_projects_query(user_id)
+    |> order_by([project: p], asc: p.name, asc: p.id)
+    |> Repo.all()
   end
 
   @doc """
@@ -242,21 +336,8 @@ defmodule BridgeForTeams.Projects do
   end
 
   defp visible_projects_query(org_id, user_id, text) do
-    from(p in Project,
-      as: :project,
-      where: p.org_id == ^org_id and is_nil(p.archived_at),
-      where:
-        exists(
-          from(m in OrgMembership,
-            where: m.org_id == ^org_id and m.user_id == ^user_id and m.role in ["owner", "admin"]
-          )
-        ) or
-          exists(
-            from(m in ProjectMembership,
-              where: m.project_id == parent_as(:project).id and m.user_id == ^user_id
-            )
-          )
-    )
+    org_id
+    |> Memberships.visible_projects_query(user_id)
     |> matching_projects(text)
   end
 
@@ -356,13 +437,25 @@ defmodule BridgeForTeams.Projects do
   always may; ordinary members may create at most #{@member_project_quota}
   (counted by non-archived projects they created — archiving frees the slot).
   Users without an org membership may not create through the dashboard.
+  Under strict Swarm governance only owners may.
   """
   @spec can_create_project?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
+  # Counts the dashboard's `"standard"` creation path; restricted kinds are
+  # created only through `create_project/3` with `opts[:kind]`.
   def can_create_project?(org_id, user_id) do
     case Repo.get_by(OrgMembership, org_id: org_id, user_id: user_id) do
-      %{role: role} when role in ["owner", "admin"] -> true
-      %{role: "member"} -> not member_quota_reached?(org_id, user_id)
-      _ -> false
+      %{role: "owner"} ->
+        true
+
+      %{role: "admin"} ->
+        not BridgeForTeams.SwarmGovernance.strict?(org_id)
+
+      %{role: "member"} ->
+        not BridgeForTeams.SwarmGovernance.strict?(org_id) and
+          not member_quota_reached?(org_id, user_id)
+
+      _ ->
+        false
     end
   end
 
@@ -376,6 +469,7 @@ defmodule BridgeForTeams.Projects do
   matches, so the dashboard can show its honest empty state instead of
   borrowing someone else's swarm.
   """
+  # Only `"standard"` Projects: a dashboard never lands on a restricted one.
   @spec default_project_for_user(Ecto.UUID.t(), Ecto.UUID.t()) :: Project.t() | nil
   def default_project_for_user(org_id, user_id) do
     first_member_project(org_id, user_id, ["admin"]) ||
@@ -402,16 +496,24 @@ defmodule BridgeForTeams.Projects do
   group, default router, creator `"admin"` ACL, outbox reconcile — under the
   caller-provided display `name`. The slug is namespaced with the user-id
   suffix (the first 8 hex characters of the user id), so two members whose
-  names slugify identically never collide on the org-scoped slug.
+  names slugify identically never collide on the org-scoped slug. Under strict
+  Swarm governance a user who is not an org owner and owns none gets
+  `{:error, :swarm_creation_approval_required}` and nothing is tried.
   """
   @spec ensure_owned_project(Ecto.UUID.t(), Ecto.UUID.t(), String.t()) ::
           {:ok, Project.t()} | {:error, Ecto.Changeset.t() | term()}
   def ensure_owned_project(org_id, user_id, name) when is_binary(name) and name != "" do
-    case first_member_project(org_id, user_id, ["admin"]) do
-      %Project{} = project ->
+    cond do
+      project = first_member_project(org_id, user_id, ["admin"]) ->
         {:ok, project}
 
-      nil ->
+      # Under strict Swarm governance someone who is not an owner asks for a
+      # Swarm instead; onboarding does not try (and audit) a create for them.
+      BridgeForTeams.SwarmGovernance.strict?(org_id) and
+          not match?({:ok, "owner"}, Memberships.org_role(org_id, user_id)) ->
+        {:error, :swarm_creation_approval_required}
+
+      true ->
         slug =
           case slugify(name) do
             "" -> "swarm-" <> user_suffix(user_id)
@@ -431,7 +533,7 @@ defmodule BridgeForTeams.Projects do
       on: m.project_id == p.id,
       where:
         p.org_id == ^org_id and m.user_id == ^user_id and m.role in ^roles and
-          is_nil(p.archived_at),
+          is_nil(p.archived_at) and p.kind == "standard",
       order_by: [asc: p.created_at, asc: p.id],
       limit: 1
     )
@@ -440,17 +542,24 @@ defmodule BridgeForTeams.Projects do
 
   defp org_admin_default_project(org_id, user_id) do
     case Repo.get_by(OrgMembership, org_id: org_id, user_id: user_id) do
+      # Under strict Swarm governance an org admin is admin of no Swarm by the
+      # org role alone (`BridgeForTeams.SwarmGovernance`).
       %{role: role} when role in ["owner", "admin"] ->
-        from(p in Project,
-          where: p.org_id == ^org_id and is_nil(p.archived_at),
-          order_by: [asc: p.created_at, asc: p.id],
-          limit: 1
-        )
-        |> Repo.one()
+        if BridgeForTeams.SwarmGovernance.org_derived_admin?(org_id, role),
+          do: first_standard_project(org_id)
 
       _no_admin_grant ->
         nil
     end
+  end
+
+  defp first_standard_project(org_id) do
+    from(p in Project,
+      where: p.org_id == ^org_id and is_nil(p.archived_at) and p.kind == "standard",
+      order_by: [asc: p.created_at, asc: p.id],
+      limit: 1
+    )
+    |> Repo.one()
   end
 
   @doc "Update a project."
@@ -521,6 +630,7 @@ defmodule BridgeForTeams.Projects do
 
       with {:ok, archived} <- Repo.update(changeset),
            :ok <- Departments.reconcile_after_project_archived(org, archived, before_search),
+           :ok <- enqueue_cxo_global_read(archived),
            {:ok, _cleanup} <-
              Outbox.enqueue("project", archived.id, "delete_group_im_connects", %{
                "tenant_id" => org.salix_tenant_id,
@@ -715,8 +825,10 @@ defmodule BridgeForTeams.Projects do
     do: result
 
   defp maybe_record_project_create_failure({:error, reason} = result, org_id, attrs, opts) do
+    outcome = if reason == :swarm_creation_approval_required, do: "denied", else: "failed"
+
     _ =
-      record_project_write_attempt({:org, org_id}, "project.created", "failed", reason, opts,
+      record_project_write_attempt({:org, org_id}, "project.created", outcome, reason, opts,
         metadata: %{"attempted_fields" => project_write_attempt_fields(attrs)}
       )
 
@@ -911,7 +1023,13 @@ defmodule BridgeForTeams.Projects do
   # plain count-then-insert would let two racing transactions both see the
   # quota as free. The second acquirer waits for the first to commit and then
   # counts its committed project.
-  defp check_member_quota(_org_id, nil), do: :ok
+  defp check_member_quota(_org_id, nil, _opts), do: :ok
+
+  defp check_member_quota(org_id, creator_user_id, opts) do
+    if Keyword.get(opts, :approved_by) != nil,
+      do: :ok,
+      else: check_member_quota(org_id, creator_user_id)
+  end
 
   defp check_member_quota(org_id, creator_user_id) do
     membership =
@@ -945,6 +1063,7 @@ defmodule BridgeForTeams.Projects do
   end
 
   defp maybe_insert_creator_acl(_project, nil), do: {:ok, nil}
+  defp maybe_insert_creator_acl(%Project{kind: "privacy"}, _creator_user_id), do: {:ok, nil}
 
   defp maybe_insert_creator_acl(%Project{} = project, creator_user_id) do
     %ProjectMembership{}
@@ -963,8 +1082,11 @@ defmodule BridgeForTeams.Projects do
          %Project{} = project,
          %Organization{} = org,
          %Agent{} = router,
-         initial_search_group_ids
+         initial_search_group_ids,
+         opts
        ) do
+    approved? = Keyword.get(opts, :approved_by) != nil
+
     base = SystemsClock.timestamp(:utc_datetime_usec)
 
     group_attrs =
@@ -974,6 +1096,9 @@ defmodule BridgeForTeams.Projects do
         "name" => project.name,
         "billing_owner" => group_billing_owner(org, project, router.salix_agent_id)
       }
+      |> put_project_kind(project)
+      |> put_governance(project, org)
+      |> put_approved_locks(project, approved?)
       |> then(fn map ->
         if initial_search_group_ids == [],
           do: map,
@@ -990,8 +1115,84 @@ defmodule BridgeForTeams.Projects do
     enqueue_default_router(project, org, router, DateTime.add(base, 1, :microsecond))
     enqueue_group_router(project, org, router, DateTime.add(base, 2, :microsecond))
 
+    if approved? and project.kind == "standard",
+      do: enqueue_inbound_principals_row(project, DateTime.add(base, 3, :microsecond)),
+      else: enqueue_inbound_principals(project, org, DateTime.add(base, 3, :microsecond))
+
     :ok
   end
+
+  # Under strict Swarm governance (`BridgeForTeams.SwarmGovernance`) a new
+  # `"standard"` Group starts with its memory writes locked, nobody named, and
+  # knows the switch. Outside it the Group is made as before.
+  defp put_governance(attrs, %Project{kind: "standard"}, %Organization{} = org) do
+    if BridgeForTeams.SwarmGovernance.strict?(org.id) do
+      attrs
+      |> Map.put("memory_writers", %{"restricted" => true, "writers" => []})
+      |> Map.put("strict_governance", true)
+    else
+      attrs
+    end
+  end
+
+  defp put_governance(attrs, _project, _org), do: attrs
+
+  # A Swarm an owner approved (`BridgeForTeams.ProjectCreationRequests`)
+  # starts with its inbound whitelist on (only its lead is heard until the
+  # lead names others) and its memory writes locked; an owner's direct create
+  # keeps the default of `put_governance/3`. Its first inbound principal sync writes the
+  # lead.
+  defp put_approved_locks(attrs, %Project{kind: "standard"}, true) do
+    attrs
+    |> Map.put("inbound_whitelist", %{"restricted" => true, "members" => []})
+    |> Map.put("memory_writers", %{"restricted" => true, "writers" => []})
+  end
+
+  defp put_approved_locks(attrs, _project, _approved?), do: attrs
+
+  # A `"cxo"` Group starts locked with no members; this row writes the
+  # Organization owners in as soon as the Group exists
+  # (`BridgeForTeams.InboundPrincipals`).
+  # Under strict Swarm governance a new `"standard"` Group gets its lead the
+  # same way.
+  defp enqueue_inbound_principals(%Project{kind: kind} = project, org, ts)
+       when kind == "cxo" or kind == "standard" do
+    if kind == "cxo" or BridgeForTeams.SwarmGovernance.strict?(org.id),
+      do: enqueue_inbound_principals_row(project, ts),
+      else: :ok
+  end
+
+  defp enqueue_inbound_principals(_project, _org, _ts), do: :ok
+
+  defp enqueue_inbound_principals_row(project, ts) do
+    {:ok, _} =
+      Outbox.enqueue(
+        "project",
+        project.id,
+        BridgeForTeams.InboundPrincipals.op(),
+        %{"project_id" => project.id},
+        created_at: ts
+      )
+  end
+
+  # A `"standard"` Swarm is a CXO global read target and a `"cxo"` Swarm
+  # carries its flag (`BridgeForTeams.CxoGlobalRead`): while the switch is
+  # on, the org's answer changes when either is created or archived. Both
+  # callers hold the organization row lock, as turning the switch on does.
+  defp enqueue_cxo_global_read(%Project{kind: kind, org_id: org_id})
+       when kind in ["standard", "cxo"],
+       do: BridgeForTeams.CxoGlobalRead.enqueue_if_on(org_id)
+
+  defp enqueue_cxo_global_read(_project), do: :ok
+
+  # The Group holds the Project's kind from its creation on; the kind never
+  # changes, so nothing updates it later. A `"standard"` Group carries no
+  # `project_kind` (`SalixIM.LarkSuiteInboundGate` reads its absence as
+  # `"standard"`), so a release that does not know the field still creates it.
+  # A `"cxo"` Group is created with its inbound whitelist on and no members:
+  # `Salix.Control.Groups` sets it from the kind.
+  defp put_project_kind(attrs, %Project{kind: "standard"}), do: attrs
+  defp put_project_kind(attrs, %Project{kind: kind}), do: Map.put(attrs, "project_kind", kind)
 
   defp enqueue_default_router(%Project{} = project, %Organization{} = org, %Agent{} = router, ts) do
     attrs =

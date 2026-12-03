@@ -279,7 +279,7 @@ export const chatTaskRunChoiceSchema = lazySchema(() =>
         }),
         z.object({
           kind: z.literal("runtime"),
-          provider: z.enum(["codex", "claude"]),
+          provider: z.enum(["codex", "claude", "agy"]),
           model: z.string().min(1).optional(),
         }),
       ])
@@ -621,6 +621,20 @@ export const chatTaskActivitySchema = lazySchema(() =>
   })
 );
 
+export const chatReplyPreviewSchema = lazySchema(() =>
+  z
+    .object({
+      messageId: z.string().min(1),
+      role: z.enum(["user", "assistant"]),
+      actorType: z.string().min(1),
+      actorRole: z.enum(["router", "worker"]).optional(),
+      createdBy: z.string().min(1).optional(),
+      text: z.string(),
+      attachmentName: z.string().min(1).optional(),
+    })
+    .meta({ id: "CommaChatReplyPreview" })
+);
+
 export const chatMessageSchema = lazySchema(() =>
   z
     .object({
@@ -721,6 +735,8 @@ export const chatMessageSchema = lazySchema(() =>
       endsTurn: z.literal(true).optional().meta({ "x-comma-native-omit": true }),
       replyToMessageId: z.string().optional(),
       threadRootMessageId: z.string().optional(),
+      /** Compact excerpt of an off-window reply target supplied by the server. */
+      replyPreview: chatReplyPreviewSchema.optional(),
       parts: z.array(chatMessagePartSchema).optional(),
       platformSource: z.string().min(1).max(64).optional(),
       refs: z.array(chatConversationRefSchema),
@@ -879,6 +895,17 @@ export const conversationProjectionSchema = lazySchema(() =>
      * before it that `chatView.readTaskActivity` reads.
      */
     taskActivity: chatTaskActivitySchema
+      .optional()
+      .meta({ "x-comma-native-omit": true }),
+    /** Originating user message(s) from the parent chat (e.g. Home) when Router opened this Task. */
+    originMessages: z
+      .array(chatMessageSchema)
+      .optional()
+      .meta({ "x-comma-native-omit": true }),
+    /** Parent conversation id of `originMessages`, used to resolve their attachments. */
+    originConversationId: z
+      .string()
+      .min(1)
       .optional()
       .meta({ "x-comma-native-omit": true }),
   })
@@ -1501,6 +1528,7 @@ export type ChatQuestionAnswerPart = Extract<
 >;
 export type ChatQuestionChoice = z.infer<typeof chatQuestionChoiceSchema>;
 export type ChatQuestionState = z.infer<typeof chatQuestionStateSchema>;
+export type ChatReplyPreview = z.infer<typeof chatReplyPreviewSchema>;
 export type ChatMessage = z.infer<typeof chatMessageSchema>;
 export type ChatPendingSend = z.infer<typeof chatPendingSendSchema>;
 export type ChatReplyState = z.infer<typeof chatReplyStateSchema>;

@@ -22,7 +22,35 @@ export const billingDemoSwarms = [
   { id: "12d38d65-4371-4af3-9d53-c53890e63812", name: "Engineering" },
 ];
 
+/**
+ * `?billing-state=no-card` previews an organization with an empty pool and no
+ * saved card; `?billing-state=low-balance` one with a card and an empty pool.
+ */
+function demoState() {
+  return typeof window === "undefined"
+    ? null
+    : new URLSearchParams(window.location.search).get("billing-state");
+}
+
 export function billingDemoOverview(): BillingOverview {
+  const overview = demoOverview();
+  const state = demoState();
+  if (state !== "no-card" && state !== "low-balance") return overview;
+  return {
+    ...overview,
+    remaining_credits: 0,
+    expiring_credits: 0,
+    prepaid_credits: 0,
+    payment_method:
+      state === "no-card"
+        ? { has_payment_method: false, brand: null, last4: null }
+        : overview.payment_method,
+    auto_topup: { ...overview.auto_topup, paused_reason: null, paused_at: null },
+    recent_auto_topups: [],
+  };
+}
+
+function demoOverview(): BillingOverview {
   return {
     remaining_credits: 642_500_000,
     expiring_credits: 142_500_000,
@@ -138,13 +166,49 @@ export function billingMockReply(
   }
   if (endpoint === "/auto-topup" && method === "PATCH") {
     const update = body as BillingAutoTopupUpdate;
+    if (update.enabled && !overview.payment_method.has_payment_method)
+      return mockJson(
+        {
+          ok: false,
+          error: {
+            code: "payment_method_required",
+            message: "Check the billing settings and try again.",
+          },
+        },
+        422
+      );
     overview.auto_topup = {
       ...overview.auto_topup,
       ...update,
       ...(update.enabled ? { paused_reason: null, paused_at: null } : {}),
     };
+    // Like the server: saving enabled settings below the threshold charges at once.
+    const { amount_credits: amount, threshold_credits: threshold } =
+      overview.auto_topup;
+    const charge =
+      update.enabled && amount !== null && threshold !== null
+        ? overview.remaining_credits < threshold
+        : false;
+    const triggered = charge
+      ? {
+          id: `topup_${overview.recent_auto_topups.length + 1}`,
+          inserted_at: postedAt(0),
+          updated_at: postedAt(0),
+          amount_credits: amount!,
+          amount_cents: amount! / 10_000,
+          currency: "usd",
+          status: "succeeded",
+          failure_code: null,
+          triggered_balance_credits: overview.remaining_credits,
+        }
+      : null;
+    if (triggered) {
+      overview.remaining_credits += triggered.amount_credits;
+      overview.prepaid_credits += triggered.amount_credits;
+      overview.recent_auto_topups = [triggered, ...overview.recent_auto_topups];
+    }
     overviewByOrg.set(org, overview);
-    return ok(overview.auto_topup);
+    return ok({ ...overview.auto_topup, triggered_topup: triggered });
   }
   if (endpoint === "/topup-checkout" && method === "POST") {
     return ok({

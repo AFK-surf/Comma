@@ -498,6 +498,8 @@ export const TOPICS = {
    * the recording saved last. Main senses meetings and captures audio; the core decides (meeting-recorder.ts).
    */
   meetingRecorder: {},
+  /** Personal cloud meeting bot settings and active/recent sessions for the resolved personal workspace. */
+  personalMeetings: { prefer: ["string", "def"] },
   /** What people set going on this device and the core has not finished (the kernel's). */
   doing: {},
 } as const satisfies Record<string, Record<string, Param>>;
@@ -1005,6 +1007,11 @@ export interface ProductInboxItem extends TaskRef {
   runStartedAt?: number | undefined;
   /** When the Task was created (Unix milliseconds); absent where its server did not say. */
   createdAt?: number | undefined;
+  /**
+   * The text of the Task's latest Agent Message, its Worker's reply or the Router's brief or request,
+   * as plain words on one line. Absent before one, and for a station-hosted Task.
+   */
+  latestAgentText?: string | undefined;
   title: string;
   status: string;
   /** The section `status` folds into on every client (`taskStatusBucket`), and whether it failed. Said by the topic. */
@@ -1059,6 +1066,8 @@ export interface ProductInboxListResult {
     | "utility_unavailable"
     | "unknown"
     | undefined;
+  /** The HTTP status the server refused the last read with, when it answered one. */
+  errorStatus?: number | undefined;
   workspaces?: TaskWorkspace[] | undefined;
 }
 
@@ -1287,6 +1296,11 @@ export interface CreditWarning {
   percent: number;
   /** 0: no usable credits remain, including after every grant expired. */
   threshold: 0 | 5 | 10 | 50;
+  /**
+   * A Team Workspace's stop, by what ran out: the org's shared pool or this member's cap. Only a team warning has it,
+   * always at threshold 0. It holds until the org adds credits: it cannot be dismissed.
+   */
+  scope?: "team_pool_exhausted" | "team_member_cap" | undefined;
 }
 
 /** What changing to a plan would do, priced by Stripe. */
@@ -1635,6 +1649,29 @@ export interface TaskRequestGrant {
   from_invite?: boolean | undefined;
 }
 
+export interface CftRequestSource {
+  kind: string;
+  org_name: string | null;
+  swarm_name: string | null;
+  destination: {
+    provider: string;
+    chat_id: string | null;
+    thread_id: string | null;
+  } | null;
+  reply: {
+    status:
+      | "pending_review"
+      | "publishing"
+      | "published"
+      | "published_confirmed"
+      | "suppressed"
+      | "publish_uncertain";
+    draft: string | null;
+    published_content: string | null;
+    published_at: number | null;
+  } | null;
+}
+
 /** A request someone sent to the workspace. */
 export interface TaskRequestIncoming {
   id: string;
@@ -1646,6 +1683,7 @@ export interface TaskRequestIncoming {
   task: { group_id: string | null; id: string } | null;
   created_at: number | null;
   expires_at: number | null;
+  cft?: CftRequestSource | undefined;
 }
 
 /** A workspace whose invite the person accepted: where they may send. */
@@ -1757,16 +1795,51 @@ export interface CollaborationsValue {
   error: boolean;
 }
 
+export interface CftPersonalLink {
+  org_id: string;
+  org_name: string;
+  linked_at: string | null;
+}
+
+export interface CftSwarmTargetGroup {
+  org_id: string;
+  org_name: string;
+  swarms: { swarm_id: string; name: string }[];
+}
+
+export interface SentSwarmRequest {
+  id: string;
+  title: string;
+  content: string;
+  status:
+    | "pending"
+    | "queued"
+    | "running"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "dispatch_uncertain";
+  report_content: string | null;
+  created_at: number;
+  recipient: { org_name: string; swarm_name: string; dashboard_url: string | null };
+}
+
 /** Each list is null until its first read; `error`: the last read of one failed (`taskRequests.refresh`). */
 export interface TaskRequestsValue {
   workspace: string | null;
   /** The workspace's requests still waiting for its owner. */
   incoming: TaskRequestIncoming[] | null;
-  /** The workspace's latest requests in every status (one page), for a person's page. */
+  /** Loaded requests in every status. */
   received: TaskRequestIncoming[] | null;
+  incomingNextCursor?: string | null | undefined;
+  /** Pending rows from the first page before older pages or direct reads. */
+  incomingPageCount?: number | undefined;
   grants: TaskRequestGrant[] | null;
   targets: TaskRequestTarget[] | null;
   sent: TaskRequestSent[] | null;
+  swarmSent?: { data: SentSwarmRequest[]; next_cursor: string | null } | undefined;
+  swarmTargets?: CftSwarmTargetGroup[] | undefined;
+  cftPersonalLinks?: CftPersonalLink[] | undefined;
   /** The person's linked chat accounts. */
   links: ProviderUserLink[] | null;
   /** How the workspace takes its owner's own requests, sent from a linked chat account. */
@@ -2040,22 +2113,66 @@ export interface VoicePreferences {
   router_calls: boolean;
 }
 
+/** What the Router is doing on a call (`call.state`): hearing the caller, talking, thinking, or doing delegated work. */
+export type VoiceCallState = "listening" | "speaking" | "thinking" | "working";
+
 /**
- * The desktop's voice call: none (`idle`), dialled and waiting for the Router (`calling`), or talking (`connected`,
- * since `connectedAt`, epoch ms). `available` is whether this app can call at all (the desktop's).
+ * One turn of a call's live captions: consecutive transcript fragments of one speaker (`caller` or `agent`), newest
+ * last. `final` is false while the turn's latest fragment may still change.
+ */
+export interface VoiceCallTranscript {
+  id: number;
+  role: "caller" | "agent";
+  text: string;
+  final: boolean;
+}
+
+/** Work the Router took on during a call (`delegation.updated`), with the Task it runs as, when it has one. */
+export interface VoiceCallDelegation {
+  id: string;
+  status: "started" | "progress" | "done" | "failed";
+  summary: string | null;
+  taskId: string | null;
+  taskTitle: string | null;
+}
+
+/**
+ * The desktop's voice call: none (`idle`), dialled and waiting for the Router (`calling`), talking (`connected`,
+ * since `connectedAt`, epoch ms), or the socket dropped and the call is being resumed (`reconnecting`, at most 15 s).
+ * `available` is whether this app can call at all (the desktop's).
  */
 export interface VoiceCallValue {
   available: boolean;
-  phase: "idle" | "calling" | "connected";
+  phase: "idle" | "calling" | "connected" | "reconnecting";
   workspace: string | null;
   muted: boolean;
   connectedAt: number | null;
+  /** The name the call speaks as (the Router's, or `Comma`), once Salix says; null before. */
+  agentName: string | null;
+  /** Whether the call speaks as the Router; null until Salix says. */
+  routerCall: boolean | null;
+  /** What the Router is doing; null until Salix says. */
+  callState: VoiceCallState | null;
+  /** The newest turns of the call's captions, oldest first (at most 40). */
+  transcripts: readonly VoiceCallTranscript[];
+  /** The call's delegations, oldest first: every one still running and the 8 newest finished. */
+  delegations: readonly VoiceCallDelegation[];
   /** Why the last call ended unexpectedly (e.g. `"billing_unavailable"`), cleared on next start, hang-up, account change, or `voiceCall.dismissEnd`. */
   lastEnd?: {
     id: number;
     phase: "calling" | "connected";
     reason: string;
   } | null;
+}
+
+/** What the window's call audio measured (`voiceCall.reportAudio`), sent to Salix as `client.metrics`. */
+export interface VoiceCallAudioStats {
+  /** Times the Router's audio ran out since the call began. */
+  underruns: number;
+  /** How much of the Router's audio is held back to absorb late frames, in ms. */
+  bufferMs: number;
+  /** How much the Router's frames vary in arrival time, in ms. */
+  jitterMs: number;
 }
 
 /** Each half is null until read; its error is whether its last read failed (`voice.refresh`). */
@@ -2776,6 +2893,13 @@ export type FileSource =
   | { source: "target-avatar"; grant: string; revision: string; workspace?: string }
   /** The avatar of a person who holds an active grant on the signed-in person's workspace. */
   | { source: "grant-avatar"; workspace: string; grant: string; revision: string }
+  /** The avatar of a Team colleague (the owner of `colleague`, another Team Workspace of the same org). */
+  | {
+      source: "colleague-avatar";
+      workspace: string;
+      colleague: string;
+      revision: string;
+    }
   /** The avatar of a person in a Collaborative Task the signed-in person hosts or joined. */
   | {
       source: "collaboration-avatar";
@@ -3208,6 +3332,8 @@ export interface TeamColleague {
   workspaceId?: string | null | undefined;
   name: string | null;
   email: string | null;
+  /** Where their avatar is read, when they have one. */
+  avatar: FileSource | null;
   connected: boolean;
 }
 
@@ -3801,6 +3927,18 @@ export interface CodingSession {
   reason: string | null;
 }
 
+/**
+ * The person's member sandbox keepalive in a workspace (`coding.keepalive`): `active` while the sandbox runs and one of
+ * their active Tasks holds an unexpired keepalive lease, `until` (ISO 8601) the latest expiry, `taskCount` how many
+ * Tasks hold one and `taskIds` the first 200 of them.
+ */
+export interface CodingKeepalive {
+  active: boolean;
+  until: string | null;
+  taskCount: number;
+  taskIds: string[];
+}
+
 /** How the Router writes to people: as it always has, or in a few short sentences. */
 export type ReplyStyle = "default" | "concise";
 
@@ -3959,7 +4097,7 @@ export type ShownModel = CatalogModel & {
 
 /** A cloud Task can choose a catalog model or the built-in model. */
 export type CloudTaskModel =
-  | Pick<CatalogModel, "id" | "name" | "vendor">
+  | Pick<CatalogModel, "id" | "name" | "vendor" | "family">
   | { id: null; explicit?: true };
 
 /** The order of sandbox runtimes in the task picker, including with older servers. */
@@ -3972,6 +4110,7 @@ export interface SandboxTaskRun {
   accountName?: string;
   model?: string;
   modelName?: string;
+  modelFamily?: string;
 }
 
 /** One tile in the Add profile grid. A vendor whose plan can stand in for an API key carries both sources. */
@@ -4478,6 +4617,7 @@ export interface TopicValues {
   chatAppended: { appended: ChatAppendedValue[] };
   chatCommittedFiles: { committed: ChatCommittedFilesValue[] };
   meetingRecorder: MeetingRecorderValue;
+  personalMeetings: PersonalMeetingsValue;
   doing: { doing: DoingItem[] };
 }
 
@@ -5270,8 +5410,11 @@ export interface Calls {
   };
   /** The workspace the app works in from now on, on every window (kept with the account until it signs out). */
   "workspace.select": { params: { workspace: string }; result: null };
-  /** Re-reads the signed-in account's workspace list on demand (e.g. after a workspace load error). */
-  "workspace.refresh": { params: Record<string, never>; result: null };
+  /**
+   * Re-reads the signed-in account's workspace list (after a load error, or a window coming back); with
+   * `minIntervalMs`, not when the last read began that recently.
+   */
+  "workspace.refresh": { params: { minIntervalMs?: number }; result: null };
   /** Re-reads pending team workspace invitations. */
   "teamWorkspaceInvitations.refresh": {
     params: { minIntervalMs?: number };
@@ -6532,6 +6675,8 @@ export interface Calls {
   "voiceCall.dismissEnd": { params: { id: number }; result: null };
   /** Mutes or unmutes this side of the call. */
   "voiceCall.setMuted": { params: { muted: boolean }; result: null };
+  /** The window's latest call audio measures: Salix hears them every 10 s and before a hang-up. */
+  "voiceCall.reportAudio": { params: VoiceCallAudioStats; result: null };
   /** Makes the workspace's custom voice from a description and selects it. */
   "voice.createCustomVoice": {
     params: { workspace: string; description: string; name?: string };
@@ -6652,6 +6797,11 @@ export interface Calls {
   };
   "routerKeys.delete": { params: { workspace: string; key: string }; result: null };
   "taskRequests.refresh": { params: Record<string, never>; result: null };
+  "taskRequests.moreIncoming": { params: { workspace: string }; result: null };
+  "taskRequests.getIncoming": {
+    params: { workspace: string; request: string };
+    result: TaskRequestIncoming;
+  };
   /** A new invite link for the workspace; it works once, for seven days. */
   "taskRequests.createInvite": {
     params: { workspace: string; mode: TaskRequestMode };
@@ -6685,6 +6835,13 @@ export interface Calls {
       run?: TaskRequestRun;
     };
     result: { task: { group_id: string | null; id: string } | null };
+  };
+  "taskRequests.cftReply": {
+    params: { workspace: string; request: string } & (
+      | { action: "publish"; content?: string }
+      | { action: "suppress" | "confirm" }
+    );
+    result: null;
   };
   "taskRequests.decline": {
     params: { workspace: string; request: string; reason?: string };
@@ -6726,6 +6883,37 @@ export interface Calls {
       workspace?: string;
     };
     result: { status: TaskRequestStatus };
+  };
+  "taskRequests.startCftLink": {
+    params: { challenge: string };
+    result: { request: string };
+  };
+  "taskRequests.completeCftLink": {
+    params: { grant: string; verifier: string };
+    result: { link: CftPersonalLink };
+  };
+  "taskRequests.unlinkCft": {
+    params: { org: string };
+    result: null;
+  };
+  "taskRequests.sendSwarm": {
+    params: {
+      workspace: string;
+      org: string;
+      swarm: string;
+      title: string;
+      content: string;
+      key: string;
+    };
+    result: { id: string };
+  };
+  "taskRequests.swarmDetail": {
+    params: { workspace: string; request: string };
+    result: SentSwarmRequest;
+  };
+  "taskRequests.moreSwarmSent": {
+    params: { workspace: string; before: string };
+    result: { data: SentSwarmRequest[]; next_cursor: string | null };
   };
   "taskRequests.withdraw": {
     params: { request: string; workspace?: string };
@@ -7392,6 +7580,19 @@ export interface Calls {
     params: { workspaceId: string; taskId: string; number: number; headSha: string };
     result: { method: string; pullRequest: CodingPullRequest | null };
   };
+  /** The person's own member sandbox keepalive in the workspace: one indexed read, made when a view opens. */
+  "coding.keepalive": {
+    params: { workspaceId: string };
+    result: CodingKeepalive;
+  };
+  /**
+   * Releases every keepalive lease on the person's member sandbox: it then stops by its usual idle rules. Answers the
+   * keepalive as it stands after, with how many leases were released.
+   */
+  "coding.releaseKeepalive": {
+    params: { workspaceId: string };
+    result: CodingKeepalive & { released: number };
+  };
   /** A single-use link (a minute) to the sandbox's web terminal; fails `sandbox_not_running` when it has none. */
   "coding.terminal": {
     params: { workspaceId: string; taskId: string };
@@ -7500,8 +7701,53 @@ export interface Calls {
     params: Record<string, never>;
     result: MeetingRecorderValue;
   };
+  /** Removes a pending or failed local recording sync item from the recovery queue (audio stays on disk/Drive). */
+  "meetingRecorder.discardPendingSync": {
+    params: { occurrenceId: string };
+    result: MeetingRecorderValue;
+  };
   /** The main window showed the saved recording's receipt `receiptId`: it is let go. */
   "meetingRecorder.acknowledgeSaved": { params: { receiptId: number }; result: null };
+  /** Refreshes personal meeting bot settings and active/recent sessions. */
+  "personalMeetings.refresh": { params: { prefer?: string }; result: null };
+  /** Signals the main window to open the personal meeting bot join dialog. */
+  "personalMeetings.requestJoin": { params: Record<string, never>; result: null };
+  /** Dispatches the user's personal cloud meeting bot into a Google Meet URL. */
+  "personalMeetings.join": {
+    params: {
+      groupId: string;
+      meetUrl: string;
+      title?: string;
+      botName?: string;
+      language?: string;
+      retainAudio?: boolean;
+    };
+    result: PersonalMeetingItem;
+  };
+  /** Asks an active personal cloud meeting bot to leave its meeting cleanly. */
+  "personalMeetings.leave": {
+    params: { groupId: string; meetingId: string };
+    result: { meetingId: string; status: string };
+  };
+  /** Dismisses a failed personal cloud meeting bot alert from floating surfaces. */
+  "personalMeetings.dismissFailed": {
+    params: { meetingId: string };
+    result: null;
+  };
+  /** Updates personal cloud meeting bot settings with optional optimistic revision. */
+  "personalMeetings.updateSettings": {
+    params: {
+      groupId: string;
+      enabled?: boolean;
+      botName?: string | null;
+      captionLanguage?: string;
+      calendarAutojoinMode?: PersonalMeetingAutojoinMode;
+      preferLocalWhenDesktopActive?: boolean;
+      retainAudio?: boolean;
+      revision?: number;
+    };
+    result: PersonalMeetingSettings;
+  };
 }
 
 export type CallName = keyof Calls;
@@ -7536,6 +7782,7 @@ const CHAT_STATE: KeyedSpec = {
   fields: {
     messages: { key: ["messageId"], item: MESSAGE },
     serverMessages: { key: ["messageId"], item: MESSAGE },
+    originMessages: { key: ["messageId"], item: MESSAGE },
     pending: { key: ["clientRequestId"], item: { fields: { uploads: byIndex } } },
     draftAttachments: byId,
     questionAttachments: { each: byIndex },
@@ -7642,6 +7889,8 @@ export type ChatViewTarget = {
 /** Where each topic's keyed lists are: a change to one item goes out as that item's change. */
 export const TOPIC_SPECS: Record<string, KeyedSpec> = {
   workspaces: { fields: { workspaces: byId } },
+  meetingRecorder: { fields: { pendingSyncs: { key: ["occurrenceId"] } } },
+  personalMeetings: { fields: { meetings: { key: ["meetingId"] } } },
   teamWorkspaceInvitations: {
     fields: { invitations: { key: ["bindingId", "bindingVersion"] } },
   },
@@ -7752,6 +8001,12 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
     fields: {
       incoming: byId,
       received: byId,
+      cftPersonalLinks: { key: ["org_id"] },
+      swarmSent: { fields: { data: byId } },
+      swarmTargets: {
+        key: ["org_id"],
+        item: { fields: { swarms: { key: ["swarm_id"] } } },
+      },
       targets: { key: ["grant_id"] },
       links: byId,
     },
@@ -7772,6 +8027,7 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
       keys: { key: ["key_id"] },
     },
   },
+  voiceCall: { fields: { transcripts: byId, delegations: byId } },
   signal: {
     fields: {
       integration: {
@@ -8135,12 +8391,32 @@ export interface MeetingTaskReference {
   workspaceId: string;
 }
 
+/** A finalized local recording still uploading, awaiting Task sync, or needing retry. */
+export interface MeetingPendingSyncItem {
+  occurrenceId: string;
+  title: string;
+  archiveDate: string;
+  startedAt: number;
+  status: "uploading" | "pending" | "error";
+  error?: string | undefined;
+  uploadProgress?:
+    | {
+        uploadedParts: number;
+        totalParts: number;
+      }
+    | undefined;
+  recording: MeetingRecording;
+  task?: MeetingTaskReference | undefined;
+}
+
 /** The `meetingRecorder` topic's value. */
 export interface MeetingRecorderValue {
   /** Whether the main window shows (it shows the saved recording's receipt). */
   clientVisible: boolean;
   /** The person hides the floating recorder window. */
   hideRecorder?: boolean | undefined;
+  /** True while the person's personal cloud meeting bot is active, suppressing local auto-record. */
+  cloudBotActive?: boolean | undefined;
   /** Moves on when the account changes: a control for an older one is refused. */
   generation: number;
   phase: "idle" | "detected" | "starting" | "recording" | "paused" | "saving" | "error";
@@ -8153,6 +8429,8 @@ export interface MeetingRecorderValue {
         error?: string | undefined;
       }
     | undefined;
+  /** Finalized local recordings still uploading, queued, or failed for the current account. */
+  pendingSyncs?: MeetingPendingSyncItem[] | undefined;
   capture: MeetingCaptureState;
   error?: string | undefined;
   saved: {
@@ -8168,6 +8446,59 @@ export interface MeetingRecorderValue {
     archive?: "done" | "missing" | "pending" | "error" | undefined;
     recording: MeetingRecording;
   } | null;
+}
+
+export type PersonalMeetingAutojoinMode =
+  | "off"
+  | "selected"
+  | "organized_by_me"
+  | "external_only"
+  | "all_non_solo";
+
+/** Persisted per-user settings for the personal cloud meeting bot. */
+export interface PersonalMeetingSettings {
+  enabled?: boolean;
+  botName: string | null;
+  effectiveBotName: string;
+  captionLanguage: string;
+  calendarAutojoinMode: PersonalMeetingAutojoinMode;
+  preferLocalWhenDesktopActive: boolean;
+  retainAudio: boolean;
+  maxDurationSeconds: number;
+  maxActiveMeetings: number;
+  revision: number;
+}
+
+/** One personal cloud meeting bot session. */
+export interface PersonalMeetingItem {
+  meetingId: string;
+  groupId: string;
+  provider: string;
+  status: string;
+  meetUrl: string | null;
+  meetCode: string | null;
+  title: string | null;
+  botName: string | null;
+  conversationId: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  errorReason: string | null;
+  reasonCode?: string | null | undefined;
+}
+
+/** The `personalMeetings` topic's value. */
+export interface PersonalMeetingsValue {
+  workspace: string | null;
+  groupId: string | null;
+  supported: boolean;
+  settings: PersonalMeetingSettings | null;
+  meetings: PersonalMeetingItem[];
+  /** Most recent undismissed failed bot session to surface when no bot is active. */
+  failedMeeting?: PersonalMeetingItem | null | undefined;
+  settingsError: boolean;
+  meetingsError: boolean;
+  /** Monotonic counter bumped when an accessory surface asks the main window to open the bot join dialog. */
+  joinRequestId?: number | undefined;
 }
 
 export type ImGuestProvider = "imessage" | "telegram";

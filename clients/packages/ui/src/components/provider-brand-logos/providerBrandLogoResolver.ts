@@ -12,6 +12,12 @@ import { StillfailProviderLogo } from "./StillfailProviderLogo";
 import { StripeProviderLogo } from "./StripeProviderLogo";
 import { TelegramProviderLogo } from "./TelegramProviderLogo";
 import { SignalProviderLogo } from "./SignalProviderLogo";
+import {
+  FaceTimeProviderLogo,
+  GoogleMeetAppTileLogo,
+  meetingAppTile,
+  MicrosoftTeamsAppTileLogo,
+} from "./MeetingPlatformLogos";
 import { XBrandIcon } from "../icons";
 import {
   AmapProviderLogo,
@@ -100,4 +106,35 @@ export function normalizeProviderBrandName(value: string | null | undefined) {
 export function resolveProviderBrandLogo(value: string | null | undefined) {
   const normalizedName = normalizeProviderBrandName(value);
   return normalizedName ? providerBrandLogos[normalizedName] : undefined;
+}
+
+const meetingPlatformLogos: Record<string, ProviderBrandLogoComponent> = {
+  facetime: FaceTimeProviderLogo,
+  googlemeet: GoogleMeetAppTileLogo,
+  microsoftteams: MicrosoftTeamsAppTileLogo,
+  teams: MicrosoftTeamsAppTileLogo,
+};
+
+// Meeting apps that are also providers (Slack, Feishu, Lark): their bare
+// 24-unit logos, which carry their own margin, on an app tile, made once.
+const providerAppTiles = new Map<string, ProviderBrandLogoComponent>();
+
+/**
+ * A meeting app's mark, on an app tile like the native app icons it stands in
+ * for, by the name meeting detection gives it ("Google Meet", "Microsoft
+ * Teams"); else the provider logo of that name (Slack, Feishu) on one.
+ */
+export function resolveMeetingPlatformLogo(value: string | null | undefined) {
+  const normalizedName = normalizeProviderBrandName(value);
+  if (!normalizedName) return undefined;
+  const platform = meetingPlatformLogos[normalizedName];
+  if (platform) return platform;
+  const provider = providerBrandLogos[normalizedName];
+  if (!provider) return undefined;
+  let tile = providerAppTiles.get(normalizedName);
+  if (!tile) {
+    tile = meetingAppTile(provider, normalizedName, 2.5);
+    providerAppTiles.set(normalizedName, tile);
+  }
+  return tile;
 }

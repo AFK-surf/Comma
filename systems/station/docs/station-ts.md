@@ -11,7 +11,7 @@ launchd / 桌面 app
             ├─ mesh.node        iroh 插件（Rust，预编译）：endpoint、连接、流
             └─ worker 线程       SQLite 读
   comma-runner × N          每个 agent 进程一个看守（Rust，预编译）：
-       └─ claude / codex       持有 agent 的 stdin/stdout，station 重启后重新接上
+       └─ claude / codex / agy / grok / devin / hermes / kiro / dsh / pi / cursor / copilot 持有 agent 的 stdin/stdout，station 重启后重新接上
 ```
 
 - **启动器**：安装器和桌面 app 认的是「`station.json` 里 pid 不变、startedAt 变了 = 交接成功」、SIGUSR2/SIGUSR1/SIGHUP、退出码 3。启动器 pid 不变。收到 SIGUSR2 就起新的 Node，等它准备好再让旧的退出。它还持有 `run/station.lock` 和 `--with-parent` 的父进程检查。
@@ -37,7 +37,7 @@ launchd / 桌面 app
 | `cloud` | 登记、presence、签名、通知上报 |
 | `mesh` | iroh 插件之上：成员 credential、请求流、预览、adb 隧道、站间 peer、经 Salix 的中继 |
 | `sessions` | 每个会话一个 actor：轮次、送达、等待、催办、限额切换、认证重试、归档 |
-| `agents` | claude、codex 驱动（命令行、环境、输出解析、失败分类）、runner 接入 |
+| `agents` | claude、codex、agy、grok、devin、hermes、kiro、dsh、pi、cursor、copilot 驱动（命令行/bridge/SDK、环境、输出解析、失败分类）、runner 接入。本机 runtime 只用本机自己的登录，station 自己记它们的 transcript（`<home>/<runtime>-sessions/<id>.jsonl`） |
 | `tools` | MCP 服务（HTTP，Bearer 令牌）和全部工具。工具的副作用经会话队列 |
 | `slack` | Slack HTTP 客户端、Socket Mode、应用和配置令牌、名字缓存 |
 | `accounts` | 凭据（文件/钥匙串）、OAuth 续期、检查、额度、登录；每个桌面 workspace 每个 runtime 的账号来源（`sources.ts`，`config.json` 的 `accountSources`），以及本地管理接口（`local-admin.ts`：`run/local-admin.sock`，Windows 上是按数据目录命名的 named pipe；监听地址写在 `run/local-admin.address`，令牌在 `local-admin.token`） |

@@ -4,6 +4,8 @@
 import { existsSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { SDK_PACKAGE as COPILOT_SDK_PACKAGE } from "../agents/copilot.ts";
+import { SDK_PACKAGE as CURSOR_SDK_PACKAGE } from "../agents/cursor.ts";
 import { type Lang, tr } from "../ops/i18n.ts";
 import { wall } from "../ops/fibers.ts";
 import { endCommand, startCommand } from "../ops/processes.ts";
@@ -12,14 +14,24 @@ import { type Found as PlatformFound, platform } from "../platform/index.ts";
 /// The environment commands run in: the station's own (its PATH says where the runtimes are).
 export type Env = Record<string, string | undefined>;
 
-export type Kind = "station" | "claude" | "codex";
-export const KINDS: Kind[] = ["station", "claude", "codex"];
-export const RUNTIMES: Exclude<Kind, "station">[] = ["claude", "codex"];
+export type Kind = "station" | "claude" | "codex" | "cursor" | "copilot";
+export const KINDS: Kind[] = ["station", "claude", "codex", "cursor", "copilot"];
+export const RUNTIMES: Exclude<Kind, "station">[] = ["claude", "codex", "cursor", "copilot"];
 
-export const kindName = (k: Kind) => (k === "station" ? "Station" : k === "claude" ? "Claude Code" : "Codex");
+export const kindName = (k: Kind) =>
+  k === "station" ? "Station" : k === "claude" ? "Claude Code" : k === "codex" ? "Codex" : k === "cursor" ? "Cursor" : "GitHub Copilot";
 export const kindCommand = (k: Kind) => (k === "station" ? "comma-station" : k);
 /// Where the latest is said: the npm registry's latest of the runtime's package.
-export const kindPackage = (k: Kind) => (k === "claude" ? "@anthropic-ai/claude-code" : k === "codex" ? "@openai/codex" : "");
+export const kindPackage = (k: Kind) =>
+  k === "claude"
+    ? "@anthropic-ai/claude-code"
+    : k === "codex"
+      ? "@openai/codex"
+      : k === "cursor"
+        ? CURSOR_SDK_PACKAGE
+        : k === "copilot"
+          ? COPILOT_SDK_PACKAGE
+          : "";
 
 /// How an update is done: a program and its arguments.
 export type How = { program: string; args: string[] };
@@ -142,6 +154,13 @@ export function howToInstall(kind: Kind, env: Env): How | Unable {
   const brew = findCommand("brew", env);
   if (brew) return { program: brew.onPath, args: ["install", "--cask", "codex"] };
   return new Unable("station.updates.noNpmNoBrew");
+}
+
+/// How an SDK-backed runtime (`cursor`, `copilot`) is installed or updated into the station's own npm prefix.
+export function howToInstallSdk(kind: "cursor" | "copilot", prefix: string, env: Env): How | Unable {
+  const npm = findCommand("npm", env);
+  if (!npm) return new Unable("station.updates.noNpm", { name: kindName(kind) });
+  return { program: npm.onPath, args: ["install", "-g", "--prefix", prefix, `${kindPackage(kind)}@latest`] };
 }
 
 /// A command that did not end in time.

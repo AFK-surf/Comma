@@ -8,8 +8,10 @@ defmodule SalixIM.Triage.WorkerSelection do
   """
 
   @kind "available_investigation_worker"
+  @pregate_silence_reasons ~w(no_actionable_request already_answered)
 
   def kind, do: @kind
+  def pregate_silence_reasons, do: @pregate_silence_reasons
 
   def refs(memory) when is_map(memory) do
     memory
@@ -96,16 +98,57 @@ defmodule SalixIM.Triage.WorkerSelection do
     }
   end
 
+  def pregate_silence_decision(reason, explanation)
+      when reason in @pregate_silence_reasons and is_binary(explanation) do
+    %{
+      "schema" => "comma.triage-product-decision.v2",
+      "communication" => %{
+        "kind" => "silence",
+        "reason" => reason,
+        "explanation" => explanation |> String.trim() |> String.slice(0, 280),
+        "source_refs" => []
+      },
+      "companion_reaction" => nil,
+      "context_candidates" => [],
+      "delegations" => [],
+      "identity_interpretation" => %{"topic" => "none", "referenced_principal_refs" => []}
+    }
+  end
+
+  def pregate_silence_decision?(%{
+        "schema" => "comma.triage-product-decision.v2",
+        "communication" => %{
+          "kind" => "silence",
+          "reason" => reason,
+          "explanation" => explanation,
+          "source_refs" => []
+        },
+        "companion_reaction" => nil,
+        "context_candidates" => [],
+        "delegations" => [],
+        "identity_interpretation" => %{"topic" => "none", "referenced_principal_refs" => []}
+      })
+      when reason in @pregate_silence_reasons and is_binary(explanation) do
+    String.trim(explanation) != ""
+  end
+
+  def pregate_silence_decision?(_decision), do: false
+
   def validate_intake(decision, context) do
     if intake?(context) do
-      with [_] <- decision["delegations"],
-           true <- decision["communication"] == pending_communication(),
-           nil <- decision["companion_reaction"],
-           [] <- decision["context_candidates"],
-           :ok <- validate(decision, context["team_project_memory"]) do
-        :ok
-      else
-        _ -> {:error, :invalid_triage_worker_assignment}
+      cond do
+        pregate_silence_decision?(decision) ->
+          :ok
+
+        match?([_], decision["delegations"]) and
+          decision["communication"] == pending_communication() and
+          is_nil(decision["companion_reaction"]) and
+          decision["context_candidates"] == [] and
+            validate(decision, context["team_project_memory"]) == :ok ->
+          :ok
+
+        true ->
+          {:error, :invalid_triage_worker_assignment}
       end
     else
       :ok

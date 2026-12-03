@@ -891,6 +891,7 @@
   --dialog-close-icon-inset: 32.29%;
   --task-workspace-filter-menu-width: 200px;
   --meeting-recorder-width: 370px;
+  --meeting-recorder-detected-max-width: 480px;
   --meeting-recorder-compact-width: 227px;
   --meeting-recorder-compact-height: 42px;
   --meeting-recorder-start-button-height: 26px;

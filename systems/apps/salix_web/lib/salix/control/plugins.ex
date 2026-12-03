@@ -187,7 +187,7 @@ defmodule Salix.Control.Plugins do
       "default_enabled" => true,
       "refs" => %{
         "tool_refs" =>
-          ~w(meeting.preparation.start_research meeting.preparation.open_trigger meeting.preparation.record_decision meeting.preparation.publish_report meeting.join meeting.get)
+          ~w(meeting.preparation.start_research meeting.preparation.open_trigger meeting.preparation.record_decision meeting.preparation.publish_report meeting.join meeting.leave meeting.get)
       }
     },
     %{

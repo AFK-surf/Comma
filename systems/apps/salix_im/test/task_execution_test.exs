@@ -646,6 +646,51 @@ defmodule SalixIM.TaskExecutionTest do
     settle_refute_receive({:telegram, _}, 20)
   end
 
+  test "a call that binds the acting person apart keeps the signed Task command's grant beside other pending inputs",
+       f do
+    {_task, context} = create_task(f)
+    command = context["source_message_id"]
+    origin = context["trusted_origin"]
+
+    # Another input of the same Session is still pending and is the last
+    # source the call names, as in a CMFT call bound to the Task command.
+    replies = [command, "src_other_pending"]
+
+    pending =
+      f
+      |> runtime_context(context, "worker")
+      |> Map.merge(%{source_message_ids: replies, source_message_id: "src_other_pending"})
+
+    bound = SalixAgent.SessionToolExecution.bind_requester(pending, [command], origin)
+    unbound = SalixAgent.SessionToolExecution.bind_requester(pending, [], nil)
+
+    # Replies keep the call's sources; the grant pairs the command with its origin.
+    assert bound.source_message_ids == replies
+    assert bound.source_message_id == command
+
+    delegated = fn ctx ->
+      result = execute(ctx, "im.connects_list", %{})
+      refute result.error, inspect(result)
+
+      result.content
+      |> Jason.decode!()
+      |> Map.fetch!("connects")
+      |> Enum.any?(&Map.has_key?(&1, "task_execution_requests"))
+    end
+
+    assert delegated.(bound)
+    refute delegated.(unbound)
+
+    args = %{"connect_id" => f.connect, "chat_id" => "123", "text" => "done"}
+    sent = execute(bound, "im_api.telegram.remove_reply_keyboard", args)
+    assert sent.status == "completed", inspect(sent)
+    settle_receive({:telegram, %{"chat_id" => "123"}})
+
+    refused = execute(unbound, "im_api.telegram.remove_reply_keyboard", args)
+    assert refused.error or refused.status == "guidance", inspect(refused)
+    settle_refute_receive({:telegram, _}, 20)
+  end
+
   test "a Worker's turn in an ordinary Task names the person whose request created it", f do
     {_task, context} = create_task(f, %{"execution_requests" => nil})
 

@@ -25,8 +25,16 @@ const here = dirname(fileURLToPath(import.meta.url));
  * Raised from 1_870_000 to 1_880_000 for the Team Workspace settings topics and calls (`team-admin.ts`): the org
  * overview, its member page, and the org profile, model policy, leave and member writes.
  * Raised to 1_890_000 for Team Workspace organization MCP topics and admin calls on top of the existing core.
+ * Raised to 1_900_000 for the personal cloud meeting bot (`personal-meetings.ts`): its settings and meetings topic,
+ * its join, leave and settings calls, and the desktop recorder's double-recording check, which the core owns.
+ * Raised to 1_910_000 for resumable multipart meeting recording uploads in `meeting/tasks.ts` (part checkpointing,
+ * expired-session recovery, and legacy finalize fallback).
+ * Raised to 1_920_000 for the desktop's call to the Router (`voice-call.ts`): resuming a dropped call
+ * (`session.resume`), `client.metrics`, and the call's state, delegations and captions, which the core owns.
+ * Raised to 1_930_000 for local recording pending-sync projection and discard calls on `meetingRecorder`
+ * (`pendingSyncs`, `meetingRecorder.discardPendingSync`, and personal cloud bot failure-state tracking).
  */
-const MAX_BUNDLE_BYTES = 1_890_000;
+const MAX_BUNDLE_BYTES = 1_930_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

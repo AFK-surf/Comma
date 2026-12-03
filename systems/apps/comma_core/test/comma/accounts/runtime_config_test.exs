@@ -49,6 +49,7 @@ defmodule Comma.Accounts.RuntimeConfigTest do
   @handoff_expression ~S"""
   config = Config.Reader.read!("config/runtime.exs", env: :prod, target: :host)
   IO.puts("CFT_TO_PERSONAL=" <> inspect(get_in(config, [:comma_core, :cft_to_personal_handoff_enabled])))
+  IO.puts("CFT_TO_COLLEAGUE=" <> inspect(get_in(config, [:comma_core, :cft_to_personal_colleague_handoff_enabled])))
   """
 
   @telegram_env [
@@ -184,8 +185,10 @@ defmodule Comma.Accounts.RuntimeConfigTest do
        %{results: results} do
     assert {output, 0} = results.handoff_default
     assert output =~ "CFT_TO_PERSONAL=false"
+    assert output =~ "CFT_TO_COLLEAGUE=false"
     assert {output, 0} = results.handoff_enabled
     assert output =~ "CFT_TO_PERSONAL=true"
+    assert output =~ "CFT_TO_COLLEAGUE=true"
   end
 
   test "selfhost HTTP cookies reject non-loopback origins", %{results: results} do
@@ -316,8 +319,12 @@ defmodule Comma.Accounts.RuntimeConfigTest do
       # `case_env/2` runs a `comma_product`-only node.
       handoff_default: {base, comma_environment: "production", expression: @handoff_expression},
       handoff_enabled:
-        {write_runtime_config!(dir, %{comma: %{cft_to_personal_handoff_enabled: true}}),
-         comma_environment: "production", expression: @handoff_expression},
+        {write_runtime_config!(dir, %{
+           comma: %{
+             cft_to_personal_handoff_enabled: true,
+             cft_to_personal_colleague_handoff_enabled: true
+           }
+         }), comma_environment: "production", expression: @handoff_expression},
       selfhost_http:
         {base,
          comma_environment: "selfhost",

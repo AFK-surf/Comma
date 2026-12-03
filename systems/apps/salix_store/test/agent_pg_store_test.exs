@@ -109,6 +109,19 @@ defmodule SalixStore.AgentPGStoreTest do
     assert {:ok, %{record: ^changed}} = AgentPGStore.read_config(id)
   end
 
+  test "published creation inserts an immediately visible unclaimed Agent once", %{
+    id: id,
+    record: record
+  } do
+    assert :ok = AgentPGStore.create_published(id, @sm, record)
+    assert {:error, :exists} = AgentPGStore.create_published(id, @sm, record)
+    assert {:ok, %{revision: 1, record: ^record}} = AgentPGStore.read_config(id)
+    assert {:ok, %{epoch: 1, owner_node: nil, lease_until: nil}} = AgentPGStore.peek(id)
+
+    assert {:ok, claimed} = AgentPGStore.claim(id, "owner-a", @sm)
+    assert claimed.epoch == 2
+  end
+
   test "claims retain legal takeover conditions and fence every old-owner mutation", %{
     id: id,
     record: record

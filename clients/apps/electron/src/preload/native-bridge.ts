@@ -98,6 +98,8 @@ export type NativeBridgePreload = CommaNativeBridge & {
 
 interface IpcRendererLike {
   invoke: Invoke;
+  /** Electron's one-way send; a stand-in without it sends one-way commands as invokes. */
+  send?(channel: string, payload: unknown): void;
   on(channel: string, listener: (event: unknown, payload: unknown) => void): unknown;
   off(channel: string, listener: (event: unknown, payload: unknown) => void): unknown;
 }
@@ -157,6 +159,12 @@ export function createNativeBridgePreload(
       return invokeContract(contract, { sourcePath });
     },
     invoke: invokeContract,
+    send: (contract, input) => {
+      if (!ipcRenderer.send)
+        return invokeContract(contract, input).then(() => undefined);
+      ipcRenderer.send(contract.channel, input);
+      return Promise.resolve();
+    },
     state: (binding) => createPreloadStateBridge(ipcRenderer, binding),
     subscribe: (event, listener) =>
       subscribeNativeEvent(ipcRenderer, event.channel, listener),

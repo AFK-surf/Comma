@@ -37,9 +37,11 @@ const target = {
   pending: 0,
 };
 
-function setup() {
+function setup(kind?: "standard" | "team") {
   const host = new FakeHost();
-  host.api.on("GET", "/v1/comma/workspaces", { data: [workspace] });
+  host.api.on("GET", "/v1/comma/workspaces", {
+    data: [{ ...workspace, ...(kind ? { kind } : {}) }],
+  });
   host.api.on("GET", "/v1/comma/workspaces/wsp/task-requests", { data: [pending] });
   host.api.on("GET", "/v1/comma/workspaces/wsp/task-request-grants", []);
   host.api.on("GET", "/v1/comma/task-request-targets", { data: [target] });
@@ -62,6 +64,47 @@ function setup() {
 }
 
 describe("Settings › Task requests", () => {
+  it("loads additional incoming requests, keeping the refreshed first page and direct lookups", async () => {
+    const t = setup();
+    const path = "/v1/comma/workspaces/wsp/task-requests";
+    const older = { ...pending, id: "trq_older" };
+    const direct = { ...pending, id: "trq_direct" };
+    t.api.on("GET", path, (request) =>
+      json(
+        200,
+        request.path.includes("cursor=")
+          ? {
+              data: [{ ...pending, title: "Stale duplicate" }, older],
+              next_cursor: null,
+            }
+          : { data: [pending], next_cursor: "next" }
+      )
+    );
+    t.api.on("GET", `${path}/trq_direct`, direct);
+
+    await t.time.pass(100);
+    expect(t.shown()?.incomingNextCursor).toBe("next");
+    await t.client.call("taskRequests.moreIncoming", { workspace: "wsp" });
+    await t.time.pass(100);
+    expect(t.shown()?.received).toMatchObject([pending, older]);
+    expect(t.shown()?.incomingNextCursor).toBeNull();
+
+    await expect(
+      t.client.call("taskRequests.getIncoming", {
+        workspace: "wsp",
+        request: direct.id,
+      })
+    ).resolves.toMatchObject(direct);
+    t.api.on("GET", path, { data: [{ ...pending, title: "Fresh title" }] });
+    await t.client.call("taskRequests.refresh", {});
+    await t.time.pass(100);
+    expect(t.shown()?.received).toMatchObject([
+      { ...pending, title: "Fresh title" },
+      older,
+      direct,
+    ]);
+  });
+
   it("shows both sides, and reads again after the owner accepts", async () => {
     const t = setup();
     await t.time.pass(100);
@@ -94,6 +137,235 @@ describe("Settings › Task requests", () => {
     });
     await t.time.pass(100);
     expect(t.shown()?.incoming).toEqual([]);
+  });
+
+  it("keeps organization replies for owner review and confirms uncertain posts without resending", async () => {
+    const t = setup();
+    const source = {
+      kind: "personal_link",
+      org_name: "Acme Labs",
+      swarm_name: "Support Desk",
+      destination: { provider: "slack", chat_id: "C_DEMO", thread_id: "DEMO_THREAD" },
+      reply: {
+        status: "publish_uncertain",
+        draft: "I will send the summary shortly.",
+        published_content: "The summary is ready.",
+        published_at: null,
+      },
+    };
+    const path = "/v1/comma/workspaces/wsp/task-requests";
+    t.api.on("GET", path, { data: [{ ...pending, status: "accepted", cft: source }] });
+    const publish = `${path}/trq_1/cft-reply/publish`;
+    t.api.on("POST", publish, { ...pending, cft: source });
+    await t.time.pass(100);
+    expect(t.shown()?.received?.[0]?.cft).toEqual(source);
+    await t.client.call("taskRequests.cftReply", {
+      workspace: "wsp",
+      request: "trq_1",
+      action: "confirm",
+    });
+    expect(t.api.seen("POST", publish)[0]?.body).toEqual({ confirm_posted: true });
+  });
+
+  it("stops asking for Swarm targets while the server says Swarm requests are switched off", async () => {
+    const t = setup("standard");
+    const targets = "/v1/comma/workspaces/wsp/cft-swarm-targets";
+    t.api.on("GET", "/v1/comma/workspaces/wsp/swarm-requests", {
+      data: [],
+      next_cursor: null,
+    });
+    let off = true;
+    t.api.on("GET", targets, () =>
+      off
+        ? json(503, { error: "swarm_task_requests_disabled" })
+        : json(200, { data: [] })
+    );
+    await t.time.pass(100);
+    expect(t.api.seen("GET", targets)).toHaveLength(1);
+
+    // Every read of the page within the next ten minutes leaves the targets alone.
+    for (let i = 0; i < 3; i += 1) {
+      await t.client.call("taskRequests.refresh", {});
+      await t.time.pass(100);
+    }
+    expect(t.api.seen("GET", targets)).toHaveLength(1);
+    expect(t.api.seen("GET", "/v1/comma/workspaces/wsp/swarm-requests")).toHaveLength(
+      4
+    );
+
+    // Switched on later: the first read after ten minutes asks again.
+    off = false;
+    await t.time.pass(10 * 60_000);
+    await t.client.call("taskRequests.refresh", {});
+    await t.time.pass(100);
+    expect(t.api.seen("GET", targets)).toHaveLength(2);
+    expect(t.shown()?.swarmTargets).toEqual([]);
+  });
+
+  it("keeps Swarm targets and Sent separate from personal grants and Sent", async () => {
+    const t = setup("standard");
+    const sent = {
+      id: "srq_acme",
+      title: "Summarize Q3",
+      content: "Review the sample sheet.",
+      status: "dispatch_uncertain",
+      report_content: null,
+      created_at: 1000,
+      recipient: {
+        org_name: "Acme Labs",
+        swarm_name: "Support Desk",
+        dashboard_url: null,
+      },
+    };
+    const path = "/v1/comma/workspaces/wsp/swarm-requests";
+    t.api.on("GET", path, { data: [sent], next_cursor: null });
+    t.api.on("GET", "/v1/comma/workspaces/wsp/cft-swarm-targets", {
+      data: [
+        {
+          org_id: "org_acme",
+          org_name: "Acme Labs",
+          swarms: [{ swarm_id: "swarm_support", name: "Support Desk" }],
+        },
+      ],
+    });
+    t.api.on("POST", path, sent);
+    await t.time.pass(100);
+    expect(t.shown()).toMatchObject({
+      sent: [],
+      targets: [{ grant_id: "trg_2" }],
+      swarmSent: { data: [sent], next_cursor: null },
+      swarmTargets: [{ org_id: "org_acme", swarms: [{ swarm_id: "swarm_support" }] }],
+      error: false,
+    });
+    await t.client.call("taskRequests.sendSwarm", {
+      workspace: "wsp",
+      org: "org_acme",
+      swarm: "swarm_support",
+      content: "Review the sample sheet.",
+      title: "Summarize Q3",
+      key: "request-1",
+    });
+    expect(t.api.seen("POST", path)[0]?.body).toEqual({
+      org_id: "org_acme",
+      project_id: "swarm_support",
+      content: "Review the sample sheet.",
+      title: "Summarize Q3",
+      client_request_id: "request-1",
+    });
+
+    const events = "/v1/comma/groups/g/conversations/events";
+    t.api.on("GET", "/v1/comma/groups/g/conversations", { data: [] });
+    t.api.onStream(events);
+    t.client.subscribe(
+      { topic: "tasks", workspace: "" },
+      () => undefined,
+      () => undefined
+    );
+    await t.time.pass(100);
+    expect(t.api.requests.map((call) => call.path)).toContain(
+      `${events}?with=station_tasks,task_requests,swarm_task_requests`
+    );
+    t.api.on("GET", path, {
+      data: [{ ...sent, status: "completed", report_content: "The summary is ready." }],
+      next_cursor: null,
+    });
+    t.api.open(events)!.event({ type: "swarm_task_requests_invalidated" });
+    await t.time.pass(100);
+    expect(t.shown()?.swarmSent?.data[0]).toMatchObject({
+      status: "completed",
+      report_content: "The summary is ready.",
+    });
+  });
+
+  it("waits for a Team Workspace still being set up, then shows its people", async () => {
+    const t = setup("team");
+    const provisioning = json(202, {
+      error: "workspace_provisioning",
+      retry_after_seconds: 3,
+    });
+    const grants = "/v1/comma/workspaces/wsp/task-request-grants";
+    for (const path of [
+      "/v1/comma/workspaces/wsp/task-requests",
+      grants,
+      "/v1/comma/workspaces/wsp/task-request-own",
+      "/v1/comma/workspaces/wsp/swarm-requests",
+      "/v1/comma/workspaces/wsp/cft-swarm-targets",
+    ])
+      t.api.on("GET", path, () => provisioning);
+    await t.time.pass(100);
+    // Still loading, not failed: the people are not known yet.
+    expect(t.shown()).toMatchObject({ people: null, error: false });
+    const asked = t.api.seen("GET", grants).length;
+    await t.time.pass(2_000);
+    expect(t.api.seen("GET", grants).length).toBe(asked);
+
+    // Ready: the next read, after `retry_after_seconds`, shows the people.
+    t.api.on("GET", "/v1/comma/workspaces/wsp/task-requests", { data: [pending] });
+    t.api.on("GET", grants, []);
+    t.api.on("GET", "/v1/comma/workspaces/wsp/task-request-own", { mode: "review" });
+    t.api.on("GET", "/v1/comma/workspaces/wsp/swarm-requests", {
+      data: [],
+      next_cursor: null,
+    });
+    t.api.on("GET", "/v1/comma/workspaces/wsp/cft-swarm-targets", { data: [] });
+    await t.time.pass(1_500);
+    expect(t.api.seen("GET", grants).length).toBe(asked + 1);
+    expect(t.shown()).toMatchObject({
+      people: [{ email: "owner@example.com" }],
+      error: false,
+    });
+  });
+
+  it("says a failed read and reads again by itself, waiting longer each time", async () => {
+    const t = setup("team");
+    const grants = "/v1/comma/workspaces/wsp/task-request-grants";
+    t.api.on("GET", grants, () => json(503, { error: "task_requests_unavailable" }));
+    await t.time.pass(100);
+    expect(t.shown()).toMatchObject({ people: null, error: true });
+    const asked = () => t.api.seen("GET", grants).length;
+    const first = asked();
+    // 5 s, then 10 s: one read each.
+
+    await t.time.pass(5_000);
+    expect(asked()).toBe(first + 1);
+    await t.time.pass(9_000);
+    expect(asked()).toBe(first + 1);
+    t.api.on("GET", grants, []);
+    await t.time.pass(1_100);
+    expect(asked()).toBe(first + 2);
+    expect(t.shown()).toMatchObject({
+      people: [{ email: "owner@example.com" }],
+      error: false,
+    });
+    // Read: no more retries.
+    await t.time.pass(120_000);
+    expect(asked()).toBe(first + 2);
+  });
+
+  it("shows the people of a read even while the task stream keeps asking for new reads", async () => {
+    const t = setup();
+    const grants = "/v1/comma/workspaces/wsp/task-request-grants";
+    // Each read is slower than the stream's resyncs: a new one is asked for before the last one answers.
+    const first = t.api.hold("GET", grants);
+    await t.time.pass(100);
+    const second = t.api.hold("GET", grants);
+    void t.client.call("taskRequests.refresh", {});
+    await t.time.pass(100);
+    first();
+    await t.time.pass(100);
+    expect(t.shown()?.people).toEqual([
+      expect.objectContaining({ email: "owner@example.com" }),
+    ]);
+    second();
+    await t.time.pass(100);
+    expect(t.shown()).toMatchObject({ error: false });
+  });
+
+  it("does not read Swarm requests when the workspace does not expose that feature", async () => {
+    const t = setup();
+    await t.time.pass(100);
+    expect(t.api.seen("GET", "/v1/comma/workspaces/wsp/swarm-requests")).toEqual([]);
+    expect(t.shown()).toMatchObject({ sent: [], error: false });
   });
 
   it("keeps an answered request on its sender's page, out of the waiting list", async () => {

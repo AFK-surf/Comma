@@ -246,6 +246,29 @@ defmodule BridgeForTeamsWeb.DashboardDailyBrief do
     end
   end
 
+  @doc """
+  The Agent Swarms a daily brief call acts on (`call` is `:settings` for the
+  overview, channels, save and member sync, or `{:member, member_id}`), for
+  the controller's strict Swarm governance check
+  (`BridgeForTeams.SwarmGovernance.org_admin_manages?/3`). Unknown ids stay as
+  given: the call itself refuses them.
+  """
+  def swarms(org, :settings, params), do: [params["project_id"] || current_project(org)]
+
+  def swarms(org, {:member, member_id}, params) do
+    member =
+      with {:ok, id} <- Ecto.UUID.cast(member_id),
+           do: Repo.get_by(DailyBriefMember, id: id, org_id: org.id)
+
+    current =
+      case member do
+        %DailyBriefMember{project_id: project_id} when is_binary(project_id) -> project_id
+        _other -> current_project(org)
+      end
+
+    [current, params["project_id"]]
+  end
+
   defp current_project(org) do
     case DailyBrief.get_settings(org.id) do
       nil -> nil
@@ -255,7 +278,7 @@ defmodule BridgeForTeamsWeb.DashboardDailyBrief do
 
   defp project_in_org(org, project_id) when is_binary(project_id) do
     case Repo.get(Project, project_id) do
-      %Project{org_id: org_id} when org_id == org.id -> :ok
+      %Project{org_id: org_id, kind: "standard"} when org_id == org.id -> :ok
       _other -> {:error, :project_not_found}
     end
   end

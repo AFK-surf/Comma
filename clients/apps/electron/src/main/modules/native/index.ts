@@ -617,6 +617,7 @@ function countTransports(): NativeTransportStatus["capabilities"]["byTransport"]
   const counts: NativeTransportStatus["capabilities"]["byTransport"] = {
     "file-handle": 0,
     "ipc-rpc": 0,
+    "ipc-send": 0,
     "message-port": 0,
     "native-stream": 0,
   };

@@ -4,6 +4,8 @@
     <string name="chat_task_unavailable">Task unavailable</string>
     <string name="chat_interactive_unavailable">Interactive content isn\'t available yet</string>
     <string name="chat_file">File</string>
+    <string name="chat_reply_attachment">Attachment</string>
+    <string name="chat_reply_load_earlier">Load earlier message</string>
     <!-- Another person in a Task together whose name is not known yet. -->
     <string name="chat_someone">Unnamed member</string>
     <string name="chat_send_not_ready">Unable to send yet. Please try again.</string>

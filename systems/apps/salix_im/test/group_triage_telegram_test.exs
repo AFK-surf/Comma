@@ -212,6 +212,54 @@ defmodule SalixIM.GroupTriageTelegramTest do
     assert BotApi.requests() == []
   end
 
+  defmodule RouterVoice do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:ok, :router}
+  end
+
+  test "a Swarm whose Router runs on CMFT gets the batch without evaluation or a chat write", %{
+    connect: connect,
+    group: group
+  } do
+    owner = SystemsRuntime.Proc.self()
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(60))
+
+    handoff = fn group_id, content, metadata, source_id ->
+      SystemsRuntime.Proc.send(owner, {:handoff, group_id, content, metadata, source_id})
+      {:ok, :queued}
+    end
+
+    assert [{batch_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+
+    assert_received {:handoff, ^group, content, metadata, source_id}
+    assert source_id == "im_provider:telegram:#{connect["connect_id"]}:triage:#{batch_id}"
+    assert content =~ "gpt-5 走中转站"
+    # The Router's Telegram tools set no reaction: it is not offered one.
+    refute content =~ "react"
+    assert %{"provider" => "telegram", "chat_id" => @chat, "message_id" => "60"} = metadata
+    refute_received {:evaluated, _request}
+    assert BotApi.requests() == []
+  end
+
+  test "a CMFT Router is not handed a group no longer allowed", %{connect: connect, group: group} do
+    owner = SystemsRuntime.Proc.self()
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(70))
+
+    {:ok, _updated} =
+      CasRecord.update(Keys.ctl_im_connect(group, connect["connect_id"]), fn current ->
+        Map.put(current, "allowed_chat_ids", ["-1009"])
+      end)
+
+    handoff = fn _group_id, _content, _metadata, _source_id ->
+      SystemsRuntime.Proc.send(owner, :handed_off)
+      {:ok, :queued}
+    end
+
+    assert [{_batch, "failed"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+    refute_received :handed_off
+    assert BotApi.requests() == []
+  end
+
   test "a group no longer allowed is not handed to the Router", %{
     connect: connect,
     group: group

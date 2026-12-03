@@ -8,6 +8,7 @@ import {
   PlusSmallIcon,
   OpenAiIcon,
   ClaudeAiIcon,
+  GeminiBrandIcon,
   CubeIcon,
   LoadingCircleIcon,
   MoreHorizontalIcon,
@@ -161,6 +162,7 @@ export interface DeviceSettingsProps {
 function AgentIcon({ provider }: { provider: string | undefined }) {
   if (provider === "codex") return <OpenAiIcon className="size-4" />;
   if (provider === "claude") return <ClaudeAiIcon className="size-4" />;
+  if (provider === "agy") return <GeminiBrandIcon className="size-4" />;
   return <CubeIcon className="size-4" />;
 }
 

@@ -8,6 +8,7 @@ defmodule SalixIM.ProviderConnects do
 
   require Logger
 
+  alias SalixIM.ChatPresence.InstallationCache
   alias SalixIM.Ports.ProviderAppStore
   alias SalixIM.ProviderConnects.Members
   alias SalixIM.Provider.Slack
@@ -75,21 +76,22 @@ defmodule SalixIM.ProviderConnects do
 
   @doc "Returns coverage coordinates for a group's active CFT installations."
   def list_group_coverage_installations(tenant_id, group_id) do
+    with {:ok, connects} <- list_group_coverage_connects(tenant_id, group_id) do
+      {:ok, Enum.map(connects, &SalixIM.ChatPresence.active_installation/1)}
+    end
+  end
+
+  @doc false
+  def list_group_coverage_connects(tenant_id, group_id) do
     ReadScope.run(fn ->
       with {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
            {:ok, connects} <- scan_connect_records(Keys.ctl_im_connects_prefix(group_id)) do
-        Enum.reduce_while(connects, {:ok, []}, fn connect, {:ok, installations} ->
+        Enum.reduce_while(connects, {:ok, []}, fn connect, {:ok, active} ->
           if connect["tenant_id"] == tenant_id and connect["group_id"] == group_id do
             case SalixIM.ChatPresence.cft_scope(connect) do
-              {:ok, _scope} ->
-                {:cont,
-                 {:ok, [SalixIM.ChatPresence.active_installation(connect) | installations]}}
-
-              {:error, :out_of_scope} ->
-                {:cont, {:ok, installations}}
-
-              {:error, _} = error ->
-                {:halt, error}
+              {:ok, _scope} -> {:cont, {:ok, [connect | active]}}
+              {:error, :out_of_scope} -> {:cont, {:ok, active}}
+              {:error, _} = error -> {:halt, error}
             end
           else
             {:halt, {:error, :invalid_connect_record}}
@@ -1306,6 +1308,7 @@ defmodule SalixIM.ProviderConnects do
         with :ok <-
                ProviderIdentity.reserve_provider("slack", app_id, tenant_id, group_id, connect_id),
              {:ok, rec} <- CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), rec) do
+          InstallationCache.changed(rec)
           observe_search_connect(rec)
           {:ok, im_connect_public(rec)}
         else
@@ -3164,9 +3167,14 @@ defmodule SalixIM.ProviderConnects do
           create: false
         )
         |> case do
-          {:ok, {:unchanged, rec}} -> {:ok, %{result: :unchanged, provider: rec["provider"]}}
-          {:ok, rec} -> {:ok, %{result: :renamed, provider: rec["provider"]}}
-          {:error, _reason} = error -> error
+          {:ok, {:unchanged, rec}} ->
+            {:ok, %{result: :unchanged, provider: rec["provider"]}}
+
+          {:ok, rec} ->
+            {:ok, %{result: :renamed, provider: rec["provider"]}}
+
+          {:error, _reason} = error ->
+            error
         end
     end
   end
@@ -3233,9 +3241,18 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  @doc "Record that this Feishu bot has joined a group thread."
+  @doc """
+  Record that this Feishu bot has joined a group thread. A `privacy` Group's
+  bot records nothing (`SalixIM.PrivacyCftRouter` reads no marks).
+  """
   def record_feishu_thread_participation(connect, chat_id, thread_id)
       when is_map(connect) do
+    if SalixIM.LarkSuiteInboundGate.privacy_connect?(connect),
+      do: :ok,
+      else: do_record_feishu_thread_participation(connect, chat_id, thread_id)
+  end
+
+  defp do_record_feishu_thread_participation(connect, chat_id, thread_id) do
     group_id = trim(connect["group_id"])
     connect_id = trim(connect["connect_id"])
     chat_id = trim(chat_id)
@@ -3862,6 +3879,17 @@ defmodule SalixIM.ProviderConnects do
             )
           end)
 
+          unless Map.get(payload, :no_wake) do
+            SalixIM.LarkSuiteProgressCard.record_inbound(
+              group_id,
+              metadata,
+              source_message_id,
+              agent_id,
+              Map.get(payload, :session_id),
+              Keyword.get(opts, :trusted_source_text)
+            )
+          end
+
           {:ok, :queued}
 
         {:error, reason} ->
@@ -4239,8 +4267,9 @@ defmodule SalixIM.ProviderConnects do
   end
 
   defp update_existing(key, fun) do
-    case CasRecord.update(key, fun, create: false) do
-      {:ok, rec} = result ->
+    case CasRecord.update(key, fun, create: false, return_previous: true) do
+      {:ok, {previous, rec}} ->
+        InstallationCache.changed(previous, rec)
         observe_search_connect(rec)
 
         # A connect that became a socket connect. One whose index entry is
@@ -4252,7 +4281,7 @@ defmodule SalixIM.ProviderConnects do
           )
         end
 
-        result
+        {:ok, rec}
 
       error ->
         error
@@ -5180,6 +5209,7 @@ defmodule SalixIM.ProviderConnects do
            :ok <- index_socket_connect(rec),
            :ok <- index.(rec),
            {:ok, rec} <- CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), rec) do
+        InstallationCache.changed(rec)
         {:ok, im_connect_public(rec)}
       else
         other ->

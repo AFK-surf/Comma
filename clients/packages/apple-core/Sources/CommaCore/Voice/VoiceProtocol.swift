@@ -5,9 +5,33 @@ public enum VoiceCallResult: String, Sendable, Equatable {
     case ended, credentialsExpired, busy, unavailable, disabled, interrupted
 }
 
+/// The server's `session.started`. The resume fields are optional: an older server sends neither.
+public struct VoiceStarted: Sendable, Equatable {
+    public var callID: String
+    public var audioFormat: String
+    public var maxDurationSeconds: Int
+    /// Lets this client reattach to the same call after its connection drops (`session.resume`). A secret.
+    public var resumeToken: String?
+    /// The server reattached an existing call instead of starting one.
+    public var resumed: Bool
+
+    public init(callID: String, audioFormat: String, maxDurationSeconds: Int, resumeToken: String? = nil, resumed: Bool = false) {
+        self.callID = callID; self.audioFormat = audioFormat; self.maxDurationSeconds = maxDurationSeconds
+        self.resumeToken = resumeToken; self.resumed = resumed
+    }
+}
+
+/// Playback counters for `client.metrics`; no audio, text or identifiers.
+public struct VoicePlaybackMetrics: Sendable, Equatable {
+    public var underruns: Int
+    /// The jitter buffer's current target.
+    public var bufferMilliseconds: Int
+    public init(underruns: Int, bufferMilliseconds: Int) { self.underruns = underruns; self.bufferMilliseconds = bufferMilliseconds }
+}
+
 /// One `comma.voice.v1` text message from Salix (docs/messaging-voice.md#websocket-voice-api).
 public enum VoiceMessage: Sendable, Equatable, CustomStringConvertible {
-    case started(callID: String, audioFormat: String, maxDurationSeconds: Int)
+    case started(VoiceStarted)
     case clear
     case mark(String)
     case transcript(role: String, text: String, final: Bool)
@@ -54,6 +78,26 @@ public enum VoiceProtocol {
 
     public static let end = "{\"type\":\"session.end\"}"
 
+    /// The first frame of a reconnect, instead of `session.start`, within the server's grace window.
+    public static func resume(token: String, version: String) throws -> String {
+        let client = "comma-ios/\(version)"
+        guard !token.isEmpty, token.utf8.count <= 1024, !version.isEmpty, client.utf8.count <= 128 else {
+            throw CommaError.invalidInput("Invalid resume.")
+        }
+        return try encode(["type": "session.resume", "resume_token": token, "audio_format": audioFormat, "client": client])
+    }
+
+    /// Counts only; `jitter` and `rtt` are left out when not measured.
+    public static func metrics(underruns: Int, bufferMilliseconds: Int, jitterMilliseconds: Int?, rttMilliseconds: Int? = nil) -> String {
+        var message: [String: Any] = ["type": "client.metrics", "underruns": max(0, underruns), "buffer_ms": max(0, bufferMilliseconds)]
+        if let jitterMilliseconds { message["jitter_ms"] = max(0, jitterMilliseconds) }
+        if let rttMilliseconds { message["rtt_ms"] = max(0, rttMilliseconds) }
+        return (try? encode(message)) ?? "{\"type\":\"client.metrics\"}"
+    }
+
+    /// A close code after which no resume is attempted: refused credentials, busy, unavailable, or an expired resume.
+    public static func fatalClose(_ code: Int?) -> Bool { [1000, 4401, 4404, 4409, 4503].contains(code ?? 0) }
+
     public static func validAudio(_ size: Int) -> Bool { (0...maxFrameBytes).contains(size) && size % 2 == 0 }
 
     /// Unknown types and fields, and malformed messages, are not application events.
@@ -66,7 +110,9 @@ public enum VoiceProtocol {
         case "session.started":
             guard let id = json["call_id"] as? String, let format = json["audio_format"] as? String,
                   let limit = integer(json["max_duration_s"]) else { return nil }
-            return .started(callID: id, audioFormat: format, maxDurationSeconds: limit)
+            return .started(VoiceStarted(callID: id, audioFormat: format, maxDurationSeconds: limit,
+                                         resumeToken: (json["resume_token"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                                         resumed: json["resumed"] as? Bool ?? false))
         case "output.clear": return .clear
         case "output.mark":
             guard let name = json["name"] as? String else { return nil }
@@ -119,6 +165,16 @@ public enum VoiceProtocol {
         default: .ended
         }
     }
+
+    /// A reason the server gives when it ends the call itself; such a close is never resumed. A close for a stalled
+    /// connection (no pong, or playback too far behind) leaves the call waiting for a resume, so it is not one.
+    public static func isEndReason(_ reason: String) -> Bool { endReasons.contains(reason) && !stalledReasons.contains(reason) }
+
+    /// An `error` code that may precede a close for a stalled connection. The close's reason tells whether the call
+    /// waits for a resume: 4408 is also the code of the timeouts that end the call.
+    public static func mayPrecedeResumableClose(_ code: Int) -> Bool { code == 4408 || code == 4410 }
+
+    private static let stalledReasons: Set<String> = ["pong_timeout", "slow_reader"]
 
     /// A fixed vocabulary, safe for local diagnostics; any other text is reported as unrecognized.
     public static func diagnosticReason(_ reason: String) -> String { endReasons.contains(reason) ? reason : "unrecognized" }

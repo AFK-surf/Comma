@@ -30,7 +30,8 @@ defmodule SalixIM.Provider.IMessage do
          true <- current_transport?(connect),
          true <- params["chat_id"] == connect["managed_chat_id"] do
       with {:ok, parent_id} <- reply_target(connect, api, params) do
-        send_message(agent_id, connect, api, params, parent_id)
+        result = send_message(agent_id, connect, api, params, parent_id)
+        if api == "imessage.react", do: result, else: put_reply_target_result(result, parent_id)
       end
     else
       false -> {:error, "This iMessage connection can only address its bound private chat"}
@@ -42,28 +43,41 @@ defmodule SalixIM.Provider.IMessage do
   @tapbacks ["❤️", "👍", "👎", "😂", "‼️", "❓"]
 
   # A reply or reaction target must be a Photon Message in the bound Space.
-  # `imessage.react` defaults to the current source message; sends reply only
-  # when the Agent names a target, as Telegram does.
+  # `imessage.react` defaults to the current source message. Photon sends
+  # default to the current source message when that inbound message itself
+  # replied to a parent message, keeping replies inside the iMessage thread
+  # unless the caller names a target or retries a prior send with `resend_token`.
   defp reply_target(connect, api, params) do
     explicit =
       if api == "imessage.react", do: params["message_id"], else: params["reply_to_message_id"]
 
-    target =
-      cond do
-        is_binary(explicit) and explicit != "" -> explicit
-        api == "imessage.react" -> origin_message_id(connect)
-        true -> nil
-      end
+    cond do
+      is_binary(explicit) and explicit != "" ->
+        validate_reply_target(connect, api, explicit)
 
+      api == "imessage.react" ->
+        case origin_message_id(connect) do
+          nil ->
+            if transport(connect) != "photon",
+              do: {:error, "This iMessage connection cannot send reactions"},
+              else: {:error, "message_id is required: name the message to react to"}
+
+          target ->
+            validate_reply_target(connect, api, target)
+        end
+
+      transport(connect) == "photon" and not has_resend_token?(params) ->
+        {:ok, threaded_origin_message_id(connect)}
+
+      true ->
+        {:ok, nil}
+    end
+  end
+
+  defp validate_reply_target(connect, api, target) do
     cond do
       api == "imessage.react" and transport(connect) != "photon" ->
         {:error, "This iMessage connection cannot send reactions"}
-
-      is_nil(target) and api == "imessage.react" ->
-        {:error, "message_id is required: name the message to react to"}
-
-      is_nil(target) ->
-        {:ok, nil}
 
       transport(connect) != "photon" ->
         {:error, "This iMessage connection cannot reply to or react to a specific message"}
@@ -87,8 +101,47 @@ defmodule SalixIM.Provider.IMessage do
     end
   end
 
+  defp has_resend_token?(%{"resend_token" => token}) when is_binary(token) and token != "",
+    do: true
+
+  defp has_resend_token?(_params), do: false
+
+  defp threaded_origin_message_id(connect) do
+    case SalixIM.Provider.reply_origin() do
+      %{
+        "provider" => "imessage",
+        "provider_context" =>
+          %{
+            "connect_id" => connect_id,
+            "message_id" => message_id,
+            "reply_to_message_id" => parent_id
+          } = context
+      }
+      when is_binary(message_id) and message_id != "" and
+             is_binary(parent_id) and parent_id != "" ->
+        chat_id = context["chat_id"]
+
+        if connect_id == connect["connect_id"] and
+             (is_nil(chat_id) or chat_id == connect["managed_chat_id"]) do
+          message_id
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp put_reply_target_result({:ok, %{} = sent}, parent_id)
+       when is_binary(parent_id) and parent_id != "" do
+    if Map.has_key?(sent, "reply_fallback"),
+      do: {:ok, sent},
+      else: {:ok, Map.put_new(sent, "reply_to_message_id", parent_id)}
+  end
+
+  defp put_reply_target_result(result, _parent_id), do: result
+
   defp origin_message_id(connect) do
-    case SalixIM.Provider.current_tool_context()["trusted_origin"] do
+    case SalixIM.Provider.reply_origin() do
       %{"provider" => "imessage", "provider_context" => %{} = context} ->
         if context["connect_id"] == connect["connect_id"], do: context["message_id"]
 

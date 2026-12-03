@@ -37,12 +37,6 @@ defmodule SalixAgent.SubscriptionWorker do
     payload = Jason.encode!(%{type: "call", id: id, op: op, body: body, credential: credential})
 
     stats = SystemsRuntime.Atomics.new(3, signed: false)
-    started = SystemsClock.monotonic_time(:millisecond)
-
-    observed_consume = fn bytes, current ->
-      Log.frame(stats, bytes, started)
-      consume.(bytes, current)
-    end
 
     fields = [
       worker_request_id: id,
@@ -53,7 +47,12 @@ defmodule SalixAgent.SubscriptionWorker do
     Log.span(
       "subscription_worker_call",
       fields,
-      fn ->
+      fn started ->
+        observed_consume = fn bytes, current ->
+          Log.frame(stats, bytes, started)
+          consume.(bytes, current)
+        end
+
         if byte_size(payload) > @frame_limit do
           {:error, 413, "request_too_large", acc, nil}
         else

@@ -25,14 +25,14 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
     Models,
     ProjectIMConnects,
     Projects,
-    Schedules
+    Schedules,
+    SwarmGovernance
   }
 
   alias BridgeForTeamsWeb.Dashboard.CoreComponents
   alias BridgeForTeamsWeb.DashboardProjects
 
   @access_roles ~w(admin user)
-  @admin_org_roles ~w(owner admin)
   @access_limit 100
   @platform_task_model %{"kind" => "platform", "tier" => "worker"}
 
@@ -60,10 +60,11 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
      }}
   end
 
-  # Members who are not organization owners or admins see only their own
-  # Swarm's department: no rules, departments or other Swarms of the org.
+  # Anyone who does not manage departments (`org_derived_admin?/2`: org
+  # owners, and admins while strict Swarm governance is off) sees only their
+  # own Swarm's department: no rules, departments or other Swarms of the org.
   defp cross_search(org, project, org_role) do
-    if org_role in @admin_org_roles,
+    if SwarmGovernance.org_derived_admin?(org, org_role),
       do: admin_cross_search(org, project),
       else: member_cross_search(project)
   end
@@ -359,10 +360,14 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
     end
   end
 
-  @doc "Assign or clear the Swarm's department (organization owners and admins only)."
+  @doc """
+  Assign or clear the Swarm's department (organization owners, and admins
+  while strict Swarm governance is off).
+  """
   def set_department(org, user, project, role, org_role, params) do
     with :ok <-
            authorize_org_admin(
+             org,
              org_role,
              fn -> record_project_denied(project, user, "project.department_changed") end,
              gettext("Only organization owners and admins can change the department.")
@@ -390,11 +395,13 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
 
   @doc """
   Update explicit cross-Swarm search grants (and optional `department_id` in the
-  same transaction). Restricted to organization owners and admins.
+  same transaction). Restricted to organization owners, and admins while strict
+  Swarm governance is off.
   """
   def set_search_grants(org, user, project, role, org_role, params) do
     with :ok <-
            authorize_org_admin(
+             org,
              org_role,
              fn -> record_project_denied(project, user, "project.search_grants_updated") end,
              gettext(
@@ -611,6 +618,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
                Memberships.put_project_member(project.id, grantee.id, new_role, audit_opts(user)) do
           after_access_write(org, user, project, org_role)
         else
+          {:error, :swarm_lead_exists} -> swarm_lead_exists()
           {:error, _reason} -> write_failed(gettext("Could not update access."))
         end
       end
@@ -639,6 +647,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
          {:ok, target} <- granted_member(project, target_user_id) do
       case Memberships.put_project_member(project.id, target, new_role, audit_opts(user)) do
         {:ok, _membership} -> after_access_write(org, user, project, org_role)
+        {:error, :swarm_lead_exists} -> swarm_lead_exists()
         {:error, _reason} -> write_failed(gettext("Could not update access role."))
       end
     end
@@ -680,15 +689,31 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
   defp archived_not_found,
     do: {:error, 404, "project_not_found", gettext("Agent Swarm not found."), %{}}
 
-  defp authorize_org_admin(org_role, _record_denied, _message) when org_role in @admin_org_roles,
-    do: :ok
+  # Organization owners, and admins while strict Swarm governance is off
+  # (`SwarmGovernance.org_derived_admin?/2`). Under it an admin is told that
+  # only owners may.
+  defp authorize_org_admin(org, org_role, record_denied, message) do
+    if SwarmGovernance.org_derived_admin?(org, org_role) do
+      :ok
+    else
+      record_denied.()
 
-  defp authorize_org_admin(_org_role, record_denied, message) do
-    record_denied.()
-    {:error, 403, "forbidden", message, %{}}
+      message =
+        if org_role == "admin",
+          do: gettext("Only organization owners can change departments or search permissions."),
+          else: message
+
+      {:error, 403, "forbidden", message, %{}}
+    end
   end
 
   defp access_denied, do: gettext("Only Agent Swarm admins can manage access.")
+
+  # Strict Swarm governance (`BridgeForTeams.SwarmGovernance`): one lead.
+  defp swarm_lead_exists,
+    do:
+      {:error, 409, "swarm_lead_exists",
+       gettext("This Agent Swarm already has an admin. Remove that admin first."), %{}}
 
   defp validate_role(role) when role in @access_roles, do: :ok
 

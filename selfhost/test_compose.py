@@ -12,10 +12,15 @@ class ComposeTest(unittest.TestCase):
     def test_station_origin_reaches_the_public_api(self):
         cases = [
             ({}, "http://localhost:8081"),
-            ({"COMMA_API_URL": "https://api.example.com"}, "https://api.example.com"),
+            ({"COMMA_API_URL": "https://api.example.com:9443"},
+             "https://api.example.com:9443"),
+            ({"COMMA_API_URL": "", "COMMA_STATION_ORIGIN": ""},
+             "http://localhost:8081"),
+            ({"COMMA_API_URL": "https://api.example.com:9443",
+              "COMMA_STATION_ORIGIN": ""}, "https://api.example.com:9443"),
             ({"COMMA_API_URL": "https://api.example.com",
-              "COMMA_STATION_ORIGIN": "https://stations.example.com"},
-             "https://stations.example.com"),
+              "COMMA_STATION_ORIGIN": "https://stations.example.com:7443"},
+             "https://stations.example.com:7443"),
         ]
         for settings, expected in cases:
             with self.subTest(settings=settings):

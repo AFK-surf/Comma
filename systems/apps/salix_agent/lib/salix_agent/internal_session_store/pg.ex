@@ -697,6 +697,29 @@ defmodule SalixAgent.InternalSessionStore.PG do
     error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
   end
 
+  @doc """
+  Whether the Session holds a turn an external runtime's turn end may
+  acknowledge: any transcript record or queued input. A Session an external
+  runtime alone fed holds none. Reads its row and one input key.
+  """
+  @spec holds_turn?(String.t(), String.t()) :: {:ok, boolean()} | {:error, term()}
+  def holds_turn?(agent_id, session_id) do
+    case rows(
+           """
+           SELECT COALESCE(s.last_seq, 0) > 0
+                  OR EXISTS(SELECT 1 FROM salix_session_inputs i
+                            WHERE i.agent_id = s.agent_id AND i.session_id = s.session_id) AS holds
+           FROM salix_sessions s WHERE s.agent_id = $1 AND s.session_id = $2
+           """,
+           [agent_id, session_id]
+         ) do
+      [%{"holds" => holds}] -> {:ok, holds == true}
+      [] -> {:ok, false}
+    end
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
+  end
+
   # The session's visibility from its row alone, without reading its records.
   def hidden(agent_id, session_id) do
     case rows(
@@ -1717,8 +1740,401 @@ defmodule SalixAgent.InternalSessionStore.PG do
     end)
   end
 
+  @doc """
+  The stored provenance of `source_message_ids` among this Session's
+  accepted inputs and the inputs an external runtime is taking
+  (`prepare_external_delivery/4`), read by primary key from their dedupe or
+  pending rows, without reading the Session: `%{id => provenance}` (`role`, and `origin` for a
+  `user` input) for a row that has it, `%{id => nil}` for a row written
+  before it was kept or whose origin was too large to keep. An id that names no
+  input of the Session is absent.
+  """
+  @spec load_dedupe_provenance(String.t(), String.t(), [String.t()]) ::
+          {:ok, %{String.t() => map() | nil}} | {:error, term()}
+  def load_dedupe_provenance(_agent_id, _session_id, []), do: {:ok, %{}}
+
+  def load_dedupe_provenance(agent_id, session_id, source_message_ids)
+      when is_binary(agent_id) and is_binary(session_id) and is_list(source_message_ids) do
+    keys = source_message_ids |> Enum.uniq() |> Enum.take(@page_size)
+
+    # An input still pending its runtime's ack (`prepare_external_delivery/4`)
+    # answers from its pending row; an accepted one from its dedupe row.
+    by_key =
+      Map.new(keys, &{PGCodec.identity(&1), {&1, :accepted}})
+      |> Map.merge(Map.new(keys, &{pending_key(&1), {&1, :pending}}))
+
+    found =
+      rows(
+        "SELECT dedupe_key, provenance FROM salix_session_input_dedupe WHERE agent_id = $1 AND session_id = $2 AND dedupe_key = ANY($3::bytea[])",
+        [agent_id, session_id, Map.keys(by_key)]
+      )
+      |> Enum.map(&{Map.fetch!(by_key, &1["dedupe_key"]), &1["provenance"]})
+      |> Enum.sort_by(fn {{_id, state}, _} -> if state == :accepted, do: 1, else: 0 end)
+      |> Map.new(fn {{id, _state}, provenance} -> {id, provenance} end)
+
+    {:ok, found}
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
+  end
+
+  @doc """
+  Readies an input an external runtime (CMFT) is about to take, before its
+  frame leaves: the Session's row exists (birth only: no state, records,
+  archive or segment), and a pending row keeps the input's provenance under
+  its own key (`pending_key/1`), so a tool call the frame's token makes finds
+  the input's origin at once (`load_dedupe_provenance/3`).
+
+  The pending key never equals an input's dedupe key, so no reader of the
+  dedupe key (this release's or an older one's) takes a pending input for a
+  duplicate: a refused frame's retry, on CMFT or in the cloud, stages it.
+  `epoch` is the agent owner epoch the caller holds; a stale one is refused
+  (`{:fenced, current}`) and writes nothing.
+
+  `{:ok, :prepared}`, `{:ok, :duplicate}` when the input was accepted, or
+  `{:error, :session_read_only}` for a retired or deleted Session.
+  """
+  @spec prepare_external_delivery(String.t(), String.t(), map(), non_neg_integer()) ::
+          {:ok, :prepared | :duplicate} | {:error, term()}
+  def prepare_external_delivery(agent_id, session_id, entry, epoch)
+      when is_binary(agent_id) and is_binary(session_id) and is_map(entry) and
+             is_integer(epoch) do
+    external_transaction(fn ->
+      _revision = external_session!(agent_id, session_id, epoch)
+
+      case external_source_id(entry) do
+        nil ->
+          :prepared
+
+        source_id ->
+          if accepted?(agent_id, session_id, source_id) do
+            :duplicate
+          else
+            Repo.query!(
+              """
+              INSERT INTO salix_session_input_dedupe
+                (agent_id, session_id, dedupe_key, queue_id, accepted_revision, provenance)
+              VALUES ($1, $2, $3, NULL, NULL, $4)
+              ON CONFLICT (agent_id, session_id, dedupe_key) DO UPDATE
+                SET provenance = EXCLUDED.provenance
+              """,
+              [agent_id, session_id, pending_key(source_id), external_provenance(entry)]
+            )
+
+            :prepared
+          end
+      end
+    end)
+  end
+
+  @doc """
+  Accepts an input an external runtime (CMFT) took, in one transaction and
+  without the Session's actor: the input's dedupe row is written with its
+  provenance (its pending row goes), and the conversation source frontier
+  the input carries (`conversation_source`) moves to it. The first accepted
+  input stores the Session once, empty (`seed_external_shell/3`), so every
+  reader of a stored Session finds them; later ones write no Session state,
+  and none writes a record, archive or segment. A frontier never moves back. `epoch` is the agent
+  owner epoch the caller holds; a stale one is refused (`{:fenced,
+  current}`) and writes nothing.
+
+  `{:ok, :committed}`, `{:ok, :duplicate}` when the input was accepted before
+  (its frontier still moves), or `{:error, :session_read_only}` for a retired
+  or deleted Session.
+  """
+  @spec commit_external_delivery(String.t(), String.t(), map(), non_neg_integer()) ::
+          {:ok, :committed | :duplicate} | {:error, term()}
+  def commit_external_delivery(agent_id, session_id, entry, epoch)
+      when is_binary(agent_id) and is_binary(session_id) and is_map(entry) and
+             is_integer(epoch) do
+    case accept_external(agent_id, session_id, entry, epoch) do
+      {:error, :needs_shell} ->
+        with :ok <- seed_external_shell(agent_id, session_id, epoch) do
+          case accept_external(agent_id, session_id, entry, epoch) do
+            {:error, :needs_shell} -> {:error, {:unavailable, :session_shell}}
+            result -> result
+          end
+        end
+
+      result ->
+        result
+    end
+  end
+
+  defp accept_external(agent_id, session_id, entry, epoch) do
+    external_transaction(fn ->
+      revision = external_session!(agent_id, session_id, epoch, :stored)
+
+      result =
+        case external_source_id(entry) do
+          nil ->
+            :committed
+
+          source_id ->
+            %{num_rows: rows} =
+              Repo.query!(
+                """
+                INSERT INTO salix_session_input_dedupe
+                  (agent_id, session_id, dedupe_key, queue_id, accepted_revision, provenance)
+                VALUES ($1, $2, $3, NULL, $4, $5)
+                ON CONFLICT (agent_id, session_id, dedupe_key) DO NOTHING
+                """,
+                [
+                  agent_id,
+                  session_id,
+                  PGCodec.identity(source_id),
+                  revision,
+                  external_provenance(entry)
+                ]
+              )
+
+            Repo.query!(
+              "DELETE FROM salix_session_input_dedupe WHERE agent_id = $1 AND session_id = $2 AND dedupe_key = $3",
+              [agent_id, session_id, pending_key(source_id)]
+            )
+
+            if rows == 1, do: :committed, else: :duplicate
+        end
+
+      advance_external_source(agent_id, session_id, entry)
+      result
+    end)
+  end
+
+  @doc """
+  The Session's conversation source frontiers, by participant id, read from
+  `salix_session_sources` alone (no Session row or record): what the
+  Session took from each Conversation, whether its own owner or an external
+  runtime took it.
+  """
+  @spec load_session_sources(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def load_session_sources(agent_id, session_id)
+      when is_binary(agent_id) and is_binary(session_id) do
+    {:ok,
+     rows(
+       "SELECT participant_id, conversation_id, generation, start_seq, seq, last_rejection FROM salix_session_sources WHERE agent_id = $1 AND session_id = $2",
+       [agent_id, session_id]
+     )
+     |> Map.new(&PGCodec.source_row/1)}
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
+  end
+
+  defp external_transaction(fun) do
+    case Repo.transaction(fun) do
+      {:ok, result} -> {:ok, result}
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
+  end
+
+  # The agent held FOR SHARE at the caller's owner epoch (`lock_agent/2`, as
+  # every Session write), then the Session's row, born when missing (as
+  # `ensure_birth/2` births it for the Session's owner) and held FOR SHARE
+  # against a concurrent retirement: its revision, or a rollback for a
+  # stale owner or a Session that takes no input.
+  #
+  # An accepted input needs the Session stored (`:stored`): the first one
+  # rolls back with `:needs_shell`, and its caller seeds the shell first.
+  defp external_session!(agent_id, session_id, epoch, need \\ :row) do
+    lock_agent(agent_id, epoch)
+    ensure_birth(agent_id, session_id)
+
+    case rows(
+           "SELECT birth_kind, deleted_at, revision, control_payload IS NOT NULL AS stored FROM salix_sessions WHERE agent_id = $1 AND session_id = $2 FOR SHARE",
+           [agent_id, session_id]
+         ) do
+      [%{"birth_kind" => "internal", "deleted_at" => nil, "stored" => false}]
+      when need == :stored ->
+        Repo.rollback(:needs_shell)
+
+      [%{"birth_kind" => "internal", "deleted_at" => nil, "revision" => revision}] ->
+        revision
+
+      _ ->
+        Repo.rollback(:session_read_only)
+    end
+  end
+
+  # A Session an external runtime feeds is stored once, empty, when it accepts
+  # its first input: the state a fresh Session has (no message, record, input
+  # or archive) and the frontiers already kept, written as any Session's
+  # creation is. Every reader of a stored Session, this release's or an older
+  # one's, then reads its frontiers and accepted inputs. Its revision never
+  # moves while only the external runtime feeds it. A concurrent first input
+  # that stored it first leaves nothing to do.
+  defp seed_external_shell(agent_id, session_id, epoch) do
+    with {:ok, sources} <- load_session_sources(agent_id, session_id) do
+      attrs = if sources == %{}, do: %{}, else: %{"conversation_sources" => sources}
+
+      case settle_shell(create(agent_id, session_id, epoch, attrs), 5) do
+        {:ok, %Revision{} = version} ->
+          InternalSession.release(version.cursor)
+          :ok
+
+        {:error, {:stale_revision, _}} ->
+          :ok
+
+        {:error, _} = error ->
+          error
+      end
+    end
+  end
+
+  defp settle_shell({:error, :commit_indeterminate, pending}, left) when left > 0,
+    do: settle_shell(settle(pending), left - 1)
+
+  defp settle_shell({:error, :commit_indeterminate, _pending}, _left),
+    do: {:error, {:unavailable, :commit_indeterminate}}
+
+  defp settle_shell(result, _left), do: result
+
+  # The key a pending input's row is kept under: an Erlang tuple's encoding,
+  # which no input's dedupe key (an encoded string, `PGCodec.identity/1`)
+  # ever equals.
+  defp pending_key(source_id), do: PGCodec.identity({:cmft_pending, source_id})
+
+  defp accepted?(agent_id, session_id, source_id) do
+    rows(
+      "SELECT 1 FROM salix_session_input_dedupe WHERE agent_id = $1 AND session_id = $2 AND dedupe_key = $3",
+      [agent_id, session_id, PGCodec.identity(source_id)]
+    ) != []
+  end
+
+  defp external_source_id(entry) do
+    case Map.get(entry, :source_message_id) || Map.get(entry, "source_message_id") do
+      id when is_binary(id) and id != "" -> id
+      _ -> nil
+    end
+  end
+
+  defp external_provenance(entry) do
+    with %{} = payload <- Map.get(entry, :payload) || Map.get(entry, "payload"),
+         {:ok, provenance} <- provenance_of(payload) do
+      provenance
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  # The frontier moves forward only, or to another Conversation binding. A
+  # rejection the source records stays until the next one replaces it.
+  defp advance_external_source(agent_id, session_id, entry) do
+    case Map.get(entry, :conversation_source) || Map.get(entry, "conversation_source") do
+      %{} = source ->
+        participant = source["participant_id"] || source[:participant_id]
+        rejection? = Map.has_key?(source, "last_rejection")
+
+        if is_binary(participant) do
+          Repo.query!(
+            """
+            INSERT INTO salix_session_sources
+              (agent_id, session_id, participant_id, conversation_id, generation, start_seq, seq, last_rejection)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (agent_id, session_id, participant_id) DO UPDATE
+              SET conversation_id = EXCLUDED.conversation_id,
+                  generation = EXCLUDED.generation,
+                  start_seq = EXCLUDED.start_seq,
+                  seq = EXCLUDED.seq,
+                  last_rejection = CASE WHEN $9 THEN EXCLUDED.last_rejection
+                                        ELSE salix_session_sources.last_rejection END
+              WHERE salix_session_sources.conversation_id <> EXCLUDED.conversation_id
+                 OR salix_session_sources.seq < EXCLUDED.seq
+            """,
+            [
+              agent_id,
+              session_id,
+              participant,
+              source["conversation_id"] || source[:conversation_id],
+              source["generation"] || source[:generation] || session_id,
+              source["start_seq"] || source[:start_seq] || 0,
+              source["seq"] || source[:seq],
+              PGCodec.identity(source["last_rejection"]),
+              rejection?
+            ]
+          )
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  # What a dedupe row keeps of the input it accepted: its role and, for a
+  # `user` input (a person's or an agent's message, the only role the
+  # Session gives an origin), its trusted origin, whole, as JSON, at most
+  # 256 KiB (a Slack message's 40,000 characters fit whole). A longer one
+  # keeps its `source_text` cut to its first 4 KiB, so
+  # its identity and reply place survive. Any other queued item, and an
+  # origin that does not encode or still does not fit, keeps none (NULL): a
+  # reader falls back to the Session.
+  @max_provenance_bytes 256 * 1024
+
+  defp input_provenance(items) do
+    items
+    |> List.wrap()
+    |> Enum.reduce(%{}, fn item, acc ->
+      with queue_id when is_integer(queue_id) <- field(item, "queue_id"),
+           "user_message" <- to_string(field(item, "kind")),
+           %{} = payload <- field(item, "payload"),
+           {:ok, provenance} <- provenance_of(payload) do
+        Map.put(acc, queue_id, provenance)
+      else
+        _ -> acc
+      end
+    end)
+  rescue
+    _ -> %{}
+  end
+
+  defp provenance_of(payload) do
+    role = to_string(field(payload, "role") || "user")
+
+    provenance =
+      case field(payload, "trusted_origin") do
+        %{} = origin when role == "user" and map_size(origin) > 0 ->
+          %{"role" => role, "origin" => origin}
+
+        _ ->
+          %{"role" => role}
+      end
+
+    # A long message keeps its origin, with its text cut.
+    [provenance, compact(provenance)]
+    |> Enum.find_value(:none, fn candidate ->
+      with {:ok, encoded} <- Jason.encode(candidate),
+           true <- byte_size(encoded) <= @max_provenance_bytes do
+        {:ok, Jason.decode!(encoded)}
+      else
+        _ -> nil
+      end
+    end)
+  end
+
+  defp compact(%{"origin" => origin} = provenance),
+    do: %{provenance | "origin" => SalixAgent.ExternalToolCall.compact_origin(origin, 4_096)}
+
+  defp compact(provenance), do: provenance
+
+  defp field(map, key) when is_map(map),
+    do: Map.get(map, key) || Map.get(map, String.to_existing_atom(key))
+
+  defp field(_map, _key), do: nil
+
   defp with_hits(version, hits) do
     version.cursor |> InternalSession.add_input_hits(hits) |> revision()
+  end
+
+  # The ledger supersedes a retired reply obligation map: once it is stored,
+  # the old key goes, so a later reload never converts again.
+  defp control_payload(control, put) do
+    merged = Map.merge(control, put)
+
+    if Map.has_key?(merged, "activation_sources"),
+      do: Map.delete(merged, PGCodec.retired_ledger()),
+      else: merged
   end
 
   defp write_delta(pending, previous, revision, opts \\ []) do
@@ -1760,15 +2176,18 @@ defmodule SalixAgent.InternalSessionStore.PG do
       Keyword.put(opts, :conflict, {:update, ~w(agent_id session_id queue_id), ~w(payload)})
     )
 
+    provenance =
+      if delta["dedupe_add"] == [], do: %{}, else: input_provenance(delta["inputs_put"])
+
     dedupe =
       for {key, queue_id} <-
             Enum.sort_by(delta["dedupe_add"], fn {key, _} -> PGCodec.identity(key) end) do
-        scope ++ [PGCodec.identity(key), queue_id, revision]
+        scope ++ [PGCodec.identity(key), queue_id, revision, Map.get(provenance, queue_id)]
       end
 
     SalixStore.PGAuthorityImport.insert_many!(
       "salix_session_input_dedupe",
-      ~w(agent_id session_id dedupe_key queue_id accepted_revision),
+      ~w(agent_id session_id dedupe_key queue_id accepted_revision provenance),
       dedupe,
       Keyword.put(opts, :conflict, {:nothing, ~w(agent_id session_id dedupe_key)})
     )
@@ -1848,7 +2267,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
           Map.put(
             patch,
             "control_payload",
-            PGCodec.encode(Map.merge(control, delta["control_put"]))
+            PGCodec.encode(control_payload(control, delta["control_put"]))
           )
 
     patch =

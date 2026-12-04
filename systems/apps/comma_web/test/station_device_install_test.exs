@@ -324,14 +324,19 @@ defmodule CommaWeb.StationDeviceInstallTest do
     answer
   end
 
+  # What `SalixAgent.Tools.DeviceConnection` hands the port: the origin and the
+  # call's binding.
   defp tool_requester(f, user) do
+    origin = %{
+      "provider" => "internal",
+      "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
+    }
+
     %{
       tenant_id: f.tenant,
       group_id: f.group,
-      trusted_origin: %{
-        "provider" => "internal",
-        "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
-      }
+      trusted_origin: origin,
+      acting: {:person, origin, nil}
     }
   end
 end

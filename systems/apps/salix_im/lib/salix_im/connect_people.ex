@@ -103,6 +103,39 @@ defmodule SalixIM.ConnectPeople do
 
   def describe(_connect, _ids), do: %{}
 
+  @doc """
+  The user ID of the connect's person with this email, with one provider
+  read: Slack's `users.lookupByEmail`, or the Feishu or Lark directory's
+  email lookup. `:error` when nobody has it or the read failed.
+  """
+  @spec user_id_for_email(map(), String.t()) :: {:ok, String.t()} | :error
+  def user_id_for_email(%{"provider" => "slack"} = connect, email) when is_binary(email) do
+    case slack_by_email(connect, email) do
+      %{"id" => id} when is_binary(id) -> {:ok, id}
+      _nobody -> :error
+    end
+  end
+
+  def user_id_for_email(%{"provider" => provider} = connect, email)
+      when provider in ["feishu", "lark"] and is_binary(email) do
+    api = if provider == "lark", do: Lark.API, else: Feishu.API
+
+    case api.post(connect, "/contact/v3/users/batch_get_id?user_id_type=open_id", %{
+           "emails" => [email]
+         }) do
+      {:ok, %{"user_list" => users}} when is_list(users) ->
+        Enum.find_value(users, :error, fn
+          %{"user_id" => "ou_" <> _ = open_id} -> {:ok, open_id}
+          _other -> nil
+        end)
+
+      _failed ->
+        :error
+    end
+  end
+
+  def user_id_for_email(_connect, _email), do: :error
+
   @doc false
   # `:connect_not_found` only when the connect is gone, disabled or of
   # another tenant; a read that failed is its own error, so a caller can tell

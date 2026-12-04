@@ -668,6 +668,11 @@ defmodule BridgeForTeamsWeb.DashboardSwarmPlugins do
       {:error, 422, "connection_rejected",
        gettext("The platform rejected the authorization request."), %{}}
 
+  defp setup_error(:swarm_lead_required),
+    do:
+      {:error, 403, "swarm_lead_required",
+       gettext("Only the lead of this Agent Swarm can connect a Feishu or Lark account."), %{}}
+
   defp setup_error(:forbidden),
     do: {:error, 403, "forbidden", gettext("Only Agent Swarm admins can connect plugins."), %{}}
 

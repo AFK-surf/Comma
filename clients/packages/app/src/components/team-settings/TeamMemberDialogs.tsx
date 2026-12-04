@@ -1,7 +1,6 @@
 // Settings › Team Workspace › Members: the dialogs of the member writes. Each one makes one `teamAdmin.*` call; the
 // core reads the org and the shown member page again after it, so the page shows what the server now holds.
 import { useCall, type TeamAdminMember, type TeamOrgRole } from "@comma/core-client";
-import { Avatar } from "@comma/ui/components/avatar";
 import { Button } from "@comma/ui/components/Button";
 import { Collapse, CollapseContent } from "@comma/ui/components/collapse";
 import { Dialog } from "@comma/ui/components/dialog";
@@ -10,6 +9,7 @@ import { InputField } from "@comma/ui/components/input";
 import { SettingsControlView } from "@comma/ui/components/settings-panel";
 import { toast } from "@comma/ui/components/toast";
 import { useState, type ReactNode } from "react";
+import { MemberAvatar } from "./MemberAvatar";
 import {
   dollarsToCredits,
   formatUsd,
@@ -61,7 +61,7 @@ function MemberCard({ member }: { member: TeamAdminMember }) {
   return (
     <div className="flex min-w-0 items-center gap-md">
       <span aria-hidden="true" className="inline-flex shrink-0">
-        <Avatar name={name} size="sm" />
+        <MemberAvatar member={member} name={name} />
       </span>
       <div className="flex min-w-0 flex-col">
         <span className="truncate text-sm font-medium text-primary" title={name}>

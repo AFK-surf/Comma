@@ -358,9 +358,23 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
 
   def current_subject?(_, _, _, _), do: false
 
-  defp valid_account?(account, workspace, toolkit, id) do
+  @reconnect_statuses ~w(EXPIRED INACTIVE FAILED REVOKED)
+
+  defp owned_account?(account, workspace, toolkit, id) do
     account["id"] == id and account["user_id"] == workspace["default_group_id"] and
-      get_in(account, ["toolkit", "slug"]) == toolkit and account["status"] == "ACTIVE"
+      get_in(account, ["toolkit", "slug"]) == toolkit
+  end
+
+  defp account_status(account, workspace, toolkit, id) do
+    if owned_account?(account, workspace, toolkit, id) do
+      case account["status"] do
+        "ACTIVE" -> :ok
+        status when status in @reconnect_statuses -> {:error, :reauthorization_required}
+        _ -> {:error, :member_identity_or_source_unavailable}
+      end
+    else
+      {:error, :member_identity_or_source_unavailable}
+    end
   end
 
   # Composio keeps the member's credential and carries one account-pinned
@@ -388,7 +402,7 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
       {:ok, session} ->
         try do
           with {:ok, account} <- account,
-               true <- valid_account?(account, workspace, toolkit, id) do
+               :ok <- account_status(account, workspace, toolkit, id) do
             result =
               read.(fn method, endpoint, opts ->
                 RecommendationMemberRead.request(deadline, fn ->
@@ -417,7 +431,16 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
         end
 
       {:error, _} = error ->
-        with {:ok, _account} <- account, do: error
+        case account do
+          {:ok, acc} ->
+            case account_status(acc, workspace, toolkit, id) do
+              :ok -> error
+              {:error, _} = status_error -> status_error
+            end
+
+          other ->
+            other
+        end
 
       _ ->
         {:error, :member_identity_or_source_unavailable}

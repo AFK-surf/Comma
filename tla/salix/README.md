@@ -214,7 +214,11 @@ position. `SourceFrontierImpliesDurable` requires its frontier to imply a
 durable queue append. Both normal and ambiguous successful CAS transitions
 commit these facts together. The implementation mapping is
 `Session.Command.commitInput` and `conversation_source_advance`, called through
-`ConversationConsumer` and `SessionDelivery.stage`. Non-target scanning,
+`ConversationConsumer` and `SessionDelivery.stage`. An input a CMFT machine
+takes commits its accepted dedupe row and the frontier in one transaction
+(`InternalSessionStore.PG.commit_external_delivery/4`), without the Session
+CAS: there the accepted row is the durable input the frontier implies, and a
+Session born later starts from that frontier. Non-target scanning,
 multiple source positions, and notification liveness are implementation-test
 concerns.
 

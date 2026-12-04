@@ -29,7 +29,7 @@ defmodule SalixAgent.MeetingSummaryScope do
   end
 
   defp origins(ctx) do
-    primary = ctx[:trusted_origin] || ctx["trusted_origin"]
+    primary = SalixStore.ActingPerson.origin(ctx)
     rest = ctx[:trusted_origins] || ctx["trusted_origins"] || []
     rest = if is_map(rest), do: Map.values(rest), else: List.wrap(rest)
     Enum.filter([primary | rest], &is_map/1)

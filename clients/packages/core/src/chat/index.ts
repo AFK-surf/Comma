@@ -228,6 +228,8 @@ export class Chat {
   hosted: HostedConversations | undefined;
   /** Told a Task's facts (status, title, version) each time a chat's read of its conversation changes them. */
   onTaskRead: ((task: TaskSummary) => void) | undefined;
+  /** Published conversation state for live suggestion cache invalidation and deferred retries. */
+  onConversationStateChanged: ((snapshot: ChatRuntimeSnapshot) => void) | undefined;
   /** This device's position for the next message sent to `groupId`, while the workspace shares it (`locationSharing`). */
   clientLocation: ((groupId: string) => ClientLocation | undefined) | undefined;
 
@@ -773,6 +775,7 @@ export class Chat {
       },
       onStateChanged: (snapshot) => {
         this.#tellTasksRead(snapshot);
+        this.onConversationStateChanged?.(snapshot);
         ctx.kernel.store.invalidateAll(
           (topic) => topic.topic === "chat" || topic.topic === "chatView"
         );

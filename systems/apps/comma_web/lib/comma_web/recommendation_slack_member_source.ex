@@ -22,14 +22,14 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   @permalink_channel ~r</archives/([CG][A-Z0-9]+)/p\d+>
   @named_most 20
   # A channel message that asks someone for something or broadcasts to the channel.
-  @asks ~r/[?？]|请|谁|帮忙|please|can you|could you|<!(?:here|channel|everyone|subteam\^)/iu
+  @asks ~r/[?？]|请|谁|帮忙|麻烦|能否|能不能|可不可以|有没有|啥时候|什么时候|怎么(?:办|搞|弄|改|用|样|回事)|(?:看|确认|处理|查|修|合|发|review)一?下|(?:吗|呢|么)(?:[\s!！。.~～]*$)|please|can you|could you|would you|\bptal\b|<!(?:here|channel|everyone|subteam\^)/iu
 
   # Three direct relationships from the last seven days: messages that mention
-  # the member, one-to-one direct messages to the member, and threads the
-  # member joined whose latest message is from someone else. Option `targets`
-  # (`CommaWeb.MemberPortrait.targets/1`) adds the last day of the channels
-  # where the member's work is reported; `targeted/3` keeps bot posts and
-  # requests, at most #{@targets_total}.
+  # the member, direct messages (1:1 and multi-party DMs where someone else spoke
+  # last), and threads the member joined whose latest message is from someone
+  # else. Option `targets` (`CommaWeb.MemberPortrait.targets/1`) adds the last
+  # day of the channels where the member's work is reported; `targeted/5` keeps
+  # bot posts and requests, at most #{@targets_total}.
   def read(request, now, expected_subject \\ nil, opts \\ []) do
     targets = opts[:targets] || %{}
     tenant_id = opts[:tenant_id]
@@ -91,11 +91,11 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
 
       targeted_items =
         in_places
-        |> targeted(user, joined, targets["terms"] || [])
+        |> targeted(request, user, joined, targets["terms"] || [], team)
         |> Enum.take(@targets_total)
 
       # A message in two lists keeps its stronger relation and its full text:
-      # `targeted/3` shortens its own copies.
+      # `targeted/5` shortens its own copies.
       {lists, _seen} =
         [mentions, direct, threads, targeted_items]
         |> Enum.map_reduce(MapSet.new(), fn list, seen ->
@@ -108,7 +108,7 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
         |> Enum.uniq_by(& &1["permalink"])
         |> Enum.map(&Map.update(&1, "text", "", fn text -> bounded_message_text(text, user) end))
 
-      names = mention_names(request, team, matches)
+      {names, bot_ids, avatars} = mention_users(request, team, matches)
       c_names = channel_names(request, team, user, matches)
 
       selected =
@@ -132,11 +132,19 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
 
           channel_name = resolved_channel_name(item, c_names)
           item_users = item_user_names(item, neighbors, names)
+          item_bots = item_bot_user_ids(item, neighbors, bot_ids)
           item_channels = item_channel_names(item, neighbors, c_names)
+
+          group_dm? =
+            get_in(item, ["channel", "is_mpim"]) == true and
+              item["memberRelation"] == "direct_message_to_you"
 
           item
           |> Map.take(~w(text ts permalink memberRelation))
           |> Map.put("context", context)
+          |> then(fn map ->
+            if group_dm?, do: Map.put(map, "groupDm", true), else: map
+          end)
           |> then(fn map ->
             if is_binary(channel_name) and channel_name != "",
               do: Map.put(map, "channelName", channel_name),
@@ -146,10 +154,14 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
             if item_users != %{}, do: Map.put(map, "userNames", item_users), else: map
           end)
           |> then(fn map ->
+            if item_bots != [], do: Map.put(map, "botUserIds", item_bots), else: map
+          end)
+          |> then(fn map ->
             if item_channels != %{}, do: Map.put(map, "channelNames", item_channels), else: map
           end)
           |> CommaWeb.RecommendationSourceQuote.put(
             author: item["username"],
+            author_avatar_url: avatars[item["user"]],
             body: {:slack, named(item["text"], names, c_names)}
           )
         end)
@@ -358,8 +370,26 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
              "latest" => Integer.to_string(seconds + @channel_after_window),
              "limit" => 15
            }),
-         {:ok, %{"ok" => true, "messages" => messages}} when is_list(messages) <-
+         {:ok, %{"ok" => true, "messages" => messages} = body} when is_list(messages) <-
            local_or_slack_get(request, tenant_id, team, url, max_bytes: 200_000) do
+      messages =
+        if body["has_more"] == true do
+          narrow_url =
+            SlackWebAPI.url("conversations.history", %{
+              "channel" => channel,
+              "oldest" => since,
+              "latest" => Integer.to_string(seconds + 600),
+              "limit" => 50
+            })
+
+          case local_or_slack_get(request, tenant_id, team, narrow_url, max_bytes: 200_000) do
+            {:ok, %{"ok" => true, "messages" => [_ | _] = narrow}} -> narrow
+            _ -> messages
+          end
+        else
+          messages
+        end
+
       messages
       |> Enum.reverse()
       |> Enum.filter(fn message ->
@@ -377,9 +407,18 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   end
 
   defp direct_candidates(matches, user) do
-    matches
-    |> Enum.filter(&(get_in(&1, ["channel", "is_im"]) == true and &1["user"] != user))
-    |> Enum.uniq_by(&get_in(&1, ["channel", "id"]))
+    im =
+      matches
+      |> Enum.filter(&(get_in(&1, ["channel", "is_im"]) == true and &1["user"] != user))
+      |> Enum.uniq_by(&get_in(&1, ["channel", "id"]))
+
+    mpim =
+      matches
+      |> Enum.filter(&(get_in(&1, ["channel", "is_mpim"]) == true))
+      |> Enum.uniq_by(&get_in(&1, ["channel", "id"]))
+      |> Enum.reject(&(&1["user"] == user))
+
+    im ++ mpim
   end
 
   defp thread_candidates(matches, user) do
@@ -492,20 +531,25 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   # #{@target_bytes} characters. Priority items (bots, asks, watched terms)
   # always rank ahead of link-only posts, which are capped at #{@per_target_links}
   # per channel so casual link shares cannot crowd out real alerts.
-  defp targeted(results, user, joined, terms) do
-    Enum.flat_map(results, fn matches ->
-      candidates =
+  defp targeted(results, request, user, joined, terms, team) do
+    channel_candidates =
+      Enum.map(results, fn matches ->
         matches
         |> Enum.reject(&(&1["user"] == user))
         |> Enum.uniq_by(&{get_in(&1, ["channel", "id"]), slack_thread(&1) || &1["ts"]})
         |> Enum.reject(&MapSet.member?(joined, {get_in(&1, ["channel", "id"]), slack_thread(&1)}))
+      end)
 
+    bot_ids = resolve_targeted_mention_bots(request, team, user, channel_candidates, terms)
+
+    Enum.flat_map(channel_candidates, fn candidates ->
       priority =
         Enum.filter(candidates, fn match ->
           text = match["text"] || ""
 
           bot?(match) or mentions_term?(text, terms) or
-            (Regex.match?(@asks, text) and not addressed_to_others_only?(text, user))
+            (Regex.match?(@asks, text) and
+               not addressed_to_others_only?(text, user, team, bot_ids))
         end)
 
       priority_keys = MapSet.new(priority, &{get_in(&1, ["channel", "id"]), &1["ts"]})
@@ -513,7 +557,7 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       link_only =
         candidates
         |> Enum.reject(&MapSet.member?(priority_keys, {get_in(&1, ["channel", "id"]), &1["ts"]}))
-        |> Enum.reject(&addressed_to_others_only?(&1["text"] || "", user))
+        |> Enum.reject(&addressed_to_others_only?(&1["text"] || "", user, team, bot_ids))
         |> Enum.filter(&has_external_url?(&1["text"] || ""))
         |> Enum.take(@per_target_links)
 
@@ -527,9 +571,71 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
     end)
   end
 
-  defp addressed_to_others_only?(text, user) when is_binary(text) do
-    ids = text |> Comma.ProviderDisplay.slack_user_mentions() |> Enum.map(&elem(&1, 0))
+  defp resolve_targeted_mention_bots(request, team, user, channel_candidates, terms) do
+    ids =
+      channel_candidates
+      |> List.flatten()
+      |> Enum.flat_map(fn match ->
+        text = match["text"] || ""
+
+        if not bot?(match) and not mentions_term?(text, terms) and
+             (Regex.match?(@asks, text) or has_external_url?(text)) and
+             not Comma.ProviderDisplay.slack_broadcast?(text) do
+          mentioned =
+            text
+            |> Comma.ProviderDisplay.slack_user_mentions()
+            |> Enum.map(&elem(&1, 0))
+
+          if mentioned != [] and user not in mentioned, do: mentioned, else: []
+        else
+          []
+        end
+      end)
+      |> Enum.uniq()
+
+    {cached_bots, misses} =
+      Enum.reduce(ids, {MapSet.new(), []}, fn id, {bots, missing} ->
+        case SlackLocalMirror.cached_user_profile(team, id) do
+          {:ok, %{"is_bot" => true}} -> {MapSet.put(bots, id), missing}
+          {:ok, _profile} -> {bots, missing}
+          :not_found -> {bots, missing}
+          :miss -> {bots, [id | missing]}
+        end
+      end)
+
+    fetched_bots =
+      misses
+      |> Enum.reverse()
+      |> Enum.take(@named_most)
+      |> RecommendationMemberRead.map(
+        fn id ->
+          {id, SlackLocalMirror.user_profile(team, id, fn -> fetch_user_profile(request, id) end)}
+        end,
+        3
+      )
+      |> Enum.reduce(MapSet.new(), fn
+        {id, %{"is_bot" => true}}, acc -> MapSet.put(acc, id)
+        _other, acc -> acc
+      end)
+
+    MapSet.union(cached_bots, fetched_bots)
+  end
+
+  defp addressed_to_others_only?(text, user, team, bot_ids) when is_binary(text) do
+    ids =
+      text
+      |> Comma.ProviderDisplay.slack_user_mentions()
+      |> Enum.map(&elem(&1, 0))
+      |> Enum.reject(&(MapSet.member?(bot_ids, &1) or cached_bot_user?(team, &1)))
+
     ids != [] and user not in ids and not Comma.ProviderDisplay.slack_broadcast?(text)
+  end
+
+  defp cached_bot_user?(team, id) do
+    case SlackLocalMirror.cached_user_profile(team, id) do
+      {:ok, %{"is_bot" => true}} -> true
+      _ -> false
+    end
   end
 
   defp mentions_term?(_text, []), do: false
@@ -547,9 +653,24 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
 
   # Slack writes a mention as the person's ID. The quote names them as
   # `<@U…|name>`, at most #{@named_most} uncached people per read; a person
-  # whose name cannot be read stays an ID.
-  defp mention_names(request, team, matches) do
-    ids =
+  # whose name cannot be read stays an ID. Also records bot/app user IDs from
+  # the same `users.info` payload so downstream audience guards distinguish
+  # `@bot` mentions from mentions of other humans.
+  defp mention_users(request, team, matches) do
+    sender_ids =
+      matches
+      |> Enum.flat_map(fn item ->
+        uid = item["user"]
+
+        if is_binary(uid) and Regex.match?(~r/^[UW][A-Z0-9]+$/, uid),
+          do: [uid],
+          else: []
+      end)
+      |> Enum.uniq()
+
+    sender_set = MapSet.new(sender_ids)
+
+    mention_and_neighbor_ids =
       matches
       |> Enum.flat_map(fn item ->
         texts = [item["text"] | neighbor_texts(item)]
@@ -567,31 +688,112 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
 
         mentioned ++ neighbor_users
       end)
-      |> Enum.uniq()
 
-    {cached, misses} =
-      Enum.reduce(ids, {%{}, []}, fn id, {hits, missing} ->
-        case SlackLocalMirror.cached_user_name(team, id) do
-          {:ok, name} -> {Map.put(hits, id, name), missing}
-          :miss -> {hits, [id | missing]}
+    ids = Enum.uniq(sender_ids ++ mention_and_neighbor_ids)
+
+    {cached_names, cached_bots, cached_avatars, misses} =
+      Enum.reduce(ids, {%{}, MapSet.new(), %{}, []}, fn id, {hits, bots, avatars, missing} ->
+        case SlackLocalMirror.cached_user_profile(team, id) do
+          {:ok, %{"name" => name} = profile} ->
+            clean = clean_mention_name(name)
+            hits = if is_binary(clean), do: Map.put(hits, id, clean), else: hits
+            bots = if profile["is_bot"] == true, do: MapSet.put(bots, id), else: bots
+
+            avatars =
+              if is_binary(profile["avatar_url"]) and profile["avatar_url"] != "",
+                do: Map.put(avatars, id, profile["avatar_url"]),
+                else: avatars
+
+            {hits, bots, avatars, missing}
+
+          :not_found ->
+            {hits, bots, avatars, missing}
+
+          :miss ->
+            if MapSet.member?(sender_set, id) do
+              {hits, bots, avatars, [id | missing]}
+            else
+              case SlackLocalMirror.cached_user_name(team, id) do
+                {:ok, name} ->
+                  clean = clean_mention_name(name)
+                  hits = if is_binary(clean), do: Map.put(hits, id, clean), else: hits
+                  {hits, bots, avatars, missing}
+
+                :miss ->
+                  {hits, bots, avatars, [id | missing]}
+              end
+            end
         end
       end)
 
-    fetched =
+    {fetched_names, fetched_bots, fetched_avatars} =
       misses
       |> Enum.reverse()
       |> Enum.take(@named_most)
       |> RecommendationMemberRead.map(
-        &{&1, SlackLocalMirror.user_name(team, &1, fn -> user_name(request, &1) end)},
+        fn id ->
+          {id, SlackLocalMirror.user_profile(team, id, fn -> fetch_user_profile(request, id) end)}
+        end,
         3
       )
-      |> Enum.reduce(%{}, fn
-        {id, name}, acc when is_binary(name) and name != "" -> Map.put(acc, id, name)
-        _other, acc -> acc
+      |> Enum.reduce({%{}, MapSet.new(), %{}}, fn
+        {id, %{"name" => name} = profile}, {n_acc, b_acc, a_acc} ->
+          clean = clean_mention_name(name)
+          n_acc = if is_binary(clean), do: Map.put(n_acc, id, clean), else: n_acc
+          b_acc = if profile["is_bot"] == true, do: MapSet.put(b_acc, id), else: b_acc
+
+          a_acc =
+            if is_binary(profile["avatar_url"]) and profile["avatar_url"] != "",
+              do: Map.put(a_acc, id, profile["avatar_url"]),
+              else: a_acc
+
+          {n_acc, b_acc, a_acc}
+
+        _other, acc ->
+          acc
       end)
 
-    Map.merge(cached, fetched)
+    {
+      Map.merge(cached_names, fetched_names),
+      MapSet.union(cached_bots, fetched_bots),
+      Map.merge(cached_avatars, fetched_avatars)
+    }
   end
+
+  defp item_bot_user_ids(item, neighbors, bot_ids) do
+    if MapSet.size(bot_ids) == 0 do
+      []
+    else
+      texts =
+        [
+          item["text"]
+          | for({_k, %{"text" => text}} <- neighbors, is_binary(text), do: text)
+        ]
+
+      ids =
+        (texts
+         |> Enum.flat_map(&Regex.scan(@mention, &1 || "", capture: :all_but_first))
+         |> List.flatten()) ++
+          for({_k, %{"user" => uid}} <- neighbors, is_binary(uid), do: uid)
+
+      ids
+      |> Enum.uniq()
+      |> Enum.filter(&MapSet.member?(bot_ids, &1))
+      |> Enum.sort()
+    end
+  end
+
+  defp fetch_user_profile(request, user) do
+    request.("GET", SlackWebAPI.url("users.info", %{"user" => user}), max_bytes: 200_000)
+    |> SlackLocalMirror.classify_user_info()
+  end
+
+  defp clean_mention_name(name) when is_binary(name) do
+    clean = name |> String.replace(~r/[<>|\s]+/u, " ") |> String.trim()
+    if clean != "", do: clean
+  end
+
+  defp clean_mention_name(_), do: nil
 
   defp neighbor_texts(item) do
     for key <- ~w(previous_2 previous next next_2),
@@ -645,21 +847,6 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
         _ -> acc
       end
     end)
-  end
-
-  defp user_name(request, user) do
-    case request.("GET", SlackWebAPI.url("users.info", %{"user" => user}), max_bytes: 200_000) do
-      {:ok, %{"ok" => true, "user" => %{} = person}} ->
-        profile = if is_map(person["profile"]), do: person["profile"], else: %{}
-
-        [profile["display_name"], profile["real_name"], person["real_name"], person["name"]]
-        |> Enum.filter(&is_binary/1)
-        |> Enum.map(&(&1 |> String.replace(~r/[<>|\s]+/u, " ") |> String.trim()))
-        |> Enum.find(&(&1 != ""))
-
-      _ ->
-        nil
-    end
   end
 
   defp named(text, names, channel_names) do

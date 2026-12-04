@@ -1,0 +1,230 @@
+// Comma's Badge and Tag (components/Badge: styles.ts, Badge.tsx; components/tag/Tag.tsx): words on a translucent
+// wash of their colour (styles.css `--comma-badge-*`, color-mix over whatever is under them) or edged on the page,
+// a pill or a 5px-rounded box; a status badge is coloured words alone; a Tag's ✕ takes it away.
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "view"
+
+///|
+/// A badge's colour (styles.ts BadgeColor; a Tag takes the first five as TagColor: gray, brand, error, warning,
+/// success).
+#derive(Eq, Debug)
+pub enum Tone {
+  Gray
+  Brand
+  Error
+  Warning
+  Success
+  Blue
+  Indigo
+  Purple
+  Pink
+  Orange
+}
+
+///|
+/// A badge's type (styles.ts BadgeType).
+#derive(Eq, Debug)
+pub enum BadgeKind {
+  PillColor
+  PillOutline
+  BadgeColor
+  BadgeModern
+  Status
+}
+
+///|
+/// A badge's or tag's size (BadgeSize xs–lg; TagSize sm–lg).
+#derive(Eq, Debug)
+pub enum BadgeSize {
+  BadgeXs
+  BadgeSm
+  BadgeMd
+  BadgeLg
+}
+
+///|
+/// The tone's utility 700 (its words and dot), Brand's `--comma-badge-brand-fg`.
+fn Tone::ink(self : Tone, c : comma_tokens::Colors) -> Int64 {
+  match self {
+    Tone::Gray => c.utility_gray_700
+    Tone::Brand => comma_tokens::css_comma_badge_brand_fg(is_dark())
+    Tone::Error => c.utility_error_700
+    Tone::Warning => c.utility_warning_700
+    Tone::Success => c.utility_success_700
+    Tone::Blue => c.utility_blue_700
+    Tone::Indigo => c.utility_indigo_700
+    Tone::Purple => c.utility_purple_700
+    Tone::Pink => c.utility_pink_700
+    Tone::Orange => c.utility_orange_700
+  }
+}
+
+///|
+/// The tone's wash (styles.css `--comma-badge-<tone>-bg`).
+fn Tone::wash(self : Tone) -> Int64 {
+  let d = is_dark()
+  match self {
+    Tone::Gray => comma_tokens::css_comma_badge_gray_bg(d)
+    Tone::Brand => comma_tokens::css_comma_badge_brand_bg(d)
+    Tone::Error => comma_tokens::css_comma_badge_error_bg(d)
+    Tone::Warning => comma_tokens::css_comma_badge_warning_bg(d)
+    Tone::Success => comma_tokens::css_comma_badge_success_bg(d)
+    Tone::Blue => comma_tokens::css_comma_badge_blue_bg(d)
+    Tone::Indigo => comma_tokens::css_comma_badge_indigo_bg(d)
+    Tone::Purple => comma_tokens::css_comma_badge_purple_bg(d)
+    Tone::Pink => comma_tokens::css_comma_badge_pink_bg(d)
+    Tone::Orange => comma_tokens::css_comma_badge_orange_bg(d)
+  }
+}
+
+///|
+/// A badge of `kind` in `tone`: (ground, edge, words). pill-outline / badge-modern edges: gray `border-primary`, brand
+/// `--comma-badge-brand-border`, others `color-mix(in srgb, utility-700 22%, border-primary)`.
+fn badge_looks(kind : BadgeKind, tone : Tone, c : comma_tokens::Colors) -> (Int64, Int64, Int64) {
+  match kind {
+    BadgeKind::PillColor | BadgeKind::BadgeColor => (tone.wash(), 0L, if tone == Tone::Gray { c.text_secondary } else { tone.ink(c) })
+    BadgeKind::PillOutline | BadgeKind::BadgeModern => {
+      let edge = match tone {
+        Tone::Gray => c.border_primary
+        Tone::Brand => comma_tokens::css_comma_badge_brand_border(is_dark())
+        _ => mix(tone.ink(c), 0.22, c.border_primary)
+      }
+      (c.bg_primary, edge, if tone == Tone::Gray { c.text_secondary } else { tone.ink(c) })
+    }
+    BadgeKind::Status => (0L, 0L, if tone == Tone::Gray { c.text_tertiary } else { tone.ink(c) })
+  }
+}
+
+///|
+/// styles.ts sizeClasses: (padding x, padding y, role, line height).
+fn badge_metrics(size : BadgeSize) -> (Double, Double, comma_tokens::TypeRole, Double) {
+  match size {
+    // (xs: px-1.5 py-px text-micro leading-4 tracking-[0.005em])
+    BadgeSize::BadgeXs => (tw(1.5), 1.0, with_tracking(comma_tokens::type_micro, 0.005), tw(4.0))
+    BadgeSize::BadgeSm => (tw(2.0), tw(0.5), comma_tokens::type_mini, tw(4.0))
+    BadgeSize::BadgeMd => (tw(2.5), tw(0.5), comma_tokens::type_mini, 18.0)
+    BadgeSize::BadgeLg => (tw(3.0), tw(1.0), comma_tokens::type_small, tw(5.0))
+  }
+}
+
+///|
+/// Comma's badge in `parent`: `label` in `tone`, of `kind` and `size`; `dot` the tone's 6 dot before it. The node.
+pub fn badge_node(
+  parent : view::View,
+  label : () -> String,
+  tone~ : Tone = Tone::Gray,
+  kind~ : BadgeKind = BadgeKind::PillColor,
+  size~ : BadgeSize = BadgeSize::BadgeSm,
+  dot~ : Bool = false,
+) -> view::View {
+  let status = kind == BadgeKind::Status
+  let (px, py, role, line) = badge_metrics(size)
+  let corner = match kind {
+    BadgeKind::PillColor | BadgeKind::PillOutline => comma_tokens::radius_full
+    _ => 5.0
+  }
+  parent.box(fn(b : view::View) -> Unit {
+    let look = fn() { badge_looks(kind, tone, colors()) }
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .shrink(view::Live::Is(0.0))
+    .gap(view::Live::Is(if status { comma_tokens::space_sm } else { tw(1.0) }))
+    if !status {
+      let _ = b.padding(view::Live::Is((px, py, px, py)))
+      let bordered = kind == BadgeKind::PillOutline || kind == BadgeKind::BadgeModern
+      face(
+        b,
+        fn() { corner },
+        fn() { look().0 },
+        edge=fn() { if bordered { (comma_tokens::border_width_default, look().1) } else { (0.0, 0L) } },
+        shadow=fn() { if kind == BadgeKind::BadgeModern { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } },
+      )
+    }
+    if dot {
+      let _ = b.box(fn(d : view::View) -> Unit {
+        let _ = d
+        .width(view::Live::Is(Some(tw(1.5))))
+        .height(view::Live::Is(Some(tw(1.5))))
+        .radius(view::Live::Is(tw(0.75)))
+        .shrink(view::Live::Is(0.0))
+        .ground(view::Live::By(fn() { tone.ink(colors()) }))
+      })
+    }
+    let words_role = if status { comma_tokens::type_small } else { with_line(role, line) }
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w
+      .words(view::Live::By(label), look=words_in(words_role, weight=if status { comma_tokens::weight_regular } else { comma_tokens::weight_medium }))
+      .ink(view::Live::By(fn() { look().2 }))
+    })
+  })
+}
+
+///|
+/// Tag.tsx sizeClasses: (padding x, padding y, role with its line, gap).
+fn tag_metrics(size : BadgeSize) -> (Double, Double, comma_tokens::TypeRole, Double) {
+  match size {
+    BadgeSize::BadgeXs | BadgeSize::BadgeSm => (tw(2.0), tw(0.5), with_line(comma_tokens::type_mini, tw(4.0)), tw(1.0))
+    BadgeSize::BadgeMd => (tw(2.5), tw(0.5), with_line(comma_tokens::type_mini, 18.0), tw(1.0))
+    BadgeSize::BadgeLg => (tw(2.5), tw(1.0), with_line(comma_tokens::type_small, tw(5.0)), tw(1.5))
+  }
+}
+
+///|
+/// Comma's tag in `parent`: `label` in `tone` (gray, brand, error, warning, success), of `size`, `rounded-[5px]`; with
+/// `remove`, its ✕ (`rounded p-0.5 text-disabled hover:bg-secondary hover:text-tertiary`, XIcon size-3) takes it away,
+/// read out a button named `remove_label` (i18n common_remove). The node.
+pub fn tag_node(
+  parent : view::View,
+  label : () -> String,
+  tone~ : Tone = Tone::Gray,
+  size~ : BadgeSize = BadgeSize::BadgeMd,
+  remove? : () -> Unit,
+  remove_label~ : () -> String = fn() { "Remove" },
+) -> view::View {
+  let (px, py, role, gap) = tag_metrics(size)
+  parent.box(fn(b : view::View) -> Unit {
+    let look = fn() -> (Int64, Int64, Int64) {
+      let c = colors()
+      match tone {
+        Tone::Gray => (c.bg_primary, c.border_primary, c.text_secondary)
+        _ => (tone.wash(), 0L, tone.ink(c))
+      }
+    }
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .shrink(view::Live::Is(0.0))
+    .gap(view::Live::Is(gap))
+    .padding(view::Live::Is((px, py, px, py)))
+    face(
+      b,
+      fn() { 5.0 },
+      fn() { look().0 },
+      edge=fn() { if tone == Tone::Gray { (comma_tokens::border_width_default, look().1) } else { (0.0, 0L) } },
+    )
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.words(view::Live::By(label), look=words_in(role, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { look().2 }))
+    })
+    match remove {
+      Some(remove) => {
+        let _ = headless::button(b, remove_label, fn(_v : view::View) { remove() }, fn(x : view::View, _btn : headless::Button) -> Unit {
+          let hand = eased_by(x, fn() { lit(x, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+          let _ = x
+          .padding(view::Live::Is((tw(0.5), tw(0.5), tw(0.5), tw(0.5))))
+          .radius(view::Live::Is(comma_tokens::radius_xs))
+          .ground(view::Live::By(fn() { alpha(colors().bg_secondary, hand.shown(x)) }))
+          let _ = icon_node(x, comma_icons::outlined_cross_small, tw(3.0), fn() {
+            let c = colors()
+            mix(c.text_tertiary, hand.shown(x), c.text_disabled)
+          })
+          ring_node(x, ink=focus_ink_gray())
+        })
+      }
+      None => ()
+    }
+  })
+}

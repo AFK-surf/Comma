@@ -33,12 +33,11 @@ test.describe("client locale resolution", () => {
       await expect(page.getByTestId("comma-window-bar-search")).toHaveText(
         /^按 .+ 搜索$/
       );
-      const home = page.getByTestId("home-responsive-layout");
+      const home = page.getByTestId("home-desk-layout");
       await expect(home).toBeVisible();
-      await expect(home.getByTestId("home-greet-rail")).toHaveAttribute(
-        "aria-label",
-        "问候"
-      );
+      await expect(
+        home.getByRole("region", { name: "Comma 对话与主动提醒" })
+      ).toBeVisible();
       await expect(home.getByTestId("chat-empty")).toBeVisible();
       // Home has no route header: its identity lives on the region.
       await expect(page.getByRole("region", { name: "Comma 助手" })).toBeVisible();
@@ -46,9 +45,8 @@ test.describe("client locale resolution", () => {
       await expect(page.getByRole("group", { name: "AI 输入" })).toBeVisible();
       await expect(home.getByTestId("home-tasks-rail")).toHaveAttribute(
         "aria-label",
-        "任务"
+        "待拍板"
       );
-      await expect(home.getByRole("heading", { level: 2, name: "任务" })).toBeVisible();
       await expect(page.getByRole("heading", { name: "你想做什么" })).toHaveCount(0);
 
       await page.getByRole("link", { name: "收件箱" }).click();

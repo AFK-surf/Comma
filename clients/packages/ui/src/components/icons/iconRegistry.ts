@@ -596,6 +596,13 @@ export const iconRegistry = [
     figmaSource: "Comma App / window bar / Chat Sidebar new tab",
   },
   {
+    exportName: "SidebarSimpleRightSquareFilledIcon",
+    centralName: "IconSidebarSimpleRightSquare",
+    variant: filled,
+    source: "central",
+    figmaSource: "Comma App / window bar / Chat Sidebar toggle (open)",
+  },
+  {
     exportName: "TelegramBrandIcon",
     centralName: "IconTelegram",
     variant: outlined,

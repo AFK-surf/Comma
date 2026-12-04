@@ -90,13 +90,64 @@ defmodule Comma.ChatSuggestions do
   @spec generate(map(), map(), String.t(), String.t(), keyword()) ::
           {:ok, [map()]} | {:error, term()}
   def generate(user, session, group_id, conversation_id, opts \\ []) do
+    with {:ok, %{data: suggestions}} <-
+           generate_response(user, session, group_id, conversation_id, opts) do
+      {:ok, suggestions}
+    end
+  end
+
+  @doc """
+  Authorize the Conversation, resolve its authoritative suggestion target from
+  Salix, and answer with suggestions alongside `status` (`"ready"`, `"deferred"`,
+  `"unchanged"`, or `"failed"`) and `target_message_id`.
+
+  When `opts[:message_id]` is provided, it must strictly equal Salix's
+  `target_message_id`; a mismatch returns `"ready"` with `[]` without invoking
+  the model. When `opts[:known_target_message_id]` matches an eligible `:ready`
+  `target_message_id`, returns `"unchanged"` without invoking the model so
+  clients can revalidate cached turns across bookkeeping tail events at zero
+  model cost. `"deferred"` is returned only when an active Agent or transient
+  activity read prevents settling the turn.
+  """
+  @spec generate_response(map(), map(), String.t(), String.t(), keyword()) ::
+          {:ok,
+           %{
+             data: [map()],
+             status: String.t(),
+             target_message_id: String.t() | nil
+           }}
+          | {:error, term()}
+  def generate_response(user, session, group_id, conversation_id, opts \\ []) do
     if enabled?() do
       with {:ok, source} <-
-             Comma.Conversations.suggestion_source(user, session, group_id, conversation_id) do
-        {:ok, generate_from_source(source, opts)}
+             Comma.Conversations.suggestion_source(
+               user,
+               session,
+               group_id,
+               conversation_id,
+               opts
+             ) do
+        target_id = Map.get(source, :target_message_id)
+
+        case Map.get(source, :status) do
+          :deferred ->
+            {:ok, %{data: [], status: "deferred", target_message_id: target_id}}
+
+          :unchanged ->
+            {:ok, %{data: [], status: "unchanged", target_message_id: target_id}}
+
+          _other ->
+            case generate_from_source_result(source, opts) do
+              {:ok, data} ->
+                {:ok, %{data: data, status: "ready", target_message_id: target_id}}
+
+              {:error, _reason} ->
+                {:ok, %{data: [], status: "failed", target_message_id: target_id}}
+            end
+        end
       end
     else
-      {:ok, []}
+      {:ok, %{data: [], status: "ready", target_message_id: nil}}
     end
   end
 
@@ -109,17 +160,49 @@ defmodule Comma.ChatSuggestions do
 
   @doc false
   def generate_from_source(source, opts \\ []) when is_map(source) and is_list(opts) do
-    locale = opts[:locale]
+    case generate_from_source_result(source, opts) do
+      {:ok, suggestions} -> suggestions
+      {:error, _reason} -> []
+    end
+  end
 
-    case recent_exchange(source.messages) do
-      "" -> []
-      transcript -> request_admitted(transcript, source, locale, opts)
+  @doc false
+  def generate_from_source_result(source, opts \\ []) when is_map(source) and is_list(opts) do
+    requested_id = normalize_message_id(opts[:message_id])
+
+    cond do
+      Map.get(source, :status) in [:deferred, :unchanged] ->
+        {:ok, []}
+
+      Map.has_key?(source, :target_message_id) and not is_binary(source[:target_message_id]) ->
+        {:ok, []}
+
+      is_binary(requested_id) and Map.has_key?(source, :target_message_id) and
+          source[:target_message_id] != requested_id ->
+        {:ok, []}
+
+      true ->
+        locale = opts[:locale]
+
+        case recent_exchange(source.messages) do
+          "" -> {:ok, []}
+          transcript -> request_admitted(transcript, source, locale, opts)
+        end
     end
   rescue
-    exception -> dropped(exception)
+    exception -> failed(exception)
   catch
-    kind, reason -> dropped({kind, reason})
+    kind, reason -> failed({kind, reason})
   end
+
+  defp normalize_message_id(id) when is_binary(id) do
+    case String.trim(id) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_message_id(_other), do: nil
 
   # ---- the LLM call ----
 
@@ -127,7 +210,7 @@ defmodule Comma.ChatSuggestions do
   # there is no template to resolve the auxiliary model from.
   defp request_admitted(_transcript, %{agent_id: agent_id}, _locale, _opts)
        when not is_binary(agent_id),
-       do: []
+       do: {:ok, []}
 
   defp request_admitted(transcript, source, locale, opts) do
     request_fun = Keyword.get(opts, :request_fun, &request/3)
@@ -146,14 +229,16 @@ defmodule Comma.ChatSuggestions do
          ) do
       {:ok, job} ->
         case DependencyJob.yield(job, :infinity) do
-          {:ok, suggestions} when is_list(suggestions) -> suggestions
-          {:ok, other} -> dropped({:unexpected_suggestion_result, other})
-          {:exit, reason} -> dropped(reason)
-          nil -> dropped(:dependency_wait_ended)
+          {:ok, {:ok, suggestions}} when is_list(suggestions) -> {:ok, suggestions}
+          {:ok, {:error, reason}} -> failed(reason)
+          {:ok, suggestions} when is_list(suggestions) -> {:ok, suggestions}
+          {:ok, other} -> failed({:unexpected_suggestion_result, other})
+          {:exit, reason} -> failed(reason)
+          nil -> failed(:dependency_wait_ended)
         end
 
       {:error, reason} ->
-        dropped(reason)
+        failed(reason)
     end
   end
 
@@ -165,14 +250,14 @@ defmodule Comma.ChatSuggestions do
     opts = opts |> with_max_tokens() |> metering_opts(source.billing_context)
 
     case LLM.complete(messages, [], opts, agent_id: source.agent_id) do
-      {:final, text} -> parse(text)
-      {:final, text, _trace_meta} -> parse(text)
-      {:final, text, _provider_meta, _trace_meta} -> parse(text)
-      {:assistant, text, _calls} -> parse(text)
-      {:assistant, text, _calls, _meta} -> parse(text)
-      {:assistant, text, _calls, _meta, _trace_meta} -> parse(text)
-      {:error, %{} = meta} -> dropped({:llm_error, LLM.Error.category(meta)})
-      other -> dropped({:unexpected_llm_result, other})
+      {:final, text} -> parse_result(text)
+      {:final, text, _trace_meta} -> parse_result(text)
+      {:final, text, _provider_meta, _trace_meta} -> parse_result(text)
+      {:assistant, text, _calls} -> parse_result(text)
+      {:assistant, text, _calls, _meta} -> parse_result(text)
+      {:assistant, text, _calls, _meta, _trace_meta} -> parse_result(text)
+      {:error, %{} = meta} -> {:error, {:llm_error, LLM.Error.category(meta)}}
+      other -> {:error, {:unexpected_llm_result, other}}
     end
   end
 
@@ -195,9 +280,9 @@ defmodule Comma.ChatSuggestions do
     _exception -> "agent:" <> agent_id
   end
 
-  defp dropped(reason) do
+  defp failed(reason) do
     Logger.warning("chat suggestion generation failed: #{inspect(reason)}")
-    []
+    {:error, reason}
   end
 
   # A suggestion is the user's next message. The UI locale is only a fallback.
@@ -251,22 +336,32 @@ defmodule Comma.ChatSuggestions do
   protocols, so the decoder validates the response.
   """
   @spec parse(String.t()) :: [map()]
-  def parse(text) when is_binary(text) do
-    with {:ok, %{} = decoded} <- decode_json(text),
-         suggestions when is_list(suggestions) <- decoded["suggestions"] do
-      suggestions
-      |> Enum.map(&normalize/1)
-      |> Enum.reject(&is_nil/1)
-      |> Enum.uniq_by(& &1["label"])
-      |> Enum.take(@max_suggestions)
-      |> Enum.with_index(1)
-      |> Enum.map(fn {suggestion, index} -> Map.put(suggestion, "id", "sug_#{index}") end)
-    else
-      _ -> []
+  def parse(text) do
+    case parse_result(text) do
+      {:ok, suggestions} -> suggestions
+      {:error, _reason} -> []
     end
   end
 
-  def parse(_text), do: []
+  defp parse_result(text) when is_binary(text) do
+    with {:ok, %{} = decoded} <- decode_json(text),
+         suggestions when is_list(suggestions) <- decoded["suggestions"] do
+      parsed =
+        suggestions
+        |> Enum.map(&normalize/1)
+        |> Enum.reject(&is_nil/1)
+        |> Enum.uniq_by(& &1["label"])
+        |> Enum.take(@max_suggestions)
+        |> Enum.with_index(1)
+        |> Enum.map(fn {suggestion, index} -> Map.put(suggestion, "id", "sug_#{index}") end)
+
+      {:ok, parsed}
+    else
+      _ -> {:error, :invalid_suggestion_payload}
+    end
+  end
+
+  defp parse_result(_text), do: {:error, :invalid_suggestion_payload}
 
   defp normalize(%{} = suggestion) do
     label = suggestion |> Map.get("label") |> clip(@max_label_chars)
@@ -342,7 +437,7 @@ defmodule Comma.ChatSuggestions do
       ""
     else
       messages
-      |> Enum.reject(&proactive_side_message?/1)
+      |> Enum.reject(&excluded_from_transcript?/1)
       |> tail_from_user_round()
       |> Enum.map(&transcript_line/1)
       |> Enum.reject(&(&1 == ""))
@@ -356,7 +451,7 @@ defmodule Comma.ChatSuggestions do
   @doc false
   @spec sufficient_context?([map()]) :: boolean()
   def sufficient_context?(messages) when is_list(messages) do
-    filtered = Enum.reject(messages, &proactive_side_message?/1)
+    filtered = Enum.reject(messages, &excluded_from_transcript?/1)
 
     Enum.count(filtered, &(message_role(&1) == "user")) >= @user_rounds or
       filtered
@@ -382,6 +477,10 @@ defmodule Comma.ChatSuggestions do
     |> proactive_side_message?()
   end
 
+  defp excluded_from_transcript?(msg) do
+    proactive_side_message?(msg) or comma_context_message?(msg) or standalone_milestone?(msg)
+  end
+
   defp proactive_side_message?(%{"metadata" => %{} = meta}) do
     meta["proactive_automatic"] == true or
       is_map(meta["station_task_question"]) or
@@ -390,6 +489,26 @@ defmodule Comma.ChatSuggestions do
   end
 
   defp proactive_side_message?(_message), do: false
+
+  defp comma_context_message?(%{"platform_message" => %{} = _platform}), do: false
+
+  defp comma_context_message?(%{} = msg) do
+    msg
+    |> message_text()
+    |> String.trim_leading()
+    |> String.starts_with?("[[comma-context]]")
+  end
+
+  defp comma_context_message?(_message), do: false
+
+  defp standalone_milestone?(%{"platform_message" => %{} = _platform}), do: false
+
+  defp standalone_milestone?(%{"actor_type" => "agent", "content" => blocks})
+       when is_list(blocks) and blocks != [] do
+    Enum.all?(blocks, &match?(%{"type" => "milestone"}, &1))
+  end
+
+  defp standalone_milestone?(_message), do: false
 
   defp tail_from_user_round(messages) do
     index =
@@ -414,6 +533,10 @@ defmodule Comma.ChatSuggestions do
 
   defp transcript_line(_message), do: ""
 
+  defp message_role(%{"platform_message" => %{"role" => role}})
+       when role in ["user", "assistant"],
+       do: role
+
   defp message_role(%{"role" => role}) when role in ["user", "assistant"], do: role
 
   defp message_role(%{"actor_type" => actor_type}) when actor_type in ["user", "provider_user"],
@@ -424,9 +547,15 @@ defmodule Comma.ChatSuggestions do
 
   defp message_role(_message), do: "unknown"
 
-  defp message_text(%{"content" => content}) when is_binary(content), do: content
+  defp message_text(%{"platform_message" => %{"content" => content}}),
+    do: content_text(content)
 
-  defp message_text(%{"content" => content}) when is_list(content) do
+  defp message_text(%{"content" => content}), do: content_text(content)
+  defp message_text(_message), do: ""
+
+  defp content_text(content) when is_binary(content), do: content
+
+  defp content_text(content) when is_list(content) do
     content
     |> Enum.flat_map(fn
       %{"type" => "text", "text" => text} when is_binary(text) -> [text]
@@ -435,7 +564,7 @@ defmodule Comma.ChatSuggestions do
     |> Enum.join("\n")
   end
 
-  defp message_text(_message), do: ""
+  defp content_text(_content), do: ""
 
   # Keep the newest end when the tail is still too long: the turn that just
   # settled is what the suggestions are about.

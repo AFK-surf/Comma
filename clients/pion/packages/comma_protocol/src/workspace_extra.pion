@@ -1,0 +1,1031 @@
+// Settings' wire contracts beyond the session and the Task list, 1:1 with `clients/packages/core/src`:
+// - the profile's name and language (`profile.ts:94`, PATCH /me/profile);
+// - the account's open sessions (`account-sessions.ts`: GET /auth/session, GET /auth/sessions pages of 100 at most five,
+//   DELETE /auth/sessions/:id, POST /auth/sessions/revoke-all `{keep_current: true}`) and the account's deletion
+//   (`account-deletion.ts`: POST /me/account-deletion/code, then POST /me/account-deletion with its six digits);
+// - billing (`billing.ts`, `comma/schemas.ts:704` plans, `:758` the summary): the balance and subscription, the plans,
+//   the Stripe portal, a checkout and a redeemed code;
+// - a Group's Task labels (`labels.ts`, `comma/schemas.ts:1234`): the catalog, create, update, delete, the policy;
+// - archived Tasks (`tasks-archive.ts`: `?archive=only&limit=50`, POST …/unarchive `{expected_updated_at}`);
+// - shared Tasks (`task-shares.ts`, `comma/schemas.ts:605`: GET /groups/:g/task-shares, DELETE …/share);
+// - the briefing's settings (`recommendations.ts`, recommendation-contract `recommendationSettingsSchema`);
+// - the voice line and its API keys (`voice.ts`, `comma/schemas.ts:1310`);
+// - People (`task-requests.ts`): the grants the person gave, the targets they may ask, the people blocked in a Team
+//   workspace, and the changes the People menu makes (a grant's mode, a grant revoked, a block, a request sent).
+
+import "json"
+
+// --- Profile -----------------------------------------------------------------------------------------------------
+
+// The PATCH body of a name or a language saved (`profile.update`).
+pub fn profile_patch_body(name : Option[String], locale : Option[String]) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  match name {
+    Some(n) => pairs.push(("name", jstr(n)))
+    None => ()
+  }
+  match locale {
+    Some(l) => pairs.push(("locale", jstr(l)))
+    None => ()
+  }
+  jobj(pairs)
+}
+
+// --- Account sessions --------------------------------------------------------------------------------------------
+
+pub let CURRENT_SESSION_PATH : String = "/v1/comma/auth/session"
+
+pub let ACCOUNT_SESSIONS_PAGES : Int = 5
+
+pub fn account_sessions_path(cursor : Option[String]) -> String {
+  match cursor {
+    Some(c) => "/v1/comma/auth/sessions?limit=100&cursor=" + enc(c)
+    None => "/v1/comma/auth/sessions?limit=100"
+  }
+}
+
+pub fn account_session_path(id : String) -> String {
+  "/v1/comma/auth/sessions/" + enc(id)
+}
+
+pub let REVOKE_OTHER_SESSIONS_PATH : String = "/v1/comma/auth/sessions/revoke-all"
+
+// Anything but `true` ends this session too (account-sessions.ts:160).
+pub fn revoke_others_body() -> json::Json {
+  jobj([("keep_current", json::Json::Bool(true))])
+}
+
+// One open session (`AccountSession`, contract.ts).
+#derive(Eq, Debug)
+pub struct AccountSession {
+  pub id : String
+  pub device_label : Option[String]
+  pub client_kind : Option[String]
+  pub client_platform : Option[String]
+  pub authenticated_at : Option[Double]
+  pub last_seen_at : Option[Double]
+  pub current : Bool
+}
+
+// A raw row of the sessions page (`pageSchema`, account-sessions.ts:27).
+pub struct SessionRow {
+  pub id : String
+  pub device_label : Option[String]
+  pub client_kind : Option[String]
+  pub client_platform : Option[String]
+  pub authenticated_at : Option[Double]
+  pub last_seen_at : Option[Double]
+  pub expires_at : Option[Double]
+  pub revoked : Bool
+}
+
+pub fn decode_session_row(v : json::Json, path : String) -> Result[SessionRow, DecodeError] {
+  let _ = obj_of(v, path)?
+  let id = req_str(v, "id", path)?
+  if id == "" {
+    return Err(DecodeError::new(path + ".id", "empty"))
+  }
+  Ok(SessionRow::{
+    id,
+    device_label: nullish_str(v, "device_label", path)?,
+    client_kind: nullish_str(v, "client_kind", path)?,
+    client_platform: nullish_str(v, "client_platform", path)?,
+    authenticated_at: nullish_num(v, "authenticated_at", path)?,
+    last_seen_at: nullish_num(v, "last_seen_at", path)?,
+    expires_at: nullish_num(v, "expires_at", path)?,
+    revoked: match v.get("revoked_at") { None | Some(json::Json::Null) => false; Some(_) => true },
+  })
+}
+
+// `currentSchema`: this session's id.
+pub fn decode_current_session(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let _ = obj_of(v, path)?
+  req_str(v, "session_id", path)
+}
+
+// `openSessions` (account-sessions.ts:243): the sessions still open, once each, this one first, then the most recently
+// active; `now` in seconds.
+pub fn open_sessions(rows : Array[SessionRow], current : String, now : Double) -> Array[AccountSession] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[AccountSession] = []
+  for r in rows {
+    if r.revoked {
+      continue
+    }
+    match r.expires_at {
+      Some(e) => if e <= now { continue }
+      None => ()
+    }
+    if seen.contains(r.id) {
+      continue
+    }
+    seen.set(r.id, true)
+    out.push(AccountSession::{
+      id: r.id,
+      device_label: r.device_label,
+      client_kind: r.client_kind,
+      client_platform: r.client_platform,
+      authenticated_at: r.authenticated_at,
+      last_seen_at: r.last_seen_at,
+      current: r.id == current,
+    })
+  }
+  let at = fn(s : AccountSession) -> Double {
+    match s.last_seen_at {
+      Some(t) => t
+      None => s.authenticated_at.unwrap_or(0.0)
+    }
+  }
+  // (a stable insertion sort: few rows, at most five pages)
+  let sorted : Array[AccountSession] = []
+  for s in out {
+    sorted.push(s)
+    let mut i = sorted.length() - 1
+    while i > 0 {
+      let p = sorted[i - 1]
+      let before = if s.current != p.current { s.current } else { at(s) > at(p) }
+      if !before {
+        break
+      }
+      sorted[i] = p
+      sorted[i - 1] = s
+      i -= 1
+    }
+  }
+  sorted
+}
+
+// --- Account deletion ----------------------------------------------------------------------------------------------
+
+pub let ACCOUNT_DELETION_CODE_PATH : String = "/v1/comma/me/account-deletion/code"
+
+pub let ACCOUNT_DELETION_PATH : String = "/v1/comma/me/account-deletion"
+
+pub fn decode_challenge(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let _ = obj_of(v, path)?
+  req_str(v, "challenge_id", path)
+}
+
+pub fn account_deletion_body(challenge : String, code : String) -> json::Json {
+  jobj([("challenge_id", jstr(challenge)), ("code", jstr(code))])
+}
+
+// Six digits (`/^\d{6}$/`, account-deletion.ts:89).
+pub fn six_digits(code : String) -> Bool {
+  if code.length() != 6 {
+    return false
+  }
+  for i in 0..<6 {
+    let c = code.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return false
+    }
+  }
+  true
+}
+
+// --- Email change (`email-change.ts`): a code to the address held, then the new address and the code its owner got
+// there, then that address's code ---------------------------------------------------------------------------------
+
+pub let EMAIL_CHANGE_CODE_PATH : String = "/v1/comma/me/email-change/code"
+
+pub let EMAIL_CHANGE_NEW_CODE_PATH : String = "/v1/comma/me/email-change/new-email-code"
+
+pub let EMAIL_CHANGE_PATH : String = "/v1/comma/me/email-change"
+
+pub fn email_new_code_body(email : String, challenge : String, code : String) -> json::Json {
+  jobj([("email", jstr(email)), ("challenge_id", jstr(challenge)), ("code", jstr(code))])
+}
+
+// The address now held (`changedSchema`: `{user: {email}}`).
+pub fn decode_email_changed(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("user") {
+    Some(u) => {
+      let _ = obj_of(u, path + ".user")?
+      req_str(u, "email", path + ".user")
+    }
+    None => Err(DecodeError::new(path + ".user", "required"))
+  }
+}
+
+// --- Billing -------------------------------------------------------------------------------------------------------
+
+pub fn billing_summary_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/billing/summary"
+}
+
+pub let BILLING_PLANS_PATH : String = "/v1/comma/billing/plans"
+
+pub fn billing_portal_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/billing/portal"
+}
+
+pub fn billing_checkout_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/billing/checkout"
+}
+
+pub fn billing_redeem_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/billing/redeem"
+}
+
+// `returnUrl` (billing.ts:270): where Stripe sends the person back.
+pub fn billing_return_url(api_base : String, environment : String, status : String) -> String {
+  let mut base = api_base
+  while base.ends_with("/") {
+    base = base.slice(0, base.length() - 1)
+  }
+  base + "/v1/comma/billing/stripe/checkout/return?environment=" + enc(environment) + "&status=" + enc(status)
+}
+
+pub fn billing_portal_body(return_url : String, request_id : String) -> json::Json {
+  jobj([("return_url", jstr(return_url)), ("client_request_id", jstr(request_id))])
+}
+
+pub fn billing_checkout_body(plan : String, success : String, cancel : String, request_id : String) -> json::Json {
+  jobj([("plan_key", jstr(plan)), ("success_url", jstr(success)), ("cancel_url", jstr(cancel)), ("client_request_id", jstr(request_id))])
+}
+
+pub fn billing_redeem_body(code : String, request_id : String) -> json::Json {
+  jobj([("code", jstr(code)), ("client_request_id", jstr(request_id))])
+}
+
+// `billingPlanSchema`.
+#derive(Eq, Debug)
+pub struct BillingPlan {
+  pub plan_key : String
+  pub name : String
+  pub mode : String
+  pub currency : String
+  pub amount_minor : Int64
+  pub grant_credits : Int64
+  pub billing_period : Option[String]
+}
+
+pub fn decode_billing_plan(v : json::Json, path : String) -> Result[BillingPlan, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(BillingPlan::{
+    plan_key: req_str(v, "plan_key", path)?,
+    name: req_str(v, "name", path)?,
+    mode: req_enum(v, "mode", path, ["payment", "subscription"])?,
+    currency: req_str(v, "currency", path)?,
+    amount_minor: req_int(v, "amount_minor", path)?,
+    grant_credits: req_int(v, "grant_credits", path)?,
+    billing_period: nullish_str(v, "billing_period", path)?,
+  })
+}
+
+// `{data: plan[]}` of /billing/plans.
+pub fn decode_billing_plans(v : json::Json, path : String) -> Result[Array[BillingPlan], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[BillingPlan] = []
+  for i, r in req_array(v, "data", path)? {
+    out.push(decode_billing_plan(r, path + ".data[" + i.to_string() + "]")?)
+  }
+  Ok(out)
+}
+
+// `safeCreditsIntSchema`: a whole number, or its digits as a string.
+fn credits(v : json::Json, key : String, path : String) -> Result[Option[Int64], DecodeError] {
+  match v.get(key) {
+    None | Some(json::Json::Null) => Ok(None)
+    Some(json::Json::Int(i)) => if i >= 0L { Ok(Some(i)) } else { Err(DecodeError::new(path + "." + key, "negative")) }
+    Some(json::Json::Float(f)) =>
+      if f >= 0.0 && f == f.floor() { Ok(Some(f.to_int64())) } else { Err(DecodeError::new(path + "." + key, "expected whole credits")) }
+    Some(json::Json::Str(s)) => {
+      if s == "" {
+        return Err(DecodeError::new(path + "." + key, "expected digits"))
+      }
+      let mut n = 0L
+      for i in 0..<s.length() {
+        let c = s.code_unit_at(i)
+        if c < 0x30 || c > 0x39 {
+          return Err(DecodeError::new(path + "." + key, "expected digits"))
+        }
+        n = n * 10L + (c - 0x30).to_int64()
+      }
+      Ok(Some(n))
+    }
+    Some(_) => Err(DecodeError::new(path + "." + key, "expected credits"))
+  }
+}
+
+#derive(Eq, Debug)
+pub struct BillingSubscription {
+  pub package_code : String
+  pub status : String
+  pub plan : Option[BillingPlan]
+  pub cancel_at_period_end : Bool
+  pub current_period_end : Option[Double]
+}
+
+// `billingSummarySchema` (the fields Settings › Usage & billing shows).
+#derive(Eq, Debug)
+pub struct BillingSummary {
+  pub current_credits : Int64
+  pub non_llm_credits : Int64
+  pub workspace_kind : Option[String]
+  pub org_name : Option[String]
+  pub managed_by_org : Bool
+  pub subscription : Option[BillingSubscription]
+}
+
+pub fn decode_billing_summary(v : json::Json, path : String) -> Result[BillingSummary, DecodeError] {
+  let _ = obj_of(v, path)?
+  let _ = req_str(v, "billing_account_id", path)?
+  let current = match credits(v, "current_credits", path)? {
+    Some(c) => c
+    None => return Err(DecodeError::new(path + ".current_credits", "required"))
+  }
+  let subscription = match v.get("active_subscription") {
+    None | Some(json::Json::Null) => None
+    Some(s) => {
+      let p = path + ".active_subscription"
+      let _ = obj_of(s, p)?
+      let plan = match s.get("plan") {
+        None | Some(json::Json::Null) => None
+        Some(x) => Some(decode_billing_plan(x, p + ".plan")?)
+      }
+      let meta = s.get("source_metadata")
+      Some(BillingSubscription::{
+        package_code: req_str(s, "package_code", p)?,
+        status: req_enum(s, "status", p, ["active", "trialing", "past_due", "unpaid", "paused"])?,
+        plan,
+        cancel_at_period_end: match meta { Some(m) => m.get_bool("cancel_at_period_end").unwrap_or(false); None => false },
+        current_period_end: match meta { Some(m) => m.get_f64("current_period_end"); None => None },
+      })
+    }
+  }
+  Ok(BillingSummary::{
+    current_credits: current,
+    non_llm_credits: credits(v, "non_llm_credits", path)?.unwrap_or(0L),
+    // (`.catch(undefined)`: a kind it does not know is none)
+    workspace_kind: match v.get_str("workspace_kind") { Some("standard") => Some("standard"); Some("guest") => Some("guest"); Some("team") => Some("team"); _ => None },
+    org_name: nullish_str(v, "org_name", path)?,
+    managed_by_org: opt_bool(v, "managed_by_org", path)?.unwrap_or(false),
+    subscription,
+  })
+}
+
+// `billingSessionSchema`: the Stripe page to open.
+pub fn decode_billing_session(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let _ = obj_of(v, path)?
+  req_str(v, "url", path)
+}
+
+// --- Task labels ---------------------------------------------------------------------------------------------------
+
+pub fn labels_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/task-labels"
+}
+
+pub fn label_path(group : String, label : String) -> String {
+  labels_path(group) + "/" + enc(label)
+}
+
+pub fn label_policy_path(group : String) -> String {
+  labels_path(group) + "/policy"
+}
+
+pub fn label_body(name : Option[String], color : Option[String], description : Option[String]) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  match name { Some(n) => pairs.push(("name", jstr(n))); None => () }
+  match color { Some(c) => pairs.push(("color", jstr(c))); None => () }
+  match description { Some(d) => pairs.push(("description", jstr(d))); None => () }
+  jobj(pairs)
+}
+
+pub fn label_policy_body(auto : Bool) -> json::Json {
+  jobj([("approval_policy", jstr(if auto { "auto" } else { "ask" }))])
+}
+
+#derive(Eq, Debug)
+pub struct TaskLabel {
+  pub id : String
+  pub name : String
+  pub color : String
+  pub description : String
+  pub created_at : Option[Double]
+}
+
+#derive(Eq, Debug)
+pub struct LabelCatalog {
+  pub auto : Bool
+  pub labels : Array[TaskLabel]
+  pub colors : Array[String]
+  // Proposals waiting for the person.
+  pub pending : Int
+  pub updated_at : Option[Double]
+}
+
+pub fn decode_label_catalog(v : json::Json, path : String) -> Result[LabelCatalog, DecodeError] {
+  let _ = obj_of(v, path)?
+  let labels : Array[TaskLabel] = []
+  for i, r in req_array(v, "labels", path)? {
+    let p = path + ".labels[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let id = req_str(r, "id", p)?
+    if id == "" {
+      return Err(DecodeError::new(p + ".id", "empty"))
+    }
+    labels.push(TaskLabel::{
+      id,
+      name: req_str(r, "name", p)?,
+      color: req_str(r, "color", p)?,
+      description: opt_str(r, "description", p)?.unwrap_or(""),
+      created_at: opt_num(r, "created_at", p)?,
+    })
+  }
+  let mut pending = 0
+  for x in opt_array(v, "proposals", path)?.unwrap_or([]) {
+    if x.get_str("status") == Some("pending") {
+      pending += 1
+    }
+  }
+  Ok(LabelCatalog::{
+    auto: opt_enum(v, "approval_policy", path, ["ask", "auto"])? == Some("auto"),
+    labels,
+    colors: opt_str_array(v, "colors", path)?.unwrap_or([]),
+    pending,
+    updated_at: opt_num(v, "updated_at", path)?,
+  })
+}
+
+// --- Archived and shared Tasks -------------------------------------------------------------------------------------
+
+pub let ARCHIVE_PAGE : Int = 50
+
+pub fn archived_tasks_path(group : String, cursor : Option[String]) -> String {
+  let base = "/v1/comma/groups/" + enc(group) + "/conversations?archive=only&limit=" + ARCHIVE_PAGE.to_string()
+  match cursor {
+    Some(c) => base + "&cursor=" + enc(c)
+    None => base
+  }
+}
+
+pub fn unarchive_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/unarchive"
+}
+
+///|
+/// A Task archived (tasks-archive.ts `#change`: POST …/archive `{expected_updated_at}`, the body unarchive's).
+pub fn archive_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/archive"
+}
+
+pub fn unarchive_body(version : Double) -> json::Json {
+  jobj([("expected_updated_at", if version == version.floor() { jint(version.to_int64()) } else { json::Json::Float(version) })])
+}
+
+#derive(Eq, Debug)
+pub struct ArchivedTask {
+  pub id : String
+  pub group_id : String
+  pub title : String
+  pub archived_at : Option[Double]
+  pub archived_from_status : Option[String]
+  pub updated_at : Double
+}
+
+pub fn decode_archived_task(v : json::Json, path : String) -> Result[ArchivedTask, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(ArchivedTask::{
+    id: req_str(v, "id", path)?,
+    group_id: req_str(v, "group_id", path)?,
+    title: req_str(v, "title", path)?,
+    archived_at: opt_num(v, "archived_at", path)?,
+    archived_from_status: opt_str(v, "archived_from_status", path)?,
+    updated_at: opt_num(v, "updated_at", path)?.unwrap_or(0.0),
+  })
+}
+
+pub fn task_shares_path(group : String, cursor : Option[String]) -> String {
+  let base = "/v1/comma/groups/" + enc(group) + "/task-shares"
+  match cursor {
+    Some(c) => base + "?cursor=" + enc(c)
+    None => base
+  }
+}
+
+pub fn task_share_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/share"
+}
+
+#derive(Eq, Debug)
+pub struct SharedTask {
+  pub id : String
+  pub title : String
+  pub shared_at : Double
+  pub artifact_count : Int64
+}
+
+pub fn decode_shared_task(v : json::Json, path : String) -> Result[SharedTask, DecodeError] {
+  let _ = obj_of(v, path)?
+  let c = match v.get("conversation") {
+    Some(x) => x
+    None => return Err(DecodeError::new(path + ".conversation", "required"))
+  }
+  let _ = obj_of(c, path + ".conversation")?
+  Ok(SharedTask::{
+    id: req_str(c, "id", path + ".conversation")?,
+    title: req_str(c, "title", path + ".conversation")?,
+    shared_at: req_num(v, "shared_at", path)?,
+    artifact_count: req_int(v, "artifact_count", path)?,
+  })
+}
+
+// --- The briefing's settings -------------------------------------------------------------------------------------
+
+pub fn recommendations_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/recommendations"
+}
+
+pub fn recommendation_settings_path(workspace : String) -> String {
+  recommendations_path(workspace) + "/settings"
+}
+
+#derive(Eq, Debug)
+pub struct BriefingSource {
+  pub connection_id : String
+  pub app_name : String
+  pub label : String
+  pub enabled : Bool
+}
+
+#derive(Eq, Debug)
+pub struct BriefingSettings {
+  pub member_mode : Bool
+  pub auto_sources : Bool
+  pub schedule_on : Bool
+  pub hour : Int
+  pub minute : Int
+  pub timezone : String
+  pub sources : Array[BriefingSource]
+}
+
+// The envelope's `settings` (`recommendationEnvelopeSchema`).
+pub fn decode_briefing_settings(v : json::Json, path : String) -> Result[BriefingSettings, DecodeError] {
+  let _ = obj_of(v, path)?
+  let s = match v.get("settings") {
+    Some(x) => x
+    None => return Err(DecodeError::new(path + ".settings", "required"))
+  }
+  let p = path + ".settings"
+  let _ = obj_of(s, p)?
+  let sch = match s.get("schedule") {
+    Some(x) => x
+    None => return Err(DecodeError::new(p + ".schedule", "required"))
+  }
+  let sp = p + ".schedule"
+  let _ = obj_of(sch, sp)?
+  let sources : Array[BriefingSource] = []
+  for i, r in req_array(s, "sources", p)? {
+    let rp = p + ".sources[" + i.to_string() + "]"
+    let _ = obj_of(r, rp)?
+    sources.push(BriefingSource::{
+      connection_id: req_str(r, "connectionId", rp)?,
+      app_name: req_str(r, "appName", rp)?,
+      label: req_str(r, "label", rp)?,
+      enabled: req_bool(r, "enabled", rp)?,
+    })
+  }
+  Ok(BriefingSettings::{
+    member_mode: opt_enum(s, "relevanceMode", p, ["generic", "member"])? == Some("member"),
+    auto_sources: req_bool(s, "autoEnableNewSources", p)?,
+    schedule_on: req_bool(sch, "enabled", sp)?,
+    hour: req_int(sch, "hour", sp)?.to_int(),
+    minute: req_int(sch, "minute", sp)?.to_int(),
+    timezone: req_str(sch, "timezone", sp)?,
+    sources,
+  })
+}
+
+// --- Voice -------------------------------------------------------------------------------------------------------
+
+pub fn voice_line_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/integrations/voice"
+}
+
+pub fn voice_number_path(workspace : String, e164 : String) -> String {
+  voice_line_path(workspace) + "/numbers/" + enc(e164)
+}
+
+pub fn voice_keys_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/voice-api-keys"
+}
+
+pub fn voice_key_path(workspace : String, key : String) -> String {
+  voice_keys_path(workspace) + "/" + enc(key)
+}
+
+#derive(Eq, Debug)
+pub struct VoiceNumber {
+  pub e164 : String
+  pub verified : Bool
+  pub pin_set : Bool
+}
+
+#derive(Eq, Debug)
+pub struct VoiceLine {
+  pub lines : Array[String]
+  pub numbers : Array[VoiceNumber]
+}
+
+pub fn decode_voice_line(v : json::Json, path : String) -> Result[VoiceLine, DecodeError] {
+  let _ = obj_of(v, path)?
+  let lines : Array[String] = []
+  for i, l in req_array(v, "lines", path)? {
+    match l {
+      json::Json::Str(s) => lines.push(s)
+      _ => return Err(DecodeError::new(path + ".lines[" + i.to_string() + "]", "expected string"))
+    }
+  }
+  let numbers : Array[VoiceNumber] = []
+  for i, r in req_array(v, "numbers", path)? {
+    let p = path + ".numbers[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    numbers.push(VoiceNumber::{
+      e164: req_str(r, "e164", p)?,
+      verified: req_enum(r, "status", p, ["verified", "locked"])? == "verified",
+      pin_set: req_bool(r, "pin_set", p)?,
+    })
+  }
+  Ok(VoiceLine::{ lines, numbers })
+}
+
+#derive(Eq, Debug)
+pub struct VoiceKey {
+  pub key_id : String
+  pub name : String
+  pub prefix : String
+  pub active : Bool
+  pub created_at : Option[Double]
+  pub last_used_at : Option[Double]
+}
+
+pub fn decode_voice_key(v : json::Json, path : String) -> Result[VoiceKey, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(VoiceKey::{
+    key_id: req_str(v, "key_id", path)?,
+    name: req_str(v, "name", path)?,
+    prefix: req_str(v, "prefix", path)?,
+    active: req_enum(v, "status", path, ["active", "disabled"])? == "active",
+    created_at: opt_num(v, "created_at", path)?,
+    last_used_at: nullish_num(v, "last_used_at", path)?,
+  })
+}
+
+// The keys' list: `{data: key[]}` or the bare array.
+pub fn decode_voice_keys(v : json::Json, path : String) -> Result[Array[VoiceKey], DecodeError] {
+  let rows = match v {
+    json::Json::Array(xs) => xs
+    _ => req_array(v, "data", path)?
+  }
+  let out : Array[VoiceKey] = []
+  for i, r in rows {
+    out.push(decode_voice_key(r, path + "[" + i.to_string() + "]")?)
+  }
+  Ok(out)
+}
+
+// --- People (task requests) ----------------------------------------------------------------------------------------
+
+pub fn task_request_grants_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/task-request-grants"
+}
+
+pub fn task_request_grant_path(workspace : String, grant : String) -> String {
+  task_request_grants_path(workspace) + "/" + enc(grant)
+}
+
+pub fn task_request_targets_path(workspace : String) -> String {
+  "/v1/comma/task-request-targets?workspace_id=" + enc(workspace)
+}
+
+pub fn task_request_blocks_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/task-request-blocks"
+}
+
+pub fn task_request_block_path(workspace : String, user : String) -> String {
+  task_request_blocks_path(workspace) + "/" + enc(user)
+}
+
+pub fn task_request_send_path(grant : String) -> String {
+  "/v1/comma/task-request-targets/" + enc(grant) + "/requests"
+}
+
+pub fn request_mode_body(auto : Bool) -> json::Json {
+  jobj([("mode", jstr(if auto { "auto_accept" } else { "review" }))])
+}
+
+pub fn block_body(user : String) -> json::Json {
+  jobj([("user_id", jstr(user))])
+}
+
+pub fn send_request_body(content : String, key : String, workspace : String) -> json::Json {
+  let pairs = [("content", jstr(content)), ("client_request_id", jstr(key))]
+  if workspace != "" {
+    pairs.push(("sender_workspace_id", jstr(workspace)))
+  }
+  jobj(pairs)
+}
+
+#derive(Eq, Debug)
+pub struct RequestPerson {
+  pub id : String
+  pub name : Option[String]
+  pub email : Option[String]
+}
+
+fn decode_person(v : json::Json, path : String) -> Result[RequestPerson, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(RequestPerson::{ id: req_str(v, "id", path)?, name: nullish_str(v, "name", path)?, email: nullish_str(v, "email", path)? })
+}
+
+fn opt_person(v : json::Json, key : String, path : String) -> Result[Option[RequestPerson], DecodeError] {
+  match v.get(key) {
+    None | Some(json::Json::Null) => Ok(None)
+    Some(p) => Ok(Some(decode_person(p, path + "." + key)?))
+  }
+}
+
+#derive(Eq, Debug)
+pub struct RequestGrant {
+  pub id : String
+  pub active : Bool
+  pub auto : Bool
+  pub grantee : Option[RequestPerson]
+}
+
+// `grantSchema`; the list is a bare array.
+pub fn decode_request_grants(v : json::Json, path : String) -> Result[Array[RequestGrant], DecodeError] {
+  let rows = match v {
+    json::Json::Array(xs) => xs
+    _ => return Err(DecodeError::new(path, "expected array"))
+  }
+  let out : Array[RequestGrant] = []
+  for i, r in rows {
+    let p = path + "[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(RequestGrant::{
+      id: req_str(r, "id", p)?,
+      active: req_enum(r, "status", p, ["invited", "active", "revoked"])? == "active",
+      auto: req_enum(r, "mode", p, ["review", "auto_accept"])? == "auto_accept",
+      grantee: opt_person(r, "grantee", p)?,
+    })
+  }
+  Ok(out)
+}
+
+#derive(Eq, Debug)
+pub struct RequestTarget {
+  pub grant_id : String
+  pub workspace_name : Option[String]
+  pub owner : Option[RequestPerson]
+}
+
+// `page(targetSchema)`.
+pub fn decode_request_targets(v : json::Json, path : String) -> Result[Array[RequestTarget], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[RequestTarget] = []
+  for i, r in req_array(v, "data", path)? {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let ws = match r.get("workspace") {
+      Some(w) => w
+      None => return Err(DecodeError::new(p + ".workspace", "required"))
+    }
+    let _ = obj_of(ws, p + ".workspace")?
+    out.push(RequestTarget::{
+      grant_id: req_str(r, "grant_id", p)?,
+      workspace_name: nullish_str(ws, "name", p + ".workspace")?,
+      owner: opt_person(ws, "owner", p + ".workspace")?,
+    })
+  }
+  Ok(out)
+}
+
+// `page(personSchema)` of the people blocked.
+pub fn decode_request_people(v : json::Json, path : String) -> Result[Array[RequestPerson], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[RequestPerson] = []
+  for i, r in req_array(v, "data", path)? {
+    out.push(decode_person(r, path + ".data[" + i.to_string() + "]")?)
+  }
+  Ok(out)
+}
+
+// One person of People (`TaskRequestContact`): the grant they hold from this workspace (they send requests here) and
+// its mode, the grant of theirs the person may ask through, blocked in a Team workspace.
+#derive(Eq, Debug)
+pub struct Contact {
+  pub id : String
+  pub name : String
+  pub email : String
+  pub sends : Option[(String, Bool)]
+  pub receives : Option[String]
+  pub blocked : Bool
+}
+
+// `contactsOf` (task-requests.ts:371): each person once, from the targets, the active grants and the blocks.
+pub fn contacts_of(grants : Array[RequestGrant], targets : Array[RequestTarget], blocked : Array[RequestPerson]) -> Array[Contact] {
+  let out : Array[Contact] = []
+  let index = fn(p : RequestPerson) -> Int {
+    for i, c in out {
+      if c.id == p.id {
+        let c2 = Contact::{
+          ..c,
+          name: if c.name == "" { p.name.unwrap_or("") } else { c.name },
+          email: if c.email == "" { p.email.unwrap_or("") } else { c.email },
+        }
+        out[i] = c2
+        return i
+      }
+    }
+    out.push(Contact::{ id: p.id, name: p.name.unwrap_or(""), email: p.email.unwrap_or(""), sends: None, receives: None, blocked: false })
+    out.length() - 1
+  }
+  for t in targets {
+    match t.owner {
+      Some(o) => {
+        let i = index(o)
+        if out[i].receives.is_none() {
+          out[i] = Contact::{ ..out[i], receives: Some(t.grant_id) }
+        }
+      }
+      None => ()
+    }
+  }
+  for g in grants {
+    match (g.active, g.grantee) {
+      (true, Some(p)) => {
+        let i = index(p)
+        out[i] = Contact::{ ..out[i], sends: Some((g.id, g.auto)) }
+      }
+      _ => ()
+    }
+  }
+  for p in blocked {
+    let i = index(p)
+    out[i] = Contact::{ ..out[i], blocked: true }
+  }
+  out
+}
+
+// --- Model & API (`models.ts`, `comma/schemas.ts:1809` selections, `:1898` agent models, `:1910` profiles) ------------
+
+pub fn agent_models_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/agent-models"
+}
+
+pub fn agent_model_path(workspace : String, agent : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/agents/" + enc(agent) + "/model"
+}
+
+pub fn task_model_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/task-model"
+}
+
+pub fn task_place_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/task-place"
+}
+
+pub fn reply_style_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/reply-style"
+}
+
+pub fn model_profiles_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/subscription-accounts"
+}
+
+pub fn router_instructions_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/system-files/instructions"
+}
+
+// A model an agent or a Task runs: Comma's own, or a catalog model through a profile (`catalogSelectionSchema`).
+#derive(Eq, Debug)
+pub enum ModelChoice {
+  Builtin
+  Catalog(String, Option[String])
+  // A runtime's model (the Router only): its id.
+  Runtime(String)
+}
+
+pub fn model_choice_json(c : ModelChoice) -> json::Json {
+  match c {
+    ModelChoice::Builtin | ModelChoice::Runtime(_) => jobj([("kind", jstr("builtin"))])
+    ModelChoice::Catalog(model, profile) =>
+      jobj([
+        ("kind", jstr("catalog")),
+        ("model", jstr(model)),
+        ("reasoning_effort", json::Json::Null),
+        ("allow_paid", json::Json::Bool(false)),
+        ("profile_id", match profile { Some(p) => jstr(p); None => json::Json::Null }),
+      ])
+  }
+}
+
+fn decode_choice(v : Option[json::Json], path : String) -> Result[ModelChoice, DecodeError] {
+  match v {
+    None | Some(json::Json::Null) => Ok(ModelChoice::Builtin)
+    Some(s) => {
+      let _ = obj_of(s, path)?
+      match req_enum(s, "kind", path, ["builtin", "catalog", "runtime"])? {
+        "catalog" => Ok(ModelChoice::Catalog(req_str(s, "model", path)?, nullish_str(s, "profile_id", path)?))
+        "runtime" => Ok(ModelChoice::Runtime(req_str(s, "model", path)?))
+        _ => Ok(ModelChoice::Builtin)
+      }
+    }
+  }
+}
+
+#derive(Eq, Debug)
+pub struct AgentModels {
+  pub router_agent : String
+  pub reply_style : String
+  pub router : ModelChoice
+  pub task : ModelChoice
+  // salix | sandbox | cloud_vm | station
+  pub place : String
+  pub sandboxes : Bool
+  pub cloud_vm_retired : Bool
+}
+
+pub fn decode_agent_models(v : json::Json, path : String) -> Result[AgentModels, DecodeError] {
+  let _ = obj_of(v, path)?
+  let agents = match v.get("agents") { Some(a) => a; None => return Err(DecodeError::new(path + ".agents", "required")) }
+  let router = match agents.get("router") { Some(r) => r; None => return Err(DecodeError::new(path + ".agents.router", "required")) }
+  let rp = path + ".agents.router"
+  let _ = obj_of(router, rp)?
+  let task = match v.get("task_model") { Some(t) => t; None => return Err(DecodeError::new(path + ".task_model", "required")) }
+  // (`.catch`: a server older than the default place leaves it out, Tasks running inside Salix)
+  let (place, sandboxes, retired) = match v.get("task_place") {
+    Some(tp) =>
+      match tp.get("place") {
+        Some(p) => (p.get_str("kind").unwrap_or("salix"), tp.get_bool("sandboxes").unwrap_or(false), tp.get_bool("cloud_vm_retired").unwrap_or(false))
+        None => ("salix", false, false)
+      }
+    None => ("salix", false, false)
+  }
+  Ok(AgentModels::{
+    router_agent: req_str(router, "agent_id", rp)?,
+    reply_style: match router.get_str("reply_style") { Some("concise") => "concise"; _ => "default" },
+    router: decode_choice(router.get("selection"), rp + ".selection")?,
+    task: decode_choice(task.get("selection"), path + ".task_model.selection")?,
+    place,
+    sandboxes,
+    cloud_vm_retired: retired,
+  })
+}
+
+#derive(Eq, Debug)
+pub struct ModelProfile {
+  pub id : String
+  pub name : String
+  pub source : String
+  pub key_hint : Option[String]
+  pub models : Array[String]
+  pub disabled : Bool
+}
+
+pub fn decode_model_profile(v : json::Json, path : String) -> Result[ModelProfile, DecodeError] {
+  let _ = obj_of(v, path)?
+  let source = req_str(v, "source", path)?
+  Ok(ModelProfile::{
+    id: req_str(v, "id", path)?,
+    name: nullish_str(v, "name", path)?.unwrap_or(source),
+    source,
+    key_hint: nullish_str(v, "key_hint", path)?,
+    models: match v.get("models") { Some(json::Json::Array(_)) => opt_str_array(v, "models", path)?.unwrap_or([]); _ => [] },
+    disabled: req_bool(v, "disabled", path)?,
+  })
+}
+
+// A provider API key added (`models.createProfile` without discovery).
+pub fn create_profile_body(source : String, api_key : String, name : String) -> json::Json {
+  let pairs = [("credential_kind", jstr("provider_api_key")), ("source", jstr(source))]
+  if api_key != "" {
+    pairs.push(("api_key", jstr(api_key)))
+  }
+  if name != "" {
+    pairs.push(("name", jstr(name)))
+  }
+  jobj(pairs)
+}
+
+pub fn task_place_body(kind : String) -> json::Json {
+  jobj([("place", jobj([("kind", jstr(kind))]))])
+}
+
+// `routerInstructionsSchema`: the text and its hash.
+pub fn decode_instructions(v : json::Json, path : String) -> Result[(String, Option[String]), DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok((req_str(v, "content", path)?, nullish_str(v, "hash", path)?))
+}
+
+pub fn instructions_body(content : String, hash : Option[String]) -> json::Json {
+  match hash {
+    Some(h) => jobj([("content", jstr(content)), ("expected_hash", jstr(h))])
+    None => jobj([("content", jstr(content))])
+  }
+}

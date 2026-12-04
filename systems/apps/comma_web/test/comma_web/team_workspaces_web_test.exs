@@ -52,6 +52,9 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     @impl true
     def get_org_icon(org_id), do: call(:get_org_icon, org_id)
+
+    @impl true
+    def record_colleague_block(params), do: call(:record_colleague_block, params)
   end
 
   setup do
@@ -286,6 +289,182 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     assert %{"grant" => %{"mode" => "review"}} = Jason.decode!(connect_conn.resp_body)
   end
 
+  test "a member's billing summary counts the team pool in the current service window, as the admin console does" do
+    {user, token} = create_user_and_token!("pool_window")
+    org_id = unique("org_pool_window")
+    team_ws = provision_active_team!(user, org_id, "Window Corp", "bft_pool_window")
+    pool = BillingCore.TeamWorkspacePools.pool_billing_account_id(org_id)
+    now = SystemsClock.utc_now()
+    period_start = DateTime.add(now, -3_600)
+    period_end = DateTime.add(now, 25 * 86_400)
+
+    # A grant carried over from earlier windows, 60M of it used there, and a
+    # prepaid pack.
+    for {key, credits, expires_at} <- [
+          {"carried", 100_000_000, DateTime.add(now, 40 * 86_400)},
+          {"prepaid", 50_000_000, nil}
+        ] do
+      {:ok, _} =
+        BillingCore.Credits.issue_grant(%{
+          repo: BillingCore.Repo,
+          billing_account_id: pool,
+          credits: credits,
+          valid_from: DateTime.add(now, -60 * 86_400),
+          expires_at: expires_at,
+          source_type: "manual_contract",
+          source_id: "test:#{org_id}:#{key}",
+          source_event_id: "test:#{org_id}:#{key}",
+          idempotency_key: "test:#{org_id}:#{key}"
+        })
+    end
+
+    sql! = &Ecto.Adapters.SQL.query!(BillingCore.Repo, &1, &2)
+
+    sql!.(
+      "UPDATE credit_grants SET remaining_credits = 40000000 WHERE source_id = $1",
+      ["test:#{org_id}:carried"]
+    )
+
+    sql!.(
+      """
+      INSERT INTO team_workspace_pool_windows
+        (id, org_id, pool_billing_account_id, window_index, period_start, period_end, inserted_at)
+      VALUES ($1, $2, $3, 0, $4, $5, $6)
+      """,
+      ["tpw_#{org_id}", org_id, pool, period_start, period_end, now]
+    )
+
+    sql!.(
+      """
+      INSERT INTO team_workspace_member_usage_windows
+        (org_id, bft_user_id, window_id, member_billing_account_id, period_start, period_end,
+         used_credits, pool_debited_credits, updated_at)
+      VALUES ($1, 'bft_pool_window', $2, $3, $4, $5, 7000000, 7000000, $6)
+      """,
+      [org_id, "tpw_#{org_id}", team_ws["billing_account_id"], period_start, period_end, now]
+    )
+
+    conn = call_router(:get, "/v1/comma/workspaces/#{team_ws["id"]}/billing/summary", token)
+    assert conn.status == 200
+    team_pool = Jason.decode!(conn.resp_body)["team_pool"]
+
+    {:ok, %{pool: admin}} = BillingCore.TeamWorkspacePools.get_org_usage_snapshot(org_id, now)
+
+    assert team_pool["pool_used_credits"] == admin.used_credits
+    assert team_pool["pool_used_credits"] == 7_000_000
+    assert team_pool["pool_remaining_credits"] == 90_000_000
+    assert team_pool["pool_total_credits"] == 97_000_000
+    assert team_pool["pool_prepaid_credits"] == 50_000_000
+
+    assert {:ok, start_at, 0} = DateTime.from_iso8601(team_pool["period_start"])
+    assert {:ok, end_at, 0} = DateTime.from_iso8601(team_pool["period_end"])
+    assert DateTime.compare(start_at, period_start) == :eq
+    assert DateTime.compare(end_at, period_end) == :eq
+  end
+
+  test "a member's billing summary reads seats from the org's own account" do
+    billing_sql! = &Ecto.Adapters.SQL.query!(BillingCore.Repo, &1, &2)
+
+    own_account! = fn org_id, account_id ->
+      :ok =
+        BillingCore.Accounts.ensure_account(%{
+          repo: BillingCore.Repo,
+          billing_account_id: account_id,
+          surface: "bridge",
+          product_owner_type: "organization",
+          product_owner_id: org_id
+        })
+    end
+
+    summary = fn org_id, prefix ->
+      {user, token} = create_user_and_token!(prefix)
+      team_ws = provision_active_team!(user, org_id, "Seats Corp", "bft_" <> prefix)
+      conn = call_router(:get, "/v1/comma/workspaces/#{team_ws["id"]}/billing/summary", token)
+      assert conn.status == 200
+      Jason.decode!(conn.resp_body)["team_pool"]
+    end
+
+    # An unmanaged org has no seat licensing; that is not a billing outage.
+    unmanaged = unique("org_seats_unmanaged")
+    own_account!.(unmanaged, BillingCore.TeamWorkspacePools.org_billing_account_id(unmanaged))
+
+    assert %{"purchased_seats" => nil, "seats_unavailable" => false} =
+             summary.(unmanaged, "seats_unmanaged")
+
+    # A legacy org's seats are paid on its `bridge-ba-*` account.
+    legacy = unique("org_seats_legacy")
+    legacy_account = "bridge-ba-" <> legacy
+    own_account!.(legacy, legacy_account)
+    now = SystemsClock.utc_now()
+
+    billing_sql!.(
+      "UPDATE billing_accounts SET teams_subscription_required = true WHERE id = $1",
+      [legacy_account]
+    )
+
+    billing_sql!.(
+      """
+      INSERT INTO billing_packages (code, surface, name, status, inserted_at, updated_at)
+      VALUES ('bridge_teams_seat_quarterly', 'bridge', 'Teams', 'active', now(), now())
+      ON CONFLICT (code) DO NOTHING
+      """,
+      []
+    )
+
+    billing_sql!.(
+      """
+      INSERT INTO billing_package_versions (
+        id, package_code, version, surface, kind, billing_period, grant_credits,
+        grant_period, currency, amount_minor, usage_policy, effective_at, status, inserted_at
+      ) VALUES (
+        'pkgv_bridge_teams_2026_11', 'bridge_teams_seat_quarterly', '2026-11', 'bridge',
+        'subscription', 'quarter', 0, 'current_period', 'usd', 24000, '{}'::jsonb,
+        '2026-01-01 00:00:00Z'::timestamptz, 'active', now()
+      )
+      ON CONFLICT (package_code, version) DO NOTHING
+      """,
+      []
+    )
+
+    billing_sql!.(
+      """
+      INSERT INTO billing_subscriptions (
+        id, billing_account_id, surface, product_owner_type, product_owner_id,
+        package_code, package_version, source_type, source_id, source_event_id,
+        idempotency_key, source_metadata, status, inserted_at, updated_at
+      ) VALUES ($1, $2, 'bridge', 'organization', $3, 'bridge_teams_seat_quarterly', '2026-11',
+        'stripe_subscription', $1, $1, $1, '{}'::jsonb, 'active', now(), now())
+      """,
+      ["sub_" <> legacy, legacy_account, legacy]
+    )
+
+    billing_sql!.(
+      """
+      INSERT INTO billing_subscription_cycles (
+        id, subscription_id, billing_account_id, package_code, package_version,
+        cycle_key, period_start, period_end, grant_idempotency_key,
+        source_event_id, grant_source_type, source_metadata, status, inserted_at, updated_at
+      ) VALUES ($1, $2, $3, 'bridge_teams_seat_quarterly', '2026-11', $1, $4, $5, $1, $1,
+        'subscription_cycle', $6::jsonb, 'issued', now(), now())
+      """,
+      [
+        "cycle_" <> legacy,
+        "sub_" <> legacy,
+        legacy_account,
+        DateTime.add(now, -3_600, :second),
+        DateTime.add(now, 86_400, :second),
+        %{"payment_sources" => %{"pay_1" => %{"state" => "paid", "teams_seats" => 7}}}
+      ]
+    )
+
+    assert %{"purchased_seats" => 7, "seats_unavailable" => false} =
+             summary.(legacy, "seats_legacy")
+
+    # Provisioning the member recorded the pool on the org's own account.
+    assert BillingCore.TeamWorkspacePools.pool_org_billing_account_id(BillingCore.Repo, legacy) ==
+             legacy_account
+  end
+
   # Serves one avatar image, whatever its key.
   defmodule AvatarStorage do
     @moduledoc false
@@ -390,6 +569,137 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
       assert is_integer(wait) and wait > 0
     end
+  end
+
+  test "a colleague sends to a Team Workspace without Connect, a block refuses them for good, and unblocking restores" do
+    org_id = unique("org_block")
+    {owner, owner_token} = create_user_and_token!("block_owner")
+    {colleague, colleague_token} = create_user_and_token!("block_colleague")
+    tenant = Ids.new_tenant_id()
+    owner_ws = provision_active_team!(owner, org_id, "Example Org", unique("bft_owner"), tenant)
+
+    colleague_ws =
+      provision_active_team!(colleague, org_id, "Example Org", unique("bft_colleague"), tenant)
+
+    test_pid = self()
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeCftBridge)
+
+    FakeCftBridge.set_handler(fn :record_colleague_block, params ->
+      send(test_pid, {:audit, params.action, params.comma_user_id})
+      :ok
+    end)
+
+    targets = fn ->
+      conn =
+        call_router(
+          :get,
+          "/v1/comma/task-request-targets?workspace_id=#{colleague_ws["id"]}",
+          colleague_token
+        )
+
+      assert conn.status == 200
+      Jason.decode!(conn.resp_body)["data"]
+    end
+
+    send_to = fn grant_id, key ->
+      call_router(
+        :post,
+        "/v1/comma/task-request-targets/#{URI.encode_www_form(grant_id)}/requests",
+        colleague_token,
+        %{
+          "content" => "Review the sample sheet.",
+          "client_request_id" => key,
+          "sender_workspace_id" => colleague_ws["id"]
+        }
+      )
+    end
+
+    # No Connect: the owner's Team Workspace is already a target, and the first request makes its grant.
+    assert [%{"grant_id" => implicit, "workspace" => %{"id" => owner_ws_id}}] = targets.()
+    assert owner_ws_id == owner_ws["id"]
+    first = send_to.(implicit, "req-1")
+    assert first.status == 201
+    assert %{"status" => "pending"} = Jason.decode!(first.resp_body)
+
+    [%{"grant_id" => grant_id}] = targets.()
+    refute grant_id == implicit
+
+    # The owner blocks: the waiting request is declined, the grant is gone, and no way back in works.
+    block =
+      call_router(
+        :post,
+        "/v1/comma/workspaces/#{owner_ws["id"]}/task-request-blocks",
+        owner_token,
+        %{"user_id" => colleague["id"]}
+      )
+
+    assert block.status == 200
+    assert_received {:audit, "blocked", owner_id}
+    assert owner_id == owner["id"]
+
+    assert [] = targets.()
+
+    assert Repo.one!(
+             from(r in TaskRequest,
+               where: r.sender_user_id == ^colleague["id"],
+               select: r.status
+             )
+           ) == "declined"
+
+    assert send_to.(grant_id, "req-2").status == 404
+    blocked = send_to.(implicit, "req-3")
+    assert blocked.status == 403
+    assert Jason.decode!(blocked.resp_body)["error"] == "task_request_blocked"
+
+    reconnect =
+      call_router(
+        :post,
+        "/v1/comma/workspaces/#{colleague_ws["id"]}/team-colleagues/connect",
+        colleague_token,
+        %{"colleague_workspace_id" => owner_ws["id"]}
+      )
+
+    assert reconnect.status == 403
+
+    listed =
+      call_router(:get, "/v1/comma/workspaces/#{owner_ws["id"]}/task-request-blocks", owner_token)
+
+    assert [%{"id" => blocked_id}] = Jason.decode!(listed.resp_body)["data"]
+    assert blocked_id == colleague["id"]
+
+    # Unblocked, the colleague reaches the Workspace again.
+    unblock =
+      call_router(
+        :delete,
+        "/v1/comma/workspaces/#{owner_ws["id"]}/task-request-blocks/#{colleague["id"]}",
+        owner_token
+      )
+
+    assert unblock.status == 200
+    assert_received {:audit, "unblocked", _owner}
+    assert [%{"grant_id" => again}] = targets.()
+    assert send_to.(again, "req-4").status == 201
+  end
+
+  test "only the owner of a Team Workspace blocks for it" do
+    org_id = unique("org_block_owner")
+    {owner, _owner_token} = create_user_and_token!("block_only_owner")
+    {colleague, colleague_token} = create_user_and_token!("block_not_owner")
+    tenant = Ids.new_tenant_id()
+    owner_ws = provision_active_team!(owner, org_id, "Example Org", unique("bft_o"), tenant)
+
+    _colleague_ws =
+      provision_active_team!(colleague, org_id, "Example Org", unique("bft_c"), tenant)
+
+    conn =
+      call_router(
+        :post,
+        "/v1/comma/workspaces/#{owner_ws["id"]}/task-request-blocks",
+        colleague_token,
+        %{"user_id" => colleague["id"]}
+      )
+
+    assert conn.status in [403, 404]
   end
 
   test "team workspace rejects personal LLM subscription accounts, API keys and model discovery" do
@@ -530,11 +840,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
       "provider_context" => %{"channel_id" => "C_VAMO", "thread_ts" => "1700.1"}
     }
 
-    ctx = %{
-      group_id: "grp_cft_vamo",
-      tenant_id: "tnt_#{org_id}",
-      trusted_origin: origin
-    }
+    ctx = %{group_id: "grp_cft_vamo", tenant_id: "tnt_#{org_id}", acting: {:person, origin, nil}}
 
     # External/mixed audience (Vamo): refuses exposing employee directory
     FakeCftBridge.set_handler(fn :resolve_member_binding, params ->
@@ -640,14 +946,14 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     assert {:ok, %{"swarms" => [%{"id" => "swm_1"}]}} =
              CftBridgeTools.swarms(%{
                group_id: team_ws["default_group_id"],
-               trusted_origin: origin
+               acting: {:person, origin, nil}
              })
 
     # Personal workspace is forbidden
     assert {:error, :forbidden} =
              CftBridgeTools.swarms(%{
                group_id: personal_ws["default_group_id"],
-               trusted_origin: origin
+               acting: {:person, origin, nil}
              })
 
     # The owner's id without a person-authored seal, or under a schedule,
@@ -674,7 +980,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
       assert {:error, :forbidden} =
                CftBridgeTools.swarms(%{
                  group_id: team_ws["default_group_id"],
-                 trusted_origin: unsealed
+                 acting: {:person, unsealed, nil}
                })
     end
   end
@@ -731,13 +1037,15 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     ctx = %{
       tenant_id: "ten_cft_offline",
       group_id: "grp_cft_offline",
-      trusted_origin: %{
-        "provider" => "slack",
-        "source_message_id" => "msg_off",
-        "agent_group_id" => "grp_cft_offline",
-        "principal_ref" => %{"connect_id" => "conn_1", "subject_id" => "U_ALICE"},
-        "provider_context" => %{"channel_id" => "C1", "thread_ts" => "1.1"}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "slack",
+           "source_message_id" => "msg_off",
+           "agent_group_id" => "grp_cft_offline",
+           "principal_ref" => %{"connect_id" => "conn_1", "subject_id" => "U_ALICE"},
+           "provider_context" => %{"channel_id" => "C1", "thread_ts" => "1.1"}
+         }, nil}
     }
 
     assert {:error, :bft_subsystem_unavailable} = TaskRequestTools.targets(ctx)
@@ -746,13 +1054,15 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     feishu_ctx = %{
       tenant_id: "ten_feishu_1",
       group_id: "grp_feishu_1",
-      trusted_origin: %{
-        "provider" => "feishu",
-        "source_message_id" => "msg_fs",
-        "agent_group_id" => "grp_feishu_1",
-        "principal_ref" => %{"connect_id" => "conn_fs", "subject_id" => "ou_123"},
-        "provider_context" => %{"chat_id" => "oc_1", "sender_open_id" => "ou_123"}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "feishu",
+           "source_message_id" => "msg_fs",
+           "agent_group_id" => "grp_feishu_1",
+           "principal_ref" => %{"connect_id" => "conn_fs", "subject_id" => "ou_123"},
+           "provider_context" => %{"chat_id" => "oc_1", "sender_open_id" => "ou_123"}
+         }, nil}
     }
 
     FakeCftBridge.set_handler(fn :resolve_member_binding, params ->
@@ -879,14 +1189,16 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     invalid_type_ctx = %{
       tenant_id: "ten_feishu_2",
       group_id: "grp_feishu_2",
-      trusted_origin: %{
-        "provider" => "feishu",
-        "provider_subject_type" => "bogus_type",
-        "source_message_id" => "msg_bogus",
-        "agent_group_id" => "grp_feishu_2",
-        "principal_ref" => %{"connect_id" => "conn_fs", "subject_id" => "ou_999"},
-        "provider_context" => %{"chat_id" => "oc_1", "sender_open_id" => "ou_999"}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "feishu",
+           "provider_subject_type" => "bogus_type",
+           "source_message_id" => "msg_bogus",
+           "agent_group_id" => "grp_feishu_2",
+           "principal_ref" => %{"connect_id" => "conn_fs", "subject_id" => "ou_999"},
+           "provider_context" => %{"chat_id" => "oc_1", "sender_open_id" => "ou_999"}
+         }, nil}
     }
 
     FakeCftBridge.set_handler(fn :resolve_member_binding, params ->
@@ -896,7 +1208,10 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     assert {:error, :invalid_subject_type} = TaskRequestTools.targets(invalid_type_ctx)
 
-    blank_type_ctx = put_in(invalid_type_ctx, [:trusted_origin, "provider_subject_type"], "   ")
+    blank_type_ctx =
+      update_in(invalid_type_ctx, [:acting], fn {kind, origin, source} ->
+        {kind, put_in(origin, ["provider_subject_type"], "   "), source}
+      end)
 
     FakeCftBridge.set_handler(fn :resolve_member_binding, params ->
       assert params.provider_subject_type == ""
@@ -906,7 +1221,9 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     assert {:error, :invalid_subject_type} = TaskRequestTools.targets(blank_type_ctx)
 
     non_string_type_ctx =
-      put_in(invalid_type_ctx, [:trusted_origin, "provider_subject_type"], 123)
+      update_in(invalid_type_ctx, [:acting], fn {kind, origin, source} ->
+        {kind, put_in(origin, ["provider_subject_type"], 123), source}
+      end)
 
     FakeCftBridge.set_handler(fn :resolve_member_binding, params ->
       assert params.provider_subject_type == 123
@@ -918,13 +1235,15 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     mismatch_ctx = %{
       tenant_id: "ten_feishu_3",
       group_id: "grp_feishu_3",
-      trusted_origin: %{
-        "provider" => "feishu",
-        "source_message_id" => "msg_mm",
-        "agent_group_id" => "grp_feishu_3",
-        "principal_ref" => %{"connect_id" => "conn_fs", "subject_id" => "other_id"},
-        "provider_context" => %{"chat_id" => "oc_1", "sender_open_id" => "ou_different"}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "feishu",
+           "source_message_id" => "msg_mm",
+           "agent_group_id" => "grp_feishu_3",
+           "principal_ref" => %{"connect_id" => "conn_fs", "subject_id" => "other_id"},
+           "provider_context" => %{"chat_id" => "oc_1", "sender_open_id" => "ou_different"}
+         }, nil}
     }
 
     FakeCftBridge.set_handler(fn :resolve_member_binding, params ->
@@ -1457,6 +1776,124 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
                403
 
       refute_received :icon_read
+    end
+  end
+
+  describe "Team Workspace feature flag" do
+    setup do
+      for key <- [:team_workspaces_enabled, :team_workspaces_org_ids] do
+        previous = SystemsRuntime.get_env(:comma_core, key)
+
+        on_exit(fn ->
+          if is_nil(previous),
+            do: SystemsRuntime.delete_env(:comma_core, key),
+            else: SystemsRuntime.put_env(:comma_core, key, previous)
+        end)
+      end
+
+      SystemsRuntime.put_env(:comma_core, :team_workspaces_enabled, false)
+      SystemsRuntime.put_env(:comma_core, :team_workspaces_org_ids, [])
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeCftBridge)
+      :ok
+    end
+
+    defp listed(token) do
+      conn = call_router(:get, "/v1/comma/workspaces", token)
+      assert conn.status == 200
+      body = Jason.decode!(conn.resp_body)
+      {Enum.map(body["data"], & &1["kind"]), body["can_create_team_workspace"]}
+    end
+
+    defp invite_handler(user, invited_org_id, test_pid) do
+      user_id = user["id"]
+
+      fn
+        :claim_pending_bindings, _ ->
+          {:ok, 0}
+
+        :list_pending_invitations, ^user_id ->
+          {:ok,
+           [
+             %{
+               "binding_id" => "bnd_flag",
+               "binding_version" => 1,
+               "org_id" => invited_org_id,
+               "org_name" => "Invite Corp",
+               "comma_email" => user["email"],
+               "invited_at" => "2026-12-04T00:00:00Z"
+             }
+           ]}
+
+        op, args ->
+          send(test_pid, {:cft_call, op, args})
+          {:error, :unexpected}
+      end
+    end
+
+    test "while off, a member neither lists, opens, creates nor is invited to a Team Workspace" do
+      {user, token} = create_user_and_token!("flag_off")
+      {:ok, standard} = Workspaces.create_for_user(user["id"], %{"name" => "Mine"})
+
+      from(w in Workspace, where: w.id == ^standard["id"])
+      |> Repo.update_all(set: [status: "active"])
+
+      team = provision_active_team!(user, unique("flag_org"), "Acme", "bft_flag_off")
+      FakeCftBridge.set_handler(invite_handler(user, unique("flag_invite"), self()))
+
+      assert listed(token) == {["standard"], false}
+      assert call_router(:get, "/v1/comma/workspaces/#{team["id"]}", token).status == 404
+
+      assert call_router(:get, "/v1/comma/workspaces/#{team["id"]}/team-colleagues", token).status ==
+               404
+
+      create = call_router(:post, "/v1/comma/me/team-workspaces", token, %{"name" => "New Co"})
+      assert create.status == 403
+      assert Jason.decode!(create.resp_body)["error"] == "team_workspaces_unavailable"
+
+      slug =
+        call_router(:get, "/v1/comma/me/team-workspaces/slug-availability?slug=new-co", token)
+
+      assert slug.status == 403
+
+      invitations = call_router(:get, "/v1/comma/me/team-workspace-invitations", token)
+      assert %{"invitations" => []} = Jason.decode!(invitations.resp_body)
+
+      accept =
+        call_router(:post, "/v1/comma/me/team-workspace-invitations/bnd_flag/accept", token, %{
+          "binding_version" => 1
+        })
+
+      assert accept.status == 404
+      refute_received {:cft_call, _op, _args}
+
+      # Nothing was suspended: the Team Workspace is still there for when the flag turns on.
+      assert {:ok, %{"status" => "active"}} = Workspaces.get(team["id"])
+      SystemsRuntime.put_env(:comma_core, :team_workspaces_enabled, true)
+      assert listed(token) == {["standard", "team"], true}
+    end
+
+    test "an opened Organization shows its Team Workspace and invitations to its members, and an admin has all" do
+      {user, token} = create_user_and_token!("flag_org")
+      org_id = unique("flag_open_org")
+      invited_org_id = unique("flag_open_invite")
+      provision_active_team!(user, org_id, "Acme", "bft_flag_org")
+      FakeCftBridge.set_handler(invite_handler(user, invited_org_id, self()))
+
+      SystemsRuntime.put_env(:comma_core, :team_workspaces_org_ids, [org_id, invited_org_id])
+      assert listed(token) == {["team"], false}
+      invitations = call_router(:get, "/v1/comma/me/team-workspace-invitations", token)
+
+      assert %{"invitations" => [%{"binding_id" => "bnd_flag"}]} =
+               Jason.decode!(invitations.resp_body)
+
+      SystemsRuntime.put_env(:comma_core, :team_workspaces_org_ids, [])
+
+      {:ok, admin} =
+        Comma.Accounts.create_user(%{"email" => "#{unique("flag_admin")}@comma.surf"})
+
+      {:ok, admin_session} = Comma.Accounts.create_session(admin["id"], [])
+      provision_active_team!(admin, unique("flag_admin_org"), "Internal", "bft_flag_admin")
+      assert listed(admin_session["token"]) == {["team"], true}
     end
   end
 end

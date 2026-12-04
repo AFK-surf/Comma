@@ -340,6 +340,61 @@ defmodule SalixStore.StationTaskIndexTest do
     assert page_of.(query: "_") == {[], false}
   end
 
+  test "query matches Monoid (still.fail) chat links across origins, path forms, and session keys" do
+    Repo.query!("TRUNCATE salix_stillfail_stations")
+    {:ok, sf} = SalixStore.StillfailStations.ensure(@tenant, @group, "dev_sf")
+
+    ws = "01M3KMWTQNRGFX3QYM1SQ4FD8E"
+    st = "ac491e50f53506ca5e367ef01f6fd6db81e0b844172550d38249e84e18cd12f0"
+
+    {:ok, _} =
+      StationTaskIndex.apply_page(
+        sf,
+        "dev_sf",
+        page(
+          "s1",
+          [
+            row("10", 1, %{
+              "last_activity_at" => 4_000,
+              "title" => "First chat",
+              "url" => "https://app.still.fail/o/#{ws}/#{st}/chat%3Ac-a9be46"
+            }),
+            row("11", 2, %{
+              "last_activity_at" => 5_000,
+              "title" => "Prefix sibling",
+              "url" => "https://app.still.fail/o/#{ws}/#{st}/chat%3Ac-a9be46999"
+            }),
+            row("12", 3, %{
+              "last_activity_at" => 6_000,
+              "title" => "Legacy link",
+              "url" => "https://app.monoid.zone/chats/c-legacy"
+            })
+          ],
+          reset: true
+        )
+      )
+
+    page_of = fn query ->
+      {rows, more?} = StationTaskIndex.page_group(@group, source: "stillfail", query: query)
+      {Enum.map(rows, & &1.thread), more?}
+    end
+
+    # Cross-origin /o/ link (youdid.wtf vs still.fail) matches exact chat, not prefix sibling.
+    assert page_of.("https://app.youdid.wtf/o/#{ws}/#{st}/chat%3Ac-a9be46") == {["10"], false}
+    # Unencoded colon, query params, and fragment on another Monoid host still match.
+    assert page_of.("https://app.monoid.build/o/#{ws}/#{st}/chat:c-a9be46?entry=5#top") ==
+             {["10"], false}
+
+    # /w/<ws>/s/<station>/chats/<key> matches stored /o/ link.
+    assert page_of.("https://app.youdid.wtf/w/#{ws}/s/#{st}/chats/chat%3Ac-a9be46") ==
+             {["10"], false}
+
+    # Raw session key with colon matches percent-encoded stored URL.
+    assert page_of.("chat:c-a9be46999") == {["11"], false}
+    # Single-station /chats/<key> URL matches across hosts.
+    assert page_of.("https://app.youdid.wtf/chats/c-legacy") == {["12"], false}
+  end
+
   test "members list every Comma station's Task and exclude still.fail chats" do
     Repo.query!("TRUNCATE salix_stillfail_stations")
 

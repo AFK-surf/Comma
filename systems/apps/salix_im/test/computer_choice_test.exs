@@ -510,4 +510,58 @@ defmodule SalixIM.ComputerChoicePlacementTest do
     assert {:ok, %{runs_on: %{"kind" => "station", "device_id" => "dev_mbp"}, source: :default}} =
              TaskPlacement.resolve(scope, worker, params, false)
   end
+
+  # A CMFT machine that takes every input and acks at once.
+  defmodule CmftMachine do
+    def maybe_dispatch_staged_delivery(_agent_id, _entry, _opts),
+      do: {:cmft_forward, fn -> {:ok, %{"ok" => true}} end}
+  end
+
+  test "a Slack message at Slack's whole length keeps its words for the computer choice of a CMFT tool call",
+       %{worker: worker} do
+    previous = SystemsRuntime.get_env(:salix_agent, :cmft_inbound_dispatcher)
+    SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, CmftMachine)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :cmft_inbound_dispatcher)
+    end)
+
+    session_id = "ses1_0000000000000093001"
+    # 22,061 characters, about 66 KB: the computer is named only at the end.
+    named = "在 MacBook Pro 上跑"
+    text = String.duplicate("跑", 22_061 - String.length(named)) <> named
+    assert String.length(text) == 22_061
+    assert byte_size(text) > 64 * 1024
+    origin = external_origin("slack", text, message_id: "slack_long")
+
+    assert {:ok, :committed, []} =
+             SalixAgent.AgentActor.SessionDelivery.stage(
+               worker,
+               %{
+                 source_message_id: "slack_long",
+                 payload: %{
+                   session_id: session_id,
+                   kind: "user",
+                   role: "user",
+                   content: text,
+                   trusted_origin: origin
+                 }
+               },
+               cmft_check: true
+             )
+
+    assert {:ok, %{"slack_long" => kept}, _info} =
+             SalixAgent.ExternalToolCall.resolve_origins(worker, session_id, ["slack_long"])
+
+    assert kept["source_text"] == text
+
+    assert :ok =
+             ComputerChoice.check(
+               %{computer_choice: kept},
+               %{},
+               %{"kind" => "station", "device_id" => "dev_mbp"}
+             )
+  end
 end

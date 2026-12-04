@@ -362,7 +362,7 @@ defmodule SalixIM.PlatformMessage do
     allowed = List.wrap(context["source_message_ids"])
 
     origins =
-      (List.wrap(context["trusted_origins"]) ++ List.wrap(context["trusted_origin"]))
+      (List.wrap(context["trusted_origins"]) ++ List.wrap(SalixStore.ActingPerson.origin(context)))
       |> Enum.filter(&is_map/1)
       |> Enum.uniq()
 

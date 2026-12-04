@@ -1,0 +1,293 @@
+defmodule SalixAgent.ScheduleReceiptTest do
+  @moduledoc """
+  The confirmation a person gets from the platform after a Router creates a
+  schedule for them (`SalixAgent.Tools.ScheduleReceipt`), through the real
+  `schedule.create` dispatch.
+  """
+  use SystemsClock.Case, async: false
+
+  alias SalixAgent.{SessionToolDispatch, ToolDisclosure}
+  alias SalixAgent.Tools.ScheduleReceipt
+
+  # 2026-12-06 (a Sunday) 01:00 UTC, 09:00 in Shanghai.
+  @next_fire 1_796_518_800_000
+  @week 7 * 24 * 3_600_000
+
+  defmodule Store do
+    @moduledoc false
+    def create(id, params) do
+      record = params |> Map.new(fn {k, v} -> {to_string(k), v} end) |> Map.put("id", id)
+      SystemsRuntime.Proc.send(owner(), {:created, record})
+      {:ok, record}
+    end
+
+    # A weekly schedule: the next fire after the last one is a week later.
+    def next_fire_ms(%{"last_run" => last}) when is_integer(last), do: last + 7 * 24 * 3_600_000
+    def next_fire_ms(_schedule), do: 1_796_518_800_000
+
+    defp owner, do: SystemsRuntime.get_env(:salix_agent, :schedule_receipt_test_pid)
+  end
+
+  defmodule IM do
+    @moduledoc false
+    @behaviour SalixAgent.Tools.ImRouter
+
+    @apis %{
+      "lark" => {"lark.send_message", ~w(chat_id reply_to text)},
+      "feishu" => {"feishu.reply_text", ~w(chat_id chat_type message_id reply_in_thread text)},
+      "slack" => {"slack.reply_message", ~w(channel thread_ts text)}
+    }
+
+    @impl true
+    def list_connects(_agent_id),
+      do:
+        {:ok,
+         [
+           %{"connect_id" => "lk1", "provider" => "lark"},
+           %{"connect_id" => "fs1", "provider" => "feishu"},
+           %{"connect_id" => "sl1", "provider" => "slack"}
+         ]}
+
+    @impl true
+    def provider_manual(provider) do
+      case @apis[provider] do
+        {name, fields} ->
+          {:ok,
+           %{
+             "provider" => provider,
+             "apis" => [
+               %{
+                 "name" => name,
+                 "roles" => ["router", "worker"],
+                 "safety" => "write",
+                 "description" => "Send a message.",
+                 "input_schema" => %{
+                   "type" => "object",
+                   "properties" => Map.new(fields, &{&1, %{}})
+                 }
+               }
+             ]
+           }}
+
+        nil ->
+          {:error, :unsupported}
+      end
+    end
+
+    def provider_manual(provider, _agent_id), do: provider_manual(provider)
+
+    @impl true
+    def call_api(_agent_id, provider, api, args) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.get_env(:salix_agent, :schedule_receipt_test_pid),
+        {:sent, provider, api, args["params"]}
+      )
+
+      case SystemsRuntime.get_env(:salix_agent, :schedule_receipt_test_send) do
+        :fail -> {:error, "provider is down"}
+        _ -> {:ok, %{"message_id" => "om_receipt", "chat_id" => "oc_team", "ts" => "2.0"}}
+      end
+    end
+  end
+
+  setup do
+    keys = [:schedules_mod, :im_provider_mod]
+    previous = Map.new(keys, &{&1, SystemsRuntime.get_env(:salix_agent, &1)})
+    SystemsRuntime.put_env(:salix_agent, :schedules_mod, Store)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, IM)
+    SystemsRuntime.put_env(:salix_agent, :schedule_receipt_test_pid, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      SystemsRuntime.delete_env(:salix_agent, :schedule_receipt_test_pid)
+      SystemsRuntime.delete_env(:salix_agent, :schedule_receipt_test_send)
+
+      for {key, value} <- previous do
+        if value,
+          do: SystemsRuntime.put_env(:salix_agent, key, value),
+          else: SystemsRuntime.delete_env(:salix_agent, key)
+      end
+    end)
+  end
+
+  @lark %{
+    "provider" => "lark",
+    "source_actor_type" => "provider_user",
+    "source_message_id" => "im_provider:lark:om_ask",
+    "agent_group_id" => "grp1",
+    "source_text" => "每周日早上 9 点提醒大家交周报",
+    "provider_context" => %{
+      "connect_id" => "lk1",
+      "chat_id" => "oc_team",
+      "chat_type" => "group",
+      "message_id" => "om_ask"
+    }
+  }
+
+  @weekly %{
+    "prompt" => "send the weekly report reminder",
+    "cron" => "0 9 * * 0",
+    "timezone" => "Asia/Shanghai",
+    "title" => "周报提醒 · 全员"
+  }
+
+  test "a person who asked in Lark gets the confirmation with two dated fire times" do
+    result = create(@weekly, ctx_for(@lark))
+
+    refute result.error
+
+    assert %{"receipt" => %{"status" => "sent"}, "name" => "周报提醒 · 全员"} =
+             Jason.decode!(result.content)
+
+    assert_received {:created, %{"name" => "周报提醒 · 全员"}}
+    assert_received {:sent, "lark", "lark.send_message", params}
+    assert params["chat_id"] == "oc_team"
+    assert params["reply_to"] == "om_ask"
+
+    assert params["text"] ==
+             "⏰ 定时已建好：周报提醒 · 全员\n下次：2026-12-06 周日 09:00，再下次：2026-12-13 周日 09:00（Asia/Shanghai）"
+
+    # The confirmation is not the Router's answer: no egress fact of it rides
+    # on the result, so the person's pending reply stays open.
+    refute Enum.any?(List.wrap(result[:events]), &egress?/1)
+
+    # The same send made as the Router's own call carries one.
+    [direct] =
+      SessionToolDispatch.execute(
+        [
+          %{
+            "id" => "d1",
+            "name" => "im_api.lark.send_message",
+            "args" => %{
+              "connect_id" => "lk1",
+              "chat_id" => "oc_team",
+              "reply_to" => "om_ask",
+              "text" => "Done"
+            }
+          }
+        ],
+        ctx_for(@lark)
+      )
+
+    assert Enum.any?(List.wrap(direct[:events]), &egress?/1)
+  end
+
+  defp egress?(event), do: is_map(event) and Map.has_key?(event, "egress")
+
+  test "a person who asked in Feishu or Slack gets it under their message too" do
+    feishu = %{
+      @lark
+      | "provider" => "feishu",
+        "source_message_id" => "im_provider:feishu:om_fs",
+        "provider_context" => %{
+          "connect_id" => "fs1",
+          "chat_id" => "oc_fs",
+          "chat_type" => "group",
+          "message_id" => "om_fs"
+        }
+    }
+
+    create(@weekly, ctx_for(feishu))
+    assert_received {:sent, "feishu", "feishu.reply_text", params}
+
+    assert Map.take(params, ~w(chat_id chat_type message_id reply_in_thread)) == %{
+             "chat_id" => "oc_fs",
+             "chat_type" => "group",
+             "message_id" => "om_fs",
+             "reply_in_thread" => true
+           }
+
+    slack = %{
+      @lark
+      | "provider" => "slack",
+        "source_message_id" => "im_provider:slack:1.0",
+        "source_text" => "remind the team every Sunday at 9",
+        "provider_context" => %{
+          "connect_id" => "sl1",
+          "channel_id" => "C1",
+          "message_ts" => "1.0"
+        }
+    }
+
+    create(Map.delete(@weekly, "title"), ctx_for(slack))
+    assert_received {:sent, "slack", "slack.reply_message", params}
+    assert Map.take(params, ~w(channel thread_ts)) == %{"channel" => "C1", "thread_ts" => "1.0"}
+
+    assert params["text"] =~
+             "⏰ Schedule set\nNext: 2026-12-06 Sun 09:00, then 2026-12-13 Sun 09:00"
+  end
+
+  test "the Router's own follow-up and a schedule firing as the source send nothing" do
+    result = create(Map.put(@weekly, "own_work", true), ctx_for(@lark))
+    assert %{"receipt" => %{"status" => "not_sent"}} = Jason.decode!(result.content)
+
+    firing = %{
+      "provider" => "internal",
+      "source_actor_type" => "provider_system",
+      "source_message_id" => "schedule:sch1_1:1796000000000",
+      "agent_group_id" => "grp1"
+    }
+
+    result = create(@weekly, ctx_for(firing, :source))
+    assert %{"receipt" => %{"status" => "not_sent"}} = Jason.decode!(result.content)
+    refute_received {:sent, _, _, _}
+  end
+
+  test "a failed send keeps the schedule and says the confirmation failed" do
+    SystemsRuntime.put_env(:salix_agent, :schedule_receipt_test_send, :fail)
+    result = create(@weekly, ctx_for(@lark))
+
+    refute result.error
+
+    assert %{"id" => "sch1_" <> _, "receipt" => %{"status" => "failed"}} =
+             Jason.decode!(result.content)
+  end
+
+  test "the confirmation says once, every N minutes, in the asker's language" do
+    english = Map.put(@lark, "source_text", "remind me in 15 minutes")
+
+    assert ScheduleReceipt.text(
+             %{"run_at" => @next_fire, "timezone" => "Asia/Shanghai"},
+             @lark,
+             [@next_fire]
+           ) == "⏰ 定时已建好\n时间：2026-12-06 周日 09:00，只这一次（Asia/Shanghai）"
+
+    assert ScheduleReceipt.text(
+             %{"interval_minutes" => 15, "name" => "Balance check"},
+             english,
+             [@next_fire, @next_fire + @week]
+           ) ==
+             "⏰ Schedule set: Balance check\nNext: 2026-12-06 Sun 01:00, then every 15 min (UTC)"
+  end
+
+  defp create(args, ctx) do
+    [result] =
+      SessionToolDispatch.execute(
+        [%{"id" => "c1", "name" => "schedule.create", "args" => args}],
+        ctx
+      )
+
+    result
+  end
+
+  defp ctx_for(origin, kind \\ :person) do
+    source = origin["source_message_id"]
+
+    base =
+      %{
+        agent_id: "agt1_router",
+        session_id: "ses1_0000000000000093001",
+        group_id: "grp1",
+        tenant_id: "ten1",
+        role: "router",
+        runtime_kind: :internal,
+        source_message_ids: [source],
+        trusted_origins: [origin],
+        acting: {kind, origin, source},
+        visible_reply_guard: :clean,
+        visible_reply_phase: :clean
+      }
+      |> SalixAgent.TestSupport.with_plugin_projection()
+
+    Map.put(base, :tool_disclosure, ToolDisclosure.materialize("router", :internal, base))
+  end
+end

@@ -1,4 +1,6 @@
-import { act, fireEvent, render, screen } from "@comma/test-utils/render";
+import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
+import userEvent from "@testing-library/user-event";
+import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { installUiClock } from "../../../clock";
 import { createVirtualUiClock } from "../../../clock/virtual";
@@ -114,6 +116,35 @@ describe("remote browse pagination", () => {
 
     rerender(panel(["whole", "amy"]));
     expect(screen.getByText("amy")).toBeTruthy();
+  });
+});
+
+describe("row tooltips", () => {
+  it("explains a row on mouse hover after typing, and leaves rows without a tooltip alone", async () => {
+    const user = userEvent.setup();
+    render(
+      view([
+        {
+          id: "ways",
+          items: [
+            { id: "together", label: "Together", tooltip: "One task, both of you." },
+            { id: "plain", label: "Plain" },
+          ],
+        },
+      ])
+    );
+
+    // The menu opens from typing: the last interaction was the keyboard.
+    setInteractionModality("keyboard");
+    await user.hover(screen.getByRole("option", { name: "Plain" }));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    await user.unhover(screen.getByRole("option", { name: "Plain" }));
+    await user.hover(screen.getByRole("option", { name: "Together" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tooltip")).toHaveTextContent("One task, both of you.")
+    );
+    expect(screen.getByRole("tooltip")).toHaveAttribute("data-side", "right");
   });
 });
 

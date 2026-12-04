@@ -1093,6 +1093,11 @@ defmodule SalixIM.TaskPlacement do
       "the Workspace's GitHub connection needs the user to sign in again (Settings > Plugins). " <>
         "The Task was not made."
 
+  defp runs_on_refusal(:github_unavailable, _source),
+    do:
+      "GitHub credentials could not be read just now; try again shortly. " <>
+        "The Task was not made."
+
   defp runs_on_refusal({:repo_not_found, repo}, _source),
     do:
       "the connected GitHub account cannot read #{repo}; check the owner and name. " <>

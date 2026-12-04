@@ -212,7 +212,8 @@ defmodule CommaWeb.BlenderPluginTest do
     |> CommaWeb.Router.call(CommaWeb.Router.init([]))
   end
 
-  defp as(user_id), do: %{trusted_origin: %{"principal_ref" => %{"subject_id" => user_id}}}
+  defp as(user_id),
+    do: %{acting: {:person, %{"principal_ref" => %{"subject_id" => user_id}}, nil}}
 
   # A desktop's Connector whose app serves the Blender MCP; each message is
   # reported to the test. A `job` wait answers `running` the first

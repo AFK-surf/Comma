@@ -90,12 +90,26 @@ function ComputePage() {
 }
 
 const content = () => within(screen.getByLabelText("Settings content"));
-const actions = async () =>
-  (await content().findAllByRole("button", { name: /Node actions$/ }))[0]!;
+/** A Shell's row in the devices list, by its name. */
+const row = (name: string) => content().findByRole("button", { name: `Open ${name}` });
+/** The row (or page) whose state reads `text`. */
 const status = (text: RegExp) =>
   content()
-    .getAllByRole("status")
+    .queryAllByRole("button", { name: /^Open / })
     .find((element) => text.test(element.textContent ?? ""));
+/** A new Shell, from Add device. */
+const newShell = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.click(await content().findByRole("button", { name: "Add device" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Add device" }));
+  // A Shell is one of Add device's other ways in, folded under More options.
+  await user.click(dialog.getByRole("button", { name: "More options" }));
+  await user.click(dialog.getByRole("button", { name: "Create Shell" }));
+};
+/** A Shell's own page, opened from its row. */
+const openShell = async (user: ReturnType<typeof userEvent.setup>, name: string) => {
+  await user.click(await row(name));
+  return content();
+};
 
 const shell = (id: string, fields: Partial<ComputeWorkload> = {}): ComputeWorkload =>
   ({
@@ -115,7 +129,7 @@ beforeEach(() => {
 it("asks for a Shell once, however often Confirm is pressed", async () => {
   const state: State = { workloads: [], creation: null, accepted: null };
   const t = await openCompute(state);
-  await t.user.click(await content().findByRole("button", { name: "New Shell" }));
+  await newShell(t.user);
   await t.user.clear(content().getByRole("textbox", { name: "Name" }));
   await t.user.paste("First Shell");
   await t.user.dblClick(screen.getByRole("button", { name: "Confirm creation" }));
@@ -146,9 +160,7 @@ it("shows a creation whose answer was lost, retries it, and then permits another
   expect(t.called("compute.create")).toEqual([
     { workspace, environment: "env_compute", name: "First Shell" },
   ]);
-  expect(
-    await content().findByRole("button", { name: "Shell _shell_1" })
-  ).toBeVisible();
+  expect(await row("Shell _shell_1")).toBeVisible();
 
   // Each state the Shell goes through reads as such.
   for (const [phase, observed, desired, text] of [
@@ -171,7 +183,7 @@ it("shows a creation whose answer was lost, retries it, and then permits another
   expect(content().queryByText(/Being disabled/)).toBeNull();
 
   // Settled, another Shell may be created.
-  await t.user.click(content().getByRole("button", { name: "New Shell" }));
+  await newShell(t.user);
   await t.user.clear(content().getByRole("textbox", { name: "Name" }));
   await t.user.paste("Second Shell");
   await t.user.click(screen.getByRole("button", { name: "Confirm creation" }));
@@ -197,31 +209,29 @@ const namedShells = () =>
     } as Partial<ComputeWorkload>)
   ) as [ComputeWorkload, ComputeWorkload];
 
-it("returns the focus to a Shell's actions when a rename opened from the keyboard is escaped", async () => {
-  const t = await openCompute({
-    workloads: [namedShells()[0]],
-    creation: null,
-    accepted: null,
-  });
-  // Escape from the keyboard-opened rename returns focus to its trigger.
-  (await actions()).focus();
-  await t.user.keyboard("{Enter}");
-  (await screen.findByRole("menuitem", { name: "Rename" })).focus();
+it("returns the focus to a Shell's Rename when a rename opened from the keyboard is escaped", async () => {
+  const [a] = namedShells();
+  const t = await openCompute(
+    { workloads: [a], creation: null, accepted: null },
+    { "compute.workload": () => a }
+  );
+  const page = await openShell(t.user, "Shell A");
+  const rename = page.getByRole("button", { name: "Rename" });
+  rename.focus();
   await t.user.keyboard("{Enter}");
   await waitFor(() =>
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveFocus()
   );
-  // Focus moving from the menu into the dialog has React Aria check, on the
-  // next animation frame, that focus stayed inside the settings page's focus
-  // scope. A person presses Escape after that frame. Pressing it earlier lets
-  // the check run after the dialog has closed, and the check then focuses the
-  // page's first control instead of the trigger.
+  // Focus moving into the dialog has React Aria check, on the next animation frame, that focus stayed inside the
+  // settings page's focus scope. A person presses Escape after that frame.
   await act(() => vi.advanceTimersToNextFrame());
   await t.user.keyboard("{Escape}");
   await waitFor(() =>
     expect(screen.queryByRole("dialog", { name: "Rename" })).toBeNull()
   );
-  await waitFor(async () => expect(await actions()).toHaveFocus());
+  await waitFor(() =>
+    expect(content().getByRole("button", { name: "Rename" })).toHaveFocus()
+  );
 });
 
 it("freezes the deletion target across a late detail read and keeps the adjacent Shell", async () => {
@@ -232,7 +242,7 @@ it("freezes the deletion target across a late detail read and keeps the adjacent
   const t = await openCompute(state, {
     // Shell B's detail read answers late.
     "compute.workload": async (params) => {
-      await detail;
+      if (params.id === "shell_B") await detail;
       return state.workloads.find((w) => w.id === params.id);
     },
     "compute.rename": (params) => {
@@ -256,24 +266,30 @@ it("freezes the deletion target across a late detail read and keeps the adjacent
     },
   });
 
-  await t.user.click(await actions());
-  await t.user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  let page = await openShell(t.user, "Shell A");
+  await t.user.click(page.getByRole("button", { name: "Rename" }));
   const nameField = screen.getByRole("textbox", { name: "Name" });
   await t.user.clear(nameField);
   await t.user.paste("Named Shell A");
   await t.user.click(screen.getByRole("button", { name: "Save name" }));
-  expect(
-    await content().findByRole("button", { name: "Named Shell A" })
-  ).toBeInTheDocument();
+  // Saved: the page names it so, and so does the list.
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog", { name: "Rename" })).toBeNull()
+  );
+  expect(content().getByRole("heading", { level: 1 })).toHaveTextContent(
+    "Named Shell A"
+  );
+  await t.user.click(content().getByRole("button", { name: "Devices" }));
+  expect(await row("Named Shell A")).toBeInTheDocument();
   expect(t.called("compute.rename")).toEqual([
     { workspace, id: "shell_A", name: "Named Shell A" },
   ]);
 
   // Shell B's detail read is still out when the reader returns and deletes A.
-  await t.user.click(content().getByRole("button", { name: "Shell B" }));
-  await t.user.click(content().getByRole("button", { name: "Back" }));
-  await t.user.click(await actions());
-  await t.user.click(await screen.findByRole("menuitem", { name: "Delete Shell" }));
+  await openShell(t.user, "Shell B");
+  await t.user.click(content().getByRole("button", { name: "Devices" }));
+  page = await openShell(t.user, "Named Shell A");
+  await t.user.click(page.getByRole("button", { name: "Delete Shell" }));
   releaseDetail();
   const dialog = await screen.findByRole("dialog", { name: "Delete Named Shell A" });
   await waitFor(() => expect(dialog).toHaveTextContent("Named Shell A"));
@@ -282,6 +298,10 @@ it("freezes the deletion target across a late detail read and keeps the adjacent
     { workspace, id: "shell_A", generation: 1, confirmLegacy: true },
   ]);
   expect(state.workloads[1]!.deletion).toBeNull();
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog", { name: "Delete Named Shell A" })).toBeNull()
+  );
+  await t.user.click(content().getByRole("button", { name: "Devices" }));
   await waitFor(() => expect(status(/Deleting/)).toBeDefined());
 });
 
@@ -294,11 +314,13 @@ it("names the deletion of a retired External Worker Workload without calling it 
     creation: null,
     accepted: null,
   };
-  const t = await openCompute(state);
+  const t = await openCompute(state, {
+    "compute.workload": (params) => state.workloads.find((w) => w.id === params.id),
+  });
 
-  await t.user.click(await actions());
-  expect(screen.queryByRole("menuitem", { name: "Delete Shell" })).toBeNull();
-  await t.user.click(await screen.findByRole("menuitem", { name: "Delete workload" }));
+  const page = await openShell(t.user, "Worker A");
+  expect(page.queryByRole("button", { name: "Delete Shell" })).toBeNull();
+  await t.user.click(page.getByRole("button", { name: "Delete workload" }));
   const dialog = await screen.findByRole("dialog", { name: "Delete Worker A" });
   expect(dialog).not.toHaveTextContent("Shell");
   await t.user.click(within(dialog).getByRole("button", { name: "Delete" }));
@@ -317,23 +339,22 @@ it("identifies a known device in deletion confirmation and omits unavailable loc
     creation: null,
     accepted: null,
   };
-  const t = await openCompute(state, {}, [
-    { device_id: "dev_studio", name: "Studio Mac" } as DevicesValue["devices"][number],
-  ]);
-  const remove = async (index: number) => {
-    await t.user.click(
-      (await content().findAllByRole("button", { name: /Node actions$/ }))[index]!
-    );
-    await t.user.click(await screen.findByRole("menuitem", { name: "Delete Shell" }));
-    return screen.findByRole("dialog", {
-      name: `Delete Shell ${index === 0 ? "A" : "B"}`,
-    });
+  const t = await openCompute(
+    state,
+    { "compute.workload": (params) => state.workloads.find((w) => w.id === params.id) },
+    [{ device_id: "dev_studio", name: "Studio Mac" } as DevicesValue["devices"][number]]
+  );
+  const remove = async (name: string) => {
+    const page = await openShell(t.user, name);
+    await t.user.click(page.getByRole("button", { name: "Delete Shell" }));
+    return screen.findByRole("dialog", { name: `Delete ${name}` });
   };
-  const known = await remove(0);
+  const known = await remove("Shell A");
   expect(known).toHaveTextContent("Location: Studio Mac.");
   expect(known).not.toHaveTextContent("The execution node name is unavailable.");
   await t.user.click(within(known).getByRole("button", { name: "Cancel" }));
-  const unknown = await remove(1);
+  await t.user.click(content().getByRole("button", { name: "Devices" }));
+  const unknown = await remove("Shell B");
   expect(unknown).not.toHaveTextContent("Location:");
   expect(unknown).not.toHaveTextContent("The execution node name is unavailable.");
 });
@@ -350,7 +371,7 @@ it("says the Mac is not connected when the workspace has no connected node for a
       },
     }
   );
-  await t.user.click(await content().findByRole("button", { name: "New Shell" }));
+  await newShell(t.user);
   await t.user.click(screen.getByRole("button", { name: "Confirm creation" }));
   expect(
     await content().findByText(
@@ -376,9 +397,9 @@ it("names the device of a ready service from the devices list", async () => {
   await openCompute({ workloads: [service], creation: null, accepted: null }, {}, [
     { device_id: "dev_studio", name: "Studio Mac" } as DevicesValue["devices"][number],
   ]);
-  const row = (await content().findByRole("button", { name: "Web" })).parentElement!;
-  expect(row).toHaveTextContent("Ready to use");
-  expect(row).toHaveTextContent("Studio Mac");
+  const listed = await row("Web");
+  expect(listed).toHaveTextContent("Ready to use");
+  expect(listed).toHaveTextContent("Studio Mac");
   expect(content().queryByText(/not identified/)).toBeNull();
 });
 
@@ -406,17 +427,23 @@ it("names actionable workload problems and offers Retry only where the server al
   );
   const t = await openCompute(
     { workloads, creation: null, accepted: null },
-    { "compute.retry": (params) => workloads.find((w) => w.id === params.id) }
+    {
+      "compute.retry": (params) => workloads.find((w) => w.id === params.id),
+      "compute.workload": (params) => workloads.find((w) => w.id === params.id),
+    }
   );
-  const row = async (code: string) =>
-    (await content().findByRole("button", { name: `W ${code}` })).parentElement!;
   for (const [code, reason] of Object.entries(reasons))
-    expect(await row(code)).toHaveTextContent(reason);
-  // Only the Workload the server lets a member retry has the button.
-  expect(content().getAllByRole("button", { name: "Retry" })).toHaveLength(1);
-  await t.user.click(
-    within(await row("capacity_unavailable")).getByRole("button", { name: "Retry" })
-  );
+    expect(await row(`W ${code}`)).toHaveTextContent(reason);
+  // Only the Workload the server lets a member retry offers it, on its page.
+  for (const code of Object.keys(reasons)) {
+    const page = await openShell(t.user, `W ${code}`);
+    expect(page.queryAllByRole("button", { name: "Retry preparation" })).toHaveLength(
+      code === "capacity_unavailable" ? 1 : 0
+    );
+    if (code === "capacity_unavailable")
+      await t.user.click(page.getByRole("button", { name: "Retry preparation" }));
+    await t.user.click(content().getByRole("button", { name: "Devices" }));
+  }
   expect(t.called("compute.retry")).toEqual([
     { workspace, id: "w_capacity_unavailable", generation: 3 },
   ]);

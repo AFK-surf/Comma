@@ -1,3 +1,4 @@
+import { ChoiceList } from "@comma/ui/components/choice-list";
 import { Dropdown } from "@comma/ui/components/dropdown";
 import { SearchIcon } from "@comma/ui/components/icons";
 import { ScrollArea, ScrollAreaLoadMore } from "@comma/ui/components/scroll-area";
@@ -6,15 +7,19 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
 } from "react";
-import type {
-  BftCatalogSwarm,
-  BftDepartment,
-  BftSearchTargetInput,
-  BftSwarm,
-  BftSwarmsPage,
+import {
+  BftApiError,
+  type BftCatalogSwarm,
+  type BftDepartment,
+  type BftOrgRole,
+  type BftSearchTargetInput,
+  type BftSwarm,
+  type BftSwarmKind,
+  type BftSwarmsPage,
 } from "./api";
 import { formatInteger, formatRelative } from "./format";
 import { messages } from "./messages";
@@ -24,6 +29,11 @@ import { navigate, spaLinkClick } from "./router";
 import { formatTargetSummary, SearchTargetPicker } from "./SearchTargetPicker";
 import { FormDialog, TextField, useConfirm, useWrite } from "./settingsForm";
 import { ErrorState, Skeleton } from "./states";
+import {
+  MySwarmRequests,
+  RequestSwarmDialog,
+  SwarmRequestsQueue,
+} from "./SwarmRequests";
 
 const t = messages.swarms;
 const unassignedOptionId = "__unassigned__";
@@ -126,13 +136,19 @@ const statusTone = (status: string) =>
 export function SwarmsPage({
   org,
   orgName,
+  role,
 }: {
   org: string;
   orgName: string | undefined;
+  /** The caller's organization role, once the shell has read it. */
+  role: BftOrgRole | undefined;
 }) {
   const [filter, setFilter] = useState("");
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
+  const [requesting, setRequesting] = useState(false);
+  // Bumped by a new request, so the caller's list of requests reads again.
+  const [requestsSent, setRequestsSent] = useState(0);
   const [deptDialog, setDeptDialog] = useState<"create" | BftDepartment | null>(null);
 
   useEffect(() => {
@@ -153,6 +169,8 @@ export function SwarmsPage({
     failed,
   } = swarms;
   const canManageDepts = Boolean(viewer?.can_manage_departments);
+  const canRequest = Boolean(viewer?.can_request) && !viewer?.can_create;
+  const reviewsRequests = role === "owner" && Boolean(viewer?.strict_swarm_governance);
   const loadMore = () => {
     if (cursor && !loading) swarms.fetchPage(cursor);
   };
@@ -189,9 +207,22 @@ export function SwarmsPage({
             >
               {t.create}
             </button>
+          ) : canRequest ? (
+            <button
+              className="bft-btn bft-btn-primary"
+              onClick={() => setRequesting(true)}
+              type="button"
+            >
+              {t.request}
+            </button>
           ) : null}
         </div>
       </div>
+      {reviewsRequests ? (
+        <SwarmRequestsQueue onApproved={() => swarms.fetchPage(null)} org={org} />
+      ) : canRequest ? (
+        <MySwarmRequests org={org} refresh={requestsSent} />
+      ) : null}
       <section aria-labelledby="bft-swarms-title" className="bft-panel bft-panel-table">
         <div className="bft-panel-header">
           <h2 id="bft-swarms-title">{t.listTitle}</h2>
@@ -300,7 +331,22 @@ export function SwarmsPage({
       {creating ? (
         <CreateSwarmDialog
           departments={canManageDepts ? departments : []}
+          existingRestrictedKinds={viewer?.existing_restricted_kinds}
           onClose={() => setCreating(false)}
+          onRefused={() => {
+            setCreating(false);
+            swarms.fetchPage(null);
+          }}
+          org={org}
+        />
+      ) : null}
+      {requesting ? (
+        <RequestSwarmDialog
+          onClose={() => setRequesting(false)}
+          onSent={() => {
+            setRequesting(false);
+            setRequestsSent((count) => count + 1);
+          }}
           org={org}
         />
       ) : null}
@@ -502,14 +548,19 @@ function SwarmRow({
   return (
     <tr>
       <td>
-        <a
-          className={indented ? "bft-link bft-dept-member-link" : "bft-link"}
-          href={projectHref(org, swarm.id)}
-          onClick={spaLinkClick}
-          title={swarm.name}
-        >
-          {swarm.name}
-        </a>
+        <span className="bft-swarm-name">
+          <a
+            className={indented ? "bft-link bft-dept-member-link" : "bft-link"}
+            href={projectHref(org, swarm.id)}
+            onClick={spaLinkClick}
+            title={swarm.name}
+          >
+            {swarm.name}
+          </a>
+          {swarm.kind !== "standard" ? (
+            <span className="bft-tag">{t.kindTags[swarm.kind]}</span>
+          ) : null}
+        </span>
       </td>
       <td className="bft-col-slug" title={swarm.slug ?? undefined}>
         {swarm.slug ?? "—"}
@@ -538,21 +589,33 @@ function SwarmRow({
   );
 }
 
+const swarmKindOrder: readonly BftSwarmKind[] = ["standard", "privacy", "cxo"];
+
 function CreateSwarmDialog({
   org,
   departments,
+  existingRestrictedKinds,
   onClose,
+  onRefused,
 }: {
   org: string;
   departments: BftDepartment[];
+  /** Owners only: the one-per-organization kinds already created. */
+  existingRestrictedKinds: readonly BftSwarmKind[] | undefined;
   onClose: () => void;
+  /** Strict governance was turned on meanwhile: the page reads again. */
+  onRefused: () => void;
 }) {
   const api = useApi();
   const write = useWrite();
+  const kindHeading = useId();
   const [name, setName] = useState("");
   const [slug, setSlug] = useState<string>();
+  const [kind, setKind] = useState<BftSwarmKind>("standard");
   const [departmentId, setDepartmentId] = useState(unassignedOptionId);
   const [nameMissing, setNameMissing] = useState(false);
+  // A restricted Swarm belongs to no department.
+  const showDepartments = departments.length > 0 && kind === "standard";
 
   const submit = () => {
     if (!name.trim()) {
@@ -560,17 +623,39 @@ function CreateSwarmDialog({
       return;
     }
     setNameMissing(false);
-    const chosenDept = departmentId === unassignedOptionId ? undefined : departmentId;
+    const chosenDept =
+      departmentId === unassignedOptionId || kind !== "standard"
+        ? undefined
+        : departmentId;
     write.run(
       () =>
-        api.createSwarm(org, {
-          name: name.trim(),
-          slug: (slug ?? slugify(name)).trim(),
-          ...(chosenDept ? { department_id: chosenDept } : {}),
-        }),
+        api
+          .createSwarm(org, {
+            name: name.trim(),
+            slug: (slug ?? slugify(name)).trim(),
+            ...(chosenDept ? { department_id: chosenDept } : {}),
+            ...(kind === "standard" ? {} : { kind }),
+          })
+          .catch((caught: unknown) => {
+            if (
+              caught instanceof BftApiError &&
+              caught.code === "swarm_creation_approval_required"
+            ) {
+              onRefused();
+            }
+            throw caught;
+          }),
       (swarm) => navigate(projectHref(org, swarm.id))
     );
   };
+
+  // Only the governance refusals have this client's own words; anything else
+  // (a department or type only an owner sets) keeps the server's message.
+  const mapped =
+    write.code === "swarm_creation_approval_required" ||
+    write.code === "swarm_kind_taken"
+      ? t.requestErrors[write.code]
+      : undefined;
 
   return (
     <FormDialog
@@ -583,9 +668,39 @@ function CreateSwarmDialog({
       title={t.create}
       write={{
         ...write,
-        error: write.fields.name || write.fields.slug ? undefined : write.error,
+        error:
+          write.fields.name || write.fields.slug ? undefined : (mapped ?? write.error),
       }}
     >
+      {existingRestrictedKinds ? (
+        <div className="bft-form-field">
+          <p className="bft-field-label" id={kindHeading}>
+            {t.kindLabel}
+          </p>
+          <ChoiceList
+            disabled={write.busy}
+            labelledBy={kindHeading}
+            name="bft-swarm-kind"
+            onChange={([next]) => {
+              const picked = swarmKindOrder.find((candidate) => candidate === next);
+              if (picked) setKind(picked);
+            }}
+            options={swarmKindOrder.map((option) => {
+              const taken = existingRestrictedKinds.includes(option);
+              return {
+                id: option,
+                label: t.kinds[option].label,
+                description: t.kinds[option].description,
+                disabled: taken,
+                ...(taken
+                  ? { badge: <span className="bft-tag">{t.kindTaken}</span> }
+                  : {}),
+              };
+            })}
+            value={[kind]}
+          />
+        </div>
+      ) : null}
       <TextField
         disabled={write.busy}
         error={nameMissing ? t.nameRequired : write.fields.name}
@@ -602,7 +717,7 @@ function CreateSwarmDialog({
         onChange={setSlug}
         value={slug ?? slugify(name)}
       />
-      {departments.length > 0 ? (
+      {showDepartments ? (
         <Dropdown
           className="bft-form-field"
           disabled={write.busy}

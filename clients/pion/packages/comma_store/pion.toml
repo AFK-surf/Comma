@@ -1,0 +1,28 @@
+[package]
+name = "comma_store"
+version = "0.1.0"
+
+[dependencies]
+
+[link.macos]
+c_sources = ["native/comma_kv.c"]
+libs = ["sqlite3"]
+
+[link.linux]
+c_sources = ["native/comma_kv.c"]
+libs = ["sqlite3"]
+
+# iOS's own SQLite (libsqlite3.tbd in the SDK), as on the Mac.
+[link.ios]
+c_sources = ["native/comma_kv.c"]
+libs = ["sqlite3"]
+
+# Android: no SQLite in the NDK for apps; the same table in one append-only file (native/kv_android.c).
+[link.android]
+c_sources = ["native/kv_android.c"]
+
+# Windows' own SQLite (winsqlite3.dll in System32, Windows 10 and later; its import library is in the Windows SDK): no
+# sqlite3.dll is shipped beside the program.
+[link.windows]
+c_sources = ["native/comma_kv.c"]
+libs = ["winsqlite3"]

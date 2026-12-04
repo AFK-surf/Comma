@@ -247,6 +247,11 @@ const memberPageSchema = lazySchema(() =>
               .strip()
               .nullable()
               .optional(),
+            avatar: z
+              .object({ workspace_id: z.string(), avatar_id: z.string() })
+              .strip()
+              .nullable()
+              .optional(),
           })
           .strip()
       ),
@@ -699,7 +704,7 @@ export class TeamAdmin {
         ? {
             status: "ready",
             workspace,
-            page: read.success as TeamAdminMemberPage,
+            page: memberPage(workspace, read.success),
             error: null,
           }
         : {
@@ -712,6 +717,32 @@ export class TeamAdmin {
       this.#ctx.kernel.store.invalidate(topic);
     });
   }
+}
+
+/**
+ * A read page with each member's avatar as a `FileSource`: the viewer's own as their profile avatar, a colleague's
+ * through their active Team Workspace (`colleague-avatar`, as People reads it).
+ */
+function memberPage(
+  workspace: string,
+  read: z.output<typeof memberPageSchema>
+): TeamAdminMemberPage {
+  return {
+    ...read,
+    members: read.members.map(({ avatar, ...member }) => ({
+      ...member,
+      avatar: !avatar
+        ? null
+        : member.is_self
+          ? { source: "avatar", revision: avatar.avatar_id }
+          : {
+              source: "colleague-avatar",
+              workspace,
+              colleague: avatar.workspace_id,
+              revision: avatar.avatar_id,
+            },
+    })),
+  };
 }
 
 function pageKey(topic: Topic): string {

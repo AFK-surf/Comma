@@ -305,7 +305,8 @@ defmodule SalixAgent.ConversationConsumer do
     _, _ -> :ok
   end
 
-  # tla/salix/RpcDeliver.tla: SourceFrontierImpliesDurable maps to the Session CAS below.
+  # tla/salix/RpcDeliver.tla: SourceFrontierImpliesDurable maps to the Session CAS below
+  # (for a CMFT input, to `InternalSessionStore.PG.commit_external_delivery/4`).
   defp stage(agent_id, entry, owner, binding, runtime) do
     started = SystemsClock.monotonic_time()
     entry = Map.put(entry, :activate_on_admission, true)
@@ -360,11 +361,23 @@ defmodule SalixAgent.ConversationConsumer do
 
   # Missing internal state does not make a retired Session writable.
   # Recovery uses this result too, so it must not wait for an impossible frontier.
+  # A Session born without state (an external runtime, CMFT, took its
+  # inputs) keeps the frontiers it took: no Conversation replays them when
+  # the Session runs in the cloud again.
   defp missing_session_progress(agent_id, session_id) do
     case InternalSessionStore.birth(agent_id, session_id) do
-      {:ok, kind} when kind in [:retired, :deleted] -> {:error, :conversation_source_retired}
-      {:ok, kind} when kind in [:new, :internal] -> {:ok, %{}, :new}
-      error -> error
+      {:ok, kind} when kind in [:retired, :deleted] ->
+        {:error, :conversation_source_retired}
+
+      {:ok, :new} ->
+        {:ok, %{}, :new}
+
+      {:ok, :internal} ->
+        with {:ok, sources} <- InternalSessionStore.load_session_sources(agent_id, session_id),
+             do: {:ok, sources, :new}
+
+      error ->
+        error
     end
   end
 
@@ -372,15 +385,28 @@ defmodule SalixAgent.ConversationConsumer do
     # Rotation copies internal frontiers. Retired history has no such frontier
     # and must not prevent an explicit switch to a fresh Session identity.
     case InternalSessionStore.with_session(agent_id, old_session_id, fn session ->
-           {:ok,
-            Map.new(InternalSession.conversation_sources(session), fn {key, source} ->
-              {key, Map.put(source, "generation", new_session_id)}
-            end)}
+           {:ok, regenerate(InternalSession.conversation_sources(session), new_session_id)}
          end) do
       {:ok, _sources} = sources ->
         sources
 
-      {:error, reason} when reason in [:not_found, :session_read_only] ->
+      # A Session an external runtime (CMFT) alone fed keeps only its
+      # frontiers: they carry over too, so the new Session replays nothing.
+      {:error, :not_found} ->
+        case InternalSessionStore.birth(agent_id, old_session_id) do
+          {:ok, :internal} ->
+            with {:ok, sources} <-
+                   InternalSessionStore.load_session_sources(agent_id, old_session_id),
+                 do: {:ok, regenerate(sources, new_session_id)}
+
+          {:ok, _new_retired_or_deleted} ->
+            {:ok, %{}}
+
+          error ->
+            error
+        end
+
+      {:error, :session_read_only} ->
         {:ok, %{}}
 
       error ->
@@ -388,21 +414,34 @@ defmodule SalixAgent.ConversationConsumer do
     end
   end
 
+  defp regenerate(sources, session_id),
+    do: Map.new(sources, fn {key, source} -> {key, Map.put(source, "generation", session_id)} end)
+
   # One task per Agent, with bounded coalesced hints and a bounded disposable cache.
   # Recovery uses authoritative Conversation directories if a hint is dropped.
   @pending_limit 64
   # Carry observations only into immediate consumption of this append. Queued
   # hints and every retry start fresh; source identity never contains authority.
-  def notify(%{source_task: nil, source_pending: []} = data, source, {scope, sent_at}) do
+  # A source held behind its own backoff timer (`hold/2`) ignores other hints:
+  # the timer asks it again.
+  def notify(data, source, scope) do
+    if held?(data, source), do: data, else: do_notify(data, source, scope)
+  end
+
+  def notify(data, source) do
+    if held?(data, source), do: data, else: do_notify(data, source)
+  end
+
+  defp do_notify(%{source_task: nil, source_pending: []} = data, source, {scope, sent_at}) do
     if Map.get(data, :switch_pending) == true or
          SystemsClock.monotonic_time(:millisecond) - sent_at > 50,
-       do: notify(data, source),
+       do: do_notify(data, source),
        else: start(%{data | source_pending: [source]}, scope)
   end
 
-  def notify(data, source, _scope), do: notify(data, source)
+  defp do_notify(data, source, _scope), do: do_notify(data, source)
 
-  def notify(data, %{group_id: _, conversation_id: _, participant_id: _} = source) do
+  defp do_notify(data, %{group_id: _, conversation_id: _, participant_id: _} = source) do
     pending = data.source_pending
 
     pending =
@@ -442,9 +481,10 @@ defmodule SalixAgent.ConversationConsumer do
               source_result: nil
           }
 
+        # The task pool is full: the source waits on its own timer, as an
+        # unready one does, so repeated hints arm no extra timers.
         {:error, _} ->
-          SystemsClock.send_after(owner, {:retry_conversation_source, source}, 5_000)
-          start(%{data | source_pending: rest})
+          start(hold(%{data | source_pending: rest}, source))
       end
     end
   end
@@ -463,17 +503,27 @@ defmodule SalixAgent.ConversationConsumer do
             do: Map.delete(data.source_progress, data.source_progress |> Map.keys() |> hd()),
             else: data.source_progress
 
-        data = %{data | source_progress: Map.put(cache, source, progress)}
+        data = %{data | source_progress: Map.put(cache, source, progress)} |> forget_retry(source)
         if status == :more, do: notify(data, source), else: start(data)
 
       {:error, reason} when reason in [:not_found, :conversation_source_retired] ->
-        start(data)
+        data |> forget_retry(source) |> start()
 
       :redirected ->
-        start(%{data | source_progress: Map.delete(data.source_progress, source)})
+        %{data | source_progress: Map.delete(data.source_progress, source)}
+        |> forget_retry(source)
+        |> start()
 
       :done ->
-        start(data)
+        data |> forget_retry(source) |> start()
+
+      # The source cannot give its head yet (a meeting recording held while
+      # its Mac is away, for up to a day). Ask again on its own timer only:
+      # a hint queued while this read ran is dropped with the rest.
+      {:error, {:source_unready, _}} ->
+        %{data | source_pending: List.delete(data.source_pending, source)}
+        |> hold(source)
+        |> start()
 
       _ ->
         SystemsClock.send_after(
@@ -482,7 +532,62 @@ defmodule SalixAgent.ConversationConsumer do
           5_000
         )
 
-        start(data)
+        data |> forget_retry(source) |> start()
+    end
+  end
+
+  # An unready source is asked again on one timer, waiting 5 s, then 10 s,
+  # then every 15 s; meanwhile other hints for it are ignored, and a Mac that
+  # comes back is found within that wait. Recovery
+  # (`SalixIM.ConversationSource.recover/1`) hints every unfinished source each
+  # second, so without this one held recording was read about once a second
+  # for hours. Any other outcome ends the hold.
+  @hold_first_ms 5_000
+  @hold_max_ms 15_000
+
+  defp hold(data, source) do
+    holds = Map.get(data, :source_retry, %{})
+
+    delay =
+      case Map.get(holds, source) do
+        %{delay: last} -> min(last * 2, @hold_max_ms)
+        _ -> @hold_first_ms
+      end
+
+    ref = SystemsRuntime.Proc.make_ref()
+
+    SystemsClock.send_after(
+      SystemsRuntime.Proc.self(),
+      {:retry_conversation_source, source, ref},
+      delay
+    )
+
+    Map.put(data, :source_retry, Map.put(holds, source, %{delay: delay, timer: ref}))
+  end
+
+  defp held?(data, source),
+    do:
+      match?(
+        %{timer: ref} when is_reference(ref),
+        Map.get(Map.get(data, :source_retry, %{}), source)
+      )
+
+  # A pending timer of a forgotten source finds no entry and is ignored.
+  defp forget_retry(data, source),
+    do: Map.put(data, :source_retry, Map.delete(Map.get(data, :source_retry, %{}), source))
+
+  @doc "The hold timer `ref` for `source` fired: consume the source again."
+  def retry_due(data, source, ref) do
+    holds = Map.get(data, :source_retry, %{})
+
+    case Map.get(holds, source) do
+      %{timer: ^ref} = entry ->
+        data
+        |> Map.put(:source_retry, Map.put(holds, source, %{entry | timer: nil}))
+        |> do_notify(source)
+
+      _ ->
+        data
     end
   end
 

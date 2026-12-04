@@ -197,12 +197,16 @@ defmodule CommaWeb.CollaborationMiniAppTest do
     host_ctx = %{
       "group_id" => group_id,
       "task_conversation_id" => task_id,
-      "trusted_origin" => %{
-        "provider" => "internal",
-        "conversation_kind" => "agent_task",
-        "conversation_id" => task_id,
-        "message_id" => host_msg["message_id"]
-      }
+      "acting" =>
+        SalixStore.ActingPerson.encode(
+          {:person,
+           %{
+             "provider" => "internal",
+             "conversation_kind" => "agent_task",
+             "conversation_id" => task_id,
+             "message_id" => host_msg["message_id"]
+           }, nil}
+        )
     }
 
     # Host-commanded collaboration_worker creates a collaboration Mini App.
@@ -502,23 +506,20 @@ defmodule CommaWeb.CollaborationMiniAppTest do
     member_ctx = %{
       "group_id" => group_id,
       "task_conversation_id" => task_id,
-      "source_message_id" => member_source_id,
-      "trusted_origin" => member_origin
+      "acting" => SalixStore.ActingPerson.encode({:person, member_origin, member_source_id})
     }
 
     mixed_ctx = %{
       "group_id" => group_id,
       "task_conversation_id" => task_id,
-      "source_message_id" => host_source_id,
-      "trusted_origin" => host_origin,
-      "trusted_origins" => [host_origin, member_origin]
+      "trusted_origins" => [host_origin, member_origin],
+      "acting" => SalixStore.ActingPerson.encode({:person, host_origin, host_source_id})
     }
 
     host_ctx = %{
       "group_id" => group_id,
       "task_conversation_id" => task_id,
-      "source_message_id" => host_source_id,
-      "trusted_origin" => host_origin
+      "acting" => SalixStore.ActingPerson.encode({:person, host_origin, host_source_id})
     }
 
     # Member round AND mixed host+member batch are REFUSED cleanly for repo coding, mini_app builds, and apps.create.

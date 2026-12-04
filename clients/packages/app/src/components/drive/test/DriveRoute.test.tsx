@@ -615,3 +615,21 @@ it("edits a memory file in the preview, and saves over what the Router wrote onc
     { ...write, expectedHash: "u2" },
   ]);
 });
+
+it("hides local sync controls when the local node is off on Electron and disables uploads when no space exists", async () => {
+  const drive: DriveValue = {
+    ...deviceDrive(),
+    node: { status: "off" },
+    spaces: [],
+    files: [],
+    devices: [],
+    localSyncEnabled: false,
+    localSyncRoot: "",
+  };
+  renderDrive(drive);
+  expect(await screen.findByText("Folder is empty")).toBeInTheDocument();
+  expect(screen.queryByTestId("drive-sync-trigger")).toBeNull();
+  expect(screen.queryByTestId("drive-filter-trigger")).toBeNull();
+  expect(screen.getByTestId("drive-add-files")).toBeDisabled();
+  expect(screen.getByTestId("drive-empty-upload")).toBeDisabled();
+});

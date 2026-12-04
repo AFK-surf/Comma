@@ -1,0 +1,119 @@
+// A file sent into the current workspace's files, as the composer's attachments are (core chat/http.ts
+// `uploadGroupFile`: `POST /v1/comma/groups/{group}/files`, one `multipart/form-data` part named `file`, answered
+// 201 with `{path, name, size}`; the server's `Comma.GroupFiles.store`): the message then names the file by its path
+// (comma_app_state `compose_with_attachments`). The hosted Drive itself takes no file from a client (its API is
+// `GET /drive/tree` and `GET /drive/file` only): Drive's own uploads are refused by the bridge, not sent here.
+//
+// Bounds: a file over 10 MB is refused before it is sent (`too_large`, the server's `@max_upload_bytes`); one upload
+// in flight per key; the request's timeout grows a second for each 32 KiB, as chat/http.ts's does.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// The largest file sent (bytes): the server's bound.
+pub let GROUP_UPLOAD_MAX : Int = 10000000
+
+///|
+/// Where a file sent is: on its way, in the workspace's files (its path there), or refused (why: an API error's code,
+/// `too_large`, `signed_out`, `no_workspace`).
+#derive(Eq, Debug)
+pub enum GroupUpload {
+  Uploading
+  Uploaded(String)
+  UploadFailed(String)
+}
+
+///|
+/// A file sent, by its key; None never asked.
+pub fn Core::group_upload(self : Core, key : String) -> Option[GroupUpload] {
+  self.live.drive.uploads.get(key)
+}
+
+///|
+/// `POST /v1/comma/groups/{group}/files`.
+pub fn group_files_path(group : String) -> String {
+  "/v1/comma/groups/" + comma_protocol::enc(group) + "/files"
+}
+
+///|
+/// The `multipart/form-data` body of one file under `boundary` (chat/http.ts: the name's quotes and line breaks made
+/// `_`, its type application/octet-stream).
+pub fn multipart_file(boundary : String, name : String, data : ImmArray[Byte]) -> Bytes {
+  let clean = StringBuilder()
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 0x22 || c == 0x0D || c == 0x0A {
+      clean.write_string("_")
+    } else {
+      clean.write_string(name.slice(i, i + 1))
+    }
+  }
+  let head = ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + clean.to_string() + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").to_bytes()
+  let tail = ("\r\n--" + boundary + "--\r\n").to_bytes()
+  let out = Bytes::new(head.length() + data.length() + tail.length())
+  for i in 0..<head.length() {
+    out[i] = head[i]
+  }
+  for i in 0..<data.length() {
+    out[head.length() + i] = data[i]
+  }
+  for i in 0..<tail.length() {
+    out[head.length() + data.length() + i] = tail[i]
+  }
+  out
+}
+
+fn Core::upload_group_file(self : Core, key : String, name : String, data : ImmArray[Byte]) -> Unit {
+  let d = self.live.drive
+  match d.uploads.get(key) {
+    Some(GroupUpload::Uploading) => return
+    _ => ()
+  }
+  let fail = fn(why : String) {
+    d.uploads.set(key, GroupUpload::UploadFailed(why))
+    self.bump_drive()
+  }
+  if data.length() > GROUP_UPLOAD_MAX {
+    return fail("too_large")
+  }
+  let w = match self.current_ws() {
+    Some(w) => w
+    None => return fail("no_workspace")
+  }
+  let lease = match self.lease() {
+    Some(l) => l
+    None => return fail("signed_out")
+  }
+  let boundary = "----comma-" + self.random_id("up")
+  let body = multipart_file(boundary, name, data)
+  let id = self.fresh_id()
+  let headers = self.base_headers()
+  headers.push(("content-type", "multipart/form-data; boundary=" + boundary))
+  let timeout = comma_protocol::REQUEST_TIMEOUT_MS + (body.length() / 32768 + 1).to_int64() * 1000L
+  self.pending.set(id, Pending::Live(self.lease_gen(), LiveReq::GroupUpload(key)))
+  let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+  self.timeouts.set(id, t)
+  // (the request's body is a String of the part's bytes as they are: the hosts write a body's bytes unchanged)
+  self.emit(Effect::Http(id, HttpRequest::{ method: "POST", path: group_files_path(w.group_id), headers, body: Some(body.to_string()), lease: Some(lease), credential: None }, timeout))
+  d.uploads.set(key, GroupUpload::Uploading)
+  self.bump_drive()
+}
+
+fn Core::on_group_upload(self : Core, key : String, r : Result[json::Json, String]) -> Unit {
+  let d = self.live.drive
+  match d.uploads.get(key) {
+    Some(GroupUpload::Uploading) => ()
+    _ => return
+  }
+  let next = match r {
+    Ok(v) =>
+      match comma_protocol::req_str(v, "path", "$") {
+        Ok(p) => if p != "" { GroupUpload::Uploaded(p) } else { GroupUpload::UploadFailed("bad_response") }
+        Err(_) => GroupUpload::UploadFailed("bad_response")
+      }
+    Err(code) => GroupUpload::UploadFailed(code)
+  }
+  d.uploads.set(key, next)
+  self.bump_drive()
+}

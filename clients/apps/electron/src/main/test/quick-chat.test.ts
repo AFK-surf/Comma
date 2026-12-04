@@ -1226,7 +1226,7 @@ describe("QuickChatService", () => {
       workspaces: [own, team],
     };
 
-    it("sends to the target chosen in Quick Chat without switching the app, until its row is clicked", async () => {
+    it("sends to the workspace the app works in, and its row names it", async () => {
       const fixture = createFixture();
       fixture.sendMessage.mockResolvedValueOnce({
         workspace_id: team.id,
@@ -1235,23 +1235,9 @@ describe("QuickChatService", () => {
         message_id: "message-1",
       });
       const host = await readyHost(fixture, { list: false });
-      fixture.publishWorkspaces(both);
-      await expect(host.nextCommand()).resolves.toEqual({
-        type: "workspaces",
-        items: [
-          { id: own.id, label: "Personal" },
-          // Where the words go and who pays, before Return.
-          { id: team.id, label: "Acme · Company funded" },
-        ],
-        target: own.id,
-      });
+      fixture.publishWorkspaces({ ...both, activeWorkspaceId: team.id });
 
-      host.emitEvent({
-        requestId,
-        text: "Plan the review",
-        type: "submit",
-        workspace: team.id,
-      });
+      host.emitEvent({ requestId, text: "Plan the review", type: "submit" });
       expect(fixture.sendMessage).toHaveBeenCalledExactlyOnceWith({
         client_request_id: requestId,
         text: "Plan the review",
@@ -1260,16 +1246,12 @@ describe("QuickChatService", () => {
       expect(fixture.lastShown()?.items).toEqual([
         expect.objectContaining({ subtitle: "Acme · Sending…", workspaceId: team.id }),
       ]);
-      await expect(host.nextCommand()).resolves.toMatchObject({ ok: true, requestId });
-      // The app still works in the person's own workspace.
-      expect(fixture.selectWorkspace).not.toHaveBeenCalled();
-
-      click(fixture, `quick-chat:${requestId}`);
-      expect(fixture.selectWorkspace).toHaveBeenCalledExactlyOnceWith(team.id);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(fixture.openRoute).toHaveBeenCalledExactlyOnceWith(
-        `/?workspace=${team.id}`
-      );
+      // The helper is told no workspaces: the next line it reads is the result.
+      await expect(host.nextCommand()).resolves.toMatchObject({
+        type: "result",
+        ok: true,
+        requestId,
+      });
       fixture.service.close();
     });
 
@@ -1277,7 +1259,6 @@ describe("QuickChatService", () => {
       const fixture = createFixture();
       const host = await readyHost(fixture, { list: false });
       fixture.publishWorkspaces({ ...both, activeWorkspaceId: team.id });
-      await expect(host.nextCommand()).resolves.toMatchObject({ target: team.id });
       // The person left the organization: the core names no workspace, not the person's own.
       fixture.publishWorkspaces({
         status: "ready",
@@ -1285,50 +1266,27 @@ describe("QuickChatService", () => {
         workspaces: [own],
         lost: team,
       });
-      // The helper keeps the words and sends nothing until the person chooses another.
-      await expect(host.nextCommand()).resolves.toEqual({
-        type: "workspaces",
-        items: [{ id: own.id, label: "Personal" }],
-        target: null,
-        lost: {
-          label: "Acme · Unavailable",
-          message:
-            "The Acme workspace is no longer available. Press Tab to choose another, then send.",
-        },
-      });
 
       const id = `quick-chat:${requestId}`;
       host.emitEvent({ requestId, text: "Ship the release notes", type: "submit" });
-      await expect(host.nextCommand()).resolves.toMatchObject({ ok: false, requestId });
-      // A target chosen before it went is refused the same way.
-      const second = nthRequest(2);
-      host.emitEvent({
-        requestId: second,
-        text: "And the changelog",
-        type: "submit",
-        workspace: team.id,
-      });
       await expect(host.nextCommand()).resolves.toMatchObject({
+        type: "result",
         ok: false,
-        requestId: second,
+        requestId,
       });
       expect(fixture.sendMessage).not.toHaveBeenCalled();
-      expect(fixture.lastShown()?.items).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            id,
-            status: "failed",
-            subtitle: "Acme · Company workspace unavailable. Not sent.",
-          }),
-        ])
-      );
+      expect(fixture.lastShown()?.items).toEqual([
+        expect.objectContaining({
+          id,
+          status: "failed",
+          subtitle: "Acme · Company workspace unavailable. Not sent.",
+        }),
+      ]);
 
       // A click takes the row out; it never sends the words to the person's own workspace.
       click(fixture, id);
       expect(fixture.sendMessage).not.toHaveBeenCalled();
-      expect(fixture.lastShown()?.items.map((item) => item.id)).toEqual([
-        `quick-chat:${second}`,
-      ]);
+      expect(fixture.lastShown()?.items ?? []).toEqual([]);
       fixture.service.close();
     });
   });

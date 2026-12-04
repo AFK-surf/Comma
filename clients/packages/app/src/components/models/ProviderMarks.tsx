@@ -5,17 +5,34 @@ import {
   ModelVendorIcon,
   hasModelVendorLogo,
 } from "@comma/ui/components/model-icons/ModelVendorIcon";
+import { ApiConnectionIcon } from "@comma/ui/components/icons";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import type { QuotaMeter } from "@comma/core-client";
 
-/** A provider's logo, or its initial where no logo exists yet. */
-export function ProviderMark({ brand, name }: { brand: string; name: string }) {
-  if (hasModelVendorLogo(brand)) return <ModelVendorIcon vendor={brand} />;
-  if (hasModelIcon(brand) || brand === "custom") return <ModelIcon brand={brand} />;
+/**
+ * A provider's logo, an endpoint's mark for Custom, or its initial where no logo exists yet. In a
+ * settings icon tile (`tile`) every mark takes the tile's one ink, and the tile is the initial's box.
+ */
+export function ProviderMark({
+  brand,
+  name,
+  tile = false,
+}: {
+  brand: string;
+  name: string;
+  tile?: boolean;
+}) {
+  if (brand === "custom") return <ApiConnectionIcon className="size-4 shrink-0" />;
+  if (hasModelVendorLogo(brand)) return <ModelVendorIcon tint={tile} vendor={brand} />;
+  if (hasModelIcon(brand)) return <ModelIcon brand={brand} />;
   return (
     <span
       aria-hidden="true"
-      className="flex size-4 shrink-0 items-center justify-center rounded-[4px] bg-tertiary text-[9px] font-semibold leading-none text-secondary"
+      className={
+        tile
+          ? "flex size-4 shrink-0 items-center justify-center text-xs font-medium leading-none"
+          : "flex size-4 shrink-0 items-center justify-center rounded-xs bg-quaternary text-micro font-medium leading-none text-secondary"
+      }
     >
       {name.charAt(0)}
     </span>
@@ -36,8 +53,12 @@ const resetTime = new Intl.DateTimeFormat(undefined, {
 export function QuotaMeters({ meters }: { meters: readonly QuotaMeter[] }) {
   const m = useCommaMessages();
   const bars = meters.length <= 2;
+  // Each window holds its label, bar and figure close; windows stand well apart, so 5h and Weekly read as two.
   return (
-    <span className="flex items-center gap-md">
+    <span
+      className="flex flex-wrap items-center gap-x-xl gap-y-xs"
+      data-slot="quota-meters"
+    >
       {meters.map((meter) => {
         const label =
           meter.window === "5h"
@@ -61,15 +82,17 @@ export function QuotaMeters({ meters }: { meters: readonly QuotaMeter[] }) {
           >
             <AriaButton
               aria-label={`${label} · ${left}`}
-              className="flex cursor-default items-center gap-xs rounded-sm outline-none focus-visible:ring-2"
+              className="flex cursor-default items-center gap-xs rounded-sm whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-brand"
             >
               <span className="text-xs text-tertiary">{label}</span>
               {bars ? (
-                <span className="h-1.5 w-10 overflow-hidden rounded-full bg-tertiary">
+                <span className="h-1 w-10 overflow-hidden rounded-full bg-fg-senary">
                   <span
                     className={
                       "block h-full rounded-full " +
-                      (meter.percent < 10 ? "bg-error-solid" : "bg-brand-solid")
+                      (meter.percent <= 10
+                        ? "bg-fg-warning-secondary"
+                        : "bg-brand-solid")
                     }
                     style={{ width: `${meter.percent}%` }}
                   />
@@ -77,10 +100,8 @@ export function QuotaMeters({ meters }: { meters: readonly QuotaMeter[] }) {
               ) : null}
               <span
                 className={
-                  "w-[4ch] text-xs tabular-nums " +
-                  (!bars && meter.percent < 10
-                    ? "text-error-primary"
-                    : "text-secondary")
+                  "min-w-[4ch] text-left text-xs tabular-nums " +
+                  (meter.percent <= 10 ? "text-utility-warning-700" : "text-secondary")
                 }
               >
                 {meter.percent}%

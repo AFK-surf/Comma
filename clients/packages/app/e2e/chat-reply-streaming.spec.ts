@@ -470,6 +470,14 @@ test("streamed prefixes stay sharp and keep settled characters in place", async 
     await stub.waitForDraft();
     const draft = content.getByTestId("chat-assistant-draft");
     await expect(draft).toContainText(settledPrefix);
+    const flying = content.locator('[data-outgoing-presentation="flying"]');
+    await expect(flying).toHaveCount(0);
+    // The Home desk's deck is open beside the chat before the
+    // character-geometry baseline, so it does not reflow mid-stream.
+    await expect(content.getByTestId("home-first-principles")).toHaveAttribute(
+      "data-deck-collapsed",
+      "false"
+    );
     // Start the geometry baseline after the initial text has settled. The
     // observer below starts before any new prefix and catches transient motion;
     // waiting for a final screenshot alone would miss the reported defect.

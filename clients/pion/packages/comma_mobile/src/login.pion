@@ -1,0 +1,239 @@
+// Sign-in on the phone (iOS App/Login/PhoneLoginView.swift): the Comma mark 48 over the stage, centred on the screen
+// in a column at most 360 wide, 24 in from the sides, 16 between the mark and the stage. The address stage (24 apart):
+// its heading (`.title3` semibold, its line `.body` textTertiary, 4 apart, centred), Sign in with Google (the secondary
+// capsule), Sign in with Apple (the system's outlined button, 44 high), the Email field (its label `.subheadline` medium
+// textSecondary 6 over a filled capsule: bgTertiary, 16 in, 44 high), Continue with email (the primary capsule). The code
+// stage: its heading, six cells 8 apart (VerificationCodeInput), the resend line and Use a different email
+// (`.subheadline` textPrimary).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The sign-in page in `root` for `m`.
+pub fn login_page(root : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = root.box(fn(p : view::View) -> Unit {
+    let _ = p.fill().ground(view::Live::By(page))
+    // (the stage centred on the whole screen, between the status bar and the home indicator)
+    let _ = p
+    .padding(view::Live::By(fn() { (comma_tokens::space_3xl, safe_top(), comma_tokens::space_3xl, safe_bottom()) }))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Form, label=comma_app::msg("auth_welcome_title"))) }))
+    let s = p
+    let _ = s.box(fn(col : view::View) -> Unit {
+      let _ = col
+      .width(view::Live::Is(Some(login_column)))
+      .max_width(view::Live::Is(Some(login_column)), within=true)
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_xl))
+      let _ = comma_app::comma_mark_node(col, comma_tokens::space_6xl, ink_primary)
+      col.switch_by(fn() { is_code_stage(m.login.get()) }, fn(stage : view::View, code : Bool) -> Unit {
+        let _ = stage.fills_across(view::Live::Is(true))
+        if code { code_stage(stage, m) } else { email_stage(stage, m) }
+      })
+    })
+  })
+}
+
+// (PhoneLoginView's column: `.frame(maxWidth: 360)`)
+let login_column : Double = 360.0
+
+fn is_code_stage(s : comma_app_state::LoginStage) -> Bool {
+  match s {
+    comma_app_state::LoginStage::Code(_, _) => true
+    _ => false
+  }
+}
+
+fn code_of(s : comma_app_state::LoginStage) -> (String, String) {
+  match s {
+    comma_app_state::LoginStage::Code(e, c) => (e, c)
+    _ => ("", "")
+  }
+}
+
+// (LoginHeading: the title over its line, 4 apart, centred)
+fn heading(parent : view::View, title : () -> String, line : () -> String) -> Unit {
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let _ = h.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+    let _ = h.box(fn(t : view::View) -> Unit {
+      let _ = t.words(view::Live::By(title), look=look(type_title3, weight=weight_semibold, wrap=true)).ink(view::Live::By(ink_primary)).words_centered(view::Live::Is(true))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Heading, label=title())) }))
+    })
+    let _ = h.box(fn(t : view::View) -> Unit {
+      let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(line), look=look(type_body, wrap=true)).ink(view::Live::By(ink_tertiary)).words_centered(view::Live::Is(true))
+    })
+  })
+}
+
+///|
+/// A capsule button of CommaButtonStyle in `parent`: primary (brandSolid, white words; bgDisabled and textPlaceholder
+/// while `disabled`) or secondary (the page's ground, a 1px borderPrimary outline, textSecondary words), the whole
+/// width, 44 high, its words `.body`; `lead` draws a mark before them. The node.
+pub fn capsule_button(
+  parent : view::View,
+  label : () -> String,
+  press : () -> Unit,
+  primary~ : Bool = true,
+  disabled~ : () -> Bool = fn() { false },
+  lead~ : (view::View) -> Unit = fn(_v : view::View) { () },
+) -> view::View {
+  comma_app::plain_button(parent, label, fn() { if !disabled() { press() } }, fn(b : view::View) {
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .min_height(view::Live::Is(Some(touch)))
+    .fills_across(view::Live::Is(true))
+    comma_ui::face(
+      b,
+      fn() { touch / 2.0 },
+      fn() { if primary { if disabled() { comma_ui::colors().bg_disabled } else { brand() } } else { page() } },
+      edge=fn() { if primary { (0.0, 0L) } else { (comma_tokens::border_width_default, border()) } },
+    )
+    comma_ui::press_scale(b, 0.98)
+    lead(b)
+    let _ = comma_app::words_node(b, label, type_body, fn() {
+      if disabled() { ink_placeholder() } else if primary { 0xFFFFFFFFL } else { ink_secondary() }
+    })
+  })
+}
+
+///|
+/// Sign in with Apple pressed: Comma's server takes no Apple sign-in from this app (the core signs in by email or
+/// Google only), so it says so in a notice and the email field takes the keyboard instead.
+pub fn apple_sign_in(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+    comma_app::en_zh("Sign in with Apple isn't available here yet", "此处暂不支持通过 Apple 登录"),
+    comma_app::en_zh("Continue with Google, or with your email below.", "请使用 Google 登录，或在下方输入邮箱继续。"),
+    comma_app_state::NoticeTone::NoticeInfo,
+  )))
+}
+
+fn email_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let field = ui::Field::new(text=signals::untracked(fn() { m.email.get() }))
+  // (one more each time the email field is to take the keyboard)
+  let focus_email : signals::Signal[Int] = signals::signal(0)
+  let _ = parent.box(fn(st : view::View) -> Unit {
+    let _ = st.gap(view::Live::Is(comma_tokens::space_3xl)).fills_across(view::Live::Is(true))
+    heading(st, fn() { comma_app::msg("auth_welcome_title") }, fn() { comma_app::msg("auth_agent_subtitle") })
+    let _ = capsule_button(st, fn() { comma_app::msg("auth_sign_in_google") }, fn() { m.act(comma_app_state::AppAction::ContinueWithGoogle) }, primary=false, lead=fn(b : view::View) {
+      let _ = comma_app::google_mark_node(b, comma_tokens::space_2xl)
+    })
+    // (Sign in with Apple: the system's button, `.whiteOutline` in light (white, a black outline and mark) and `.white`
+    // in dark, clipped to the same capsule, 44 high)
+    let _ = comma_app::plain_button(st, fn() { comma_app::en_zh("Sign in with Apple", "通过 Apple 登录") }, fn() {
+      apple_sign_in(m)
+      focus_email.set(signals::untracked(fn() { focus_email.get() }) + 1)
+    }, fn(b : view::View) {
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).min_height(view::Live::Is(Some(touch))).fills_across(view::Live::Is(true))
+      comma_ui::face(b, fn() { touch / 2.0 }, fn() { 0xFFFFFFFFL }, edge=fn() { if comma_ui::is_dark() { (0.0, 0L) } else { (comma_tokens::border_width_default, 0x000000FFL) } })
+      let _ = comma_ui::icon_node(b, comma_icons::outlined_apple, comma_tokens::space_xl, fn() { 0x000000FFL })
+      let _ = comma_app::words_node(b, fn() { comma_app::en_zh("Sign in with Apple", "通过 Apple 登录") }, type_body, fn() { 0x000000FFL }, weight=weight_medium)
+    })
+    // (the Email field: its label 6 over the filled capsule; only an invalid address draws a border)
+    let _ = st.box(fn(f : view::View) -> Unit {
+      let _ = f.gap(view::Live::Is(comma_tokens::space_sm)).fills_across(view::Live::Is(true))
+      let _ = comma_app::words_node(f, fn() { comma_app::en_zh("Email", "邮箱") }, type_subheadline, ink_secondary, weight=weight_medium)
+      let _ = f.box(fn(cap : view::View) -> Unit {
+        let _ = cap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(touch))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+        comma_ui::face(cap, fn() { touch / 2.0 }, surface, edge=fn() {
+          if m.trouble.get() == comma_app_state::LoginTrouble::BadEmail { (comma_tokens::border_width_default, comma_ui::colors().border_error) } else { (0.0, 0L) }
+        })
+        let t = ui::field(
+          cap,
+          field,
+          placeholder=comma_app::msg("auth_email_address_placeholder"),
+          label=comma_app::en_zh("Email", "邮箱"),
+          min_lines=1,
+          max_lines=1,
+          enter_sends=true,
+          submitted=fn(_s : String) { m.act(comma_app_state::AppAction::SubmitEmail) },
+          edited=fn(s : String) { m.act(comma_app_state::AppAction::TypeEmail(s)) },
+          size_by=fn() { type_body.size },
+          line=type_body.line,
+          colors_by=fn() { (ink_primary(), ink_placeholder(), brand()) },
+        )
+        let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        t.reacts(fn() { focus_email.get() }, fn(n : Int) { if n > 0 { let _ = t.ask_focus() } }, at_start=false)
+      })
+      f.show(fn() { m.trouble.get() == comma_app_state::LoginTrouble::BadEmail }, fn(e : view::View) -> Unit {
+        let _ = comma_app::words_node(e, fn() { comma_app::en_zh("Please enter a valid email address.", "请输入有效的邮箱地址。") }, type_subheadline, error, wrap=true)
+      })
+    })
+    let _ = capsule_button(st, fn() { comma_app::msg("auth_continue_email") }, fn() { m.act(comma_app_state::AppAction::SubmitEmail) }, disabled=fn() { m.email.get().trim(" ").to_string() == "" })
+  })
+}
+
+// The code's cell `at` for the code typed so far: its letter, whether it is filled, whether it is the one to type in
+// (the next empty one, none once all six are typed).
+fn code_cell(typed : String, at : Int) -> (String, Bool, Bool) {
+  let n = typed.length()
+  let letter = if at < n { typed.view(at, at + 1).to_string() } else { "" }
+  (letter, at < n, at == (if n < 6 { n } else { 5 }) && n < 6)
+}
+
+fn code_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let field = ui::Field::new()
+  let _ = parent.box(fn(st : view::View) -> Unit {
+    let _ = st.gap(view::Live::Is(comma_tokens::space_xl)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let _ = st.box(fn(top : view::View) -> Unit {
+      let _ = top.gap(view::Live::Is(comma_tokens::space_3xl)).fills_across(view::Live::Is(true))
+      heading(top, fn() { comma_app::msg("auth_check_email_title") }, fn() {
+        comma_app::en_zh("Enter the code sent to \{code_of(m.login.get()).0}", "请输入发送到 \{code_of(m.login.get()).0} 的验证码")
+      })
+      // (VerificationCodeInput: six square cells 8 apart, a hidden field under them taking the typing)
+      let _ = top.box(fn(cells : view::View) -> Unit {
+        let _ = cells.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).fills_across(view::Live::Is(true))
+        let _ = cells.box(fn(h : view::View) -> Unit {
+          let _ = h.over(view::Live::Is(true)).alpha(view::Live::Is(0.02))
+          let t = ui::field(h, field, label=comma_app::en_zh("Verification code", "验证码"), min_lines=1, max_lines=1, edited=fn(s : String) { m.act(comma_app_state::AppAction::TypeCode(s)) }, size_by=fn() { type_body.size }, line=type_body.line, colors_by=fn() { (0L, 0L, 0L) })
+          let _ = t.fill()
+        })
+        for i in 0..<6 {
+          let at = i
+          let _ = cells.box(fn(c : view::View) -> Unit {
+            let _ = c.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).aspect(view::Live::Is(1.0)).points(view::Live::Is(false))
+            // (each cell follows the code through its own state alone (its letter, filled, the one to type in): one
+            // reader of the sign-in stage per cell, not one per look)
+            c.switch_by(fn() { code_cell(code_of(m.login.get()).1, at) }, fn(cell : view::View, st : (String, Bool, Bool)) -> Unit {
+              let (letter, filled, active) = st
+              let _ = cell.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
+              comma_ui::face(
+                cell,
+                fn() { comma_tokens::radius_sm },
+                fn() { if filled && !active { disabled() } else { page() } },
+                edge=fn() { (comma_tokens::border_width_default, if active { ink_quaternary() } else { border() }) },
+                shadow=fn() { if filled && !active { [] } else { [comma_tokens::ShadowLayer::{ x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: 0x0000000DL }] } },
+              )
+              if filled {
+                let _ = cell.words(view::Live::Is(letter), look=look(type_title3, weight=weight_medium)).ink(view::Live::By(fn() { if active { ink_primary() } else { ink_quaternary() } }))
+              } else if active {
+                // (the caret of the cell to type in: 1.5 wide, 24 high, textPrimary)
+                let _ = cell.box(fn(k : view::View) -> Unit {
+                  let _ = k.width(view::Live::Is(Some(1.5))).height(view::Live::Is(Some(comma_tokens::space_3xl))).ground(view::Live::By(ink_primary))
+                })
+              }
+            })
+          })
+        }
+      })
+    })
+    // (ResendCodeLine: `.subheadline`, textTertiary, the countdown in textQuaternary)
+    let _ = comma_app::words_node(st, fn() { comma_app::en_zh("Didn’t get a code? Resend", "没收到验证码？重新发送") }, type_subheadline, ink_tertiary)
+    let _ = comma_app::plain_button(st, fn() { comma_app::msg("auth_use_different_email") }, fn() { m.act(comma_app_state::AppAction::UseDifferentEmail) }, fn(b : view::View) {
+      let _ = b.min_height(view::Live::Is(Some(touch))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = comma_app::words_node(b, fn() { comma_app::msg("auth_use_different_email") }, type_subheadline, ink_primary)
+    })
+  })
+}

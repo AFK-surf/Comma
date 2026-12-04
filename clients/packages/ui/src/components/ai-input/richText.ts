@@ -40,6 +40,8 @@ export interface AiInputMenuItem {
   id: string;
   label: string;
   description?: string;
+  /** What picking the row does, in a sentence: shown in a tooltip on hover. */
+  tooltip?: string;
   searchText?: string;
   keywords?: readonly string[];
   /** Optional visual shown in the suggestion menu. */

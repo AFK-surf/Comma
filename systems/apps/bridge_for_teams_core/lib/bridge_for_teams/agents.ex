@@ -790,17 +790,21 @@ defmodule BridgeForTeams.Agents do
   @doc """
   Deliver a message to an agent's Salix runtime (erpc `SalixAgent.deliver/3`,
   authorized in BridgeForTeams first). Returns the Salix result.
+
+  The billing context is the agent's organization. A non-blank `bft_user_id`
+  in `payload` (set by the caller after it authorized that member) is kept in
+  the billing context, so the metered usage of the turn names that member.
   """
   @spec deliver(Agent.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def deliver(%Agent{salix_agent_id: nil}, _payload, _opts), do: {:error, :not_provisioned}
 
   def deliver(%Agent{salix_agent_id: salix_agent_id} = agent, payload, opts) do
+    payload = stringify_payload(payload)
+
     with {:ok, context} <- billing_context(agent),
+         context = put_requester(context, payload["bft_user_id"]),
          {:ok, _check} <- authorize_fee_control(context) do
-      payload =
-        payload
-        |> stringify_payload()
-        |> Map.put("billing_context", context)
+      payload = Map.put(payload, "billing_context", context)
 
       Client.impl().deliver(salix_agent_id, payload, opts)
     end
@@ -1204,6 +1208,13 @@ defmodule BridgeForTeams.Agents do
            "entrypoint" => "direct_deliver",
            "actor_type" => "external_user"
          }}
+    end
+  end
+
+  defp put_requester(context, bft_user_id) do
+    case trim(bft_user_id) do
+      "" -> context
+      user_id -> Map.put(context, "bft_user_id", user_id)
     end
   end
 

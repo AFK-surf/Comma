@@ -7,6 +7,7 @@ defmodule Comma.Workspaces do
   alias Comma.Data.{Workspace, WorkspaceMembership}
   alias Comma.Operations
   alias Comma.Repo
+  alias Comma.TeamWorkspaces.Availability, as: TeamAvailability
   alias Comma.WorkspaceGroupBinding
   alias Comma.Workspaces.{Capabilities, DefaultName}
   alias Ecto.Multi
@@ -104,7 +105,11 @@ defmodule Comma.Workspaces do
         )
         |> maybe_scope_workspace(scoped_workspace_id)
 
-      rows = Repo.all(query) |> Enum.take(@workspace_list_limit)
+      rows =
+        Repo.all(query)
+        |> Enum.take(@workspace_list_limit)
+        |> TeamAvailability.visible(user_id)
+
       {:ok, workspace_maps(rows)}
     end
   end
@@ -301,6 +306,7 @@ defmodule Comma.Workspaces do
     with %Workspace{} = workspace <- Repo.get(Workspace, workspace_id),
          :ok <- session_scope(session, workspace_id, nil),
          true <- active_owner?(workspace, user["id"]),
+         :ok <- TeamAvailability.check(user, workspace),
          :ok <- workspace_ready(workspace) do
       {:ok, workspace_map(workspace, memberships_for([workspace_id])[workspace_id] || [])}
     else
@@ -349,6 +355,7 @@ defmodule Comma.Workspaces do
          {:ok, workspace, collaboration_group?} <- lookup_group_workspace(user, group_id),
          :ok <- group_session_scope(session, group_id, nil),
          true <- active_owner?(workspace, user["id"]),
+         :ok <- TeamAvailability.check(user, workspace),
          :ok <- workspace_ready(workspace) do
       base = workspace_map(workspace, memberships_for([workspace.id])[workspace.id] || [])
 

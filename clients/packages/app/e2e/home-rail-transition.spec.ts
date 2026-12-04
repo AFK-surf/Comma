@@ -8,6 +8,10 @@ test("Home rail collapse and expansion preserve the chat floor throughout transi
   const stub = await startChatSmokeStub({ includeTaskInInbox: true });
   try {
     await page.setViewportSize({ width: 1680, height: 960 });
+    // This test exercises the classic Greet and Tasks rails.
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "home-resize@comma.local",

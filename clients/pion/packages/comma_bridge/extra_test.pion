@@ -1,0 +1,114 @@
+// Settings and People through the bridge over the demo core: a category shown reads its area once, what the core read
+// comes back as the model's feed, each page's command reaches the server, the language is the core's and the
+// profile's, a Stripe page opens once, and People's people are the grants and targets the server lists.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+
+fn settle_do(r : Run, c : comma_app_state::SettingsCmd) -> Unit {
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(c)))
+}
+
+test "bridge settings: each category reads its area once; Labels, Archived and Shared tasks come back and change" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+  debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/task-labels") == 1, "read once")
+  let ls = m.settings_feed.get().labels.unwrap_or([])
+  debug_assert(ls.length() == 3 && ls[0].name == "Bug", "the catalog in the model")
+  settle_do(r, comma_app_state::SettingsCmd::CreateLabel("Docs", "#3B82F6", "Writing"))
+  debug_assert(m.settings_feed.get().labels.unwrap_or([]).length() == 4, "created through the server")
+  settle_do(r, comma_app_state::SettingsCmd::DeleteLabel("lb-bug"))
+  debug_assert(m.settings_feed.get().labels.unwrap_or([]).length() == 3, "deleted")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::ArchivedTasks))
+  debug_assert(m.settings_feed.get().archived.unwrap_or([]).length() == 2, "archived Tasks")
+  settle_do(r, comma_app_state::SettingsCmd::Unarchive("t-old1"))
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/t-old1/unarchive") == 1 && m.settings_feed.get().archived.unwrap_or([]).length() == 1, "unarchived")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::SharedTasks))
+  debug_assert(m.settings_feed.get().shared.unwrap_or([]).length() == 2, "shared Tasks")
+  settle_do(r, comma_app_state::SettingsCmd::StopSharing("t-smoke"))
+  debug_assert(m.settings_feed.get().shared.unwrap_or([]).length() == 1, "stopped")
+  // (the same category shown again reads again; staying on it does not)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+  r.b.sync()
+  debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/task-labels") == 2, "read again when opened again")
+}
+
+test "bridge settings: Privacy, Usage & billing, Briefing, Voice and Model & API over the demo; the portal opens once" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
+  debug_assert(m.settings_feed.get().sessions.unwrap_or([]).length() == 3 && m.settings_feed.get().sessions.unwrap_or([])[0].current, "sessions, this one first")
+  settle_do(r, comma_app_state::SettingsCmd::RevokeOtherSessions)
+  debug_assert(m.settings_feed.get().sessions.unwrap_or([]).length() == 1, "the others signed out")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+  let bill = m.settings_feed.get().billing.unwrap_or(comma_app_state::BillingView::{ plan: "", status: "", subscribed: false, credits: -1L, non_llm: -1L, org: "" })
+  debug_assert(bill.plan == "Pro" && bill.credits == 12840L && bill.non_llm == 500L && m.settings_feed.get().plans.length() == 2, "billing")
+  settle_do(r, comma_app_state::SettingsCmd::OpenBillingPortal)
+  r.b.sync()
+  debug_assert(r.opened == ["https://billing.example.com/portal"], "opened once")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+  debug_assert(m.settings_feed.get().briefing.unwrap_or(comma_app_state::BriefingView::{ member: true, auto_sources: false, schedule_on: false, hour: 0, minute: 0, timezone: "", sources: [] }).sources.length() == 2, "the briefing's sources")
+  settle_do(r, comma_app_state::SettingsCmd::SetBriefing("member", "false"))
+  debug_assert(!m.settings_feed.get().briefing.unwrap_or(comma_app_state::BriefingView::{ member: true, auto_sources: false, schedule_on: false, hour: 0, minute: 0, timezone: "", sources: [] }).member, "member mode off")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
+  let v = m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ lines: [], numbers: [], keys: [("?", "?", "?")] })
+  debug_assert(v.lines.length() == 1 && v.numbers.length() == 1 && v.keys.length() == 1, "voice")
+  settle_do(r, comma_app_state::SettingsCmd::DeleteVoiceKey("vk_demo"))
+  debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ lines: [], numbers: [], keys: [("?", "?", "?")] }).keys.length() == 0, "key deleted")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ router: ("", ""), task: ("", ""), place: "", sandboxes: false, reply_style: "?", profiles: [] }).reply_style == "default" && m.settings_feed.get().instructions == Some(""), "Router's style and instructions")
+  settle_do(r, comma_app_state::SettingsCmd::SetReplyStyle("concise"))
+  settle_do(r, comma_app_state::SettingsCmd::SaveInstructions("Answer briefly."))
+  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ router: ("", ""), task: ("", ""), place: "", sandboxes: false, reply_style: "?", profiles: [] }).reply_style == "concise" && m.settings_feed.get().instructions == Some("Answer briefly."), "saved")
+}
+
+test "bridge settings: the language is the core's and the profile's; a preference is kept by the core" {
+  let r = signed_in()
+  settle_do(r, comma_app_state::SettingsCmd::SetLanguage("zh-CN"))
+  debug_assert(r.app.host.core.settings().locale == comma_core::LocalePref::Zh, "the core keeps it")
+  debug_assert(asked(r, "PATCH", "/v1/comma/me/profile") == 1, "the profile is told")
+  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "the pages speak it")
+  settle_do(r, comma_app_state::SettingsCmd::SetLanguage("en"))
+  settle_do(r, comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))
+  let mut kept = false
+  for p in r.app.host.core.extra().prefs {
+    if p == ("reducedMotion", "true") {
+      kept = true
+    }
+  }
+  debug_assert(kept, "kept by the core")
+}
+
+test "bridge people: People reads grants and targets; the menu's mode and a request reach the server" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  let ps = m.settings_feed.get().people.unwrap_or([])
+  debug_assert(ps.length() == 2, "Kai and Mia")
+  let mut kai_grant = ""
+  let mut mia_target = ""
+  for p in ps {
+    if p.name == "Kai" {
+      match p.sends {
+        Some(x) => kai_grant = x.0
+        None => ()
+      }
+    }
+    if p.name == "Mia" {
+      mia_target = p.receives
+    }
+  }
+  debug_assert(kai_grant == "gr-kai" && mia_target == "gt-mia", "their grants")
+  settle_do(r, comma_app_state::SettingsCmd::SetRequestMode("gr-kai", true))
+  debug_assert(asked(r, "PATCH", "/v1/comma/workspaces/ws_demo/task-request-grants/gr-kai") == 1, "mode saved")
+  for p in m.settings_feed.get().people.unwrap_or([]) {
+    if p.name == "Kai" {
+      debug_assert(p.sends == Some(("gr-kai", true)), "auto-accept read back")
+    }
+  }
+  settle_do(r, comma_app_state::SettingsCmd::SendRequest("gt-mia", "k-1", "Review the deck"))
+  debug_assert(asked(r, "POST", "/v1/comma/task-request-targets/gt-mia/requests") == 1, "the request sent")
+}

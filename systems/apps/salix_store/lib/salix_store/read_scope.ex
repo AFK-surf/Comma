@@ -93,7 +93,18 @@ defmodule SalixStore.ReadScope do
         if Map.has_key?(memo, key) do
           :ok
         else
-          Process.put(@key, Map.put(memo, key, {:pending, SystemsRuntime.Task.async(read)}))
+          task =
+            SystemsRuntime.Task.async(fn ->
+              try do
+                read.()
+              rescue
+                _ -> :error
+              catch
+                _, _ -> :error
+              end
+            end)
+
+          Process.put(@key, Map.put(memo, key, {:pending, task}))
           :ok
         end
     end
@@ -102,18 +113,19 @@ defmodule SalixStore.ReadScope do
   # A read that is not back by the deadline is dropped: the next `fetch/2`
   # of its key reads again, inside whatever budget that caller has.
   defp join_pending(%Task{} = task) do
-    case SystemsClock.yield(task, @join_timeout_ms) ||
-           SystemsRuntime.Task.shutdown(task, :brutal_kill) do
+    case SystemsClock.yield(task, @join_timeout_ms) || SystemsRuntime.Task.ignore(task) do
       {:ok, {:ok, _value} = result} -> result
       _other -> :none
     end
   end
 
-  # Reads still in flight when a scope ends are stopped, so no reply lands
-  # in the owner's mailbox after the unit of work that started it.
+  # Reads still in flight when a scope ends are detached so no late reply lands
+  # in the owner's mailbox, while letting in-flight DB/store reads finish and
+  # check their connections back in instead of tearing down pooled Postgrex
+  # connections (or a shared Ecto SQL sandbox owner in tests).
   defp stop_pending(memo) when is_map(memo) do
     Enum.each(memo, fn
-      {_key, {:pending, %Task{} = task}} -> SystemsRuntime.Task.shutdown(task, :brutal_kill)
+      {_key, {:pending, %Task{} = task}} -> SystemsRuntime.Task.ignore(task)
       _entry -> :ok
     end)
   end
@@ -205,8 +217,18 @@ defmodule SalixStore.ReadScope do
   @spec invalidate(term()) :: :ok
   def invalidate(key) do
     case Process.get(@key) do
-      nil -> :ok
-      memo -> Process.put(@key, Map.delete(memo, key))
+      nil ->
+        :ok
+
+      memo ->
+        case Map.pop(memo, key) do
+          {{:pending, %Task{} = task}, rest} ->
+            SystemsRuntime.Task.ignore(task)
+            Process.put(@key, rest)
+
+          {_value, rest} ->
+            Process.put(@key, rest)
+        end
     end
 
     :ok

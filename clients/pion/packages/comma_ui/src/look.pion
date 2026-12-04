@@ -1,0 +1,351 @@
+// Comma's look as the window's tree reads it: light or dark, the theme sample (Theme Studio), the colours of both
+// (comma_tokens, made from clients/packages/ui/src/tokens), type roles as words, curves, colour arithmetic, and
+// Comma's shadows with every layer (effects.ts) drawn under a part's face.
+
+import "comma_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+// (said by the app as it starts and as the person changes it: None follows the window)
+let dark_said : signals::Signal[Option[Bool]] = signals::signal(None)
+
+// (the theme sample the person picked in Theme Studio: None the default)
+let theme_said : signals::Signal[Option[comma_tokens::Theme]] = signals::signal(None)
+
+///|
+/// Light or dark from now on (None: as the window is).
+pub fn set_dark(dark : Option[Bool]) -> Unit {
+  dark_said.set(dark)
+}
+
+///|
+/// The theme sample from now on (None: Comma's default, the light grey 500's hue).
+pub fn set_theme(t : Option[comma_tokens::Theme]) -> Unit {
+  theme_said.set(t)
+}
+
+///|
+/// Whether what is drawn now is drawn dark: the app's say, else the window's.
+pub fn is_dark() -> Bool {
+  match dark_said.get() {
+    Some(d) => d
+    None => ui::tree_theme().dark
+  }
+}
+
+///|
+/// Comma's colours as a node is drawn now (light or dark, the theme sample), read where they are drawn so they follow.
+pub fn colors() -> comma_tokens::Colors {
+  let d = is_dark()
+  match theme_said.get() {
+    None => if d { comma_tokens::dark } else { comma_tokens::light }
+    Some(t) => comma_tokens::colors_for(d, t)
+  }
+}
+
+///|
+/// Words in a role of Comma's type at `weight` (Inter's 450 its regular), on one line unless `wrap`.
+pub fn words_in(role : comma_tokens::TypeRole, weight~ : Int = comma_tokens::weight_regular, wrap~ : Bool = false, max_lines~ : Int = 0) -> view::WordsLook {
+  view::WordsLook::{
+    size: role.size,
+    weight,
+    line: role.line,
+    wrap,
+    tracking: view::Spacing::Ems(role.tracking),
+    balance: false,
+    max_lines,
+    tabular: None,
+    diagonal_fractions: false,
+  }
+}
+
+///|
+/// A CSS cubic-bezier of Comma's as a curve.
+pub fn curve(e : comma_tokens::Bezier) -> (Double) -> Double {
+  motion::cubic_bezier(e.x1, e.y1, e.x2, e.y2)
+}
+
+///|
+/// `c` at `share` of its opacity.
+pub fn alpha(c : Int64, share : Double) -> Int64 {
+  let s = if share < 0.0 { 0.0 } else if share > 1.0 { 1.0 } else { share }
+  let a = (c & 0xFFL).to_double() * s
+  (c & 0xFFFFFF00L) | a.round().to_int64()
+}
+
+///|
+/// `share` of `a` and the rest of `b`, mixed as CSS `color-mix(in srgb, a share, b)` does (premultiplied): a ground
+/// going from a see-through colour to a solid one passes through no darker one.
+pub fn mix(a : Int64, share : Double, b : Int64) -> Int64 {
+  let p = if share < 0.0 { 0.0 } else if share > 1.0 { 1.0 } else { share }
+  let aa = (a & 0xFFL).to_double() / 255.0
+  let ba = (b & 0xFFL).to_double() / 255.0
+  let opacity = aa * p + ba * (1.0 - p)
+  if opacity <= 0.0 {
+    return 0L
+  }
+  let ch = fn(shift : Int) -> Int64 {
+    let x = ((a >> shift) & 0xFFL).to_double() * aa
+    let y = ((b >> shift) & 0xFFL).to_double() * ba
+    let v = ((x * p + y * (1.0 - p)) / opacity).round().to_int64()
+    if v < 0L { 0L } else if v > 255L { 255L } else { v }
+  }
+  (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | (opacity * 255.0).round().to_int64()
+}
+
+///|
+/// Comma's opacity for what comes or goes by its scale (clients/AGENTS.md, Client UI 5): none at half its size or
+/// less, whole at its full size.
+pub fn seen_at(scale : Double) -> Double {
+  let v = (scale - 0.5) * 2.0
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+///|
+/// A shadow of Comma's by appearance (`light`, `dark`: effects.ts `shadow` and `shadowDark`), as is drawn now.
+pub fn elevation(light : () -> Array[comma_tokens::ShadowLayer], dark : () -> Array[comma_tokens::ShadowLayer]) -> Array[comma_tokens::ShadowLayer] {
+  if is_dark() { dark() } else { light() }
+}
+
+///|
+/// How many layers a part's shadow is drawn in (effects.ts: two at most).
+pub let shadow_slots : Int = 2
+
+///|
+/// A part's face in `v`, under all it holds: `shadow`'s layers each cast by a box of its own (CSS box-shadow: its
+/// offset, blur radius (σ = blur / 2) and spread, cast outside the face only), then the face (`ground`, `edge` inside
+/// its outline, `corner`), `gradient` laid over the ground (CSS's background-image) and `insets` cast inside the outline
+/// (CSS's `box-shadow: inset …`). The part's own layout (padding, row, gap) stays `v`'s.
+pub fn face(
+  v : view::View,
+  corner : () -> Double,
+  ground : () -> Int64,
+  edge~ : () -> (Double, Int64) = fn() { (0.0, 0L) },
+  shadow~ : () -> Array[comma_tokens::ShadowLayer] = fn() { [] },
+  gradient~ : () -> Option[paint::LinearGradient] = fn() { None },
+  insets~ : () -> Array[paint::InsetShadow] = fn() { [] },
+) -> Unit {
+  let mut i = shadow_slots - 1
+  while i >= 0 {
+    let at = i
+    let layer = fn() -> Option[comma_tokens::ShadowLayer] {
+      let all = shadow()
+      if at < all.length() { Some(all[at]) } else { None }
+    }
+    let _ = v.box(fn(s : view::View) -> Unit {
+      let _ = s
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .margin(view::Live::By(fn() {
+        match layer() {
+          Some(l) => (-l.spread + l.x, -l.spread, -l.spread - l.x, -l.spread)
+          None => (0.0, 0.0, 0.0, 0.0)
+        }
+      }))
+      .radius(view::Live::By(fn() {
+        let r = corner()
+        match layer() {
+          Some(l) => if r + l.spread > 0.0 { r + l.spread } else { 0.0 }
+          None => r
+        }
+      }))
+      .shadow(view::Live::By(fn() {
+        match layer() {
+          Some(l) => (l.blur / 2.0, l.y, l.color)
+          None => (0.0, 0.0, 0L)
+        }
+      }))
+      .shadow_outside(view::Live::Is(true))
+    })
+    i -= 1
+  }
+  let _ = v.box(fn(f : view::View) -> Unit {
+    let _ = f
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .radius(view::Live::By(corner))
+    .ground(view::Live::By(ground))
+    .gradient(view::Live::By(gradient))
+    .inset_shadows(view::Live::By(insets))
+    .edge(view::Live::By(edge))
+  })
+}
+
+///|
+/// Whether `v` is lit now (Comma's hover, and its press): under the pointer or pressed with a mouse, pressed with a
+/// finger; never while not `on()`.
+pub fn lit(v : view::View, on : () -> Bool) -> Bool {
+  on() &&
+  (match ui::pointing() {
+    ui::Pointing::Mouse => v.pointed() || v.pressed()
+    ui::Pointing::Finger => v.pressed()
+  })
+}
+
+///|
+/// Comma's focus ring round `v` while the keyboard's focus is on it (focus-visible: `0 0 0 4px <ink>`, effects.ts
+/// `focusRing`): its spread drawn round the outline.
+pub fn ring_node(v : view::View, ink~ : Int64 = focus_ink_brand()) -> Unit {
+  let _ = v.focus_ring(view::Live::Is(Some((focus_ring_width(), 0.0, ink))))
+}
+
+///|
+/// The focus ring's width (effects.ts focusRing.brand's spread).
+pub fn focus_ring_width() -> Double {
+  comma_tokens::focus_ring_brand()[0].spread
+}
+
+///|
+/// The brand focus ring's colour.
+pub fn focus_ink_brand() -> Int64 {
+  comma_tokens::focus_ring_brand()[0].color
+}
+
+///|
+/// The grey focus ring's colour.
+pub fn focus_ink_gray() -> Int64 {
+  comma_tokens::focus_ring_gray()[0].color
+}
+
+///|
+/// The error focus ring's colour.
+pub fn focus_ink_error() -> Int64 {
+  comma_tokens::focus_ring_error()[0].color
+}
+
+///|
+/// One number a look moves (over `motion::Eased`), on Comma's curves.
+pub struct Eased {
+  inner : motion::Eased
+}
+
+///|
+/// At `v`, still.
+pub fn Eased::new(v : Double) -> Eased {
+  Eased::{ inner: motion::Eased::new(v) }
+}
+
+///|
+/// Off to `to` over `ms` on `ease`, from where it is at `n`'s cause's moment; with motion reduced (the device's Reduce
+/// motion, or the system's) there at once (a millisecond: its end still told to what waits for it).
+pub fn Eased::go(self : Eased, n : view::View, to : Double, ms : Double, ease : comma_tokens::Bezier, delay~ : Double = 0.0) -> Unit {
+  let quick = ui::reduced_motion()
+  self.inner.go_by(n, to, motion::tween_to(duration=if quick { 1.0 } else { ms }, ease=curve(ease), delay=if quick { 0.0 } else { delay }))
+}
+
+///|
+/// Where it is as `n` is drawn.
+pub fn Eased::shown(self : Eased, n : view::View) -> Double {
+  self.inner.shown(n)
+}
+
+///|
+/// A look that is 1 while `on` holds and 0 while not, moving over `ms` on `ease` from the moment it changed.
+pub fn eased_by(n : view::View, on : () -> Bool, ms : Double, ease : comma_tokens::Bezier) -> Eased {
+  let e = Eased::new(if signals::untracked(on) { 1.0 } else { 0.0 })
+  n.reacts(on, fn(now : Bool) { e.go(n, if now { 1.0 } else { 0.0 }, ms, ease) })
+  e
+}
+
+///|
+/// A press's scale on `v` (styles.css: `scale: var(--button-press-scale)` while held, travelling in over
+/// `--button-press-in-duration` on press-travel, back over `--button-press-out-duration` on press-recoil), `to` the
+/// held scale; none while not `on()`.
+pub fn press_scale(v : view::View, to : Double, on~ : () -> Bool = fn() { true }) -> Unit {
+  let e = Eased::new(1.0)
+  v.reacts(fn() { on() && v.pressed() && !ui::reduced_motion() }, fn(held : Bool) -> Unit {
+    if held {
+      e.go(v, to, comma_tokens::css_button_press_in_duration, comma_tokens::css_button_press_in_easing)
+    } else {
+      e.go(v, 1.0, comma_tokens::css_button_press_out_duration, comma_tokens::css_button_press_easing)
+    }
+  })
+  let _ = v.scale(view::Live::By(fn() { e.shown(v) }))
+}
+
+///|
+/// The ui framework's theme in Comma's look: what the framework draws itself (a field's caret, a scroll bar, the
+/// focus a Tester looks for) in Comma's colours, sizes and corners.
+pub fn ui_theme() -> ui::Theme {
+  let d = match dark_said.get() {
+    Some(dk) => dk
+    None => ui::system_dark_now()
+  }
+  let c = match theme_said.get() {
+    None => if d { comma_tokens::dark } else { comma_tokens::light }
+    Some(t) => comma_tokens::colors_for(d, t)
+  }
+  let base = if d { ui::Theme::dark() } else { ui::Theme::light() }
+  ui::Theme::{
+    dark: d,
+    bg: c.bg_primary,
+    surface: c.bg_popup_primary,
+    fg: c.text_primary,
+    muted: c.text_tertiary,
+    subtle: c.text_placeholder,
+    faint: c.bg_secondary,
+    border: c.border_primary,
+    line: c.border_secondary,
+    accent: c.bg_brand_solid,
+    on_accent: c.fg_white,
+    primary: c.button_primary_bg,
+    on_primary: c.button_primary_fg,
+    positive: c.fg_success_primary,
+    danger: c.fg_error_primary,
+    on_danger: c.fg_white,
+    hover: c.bg_secondary_hover,
+    field_hover: c.border_menu_primary,
+    focus: focus_ink_brand(),
+    scrim: c.bg_overlay,
+    shadow: base.shadow,
+    thumb: c.fg_white,
+    radius: comma_tokens::radius_md,
+    radius_lg: comma_tokens::radius_xl,
+    radius_dialog: comma_tokens::radius_2xl,
+    font: comma_tokens::type_small.size,
+    font_sm: comma_tokens::type_mini.size,
+    font_title: comma_tokens::type_large.size,
+    font_heading: comma_tokens::type_title2.size,
+    control_h: base.control_h,
+    focus_w: focus_ring_width(),
+    focus_gap: 0.0,
+    raised: c.bg_popup_primary,
+    card: c.main_panel_item_bg,
+    accent_text: c.text_brand_secondary,
+    accent_bg: c.bg_brand_primary,
+    danger_bg: c.bg_error_primary,
+    neutral: base.neutral,
+    selected: c.bg_active,
+    link: c.text_brand_secondary,
+    warn: base.warn,
+    warn_ink: base.warn_ink,
+    lifted: base.lifted,
+    wash: base.wash,
+    sidebar: c.bg_window,
+    list: c.bg_primary,
+    text: base.text,
+    leading: base.leading,
+    radii: base.radii,
+    corner_ladder: [],
+    corner_fit: None,
+    lit_apart: 0.0,
+    lit_reach: 0.0,
+    text_line: base.text_line,
+    tabular: base.tabular,
+  }
+}
+
+///|
+/// `r` with its line height `line` (a class's `leading-*`).
+pub fn with_line(r : comma_tokens::TypeRole, line : Double) -> comma_tokens::TypeRole {
+  comma_tokens::TypeRole::{ size: r.size, line, tracking: r.tracking }
+}
+
+///|
+/// `r` with its letters `tracking` ems apart (a class's `tracking-[…em]`).
+pub fn with_tracking(r : comma_tokens::TypeRole, tracking : Double) -> comma_tokens::TypeRole {
+  comma_tokens::TypeRole::{ size: r.size, line: r.line, tracking }
+}

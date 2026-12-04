@@ -1,4 +1,5 @@
 import { useTopic } from "@comma/core-client";
+import { mailTextQuote } from "@comma/recommendation-contract";
 import { formatDate } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
@@ -68,6 +69,10 @@ export function MailPreviewPanel({
   });
 
   const bodyText = readyPreview?.body?.trim() || readyPreview?.excerpt?.trim() || "";
+  const paragraphs = useMemo(
+    () => mailTextQuote(bodyText, tab.href),
+    [bodyText, tab.href]
+  );
   const timestamp =
     readyPreview?.receivedAt ??
     (readyPreview && "startsAt" in readyPreview ? readyPreview.startsAt : null) ??
@@ -168,8 +173,42 @@ export function MailPreviewPanel({
               </div>
             </div>
 
-            {bodyText ? (
-              <div className="comma-mail-body">{bodyText}</div>
+            {paragraphs.length > 0 ? (
+              <div className="comma-mail-body">
+                {paragraphs.map((lines, index) => (
+                  <p className="comma-mail-paragraph" key={index}>
+                    {lines.map((line, lineIndex) => (
+                      <span
+                        className="comma-mail-line"
+                        data-list-item={line.listItem ? "true" : undefined}
+                        key={lineIndex}
+                      >
+                        {line.runs.map((run, runIndex) => {
+                          const href = run.href;
+                          return href ? (
+                            <a
+                              className="comma-mail-link"
+                              href={href}
+                              key={runIndex}
+                              onClick={(event) => {
+                                event.preventDefault();
+                                void openUrlInExternalBrowser(href);
+                              }}
+                              rel="noopener noreferrer"
+                              target="_blank"
+                              title={run.title ?? href}
+                            >
+                              {run.text}
+                            </a>
+                          ) : (
+                            run.text
+                          );
+                        })}
+                      </span>
+                    ))}
+                  </p>
+                ))}
+              </div>
             ) : (
               <div className="comma-stillfail-notice">
                 <span>{messages.mail_preview_empty()}</span>

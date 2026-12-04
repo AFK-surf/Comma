@@ -31,7 +31,7 @@ defmodule BridgeForTeams.ProjectOAuthConnections do
   """
   require Logger
 
-  alias BridgeForTeams.{Observability, OrgOAuthApps, Orgs, Projects}
+  alias BridgeForTeams.{Observability, OrgOAuthApps, Orgs, Projects, SwarmGovernance}
   alias BridgeForTeams.Salix.Client
   alias BridgeForTeams.Schema.{Organization, Project}
 
@@ -90,7 +90,7 @@ defmodule BridgeForTeams.ProjectOAuthConnections do
   def list_connections(org_id, project_id) do
     with {:ok, org, project} <- fetch_org_project(org_id, project_id),
          :ok <- ensure_group_ready(project) do
-      result = list_from_salix(project)
+      result = project |> list_from_salix() |> hide_privacy_sign_ins(project)
       maybe_record_project_oauth_list_diagnostic(org, project, result)
       result
     end
@@ -110,7 +110,9 @@ defmodule BridgeForTeams.ProjectOAuthConnections do
   Returns `{:ok, %{"authorization_url" => url, "state" => state}}` — the caller
   redirects the user's browser to `authorization_url`. Rejects providers for
   which Salix cannot resolve complete OAuth app credentials with `{:error,
-  :provider_not_configured}`.
+  :provider_not_configured}`, and, under strict Swarm governance, a Feishu or
+  Lark account from anyone but the Swarm's lead (`opts[:actor_user_id]`) with
+  `{:error, :swarm_lead_required}` (`SwarmGovernance.ensure_account_connector/3`).
   """
   @spec start_connection(Ecto.UUID.t(), Ecto.UUID.t(), String.t(), map(), keyword()) :: result()
   def start_connection(org_id, project_id, provider, attrs \\ %{}, opts \\ []) do
@@ -126,6 +128,12 @@ defmodule BridgeForTeams.ProjectOAuthConnections do
     result =
       with :ok <- validate_provider(provider),
            {:ok, org, project} <- fetch_org_project(org_id, project_id),
+           :ok <-
+             SwarmGovernance.ensure_account_connector(
+               project,
+               Keyword.get(opts, :actor_user_id),
+               provider
+             ),
            :ok <- ensure_group_ready(project),
            :ok <- ensure_provider_configured(org_id, provider),
            {:ok, alias_name} <- connection_alias(attrs, provider),
@@ -505,6 +513,14 @@ defmodule BridgeForTeams.ProjectOAuthConnections do
       other -> {:error, other}
     end
   end
+
+  # The people of a `privacy` Swarm sign in for themselves (`privacy_im.sign_in`):
+  # each sign-in is its owner's alone, and the console never lists one, so it
+  # does not show who uses the privacy bot.
+  defp hide_privacy_sign_ins({:ok, bindings}, %Project{kind: "privacy"}),
+    do: {:ok, Enum.filter(bindings, &blank?(&1["owner"]))}
+
+  defp hide_privacy_sign_ins(result, _project), do: result
 
   defp validate_provider(provider) when provider in [@secret | @providers], do: :ok
   defp validate_provider(_), do: {:error, :unsupported_provider}

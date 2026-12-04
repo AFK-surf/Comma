@@ -6,14 +6,21 @@ defmodule CommaWeb.AgentTelegramInteraction do
 
   @impl true
   def capabilities(ctx) do
-    origin = ctx[:trusted_origin] || %{}
+    # A Telegram person of the activation a prompt could bind to.
+    origin =
+      Enum.find(
+        List.wrap(ctx[:trusted_origins]) ++ List.wrap(SalixStore.ActingPerson.origin(ctx)),
+        %{},
+        fn origin ->
+          is_map(origin) and origin["provider"] == "telegram" and
+            origin["source_actor_type"] == "provider_user"
+        end
+      )
+
     destination = origin["provider_context"] || %{}
 
     with "router" <- ctx[:role],
          "provider_user" <- origin["source_actor_type"],
-         true <-
-           SalixAgent.TerminalReply.source_scope_matches_context?(ctx[:reply_source_scope], ctx),
-         true <- origin["source_message_id"] == ctx[:source_message_id],
          {:ok, facts} <- GroupDirectory.scope_for_agent(ctx[:agent_id]),
          true <- facts.agent["router_session_id"] == ctx[:session_id],
          scope <-

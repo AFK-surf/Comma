@@ -14,6 +14,7 @@ export function selfRows(db: DatabaseSync, dataDir: string, from: number): Sourc
   const usage: UsageRow[] = read.usageGroups(s, BigInt(from), FAR, 0n).map((g) => ({
     day: g.day, session: g.session, thread: g.thread, person: g.person, account: g.profile, runtime: g.runtime, model: g.model,
     calls: g.calls, input: g.input, cacheRead: g.cacheRead, cacheWrite: g.cacheWrite + g.cacheWriteLong, output: g.output, cost: cost(g),
+    ...(g.fast ? { fast: true } : {}),
   }));
   const sessions = new Map(read.listSessions(s).map((x) => [x.key, x]));
   const stats = read.sessionStats(s, null);

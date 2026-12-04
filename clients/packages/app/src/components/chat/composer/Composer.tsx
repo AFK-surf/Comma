@@ -70,6 +70,12 @@ import {
   useUploadFailureToast,
 } from "./fileIntake";
 import { draftUploadPreviewRef, isGroupImagePreviewPath } from "@comma/core/chat";
+import {
+  draftVideoTile,
+  draftVideoType,
+  useDraftVideoStreams,
+  type DraftFiles,
+} from "./draftVideos";
 import type {
   AttachmentUploadInput,
   ChatImagePreviewRef,
@@ -213,6 +219,7 @@ export const Composer = memo(function Composer({
   disabled = false,
   draftSource,
   draftAttachments = [],
+  draftFiles,
   draftQuotes = [],
   draftSnippets = EMPTY_SNIPPETS,
   fill,
@@ -252,6 +259,11 @@ export const Composer = memo(function Composer({
    *  re-renders the composer and not the conversation around it. */
   draftSource: ComposerDraftSource;
   draftAttachments?: DraftAttachment[];
+  /**
+   * The Group and conversation the draft's files upload to: a staged video plays from its upload there. Without it a
+   * staged video shows as a file.
+   */
+  draftFiles?: DraftFiles | undefined;
   draftQuotes?: ChatDraftQuote[];
   draftSnippets?: readonly ChatDraftSnippet[] | undefined;
   fill?: ComposerDraftFill | undefined;
@@ -416,6 +428,8 @@ export const Composer = memo(function Composer({
     localImagePreviewRequests,
     onPreviewLocalFile
   );
+  const { holders: draftVideoHolders, streamOf: draftVideoStream } =
+    useDraftVideoStreams(draftAttachments, draftFiles);
   const quoteAttachments = useMemo<AiInputAttachment[]>(
     () =>
       draftQuotes.map((quote) => ({
@@ -465,6 +479,21 @@ export const Composer = memo(function Composer({
           attachment.status !== "failed"
             ? attachment.localPath
             : undefined;
+        const video =
+          draftFiles && draftVideoType(attachment)
+            ? draftVideoTile(attachment, draftVideoStream(attachment.id))
+            : undefined;
+        if (video)
+          return {
+            id: attachment.id,
+            name: attachment.name,
+            onRemove: () => onRemoveAttachment?.(attachment.id),
+            onRetry: () => onRetryAttachment?.(attachment.id),
+            state: video.state,
+            type: "video" as const,
+            ...(meta ? { meta } : {}),
+            ...(video.mediaSrc ? { mediaSrc: video.mediaSrc } : {}),
+          };
         const preview = localImagePreviews.get(attachment.id);
         // Keep the loading tile until the thumbnail is ready or unavailable.
         // Upload completion can precede the separate thumbnail request.
@@ -505,6 +534,8 @@ export const Composer = memo(function Composer({
       }),
     [
       draftAttachments,
+      draftFiles,
+      draftVideoStream,
       localImagePreviews,
       locale,
       messages,
@@ -680,6 +711,8 @@ export const Composer = memo(function Composer({
   const peopleGroupLabel = messages.nav_people();
   const requestsGroupLabel = messages.chat_menu_requests_group();
   const sharesGroupLabel = messages.chat_menu_shares_group();
+  const requestsHint = messages.chat_menu_requests_hint();
+  const sharesHint = messages.chat_menu_shares_hint();
   const workerGroupLabel = messages.chat_menu_worker_group();
   const effortLabel = messages.settings_providers_picker_effort();
   const defaultEffortLabel = messages.settings_providers_picker_default_effort();
@@ -850,7 +883,9 @@ export const Composer = memo(function Composer({
         {
           peopleGroupLabel,
           collaborateLabel: sharesGroupLabel,
+          collaborateHint: sharesHint,
           requestLabel: requestsGroupLabel,
+          requestHint: requestsHint,
           noResultsLabel,
         },
         (person) => (
@@ -1083,7 +1118,9 @@ export const Composer = memo(function Composer({
     modelsGroupLabel,
     peopleGroupLabel,
     requestsGroupLabel,
+    requestsHint,
     sharesGroupLabel,
+    sharesHint,
     workerGroupLabel,
     workerMention,
     effortLabel,
@@ -1108,6 +1145,7 @@ export const Composer = memo(function Composer({
       data-compact-multiline={compactExpanded ? "true" : undefined}
     >
       {fileInput}
+      {draftVideoHolders}
       <AiInput
         attachLabel={messages.chat_add_attachment()}
         attachments={aiAttachments}

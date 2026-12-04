@@ -1,0 +1,263 @@
+// The phone app in its window over the demo core (comma_bridge's scripted API, no network): what a person does on the
+// phone's pages reaches the core and the server through the bridge's reactions on the root, including what changes
+// the model with no effect (a row marked read, where the phone is), and what the core holds comes back to the pages.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_ui"
+import "lg"
+import "markdown"
+import "ui"
+import "view"
+
+fn live_phone(dark : Bool) -> (comma_bridge::DemoApp, comma_bridge::Bridge, MobileNav, ui::Tester) {
+  let (app, b) = mobile_demo()
+  let nav = MobileNav::new()
+  comma_ui::set_dark(Some(dark))
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav, platforms=fixture_platforms()) }, w=402.0, h=874.0, dark~, theme=comma_ui::ui_theme)
+  ui::set_system_bars(62.0, 34.0, 0.0, 0.0)
+  t.run_shown(600.0)
+  (app, b, nav, t)
+}
+
+fn posted(app : comma_bridge::DemoApp, method : String, path : String) -> Int {
+  let mut n = 0
+  for s in app.host.sent {
+    if s.req.method == method && (s.req.path == path || s.req.path.starts_with(path + "?")) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn drawn_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+test "live: signed in from the phone's sign-in page, Home lists the core's Tasks by status" {
+  let (app, b, nav, t) = live_phone(false)
+  debug_assert(b.model.route.get() == comma_app_state::Route::Login, "signed out at the start")
+  demo_sign_in(b)
+  t.run_shown(600.0)
+  debug_assert(b.model.route.get() == comma_app_state::Route::Home, "signed in")
+  debug_assert(b.model.tasks.get().length() == 17, "the core's seventeen Tasks: \{b.model.tasks.get().length()}")
+  let ws = drawn_words(t)
+  debug_assert(ws.contains("整理 Q4 季度报告") && ws.contains("预订下周上海出差行程") && !ws.contains("冒烟任务"), "In progress: " + ws.join(" | "))
+  nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
+  t.run_shown(400.0)
+  let ws2 = drawn_words(t)
+  debug_assert(ws2.contains("冒烟任务") && ws2.contains("整理周会纪要并发给 Kai 和 Mia"), "Needs review: " + ws2.join(" | "))
+  t.dispose()
+}
+
+test "live: a Task's sheet opens its conversation in the core, and a reply from the sheet goes to that Task" {
+  let (app, b, nav, t) = live_phone(false)
+  demo_sign_in(b)
+  nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
+  t.run_shown(400.0)
+  t.tap_text("冒烟任务")
+  t.run_shown(800.0)
+  debug_assert(nav.task.get() == Some("t-smoke"), "the sheet")
+  // (the phone's sheet is the model's route, so the bridge opened the Task's conversation)
+  debug_assert(b.model.route.get() == comma_app_state::Route::Chat("t-smoke"), "the sheet is the Task's route")
+  debug_assert(posted(app, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke/messages") >= 1, "the history asked")
+  debug_assert(drawn_words(t).contains("帮我把冒烟任务的结果整理成一份简报。"), "its conversation from the core")
+  // (the Worker's two replies are one run: who wrote them, once over the first)
+  let mut workers = 0
+  for w in drawn_words(t) {
+    if w == "Worker" {
+      workers = workers + 1
+    }
+  }
+  debug_assert(workers == 1, "the sender over the Worker's run: \{workers}")
+  // (as the sheet's composer does: the model's own act)
+  b.model.act(comma_app_state::AppAction::Send("Ship it"))
+  t.run_shown(400.0)
+  debug_assert(posted(app, "POST", "/v1/comma/groups/g_demo/conversations/t-smoke/messages") == 1, "to the Task, not the Router chat")
+  debug_assert(posted(app, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages") == 0, "nothing to the Router chat")
+  t.click(view::Role::Button, label="Close task")
+  t.run_shown(600.0)
+  debug_assert(b.model.route.get() == comma_app_state::Route::Home, "back at Home")
+  // The router's circle: Home's Router chat, and a message there goes to it.
+  t.click(view::Role::Button, label="Comma")
+  t.run_shown(600.0)
+  b.model.act(comma_app_state::AppAction::Send("plan my week"))
+  t.run_shown(400.0)
+  debug_assert(posted(app, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages") == 1, "to the Router chat")
+  t.dispose()
+}
+
+test "live: the Inbox is the core's; a row read on the phone is read in the core with no effect of its own" {
+  let (app, b, nav, t) = live_phone(true)
+  demo_sign_in(b)
+  t.run_shown(400.0)
+  let core = app.host.core
+  t.click(view::Role::Button, label="Inbox")
+  t.run_shown(800.0)
+  debug_assert(nav.tab.get() == Tab::Inbox && b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "the Inbox")
+  debug_assert(b.model.unread("t-smoke") && b.model.unread("t-notes") && core.inbox().unread_count == 2, "two unread in the core: \{core.inbox().unread_count}")
+  // (the row's press marks it read in the model, no effect, then opens its Task: only the root's reactions carry it)
+  t.tap_text("整理周会纪要并发给 Kai 和 Mia")
+  t.run_shown(800.0)
+  debug_assert(nav.task.get() == Some("t-notes") && b.model.route.get() == comma_app_state::Route::InboxOpen("t-notes"), "opened from the Inbox")
+  debug_assert(core.inbox().unread_count == 1 && !b.model.unread("t-notes"), "read in the core: \{core.inbox().unread_count}")
+  t.click(view::Role::Button, label="Close task")
+  t.run_shown(600.0)
+  // The Inbox's actions: all read.
+  t.click(view::Role::Button, label=comma_app::msg("inbox_actions"))
+  t.run_shown(400.0)
+  debug_assert(core.inbox().unread_count == 0, "all read in the core")
+  t.dispose()
+}
+
+test "live: Settings' Sign out signs the core out; the phone opens on Home again after the next sign-in" {
+  let (app, b, nav, t) = live_phone(false)
+  demo_sign_in(b)
+  t.run_shown(400.0)
+  nav.select(Tab::Settings)
+  t.run_shown(600.0)
+  debug_assert(drawn_words(t).contains("lin@example.com"), "the account from the core")
+  // (as the Sign out row does: the model's own act, whose effect the bridge carries to the core)
+  b.model.act(comma_app_state::AppAction::SignOut)
+  t.run_shown(800.0)
+  debug_assert(posted(app, "POST", "/v1/comma/auth/logout") == 1, "the logout sent: \{posted(app, "POST", "/v1/comma/auth/logout")}")
+  debug_assert(b.model.route.get() == comma_app_state::Route::Login, "at the sign-in page")
+  debug_assert(nav.tab.get() == Tab::Home, "back to Home for the next sign-in")
+  demo_sign_in(b)
+  t.run_shown(600.0)
+  debug_assert(b.model.route.get() == comma_app_state::Route::Home && drawn_words(t).contains("整理 Q4 季度报告"), "signed in again at Home")
+  t.dispose()
+}
+
+test "glass: what floats over the phone's pages is one layer of Liquid Glass, never glass in glass" {
+  let (_app, b, nav, t) = live_phone(false)
+  demo_sign_in(b)
+  t.run_shown(600.0)
+  // (Home: the tab bar, the router's circle, the task header's capsule and the status switcher)
+  debug_assert(lg::count_liquid_glass(t) >= 4, "Home's floating glass: \{lg::count_liquid_glass(t)}")
+  lg::assert_no_nested_glass(t, label="home")
+  nav.toggle_menu()
+  t.run_shown(600.0)
+  lg::assert_no_nested_glass(t, label="the bar's menu")
+  nav.select(Tab::Inbox)
+  nav.open_router()
+  t.run_shown(800.0)
+  debug_assert(lg::count_liquid_glass(t) >= 2, "the router chat's bar button and composer: \{lg::count_liquid_glass(t)}")
+  lg::assert_no_nested_glass(t, label="router chat")
+  t.dispose()
+}
+
+test "Markdown bubbles: a run of prose shares one bubble; a code block and a table stand alone; a break starts anew" {
+  let doc = markdown::parse_document("# Plan\n\nFirst step.\n\n- one\n- two\n\n```bash\nls\n```\n\nAfter the code.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter the table.\n\n---\n\nNew bubble.\n", markdown::Options::gfm())
+  let slots = md_slots(doc.blocks)
+  let sizes : Array[Int] = []
+  for s in slots {
+    sizes.push(s.length())
+  }
+  // (heading, paragraph and list in one; the code; the paragraph after it; the table; the paragraph after it; the
+  // paragraph after the break)
+  debug_assert(sizes == [3, 1, 1, 1, 1, 1], "slots: \{sizes.length()}")
+}
+
+test "live: opened straight on a Task's sheet (the app's start page), its conversation loads from the core" {
+  let (app, b) = mobile_demo()
+  demo_sign_in(b)
+  let nav = MobileNav::new()
+  nav.open_task("t-smoke")
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav) }, w=402.0, h=874.0, dark=false, theme=comma_ui::ui_theme)
+  ui::set_system_bars(62.0, 34.0, 0.0, 0.0)
+  t.run_shown(800.0)
+  debug_assert(posted(app, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke/messages") >= 1, "the history asked")
+  debug_assert(drawn_words(t).contains("帮我把冒烟任务的结果整理成一份简报。"), "its conversation: " + drawn_words(t).join(" | "))
+  t.dispose()
+}
+
+test "live W9: the composer's + and microphone answer: what this host lacks said in a notice" {
+  let (_app, b, nav, t) = live_phone(false)
+  demo_sign_in(b)
+  nav.open_router()
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+  t.run_shown(300.0)
+  debug_assert(drawn_words(t).contains("Adding files isn't available in this app yet"), "the + said: " + drawn_words(t).join(" | "))
+  t.click(view::Role::Button, label=comma_app::msg("ui_ai_voice_input"))
+  t.run_shown(300.0)
+  debug_assert(drawn_words(t).contains("Voice input isn't available"), "the microphone said: " + drawn_words(t).join(" | "))
+  debug_assert(b.model.ui.voice.get() == comma_app_state::VoiceState::VoiceIdle, "the microphone stood down")
+  t.dispose()
+}
+
+test "live W9: the Task menu archives a Task through the core; Copy link and Mark as unread act" {
+  let (app, b, nav, t) = live_phone(false)
+  demo_sign_in(b)
+  nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
+  t.run_shown(400.0)
+  t.tap_text("冒烟任务")
+  t.run_shown(800.0)
+  t.click(view::Role::Button, label="Task actions")
+  t.run_shown(300.0)
+  let ws = drawn_words(t)
+  debug_assert(ws.contains("Mark review done") && ws.contains("Mark as unread") && ws.contains("Copy link") && ws.contains("Archive"), "the menu: " + ws.join(" | "))
+  t.click(view::Role::Button, label="Copy link")
+  t.run_shown(300.0)
+  debug_assert(drawn_words(t).contains("Link copied"), "copied")
+  t.click(view::Role::Button, label="Task actions")
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Archive")
+  t.run_shown(600.0)
+  debug_assert(nav.task.get() == None, "the sheet shut")
+  debug_assert(posted(app, "POST", "/v1/comma/groups/g_demo/conversations/t-smoke/archive") == 1, "archived on the server")
+  debug_assert(comma_app_state::find_task(b.model.tasks.get(), "t-smoke").is_none(), "gone from the Tasks")
+  t.dispose()
+}
+
+test "live W9: Apps lists the Workspace's apps; a row runs one in its sheet; the menu closes it" {
+  let (_app, b, nav, t) = live_phone(false)
+  demo_sign_in(b)
+  nav.select(Tab::Apps)
+  t.run_shown(800.0)
+  debug_assert(drawn_words(t).contains("Standup Board"), "the apps: " + drawn_words(t).join(" | "))
+  t.tap_text("Standup Board")
+  t.run_shown(800.0)
+  debug_assert(b.model.app_running.get() == Some("a-standup"), "running")
+  debug_assert(drawn_words(t).contains("Runs in its own isolated web view"), "its slot (no web view here)")
+  debug_assert(t.try_get(view::Role::Group, label="mini-app-header").is_ok(), "its header")
+  t.click(view::Role::Button, label="App menu")
+  t.run_shown(300.0)
+  debug_assert(drawn_words(t).contains(comma_app::msg("mini_app_reload")), "Reload in the menu")
+  t.click(view::Role::Button, label="Close app")
+  t.run_shown(600.0)
+  debug_assert(b.model.app_running.get() == None && drawn_words(t).contains("Standup Board"), "closed, back at Apps")
+  t.dispose()
+}
+
+test "live W9: the default Home view this device keeps is where the phone lands after sign-in" {
+  let (_app, b, nav, t) = live_phone(false)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("defaultHomeView", "inbox"))))
+  demo_sign_in(b)
+  t.run_shown(800.0)
+  debug_assert(nav.tab.get() == Tab::Inbox, "the Inbox tab")
+  debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "the model there too")
+  t.click(view::Role::Button, label="Home")
+  t.run_shown(400.0)
+  debug_assert(nav.tab.get() == Tab::Home && b.model.route.get() == comma_app_state::Route::Home, "a tab chosen after it is the person's")
+  t.dispose()
+}
+
+test "live W9: Sign in with Apple says it is not here and hands the keyboard to the email field" {
+  let (_app, _b, _nav, t) = live_phone(false)
+  t.click(view::Role::Button, label="Sign in with Apple")
+  t.run_shown(300.0)
+  debug_assert(drawn_words(t).contains("Sign in with Apple isn't available here yet"), "said: " + drawn_words(t).join(" | "))
+  t.run_shown(4600.0)
+  debug_assert(!drawn_words(t).contains("Sign in with Apple isn't available here yet"), "the notice went")
+  t.dispose()
+}

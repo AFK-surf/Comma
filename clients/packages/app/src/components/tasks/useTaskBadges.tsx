@@ -44,6 +44,8 @@ type LoadedTask = {
   requestedBy?: ProductInboxItem["requestedBy"];
   /** Set on a Task together: the people it was started with. */
   together?: readonly string[] | undefined;
+  /** A Task together: how many people it has, where `together` names only the first. */
+  togetherCount?: number | undefined;
 };
 
 type TaskHostFacts = {
@@ -164,7 +166,14 @@ export function useTaskBadges(
     () =>
       new Map(
         tasks.flatMap((task) =>
-          task.together?.length ? [[task.conversationId, task.together] as const] : []
+          task.together?.length
+            ? [
+                [
+                  task.conversationId,
+                  { people: task.together, total: task.togetherCount },
+                ] as const,
+              ]
+            : []
         )
       ),
     [tasks]
@@ -217,7 +226,8 @@ export function useTaskBadges(
           pullRequest={pullRequest}
           requestedBy={requestedBy}
           runsOn={runsOn}
-          together={together}
+          together={together?.people}
+          togetherTotal={together?.total}
         />
       );
     },
@@ -252,6 +262,7 @@ export function TaskBadgeChips({
   requestedBy,
   runsOn,
   together,
+  togetherTotal,
 }: {
   /** The Task the chips are of; a Task together's faces read its Members on hover. */
   conversationId?: string | undefined;
@@ -268,6 +279,8 @@ export function TaskBadgeChips({
   runsOn?: ProductInboxItem["runsOn"];
   /** A Task together: the people it was started with, whose faces stand in for its platform. */
   together?: readonly string[] | undefined;
+  /** How many people the Task together has, where `together` names only the first. */
+  togetherTotal?: number | undefined;
 }) {
   const messages = useCommaMessages();
   const peopleEnabled = usePeopleEnabled();
@@ -311,7 +324,11 @@ export function TaskBadgeChips({
         />
       ) : null}
       {peopleEnabled && together && conversationId ? (
-        <TaskTogetherChip conversationId={conversationId} people={together} />
+        <TaskTogetherChip
+          conversationId={conversationId}
+          people={together}
+          total={togetherTotal}
+        />
       ) : origin === "task_request" && requestedBy ? (
         <TaskRequestChip
           avatar={

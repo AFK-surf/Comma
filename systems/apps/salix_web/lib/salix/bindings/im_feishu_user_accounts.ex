@@ -1,8 +1,9 @@
 defmodule Salix.Bindings.IMFeishuUserAccounts do
   @moduledoc """
   The Feishu people who signed in for a Group, from its OAuth Bindings of
-  provider `feishu` (`Salix.Bindings.IMUserAccounts`). A member's own sign-in
-  (alias `feishu-member`) is there only for a read that acts for them.
+  provider `feishu` (`Salix.Bindings.IMUserAccounts`). A person's own sign-in
+  (an `"owner"`, as alias `feishu-member` always has) is there only for a read
+  that acts for them, within the limits there.
   """
 
   @behaviour SalixIM.Ports.FeishuUserAccounts
@@ -22,4 +23,7 @@ defmodule Salix.Bindings.IMFeishuUserAccounts do
         alias_name,
         acting
       )
+
+  @impl true
+  def member_connect?(group_id), do: IMUserAccounts.member_connect?("feishu", group_id)
 end

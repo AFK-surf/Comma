@@ -119,10 +119,11 @@ extension ChatTranscriptView {
                                         .padding(.trailing, 42)
                                 } else if !text.isEmpty {
                                     // The tail marks the end of the message, so a following card or attachment takes it over.
+                                    // Prose/code bubbles keep the 42pt trailing inset; tables span the full available width.
                                     MessageBubbles(text: text, isUser: false,
                                                    tail: row.bubbleTail && !showsIdentity(row) && !(row.message.map(MessageExtras.hasContent) ?? false),
-                                                   markdown: row.markdown, parts: row.message?.parts ?? [])
-                                        .padding(.trailing, 42)
+                                                   markdown: row.markdown, parts: row.message?.parts ?? [],
+                                                   trailingBubbleInset: 42)
                                 }
                                 if let message = row.message { extras(message, availableWidth: agentAvailableWidth) }
                             }

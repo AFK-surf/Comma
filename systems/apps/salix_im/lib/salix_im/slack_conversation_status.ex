@@ -8,6 +8,7 @@ defmodule SalixIM.SlackConversationStatus do
   }
 
   alias SalixIM.Ports.SessionActivity
+  alias SalixIM.SlackStatusText
 
   import SalixIM.Provider.Util, only: [int_or: 2, str: 1]
 
@@ -64,7 +65,7 @@ defmodule SalixIM.SlackConversationStatus do
       projections =
         Enum.map(workers, fn participant ->
           status = Map.get(statuses, str(participant["participant_id"]), %{})
-          {participant, activity_state(status), activity_status(status)}
+          {participant, activity_state(status), status["activity"] || %{}}
         end)
 
       cond do
@@ -104,12 +105,13 @@ defmodule SalixIM.SlackConversationStatus do
   end
 
   defp activity_state(status), do: status |> get_in(["activity", "state"]) |> str()
-  defp activity_status(status), do: status |> get_in(["activity", "status"]) |> str()
-
-  defp render(projections) do
+  @doc false
+  # Each Worker's status reads as one of the fixed Slack phrases
+  # (`SalixIM.SlackStatusText`), never its raw activity text.
+  def render(projections) do
     segments =
-      Enum.map(projections, fn {participant, _state, status} ->
-        "#{worker_name(participant)} #{status}"
+      Enum.map(projections, fn {participant, _state, activity} ->
+        "#{worker_name(participant)} #{SlackStatusText.phrase(activity)}"
       end)
 
     {shown, shown_count} =

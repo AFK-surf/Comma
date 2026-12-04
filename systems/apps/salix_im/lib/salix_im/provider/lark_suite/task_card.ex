@@ -72,6 +72,14 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
              chat_type,
              region
            ),
+         {attrs, anchor} =
+           rollup_attrs(
+             connect,
+             conversation,
+             {str(chat_id), str(message_id), chat_type},
+             attrs,
+             region
+           ),
          {:ok, participant} <-
            ConversationServer.ensure_group_conversation_provider_participant(
              group_id,
@@ -90,14 +98,19 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
                "content" => attrs["payload"]["task_id"]
              }
            ) do
-      SalixIM.MentionReplyLatency.card_requested(conversation_id)
+      rollup = get_in(participant, ["payload", "rollup_anchor"]) || anchor
+
+      SalixIM.MentionReplyLatency.card_requested(
+        rollup_card_conversation(rollup, conversation_id)
+      )
 
       {:ok,
        %{
          "conversation_id" => conversation_id,
          "task_id" => attrs["payload"]["task_id"],
          "delivery_status" => queued["delivery_status"]
-       }}
+       }
+       |> put_rollup(rollup)}
     end
   end
 
@@ -107,6 +120,48 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
   def post(_scope, _connect, _params, _region),
     do: {:error, "only the Router that created this Task can publish its Task card"}
 
+  # A later Task of a thread joins the card already in that chat thread
+  # (`SalixIM.TaskCardProjection.rollup_anchor/3`). The anchor card may answer
+  # another message of the same thread.
+  defp rollup_attrs(connect, conversation, {chat_id, message_id, chat_type}, attrs, region) do
+    connect_id = str(connect["connect_id"])
+    group_id = conversation["agent_group_id"]
+
+    card? = fn participant ->
+      payload = participant["payload"] || %{}
+
+      participant["provider"] == "#{region.provider}" and
+        payload["projection"] == region.task_card_kind and
+        payload["connect_id"] == connect_id and payload["chat_id"] == chat_id
+    end
+
+    ensure = fn anchor ->
+      with {:ok, anchor} <-
+             Conversations.get_group_conversation_record(group_id, anchor["conversation_id"]),
+           {:ok, anchor_attrs} <-
+             participant_attrs(connect, anchor, chat_id, message_id, chat_type, region) do
+        ConversationServer.ensure_group_conversation_provider_participant(
+          group_id,
+          anchor["conversation_id"],
+          anchor_attrs
+        )
+      end
+    end
+
+    case TaskCardProjection.rollup_anchor(conversation, card?, ensure) do
+      {:ok, anchor} -> {TaskCardProjection.join_rollup(attrs, anchor), anchor}
+      :none -> {attrs, nil}
+    end
+  end
+
+  defp rollup_card_conversation(%{"conversation_id" => anchor}, _conversation_id), do: anchor
+  defp rollup_card_conversation(_rollup, conversation_id), do: conversation_id
+
+  defp put_rollup(result, %{"conversation_id" => anchor}),
+    do: Map.put(result, "rollup_conversation_id", anchor)
+
+  defp put_rollup(result, _rollup), do: result
+
   def delivery?(rec, region),
     do: get_in(rec, ["participant_payload", "projection"]) == region.task_card_kind
 
@@ -114,6 +169,10 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
     case project(rec, region) do
       {:ok, :noop, _desired, nil} ->
         {:ok, :task_card_projection_current}
+
+      # A member card of a thread rollup writes nothing: its anchor card does.
+      {:ok, :forward, desired, nil} ->
+        TaskCardProjection.forward_rollup(rec, desired)
 
       {:ok, :post, desired, card} ->
         post_card(connect, rec, desired, card, region)
@@ -158,13 +217,14 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
 
         action =
           cond do
+            TaskCardProjection.rollup_member?(desired) -> :forward
             card_message_id == "" -> :post
             render_required?(payload, desired, region) -> :update
             true -> :noop
           end
 
-        if action == :noop,
-          do: {:ok, :noop, desired, nil},
+        if action in [:noop, :forward],
+          do: {:ok, action, desired, nil},
           else: with({:ok, card} <- render(desired, region), do: {:ok, action, desired, card})
       end
     else
@@ -319,7 +379,35 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
         render(TaskCardProjection.normalize(desired), region)
   end
 
+  # Several Tasks of one thread render as one card: an aggregate header and
+  # one Markdown line per Task.
   defp render(payload, region) do
+    if TaskCardProjection.rollup?(payload),
+      do: render_rollup(payload, region),
+      else: render_task(payload, region)
+  end
+
+  defp render_rollup(payload, region) do
+    rollup = TaskCardProjection.rollup(payload, payload["task_id"])
+    {_status, status_label} = rollup_label(rollup["status"])
+
+    MessageRenderer.render_surface(region.renderer, %Surface{
+      kind: :task_card,
+      id: payload["task_id"],
+      fallback: rollup["title"],
+      title: rollup["title"],
+      subtitle: status_label,
+      status: surface_status(rollup["status"]),
+      details: "",
+      output: TaskCardProjection.rollup_lines(rollup)
+    })
+  end
+
+  defp rollup_label("in_progress"), do: TaskCardProjection.status("active")
+  defp rollup_label("complete"), do: TaskCardProjection.status("completed")
+  defp rollup_label("error"), do: TaskCardProjection.status("escalated")
+
+  defp render_task(payload, region) do
     {status, status_label} = TaskCardProjection.status(payload["lifecycle"])
 
     MessageRenderer.render_surface(region.renderer, %Surface{

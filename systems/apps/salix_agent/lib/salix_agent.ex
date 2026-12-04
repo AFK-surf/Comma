@@ -138,11 +138,26 @@ defmodule SalixAgent do
       # A delivery that wakes a session nobody here holds needs a round
       # configuration next; building it from here overlaps placement, the
       # claim and the stage. A resident session actor keeps its own.
-      if not Keyword.get(opts, :no_wake, false) and not resident_session?(agent_id, payload),
-        do: SalixAgent.RoundConfigPrewarm.start(agent_id)
+      # An agent its Swarm's CMFT machine runs takes no cloud round.
+      if not Keyword.get(opts, :no_wake, false) and not resident_session?(agent_id, payload) and
+           not runs_on_cmft?(agent),
+         do: SalixAgent.RoundConfigPrewarm.start(agent_id)
 
       deliver_via_rpc(agent_id, source_id, payload, opts)
     end
+  end
+
+  # Whether the agent runs on its Swarm's CMFT machine, as this node last
+  # knew from its cache alone (no database or RPC; a `workers_only` Router
+  # runs in the cloud). Any doubt answers false: a prewarm only saves time.
+  defp runs_on_cmft?(agent) do
+    mod = SystemsRuntime.get_env(:salix_agent, :cmft_inbound_dispatcher)
+
+    is_atom(mod) and not is_nil(mod) and is_binary(agent["group_id"]) and
+      Code.ensure_loaded?(mod) and function_exported?(mod, :runs_on_cmft_cached?, 2) and
+      mod.runs_on_cmft_cached?(agent["group_id"], agent["role"]) == true
+  rescue
+    _ -> false
   end
 
   defp resident_session?(agent_id, payload) do
@@ -399,14 +414,6 @@ defmodule SalixAgent do
     error -> {:error, error}
   catch
     :exit, reason -> {:error, {:exit, reason}}
-  end
-
-  @doc "See `SalixAgent.AgentActor.execute_bound_session_tool/5`."
-  @spec execute_bound_session_tool(String.t(), String.t(), String.t(), map(), keyword()) ::
-          {:ok, map()} | {:error, term()}
-  def execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
-      when is_map(attrs) and is_list(opts) do
-    AgentActor.execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
   end
 
   @doc """

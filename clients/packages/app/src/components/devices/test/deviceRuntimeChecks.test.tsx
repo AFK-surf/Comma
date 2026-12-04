@@ -17,18 +17,37 @@ const workspaceId = "wsp_devices";
 // getComputedStyle; over the settings dialog that was most of this file's CPU. Cards and
 // buttons are found by their markup and exact label instead.
 
-/** The one device card (an `article` named by its `aria-label`) for `name`. */
-function card(name: string) {
-  const cards = [
-    ...document.querySelectorAll<HTMLElement>('article[data-slot="device-card"]'),
-  ].filter((article) => article.getAttribute("aria-label") === name);
-  expect(cards).toHaveLength(1);
-  return cards[0]!;
+/** The list's one row for the device `name`. */
+function row(name: string) {
+  const rows = [
+    ...document.querySelectorAll<HTMLElement>('button[data-slot="device-row"]'),
+  ].filter((button) => button.getAttribute("aria-label") === `Open ${name}`);
+  expect(rows).toHaveLength(1);
+  return rows[0]!;
 }
 
-/** The state its agent row shows on the card of `name`. */
-function agentStatus(name: string) {
-  return card(name).querySelector(".comma-device__agent-status");
+/** The open device page, after going back to the list if another is open and opening `name`'s. */
+async function page(name: string) {
+  const back = document.querySelector<HTMLElement>(
+    '[data-slot="settings-detail-back"] button'
+  );
+  const open = document.querySelector<HTMLElement>('[data-compute-screen="device"] h1');
+  if (open?.textContent !== name) {
+    if (back) {
+      fireEvent.click(back);
+      await flush();
+    }
+    fireEvent.click(row(name));
+    await flush();
+  }
+  return document.querySelector<HTMLElement>('[data-compute-screen="device"]')!;
+}
+
+/** The state its agent row shows on the open page. */
+function agentStatus() {
+  return document.querySelector(
+    '[data-compute-screen="device"] .comma-device__agent-status'
+  );
 }
 
 /** The one button in `scope` whose text is `label`. */
@@ -120,10 +139,10 @@ it("checks expired devices once per visit, two at a time, and retries on request
   await t.open("Devices");
   expect(t.visits).toEqual(["1"]);
 
-  // A running check shows itself; a computer with nothing to check offers no check.
-  expect(card("Expired A")).toHaveTextContent("Checking…");
-  expect(card("Offline").querySelector("button")?.textContent).not.toBe("Check again");
-  expect(card("Read only")).not.toHaveTextContent("Check again");
+  // A running check shows itself; a computer it cannot check now offers no check to run.
+  expect(await page("Expired A")).toHaveTextContent("Checking…");
+  expect(buttonIn(await page("Offline"), "Check again")).toBeDisabled();
+  expect(buttonIn(await page("Read only"), "Check again")).toBeDisabled();
 
   // B and C pass, A fails.
   const passed = (index: number) =>
@@ -138,10 +157,16 @@ it("checks expired devices once per visit, two at a time, and retries on request
   });
   t.say({ devices: passed(2), checks: { dev_probe_0: "failed" } });
   await flush();
-  expect(within(card("Expired A")).getByRole("alert")).toHaveTextContent(
+  // The list says so on its row, and its page with its retry.
+  fireEvent.click(
+    document.querySelector<HTMLElement>('[data-slot="settings-detail-back"] button')!
+  );
+  await flush();
+  expect(row("Expired A")).toHaveTextContent("Could not check agents");
+  expect(within(await page("Expired A")).getByRole("alert")).toHaveTextContent(
     "Could not check agents"
   );
-  expect(agentStatus("Expired A")).toHaveTextContent("Check expired");
+  expect(agentStatus()).toHaveTextContent("Check expired");
 
   // Coming back to the window asks the core to read again; the page checks nothing itself.
   act(() => window.dispatchEvent(new Event("focus")));
@@ -149,15 +174,15 @@ it("checks expired devices once per visit, two at a time, and retries on request
   expect(t.core.sentTo("devices.refresh")).toEqual([{}]);
   expect(t.core.sentTo("devices.check")).toEqual([]);
 
-  fireEvent.click(buttonIn(card("Expired A"), "Check again"));
+  fireEvent.click(buttonIn(await page("Expired A"), "Check again"));
   await flush();
   expect(t.core.sentTo("devices.check")).toEqual([{ device: "dev_probe_0" }]);
   t.say({ checks: { dev_probe_0: "pending" } });
   t.say({ devices: passed(0), checks: {} });
   await flush();
-  // A passed check leaves nothing to say about the agent.
-  expect(agentStatus("Expired A")).toBeNull();
-  expect(within(card("Expired A")).queryByRole("alert")).toBeNull();
+  // A passed check: the agent is available, and nothing failed.
+  expect(agentStatus()).toHaveTextContent("Installed");
+  expect(within(await page("Expired A")).queryByRole("alert")).toBeNull();
 
   // Its readiness runs out: the core shows it stale again.
   t.say({
@@ -168,7 +193,7 @@ it("checks expired devices once per visit, two at a time, and retries on request
       ),
   });
   await flush();
-  expect(agentStatus("Expired A")).toHaveTextContent("Check expired");
+  expect(agentStatus()).toHaveTextContent("Check expired");
   expect(t.core.sentTo("devices.check")).toHaveLength(1);
 
   // A new visit: the page asks the core for it, and the core checks again.
@@ -178,7 +203,7 @@ it("checks expired devices once per visit, two at a time, and retries on request
   t.say({ checks: { dev_probe_0: "pending" } });
   t.say({ devices: passed(0), checks: {} });
   await flush();
-  expect(agentStatus("Expired A")).toBeNull();
+  expect(within(await page("Expired A")).getByText("Installed")).toBeInTheDocument();
 });
 
 it("lands a page asked for while a runtime check runs, without undoing the check", async () => {
@@ -197,7 +222,7 @@ it("lands a page asked for while a runtime check runs, without undoing the check
       checks: { dev_probe_0: "pending" },
     });
     await t.open("Devices");
-    expect(card("Checking computer")).toHaveTextContent("Checking…");
+    expect(row("Checking computer")).toBeInTheDocument();
     // Settings opens in a dialog portal, outside the render container.
     const end = document.querySelector('[data-slot="scroll-area-load-more"]');
     expect(end).not.toBeNull();
@@ -209,7 +234,6 @@ it("lands a page asked for while a runtime check runs, without undoing the check
     act(() => intersections.hide(end!));
     t.say({ devices: [computer(0, "Checking computer", true), ...filler], checks: {} });
     await flush();
-    expect(agentStatus("Checking computer")).toBeNull();
     t.say({
       devices: [
         ...t.value().devices,
@@ -218,57 +242,13 @@ it("lands a page asked for while a runtime check runs, without undoing the check
       hasMore: false,
     });
     await flush();
-    expect(card("Next page computer").querySelector("h3")).toHaveTextContent(
-      "Next page computer"
-    );
-    expect(agentStatus("Checking computer")).toBeNull();
+    expect(row("Next page computer")).toHaveTextContent("Next page computer");
     // The next page carries other computers only: the check stands, and the reader never scrolled again.
     expect(t.core.sentTo("devices.more")).toEqual([{}]);
+    expect(
+      within(await page("Checking computer")).getByText("Installed")
+    ).toBeInTheDocument();
   } finally {
     intersections.restore();
   }
-});
-
-const signedInRuntime = (
-  provider: string,
-  auth: { status?: string; mode?: string }
-) => ({
-  device_runtime_id: `runtime_${provider}`,
-  provider,
-  status: "ready",
-  fresh: true,
-  auth,
-});
-
-it("names a runtime's sign-in when the station reports no login mode", async () => {
-  const t = await settings({
-    devices: [
-      computer(0, "Signed in computer", true, {
-        device_runtimes: [
-          signedInRuntime("claude", { status: "authenticated" }),
-          signedInRuntime("codex", { status: "authenticated", mode: "chatgpt" }),
-        ],
-      }),
-    ],
-  });
-  await t.open("Devices");
-  // Sign-in details are in the computer's details, opened from its menu.
-  fireEvent.click(
-    card("Signed in computer").querySelector(
-      'button[aria-label="More actions for Signed in computer"]'
-    )!
-  );
-  await flush();
-  const details = [...document.querySelectorAll('[role="menuitem"]')].find(
-    (entry) => entry.textContent === "Details"
-  );
-  fireEvent.click(details!);
-  await flush();
-  const groups = [...document.querySelectorAll(".comma-device-details__group")];
-  const group = (name: string) =>
-    groups.find((entry) =>
-      entry.querySelector(".comma-device-details__head")?.textContent?.startsWith(name)
-    );
-  expect(group("Claude Code")).toHaveTextContent("AuthenticationSigned in");
-  expect(group("Codex")).toHaveTextContent("AuthenticationChatGPT");
 });

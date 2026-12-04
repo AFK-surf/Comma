@@ -196,7 +196,9 @@ defmodule SalixIM.MentionReplyLatencyTest do
     reply(server, %{place: "C2"})
     reply(server, %{at_ms: @now - 20_000})
 
-    Process.put(:salix_im_provider_tool_context, %{"source_message_id" => "source-1"})
+    Process.put(:salix_im_provider_tool_context, %{
+      "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => "source-1"}
+    })
 
     Latency.reply(
       "slack",
@@ -297,7 +299,10 @@ defmodule SalixIM.MentionReplyLatencyTest do
     server = start(:card, time) |> complete(time)
     Latency.mention(slack_mention(), server)
 
-    Process.put(:salix_im_provider_tool_context, %{"source_message_id" => "source-1"})
+    Process.put(:salix_im_provider_tool_context, %{
+      "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => "source-1"}
+    })
+
     Latency.card_requested("cnv1_task", server)
     Process.delete(:salix_im_provider_tool_context)
 
@@ -384,7 +389,7 @@ defmodule SalixIM.MentionReplyLatencyTest do
     # The Router answers the mention under the next message of the same
     # activation: the call names only that source as its current one.
     Process.put(:salix_im_provider_tool_context, %{
-      "source_message_id" => "lark-next",
+      "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => "lark-next"},
       "source_message_ids" => ["lark-next"],
       "activation_source_message_ids" => ["lark-mention", "lark-next"]
     })
@@ -515,7 +520,7 @@ defmodule SalixIM.MentionReplyLatencyTest do
     # The work comes back in a runtime continuation that inherits the Bridge
     # delivery, under another current source.
     app_reply(server, "con_new", %{
-      "source_message_id" => "next",
+      "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => "next"},
       "source_message_ids" => ["next"],
       "activation_source_message_ids" => ["bridge-delivery:redelivery:1", "next"]
     })
@@ -828,7 +833,11 @@ defmodule SalixIM.MentionReplyLatencyTest do
     Latency.conversation_message("another", "msg1_other", server)
 
     Process.put(:salix_im_provider_tool_context, %{
-      "source_message_id" => "groupconv:cnv1_task:msg1_in:par1_worker"
+      "acting" => %{
+        "kind" => "source",
+        "origin" => %{},
+        "source_message_id" => "groupconv:cnv1_task:msg1_in:par1_worker"
+      }
     })
 
     Latency.message_sent("msg1_out", server)
@@ -875,7 +884,11 @@ defmodule SalixIM.MentionReplyLatencyTest do
     refute_received {[:salix, :agent_message, :reply], _, _}
 
     Process.put(:salix_im_provider_tool_context, %{
-      "source_message_id" => "groupconv:cnv1_task:msg1_in:par1_worker"
+      "acting" => %{
+        "kind" => "source",
+        "origin" => %{},
+        "source_message_id" => "groupconv:cnv1_task:msg1_in:par1_worker"
+      }
     })
 
     Latency.message_sent("msg1_out", server)

@@ -98,18 +98,19 @@ Cycle use compares the remaining credits of the subscription cycle grants with t
 ## Sandbox starts
 
 The Workspace pays for the VM a [sandbox Task](compute-devices.md#coding-sandboxes) starts.
-Fee control authorizes `resource_kind = vm`, provider `l4es`, and SKU `sandbox-<size>` through `vm_authorization_mod` in `SalixWeb.CodingSandboxes.authorize/4`.
-Placement (`sandbox_place`) and wake (`sandbox_wake`) require authorization for the sandbox's size.
-A placement refusal makes no Task and tells the Router why (`insufficient_credits`, `account_inactive`, `sandbox_restricted`, outage).
-A wake refusal leaves the sandbox stopped with one Task notice per reason and generation. A timeout is temporary; a reply asks again.
+Fee control authorizes `vm`, provider `l4es`, SKU `sandbox-<size>` (`SalixWeb.CodingSandboxes.authorize/5`).
+Placement (`sandbox_place`) and wake (`sandbox_wake`) need it for its size.
+A placement refusal makes no Task and tells the Router why (credits, account, restriction, outage).
+A wake refusal leaves it stopped, one notice per reason and generation; a reply asks again.
 
-No billing account, no charge. Checks queue `ready`-to-stop time in fixed 15-minute segments, retried until metered.
-The first goes to the owner at `ready`, later ones to the owner at the check that began them. Fee control runs every 15 minutes.
-A refusal (`sandbox_keepalive`) releases all leases and stops the sandbox.
-The SKU has no catalog price yet (owner decision, 2026-10-27). Usage stays `pending_pricing` until a price exists.
+No billing account, no charge. Checks queue `ready`-to-stop time in 15-minute segments until metered.
+Each goes to the owner at the check that began it. Fee control runs every 15 minutes.
+A refusal (`sandbox_keepalive`) releases leases and stops the sandbox; a month grant still `planned` is undecided.
+Keepalives need metered time (`require_metered`); `allowed_unlimited` only releases leases.
+The SKU has no price yet (owner decision, 2026-10-27): usage stays `pending_pricing`.
 After 31 days, the sweep marks unpriced usage `expired_unpriced`.
 Set the first price's `effective_at` to the charging start; for `l4es`, a component's earliest price.
-An interval that ends by the charging start is `waived_pre_pricing`. One that crosses it is charged only after that point.
+An interval ending by the charging start is `waived_pre_pricing`; one crossing it is charged after that point.
 Live retries and sweeps use the original pending usage facts.
 
 ## Runtime agent pages

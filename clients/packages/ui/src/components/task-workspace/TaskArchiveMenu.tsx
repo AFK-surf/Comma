@@ -39,8 +39,10 @@ const taskMoreIconOverlayClassName = "size-4";
  * Archive comes and goes so the wrapped row does not remount.
  *
  * `overlay="task-card"` places the button on a wrapped TaskCard's title line
- * and makes the title leave it room (task-board.css); the default keeps it in
- * the corner.
+ * and makes the title leave it room (task-board.css); `overlay="task-list-item"`
+ * centres it vertically at a wrapped TaskListItem's end and reserves a quiet
+ * slot in the row's trailing padding so revealing it on hover never covers the
+ * trailing date or shifts the row; the default keeps it in the corner.
  */
 export function TaskArchiveMenu({
   action: taskAction,
@@ -53,7 +55,7 @@ export function TaskArchiveMenu({
   children: TaskArchiveMenuChildren;
   inline?: boolean;
   openExternalAction?: TaskOpenExternalAction | undefined;
-  overlay?: "corner" | "task-card";
+  overlay?: "corner" | "task-card" | "task-list-item";
 }) {
   const action = taskAction?.disabledReason ? undefined : taskAction;
   const hasMenu = Boolean(action || openExternalAction);
@@ -101,6 +103,9 @@ export function TaskArchiveMenu({
       data-task-card-action={
         overlay === "task-card" && hasMenu && !placeTrigger ? "" : undefined
       }
+      data-task-list-action={
+        overlay === "task-list-item" && !placeTrigger ? "" : undefined
+      }
       className={`group/task-actions relative min-w-0${inline ? " inline-block" : ""}`}
       onContextMenu={(event) => {
         if (hasMenu) {
@@ -115,7 +120,9 @@ export function TaskArchiveMenu({
           className={
             overlay === "task-card"
               ? "comma-task-card-action"
-              : "absolute right-0.5 top-0.5"
+              : overlay === "task-list-item"
+                ? "comma-task-list-action"
+                : "absolute right-0.5 top-0.5"
           }
         >
           {trigger}

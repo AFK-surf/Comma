@@ -203,11 +203,12 @@ test("keeps refreshed task attention until the newer detail is rendered", async 
     const initialRow = page
       .getByTestId("inbox-item")
       .filter({ hasText: chatSmokeTaskConversation.title });
+    const detail = page.getByTestId("inbox-detail-pane");
     await initialRow.click();
     await expect(
-      page.getByRole("heading", { name: chatSmokeTaskConversation.title })
+      detail.getByRole("heading", { name: chatSmokeTaskConversation.title })
     ).toBeVisible();
-    await expect(page.getByText(initialReply)).toBeVisible();
+    await expect(detail.getByText(initialReply)).toBeVisible();
     await expect(dotIn(initialRow)).toHaveAttribute("data-state", "hidden");
     await expect.poll(() => stub.activeTaskListEventStreams).toBeGreaterThan(0);
 
@@ -225,15 +226,15 @@ test("keeps refreshed task attention until the newer detail is rendered", async 
     const updatedRow = page.getByTestId("inbox-item").filter({ hasText: updatedTitle });
     await expect(updatedRow).toBeVisible();
     await expect(
-      page.getByRole("heading", { name: chatSmokeTaskConversation.title })
+      detail.getByRole("heading", { name: chatSmokeTaskConversation.title })
     ).toBeVisible();
-    await expect(page.getByText(initialReply)).toBeVisible();
-    await expect(page.getByText(updatedReply)).toHaveCount(0);
+    await expect(detail.getByText(initialReply)).toBeVisible();
+    await expect(detail.getByText(updatedReply)).toHaveCount(0);
     await expect(dotIn(updatedRow)).toHaveAttribute("data-state", "visible");
 
     stub.releaseDelayedTaskDetail();
-    await expect(page.getByRole("heading", { name: updatedTitle })).toBeVisible();
-    await expect(page.getByText(updatedReply)).toBeVisible();
+    await expect(detail.getByRole("heading", { name: updatedTitle })).toBeVisible();
+    await expect(detail.getByText(updatedReply)).toBeVisible();
     await expect(dotIn(updatedRow)).toHaveAttribute("data-state", "hidden");
   } finally {
     await stub.close();

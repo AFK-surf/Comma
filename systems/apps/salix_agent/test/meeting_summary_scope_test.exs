@@ -20,11 +20,11 @@ defmodule SalixAgent.MeetingSummaryScopeTest do
   end
 
   test "only sealed matching product origin authorizes submission" do
-    ctx = %{trusted_origin: origin()}
+    ctx = %{acting: {:person, origin(), nil}}
     params = %{"meeting_id" => "meeting", "request_id" => "request"}
     assert MeetingSummaryScope.origin(ctx, params) == origin()
     assert MeetingSummaryScope.origin(ctx, %{params | "request_id" => "fake"}) == nil
-    forged = put_in(ctx, [:trusted_origin, "source_actor_type"], "provider_user")
+    forged = %{acting: {:person, Map.put(origin(), "source_actor_type", "provider_user"), nil}}
     assert MeetingSummaryScope.origin(forged, params) == nil
   end
 
@@ -47,7 +47,7 @@ defmodule SalixAgent.MeetingSummaryScopeTest do
 
     assert :ok =
              MeetingSummaryScope.authorize_tool!("task.create", %{
-               trusted_origin: %{"source_actor_type" => "provider_user"}
+               acting: {:person, %{"source_actor_type" => "provider_user"}, nil}
              })
   end
 end

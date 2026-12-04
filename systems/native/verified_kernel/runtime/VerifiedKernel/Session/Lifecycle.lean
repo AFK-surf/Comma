@@ -24,7 +24,7 @@ def defaults : List (String × Term) :=
    ("summary", nil), ("provider_compaction", nil), ("compaction_failure", nil),
    ("visible_reply_repair", nil), ("visible_reply_activation_scope", nil),
    ("visible_reply_intent", nil), ("visible_reply_egress_facts", empty),
-   ("provider_reply_obligations", empty), ("messages", list []), ("events", list []),
+   ("activation_sources", empty), ("messages", list []), ("events", list []),
    ("wait", nil), ("async_tool_calls", empty), ("storage_revision", nil), ("runtime_epoch", i 0),
    ("runtime_node", nil), ("work_index_token", nil), ("work_index_reasons", list []),
    ("platform", nil), ("billing_context", empty), ("task_origin", nil), ("source_agent_id", nil),
@@ -183,6 +183,29 @@ def obligationTable (value : Term) : KernelM Term := do
     let target ← normalizeObligation pair.2
     if target.isMap && target.has (b "key") then put acc (target.get (b "key")) target
     else pure acc) empty
+
+/-- One-time conversion of a snapshot written before the activation source
+ledger. Owed Task cards carry over. Every person input of the open activation
+(after the ACK) opens its entry again, whether or not an old Slack reply target
+named it, so no person of an activation in flight is acknowledged unanswered.
+The old field is removed, so a converted state never converts again. -/
+def legacyLedger (state : Term) : KernelM Term := do
+  let legacy := "provider_reply_obligations"
+  if !(state.has (a legacy) || state.has (b legacy)) then return state
+  let old := (state.get (a legacy)).default (state.get (b legacy))
+  let pairs ← entries (if old.isMap then old else empty)
+  let cards ← pairs.foldlM (fun acc pair => do
+    let target ← normalizeObligation pair.2
+    if target.isMap && target.get (b "kind") == b "task_card" then put acc (target.get (b "key")) target
+    else pure acc) empty
+  let ack := (state.get (a "last_ack_message_id")).default (i 0)
+  let table ← (wrap (state.get (a "messages"))).foldlM (fun table message => do
+    let id := (obligationValue message "id").default (i 0)
+    if !(id.isInteger && integerValue id > integerValue ack) then return table
+    let view := state.put (a "activation_sources") table
+    return obligationMap (← addObligation view (← sourceEntry view message))) cards
+  let cleaned ← remove (← remove state (a legacy)) (b legacy)
+  write cleaned [("activation_sources", table)]
 
 /-- `normalize_dedupe/1`. -/
 def normalizeDedupe (value : Term) : KernelM Term := do
@@ -355,7 +378,7 @@ def normalize (state : Term) : KernelM Term := do
      ("visible_reply_activation_scope", ← activationScope (← field state "visible_reply_activation_scope")),
      ("visible_reply_intent", optionalMap (← field state "visible_reply_intent")),
      ("visible_reply_egress_facts", requiredMap (← field state "visible_reply_egress_facts")),
-     ("provider_reply_obligations", ← obligationTable (← field state "provider_reply_obligations")),
+     ("activation_sources", ← obligationTable (← field state "activation_sources")),
      ("messages", (← field state "messages").default (list [])),
      ("events", (← field state "events").default (list [])),
      ("async_tool_calls", (← field state "async_tool_calls").default empty),
@@ -419,9 +442,10 @@ def prepareWrite (state : Term) : KernelM Term := do
   else return .tuple [a "error", a "unsupported_storage_format"]
 
 /-- PG restores the logical hot window selected by its committed archive
-directory. Apply the same reference/context projection as archiveAdvance. -/
+directory. Apply the same reference/context projection as archiveAdvance. A
+snapshot written before the activation source ledger converts once here. -/
 def restorePg (state : Term) : KernelM Term := do
-  recomputeContext (← pruneResultRefs (← normalize state))
+  recomputeContext (← pruneResultRefs (← legacyLedger (← normalize state)))
 
 /-- Lifecycle operations by name. `args` is unused unless stated. -/
 def table : OpTable :=

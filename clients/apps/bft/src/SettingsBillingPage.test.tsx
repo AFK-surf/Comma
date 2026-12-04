@@ -13,6 +13,7 @@ import {
   billingMockReply,
 } from "./billingMock";
 import { ApiContext } from "./resource";
+import { memberBreakdown } from "./SettingsBillingAudit";
 import { SettingsBillingPage } from "./SettingsBillingPage";
 
 afterEach(() => {
@@ -108,6 +109,18 @@ async function mountBilling(
     user: userEvent.setup({ advanceTimers: vi.advanceTimersByTime }),
   };
 }
+
+/** One member line of the audit summary. */
+const memberRow = (id: string | null, dollars: number) => ({
+  member_user_id: id,
+  member_name: id && `Member ${id}`,
+  member_email: id && `${id}@example.com`,
+  calculated_credits: dollars * 1_000_000,
+  charged_credits: dollars * 1_000_000,
+  grace_credits: 0,
+  usd_amount: String(dollars),
+  row_count: 1,
+});
 
 describe("CFT Billing & audit", () => {
   it("leads with the balance and validates the custom top-up before going to Stripe", async () => {
@@ -418,6 +431,69 @@ describe("CFT Billing & audit", () => {
     expect(last.pathname).toBe("/dashboard/api/v1/orgs/audit/billing/usage-audit");
     expect(last.searchParams.get("source")).toBe("swarm");
     expect(last.searchParams.get("project_id")).toBe(billingDemoSwarms[0]?.id);
+  });
+
+  it("starts the audit on the current billing period and lists the org's unassigned charges so members add up", async () => {
+    const { fetch, settle, user } = await mountBilling("audit");
+    const range = screen.getByRole("button", { name: /Date range/ });
+    expect(range).toHaveTextContent("Current billing period");
+    // The period's days sit with the total, where the select has no room for them.
+    const days = /^[A-Z][a-z]{2} \d.*\s–\s.*\d{4}$/u;
+    expect(screen.getByText(days)).toBeInTheDocument();
+    // No range asked for: the server reads the org's billing period.
+    const first = new URL(
+      String(
+        fetch.mock.calls.find(([input]) => String(input).includes("/usage-audit"))?.[0]
+      ),
+      "https://teams.example.com"
+    );
+    expect(first.searchParams.has("from")).toBe(false);
+
+    const byMember = within(screen.getByRole("region", { name: "By member" }));
+    expect(byMember.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
+      "Lin$31.50",
+      "Alex$13.50",
+      "Organization / Swarm (unassigned)$13.50",
+    ]);
+    const audit = within(screen.getByRole("table", { name: "Usage audit" }));
+    expect(audit.getAllByText("Organization / Swarm (unassigned)")).not.toHaveLength(0);
+
+    // The other windows stay one choice away, and the period comes back.
+    await user.click(range);
+    await user.click(screen.getByRole("option", { name: "Last 30 days" }));
+    await settle();
+    expect(
+      new URL(
+        String(fetch.mock.calls.at(-1)?.[0]),
+        "https://teams.example.com"
+      ).searchParams.has("from")
+    ).toBe(true);
+    expect(screen.queryByText(days)).toBeNull();
+    await user.click(screen.getByRole("button", { name: /Date range/ }));
+    await user.click(screen.getByRole("option", { name: /Current billing period/ }));
+    await settle();
+    expect(screen.getByRole("button", { name: /Date range/ })).toHaveTextContent(
+      /Current billing period/
+    );
+    expect(screen.getByText(days)).toBeInTheDocument();
+  });
+
+  it("folds members past the first five into one row, so the member rows add up to the total", () => {
+    const rows = [7, 6, 5, 4, 3, 2, 1].map((dollars, index) =>
+      memberRow(`m${index}`, dollars)
+    );
+    const total = { ...memberRow(null, 30), row_count: 8 };
+    const breakdown = memberBreakdown([...rows, memberRow(null, 2)], total);
+    expect(breakdown.map((line) => line.label)).toEqual([
+      "Member m0",
+      "Member m1",
+      "Member m2",
+      "Member m3",
+      "Member m4",
+      "Other members",
+      "Organization / Swarm (unassigned)",
+    ]);
+    expect(breakdown.reduce((sum, line) => sum + Number(line.amount), 0)).toBe(30);
   });
 
   it("shows a forbidden state on a member deep link without fetching billing data", async () => {

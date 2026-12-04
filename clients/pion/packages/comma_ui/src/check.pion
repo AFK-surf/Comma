@@ -1,0 +1,353 @@
+// Comma's Checkbox, Radio, CheckboxGroup, RadioGroup and Toggle (components/checkbox: CheckboxBase.tsx, RadioBase.tsx,
+// Checkbox.tsx, CheckboxGroup.tsx; components/toggle: ToggleBase.tsx, Toggle.tsx; styles.css `.comma-toggle*`) over
+// the framework's headless toggle, choice and radio group.
+
+import "comma_icons"
+import "paint"
+import "comma_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// A checkbox's or a toggle's size ("sm" | "md").
+#derive(Eq, Debug)
+pub enum ControlSize {
+  ControlSm
+  ControlMd
+}
+
+// (a control's label and hint after it, Checkbox.tsx: `inline-flex min-w-0 flex-1 flex-col gap-0.5`, the label
+// `font-medium text-secondary text-sm`, the hint `text-tertiary text-sm`)
+fn label_column(v : view::View, label : () -> String, hint : String) -> Unit {
+  let _ = v.box(fn(t : view::View) -> Unit {
+    let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(tw(0.5)))
+    let _ = t.box(fn(w : view::View) -> Unit {
+      let _ = w
+      .words(view::Live::By(label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, wrap=true))
+      .ink(view::Live::By(fn() { colors().text_secondary }))
+    })
+    if hint != "" {
+      let _ = t.box(fn(w : view::View) -> Unit {
+        let _ = w.words(view::Live::Is(hint), look=words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+    }
+  })
+}
+
+///|
+/// CheckboxBase's look in `b`: a box (sm `size-4 rounded-xs`, md `size-5 rounded-md`) on `bg-main-panel-bg` in
+/// `border-menu-primary` with `shadow-xs`, `bg-brand-solid` with no border while on (120 ms feedback-in, smooth-out);
+/// its glyph (check-large, minus while `mixed`) inset to the design's 12px frame at a 1.67 stroke, coming from 0.65
+/// and 0 opacity over press-recoil; the disabled fill in every state.
+pub fn check_look(b : view::View, on : () -> Bool, mixed : () -> Bool, disabled : () -> Bool, size : ControlSize) -> Unit {
+  let side = if size == ControlSize::ControlSm { tw(4.0) } else { tw(5.0) }
+  let corner = if size == ControlSize::ControlSm { comma_tokens::radius_xs } else { comma_tokens::radius_md }
+  let filled = fn() { on() || mixed() }
+  let fill = eased_by(b, filled, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+  let tick = eased_by(b, fn() { on() && !mixed() }, comma_tokens::ms_press_recoil, comma_tokens::ease_press_recoil)
+  let dash = eased_by(b, mixed, comma_tokens::ms_press_recoil, comma_tokens::ease_press_recoil)
+  let _ = b.box(fn(x : view::View) -> Unit {
+    let _ = x
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .clips(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    face(
+      x,
+      fn() { corner },
+      fn() {
+        let c = colors()
+        if disabled() { c.bg_disabled } else { mix(c.bg_brand_solid, fill.shown(x), c.main_panel_bg) }
+      },
+      edge=fn() {
+        let c = colors()
+        if disabled() {
+          (comma_tokens::border_width_default, c.border_disabled)
+        } else {
+          (comma_tokens::border_width_default, alpha(c.border_menu_primary, 1.0 - fill.shown(x)))
+        }
+      },
+      shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+    )
+    // (sm: `inset-px` inside the 1px border, a 12 frame; md: `inset-[15%]` of the padding box)
+    let frame = if size == ControlSize::ControlSm { side - 2.0 * (comma_tokens::border_width_default + 1.0) } else { side - 2.0 * comma_tokens::border_width_default - 2.0 * 0.15 * (side - 2.0 * comma_tokens::border_width_default) }
+    let glyph = fn(icon : comma_icons::Icon, e : Eased) -> Unit {
+      let _ = x.box(fn(g : view::View) -> Unit {
+        let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let n = icon_check_node(g, icon, frame, fn() {
+          let c = colors()
+          if disabled() { c.fg_disabled } else { c.text_white }
+        })
+        let _ = n
+        .scale(view::Live::By(fn() { 0.65 + 0.35 * e.shown(g) }))
+        .alpha(view::Live::By(fn() { let a = e.shown(g); if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a } }))
+      })
+    }
+    glyph(comma_icons::outlined_minus_large, dash)
+    glyph(comma_icons::outlined_checkmark_1, tick)
+  })
+}
+
+// (the checkbox's glyph at the design's 1.67 stroke: `[--comma-icon-stroke-width:1.67]`)
+fn icon_check_node(parent : view::View, icon : comma_icons::Icon, side : Double, ink : () -> Int64) -> view::View {
+  parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .lines(view::Live::By(fn() {
+      let (ls, _) = icon_paint(icon, side, ink(), b.pixel_scale())
+      let out : Array[paint::Line] = []
+      for l in ls {
+        out.push(paint::line(l.points, width=1.67, color=l.color))
+      }
+      out
+    }))
+  })
+}
+
+///|
+/// Comma's checkbox in `parent`, on as `on` says (`mixed`: indeterminate), of `size`; `label` (and `hint`) beside it
+/// (Checkbox.tsx: `gap-2` sm, `gap-3` md; items-start with a hint, the box `mt-0.5`). Pressed (a tap, Space, a screen
+/// reader), `turn` is told what it becomes. Read out a checkbox named `label`. The node.
+pub fn check_node(
+  parent : view::View,
+  on : () -> Bool,
+  turn : (Bool) -> Unit,
+  label : () -> String,
+  size~ : ControlSize = ControlSize::ControlSm,
+  hint~ : String = "",
+  show_label~ : Bool = false,
+  mixed~ : () -> Bool = fn() { false },
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
+  headless::toggle(parent, headless::ToggleKind::Checkbox, label, on, turn, disabled=disabled, mixed=mixed, fn(v : view::View, _t : headless::Toggle) -> Unit {
+    let _ = v
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(if hint != "" { view::Along::Start } else { view::Along::Middle })))
+    .gap(view::Live::Is(if size == ControlSize::ControlSm { tw(2.0) } else { tw(3.0) }))
+    let _ = v.box(fn(c : view::View) -> Unit {
+      if hint != "" {
+        let _ = c.padding(view::Live::Is((0.0, tw(0.5), 0.0, 0.0)))
+      }
+      check_look(c, on, mixed, disabled, size)
+      // (CheckboxBase: `shadow-focus-brand-shadow-xs` on the box while the keyboard's focus is on the checkbox)
+      let corner = if size == ControlSize::ControlSm { comma_tokens::radius_xs } else { comma_tokens::radius_md }
+      let _ = c.radius(view::Live::Is(corner)).ring(view::Live::By(fn() { if v.focus_shown() { (focus_ring_width(), 0.0, focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
+    })
+    if show_label {
+      label_column(v, label, hint)
+    }
+  })
+}
+
+///|
+/// RadioBase's look in `b`: a `size-4 rounded-full` circle like the checkbox's box, `bg-brand-solid` while on with a
+/// white `size-1.5` dot coming from scale 0 over press-recoil.
+pub fn radio_look(b : view::View, on : () -> Bool, disabled : () -> Bool) -> Unit {
+  let side = tw(4.0)
+  let fill = eased_by(b, on, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+  let dot = eased_by(b, on, comma_tokens::ms_press_recoil, comma_tokens::ease_press_recoil)
+  let _ = b.box(fn(x : view::View) -> Unit {
+    let _ = x
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    face(
+      x,
+      fn() { side / 2.0 },
+      fn() {
+        let c = colors()
+        if disabled() { c.bg_disabled } else { mix(c.bg_brand_solid, fill.shown(x), c.main_panel_bg) }
+      },
+      edge=fn() {
+        let c = colors()
+        if disabled() { (comma_tokens::border_width_default, c.border_disabled) } else { (comma_tokens::border_width_default, alpha(c.border_menu_primary, 1.0 - fill.shown(x))) }
+      },
+      shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+    )
+    let _ = x.box(fn(d : view::View) -> Unit {
+      let _ = d
+      .width(view::Live::Is(Some(tw(1.5))))
+      .height(view::Live::Is(Some(tw(1.5))))
+      .radius(view::Live::Is(tw(0.75)))
+      .scale(view::Live::By(fn() { dot.shown(d) }))
+      .ground(view::Live::By(fn() {
+        let c = colors()
+        alpha(if disabled() { c.fg_disabled } else { c.text_white }, dot.shown(d))
+      }))
+    })
+  })
+}
+
+///|
+/// Comma's lone radio in `parent`, on while `on` says; pressed, `pick` is called. Read out a radio named `label`.
+pub fn radio_node(parent : view::View, on : () -> Bool, pick : () -> Unit, label : () -> String, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  headless::choice(parent, headless::ChoiceKind::Radio, label, on, fn(_v : view::View) { pick() }, disabled=disabled, fn(b : view::View, _c : headless::Choice) -> Unit {
+    radio_look(b, on, disabled)
+    ring_node(b)
+  })
+}
+
+// (a row of a group: its control, then the label and hint, CheckboxGroup.tsx `flex flex-col gap-4`)
+fn choice_row(g : view::View, label : String, hint : String, control : (view::View) -> Unit) -> Unit {
+  let _ = g.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(tw(3.0))).lines_up(view::Live::Is(Some(if hint != "" { view::Along::Start } else { view::Along::Middle })))
+    let _ = r.box(fn(c : view::View) -> Unit {
+      if hint != "" {
+        let _ = c.padding(view::Live::Is((0.0, tw(0.5), 0.0, 0.0)))
+      }
+      control(c)
+    })
+    label_column(r, fn() { label }, hint)
+  })
+}
+
+///|
+/// Comma's radio group in `parent`: a row per option (its words, its hint), `gap-4`, the `chosen` one on; arrows and
+/// presses choose. Read out a radio group named `label`.
+pub fn radio_group_node(parent : view::View, options : Array[(String, String)], chosen : signals::Signal[Int], label~ : String = "") -> view::View {
+  headless::radio_group(parent, fn() { label }, fn() { chosen.get() }, fn(i : Int) { chosen.set(i) }, axis=headless::GroupAxis::Vertical, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
+    let _ = g.gap(view::Live::Is(tw(4.0)))
+    let mut i = 0
+    while i < options.length() {
+      let at = i
+      let (l, h) = options[at]
+      choice_row(g, l, h, fn(c : view::View) {
+        let _ = rg.item(c, fn() { at }, fn() { l }, fn(b : view::View, it : headless::RadioItem) -> Unit {
+          radio_look(b, fn() { it.chosen() }, fn() { it.disabled() })
+          ring_node(b)
+        })
+      })
+      i += 1
+    }
+  })
+}
+
+///|
+/// Comma's checkbox group in `parent`: a row per option, `gap-4`, each on as `on` says by its index.
+pub fn check_group_node(parent : view::View, options : Array[(String, String)], on : signals::Signal[Array[Bool]], label~ : String = "") -> view::View {
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g.gap(view::Live::Is(tw(4.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label=label))))
+    let mut i = 0
+    while i < options.length() {
+      let at = i
+      let (l, h) = options[at]
+      choice_row(g, l, h, fn(c : view::View) {
+        let _ = check_node(
+          c,
+          fn() { let now = on.get(); at < now.length() && now[at] },
+          fn(v : Bool) {
+            let now = signals::untracked(fn() { on.get() }).copy()
+            if at < now.length() {
+              now[at] = v
+              on.set(now)
+            }
+          },
+          fn() { l },
+          size=ControlSize::ControlMd,
+        )
+      })
+      i += 1
+    }
+  })
+}
+
+///|
+/// Comma's toggle in `parent`, on as `on` says, of `size` (ToggleBase default: sm `h-5 w-9`, knob 16 inset 2; md `h-6
+/// w-11`, knob 20 inset 2): the track `bg-toggle` or `bg-brand-solid` (state-change, surface-smooth-out), darkened
+/// under the pointer by `alpha-black-10`; its white `shadow-sm` knob travels by its two edges, the trailing one lagging
+/// a quarter of feedback-in so it stretches the way it goes, and leans 2px that way under the pointer; half seen over
+/// `under` (the ground it lies on) while disabled. Read out a switch named `label`. The node.
+pub fn toggle_node(
+  parent : view::View,
+  on : () -> Bool,
+  turn : (Bool) -> Unit,
+  label : () -> String,
+  size~ : ControlSize = ControlSize::ControlSm,
+  show_label~ : Bool = false,
+  hint~ : String = "",
+  disabled~ : () -> Bool = fn() { false },
+  under~ : () -> Int64 = fn() { colors().bg_primary },
+) -> view::View {
+  let (w, h, knob, inset) = if size == ControlSize::ControlSm { (tw(9.0), tw(5.0), 16.0, 2.0) } else { (tw(11.0), tw(6.0), 20.0, 2.0) }
+  // (styles.css .comma-toggle: --comma-toggle-thumb-hover-stretch: 2px; --comma-toggle-thumb-lag: feedback-in / 4)
+  let stretch = 2.0
+  let lag = comma_tokens::ms_feedback_in / 4.0
+  let near = inset
+  let far = w - inset - knob
+  headless::toggle(parent, headless::ToggleKind::Switch, label, on, turn, disabled=disabled, fn(row : view::View, _t : headless::Toggle) -> Unit {
+    // (Toggle.tsx: the track, then its label and hint, `gap-2` sm / `gap-3` md)
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(if hint != "" { view::Along::Start } else { view::Along::Middle }))).gap(view::Live::Is(if size == ControlSize::ControlSm { tw(2.0) } else { tw(3.0) }))
+    let _ = row.box(fn(v : view::View) -> Unit {
+    let live = fn() { !disabled() }
+    // (`opacity-50` while disabled dims the toggle as one group: the knob hides the track under it and both are seen
+    // half over the ground beneath (`under`). A node's own opacity here is not a group's (the knob would let the
+    // track through and wash out), so each colour is laid over `under` at the group's opacity instead.)
+    let dimmed = fn(c : Int64) -> Int64 { if disabled() { mix(c, comma_tokens::opacity_disabled, under()) } else { c } }
+    let fill = eased_by(v, on, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
+    let hand = eased_by(v, fn() { ui::pointing() == ui::Pointing::Mouse && lit(row, live) }, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
+    let was = signals::untracked(on)
+    let left = Eased::new(if was { far } else { near })
+    let right = Eased::new(if was { far + knob } else { near + knob })
+    let edges = fn() -> (Double, Double) {
+      let selected = on()
+      let hover = ui::pointing() == ui::Pointing::Mouse && lit(row, live)
+      if selected {
+        (if hover { far - stretch } else { far }, w - inset)
+      } else {
+        (near, if hover { near + knob + stretch } else { near + knob })
+      }
+    }
+    v.reacts(fn() { let (l, r) = edges(); (on(), l, r) }, fn(now : (Bool, Double, Double)) -> Unit {
+      let (selected, l, r) = now
+      // (the leading edge first, the trailing one `lag` later)
+      left.go(v, l, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out, delay=if selected { lag } else { 0.0 })
+      right.go(v, r, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out, delay=if selected { 0.0 } else { lag })
+    })
+    let _ = v
+    .width(view::Live::Is(Some(w)))
+    .height(view::Live::Is(Some(h)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(h / 2.0))
+    .ground(view::Live::By(fn() {
+      let c = colors()
+      let track = mix(c.bg_brand_solid, fill.shown(v), c.bg_toggle)
+      // (the hover's `--color-alpha-black-10` laid over the track: its colour at its own alpha × how far in it is)
+      let over = comma_tokens::palette_alpha_black10
+      dimmed(mix(alpha(over, 1.0), hand.shown(v) * ((over & 0xFFL).to_double() / 255.0), track))
+    }))
+    let _ = v.box(fn(k : view::View) -> Unit {
+      let _ = k
+      .over(view::Live::Is(true), edges=(Some(near), Some((h - knob) / 2.0), None, None))
+      .width(view::Live::Is(Some(knob)))
+      .height(view::Live::Is(Some(knob)))
+      .points(view::Live::Is(false))
+      .ground_drawn(view::Live::By(fn() {
+        let l = left.shown(k)
+        let r = right.shown(k)
+        view::GroundShape::{ dx: l - near, dy: 0.0, dw: (r - l) - knob, dh: 0.0, corners: Some((knob / 2.0, knob / 2.0, knob / 2.0, knob / 2.0)) }
+      }))
+      .radius(view::Live::Is(knob / 2.0))
+      .ground(view::Live::By(fn() { dimmed(if disabled() { colors().toggle_button_fg_disabled } else { colors().fg_white }) }))
+      .shadow(view::Live::By(fn() {
+        let l = elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm)
+        let big = l[l.length() - 1]
+        (big.blur / 2.0, big.y, alpha(big.color, if disabled() { comma_tokens::opacity_disabled } else { 1.0 }))
+      }))
+    })
+    // (the focus ring round the track while the keyboard's focus is on the toggle: `shadow-focus-brand`)
+    let _ = v.ring(view::Live::By(fn() { if row.focus_shown() { (focus_ring_width(), 0.0, focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
+    })
+    if show_label {
+      label_column(row, label, hint)
+    }
+  })
+}

@@ -6,6 +6,7 @@ import { MessageReplyLines } from "./replies/MessageReplyLines";
 import { ReplyThreadOverlay } from "./replies/ReplyThreadOverlay";
 import { EmptyThread } from "./EmptyThread";
 import { normalizeMessageTimestamp } from "./layout/messageTimestamp";
+import { MessageForwarding } from "../forward/MessageForwarding";
 import { MessageRow } from "./rows/MessageRow";
 import { ThreadScrollViewport } from "./scroll/ThreadScrollViewport";
 import {
@@ -86,106 +87,108 @@ export function ConversationThreadView({
       <ThreadDefaultActorRoleContext.Provider value={defaultAssistantActorRole}>
         <ThreadReplyActionsContext.Provider value={replies.replyActions}>
           <ThreadUserAvatarContext.Provider value={replies.userAvatar}>
-            <ChatPanelVideoSurfaceProvider
-              returnLabel={messagesApi.chat_video_jump_to_message()}
-              revealPlayer={revealVideo}
-            >
-              <ThreadScrollViewport
-                contentResizeTarget={elements.latestTurnBody}
-                displayOnly={displayOnly}
-                edgeMask={scrollAreaEdgeMask}
-                follow={follow}
-                freezeContentInlineSizeOnWindowResize={
-                  freezeContentInlineSizeOnWindowResize
-                }
-                overlay={
-                  replyThread.onExit ? (
-                    <ReplyThreadOverlay
-                      assistantDraft={replyThread.assistantDraft}
-                      messages={replyThread.messages}
-                      onExit={replyThread.onExit}
-                      rows={rows}
-                      selection={replyThread.selection}
-                    />
-                  ) : null
-                }
-                resize={resize}
-                scrollbar={scrollbar}
+            <MessageForwarding groupId={rows.groupId} workspaceId={rows.workspaceId}>
+              <ChatPanelVideoSurfaceProvider
+                returnLabel={messagesApi.chat_video_jump_to_message()}
+                revealPlayer={revealVideo}
               >
-                <div
-                  className="comma-chat-thread"
-                  data-display-only={displayOnly ? "" : undefined}
-                  data-comma-hidden-older-count={turnWindow.hiddenOlderCount}
-                  data-comma-turn-window-start={turnWindow.visibleStart}
-                  data-empty={isEmpty ? "true" : undefined}
-                  inert={displayOnly ? true : undefined}
-                  ref={elements.threadRef}
+                <ThreadScrollViewport
+                  contentResizeTarget={elements.latestTurnBody}
+                  displayOnly={displayOnly}
+                  edgeMask={scrollAreaEdgeMask}
+                  follow={follow}
+                  freezeContentInlineSizeOnWindowResize={
+                    freezeContentInlineSizeOnWindowResize
+                  }
+                  overlay={
+                    replyThread.onExit ? (
+                      <ReplyThreadOverlay
+                        assistantDraft={replyThread.assistantDraft}
+                        messages={replyThread.messages}
+                        onExit={replyThread.onExit}
+                        rows={rows}
+                        selection={replyThread.selection}
+                      />
+                    ) : null
+                  }
+                  resize={resize}
+                  scrollbar={scrollbar}
                 >
                   <div
-                    className="comma-chat-column"
-                    ref={columnRef}
-                    data-reply-chain-highlight={replies.highlightedChain}
+                    className="comma-chat-thread"
+                    data-display-only={displayOnly ? "" : undefined}
+                    data-comma-hidden-older-count={turnWindow.hiddenOlderCount}
+                    data-comma-turn-window-start={turnWindow.visibleStart}
+                    data-empty={isEmpty ? "true" : undefined}
+                    inert={displayOnly ? true : undefined}
+                    ref={elements.threadRef}
                   >
-                    <MessageReplyLines
-                      columnRef={columnRef}
-                      initialDraftId={initialReplyDraftId}
-                      replies={replies.relationships.replies}
-                      chainState={replies.replyChainState}
-                    />
-                    {turnWindow.olderAbove ? (
-                      <div aria-hidden className="h-0" data-comma-load-older="" />
-                    ) : null}
-                    {origin ? (
-                      <ThreadFileSourceContext.Provider
-                        value={origin.fileSourceContext}
-                      >
-                        <div
-                          className="comma-chat-turn-shell"
-                          data-testid="chat-task-origin-message"
+                    <div
+                      className="comma-chat-column"
+                      ref={columnRef}
+                      data-reply-chain-highlight={replies.highlightedChain}
+                    >
+                      <MessageReplyLines
+                        columnRef={columnRef}
+                        initialDraftId={initialReplyDraftId}
+                        replies={replies.relationships.replies}
+                        chainState={replies.replyChainState}
+                      />
+                      {turnWindow.olderAbove ? (
+                        <div aria-hidden className="h-0" data-comma-load-older="" />
+                      ) : null}
+                      {origin ? (
+                        <ThreadFileSourceContext.Provider
+                          value={origin.fileSourceContext}
                         >
-                          <div className="comma-chat-turn">
-                            {originTimestamp !== undefined ? (
-                              <ConversationTimestamp
-                                animate={false}
-                                createdAt={originTimestamp}
-                                isNew={false}
-                                locale={locale}
-                                messageId={origin.messages[0]!.messageId}
-                              />
-                            ) : null}
-                            {origin.messages.map((originMessage, index) => (
-                              <MessageRow
-                                {...rows}
-                                key={originMessage.messageId}
-                                bubbleTail={index === origin.messages.length - 1}
-                                chainState={undefined}
-                                message={originMessage}
-                                referenceMode="link"
-                                showActions={showMessageActions}
-                              />
-                            ))}
+                          <div
+                            className="comma-chat-turn-shell"
+                            data-testid="chat-task-origin-message"
+                          >
+                            <div className="comma-chat-turn">
+                              {originTimestamp !== undefined ? (
+                                <ConversationTimestamp
+                                  animate={false}
+                                  createdAt={originTimestamp}
+                                  isNew={false}
+                                  locale={locale}
+                                  messageId={origin.messages[0]!.messageId}
+                                />
+                              ) : null}
+                              {origin.messages.map((originMessage, index) => (
+                                <MessageRow
+                                  {...rows}
+                                  key={originMessage.messageId}
+                                  bubbleTail={index === origin.messages.length - 1}
+                                  chainState={undefined}
+                                  message={originMessage}
+                                  referenceMode="link"
+                                  showActions={showMessageActions}
+                                />
+                              ))}
+                            </div>
                           </div>
-                        </div>
-                      </ThreadFileSourceContext.Provider>
-                    ) : null}
-                    {isEmpty ? <EmptyThread /> : null}
-                    {/* Clearing this surface's transcript does not stop its Participant. */}
-                    {turnWindow.visibleTurns.length === 0
-                      ? responseFeedback?.({ hasResponse: false })
-                      : null}
-                    <DefaultTurns
-                      {...turns}
-                      anchoredTails={anchoredTails}
-                      locale={locale}
-                      registerLatestTurnBody={elements.registerLatestTurnBody}
-                      registerLatestTurnShell={elements.registerLatestTurnShell}
-                      scrollEnabled={scrollbar.scrollEnabled}
-                      showMessageActions={showMessageActions}
-                    />
+                        </ThreadFileSourceContext.Provider>
+                      ) : null}
+                      {isEmpty ? <EmptyThread /> : null}
+                      {/* Clearing this surface's transcript does not stop its Participant. */}
+                      {turnWindow.visibleTurns.length === 0
+                        ? responseFeedback?.({ hasResponse: false })
+                        : null}
+                      <DefaultTurns
+                        {...turns}
+                        anchoredTails={anchoredTails}
+                        locale={locale}
+                        registerLatestTurnBody={elements.registerLatestTurnBody}
+                        registerLatestTurnShell={elements.registerLatestTurnShell}
+                        scrollEnabled={scrollbar.scrollEnabled}
+                        showMessageActions={showMessageActions}
+                      />
+                    </div>
                   </div>
-                </div>
-              </ThreadScrollViewport>
-            </ChatPanelVideoSurfaceProvider>
+                </ThreadScrollViewport>
+              </ChatPanelVideoSurfaceProvider>
+            </MessageForwarding>
           </ThreadUserAvatarContext.Provider>
         </ThreadReplyActionsContext.Provider>
       </ThreadDefaultActorRoleContext.Provider>

@@ -7,7 +7,6 @@ import type {
   TeamOrgRole,
 } from "@comma/core-client";
 import { formatDate, type CommaLocale } from "@comma/i18n";
-import { Avatar } from "@comma/ui/components/avatar";
 import { Badge, type BadgeColor } from "@comma/ui/components/Badge";
 import { Button } from "@comma/ui/components/Button";
 import { MoreHorizontalIcon } from "@comma/ui/components/icons";
@@ -28,6 +27,7 @@ import {
   type MemberBindingState,
 } from "./teamMembers";
 import { formatCount, roleLabel, type Messages } from "./teamSettingsPrimitives";
+import { MemberAvatar } from "./MemberAvatar";
 import "./TeamMembersDirectory.css";
 
 const bindingOrder: readonly MemberBindingState[] = [
@@ -135,7 +135,7 @@ function MemberRow({
       >
         <div className="flex min-w-0 items-center gap-md">
           <span aria-hidden="true" className="inline-flex shrink-0">
-            <Avatar name={name} size="sm" />
+            <MemberAvatar member={member} name={name} />
           </span>
           <div className="min-w-0" id={identityId}>
             <div className="truncate font-medium text-primary" title={shownName}>

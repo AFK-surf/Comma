@@ -591,6 +591,11 @@ export class Hub {
     }
   }
 
+  /// Retries sessions currently in `cannot_start` backoff (e.g. when newly lent profiles arrive).
+  retryCannotStart() {
+    for (const actor of this.actors.values()) void actor.retryCannotStart();
+  }
+
   // ── warm processes ─────────────────────────────────────────────────────────────────────────────────────────────
 
   /// Ends idle per-session runtime processes beyond the warm limit, oldest first, once they have idled past

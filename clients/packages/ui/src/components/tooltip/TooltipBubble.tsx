@@ -84,7 +84,10 @@ const TooltipRowContent = ({
   <span
     className={`flex max-w-full items-center ${stacked ? "w-full justify-between gap-md" : "gap-xs"}`}
   >
-    <span className="min-w-0 max-w-full whitespace-nowrap text-xs font-medium text-tooltip-text">
+    {/* One label wraps at the bubble's width instead of being cut off; stacked rows stay one line each. */}
+    <span
+      className={`min-w-0 max-w-full text-xs font-medium text-tooltip-text ${stacked ? "whitespace-nowrap" : "break-words"}`}
+    >
       {label}
     </span>
     <TooltipShortcutKeys

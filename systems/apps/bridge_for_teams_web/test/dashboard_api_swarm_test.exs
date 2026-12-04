@@ -383,8 +383,19 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
                |> json_response(201)
                |> data()
 
-      assert {:ok, %{"title" => "From a member"}} =
+      # The member who asked is the Task's requester, also with a place and a model named.
+      assert {:ok,
+              %{"title" => "From a member", "source_refs" => %{"ifc_requester" => principal}}} =
                SalixIM.Conversations.get_group_conversation(project.salix_group_id, id)
+
+      assert {:ok, {:comma_user, member_id}} = SalixAgent.Principal.decode(principal)
+
+      assert {:ok, "user"} =
+               BridgeForTeams.StationMembers.role(
+                 org.salix_tenant_id,
+                 project.salix_group_id,
+                 member_id
+               )
 
       assert %{"project" => %{"role" => "user"}} =
                member_conn

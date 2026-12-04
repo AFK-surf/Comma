@@ -139,6 +139,8 @@ defmodule SalixCluster.Schedules do
           "run_at",
           "status",
           "prompt",
+          # A short title of what the schedule is for, shown to people.
+          "name",
           "receiver",
           "payload",
           # Who this schedule acts for. Recorded once, at creation, because a

@@ -1,0 +1,284 @@
+// Settings on the phone (iOS Settings/SettingsView.swift over Components/SettingsSection.swift, SettingsRow.swift and
+// Design/Surfaces/GroupedSurface.swift): the page title in the navigation bar, then grouped sections down the page (16
+// from its sides, 24 apart, 8 under the bar): each its caption (`.subheadline` semibold textQuaternary, 4 in) over rows
+// on one bgTertiary surface 24 rounded, split by hairlines where the page shows through; a row 14 in and at least 50
+// high: its Central glyph 20 (textSecondary) 8 before its title (`.body`), its value (`.body` textTertiary), then a
+// chevron (textQuaternary) or a switch. The account row at the top (the avatar 48, the name `.headline`, the address
+// `.subheadline` textTertiary) opens the profile. The Apps, Drive and Plugins rows live in the tab bar's menu on iOS
+// 26, so Settings does not repeat them; the iOS app has no in-app appearance page (it follows the system's).
+// Also the bar menu's other pages: People, Apps, Drive and Plugins as grouped lists.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+///|
+/// A Settings row: its glyph, title, value ("" none) and what trails it.
+pub enum Trail {
+  Chevron
+  Nothing
+  Outward
+  Switch(signals::Signal[Bool])
+}
+
+///|
+/// What a row does, which sets its colours (SettingsRowRole): a setting or a place, an action, a destructive action.
+#derive(Eq, Debug)
+pub enum RowRole {
+  Standard
+  Action
+  Destructive
+}
+
+fn role_ink(r : RowRole) -> Int64 {
+  match r {
+    RowRole::Standard => ink_primary()
+    RowRole::Action => brand()
+    RowRole::Destructive => error()
+  }
+}
+
+///|
+/// A titled group of rows in `parent` (SettingsSection): `title` its caption ("" none) 8 over the rows' surface,
+/// `footer` a footnote 8 under it ("" none), `rows` making the rows. The node.
+pub fn section(parent : view::View, title : String, rows : (view::View) -> Unit, footer~ : String = "") -> view::View {
+  parent.box(fn(s : view::View) -> Unit {
+    let _ = s.gap(view::Live::Is(comma_tokens::space_md))
+    if title != "" {
+      let _ = s.box(fn(c : view::View) -> Unit {
+        let _ = c.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Heading, label=title))))
+        let _ = comma_app::words_node(c, fn() { title }, type_subheadline, ink_quaternary, weight=weight_semibold)
+      })
+    }
+    // (SurfaceGroup: the rows on one surface, 2 / displayScale apart so the page shows through as hairlines)
+    let _ = s.box(fn(g : view::View) -> Unit {
+      let _ = g.clips(view::Live::Is(true)).radius(view::Live::Is(grouped_radius)).gap(view::Live::By(fn() { 2.0 / g.pixel_scale() }))
+      rows(g)
+    })
+    if footer != "" {
+      let _ = s.box(fn(f : view::View) -> Unit {
+        let _ = f.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+        let _ = comma_app::words_node(f, fn() { footer }, type_footnote, ink_tertiary, wrap=true)
+      })
+    }
+  })
+}
+
+///|
+/// A row in a section `g` (SettingsRow over SurfaceRowButtonStyle): `icon` 20, 8 before `title`; `value` in
+/// textTertiary; `trail` at its end; `press` as it is pressed (the surface deepens by GroupedSurface.ink while held). A
+/// row with neither a press nor a switch only shows (SettingsValueRow: no button, no chevron). The node.
+pub fn row(
+  g : view::View,
+  icon : comma_icons::Icon,
+  title : String,
+  value~ : () -> String = fn() { "" },
+  trail~ : Trail = Trail::Chevron,
+  role~ : RowRole = RowRole::Standard,
+  press? : () -> Unit,
+) -> view::View {
+  let tap = match trail {
+    Trail::Switch(on) => Some(fn() { on.set(!signals::untracked(fn() { on.get() })) })
+    _ => press
+  }
+  let face = fn(r : view::View, held : () -> Double, shown_trail : Trail) {
+    let _ = r
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .min_height(view::Live::Is(Some(grouped_row)))
+    .padding(view::Live::Is((grouped_inset, comma_tokens::space_md + 2.0, grouped_inset, comma_tokens::space_md + 2.0)))
+    .ground(view::Live::By(fn() { comma_ui::mix(surface_ink(), held(), surface()) }))
+    let _ = comma_ui::icon_node(r, icon, comma_tokens::space_2xl, fn() { if role == RowRole::Standard { ink_secondary() } else { role_ink(role) } })
+    let _ = r.box(fn(t : view::View) -> Unit {
+      let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      .words(view::Live::Is(title), look=look(type_body, wrap=true)).ink(view::Live::By(fn() { role_ink(role) }))
+    })
+    r.show(fn() { value() != "" }, fn(v : view::View) -> Unit {
+      let _ = v.shrink(view::Live::Is(0.0)).words(view::Live::By(value), look=look(type_body, max_lines=1)).ink(view::Live::By(ink_tertiary))
+    })
+    match shown_trail {
+      Trail::Chevron => {
+        let _ = r.box(fn(c : view::View) -> Unit {
+          let _ = c.margin(view::Live::Is((0.0, 0.0, -comma_tokens::space_xs, 0.0))).shrink(view::Live::Is(0.0))
+          let _ = comma_ui::icon_node(c, comma_icons::outlined_chevron_right_small, comma_tokens::space_2xl, ink_quaternary)
+        })
+      }
+      Trail::Outward => { let _ = comma_ui::icon_node(r, comma_icons::outlined_arrow_up_right, comma_tokens::space_xl, ink_quaternary) }
+      Trail::Switch(on) => { let _ = ios_switch(r, fn() { on.get() }) }
+      Trail::Nothing => ()
+    }
+  }
+  match tap {
+    Some(f) =>
+      comma_app::plain_button(g, fn() { title }, f, fn(r : view::View) {
+        let held = comma_ui::eased_by(r, fn() { r.press_shown() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+        face(r, fn() { held.shown(r) }, trail)
+      })
+    None =>
+      g.box(fn(r : view::View) -> Unit {
+        let _ = r.says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+        face(r, fn() { 0.0 }, Trail::Nothing)
+      })
+  }
+}
+
+// (UISwitch: a 51 by 31 track, brandSolid while on (the app's tint) and systemFill while off (rgba(120,120,128) at 16%
+// light, 36% dark); its white 27 knob 2 in, with the system's soft shadow)
+fn ios_switch(parent : view::View, on : () -> Bool) -> view::View {
+  parent.box(fn(t : view::View) -> Unit {
+    let _ = t.width(view::Live::Is(Some(51.0))).height(view::Live::Is(Some(31.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(15.5)).points(view::Live::Is(false))
+    .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((2.0, 0.0, 2.0, 0.0)))
+    .lies_along(view::Live::By(fn() { if on() { view::Lies::End } else { view::Lies::Start } }))
+    .ground(view::Live::By(fn() { if on() { brand() } else if comma_ui::is_dark() { 0x7878805CL } else { 0x78788029L } }))
+    let _ = t.box(fn(k : view::View) -> Unit {
+      let _ = k.width(view::Live::Is(Some(27.0))).height(view::Live::Is(Some(27.0))).radius(view::Live::Is(13.5)).ground(view::Live::Is(0xFFFFFFFFL)).shadow(view::Live::Is((4.0, 3.0, 0x00000026L)))
+    })
+  })
+}
+
+///|
+/// Settings in `parent` for `m`, `nav` holding its stack (its pages pushed over it).
+pub fn settings_page(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
+  let top_of = fn() { let p = nav.settings_path.get(); if p.length() == 0 { None } else { Some(p[p.length() - 1]) } }
+  // (a category shown is the model's Settings category, so the bridge reads its area from the core; none, closed)
+  parent.reacts(fn() { match top_of() { Some(SettingsPage::Category(t)) => Some(t); _ => None } }, fn(want : Option[comma_app_state::SettingsTab]) {
+    if signals::untracked(fn() { m.settings.get() }) != want {
+      match want {
+        Some(t) => m.act(comma_app_state::AppAction::OpenSettings(t))
+        None => m.act(comma_app_state::AppAction::CloseSettings)
+      }
+    }
+  })
+  parent.switch_by(top_of, fn(holder : view::View, top : Option[SettingsPage]) -> Unit {
+    let _ = holder.fill()
+    match top {
+      Some(SettingsPage::Profile) => profile_page(holder, m, nav)
+      Some(SettingsPage::Category(t)) => category_page(holder, m, nav, t)
+      None => settings_root(holder, m, nav)
+    }
+  })
+}
+
+// (SettingsView's list: each row opens what it names; this app's pages for a category are comma_app's own, solid)
+fn settings_root(holder : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
+  let open = fn(t : comma_app_state::SettingsTab) -> () -> Unit { fn() { nav.push(SettingsPage::Category(t)) } }
+  let location = signals::signal(signals::untracked(fn() { m.pref_on("shareLocation", true) }))
+  holder.reacts(fn() { location.get() }, fn(on : Bool) {
+    if on != signals::untracked(fn() { m.pref_on("shareLocation", true) }) {
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("shareLocation", if on { "true" } else { "false" }))))
+    }
+  }, at_start=false)
+  let _ = page_shell(holder, fn() { comma_app::msg("nav_settings") }, fn(body : view::View) {
+    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+    let _ = section(body, "", fn(g : view::View) {
+      let _ = account_row(g, m, fn() { nav.push(SettingsPage::Profile) })
+    })
+    let _ = section(body, "", fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_window_app, comma_app::en_zh("Workspace", "工作区"), value=fn() { m.account.get().workspace }, trail=Trail::Nothing)
+    })
+    let _ = section(body, comma_app::msg("settings_group_preferences"), fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_sparkles_two, comma_app::en_zh("Router settings", "Router 设置"), press=open(comma_app_state::SettingsTab::General))
+      let _ = row(g, comma_icons::outlined_bell, comma_app::en_zh("Notifications", "通知"), value=fn() { if m.pref_on("systemNotifications", true) { comma_app::en_zh("On", "开") } else { comma_app::en_zh("Off", "关") } }, press=open(comma_app_state::SettingsTab::Notifications))
+      let _ = row(g, comma_icons::outlined_sun, comma_app::settings_tab_label(comma_app_state::SettingsTab::Appearance), press=open(comma_app_state::SettingsTab::Appearance))
+      let _ = row(g, comma_icons::outlined_map_pin, comma_app::en_zh("Share location", "共享位置"), trail=Trail::Switch(location))
+      let _ = row(g, comma_icons::outlined_globe, comma_app::msg("settings_language"), value=fn() { comma_app::en_zh("English", "简体中文") }, press=open(comma_app_state::SettingsTab::General))
+      let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Usage", "用量"), press=open(comma_app_state::SettingsTab::UsageBilling))
+    })
+    let _ = section(body, comma_app::msg("settings_group_work"), fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_sparkles_two, comma_app::en_zh("Routines", "例行任务"), press=open(comma_app_state::SettingsTab::Briefing))
+      let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::msg("settings_channels"), press=open(comma_app_state::SettingsTab::Channels))
+      let _ = row(g, comma_icons::outlined_tag, comma_app::msg("settings_labels_title"), press=open(comma_app_state::SettingsTab::Labels))
+      let _ = row(g, comma_icons::outlined_math_scientific, comma_app::en_zh("Models", "模型"), press=open(comma_app_state::SettingsTab::Models))
+    })
+    let _ = section(body, comma_app::msg("settings_group_system"), fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Voice settings", "语音设置"), press=open(comma_app_state::SettingsTab::Voice))
+      let _ = row(g, comma_icons::outlined_shield_check, comma_app::settings_tab_label(comma_app_state::SettingsTab::Permissions), press=open(comma_app_state::SettingsTab::Permissions))
+      let _ = row(g, comma_icons::outlined_circle_info, comma_app::msg("settings_about_version"), value=fn() { "1.0 (1)" }, trail=Trail::Nothing)
+    })
+    let _ = section(body, comma_app::en_zh("Archived", "已归档"), fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_archive_1, comma_app::msg("settings_archived_tasks"), press=open(comma_app_state::SettingsTab::ArchivedTasks))
+    })
+    let _ = section(body, comma_app::msg("settings_group_shared"), fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::en_zh("Shared tasks", "共享的任务"), press=open(comma_app_state::SettingsTab::SharedTasks))
+      let _ = row(g, comma_icons::outlined_arrow_up_right, comma_app::en_zh("Task requests", "任务请求"), press=fn() { nav.select(Tab::People) })
+    })
+    let _ = section(body, comma_app::msg("settings_group_advanced"), fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Router API keys", "Router API 密钥"), press=open(comma_app_state::SettingsTab::Models))
+      let _ = row(g, comma_icons::outlined_devices, comma_app::en_zh("Signed-in devices", "已登录的设备"), press=open(comma_app_state::SettingsTab::Privacy))
+    })
+    let _ = section(body, "", fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_arrow_left, comma_app::msg("nav_sign_out"), trail=Trail::Nothing, role=RowRole::Destructive, press=fn() { m.act(comma_app_state::AppAction::SignOut) })
+    })
+    let _ = section(body, "", fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_trash_can, comma_app::en_zh("Delete account", "删除账号"), role=RowRole::Destructive, press=open(comma_app_state::SettingsTab::Profile))
+    })
+  }, label=comma_app::msg("nav_settings"))
+}
+
+// (a Settings category pushed: the back button and the category's name, its body comma_app's page for it, the same
+// rows and commands as the desktop's, on the page's own floating layer)
+fn category_page(holder : view::View, m : comma_app_state::AppModel, nav : MobileNav, t : comma_app_state::SettingsTab) -> Unit {
+  let title = comma_app::settings_tab_label(t)
+  let _ = holder.box(fn(p : view::View) -> Unit {
+    let _ = p.fill()
+    let layer = comma_app::own_layer(p, None)
+    let _ = page_shell(p, fn() { title }, fn(body : view::View) {
+      let _ = body.padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+      comma_app::settings_category(body, m, t, layer)
+    }, leading=fn(l : view::View) { let _ = back_button(l, fn() { let _ = nav.pop() }) }, label=title)
+  })
+}
+
+// (SettingsAccountRow: the avatar 48, 12 before the name (`.headline`) over the address (`.subheadline` textTertiary,
+// 2 apart), the chevron; 12 over and under)
+fn account_row(g : view::View, m : comma_app_state::AppModel, press : () -> Unit) -> view::View {
+  comma_app::plain_button(g, fn() { m.account.get().name }, press, fn(r : view::View) {
+    let held = comma_ui::eased_by(r, fn() { r.press_shown() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_height(view::Live::Is(Some(grouped_row))).padding(view::Live::Is((grouped_inset, comma_tokens::space_lg, grouped_inset, comma_tokens::space_lg)))
+    .ground(view::Live::By(fn() { comma_ui::mix(surface_ink(), held.shown(r), surface()) }))
+    let _ = avatar(r, fn() { m.account.get().name }, comma_tokens::space_6xl)
+    let _ = r.box(fn(t : view::View) -> Unit {
+      let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = comma_app::words_node(t, fn() { m.account.get().name }, type_body, ink_primary, weight=weight_semibold, max_lines=2)
+      let _ = comma_app::words_node(t, fn() { m.account.get().email }, type_subheadline, ink_tertiary, max_lines=1)
+    })
+    let _ = comma_ui::icon_node(r, comma_icons::outlined_chevron_right_small, comma_tokens::space_2xl, ink_quaternary)
+  })
+}
+
+// (ProfileView, pushed: the back button, the photo 96 in the middle over the name and address rows)
+fn profile_page(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
+  let _ = page_shell(parent, fn() { comma_app::en_zh("Profile", "个人资料") }, fn(body : view::View) {
+    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+    let _ = body.box(fn(ph : view::View) -> Unit {
+      let _ = ph.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, 0.0)))
+      let _ = avatar(ph, fn() { m.account.get().name }, comma_tokens::space_9xl)
+    })
+    let _ = section(body, comma_app::en_zh("Name", "名字"), fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_people_circle, m.account.get().name, press=fn() { nav.push(SettingsPage::Category(comma_app_state::SettingsTab::Profile)) })
+    })
+    let _ = section(body, comma_app::en_zh("Email", "邮箱"), fn(g : view::View) {
+      let _ = row(g, comma_icons::outlined_email_2_unread, m.account.get().email, press=fn() { nav.push(SettingsPage::Category(comma_app_state::SettingsTab::Profile)) })
+    })
+  }, leading=fn(l : view::View) { let _ = back_button(l, fn() { let _ = nav.pop() }) }, label=comma_app::en_zh("Profile", "个人资料"))
+}
+
+///|
+/// A page of the bar's menu, or People, in `parent`: its title, and `items` (glyph, name, value) as one grouped list.
+pub fn list_page(parent : view::View, title : () -> String, items : () -> Array[(comma_icons::Icon, String, String)]) -> Unit {
+  let _ = page_shell(parent, title, fn(body : view::View) {
+    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+    let all = signals::untracked(items)
+    let _ = section(body, "", fn(g : view::View) {
+      for e in all {
+        let (icon, name, value) = e
+        let _ = row(g, icon, name, value=fn() { value }, trail=Trail::Nothing)
+      }
+    })
+  }, label=title())
+}

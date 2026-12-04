@@ -277,6 +277,10 @@ test("inline tasks reuse independent sidebar tabs and route explicit opens to ta
   await page.goBack();
   await first.click({ modifiers: ["Meta"] });
   await expect(page).toHaveURL(new RegExp(`#${taskPath}$`));
+  // Home returns with the chip wherever the layout puts it. A pointer left on
+  // it would open its hover card on return, in an order against the core's
+  // replies that the browser's hover timing decides.
+  await page.mouse.move(0, 0);
   await page.goBack();
   await first.click();
   await sidebar.getByRole("button", { name: "Open task", exact: true }).click();
@@ -999,8 +1003,9 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
   };
   // A fixed time, not until the layout shows it: how soon the thinking (a sentence every 140 ms) outgrows the
   // viewport depends on the machine's fonts, and the run's next steps on the server would move with it (its record
-  // holds their times). Eight seconds outgrow it on every machine it runs on (four came within 15 px).
-  await testClock().advance(8_000);
+  // holds their times). The Home desk folds its deck beside the open Task, so Router Chat has the desk's full
+  // height: sixteen seconds outgrow it on every machine it runs on (ten came within 15 px).
+  await testClock().advance(16_000);
   expect(
     (await distanceFromBottom()) - (await chipBottom()),
     "more than a viewport of thinking lies below the chip"

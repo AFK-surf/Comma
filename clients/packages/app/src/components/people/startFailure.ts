@@ -1,6 +1,32 @@
 import type { useCommaMessages } from "@comma/i18n/react";
 import { billingFailureReason } from "../billing/billingError";
 
+/** Why people were not added to a Task together, in words: never a server's code. */
+export function addMembersFailure(
+  failure: unknown,
+  m: ReturnType<typeof useCommaMessages>,
+  /** The Task's limit as last read, for a refusal that does not say it. */
+  knownLimit: number
+): string {
+  const { code, detail } = (failure ?? {}) as { code?: string; detail?: unknown };
+  switch (code) {
+    case "members_fixed":
+      return m.people_member_add_failed_fixed();
+    case "task_closed":
+      return m.people_member_add_failed_closed();
+    case "member_limit_reached": {
+      const said = (detail as { limit?: unknown } | null)?.limit;
+      return m.people_member_add_failed_limit({
+        limit: typeof said === "number" ? said : knownLimit,
+      });
+    }
+    case "invite_daily_limit_reached":
+      return m.people_start_failed_invite_daily_limit();
+    default:
+      return m.task_requests_failed();
+  }
+}
+
 /** Why a Task together did not start, in words: never a server's code. */
 export function startFailure(
   failure: unknown,

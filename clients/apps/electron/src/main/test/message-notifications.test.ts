@@ -11,9 +11,15 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   MessageNotificationsService,
+  TASK_REQUEST_NOTIFICATION_GROUP_ID,
   createTaskRequestNotificationTracker,
+  decodeRestoredNotificationClick,
+  encodeMessageNotificationGroupId,
+  encodeTaskRequestNotificationId,
   type MessageNotificationEmission,
   type MessageNotificationShowInput,
+  type RestoredMessageNotification,
+  type RestoredMessageNotificationAction,
 } from "../modules/message-notifications";
 
 const noop = () => undefined;
@@ -69,10 +75,14 @@ function createHarness({
   const sendReply = vi.fn(async () => {
     if (replyError) throw replyError;
   });
+  const selectWorkspace = vi.fn(async () => undefined);
   const onDeliveryRefused = vi.fn();
   const dismissAll = vi.fn();
   const setBadgeCount = vi.fn();
   let focusApp: () => void = noop;
+  let onRestoredClick:
+    | ((notification: RestoredMessageNotification) => RestoredMessageNotificationAction)
+    | undefined;
   const warn = vi.fn();
   const service = new MessageNotificationsService({
     emitEvent: (payload) => emitted.push(payload),
@@ -85,6 +95,9 @@ function createHarness({
       onAppFocused: (listener) => {
         focusApp = listener;
         return noop;
+      },
+      restoreDelivered: async (handler) => {
+        onRestoredClick = handler;
       },
       setBadgeCount,
       show: async (input) => {
@@ -100,6 +113,7 @@ function createHarness({
       requestSound,
       systemNotifications,
     }),
+    selectWorkspace,
     sendReply,
   });
   return {
@@ -107,6 +121,8 @@ function createHarness({
     emitted,
     focusApp: () => focusApp(),
     onDeliveryRefused,
+    onRestoredClick: () => onRestoredClick!,
+    selectWorkspace,
     sendReply,
     service,
     setBadgeCount,
@@ -349,7 +365,79 @@ describe("MessageNotificationsService", () => {
       { body: "Please review.", requestId: "trq_1", title: "New request from Alex" },
     ]);
 
-    expect(shown[0]).toMatchObject({ playSound: false, sound: "request.wav" });
+    expect(shown[0]).toMatchObject({
+      groupId: TASK_REQUEST_NOTIFICATION_GROUP_ID,
+      id: encodeTaskRequestNotificationId("trq_1"),
+      playSound: false,
+      route: "/inbox/request/trq_1",
+      sound: "request.wav",
+    });
+  });
+
+  it("selects the target workspace in Main when a Router banner is clicked", async () => {
+    const { emitted, selectWorkspace, service, shown } = createHarness();
+    await service.show(arrival());
+
+    expect(shown[0]).toMatchObject({
+      groupId: encodeMessageNotificationGroupId(target),
+      route: "/",
+    });
+
+    shown[0]?.onClick();
+    expect(selectWorkspace).toHaveBeenCalledWith("ws_1");
+    expect(emitted).toEqual([{ target, type: "clicked" }]);
+  });
+
+  it("routes restored previous-launch banners to their workspace, task request, or Home fallback", () => {
+    const { emitted, onRestoredClick, selectWorkspace, sendReply } = createHarness();
+    const handle = onRestoredClick();
+
+    const chatAction = handle({
+      groupId: encodeMessageNotificationGroupId(target),
+      id: "random-uuid",
+    });
+    expect(chatAction.route).toBe("/");
+    expect(chatAction.navigateExisting).toBeUndefined();
+    chatAction.onOpened?.();
+    expect(selectWorkspace).toHaveBeenCalledWith("ws_1");
+    expect(emitted).toEqual([{ target, type: "clicked" }]);
+    chatAction.onReply?.("restored reply");
+    expect(sendReply).toHaveBeenCalledWith(target, "restored reply");
+
+    const requestAction = handle({
+      groupId: TASK_REQUEST_NOTIFICATION_GROUP_ID,
+      id: encodeTaskRequestNotificationId("trq/99:1"),
+    });
+    expect(requestAction.route).toBe("/inbox/request/trq%2F99%3A1");
+    requestAction.onOpened?.();
+    expect(emitted).toEqual([
+      { target, type: "clicked" },
+      { requestId: "trq/99:1", type: "task-request-clicked" },
+    ]);
+
+    const legacyAction = handle({ groupId: "", id: "legacy-uuid" });
+    expect(legacyAction).toEqual({ navigateExisting: true, route: "/" });
+  });
+
+  it("round-trips encoded notification routing metadata with special characters and ignores malformed ids", () => {
+    const specialTarget: ChatTarget = {
+      conversationId: "conv:1/a",
+      groupId: "grp:2",
+      workspaceId: "ws:3",
+    };
+    expect(
+      decodeRestoredNotificationClick({
+        groupId: encodeMessageNotificationGroupId(specialTarget),
+        id: "other",
+      })
+    ).toEqual({ target: specialTarget, type: "clicked" });
+
+    expect(
+      decodeRestoredNotificationClick({
+        groupId: "comma:chat:bad%ZZ:grp:conv",
+        id: "comma:task-request:%ZZ",
+      })
+    ).toBeUndefined();
   });
 });
 

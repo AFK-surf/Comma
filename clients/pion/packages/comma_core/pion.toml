@@ -1,0 +1,8 @@
+[package]
+name = "comma_core"
+version = "0.1.0"
+
+[dependencies]
+comma_protocol = { path = "../comma_protocol" }
+json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/signals" }

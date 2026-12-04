@@ -1,0 +1,270 @@
+// Comma's fixture data: a made-up account (lin@example.com in "Smoke Workspace", with Lin, Kai and Mia), its tasks and
+// a chat, the same as the React parity baselines' scripted stand-in (e2e/p0/chat-stub.ts) shows, for the pictures and
+// the tests. Nothing here names a real person or customer.
+
+///|
+/// A person (a member of the workspace).
+#derive(Eq, Debug)
+pub struct Person {
+  id : String
+  name : String
+  email : String
+}
+
+///|
+/// A task as the views show it: its title, status bucket, who it is for, its priority (0 none, 1 low … 4 urgent), its
+/// last change (ms since the epoch, UTC) and what it reports for review (Markdown; "" none).
+#derive(Eq, Debug)
+pub struct TaskItem {
+  id : String
+  title : String
+  state : TaskState
+  assignee : String
+  priority : Int
+  updated_ms : Int64
+  report : String
+}
+
+///|
+/// A part of a chat message.
+#derive(Eq, Debug)
+pub enum Part {
+  // The person's own words (a bubble).
+  Said(String)
+  // An agent's Markdown (bubbles of its blocks).
+  Markdown(String)
+  // A line of words with a task chip in it: the words before it, the task's id, the words after it.
+  TaskMention(String, String, String)
+  // A task's card.
+  TaskCard(String)
+  // A card the agent puts in the chat (a question, a dynamic UI card, a request).
+  Card(Card)
+}
+
+///|
+/// A chat message: who wrote it ("" the person signed in; else an agent's or a person's name) and its parts.
+#derive(Eq, Debug)
+pub struct Message {
+  id : String
+  from : String
+  at_ms : Int64
+  parts : Array[Part]
+}
+
+///|
+/// A model choice Settings › Model & API lists.
+#derive(Eq, Debug)
+pub struct ModelChoice {
+  id : String
+  name : String
+  hint : String
+}
+
+///|
+/// The account signed in, and its workspace.
+#derive(Eq, Debug)
+pub struct Account {
+  name : String
+  email : String
+  workspace : String
+}
+
+///|
+/// 2024-07-03 09:46 UTC (the stand-in's fixed clock).
+pub let fixture_now_ms : Int64 = 1720000000000L
+
+///|
+/// The fixture account.
+pub let fixture_account : Account = Account::{ name: "Lin", email: "lin@example.com", workspace: "Smoke Workspace" }
+
+///|
+/// The workspace's members.
+pub fn fixture_people() -> Array[Person] {
+  [
+    Person::{ id: "p-lin", name: "Lin", email: "lin@example.com" },
+    Person::{ id: "p-kai", name: "Kai", email: "kai@example.com" },
+    Person::{ id: "p-mia", name: "Mia", email: "mia@example.com" },
+  ]
+}
+
+///|
+/// The smoke task's report (what To decide and its card show).
+pub let smoke_report : String = "简报已完成：\n\n- 共检查 **12** 个页面\n- 发现 2 个样式问题，已修复\n- 全部截图已上传到 Drive\n\n```bash\npnpm --dir clients typecheck\n```\n"
+
+///|
+/// The workspace's tasks.
+pub fn fixture_tasks() -> Array[TaskItem] {
+  [
+    TaskItem::{ id: "t-q4", title: "整理 Q4 季度报告", state: TaskState::InProgress, assignee: "p-kai", priority: 3, updated_ms: fixture_now_ms - 60000L, report: "" },
+    TaskItem::{ id: "t-trip", title: "预订下周上海出差行程", state: TaskState::InProgress, assignee: "p-mia", priority: 2, updated_ms: fixture_now_ms - 120000L, report: "" },
+    TaskItem::{ id: "t-smoke", title: "冒烟任务", state: TaskState::NeedsReview, assignee: "p-lin", priority: 4, updated_ms: fixture_now_ms - 30000L, report: smoke_report },
+  ]
+}
+
+///|
+/// The assistant's reply on Home (03-chat).
+pub let plan_reply : String = "## 本周发布计划\n\n已整理 **3** 项待办，按优先级排列：\n\n1. 合并 `release/1.4` 分支并打 tag\n2. 更新桌面端安装文档\n3. 通知 [lin@example.com](mailto:lin@example.com) 做最终验收\n"
+
+///|
+/// The code the reply carries.
+pub let plan_code : String = "```ts\nexport function greet(name: string): string {\n  const now = new Date().toISOString();\n  return `Hello, ${name} (${now})`;\n}\n```\n"
+
+///|
+/// The table the reply carries.
+pub let plan_table : String = "| 模块 | 状态 | 负责人 |\n| --- | --- | --- |\n| Web | 已完成 | Lin |\n| Desktop | 进行中 | Kai |\n"
+
+///|
+/// Home's chat after one message (03-chat).
+pub fn fixture_home_chat() -> Array[Message] {
+  [
+    Message::{ id: "m-1", from: "", at_ms: fixture_now_ms, parts: [Part::Said("帮我整理本周的发布计划，并创建一个跟进任务。")] },
+    Message::{
+      id: "m-2",
+      from: "Comma",
+      at_ms: fixture_now_ms,
+      parts: [
+        Part::Markdown(plan_reply),
+        Part::Markdown(plan_code),
+        Part::Markdown(plan_table),
+        Part::TaskMention("以上安排已同步到任务面板。", "t-smoke", "已完成。"),
+        Part::TaskCard("t-smoke"),
+        Part::TaskMention("已创建任务", "t-q4", "。"),
+      ],
+    },
+  ]
+}
+
+///|
+/// The smoke task's conversation (04-tasks-detail).
+pub fn fixture_task_chat() -> Array[Message] {
+  [
+    Message::{ id: "m-t1", from: "", at_ms: fixture_now_ms, parts: [Part::Said("帮我把冒烟任务的结果整理成一份简报。")] },
+    Message::{ id: "m-t2", from: "Worker", at_ms: fixture_now_ms, parts: [Part::Markdown("简报已完成：\n\n- 共检查 **12** 个页面\n- 发现 2 个样式问题，已修复\n- 全部截图已上传到 Drive\n"), Part::Markdown("```bash\npnpm --dir clients typecheck\n```\n")] },
+  ]
+}
+
+///|
+/// The conversations the fixture holds by task (the smoke task's).
+pub fn fixture_threads() -> Array[(String, Array[Message])] {
+  [("t-smoke", fixture_task_chat())]
+}
+
+///|
+/// Settings › Model & API's agents: the Router and the Task model, both Comma's built-in.
+pub fn fixture_models() -> Array[ModelChoice] {
+  [
+    ModelChoice::{ id: "comma-builtin", name: "Comma built-in", hint: "" },
+  ]
+}
+
+///|
+/// A task by id.
+pub fn find_task(tasks : Array[TaskItem], id : String) -> Option[TaskItem] {
+  for t in tasks {
+    if t.id == id {
+      return Some(t)
+    }
+  }
+  None
+}
+
+///|
+/// A person by id.
+pub fn find_person(id : String) -> Option[Person] {
+  for p in fixture_people() {
+    if p.id == id {
+      return Some(p)
+    }
+  }
+  None
+}
+
+///|
+/// The tasks `filter` lets through (None: all), newest change first (ties: higher priority first, then title).
+pub fn filter_tasks(tasks : Array[TaskItem], filter : Option[TaskState]) -> Array[TaskItem] {
+  let out : Array[TaskItem] = []
+  for t in tasks {
+    match filter {
+      Some(s) => if t.state == s { out.push(t) }
+      None => out.push(t)
+    }
+  }
+  // (insertion sort: a handful of rows, stable)
+  let mut i = 1
+  while i < out.length() {
+    let cur = out[i]
+    let mut j = i - 1
+    while j >= 0 && before(cur, out[j]) {
+      out[j + 1] = out[j]
+      j -= 1
+    }
+    out[j + 1] = cur
+    i += 1
+  }
+  out
+}
+
+fn before(a : TaskItem, b : TaskItem) -> Bool {
+  if a.updated_ms != b.updated_ms {
+    return a.updated_ms > b.updated_ms
+  }
+  if a.priority != b.priority {
+    return a.priority > b.priority
+  }
+  a.title < b.title
+}
+
+///|
+/// The board's columns: each status bucket that has tasks, in bucket order, with its tasks (filter_tasks' order).
+pub fn board_columns(tasks : Array[TaskItem]) -> Array[(TaskState, Array[TaskItem])] {
+  let out : Array[(TaskState, Array[TaskItem])] = []
+  for s in task_states() {
+    let in_it = filter_tasks(tasks, Some(s))
+    if in_it.length() > 0 {
+      out.push((s, in_it))
+    }
+  }
+  out
+}
+
+///|
+/// How many tasks are in `s`.
+pub fn count_in(tasks : Array[TaskItem], s : TaskState) -> Int {
+  let mut n = 0
+  for t in tasks {
+    if t.state == s {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+/// "Jul 3" for a moment (UTC), the short date the task rows show.
+pub fn short_date(ms : Int64) -> String {
+  let days = ms / 86400000L
+  // (civil from days, Howard Hinnant's algorithm)
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  "\{names[(m - 1L).to_int()]} \{d}"
+}
+
+///|
+/// "Jul 3, 9:46 AM" for a moment (UTC), the stamp over a chat's first message.
+pub fn stamp(ms : Int64) -> String {
+  let in_day = ms % 86400000L
+  let minutes = in_day / 60000L
+  let h24 = (minutes / 60L).to_int()
+  let mm = (minutes % 60L).to_int()
+  let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+  let ampm = if h24 < 12 { "AM" } else { "PM" }
+  let pad = if mm < 10 { "0\{mm}" } else { "\{mm}" }
+  "\{short_date(ms)}, \{h12}:\{pad} \{ampm}"
+}

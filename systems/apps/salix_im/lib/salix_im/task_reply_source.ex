@@ -5,11 +5,11 @@ defmodule SalixIM.TaskReplySource do
   """
 
   @key "task_reply_source"
-  def protected_source_ref_keys, do: [@key]
+  def protected_source_ref_keys, do: [@key, "parent_task_id", "original_request_text"]
 
-  def source_refs(scope, context) do
-    origin = value(context, :trusted_origin) || %{}
-    source = value(context, :source_message_id)
+  def source_refs(scope, context, parent_refs \\ %{}) do
+    origin = SalixStore.ActingPerson.origin(context) || %{}
+    source = SalixStore.ActingPerson.source_message_id(context)
 
     with provider when provider in ~w(slack feishu lark) <- origin["provider"],
          true <- value(context, :person_source_superseded) != true,
@@ -28,7 +28,7 @@ defmodule SalixIM.TaskReplySource do
           })
       }
     else
-      _ -> %{}
+      _ -> Map.take(parent_refs, [@key])
     end
   end
 
@@ -43,10 +43,13 @@ defmodule SalixIM.TaskReplySource do
   defp coordinates(_provider, target) do
     with chat when is_binary(chat) <- nonblank(target["chat_id"]),
          message when is_binary(message) <- nonblank(target["message_id"]) do
-      case nonblank(target["message_thread_id"]) do
-        nil -> %{"chat_id" => chat, "message_id" => message}
-        thread -> %{"chat_id" => chat, "message_id" => message, "thread_id" => thread}
-      end
+      %{"chat_id" => chat, "message_id" => message}
+      |> SalixIM.Provider.Util.put_present("thread_id", nonblank(target["message_thread_id"]))
+      |> SalixIM.Provider.Util.put_present("root_message_id", nonblank(target["root_message_id"]))
+      |> SalixIM.Provider.Util.put_present(
+        "chat_type",
+        if(target["chat_type"] in ~w(p2p group), do: target["chat_type"])
+      )
     end
   end
 

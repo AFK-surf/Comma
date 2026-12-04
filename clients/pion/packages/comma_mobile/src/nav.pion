@@ -1,0 +1,233 @@
+// Where the person is on the phone (iOS Shell/AppNavigation.swift, AppTab.swift): the selected tab, the bar's menu,
+// the router chat ("Comma") over the tabs, an open Task in its sheet, and Settings' stack. Signals the shell reads;
+// changed only through the methods here, so a test drives what a tap does.
+
+import "comma_app_state"
+import "signals"
+
+///|
+/// The app's tabs in the bar's order (AppTab): Home, Inbox and People in slots of their own; Apps, Drive, Plugins and
+/// Settings as rows of the menu the last slot grows into (`inMenu`).
+#derive(Eq, Debug)
+pub enum Tab {
+  Home
+  Inbox
+  People
+  Apps
+  Drive
+  Plugins
+  Settings
+}
+
+///|
+/// The bar's own slots, in order (ShellTabBarController.primaryTabs).
+pub fn primary_tabs() -> Array[Tab] {
+  [Tab::Home, Tab::Inbox, Tab::People]
+}
+
+///|
+/// The menu's rows, in order (ShellTabBarController.overflowTabs).
+pub fn menu_tabs() -> Array[Tab] {
+  [Tab::Apps, Tab::Drive, Tab::Plugins, Tab::Settings]
+}
+
+///|
+/// The tab is a row of the bar's menu (AppTab.inMenu).
+pub fn Tab::in_menu(self : Tab) -> Bool {
+  match self {
+    Tab::Home | Tab::Inbox | Tab::People => false
+    _ => true
+  }
+}
+
+///|
+/// The tab's identifier, as the UI tests find it (AppTab.identifier).
+pub fn Tab::id(self : Tab) -> String {
+  match self {
+    Tab::Home => "home"
+    Tab::Inbox => "inbox"
+    Tab::People => "people"
+    Tab::Apps => "apps"
+    Tab::Drive => "drive"
+    Tab::Plugins => "plugins"
+    Tab::Settings => "settings"
+  }
+}
+
+///|
+/// A page Settings pushes onto its stack (SettingsRoute).
+#derive(Eq, Debug)
+pub enum SettingsPage {
+  Profile
+  // A category of Settings (comma_app's page for it).
+  Category(comma_app_state::SettingsTab)
+}
+
+///|
+/// The phone's navigation state.
+pub struct MobileNav {
+  tab : signals::Signal[Tab]
+  // The tab the menu's slot shows while a menu tab is chosen (ShellTabBarController.overflowSelection).
+  menu_tab : signals::Signal[Tab]
+  menu_open : signals::Signal[Bool]
+  router_open : signals::Signal[Bool]
+  // The Task open in its sheet (TaskDockHost), by id.
+  task : signals::Signal[Option[String]]
+  settings_path : signals::Signal[Array[SettingsPage]]
+  // The status Home's switcher shows (HomeTaskQuery.selectedBucket).
+  bucket : signals::Signal[comma_app_state::TaskState]
+  // Advances when the selected tab is tapped again: it returns to its root (AppNavigation.reselect).
+  reselect : signals::Signal[Int]
+}
+
+///|
+/// The app as it opens: Home, the bar's menu shut, In progress chosen.
+pub fn MobileNav::new(tab~ : Tab = Tab::Home) -> MobileNav {
+  MobileNav::{
+    tab: signals::signal(tab),
+    menu_tab: signals::signal(if tab.in_menu() { tab } else { Tab::Settings }),
+    menu_open: signals::signal(false),
+    router_open: signals::signal(false),
+    task: signals::signal(None),
+    settings_path: signals::signal([]),
+    bucket: signals::signal(comma_app_state::TaskState::InProgress),
+    reselect: signals::signal(0),
+  }
+}
+
+///|
+/// A tab chosen in the bar or its menu: the menu shuts; the selected tab again returns to its root.
+pub fn MobileNav::select(self : MobileNav, next : Tab) -> Unit {
+  self.menu_open.set(false)
+  if signals::untracked(fn() { self.tab.get() }) == next {
+    self.reselect.set(signals::untracked(fn() { self.reselect.get() }) + 1)
+    if next == Tab::Settings {
+      self.settings_path.set([])
+    }
+    return
+  }
+  if next.in_menu() {
+    self.menu_tab.set(next)
+  }
+  self.tab.set(next)
+}
+
+///|
+/// The last slot pressed: its menu opens, or shuts.
+pub fn MobileNav::toggle_menu(self : MobileNav) -> Unit {
+  self.menu_open.set(!signals::untracked(fn() { self.menu_open.get() }))
+}
+
+///|
+/// The router's circle: the chat with Comma opens over the tabs (AppNavigation.openRouter).
+pub fn MobileNav::open_router(self : MobileNav) -> Unit {
+  self.menu_open.set(false)
+  self.router_open.set(true)
+}
+
+///|
+/// The chat's close (the chevron down).
+pub fn MobileNav::close_router(self : MobileNav) -> Unit {
+  self.router_open.set(false)
+}
+
+///|
+/// A Task opened from a row: its sheet rises over the tabs and the router chat.
+pub fn MobileNav::open_task(self : MobileNav, id : String) -> Unit {
+  self.menu_open.set(false)
+  self.task.set(Some(id))
+}
+
+///|
+/// The Task sheet's close.
+pub fn MobileNav::close_task(self : MobileNav) -> Unit {
+  self.task.set(None)
+}
+
+///|
+/// A Settings page pushed onto its stack.
+pub fn MobileNav::push(self : MobileNav, p : SettingsPage) -> Unit {
+  let now = signals::untracked(fn() { self.settings_path.get() })
+  let next : Array[SettingsPage] = []
+  for q in now {
+    next.push(q)
+  }
+  next.push(p)
+  self.settings_path.set(next)
+}
+
+///|
+/// Back from the top Settings page (the navigation bar's back button). Whether there was one to leave.
+pub fn MobileNav::pop(self : MobileNav) -> Bool {
+  let now = signals::untracked(fn() { self.settings_path.get() })
+  if now.length() == 0 {
+    return false
+  }
+  let next : Array[SettingsPage] = []
+  for i in 0..<(now.length() - 1) {
+    next.push(now[i])
+  }
+  self.settings_path.set(next)
+  true
+}
+
+///|
+/// The status chosen on Home's switcher.
+pub fn MobileNav::choose_bucket(self : MobileNav, s : comma_app_state::TaskState) -> Unit {
+  self.bucket.set(s)
+}
+
+///|
+/// The statuses Home's switcher holds, in order (HomeTaskQuery.homeStatuses = TaskListFilter.statusBuckets: In
+/// progress, Needs review, Done, Cancelled and the Loops).
+pub fn home_statuses() -> Array[comma_app_state::TaskState] {
+  [
+    comma_app_state::TaskState::InProgress,
+    comma_app_state::TaskState::NeedsReview,
+    comma_app_state::TaskState::Done,
+    comma_app_state::TaskState::Cancelled,
+    comma_app_state::TaskState::Loops,
+  ]
+}
+
+///|
+/// The model's route for where `self` is, so what the model and the core do follows the phone (the Task a reply goes
+/// to, the area the core opens): an open Task's sheet is that Task's chat (its Inbox row when opened from the Inbox),
+/// the router chat and Home are Home, Inbox, People, Apps, Drive and Plugins their places. Settings has none: the
+/// route stays where it was.
+pub fn MobileNav::route_wanted(self : MobileNav) -> Option[comma_app_state::Route] {
+  let tab = self.tab.get()
+  match self.task.get() {
+    Some(id) => return Some(if tab == Tab::Inbox { comma_app_state::Route::InboxOpen(id) } else { comma_app_state::Route::Chat(id) })
+    None => ()
+  }
+  if self.router_open.get() {
+    return Some(comma_app_state::Route::Home)
+  }
+  match tab {
+    Tab::Home => Some(comma_app_state::Route::Home)
+    Tab::Inbox => Some(comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+    Tab::People => Some(comma_app_state::Route::Place(comma_app_state::Nav::People))
+    Tab::Apps => Some(comma_app_state::Route::Place(comma_app_state::Nav::Apps))
+    Tab::Drive => Some(comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+    Tab::Plugins => Some(comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+    Tab::Settings => None
+  }
+}
+
+///|
+/// Back to how the app opens (signed out: the next sign-in starts on Home, as the iOS app's shell does).
+pub fn MobileNav::reset(self : MobileNav) -> Unit {
+  let set = fn(s : signals::Signal[Bool], v : Bool) { if signals::untracked(fn() { s.get() }) != v { s.set(v) } }
+  set(self.menu_open, false)
+  set(self.router_open, false)
+  if signals::untracked(fn() { self.task.get() }).is_some() {
+    self.task.set(None)
+  }
+  if signals::untracked(fn() { self.settings_path.get() }).length() > 0 {
+    self.settings_path.set([])
+  }
+  if signals::untracked(fn() { self.tab.get() }) != Tab::Home {
+    self.tab.set(Tab::Home)
+  }
+}

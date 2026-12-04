@@ -15,5 +15,13 @@
 		<string>applinks:app.comma.surf</string>
 		<string>applinks:app-staging.comma.surf</string>
 	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.$(COMMA_PHONE_BUNDLE_ID)</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(COMMA_PHONE_BUNDLE_ID)</string>
+	</array>
 </dict>
 </plist>

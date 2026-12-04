@@ -16,12 +16,24 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     def start_link(owner),
       do:
-        Agent.start_link(fn -> %{owner: owner, mode: :normal, requests: [], archives: []} end,
+        Agent.start_link(
+          fn ->
+            %{
+              owner: owner,
+              mode: :normal,
+              brief_mode: :normal,
+              requests: [],
+              brief_requests: [],
+              archives: []
+            }
+          end,
           name: __MODULE__
         )
 
     def mode(mode), do: Agent.update(__MODULE__, &Map.put(&1, :mode, mode))
+    def brief_mode(mode), do: Agent.update(__MODULE__, &Map.put(&1, :brief_mode, mode))
     def requests, do: Agent.get(__MODULE__, &Enum.reverse(&1.requests))
+    def brief_requests, do: Agent.get(__MODULE__, &Enum.reverse(&1.brief_requests))
     def archives, do: Agent.get(__MODULE__, & &1.archives)
 
     def record(fact),
@@ -31,6 +43,49 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     # as an encoded provider request, whenever it gets to run. Only Comma's own
     # model calls (message lists) are recorded, so `requests/0` does not depend
     # on whether that turn ran before the test reads it.
+    def complete_stream(
+          messages,
+          tools,
+          _delta,
+          %{"entrypoint" => "comma_recommendation_briefs"} = opts
+        ) do
+      state =
+        Agent.get_and_update(__MODULE__, fn state ->
+          {state, %{state | brief_requests: [{messages, tools, opts} | state.brief_requests]}}
+        end)
+
+      case state.brief_mode do
+        :failed ->
+          {:error, %{"category" => "transport"}}
+
+        brief_mode ->
+          input = Jason.decode!(List.last(messages).content)
+          items = input["items"] || []
+
+          briefs =
+            Enum.map(items, fn item ->
+              if brief_mode == :suppress_fyi and String.contains?(item["title"] || "", "FYI") do
+                %{"id" => item["id"], "decisionNeeded" => false, "options" => []}
+              else
+                %{
+                  "id" => item["id"],
+                  "decisionNeeded" => true,
+                  "understanding" => "Decide on " <> (item["title"] || item["id"]),
+                  "options" => [
+                    %{
+                      "label" => "Reply now",
+                      "effect" => "reply",
+                      "draft" => "Sounds good on " <> (item["title"] || item["id"])
+                    }
+                  ]
+                }
+              end
+            end)
+
+          {:final, Jason.encode!(%{"briefs" => briefs})}
+      end
+    end
+
     def complete_stream(messages, tools, _delta, opts) do
       state =
         Agent.get_and_update(__MODULE__, fn state ->
@@ -1939,11 +1994,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       session_id: agent["router_session_id"],
       tenant_id: f.workspace["salix_tenant_id"],
       group_id: f.workspace["default_group_id"],
-      trusted_origin: %{
-        "provider" => "internal",
-        "participant_id" => f.user["id"],
-        "source_actor_type" => "user"
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "participant_id" => f.user["id"],
+           "source_actor_type" => "user"
+         }, nil}
     }
 
     assert {:ok, %{"sources" => sources}} = CommaWeb.Proactive.state(%{}, ctx)
@@ -2887,11 +2944,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       session_id: nil,
       tenant_id: workspace["salix_tenant_id"],
       group_id: group,
-      trusted_origin: %{
-        "provider" => "internal",
-        "participant_id" => user["id"],
-        "source_actor_type" => "user"
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "participant_id" => user["id"],
+           "source_actor_type" => "user"
+         }, nil}
     }
 
     assert {:ok,
@@ -3240,11 +3299,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       session_id: nil,
       tenant_id: f.workspace["salix_tenant_id"],
       group_id: group,
-      trusted_origin: %{
-        "provider" => "internal",
-        "participant_id" => f.user["id"],
-        "source_actor_type" => "user"
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "participant_id" => f.user["id"],
+           "source_actor_type" => "user"
+         }, nil}
     }
 
     assert {:ok, _} =
@@ -3316,11 +3377,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       session_id: nil,
       tenant_id: f.workspace["salix_tenant_id"],
       group_id: group,
-      trusted_origin: %{
-        "provider" => "internal",
-        "participant_id" => owner,
-        "source_actor_type" => "user"
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "participant_id" => owner,
+           "source_actor_type" => "user"
+         }, nil}
     }
 
     # As on the owner's staging days: twenty automatic handoffs that the
@@ -3439,7 +3502,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert {:error, :proactive_handoff_not_delegation} =
              CommaWeb.Proactive.act(
                %{"action" => "draft", "key" => key, "request_id" => "draft-urgent"},
-               %{router_ctx | trusted_origin: origin}
+               %{router_ctx | acting: {:person, origin, nil}}
              )
 
     assert {:ok, %{"decision" => %{"decision" => "notify"}}} =
@@ -3578,11 +3641,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       session_id: nil,
       tenant_id: f.workspace["salix_tenant_id"],
       group_id: group,
-      trusted_origin: %{
-        "provider" => "internal",
-        "participant_id" => owner,
-        "source_actor_type" => "user"
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "participant_id" => owner,
+           "source_actor_type" => "user"
+         }, nil}
     }
 
     # Ordinary matters spend the ordinary handoff and notification pools.
@@ -3797,10 +3862,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       }
     end
 
-    # Nine requests without a deadline, the first a second older: the
-    # screening reads the links of the newest eight, and the check hands over
+    # Seventeen requests without a deadline, the first a second older: the
+    # screening reads the links of the newest sixteen, and the check hands over
     # the oldest three first.
-    requests = for n <- 901..909, do: direct.("#{n}", "can you review the notes #{n}?")
+    requests = for n <- 901..917, do: direct.("#{n}", "can you review the notes #{n}?")
     f.collect.(Enum.take(requests, 1))
     SystemsClock.advance(1_000)
     f.collect.(requests)
@@ -3957,11 +4022,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       session_id: nil,
       tenant_id: f.workspace["salix_tenant_id"],
       group_id: f.workspace["default_group_id"],
-      trusted_origin: %{
-        "provider" => "internal",
-        "participant_id" => f.user["id"],
-        "source_actor_type" => "user"
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "participant_id" => f.user["id"],
+           "source_actor_type" => "user"
+         }, nil}
     }
 
     direct = fn ts, text ->
@@ -4678,9 +4745,21 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
         message.(direct, "Morning!", "U777", "https://team.slack.com/archives/D1/p290"),
         message.(
           %{"id" => "G1", "is_mpim" => true},
-          "Lunch?",
+          "Can you check #3914?",
           "U555",
           "https://team.slack.com/archives/G1/p280"
+        ),
+        message.(
+          %{"id" => "G2", "is_mpim" => true},
+          "On it now.",
+          "UCOMMALOCAL",
+          "https://team.slack.com/archives/G2/p285"
+        ),
+        message.(
+          %{"id" => "G2", "is_mpim" => true},
+          "Who can take this?",
+          "U555",
+          "https://team.slack.com/archives/G2/p275"
         )
       ],
       threads: [
@@ -4713,12 +4792,16 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                member_user_id: user["id"]
              )
 
-    # The latest direct message per conversation, and only threads where
-    # someone else spoke last. Group conversations need a mention.
-    assert Enum.map(fact["data"]["messages"]["matches"], &{&1["text"], &1["memberRelation"]}) == [
-             {"https://example.com/plan\n<@UCOMMALOCAL> review the plan", "mentioned_you"},
-             {"Can you send the launch checklist today?", "direct_message_to_you"},
-             {"Does Friday still work for the rollout?", "replied_in_your_thread"}
+    # Latest 1:1 DM and group DM (where someone else spoke last) per conversation,
+    # plus threads where someone else spoke last.
+    assert Enum.map(
+             fact["data"]["messages"]["matches"],
+             &{&1["text"], &1["memberRelation"], &1["groupDm"]}
+           ) == [
+             {"https://example.com/plan\n<@UCOMMALOCAL> review the plan", "mentioned_you", nil},
+             {"Can you send the launch checklist today?", "direct_message_to_you", nil},
+             {"Does Friday still work for the rollout?", "replied_in_your_thread", nil},
+             {"Can you check #3914?", "direct_message_to_you", true}
            ]
 
     # An unreadable relationship leaves the others readable and is reported.
@@ -6006,6 +6089,336 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
           do: cand["title"]
 
     assert screen_titles == ["Direct mention"]
+  end
+
+  test "ProactiveCheck.enqueue/1 cools down for 2 hours after a billing-denied cancel and resumes once the cooldown passes" do
+    profile_id = SystemsRuntime.Proc.uuid()
+    other_profile_id = SystemsRuntime.Proc.uuid()
+    now = SystemsClock.utc_now()
+
+    assert {:ok, %Oban.Job{}} = CommaWeb.ProactiveCheck.enqueue(profile_id)
+    refute CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id, now)
+
+    # Record a recent cancelled ProactiveCheck job for `profile_id` (e.g. :insufficient_credits).
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => profile_id},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -30 * 60, :second)
+    }
+    |> Comma.Repo.insert!()
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id, now)
+    assert {:ok, :billing_cooldown} = CommaWeb.ProactiveCheck.enqueue(profile_id)
+
+    # Other profiles remain unaffected, and cooldown lifts after 2 hours.
+    refute CommaWeb.ProactiveCheck.billing_cooldown_active?(other_profile_id, now)
+
+    refute CommaWeb.ProactiveCheck.billing_cooldown_active?(
+             profile_id,
+             DateTime.add(now, 2 * 60 * 60, :second)
+           )
+  end
+
+  test "zero-source MemberSourceIngest skips notebook/open_threads/check churn and empty MemberPortrait skips LLM" do
+    {user, workspace, profile, _token} = generation_fixture!()
+
+    {:ok, profile} =
+      profile
+      |> Ecto.Changeset.change(sources: [], relevance_mode: "member")
+      |> Comma.Repo.update()
+
+    refute Comma.MemberSourceItems.has_pooled_data?(profile.id)
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             CommaWeb.MemberSourceIngest.ingest(workspace, user["id"], proactive: true)
+
+    assert_enqueued(worker: CommaWeb.MemberPortrait, args: %{"profile_id" => profile.id})
+    refute_enqueued(worker: CommaWeb.ProactiveNotebook)
+    refute_enqueued(worker: CommaWeb.OpenThreads)
+    refute_enqueued(worker: CommaWeb.ProactiveCheck)
+
+    asked_before = length(DraftLLM.requests())
+    assert :ok = perform_job(CommaWeb.MemberPortrait, %{"profile_id" => profile.id})
+    assert length(DraftLLM.requests()) == asked_before
+  end
+
+  test "ProactiveWebRadar skips enqueue and Exa sweep during billing cooldown or closed signal budget" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    prev_wr_enabled = SystemsRuntime.get_env(:comma_web, :proactive_web_radar_enabled)
+    prev_exa_key = SystemsRuntime.get_env(:salix_agent, :exa_api_key)
+
+    on_exit(fn ->
+      restore_env(:comma_web, :proactive_web_radar_enabled, prev_wr_enabled)
+      restore_env(:salix_agent, :exa_api_key, prev_exa_key)
+    end)
+
+    SystemsRuntime.put_env(:comma_web, :proactive_web_radar_enabled, true)
+    SystemsRuntime.put_env(:salix_agent, :exa_api_key, "test-exa-key")
+
+    {:ok, _workspace, ctx, home} =
+      CommaWeb.HomeMail.context(user, %{}, workspace["default_group_id"])
+
+    {:ok, conversation} =
+      SalixIM.Conversations.get_group_conversation_record(ctx.group_id, home)
+
+    now = SystemsClock.utc_now()
+    assert CommaWeb.ProactiveWebRadar.ready_to_sweep?(conversation, profile, now)
+
+    # 1. Closed signal notification budget (recent signal notify within 2h spacing) blocks sweep.
+    signal_key = SalixIM.MailInteraction.key("web_radar", "recent-signal-1")
+
+    {:ok, presented} =
+      SalixIM.ConversationServer.mail_interaction(
+        ctx.group_id,
+        home,
+        user["id"],
+        workspace["router_agent_id"],
+        %{
+          "action" => "present",
+          "automatic" => true,
+          "pool" => "signal",
+          "assessment" => %{"role" => "reference", "cost" => "", "signal" => true},
+          "key" => signal_key,
+          "request_id" => "present-recent-signal-1",
+          "text" => "Recent signal handoff",
+          "subject" => "Recent signal",
+          "account_id" => "web_radar",
+          "thread_id" => "recent-signal-1",
+          "message_id" => "v1",
+          "source_url" => "https://example.com/recent-signal"
+        }
+      )
+
+    {:ok, _} =
+      CommaWeb.HomeMail.action(user, %{}, workspace["default_group_id"], %{
+        "action" => "notify",
+        "key" => signal_key,
+        "generation" => presented["generation"],
+        "request_id" => "notify-recent-signal-1",
+        "reason" => "Interesting mention"
+      })
+
+    {:ok, updated_conv} =
+      SalixIM.Conversations.get_group_conversation_record(ctx.group_id, home)
+
+    refute CommaWeb.ProactiveWebRadar.ready_to_sweep?(
+             updated_conv,
+             profile,
+             SystemsClock.utc_now()
+           )
+
+    # 2. Recent ProactiveCheck billing-denied cancel blocks both enqueue/1 and ready_to_sweep?/3.
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => profile.id},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -20 * 60, :second)
+    }
+    |> Comma.Repo.insert!()
+
+    assert {:ok, :skipped} = CommaWeb.ProactiveWebRadar.enqueue(profile)
+    refute CommaWeb.ProactiveWebRadar.ready_to_sweep?(conversation, profile, now)
+  end
+
+  defmodule ExpiredComposioStub do
+    def get(_tenant), do: {:ok, %{}}
+
+    def get_connected_account(_settings, id) do
+      fixture = SystemsRuntime.fetch_env!(:comma_web, :expired_composio_fixture)
+
+      {:ok,
+       %{
+         "id" => id,
+         "user_id" => fixture.user_id,
+         "toolkit" => %{"slug" => fixture.toolkit},
+         "status" => fixture.status
+       }}
+    end
+
+    def create_proxy_session(_settings, _group, _id, _toolkit, _opts),
+      do: {:error, :composio_proxy_session_rejected}
+
+    def delete_proxy_session(_settings, _session), do: :ok
+  end
+
+  test "expired owned Composio account classifies as reconnect while scheduled Routine respects billing cooldown" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    gmail_source = Enum.find(profile.sources, &(&1["toolkit"] == "gmail"))
+    assert is_map(gmail_source)
+
+    {:ok, :ok} =
+      Comma.MemberSourceConsents.record(
+        user,
+        %{},
+        workspace["id"],
+        "gmail",
+        gmail_source["connectionId"]
+      )
+
+    prev_client = SystemsRuntime.get_env(:salix_web, :composio_client_mod)
+    prev_settings = SystemsRuntime.get_env(:salix_web, :composio_settings_mod)
+    prev_fixture = SystemsRuntime.get_env(:comma_web, :expired_composio_fixture)
+
+    on_exit(fn ->
+      restore_env(:salix_web, :composio_client_mod, prev_client)
+      restore_env(:salix_web, :composio_settings_mod, prev_settings)
+      restore_env(:comma_web, :expired_composio_fixture, prev_fixture)
+    end)
+
+    SystemsRuntime.put_env(:salix_web, :composio_client_mod, ExpiredComposioStub)
+    SystemsRuntime.put_env(:salix_web, :composio_settings_mod, ExpiredComposioStub)
+
+    # 1. Owned EXPIRED Composio account surfaces :reauthorization_required -> class="reconnect"
+    # even when Composio rejects proxy session creation.
+    SystemsRuntime.put_env(:comma_web, :expired_composio_fixture, %{
+      user_id: workspace["default_group_id"],
+      toolkit: "gmail",
+      status: "EXPIRED"
+    })
+
+    assert {:error, :reauthorization_required} =
+             CommaWeb.RecommendationComposioMemberSource.read(
+               workspace,
+               user["id"],
+               gmail_source,
+               SystemsClock.utc_now()
+             )
+
+    assert {:ok, %{failures: [%{"class" => "reconnect", "appId" => "gmail"}]}} =
+             CommaWeb.RecommendationSourceCollector.collect(
+               workspace,
+               [gmail_source],
+               member_user_id: user["id"]
+             )
+
+    # 2. Cross-group EXPIRED account still fails closed as identity, never leaking status.
+    SystemsRuntime.put_env(:comma_web, :expired_composio_fixture, %{
+      user_id: "grp_other_tenant",
+      toolkit: "gmail",
+      status: "EXPIRED"
+    })
+
+    assert {:error, :member_identity_or_source_unavailable} =
+             CommaWeb.RecommendationComposioMemberSource.read(
+               workspace,
+               user["id"],
+               gmail_source,
+               SystemsClock.utc_now()
+             )
+
+    # 3. Scheduled Routine short-circuits with :insufficient_credits during ProactiveCheck
+    # billing cooldown before collecting external sources.
+    now = SystemsClock.utc_now()
+
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => profile.id},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -15 * 60, :second)
+    }
+    |> Comma.Repo.insert!()
+
+    {:ok, sched_run} =
+      %Comma.Data.RecommendationRun{}
+      |> Comma.Data.RecommendationRun.changeset(%{
+        profile_id: profile.id,
+        workspace_id: workspace["id"],
+        user_id: user["id"],
+        generation: 99,
+        trigger: "schedule",
+        status: "pending",
+        relevance_mode: "member",
+        source_revision: profile.source_revision
+      })
+      |> Comma.Repo.insert()
+
+    assert {:error, :insufficient_credits} =
+             CommaWeb.RecommendationRuntime.generate(sched_run.id)
+  end
+
+  test "second-stage card authoring populates briefs, suppresses non-decision items, and degrades cleanly on failure" do
+    archive = SystemsRuntime.get_env(:salix_agent, :event_archive_mod)
+    SystemsRuntime.put_env(:salix_agent, :event_archive_mod, DraftLLM)
+    on_exit(fn -> restore_env(:salix_agent, :event_archive_mod, archive) end)
+
+    {user, workspace, profile, token, _connection} = member_fixture!()
+
+    saved =
+      request(:patch, workspace, token, "/settings", %{
+        "autoEnableNewSources" => profile.auto_enable_new_sources,
+        "schedule" => %{
+          "enabled" => profile.schedule_enabled,
+          "hour" => profile.schedule_hour,
+          "minute" => profile.schedule_minute,
+          "timezone" => profile.timezone
+        },
+        "relevanceMode" => "member"
+      })
+
+    assert saved.status == 200
+
+    member_response([
+      %{
+        "id" => "decide-1",
+        "title" => "Ship v0.4 today or wait",
+        "url" => "https://linear.app/team/issue/decide-1",
+        "assignee" => %{"id" => "viewer"},
+        "state" => %{"type" => "started"},
+        "description" => "Decide whether to ship v0.4 today or wait for the fix."
+      },
+      %{
+        "id" => "fyi-1",
+        "title" => "FYI release notes posted",
+        "url" => "https://linear.app/team/issue/fyi-1",
+        "assignee" => %{"id" => "viewer"},
+        "state" => %{"type" => "started"},
+        "description" => "For your information only."
+      }
+    ])
+
+    # 1. Suppress FYI item while keeping actionable decision item with server-stamped brief.
+    DraftLLM.brief_mode(:suppress_fyi)
+    first = request(:post, workspace, token, "/refresh")
+    assert first.status == 202
+    first_run_id = Jason.decode!(first.resp_body)["run"]["id"]
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => first_run_id}})
+
+    assert {:ok, %{"state" => "fresh", "snapshot" => snapshot}} =
+             Recommendations.get(user, %{}, workspace["id"])
+
+    assert length(DraftLLM.brief_requests()) == 1
+    assert [card] = snapshot["cards"]
+    assert [only_row] = card["items"]
+    prompt_id = only_row["action"]["promptId"]
+    assert snapshot["prompts"][prompt_id]["sourceUrl"] == "https://linear.app/team/issue/decide-1"
+    assert is_map(snapshot["briefs"][prompt_id])
+    assert snapshot["briefs"][prompt_id]["understanding"] =~ "Ship v0.4"
+    assert snapshot["briefs"][prompt_id]["deliveryMode"] == "prepare"
+
+    # Archive check: card-authoring call carries explicit agent_id, round_id, and tenant_id.
+    assert Enum.any?(DraftLLM.archives(), fn fact ->
+             fact.boundary == :llm_request and fact.round_id == first_run_id <> ":briefs" and
+               fact.agent_id == workspace["router_agent_id"] and
+               fact.tenant_id == workspace["salix_tenant_id"]
+           end)
+
+    # 2. Failure in card authoring falls back to PR1 cards without suppressing items.
+    DraftLLM.brief_mode(:failed)
+    second = request(:post, workspace, token, "/refresh")
+    assert second.status == 202
+    second_run_id = Jason.decode!(second.resp_body)["run"]["id"]
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => second_run_id}})
+
+    assert {:ok, %{"state" => "fresh", "snapshot" => fallback_snapshot}} =
+             Recommendations.get(user, %{}, workspace["id"])
+
+    assert [fallback_card] = fallback_snapshot["cards"]
+    assert length(fallback_card["items"]) == 2
+    refute Map.has_key?(fallback_snapshot, "briefs")
   end
 
   defp authorized_preview(workspace, sources, href, source_id) do

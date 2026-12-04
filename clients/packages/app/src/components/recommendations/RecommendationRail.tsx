@@ -15,6 +15,7 @@ import type {
   RecommendationAction,
   RecommendationCard,
   RecommendationDocumentPart,
+  RecommendationEnvelope,
   RecommendationGeneratedCard,
   RecommendationQuoteLine,
   RecommendationSource,
@@ -24,6 +25,7 @@ import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import {
   CircleMinusOutlineIcon,
+  ClockIcon,
   LoadingCircleIcon,
   PinIcon,
   ReloadIcon,
@@ -44,9 +46,20 @@ import {
 } from "@comma/ui/tokens";
 import {
   LinkContextMenu,
+  Menu,
+  MenuItem,
+  MenuPopover,
+  MenuTrigger,
   type LinkContextMenuAction,
   useTextEditContextMenuState,
 } from "@comma/ui/components/menu";
+import {
+  getSnoozePresets,
+  snoozeReviewItem,
+  unsnoozeReviewItem,
+  useSnoozedReviewItems,
+  type ReviewSnoozePreset,
+} from "../home/reviewSnooze";
 import { MarkdownStream } from "@comma/ui/components/markdown-stream";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { copyWithFeedback, toast } from "@comma/ui/components/toast";
@@ -82,6 +95,7 @@ import {
   LinkPreviewCard,
   LinkPreviewSkeleton,
   LinkProviderIcon,
+  normalizeLinkDestination,
   useLinkPreviewMediaUrl,
 } from "../links/linkPreviewCards";
 import { useLinkPreview } from "../links/useLinkPreview";
@@ -133,6 +147,8 @@ type RecommendationRailProps = {
   active?: boolean;
   /** Opens the Plugins route so the user can connect a first app. */
   onConnectApps?: (() => void) | undefined;
+  /** Opens Home's synchronized Review Queue for pending briefing & task items. */
+  onOpenReviewQueue?: (() => void) | undefined;
   onOpenTask: (conversationId: string) => void;
   onOpenUrl: (url: string) => void;
   onUsePrompt: (prompt: RecommendationComposerPrompt) => void;
@@ -154,6 +170,7 @@ export const RecommendationRail = memo(function RecommendationRail({
   active = true,
   greetingName,
   onConnectApps,
+  onOpenReviewQueue,
   onOpenTask,
   onOpenUrl,
   onUsePrompt,
@@ -271,9 +288,36 @@ export const RecommendationRail = memo(function RecommendationRail({
     taskGroup,
     linkedTaskIds
   );
+  const snoozedAll = useSnoozedReviewItems(workspaceId);
+  const snoozedRoutines = useMemo(
+    () => snoozedAll.filter((entry) => entry.kind === "routine"),
+    [snoozedAll]
+  );
+  const snoozedRoutineKeys = useMemo(
+    () => new Set(snoozedRoutines.map((entry) => entry.key)),
+    [snoozedRoutines]
+  );
+  const [snoozedOpen, setSnoozedOpen] = useState(false);
+
+  const visibleCards = useMemo<RecommendationGeneratedCard[]>(() => {
+    if (snoozedRoutineKeys.size === 0) return renderableCards;
+    const next: RecommendationGeneratedCard[] = [];
+    for (const card of renderableCards) {
+      if (card.template !== "text-list@1") {
+        next.push(card);
+        continue;
+      }
+      const remaining = card.items.filter(
+        (item) => !snoozedRoutineKeys.has(routineSnoozeKey(card.id, item))
+      );
+      if (remaining.length > 0) next.push({ ...card, items: remaining });
+    }
+    return next;
+  }, [renderableCards, snoozedRoutineKeys]);
+
   const rowCount = useMemo(
     () =>
-      renderableCards.reduce(
+      visibleCards.reduce(
         (count, card) =>
           count +
           (card.template === "text-list@1"
@@ -284,7 +328,7 @@ export const RecommendationRail = memo(function RecommendationRail({
             : card.items.length),
         0
       ),
-    [renderableCards, taskSummaries]
+    [visibleCards, taskSummaries]
   );
 
   // A briefing with no row left to show is cleared. The member who clears the
@@ -474,6 +518,26 @@ export const RecommendationRail = memo(function RecommendationRail({
         }).format(generatedAt)
       : undefined;
 
+  const snoozeRoutine = useCallback(
+    (itemKey: string, title: string, preset: ReviewSnoozePreset) => {
+      snoozeReviewItem({
+        key: itemKey,
+        kind: "routine",
+        label: `${preset.label} ${preset.timeText}`,
+        title,
+        until: preset.until,
+        workspaceId,
+      });
+      toast.info(
+        messages.home_review_snoozed_toast({
+          time: `${preset.label} ${preset.timeText}`,
+        }),
+        { testId: "routine-snooze-toast" }
+      );
+    },
+    [messages, workspaceId]
+  );
+
   // Over a briefing the heading says what is left to do; with none to show
   // it names the rail.
   const routinesToolbar = (
@@ -529,11 +593,23 @@ export const RecommendationRail = memo(function RecommendationRail({
             <div className="comma-recommendations-header">
               {/* The greeting is the client's, not the briefing's: it is there
                   before the first read answers. */}
-              <h1 className="comma-recommendations-greeting">
-                {greetingName
-                  ? briefingGreeting(messages, greetingName)
-                  : messages.recommendations_fallback_title()}
-              </h1>
+              <div className="comma-recommendations-greeting-row">
+                <h1 className="comma-recommendations-greeting">
+                  {greetingName
+                    ? briefingGreeting(messages, greetingName)
+                    : messages.recommendations_fallback_title()}
+                </h1>
+                {onOpenReviewQueue && shownRows !== undefined && shownRows > 0 ? (
+                  <button
+                    className="comma-recommendations-review-btn"
+                    data-testid="routine-open-review-queue"
+                    onClick={onOpenReviewQueue}
+                    type="button"
+                  >
+                    {messages.home_review_queue_open()}
+                  </button>
+                ) : null}
+              </div>
               {routinesToolbar}
             </div>
             {staleSince ? (
@@ -551,20 +627,68 @@ export const RecommendationRail = memo(function RecommendationRail({
                 groups={cardSkeletonLines}
                 testId="recommendations-loading"
               />
-            ) : cleared ? (
+            ) : cleared && snoozedRoutines.length === 0 ? (
               <RoutinesCleared celebrate={celebratedKey === snapshotKey} />
             ) : (
-              renderableCards.map((card) => (
-                <RecommendationGeneratedCardView
-                  card={card}
-                  key={card.id}
-                  onAction={(action) => performAction(action, card)}
-                  onDismiss={dismiss}
-                  onOpenTask={onOpenTask}
-                  onOpenUrl={onOpenUrl}
-                  sources={envelope?.settings.sources ?? []}
-                />
-              ))
+              <>
+                {visibleCards.map((card) => (
+                  <RecommendationGeneratedCardView
+                    card={card}
+                    key={card.id}
+                    onAction={(action) => performAction(action, card)}
+                    onDismiss={dismiss}
+                    onOpenTask={onOpenTask}
+                    onOpenUrl={onOpenUrl}
+                    onSnooze={snoozeRoutine}
+                    sources={envelope?.settings.sources ?? []}
+                  />
+                ))}
+                {snoozedRoutines.length > 0 ? (
+                  <div
+                    className="comma-recommendations-later"
+                    data-testid="routine-snoozed-footer"
+                  >
+                    <button
+                      aria-expanded={snoozedOpen}
+                      className="comma-recommendations-later-toggle"
+                      onClick={() => setSnoozedOpen((value) => !value)}
+                      type="button"
+                    >
+                      <ClockIcon aria-hidden className="size-3.5" />
+                      <span>
+                        {messages.home_review_snoozed_count({
+                          count: snoozedRoutines.length,
+                        })}
+                      </span>
+                    </button>
+                    {snoozedOpen ? (
+                      <ul className="comma-review-snoozed-list">
+                        {snoozedRoutines.map((entry) => (
+                          <li className="comma-review-snoozed-row" key={entry.key}>
+                            <div className="comma-review-snoozed-copy">
+                              <span className="comma-review-snoozed-title">
+                                {entry.title}
+                              </span>
+                              <span className="comma-review-snoozed-time">
+                                {entry.label}
+                              </span>
+                            </div>
+                            <button
+                              className="comma-review-restore-button"
+                              onClick={() =>
+                                unsnoozeReviewItem(workspaceId, "routine", entry.key)
+                              }
+                              type="button"
+                            >
+                              {messages.home_review_restore()}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
             )}
           </ScrollArea>
         ) : (
@@ -573,59 +697,12 @@ export const RecommendationRail = memo(function RecommendationRail({
           <>
             {reconnectNotice}
             {routinesToolbar}
-            {isRefreshing ? (
-              // A refresh is generating from the moment the member asks for
-              // it: the request itself collects the sources before the server
-              // reports the run, and the rail must not keep the failure copy
-              // on screen through that.
-              <RecommendationsEmptyState
-                sources={envelope?.settings.sources}
-                testId="recommendations-generating"
-              >
-                <p className="comma-recommendations-empty-copy comma-recommendations-generating comma-shiny-text">
-                  {messages.recommendations_generating()}
-                </p>
-              </RecommendationsEmptyState>
-            ) : !envelope ? null : discoveringSources ? (
-              <RecommendationsEmptyState
-                sources={envelope.settings.sources}
-                testId="recommendations-discovering"
-              >
-                <p className="comma-recommendations-empty-copy">
-                  {messages.recommendations_discovering_sources()}
-                </p>
-              </RecommendationsEmptyState>
-            ) : canRefresh ? (
-              <RecommendationsEmptyState
-                sources={envelope?.settings.sources}
-                testId="recommendations-ready"
-              >
-                <p className="comma-recommendations-empty-copy">
-                  {envelope.lastError === "renderer_declined"
-                    ? messages.recommendations_nothing_new()
-                    : messages.recommendations_ready()}
-                </p>
-              </RecommendationsEmptyState>
-            ) : (
-              <RecommendationsEmptyState
-                sources={envelope?.settings.sources}
-                testId="recommendations-empty"
-              >
-                <p className="comma-recommendations-empty-copy">
-                  {messages.recommendations_empty()}
-                </p>
-                {onConnectApps ? (
-                  <Button
-                    className="comma-recommendations-empty-action h-7 px-lg"
-                    hierarchy="secondary-gray"
-                    onPress={onConnectApps}
-                    size="sm"
-                  >
-                    {messages.recommendations_connect_apps()}
-                  </Button>
-                ) : null}
-              </RecommendationsEmptyState>
-            )}
+            <RecommendationsNoBriefing
+              discovering={discoveringSources}
+              envelope={envelope}
+              isRefreshing={isRefreshing}
+              onConnectApps={onConnectApps}
+            />
           </>
         )}
         <LinkContextMenu
@@ -645,6 +722,84 @@ export const RecommendationRail = memo(function RecommendationRail({
     </RecommendationLinkPreviewProvider>
   );
 });
+
+/**
+ * What a member's briefing says while it has no snapshot, here and on the Home
+ * desk's deck: being generated, finding the member's sources, ready to be
+ * made, or waiting for an app to read. Nothing while no envelope was read.
+ */
+export function RecommendationsNoBriefing({
+  discovering,
+  envelope,
+  isRefreshing,
+  onConnectApps,
+}: {
+  discovering: boolean;
+  envelope: RecommendationEnvelope | undefined;
+  isRefreshing: boolean;
+  onConnectApps?: (() => void) | undefined;
+}) {
+  const messages = useCommaMessages();
+  // A refresh is generating from the moment the member asks for it: the
+  // request itself collects the sources before the server reports the run,
+  // and the failure copy must not stay on screen through that.
+  if (isRefreshing)
+    return (
+      <RecommendationsEmptyState
+        sources={envelope?.settings.sources}
+        testId="recommendations-generating"
+      >
+        <p className="comma-recommendations-empty-copy comma-recommendations-generating comma-shiny-text">
+          {messages.recommendations_generating()}
+        </p>
+      </RecommendationsEmptyState>
+    );
+  if (!envelope) return null;
+  if (discovering)
+    return (
+      <RecommendationsEmptyState
+        sources={envelope.settings.sources}
+        testId="recommendations-discovering"
+      >
+        <p className="comma-recommendations-empty-copy">
+          {messages.recommendations_discovering_sources()}
+        </p>
+      </RecommendationsEmptyState>
+    );
+  if (envelope.settings.sources.some((source) => source.enabled))
+    return (
+      <RecommendationsEmptyState
+        sources={envelope.settings.sources}
+        testId="recommendations-ready"
+      >
+        <p className="comma-recommendations-empty-copy">
+          {envelope.lastError === "renderer_declined"
+            ? messages.recommendations_nothing_new()
+            : messages.recommendations_ready()}
+        </p>
+      </RecommendationsEmptyState>
+    );
+  return (
+    <RecommendationsEmptyState
+      sources={envelope.settings.sources}
+      testId="recommendations-empty"
+    >
+      <p className="comma-recommendations-empty-copy">
+        {messages.recommendations_empty()}
+      </p>
+      {onConnectApps ? (
+        <Button
+          className="comma-recommendations-empty-action h-7 px-lg"
+          hierarchy="secondary-gray"
+          onPress={onConnectApps}
+          size="sm"
+        >
+          {messages.recommendations_connect_apps()}
+        </Button>
+      ) : null}
+    </RecommendationsEmptyState>
+  );
+}
 
 // Decorative sample of the apps Comma briefs from, shown before any source is
 // connected; once sources exist their own marks are shown instead.
@@ -820,6 +975,7 @@ function RecommendationGeneratedCardView({
   onDismiss,
   onOpenTask,
   onOpenUrl,
+  onSnooze,
   sources,
 }: {
   card: RecommendationGeneratedCard;
@@ -827,6 +983,7 @@ function RecommendationGeneratedCardView({
   onDismiss?: RecommendationDismiss | undefined;
   onOpenTask: (conversationId: string) => void;
   onOpenUrl: (url: string) => void;
+  onSnooze?: RecommendationSnooze | undefined;
   sources: readonly RecommendationSource[];
 }) {
   return card.template === "media-list@1" ? (
@@ -838,6 +995,7 @@ function RecommendationGeneratedCardView({
       onDismiss={onDismiss}
       onOpenTask={onOpenTask}
       onOpenUrl={onOpenUrl}
+      onSnooze={onSnooze}
       sources={sources}
     />
   );
@@ -849,6 +1007,7 @@ export function RecommendationTextListCard({
   onDismiss,
   onOpenTask,
   onOpenUrl,
+  onSnooze,
   sources = [],
 }: {
   card: Extract<RecommendationGeneratedCard, { template: "text-list@1" }>;
@@ -856,6 +1015,7 @@ export function RecommendationTextListCard({
   onDismiss?: RecommendationDismiss | undefined;
   onOpenTask: (conversationId: string) => void;
   onOpenUrl: (url: string) => void;
+  onSnooze?: RecommendationSnooze | undefined;
   sources?: readonly RecommendationSource[];
 }) {
   const origin = recommendationCardOrigin(card, sources);
@@ -872,12 +1032,14 @@ export function RecommendationTextListCard({
         const task = linkedRowTask(item);
         const row = (
           <RecommendationTextItem
+            cardId={card.id}
             item={item}
             key={item.id}
             onAction={onAction}
             onDismiss={onDismiss}
             onOpenTask={onOpenTask}
             onOpenUrl={onOpenUrl}
+            onSnooze={onSnooze}
             origin={origin}
             sources={sources}
           />
@@ -917,6 +1079,18 @@ export type RecommendationSourceItem = { sourceId: string; sourceUrl: string };
 
 /** Dismisses a row's source item; resolves whether the server took it. */
 type RecommendationDismiss = (item: RecommendationSourceItem) => Promise<boolean>;
+
+/** Snoozes a row locally until the chosen reminder preset. */
+type RecommendationSnooze = (
+  itemKey: string,
+  title: string,
+  preset: ReviewSnoozePreset
+) => void;
+
+function routineSnoozeKey(cardId: string, item: RecommendationTextListItem): string {
+  const sourceItem = rowSourceItem(item);
+  return sourceItem?.sourceUrl ?? `${cardId}:${item.id}`;
+}
 
 // A dismissed row leaves before the briefing comes back without it: it fades
 // and shrinks where it sits, then gives up its place at once while everything
@@ -1040,26 +1214,42 @@ function linkedRowTask(item: RecommendationTextListItem) {
 // quote, inline chips and the dismiss control sit above it and take their own
 // pointer events back.
 function RecommendationTextItem({
+  cardId,
   item,
   onAction,
   onDismiss,
   onOpenTask,
   onOpenUrl,
+  onSnooze,
   origin,
   sources,
 }: {
+  cardId: string;
   item: RecommendationTextListItem;
   onAction: (action: RecommendationAction) => void;
   onDismiss?: RecommendationDismiss | undefined;
   onOpenTask: (conversationId: string) => void;
   onOpenUrl: (url: string) => void;
+  onSnooze?: RecommendationSnooze | undefined;
   origin: RecommendationOrigin;
   sources: readonly RecommendationSource[];
 }) {
   const messages = useCommaMessages();
+  const locale = useCommaLocale();
   const sourceItem = onDismiss ? rowSourceItem(item) : undefined;
   const rowRef = useRef<HTMLDivElement>(null);
   const [leaving, setLeaving] = useState(false);
+  const snoozePresets = useMemo(
+    () =>
+      onSnooze
+        ? getSnoozePresets(uiClock.now(), locale, {
+            laterToday: messages.home_review_snooze_later_today(),
+            tomorrow: messages.home_review_snooze_tomorrow(),
+            nextWeek: messages.home_review_snooze_next_week(),
+          })
+        : [],
+    [locale, messages, onSnooze]
+  );
   // The row fades out first and is dismissed once it has given up its place;
   // a refusal brings it back.
   const leave = async () => {
@@ -1080,6 +1270,13 @@ function RecommendationTextItem({
       ? item.parts[0].link
       : undefined;
   const linkedTask = linkedRowTask(item);
+  const rowTitle = sourceLink?.objective ?? sourceLink?.label ?? item.action.label;
+  const snooze = async (preset: ReviewSnoozePreset) => {
+    if (!onSnooze || leaving) return;
+    setLeaving(true);
+    if (rowRef.current) await leaveRecommendationRow(rowRef.current);
+    onSnooze(routineSnoozeKey(cardId, item), rowTitle, preset);
+  };
 
   return (
     <div
@@ -1119,17 +1316,58 @@ function RecommendationTextItem({
         </blockquote>
       ) : null}
       <RecommendationSourceOrigin {...origin} />
-      {sourceItem && onDismiss ? (
-        <Tooltip content={messages.recommendations_dismiss()} placement="top">
-          <AriaButton
-            aria-label={messages.recommendations_dismiss()}
-            className="comma-recommendation-row-dismiss"
-            data-testid="routine-row-dismiss"
-            onPress={() => void leave()}
-          >
-            <CircleMinusOutlineIcon aria-hidden="true" />
-          </AriaButton>
-        </Tooltip>
+      {(onSnooze && !linkedTask) || (sourceItem && onDismiss) ? (
+        <div className="comma-recommendation-row-actions">
+          {onSnooze && !linkedTask ? (
+            <MenuTrigger>
+              <Tooltip content={messages.home_review_snooze()} placement="top">
+                <AriaButton
+                  aria-label={messages.home_review_snooze()}
+                  className="comma-recommendation-row-action-btn"
+                  data-testid="routine-row-snooze"
+                >
+                  <ClockIcon aria-hidden="true" />
+                </AriaButton>
+              </Tooltip>
+              <MenuPopover placement="bottom end">
+                <Menu
+                  aria-label={messages.home_review_snooze()}
+                  onAction={(key) => {
+                    const preset = snoozePresets.find((entry) => entry.id === key);
+                    if (preset) void snooze(preset);
+                  }}
+                >
+                  {snoozePresets.map((preset) => (
+                    <MenuItem
+                      id={preset.id}
+                      key={preset.id}
+                      shortcut={
+                        <span className="comma-review-snooze-preset-time">
+                          {preset.timeText}
+                        </span>
+                      }
+                      textValue={`${preset.label} ${preset.timeText}`}
+                    >
+                      {preset.label}
+                    </MenuItem>
+                  ))}
+                </Menu>
+              </MenuPopover>
+            </MenuTrigger>
+          ) : null}
+          {sourceItem && onDismiss ? (
+            <Tooltip content={messages.recommendations_dismiss()} placement="top">
+              <AriaButton
+                aria-label={messages.recommendations_dismiss()}
+                className="comma-recommendation-row-action-btn"
+                data-testid="routine-row-dismiss"
+                onPress={() => void leave()}
+              >
+                <CircleMinusOutlineIcon aria-hidden="true" />
+              </AriaButton>
+            </Tooltip>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );
@@ -1164,7 +1402,7 @@ export function RecommendationMediaListCard({
   );
 }
 
-function parseRenderableRecommendationCard(
+export function parseRenderableRecommendationCard(
   card: RecommendationCard
 ): RecommendationGeneratedCard | undefined {
   // Keep this check independent from the shared parser: Vite can retain an older
@@ -1323,6 +1561,9 @@ function RecommendationLinkHoverCard({
   if (isPrivateMailLink(link.href, source)) return children;
 
   const destination = describeLinkDestination(link.href);
+  const showDestination =
+    Boolean(source?.appName) ||
+    normalizeLinkDestination(link.label) !== normalizeLinkDestination(destination);
   return (
     <HoverCard
       className={
@@ -1345,9 +1586,14 @@ function RecommendationLinkHoverCard({
             </span>
             <div className="comma-recommendation-link-preview-body">
               <strong>{link.label}</strong>
-              <span className="comma-recommendation-link-preview-url" title={link.href}>
-                {source?.appName ? `${source.appName} · ${destination}` : destination}
-              </span>
+              {showDestination ? (
+                <span
+                  className="comma-recommendation-link-preview-url"
+                  title={link.href}
+                >
+                  {source?.appName ? `${source.appName} · ${destination}` : destination}
+                </span>
+              ) : null}
             </div>
           </div>
         )

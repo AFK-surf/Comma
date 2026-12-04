@@ -800,7 +800,7 @@ defmodule Salix.Bindings.AgentConversations do
   # A create made again under a reservation (`SalixIM.TaskPlacement`) does
   # not count the sandbox its own Task holds already.
   defp sandbox_room(scope, repo \\ nil) do
-    max = SalixWeb.L4ES.max_sandboxes(scope.tenant_id)
+    max = SalixWeb.L4ES.max_sandboxes(scope.tenant_id, scope.group_id)
     live = SalixStore.CodingSandboxes.live_count(scope.tenant_id, scope.group_id)
     own = if own_live_sandbox?(scope, repo), do: 1, else: 0
 

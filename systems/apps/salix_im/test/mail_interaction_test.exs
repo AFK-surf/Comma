@@ -1164,4 +1164,108 @@ defmodule SalixIM.MailInteractionTest do
     refute Map.has_key?(entry, "presented_seq")
     refute Map.has_key?(MailInteraction.public(entry), "display_names")
   end
+
+  test "Tier-3 evicts oldest unlinked automatic active reminders (>=3d) once Tier-1 and Tier-2 are exhausted, while preserving recent, manual, linked, and watched matters" do
+    day = 24 * 60 * @minute
+    now = 20 * day
+
+    make_entry = fn thread, changed_at, extra ->
+      Map.merge(
+        %{
+          "owner_id" => @owner,
+          "account_id" => "ext-slack",
+          "thread_id" => thread,
+          "state" => "active",
+          "automatic" => true,
+          "generation" => 1,
+          "changed_at" => changed_at,
+          "decision" => %{"decision" => "notify", "decided_at" => changed_at}
+        },
+        extra
+      )
+    end
+
+    oldest_auto_key = MailInteraction.key("ext-slack", "auto-5d")
+    newer_auto_key = MailInteraction.key("ext-slack", "auto-4d")
+    manual_6d_key = MailInteraction.key("ext-slack", "manual-6d")
+    linked_auto_key = MailInteraction.key("ext-slack", "auto-task-8d")
+    watched_auto_key = MailInteraction.key("ext-slack", "auto-watched-9d")
+
+    entries =
+      for i <- 1..123, into: %{} do
+        {MailInteraction.key("ext-slack", "recent-auto-#{i}"),
+         make_entry.("recent-auto-#{i}", now - 2 * day + i, %{})}
+      end
+      |> Map.put(oldest_auto_key, make_entry.("auto-5d", now - 5 * day, %{}))
+      |> Map.put(newer_auto_key, make_entry.("auto-4d", now - 4 * day, %{}))
+      |> Map.put(manual_6d_key, make_entry.("manual-6d", now - 6 * day, %{"automatic" => false}))
+      |> Map.put(
+        linked_auto_key,
+        make_entry.("auto-task-8d", now - 8 * day, %{"task_id" => "tsk_live"})
+      )
+      |> Map.put(watched_auto_key, make_entry.("auto-watched-9d", now - 9 * day, %{}))
+
+    cmd = fn id ->
+      %{
+        "action" => "present",
+        "automatic" => false,
+        "key" => MailInteraction.key("ext-slack", id),
+        "request_id" => "req-#{id}",
+        "account_id" => "ext-slack",
+        "thread_id" => id,
+        "message_id" => "m1",
+        "text" => "New matter #{id}"
+      }
+    end
+
+    protected = MapSet.new([watched_auto_key])
+
+    # Watch lookup failure fails closed for Tier-3 as well.
+    assert {:error, :mail_tracking_capacity} =
+             MailInteraction.reserve(
+               %{"metadata" => %{"mail_interactions" => entries}},
+               @owner,
+               cmd.("blocked"),
+               now,
+               "t0",
+               protected_keys: :unavailable
+             )
+
+    # First insert evicts the oldest unlinked >=3d automatic active entry (`auto-5d`),
+    # skipping manual-6d, auto-task-8d, and watched auto-watched-9d.
+    assert %{} =
+             conv1 =
+             MailInteraction.reserve(
+               %{"metadata" => %{"mail_interactions" => entries}},
+               @owner,
+               cmd.("new-1"),
+               now,
+               "t1",
+               protected_keys: protected
+             )
+
+    e1 = MailInteraction.entries(conv1)
+    assert map_size(e1) == 128
+    refute Map.has_key?(e1, oldest_auto_key)
+    assert Map.has_key?(e1, newer_auto_key)
+    assert Map.has_key?(e1, manual_6d_key)
+    assert Map.has_key?(e1, linked_auto_key)
+    assert Map.has_key?(e1, watched_auto_key)
+
+    # Second insert evicts `auto-4d`.
+    assert %{} =
+             conv2 =
+             MailInteraction.reserve(conv1, @owner, cmd.("new-2"), now + 1, "t2",
+               protected_keys: protected
+             )
+
+    e2 = MailInteraction.entries(conv2)
+    refute Map.has_key?(e2, newer_auto_key)
+
+    # Third insert fails: only <3d automatic, <14d manual, task-linked, and watched remain.
+    assert {:error, :mail_tracking_capacity} =
+             MailInteraction.reserve(conv2, @owner, cmd.("new-3"), now + 2, "t3",
+               protected_keys: protected
+             )
+  end
 end

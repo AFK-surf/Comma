@@ -130,6 +130,7 @@ extension CommaStore {
             followTaskOrder(value)
             onWorkspaceChanged?(value)
         }
+        publishShareSnapshot()
     }
 
     /// Opens the Router chat again when it was closed (a sign-in, a Workspace chosen).

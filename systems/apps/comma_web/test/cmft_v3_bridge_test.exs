@@ -2046,6 +2046,8 @@ defmodule CommaWeb.CmftV3BridgeTest do
         {:comma_station_channel_inbound, r, p, f} -> {r, p, f}
       end
 
+    mon = SystemsRuntime.Proc.monitor(pid)
+
     {:push, {:text, _}, sock_state} =
       StationSocket.handle_info({:comma_station_channel_inbound, ref, pid, frame}, sock_state)
 
@@ -2055,6 +2057,12 @@ defmodule CommaWeb.CmftV3BridgeTest do
          opcode: :text},
         sock_state
       )
+
+    # Wait for ChannelBridge's dispatch task to finish `record_target/3` after
+    # receiving our ack before the test sends `channel_outbound` on this thread.
+    SystemsRuntime.Proc.receive do
+      {:DOWN, ^mon, :process, ^pid, _reason} -> :ok
+    end
 
     {sock_state, frame}
   end

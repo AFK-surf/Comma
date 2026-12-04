@@ -60,6 +60,18 @@ public actor CommaClient {
         return stored.session
     }
 
+    /// Takes the stored session as this client's without asking the server, as an app extension that reads the app's
+    /// session does: nil when there is none or it expired. A 401 later still ends it here (`validateHTTP`); the store
+    /// decides whether that changes what it keeps.
+    @discardableResult
+    public func adoptStoredSession() throws -> CommaSession? {
+        advanceGeneration()
+        guard let stored = try credentials.load(origin: origin), stored.origin == origin,
+              stored.session.expiresAt > Date().timeIntervalSince1970 else { credential = nil; session = nil; return nil }
+        credential = stored; session = stored.session
+        return stored.session
+    }
+
     public func restoreSession() async throws -> CommaSession? {
         advanceGeneration()
         let expected = generation

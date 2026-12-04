@@ -18,6 +18,14 @@ defmodule CommaWeb.TeamWorkspaceAdminMemberEndpointsTest do
     def authorize_org_action(_principal, _ref, _cap, _opts), do: {:ok, %{}}
   end
 
+  defmodule AvatarStorage do
+    def start_put(_key, _content_type), do: {:error, :unused}
+    def finish_put(_url, _path, _content_type, _size), do: {:error, :unused}
+    def cancel_put(_url), do: :ok
+    def get(key), do: {:ok, "png:" <> key}
+    def delete(_key), do: :ok
+  end
+
   setup do
     comma_owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
     unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
@@ -231,5 +239,63 @@ defmodule CommaWeb.TeamWorkspaceAdminMemberEndpointsTest do
     SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, OlderBridge)
     conn = call!(:delete, members_path(owner, "/#{member.bft_user.id}"), owner.token)
     assert {conn.status, json(conn)["error"]} == {503, "bft_subsystem_unavailable"}
+  end
+
+  defp put_avatar!(%{user: user}, avatar_id) do
+    Repo.insert!(%Comma.Accounts.UserAvatar{
+      id: avatar_id,
+      user_id: user["id"],
+      object_key: "users/#{user["id"]}/#{avatar_id}.png",
+      content_type: "image/png",
+      byte_size: 10,
+      status: "active"
+    })
+
+    Repo.get!(Comma.Accounts.User, user["id"])
+    |> Ecto.Changeset.change(avatar_id: avatar_id)
+    |> Repo.update!()
+  end
+
+  test "each member row names the avatar of their active Team Workspace, and it reads", ctx do
+    %{owner: owner, admin: admin, member: member} = ctx
+    previous = SystemsRuntime.get_env(:comma_core, :profile_avatar)
+    SystemsRuntime.put_env(:comma_core, :profile_avatar, adapter: AvatarStorage, bucket: "test")
+    on_exit(fn -> SystemsRuntime.put_env(:comma_core, :profile_avatar, previous) end)
+
+    put_avatar!(owner, "avt_owner")
+    put_avatar!(member, "avt_member")
+    # Invited, not joined: no active Team Workspace, so no face.
+    conn = call!(:post, members_path(owner), owner.token, %{"email" => "new-#{uniq()}@acme.test"})
+    invited = json(conn)["member"]["bft_user_id"]
+
+    for viewer <- [owner, member] do
+      conn = call!(:get, members_path(viewer), viewer.token)
+      assert conn.status == 200
+      rows = Map.new(json(conn)["members"], &{&1["bft_user_id"], &1["avatar"]})
+
+      assert rows[owner.bft_user.id] == %{
+               "workspace_id" => owner.ws["id"],
+               "avatar_id" => "avt_owner"
+             }
+
+      assert rows[member.bft_user.id] == %{
+               "workspace_id" => member.ws["id"],
+               "avatar_id" => "avt_member"
+             }
+
+      assert Map.fetch!(rows, admin.bft_user.id) == nil
+      assert Map.fetch!(rows, invited) == nil
+    end
+
+    # The owner reads the member's face where the row says.
+    face =
+      call!(
+        :get,
+        "/v1/comma/workspaces/#{owner.ws["id"]}/team-colleagues/#{member.ws["id"]}/avatar/avt_member",
+        owner.token
+      )
+
+    assert face.status == 200
+    assert face.resp_body == "png:users/#{member.user["id"]}/avt_member.png"
   end
 end

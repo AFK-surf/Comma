@@ -185,7 +185,7 @@ defmodule SalixIM.SignalProviderTest do
     Provider.call_api(ctx.router_id, "signal", api, %{
       "connect_id" => connect_id,
       "params" => params,
-      "tool_context" => %{"trusted_origin" => origin}
+      "tool_context" => %{"acting" => SalixStore.ActingPerson.encode({:person, origin, nil})}
     })
   end
 

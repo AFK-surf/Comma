@@ -2413,8 +2413,12 @@ defmodule SalixIM.ConversationsTest do
                  "content" => [%{"type" => "text", "text" => "Result via default reply target."}]
                },
                "tool_context" => %{
-                 "session_id" => session_id,
-                 "source_message_id" => nudge_source_id
+                 "acting" => %{
+                   "kind" => "source",
+                   "origin" => %{},
+                   "source_message_id" => nudge_source_id
+                 },
+                 "session_id" => session_id
                }
              })
 
@@ -2439,8 +2443,12 @@ defmodule SalixIM.ConversationsTest do
                  "content" => [%{"type" => "text", "text" => "Result via explicit nudge target."}]
                },
                "tool_context" => %{
-                 "session_id" => session_id,
-                 "source_message_id" => nudge_source_id
+                 "acting" => %{
+                   "kind" => "source",
+                   "origin" => %{},
+                   "source_message_id" => nudge_source_id
+                 },
+                 "session_id" => session_id
                }
              })
 
@@ -2680,7 +2688,7 @@ defmodule SalixIM.ConversationsTest do
     # Pure gate wake NEVER satisfies host_command?
     refute SalixIM.CollaborationCommand.host_command?(%{
              group_id: group_id,
-             trusted_origin: wake_payload.trusted_origin
+             acting: {:person, wake_payload.trusted_origin, nil}
            })
 
     # Host explicit @Comma combined with gate wake STILL satisfies host_command?
@@ -2697,10 +2705,10 @@ defmodule SalixIM.ConversationsTest do
 
     assert SalixIM.CollaborationCommand.host_command?(%{
              group_id: group_id,
-             trusted_origin: wake_payload.trusted_origin,
              trusted_origins: [
                %{"conversation_id" => conversation_id, "message_id" => host_explicit_id}
-             ]
+             ],
+             acting: {:person, wake_payload.trusted_origin, nil}
            })
 
     settle_receive({:captured_agent_delivery, ^worker_id, _host_payload, host_opts})
@@ -3200,6 +3208,96 @@ defmodule SalixIM.ConversationsTest do
              child_messages,
              &(get_in(&1, ["metadata", "message_type"]) == "task_status_pending")
            )
+
+    # A delegator follow-up reopens a parent-reported Salix child Task from
+    # ready_for_review back to active so a subsequent result triggers a new report.
+    assert {:ok, _followup} =
+             ConversationServer.append_group_conversation_agent_message(
+               group_id,
+               child,
+               router_id,
+               %{
+                 "content" => [%{"type" => "text", "text" => "Polish the summary."}],
+                 "client_request_id" => "child-followup-reopen"
+               }
+             )
+
+    assert {:ok, %{"status" => "active"}} =
+             Conversations.get_group_conversation(group_id, child)
+  end
+
+  test "list_group_conversations with exclude_parent_reported_children and TaskActivityProjection omit report_to parent_task child Tasks while keeping router-reported children",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {parent, parent_reported_attrs} =
+      worker_parent_task(group_id, router_id, worker_id, "list-filter-parent")
+
+    assert {:ok, %{"conversation_id" => hidden_child}} =
+             create_task_conversation(
+               group_id,
+               router_id,
+               worker_id,
+               Map.merge(
+                 %{
+                   "content" => "Internal sandbox subtask.",
+                   "client_request_id" => "list-filter-hidden-child"
+                 },
+                 parent_reported_attrs
+               )
+             )
+
+    assert {:ok, %{"conversation_id" => router_child}} =
+             create_task_conversation(group_id, router_id, worker_id, %{
+               "content" => "Router-reported child task.",
+               "client_request_id" => "list-filter-router-child",
+               "worker_child_task" => %{
+                 "origin_task_conversation_id" => parent,
+                 "report_to" => "router"
+               }
+             })
+
+    assert {:ok, %{"conversation_id" => sibling_root}} =
+             create_task_conversation(group_id, router_id, worker_id, %{
+               "content" => "Independent root task.",
+               "client_request_id" => "list-filter-sibling-root"
+             })
+
+    # Unfiltered list retains every agent_task, including hidden_child.
+    assert {:ok, %{"data" => all_tasks}} =
+             Conversations.list_group_conversations(group_id, kind: "agent_task", limit: 20)
+
+    all_ids = Enum.map(all_tasks, & &1["conversation_id"])
+    assert hidden_child in all_ids
+    assert parent in all_ids
+    assert router_child in all_ids
+    assert sibling_root in all_ids
+
+    # Filtered keyset pagination excludes hidden_child without losing visible items across pages.
+    assert {:ok, %{"data" => page1, "has_more" => true, "next_cursor" => cursor1}} =
+             Conversations.list_group_conversations(group_id,
+               kind: "agent_task",
+               limit: 2,
+               exclude_parent_reported_children: true
+             )
+
+    assert length(page1) == 2
+
+    assert {:ok, %{"data" => page2, "has_more" => false}} =
+             Conversations.list_group_conversations(group_id,
+               kind: "agent_task",
+               limit: 2,
+               cursor: cursor1,
+               exclude_parent_reported_children: true
+             )
+
+    visible_ids = Enum.map(page1 ++ page2, & &1["conversation_id"])
+    refute hidden_child in visible_ids
+    assert Enum.sort(visible_ids) == Enum.sort([parent, router_child, sibling_root])
+
+    # Activity projection also omits report_to parent_task child Tasks.
+    assert {:ok, %{"data" => activity}} = SalixIM.TaskActivityProjection.list(group_id, 2)
+    activity_ids = Enum.map(activity, & &1["conversation_id"])
+    assert length(activity_ids) == 2
+    refute hidden_child in activity_ids
   end
 
   test "a child Task that did not go into review is checked again, and goes in then",
@@ -4331,6 +4429,75 @@ defmodule SalixIM.ConversationsTest do
              "from_status" => "ready_for_review",
              "user_id" => "user-1"
            }
+  end
+
+  test "Router cancelling an active Task tells its Worker to stop once, and does not wake an idle ready_for_review Worker",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    cancel_notices = fn id ->
+      {:ok, messages} = Conversations.list_group_conversation_messages(group_id, id, limit: 50)
+      Enum.filter(messages, &(get_in(&1, ["metadata", "message_type"]) == "task_cancelled"))
+    end
+
+    agent_participant = fn id, agent_id ->
+      {:ok, %{"participants" => participants}} =
+        Conversations.list_group_conversation_participants(group_id, id)
+
+      Enum.find(participants, &(&1["agent_id"] == agent_id))["participant_id"]
+    end
+
+    assert {:ok, %{"conversation_id" => id}} =
+             create_task_conversation(group_id, router_id, worker_id, %{
+               "title" => "Router cancel active",
+               "content" => "work",
+               "client_request_id" => "router-cancel-active"
+             })
+
+    assert {:ok, %{"status" => "cancelled"}} =
+             ConversationServer.update_group_conversation(group_id, id, %{
+               "status" => "cancelled",
+               router_agent_id: router_id
+             })
+
+    assert [notice] = cancel_notices.(id)
+    assert notice["actor_type"] == "system"
+    assert notice["role_label"] == "runtime"
+    assert notice["delivery_filter"]["participant_ids"] == [agent_participant.(id, worker_id)]
+
+    assert notice["metadata"]["task_cancelled"] == %{
+             "status" => "cancelled",
+             "from_status" => "active"
+           }
+
+    # Re-cancelling an already cancelled Task does not append another stop notice.
+    assert {:ok, %{"status" => "cancelled"}} =
+             ConversationServer.update_group_conversation(group_id, id, %{
+               "status" => "cancelled",
+               router_agent_id: router_id
+             })
+
+    assert length(cancel_notices.(id)) == 1
+
+    # Cancelling an already-finished ready_for_review Task does not wake the idle Worker.
+    assert {:ok, %{"conversation_id" => review_id}} =
+             create_task_conversation(group_id, router_id, worker_id, %{
+               "title" => "Router cancel review",
+               "content" => "work",
+               "client_request_id" => "router-cancel-review"
+             })
+
+    assert {:ok, %{"status" => "ready_for_review"}} =
+             ConversationServer.update_group_conversation(group_id, review_id, %{
+               "status" => "ready_for_review",
+               router_agent_id: router_id
+             })
+
+    assert {:ok, %{"status" => "cancelled"}} =
+             ConversationServer.update_group_conversation(group_id, review_id, %{
+               "status" => "cancelled",
+               router_agent_id: router_id
+             })
+
+    assert cancel_notices.(review_id) == []
   end
 
   test "an ordinary Task changes lifecycle only through the Conversation API",

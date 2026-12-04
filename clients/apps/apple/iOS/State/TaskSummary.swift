@@ -31,6 +31,8 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
     let unsupported: Set<String>
     /// A Collaborative Task the member hosts: the User ids of the people it was started with. Empty for any other Task.
     let together: [String]
+    /// How many people that Task has now, its host included; `together` names only the first 8. Nil when not said.
+    let togetherCount: Int?
 
     var isTask: Bool { kind == "agent_task" }
     /// Its Loop still runs it: it never waits for a review to accept.
@@ -52,7 +54,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         groupID = ""; workspaceID = ""; self.title = title; status = ""; bucket = .inProgress; listBucket = .inProgress
         failed = false; kind = "agent_task"; labels = []; origin = nil; clientPlatform = nil; updatedAt = 0
         archiveVersion = nil; archiveAvailability = nil; reviewVersion = nil; loop = nil; host = nil
-        unsupported = []; together = []
+        unsupported = []; together = []; togetherCount = nil
     }
 
     init?(_ item: NSDictionary) {
@@ -78,6 +80,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         host = item.object("host").map(TaskHost.init)
         unsupported = Set(item.strings("unsupported"))
         together = item.strings("together")
+        togetherCount = item.int("togetherCount")
         listBucket = bucket
     }
 
@@ -108,6 +111,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         host = nil
         unsupported = []
         together = item.strings("together")
+        togetherCount = item.int("together_count")
     }
 }
 

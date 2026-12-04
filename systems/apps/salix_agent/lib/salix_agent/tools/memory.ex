@@ -31,7 +31,10 @@ defmodule SalixAgent.Tools.Memory do
       `SalixAgent.Tools.Schemas` contract), so a blank `content` raises.
     * `MemorySearch` pre-filtered candidate files with SQL `LIKE` on the
       agent-DB `vfs_entries` table; Salix has no per-agent SQLite — it scans
-      `/memory/**/*.md` manifest entries via `AgentWorkspace.list/2` + `Blob` reads.
+      `/memory/**/*.md` manifest entries from one manifest read, reading the
+      bodies concurrently through a node-local cache (`SalixAgent.MemoryBodies`).
+      Files it cannot read before its deadline are counted, not hidden:
+      `complete` is false and `unread_files` says how many.
       Willow matched the whole query as one case-insensitive substring per
       line. Salix splits the query on whitespace and matches each term on its
       own: a line matches when it holds any term, and lines that hold more
@@ -56,7 +59,7 @@ defmodule SalixAgent.Tools.Memory do
       `today_episode_path/0` is public for tests instead.
   """
 
-  alias SalixAgent.{AgentWorkspace, StorageAuthorization}
+  alias SalixAgent.{AgentWorkspace, MemoryBodies, StorageAuthorization}
 
   @get_tool_name "memory.get"
   @search_tool_name "memory.search"
@@ -175,7 +178,8 @@ defmodule SalixAgent.Tools.Memory do
       {@get_tool_name, "Read a specific /memory file before making targeted memory updates.",
        @get_schema, &__MODULE__.memory_get/2, @normal_auto_wait_seconds, @router_role_opts},
       {@search_tool_name,
-       "Search markdown files under /memory when you do not know which memory file has relevant context.",
+       "Search markdown files under /memory when you do not know which memory file has relevant context. " <>
+         "When complete is false, unread_files files could not be read in time: a missing match then does not prove the memory is absent; search again or read the file with memory.get.",
        @search_schema, &__MODULE__.memory_search/2, @normal_auto_wait_seconds, @router_role_opts},
       {@write_tool_name,
        "Update durable memory only for state that must be written during the live session: explicit remember requests, long-lived preferences, or handoff/wait state. " <>
@@ -311,6 +315,19 @@ defmodule SalixAgent.Tools.Memory do
 
   # ---- MemorySearch ----
 
+  # A search reads the manifest once, then the bodies at most
+  # @search_read_concurrency at a time, so one search over many files does not
+  # take the whole object-storage connection pool. The bound is per search, not
+  # per node: concurrent searches each read this many at once. The deadline
+  # starts before the manifest read, so it counts that read too; the search
+  # starts no body read after it, and one read gets at most
+  # @search_read_timeout_ms, so a search answers before the 30 s tool timeout
+  # even when storage is slow. A file it could not read makes the answer
+  # incomplete instead of failing the whole search.
+  @search_read_concurrency 8
+  @search_deadline_ms 15_000
+  @search_read_timeout_ms 5_000
+
   @doc false
   def memory_search(args, ctx) do
     query = args |> required_arg("query") |> String.trim()
@@ -318,27 +335,76 @@ defmodule SalixAgent.Tools.Memory do
 
     limit = args |> int_arg("limit") |> normalize_limit()
     terms = query_terms(query)
+    deadline = SystemsClock.monotonic_time(:millisecond) + search_deadline_ms()
+    observability = SystemsObservability.Context.capture()
 
-    hits =
+    results =
       ctx.agent_id
-      |> AgentWorkspace.list("/memory/")
-      |> Enum.filter(&String.ends_with?(&1, ".md"))
-      |> Enum.flat_map(fn path ->
-        case AgentWorkspace.read(ctx.agent_id, path) do
-          {:ok, content} when is_binary(content) ->
-            if String.valid?(content), do: file_hits(path, content, terms), else: []
-
-          _ ->
-            []
-        end
+      |> memory_files()
+      |> SystemsClock.async_stream(
+        fn file ->
+          SystemsObservability.Context.run(observability, fn ->
+            search_file(ctx.agent_id, file, terms, deadline)
+          end)
+        end,
+        max_concurrency: @search_read_concurrency,
+        ordered: true,
+        timeout: @search_read_timeout_ms,
+        on_timeout: :kill_task
+      )
+      |> Enum.map(fn
+        {:ok, result} -> result
+        {:exit, _reason} -> :unread
       end)
+
+    hits = for {:ok, file_hits} <- results, hit <- file_hits, do: hit
+    unread = Enum.count(results, &(&1 == :unread))
 
     # Lines that match more terms rank first; the stable sort keeps the
     # path-ascending, line-ascending order among equal scores.
     {top, rest} = hits |> Enum.sort_by(fn {score, _match} -> -score end) |> Enum.split(limit)
     matches = Enum.map(top, fn {_score, match} -> match end)
 
-    Jason.encode!(%{"matches" => matches, "truncated" => rest != []})
+    %{"matches" => matches, "truncated" => rest != [], "complete" => unread == 0}
+    |> then(&if unread > 0, do: Map.put(&1, "unread_files", unread), else: &1)
+    |> Jason.encode!()
+  end
+
+  defp search_deadline_ms,
+    do: SystemsRuntime.get_env(:salix_agent, :memory_search_deadline_ms, @search_deadline_ms)
+
+  # The markdown files under /memory with their blob refs, path-ascending, from
+  # one manifest read. An entry without a blob ref has no body to read (no read
+  # would ever succeed), so it is not a file the search failed to read.
+  defp memory_files(agent_id) do
+    case AgentWorkspace.manifest(agent_id) do
+      {:ok, vfs} ->
+        files =
+          for {path, %{"ref" => %{"kind" => "blob", "uuid" => uuid} = ref}} <- vfs,
+              is_binary(uuid),
+              String.starts_with?(path, "/memory/"),
+              String.ends_with?(path, ".md"),
+              do: {path, ref}
+
+        Enum.sort_by(files, fn {path, _ref} -> path end)
+
+      {:error, reason} ->
+        raise "workspace list failed: #{inspect(reason)}"
+    end
+  end
+
+  defp search_file(agent_id, {path, ref}, terms, deadline) do
+    if SystemsClock.monotonic_time(:millisecond) >= deadline do
+      :unread
+    else
+      case MemoryBodies.fetch(agent_id, ref) do
+        {:ok, content} ->
+          if String.valid?(content), do: {:ok, file_hits(path, content, terms)}, else: {:ok, []}
+
+        {:error, _reason} ->
+          :unread
+      end
+    end
   end
 
   defp normalize_limit(limit) when limit <= 0, do: 10
@@ -496,7 +562,11 @@ defmodule SalixAgent.Tools.Memory do
   defp with_leads(settings, _group), do: settings
 
   defp requester_key(ctx),
-    do: ctx |> Map.get(:trusted_origin) |> SalixAgent.Principal.from_origin() |> person_key()
+    do:
+      ctx
+      |> SalixStore.ActingPerson.origin()
+      |> SalixAgent.Principal.from_origin()
+      |> person_key()
 
   defp person_key({:provider_user, _connect, _user} = principal),
     do: SalixAgent.Principal.encode!(principal)

@@ -16,6 +16,37 @@ defmodule Salix.Bindings.AgentOAuthStore do
     do: SalixWeb.OAuthFlow.source_app(tenant, provider, source)
 
   @impl true
+  def begin_privacy_sign_in(tenant, group_id, provider, connect_id),
+    do: SalixWeb.OAuthFlow.begin_privacy_device(tenant, group_id, provider, connect_id)
+
+  @impl true
+  def poll_privacy_sign_in(tenant, group_id, provider, connect_id, open_id, device_code),
+    do:
+      SalixWeb.OAuthFlow.poll_privacy_device(
+        tenant,
+        group_id,
+        provider,
+        connect_id,
+        open_id,
+        device_code
+      )
+
+  @impl true
+  def privacy_sign_in(group_id, provider, connect_id, open_id) do
+    alias_name = SalixStore.PrivacyCftBindings.sign_in_alias(provider, connect_id, open_id)
+    binding(group_id, SalixStore.PrivacyCftBindings.sign_in_binding_id(provider, alias_name))
+  end
+
+  @impl true
+  def binding(group_id, binding_id) do
+    case Salix.Control.OAuthBindings.get_detail(group_id, binding_id) do
+      {:ok, binding} -> {:ok, binding}
+      {:error, :not_found} -> :none
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @impl true
   def bindings_for_group(group_id), do: SalixWeb.OAuthStore.bindings_for_group(group_id)
 
   @impl true

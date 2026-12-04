@@ -62,6 +62,9 @@ function envelope() {
 }
 
 async function openBriefing(page: import("@playwright/test").Page, baseUrl: string) {
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await installBrowserTestSession(page, {
     apiBaseUrl: baseUrl,
     email: "briefing-heading@comma.local",

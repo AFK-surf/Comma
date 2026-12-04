@@ -1032,6 +1032,30 @@ defmodule CommaWeb.StationEndpointsTest do
     assert {:ok, ^place} = SalixAgent.StationBinding.runs_on(place, group)
   end
 
+  test "a Team Workspace takes its organization's sandbox quotas, also from a tenant of its own; a personal one keeps nothing running",
+       ctx do
+    quota = fn ws ->
+      SalixStore.StationMembers.canonical_quota_tenant(ws.salix_tenant_id, ws.salix_group_id)
+    end
+
+    owner = ctx.user["id"]
+    assert quota.(ctx.workspace) == {:denied, :keepalive_enterprise_only}
+
+    # Made before 2026-12-01: its own tenant, its organization's quotas.
+    team = team!(ctx.workspace)
+    org = team.org_salix_tenant_id
+    assert org != team.salix_tenant_id
+    assert quota.(team) == {:ok, org}
+    assert SalixStore.StationMembers.manager?(team.salix_tenant_id, team.salix_group_id, owner)
+
+    {:ok, _} = SalixWeb.L4ES.put_sandbox_limit(org, 9)
+    assert SalixWeb.L4ES.max_sandboxes(team.salix_tenant_id, team.salix_group_id) == 9
+    assert SalixWeb.L4ES.max_sandboxes(team.salix_tenant_id) != 9
+
+    suspended = team |> Ecto.Changeset.change(status: "suspended") |> Repo.update!()
+    assert quota.(suspended) == {:denied, :keepalive_workspace_inactive}
+  end
+
   # ── helpers ──────────────────────────────────────────────────────────────
 
   # Salix's marker is outside this test's transaction.

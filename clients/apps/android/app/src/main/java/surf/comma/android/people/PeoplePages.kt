@@ -275,7 +275,8 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
         for (task in hosted) {
             val faces = listOf(((tab.auth as? AuthState.Connected)?.account?.name.orEmpty()) to null) +
                 task.together.mapNotNull { model.person(it)?.let { p -> p.name to p.avatar } }
-            val stack = activity.avatarStack(faces, 20, R.color.token_bg_tertiary, core = model.scope.core, max = 3)
+            val stack = activity.avatarStack(faces, 20, R.color.token_bg_tertiary, core = model.scope.core, max = 3,
+                total = maxOf(task.togetherCount, faces.size))
             val glyph = statusGlyph(task.listBucket)
             rows += task.changedAt to activity.personRow(glyph, task.title, activity.getString(surf.comma.android.tasks.ui.statusLabelRes(task.listBucket))) {
                 tab.openTask(task.id, task.groupId)

@@ -30,6 +30,13 @@ const mount = (ui: Parameters<Root["render"]>[0]) => {
   return host;
 };
 
+// A stand-in for a row's model picker: a fixed-width button.
+const picker = (name: string) => (
+  <button className="h-8 w-40 rounded-md border" type="button">
+    {name}
+  </button>
+);
+
 describe("a settings row's action", () => {
   it("matches the row's dropdown in height, radius, border and text", async () => {
     const onPress = vi.fn();
@@ -145,5 +152,82 @@ describe("a settings row's action", () => {
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     expect(openBg).not.toBe("rgba(0, 0, 0, 0)");
     expect(openBg).not.toBe("transparent");
+  });
+
+  it("keeps a row's overflow menu before its picker, unpressable until the row is hovered", async () => {
+    await page.viewport(960, 640);
+    const container = mount(
+      <SettingsSectionView
+        section={{
+          id: "agents",
+          title: "Agents",
+          items: [
+            {
+              id: "agents.router",
+              title: "Router",
+              controlLeading: picker("Built-in"),
+              overflow: {
+                type: "menu",
+                label: "Actions for Router",
+                icon: <MoreHorizontalIcon className="size-4" />,
+                items: [{ id: "rename", label: "Rename", onPress: vi.fn() }],
+              },
+            },
+            {
+              id: "agents.worker",
+              title: "Worker",
+              controlLeading: picker("Automatic"),
+            },
+          ],
+        }}
+      />
+    );
+    const trigger = page.getByRole("button", { name: "Actions for Router" });
+    await expect.element(trigger).toBeInTheDocument();
+    const menu = trigger.element() as HTMLElement;
+    const slot = container.querySelector<HTMLElement>(
+      '[data-slot="settings-row-overflow"]'
+    )!;
+    const router = page.getByRole("button", { name: "Built-in" }).element();
+    const worker = page.getByRole("button", { name: "Automatic" }).element();
+    const routerBox = router.getBoundingClientRect();
+    const menuBox = menu.getBoundingClientRect();
+
+    // At rest: the pickers end on one edge, the menu before them, unseen and not pressable.
+    expect(routerBox.right).toBeCloseTo(worker.getBoundingClientRect().right, 1);
+    expect(menuBox.right).toBeLessThanOrEqual(routerBox.left);
+    expect(getComputedStyle(slot).opacity).toBe("0");
+    expect(
+      document.elementFromPoint(
+        menuBox.left + menuBox.width / 2,
+        menuBox.top + menuBox.height / 2
+      )
+    ).not.toBe(menu);
+
+    // Hovering the row shows it in place; the picker beside it does not move.
+    const title = page.getByText("Router").element().getBoundingClientRect();
+    await commands.mouseMove(title.left + 4, title.top + title.height / 2);
+    // Its fade runs to its end at once: the state after it, not real time, is under test.
+    for (const fade of slot.getAnimations()) fade.finish();
+    expect(getComputedStyle(slot).opacity).toBe("1");
+    expect(getComputedStyle(slot).pointerEvents).toBe("auto");
+    expect(router.getBoundingClientRect()).toEqual(routerBox);
+    expect(menu.getBoundingClientRect()).toEqual(menuBox);
+
+    // Its menu open, it stays shown after the pointer leaves the row.
+    await trigger.click();
+    await expect.element(page.getByRole("menu")).toBeVisible();
+    await commands.mouseLeaveFrame();
+    await expect.element(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(getComputedStyle(slot).opacity).toBe("1");
+
+    // Shut from the keyboard, focus comes back to it, and it stays shown while focused.
+    await commands.keyboardPress("Escape");
+    for (const animation of document.getAnimations()) animation.finish();
+    await expect.element(page.getByRole("menu")).not.toBeInTheDocument();
+    await expect.element(trigger).toHaveAttribute("aria-expanded", "false");
+    await expect.element(trigger).toHaveFocus();
+    for (const fade of slot.getAnimations()) fade.finish();
+    expect(getComputedStyle(slot).opacity).toBe("1");
   });
 });

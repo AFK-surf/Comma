@@ -990,8 +990,10 @@ export interface ProductInboxItem extends TaskRef {
   clientPlatform?: string | undefined;
   /** Who sent the Task Request this Task was accepted from (`origin` is `task_request`). */
   requestedBy?: TaskRequester | undefined;
-  /** A Task together: the User ids of the people it was started with (its host's own list). */
+  /** A Task together: the User ids of its people, its host first (at most the first 8). */
   together?: string[] | undefined;
+  /** A Task together: how many people it has now, its host included; `together` may name fewer. */
+  togetherCount?: number | undefined;
   /**
    * The Message the Task was created from, such as the person's Home request the Router answered with this Task.
    * Quick Chat reads it to show its sent words becoming the Task in the Notch.
@@ -1210,6 +1212,8 @@ export interface BillingTeamPool {
   pool_total_credits?: number | null | undefined;
   pool_used_credits?: number | null | undefined;
   pool_remaining_credits?: number | null | undefined;
+  /** Of the pool's remaining credits, those from prepaid packs. An older server does not send them. */
+  pool_prepaid_credits?: number | null | undefined;
   cft_billed_separately?: boolean | undefined;
   member_cap_credits?: number | null | undefined;
   member_used_credits?: number | null | undefined;
@@ -1755,6 +1759,8 @@ export interface TaskRequestContact {
   lastAt: number | null;
   /** The title of the latest request either way, if any. */
   lastTitle: string | null;
+  /** A colleague the Team Workspace's owner blocked: they send it no requests until unblocked. */
+  blocked?: true | undefined;
 }
 
 /** A person of a Collaborative Task and where they are in it. */
@@ -1781,12 +1787,53 @@ export interface Collaboration {
   task: { id: string; group_id: string; workspace_id: string };
   host: TaskRequestPerson | null;
   members: CollaborationMember[];
+  /** Its invited and active people besides its host. */
+  member_count?: number | undefined;
   invited_at: number | null;
+}
+
+/** How many people one add to a Task together names at most (`collaborations.add`; the server's own bound). */
+export const COLLABORATION_MAX_ADDED_PEOPLE = 20;
+
+/** How long a note sent with a message into a Task together may be (`collaborations.forward`; the server's own bound). */
+export const FORWARD_NOTE_MAX_CHARS = 2_000;
+
+/**
+ * Whether a hosted Task together takes people after it starts (`open`: a Team Workspace's Task started since open
+ * membership), how many invited and active people it may hold besides its host (`limit`), and how many it holds now.
+ */
+export interface CollaborationMembership {
+  open: boolean;
+  limit: number;
+  count: number;
 }
 
 /** `members` is null until the first read; empty for a Task that is not a Collaborative Task. */
 export interface TaskMembersValue {
   members: CollaborationMember[] | null;
+  /** As the server last said with the members; null until then or when it did not say. */
+  membership?: CollaborationMembership | null | undefined;
+}
+
+/**
+ * A Team Workspace's Task together a Message of the account's own Router chat or Task can be sent into
+ * (`collaborations.forwardTargets`): one it hosts or is an active member of.
+ */
+export interface CollaborationForwardTarget {
+  groupId: string;
+  taskId: string;
+  /** The account's own Team Workspace the Task opens in. */
+  workspaceId: string;
+  title: string;
+  /** Its people, its host included. */
+  memberCount: number;
+  /** The account hosts it. */
+  hosted: boolean;
+  /**
+   * The latest it is known to have been active (ms since the epoch): its last change for a Task the account hosts,
+   * when the account was invited for one it joined (the memberships list says no more).
+   */
+  activeAt: number;
 }
 
 /** `items` is null until the first read; `error`: the last read failed (`collaborations.refresh`). */
@@ -1846,6 +1893,8 @@ export interface TaskRequestsValue {
   own: TaskRequestMode | null;
   /** The people of the lists above, the latest first; null until both grants and targets are read. */
   people: TaskRequestContact[] | null;
+  /** In a Team Workspace, the colleagues its owner blocked from sending requests to it; null elsewhere or unread. */
+  blocked?: TaskRequestPerson[] | null | undefined;
   error: boolean;
 }
 
@@ -2659,6 +2708,130 @@ export interface TaskFilesValue {
   status: "ready" | "indexing" | "error";
   files: TaskFile[];
   nextCursor: string | null;
+  /**
+   * A Team Workspace's Task together: the read-only repository snapshots in its imports folder, which `files` then
+   * leaves out, and the person's own Workspace that lists repositories to import. Absent on any other Task.
+   */
+  repoSnapshots?: TaskRepoSnapshots;
+  /**
+   * A Team Workspace's Task together: the account may import Feishu or Lark documents into it, and the snapshots it
+   * holds, which `files` then leaves out. Absent for every other Task (a personal Workspace's Task together included).
+   */
+  docImports?: TaskDocImports | undefined;
+}
+
+/** A Task together's read-only GitHub repository snapshots, and where the person imports one from. */
+export interface TaskRepoSnapshots {
+  /** The person's own Team Workspace: its GitHub connection lists the repositories (`coding.repos`) and imports. */
+  workspaceId: string;
+  snapshots: RepoSnapshot[];
+  /**
+   * The changes a sandbox returned to the Task's folder (outside `imports/`), each one a pull request the person may
+   * review and open against a snapshot. Absent while there are none.
+   */
+  changes?: RepoSnapshotChanges[];
+}
+
+/** A sandbox's change to a repository snapshot: its `changes.tar.gz`, and the `deleted.txt` beside it if any. */
+export interface RepoSnapshotChanges {
+  /** The added and modified files at their repository paths, as a Task file path. */
+  changesPath: string;
+  /** One deleted repository path per line, in the same folder; null when the sandbox deleted nothing. */
+  deletedPath: string | null;
+}
+
+/** What a sandbox's change to a snapshot is, as the server computed it (`collaborations.previewRepoSnapshotPr`). */
+export interface RepoSnapshotPrPreview {
+  /** What the person reviewed: the pull request is opened only of this. */
+  proposalSha256: string;
+  owner: string;
+  repo: string;
+  /** The branch the pull request goes into: the snapshot's `ref`. */
+  baseRef: string;
+  baseSha: string;
+  files: RepoSnapshotPrFile[];
+  additions: number;
+  deletions: number;
+  /**
+   * The files whose change is not shown whole (`binary` or `truncated`): the person confirms them before the pull
+   * request can be opened.
+   */
+  unshown: string[];
+}
+
+/** One file of a snapshot's change. Line counts and `patch` are null where the server did not diff it. */
+export interface RepoSnapshotPrFile {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  additions: number | null;
+  deletions: number | null;
+  binary: boolean;
+  truncated: boolean;
+  /** A unified diff against the snapshot. */
+  patch: string | null;
+}
+
+/** The pull request a person opened of a snapshot's change (`collaborations.createRepoSnapshotPr`). */
+export interface RepoSnapshotPr {
+  url: string;
+  number: number;
+  branch: string;
+}
+
+/**
+ * One repository snapshot: `repo-<owner>__<repo>.tar.gz` in the Task's imports folder, as its metadata file
+ * (`repo-<owner>__<repo>.json`) describes it.
+ */
+export interface RepoSnapshot {
+  /** `<owner>__<repo>` in lower case: what a removal names. */
+  slug: string;
+  owner: string;
+  repo: string;
+  /** The branch, tag or commit it was imported at. */
+  ref: string;
+  /** The commit `ref` named when it was imported. */
+  baseSha: string;
+  sizeBytes: number;
+  /** The user who imported it. */
+  importedBy: string;
+  /** When, as ISO 8601. */
+  importedAt: string;
+  /** The tarball, as a file of the Task's folder (opened and downloaded as one). */
+  file: TaskFile;
+  /** The person imported it or hosts the Task: they may remove it. */
+  removable: boolean;
+}
+
+/** Whether the account may import document snapshots into a Task together (`collaborations.docImportAccess`). */
+export interface TaskDocImportAccess {
+  /** The account hosts the Task: it may remove any snapshot, not only its own. */
+  host: boolean;
+}
+
+/** A Team Task together's document snapshots, as its folder holds them (`TaskFilesValue.docImports`). */
+export interface TaskDocImports extends TaskDocImportAccess {
+  snapshots: TaskDocSnapshot[];
+}
+
+/**
+ * A read-only snapshot of one Feishu or Lark document in a Team Task together's folder, as the front matter the server
+ * wrote says (`@comma/core/doc-snapshots`). Its file opens as any of the Task's files.
+ */
+export interface TaskDocSnapshot {
+  /** `<provider>-<doc_token>`: what `collaborations.deleteDocSnapshot` names. */
+  slug: string;
+  provider: "feishu" | "lark";
+  /** The document's title when it was imported; null when the header could not be read. */
+  title: string | null;
+  /** The link it was imported from, without its query: what a refresh imports again. */
+  sourceUrl: string | null;
+  /** The User id of who imported or last refreshed it. */
+  importedBy: string | null;
+  /** ISO 8601. */
+  importedAt: string | null;
+  /** The account may remove it: it imported it last, or it hosts the Task. */
+  removable: boolean;
+  file: TaskFile;
 }
 
 /** A Task file search's answer, as `TaskSearchValue`; `indexing` as in `TaskFilesValue`. */
@@ -3293,6 +3466,11 @@ export interface WorkspacesValue {
   workspaces: WorkspaceSummary[];
   /** As `ResolvedWorkspace.lost`: `activeWorkspaceId` is then null. */
   lost?: WorkspaceSummary;
+  /**
+   * Whether the server lets this account create a Team Workspace (the Team Workspace feature flag). Absent until the
+   * list was read; a server that does not say lets it not.
+   */
+  canCreateTeamWorkspace?: boolean;
 }
 
 export interface TeamWorkspaceInvitation {
@@ -3551,6 +3729,8 @@ export interface TeamAdminMember {
       }
     | null
     | undefined;
+  /** Where their avatar is read, when their Team Workspace is active and they have one. */
+  avatar?: FileSource | null | undefined;
 }
 
 export interface TeamAdminMemberPage {
@@ -4256,8 +4436,10 @@ export interface TaskSummary {
   requested_by?: string | undefined;
   /** The sender's User id, to tell apart two senders with one name. */
   requested_by_id?: string | undefined;
-  /** A Task together: the User ids of the people it was started with. */
+  /** A Task together: the User ids of its people, its host first (at most the first 8). */
   together?: string[] | undefined;
+  /** A Task together: how many people it has now, its host included. */
+  together_count?: number | undefined;
   /** Their avatar, read as a `sender-avatar` file of this request at this revision. */
   requested_by_avatar?:
     | { workspace: string; request: string; revision: string }
@@ -6821,6 +7003,15 @@ export interface Calls {
     params: { workspace: string; grant: string };
     result: null;
   };
+  /** The owner of a Team Workspace blocks a colleague (by user id) from sending requests to it, or unblocks them. */
+  "taskRequests.block": {
+    params: { workspace: string; user: string };
+    result: null;
+  };
+  "taskRequests.unblock": {
+    params: { workspace: string; user: string };
+    result: null;
+  };
   /**
    * Accepts a request and creates its Task in the workspace, with the owner's `title` when given.
    */
@@ -6937,10 +7128,94 @@ export interface Calls {
     params: { workspace: string; task: string; person: string };
     result: null;
   };
+  /**
+   * The host adds people of People (their user ids, at most 20) to a Task together that takes people after it starts
+   * (`membership.open`); each is invited, and whoever joins reads the whole Task. All or none: refused with
+   * `members_fixed`, `task_closed` or `member_limit_reached` (its `limit` in the error's `detail`).
+   */
+  "collaborations.add": {
+    params: { workspace: string; task: string; people: string[] };
+    result: null;
+  };
+  /**
+   * Whether the account may import Feishu or Lark document snapshots into Task `task` of Group `group`: a Team
+   * Workspace's Task together it hosts or is an active member of. Null for any other Task.
+   */
+  "collaborations.docImportAccess": {
+    params: { group: string; task: string };
+    result: TaskDocImportAccess | null;
+  };
+  /**
+   * Imports a read-only snapshot of the Feishu or Lark document at `url` into a Team Task together, read with the
+   * account's own Feishu or Lark sign-in of its Team Workspace; importing the same document again refreshes it. Every
+   * active member of the Task can read it. Refused with the server's code: `feishu_not_connected`,
+   * `lark_not_connected` (or `…_reauthorization_required`), `doc_scope_missing` (`scope` in `detail`, a string or
+   * null), `doc_access_denied`, `doc_not_found`, `unsupported_doc_type`, `doc_too_large`, `invalid_doc_url`,
+   * `task_closed` or `doc_fetch_failed`.
+   */
+  "collaborations.importDocSnapshot": {
+    params: { group: string; task: string; url: string };
+    result: { path: string; title: string | null };
+  };
+  /** Removes a snapshot (`TaskDocSnapshot.slug`): its importer or the host may, a closed Task's too. */
+  "collaborations.deleteDocSnapshot": {
+    params: { group: string; task: string; slug: string };
+    result: null;
+  };
   /** The host emails a seat given by email a fresh link; it counts toward the host's invite emails of the day. */
   "collaborations.resend": {
     params: { workspace: string; task: string; member: string };
     result: null;
+  };
+  /**
+   * Imports a read-only snapshot of GitHub repository `owner/repo` at `ref` into a Team Workspace's Task together, with
+   * the GitHub connection of the person's own Team Workspace (again: replaces it). Refused with `github_not_connected`
+   * or `github_reauthorization_required` (409), `repository_too_large` (413), `repository_not_found` (422).
+   */
+  "collaborations.importRepoSnapshot": {
+    params: { group: string; task: string; owner: string; repo: string; ref: string };
+    result: null;
+  };
+  /** Removes a repository snapshot (`slug`) from a Task together: its importer or the host. */
+  "collaborations.deleteRepoSnapshot": {
+    params: { group: string; task: string; slug: string };
+    result: null;
+  };
+  /**
+   * The server's diff of a sandbox's change (`changes`) against repository snapshot `slug` at `baseSha`. Refused with
+   * `base_sha_mismatch` or `snapshot_changed` (409), `invalid_changes`, `no_changes`, `changes_not_found` or
+   * `workflow_files_not_allowed` (422), `changes_too_large` (413), `task_closed` (409).
+   */
+  "collaborations.previewRepoSnapshotPr": {
+    params: {
+      group: string;
+      task: string;
+      slug: string;
+      baseSha: string;
+      changes: RepoSnapshotChanges;
+    };
+    result: RepoSnapshotPrPreview;
+  };
+  /**
+   * Opens a pull request of a previewed change with the person's own GitHub account: one commit on `baseSha` on the
+   * new branch `branch`, into the snapshot's ref. Refused as the preview is, and with `proposal_changed`,
+   * `branch_exists`, `github_not_connected` or `github_reauthorization_required` (409), `github_write_forbidden`
+   * (403), `base_ref_not_branch` or `repository_not_found` (422), `pull_request_failed` (502, with the `branch`
+   * already made).
+   */
+  "collaborations.createRepoSnapshotPr": {
+    params: {
+      group: string;
+      task: string;
+      slug: string;
+      baseSha: string;
+      changes: RepoSnapshotChanges;
+      proposalSha256: string;
+      branch: string;
+      title: string;
+      body?: string;
+    };
+    result: RepoSnapshotPr;
   };
   /**
    * A Task the person hosts with people of People (their user ids): made in the workspace on Comma's built-in model,
@@ -6956,6 +7231,36 @@ export interface Calls {
       key: string;
     };
     result: { task: { id: string; group_id: string } };
+  };
+  /**
+   * The Tasks together a Message of Workspace `workspace` can be sent into, the latest first: from a Team Workspace its
+   * own; from the person's own Workspace, those of each of their Team Workspaces. None from a guest's Workspace.
+   */
+  "collaborations.forwardTargets": {
+    params: { workspace: string };
+    result: { targets: CollaborationForwardTarget[] };
+  };
+  /**
+   * Sends a person's or an Agent's Message of the account's own Router chat or Task (`sourceGroup` /
+   * `sourceConversation` / `sourceMessage`) into Task together `task` of `group`, as a Message the account writes
+   * there: its words, after `note` (at most 2,000 characters), and the files an Agent attached to it (all, or the
+   * `attachments` indexes named; an empty list: none). `key` (at most 128 bytes) makes a retry the same send.
+   * Refused with the server's code: `forbidden` (403: not a Team Workspace's Task, or a source of another
+   * Organization), `not_found` (404: the account is not in the Task, or may not read the Message), `task_closed`
+   * (409), `file_too_large` (413).
+   */
+  "collaborations.forward": {
+    params: {
+      group: string;
+      task: string;
+      sourceGroup: string;
+      sourceConversation: string;
+      sourceMessage: string;
+      note?: string | undefined;
+      attachments?: number[] | undefined;
+      key: string;
+    };
+    result: null;
   };
   /** Which chat account a link (or its token) names, before the person confirms it. */
   "taskRequests.linkPreview": {
@@ -7785,6 +8090,7 @@ const CHAT_STATE: KeyedSpec = {
     originMessages: { key: ["messageId"], item: MESSAGE },
     pending: { key: ["clientRequestId"], item: { fields: { uploads: byIndex } } },
     draftAttachments: byId,
+    participantStatuses: { key: ["participantId"] },
     questionAttachments: { each: byIndex },
     taskActivity: {
       fields: { groups: { byIndex: true, item: { fields: { entries: byIndex } } } },

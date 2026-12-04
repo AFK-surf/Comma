@@ -888,6 +888,15 @@ export async function createElectronMainContext(
             systemNotifications: state.systemNotifications,
           };
         },
+        // A banner click may recreate a closed main window before the renderer
+        // subscribes to IPC events, so Main selects the target workspace directly.
+        selectWorkspace: async (workspaceId) => {
+          await sessionAdmissionGuard.runOwned(async () => {
+            await coreHost
+              ?.client()
+              .call("workspace.select", { workspace: workspaceId });
+          });
+        },
         // A banner reply is a Main-owned command: no renderer call admits it,
         // so it takes the current-session fence itself.
         sendReply: async (target, text) => {

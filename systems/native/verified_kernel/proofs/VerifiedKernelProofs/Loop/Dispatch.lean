@@ -201,7 +201,7 @@ nmi_rule asyncStart (state event)
 nmi_rule asyncTerminal (state event status)
 nmi_rule resetFresh (state message)
 nmi_rule addObligation (state raw)
-nmi_rule obligationResolve (state key)
+nmi_rule obligationResolve (state key event)
 nmi_rule obligationCard (state conversation limit)
 nmi_rule replyRepair (state event)
 nmi_rule replyIntent (state event)
@@ -698,9 +698,9 @@ requested calls. -/
 def MachineFacts (state machine : Term) (out : Term) : Prop :=
   ∀ machine' effects, out = .tuple [machine', list effects] →
     (phaseIs machine' "notice_cleanup" →
-      ((∃ events aid sid call, commitEffect events (hwmOpts aid) nil ∈ effects ∧
+      ((∃ events aid sid attempt, commitEffect events (hwmOpts aid) nil ∈ effects ∧
           FieldIs state "next_message_id" aid ∧ mkey machine' "notice_aid" = aid ∧
-          noticeRecord sid aid call ∈ events ∧ mkey machine' "notice" = call) ∨
+          noticeRecord sid aid attempt ∈ events ∧ mkey machine' "notice" = noticeCallsOf attempt) ∨
         (phaseIs machine "notice_cleanup" ∧ mkey machine' "notice_aid" = mkey machine "notice_aid" ∧
           mkey machine' "notice" = mkey machine "notice")) ∧
       ∀ calls flags, effects.getLast? ≠ some (runToolsEffect calls flags)) ∧
@@ -820,6 +820,7 @@ theorem guardNotice_facts {ask : Loop.Ask} {state machine out : Term} {j j' : Li
          ?_, List.mem_cons_self, ?_⟩, ?_⟩, ?_⟩
        · simp (config := { decide := true }) only [mkey_put_self, mkey_put_skip]
        · simp (config := { decide := true }) only [mkey_put_self, mkey_put_skip]
+         rfl
        · intro calls flags mem
          simp [runToolsEffect, commitEffect] at mem
        · intro spec mem
@@ -3110,9 +3111,10 @@ theorem dispatch_once_per_round {cfg : HostConfig} {σ₀ σ : HostState} {log :
 /-! ## The runtime failure notice -/
 
 /-- A durable commit before position `i` holds the notice runtime message at
-`aid` for the single call `call`. -/
-def NoticeBefore (log : List HostLabel) (i : Nat) (aid call : Term) : Prop :=
-  ∃ k < i, ∃ events sid, log[k]? = some (.commit events nil) ∧ noticeRecord sid aid call ∈ events
+`aid` of the attempt whose notice calls are `calls`, one per person. -/
+def NoticeBefore (log : List HostLabel) (i : Nat) (aid calls : Term) : Prop :=
+  ∃ k < i, ∃ events sid attempt, log[k]? = some (.commit events nil) ∧ noticeRecord sid aid attempt ∈ events ∧
+    calls = noticeCallsOf attempt
 
 /-- A machine in phase `notice_cleanup` holds a notice that a durable commit recorded. -/
 def MachineNoticed (log : List HostLabel) (machine : Term) : Prop :=
@@ -3122,7 +3124,7 @@ def MachineNoticed (log : List HostLabel) (machine : Term) : Prop :=
 /-- The mode facts of a pending dispatch. -/
 def ModeRecorded (log : List HostLabel) (i : Nat) (aid calls mode : Term) : Prop :=
   mode = b "model_turn" ∨
-    (mode = b "runtime_failure_notice" ∧ ∃ call, calls = list [call] ∧ NoticeBefore log i aid call)
+    (mode = b "runtime_failure_notice" ∧ NoticeBefore log i aid calls)
 
 def NoticeControl (log : List HostLabel) : Control → Prop
   | .idle => True
@@ -3140,14 +3142,14 @@ structure NoticeInv (log : List HostLabel) (σ : HostState) : Prop where
 
 theorem noticeBefore_mono {log extra : List HostLabel} {i i' : Nat} {aid call : Term}
     (h : NoticeBefore log i aid call) (le : i ≤ i') : NoticeBefore (log ++ extra) i' aid call := by
-  obtain ⟨k, lt, events, sid, at_, mem⟩ := h
-  exact ⟨k, by omega, events, sid, getElem?_old at_, mem⟩
+  obtain ⟨k, lt, events, sid, attempt, at_, mem, calls⟩ := h
+  exact ⟨k, by omega, events, sid, attempt, getElem?_old at_, mem, calls⟩
 
 theorem modeRecorded_mono {log extra : List HostLabel} {i i' : Nat} {aid calls mode : Term}
     (h : ModeRecorded log i aid calls mode) (le : i ≤ i') : ModeRecorded (log ++ extra) i' aid calls mode := by
-  rcases h with model | ⟨notice, call, eq, before⟩
+  rcases h with model | ⟨notice, before⟩
   · exact Or.inl model
-  · exact Or.inr ⟨notice, call, eq, noticeBefore_mono before le⟩
+  · exact Or.inr ⟨notice, noticeBefore_mono before le⟩
 
 theorem noticed_mono {log extra : List HostLabel} {m : Term} (h : MachineNoticed log m) :
     MachineNoticed (log ++ extra) m :=
@@ -3180,17 +3182,17 @@ theorem noticed_step (sources : StepSources) {log extra : List HostLabel} {s m e
       ModeRecorded (log ++ extra) (log ++ extra).length (mkey flags "aid") calls (mkey flags "mode") := by
   have facts := stepOK_facts step m' effs rfl
   refine ⟨fun hp => ?_, fun calls flags mem => ?_⟩
-  · rcases (facts.1 hp).1 with ⟨events, aid, sid, call, noticeIn, _, aidIs, assistant, callIs⟩ | ⟨pm, aidIs, callIs⟩
+  · rcases (facts.1 hp).1 with ⟨events, aid, sid, attempt, noticeIn, _, aidIs, assistant, callIs⟩ | ⟨pm, aidIs, callIs⟩
     · obtain ⟨k, lt, at_⟩ := labelled events _ noticeIn
       rw [aidIs, callIs]
-      exact ⟨k, lt, events, sid, at_, assistant⟩
+      exact ⟨k, lt, events, sid, attempt, at_, assistant, rfl⟩
     · rw [aidIs, callIs]
       exact noticeBefore_mono (noticed pm) (by simp)
   · cases sources.dispatch step mem with
     | modelTurn record nmid progress entry phase nextId fresh checked => exact Or.inl (model_mode _ _ _)
     | notice now events entry cleanup authorized =>
       rw [notice_flags_aid]
-      refine Or.inr ⟨by simp only [mkey_map_head], _, rfl, noticeBefore_mono (noticed entry.2) (by simp)⟩
+      refine Or.inr ⟨by simp only [mkey_map_head], noticeBefore_mono (noticed entry.2) (by simp)⟩
 
 theorem labelled_commit {log : List HostLabel} {pre post : List Term} {events : List Term} {opts mode : Term}
     (shape : StepShape (pre ++ commitEffect events opts mode :: post)) :
@@ -3287,17 +3289,18 @@ theorem noticeInv_run {cfg : HostConfig} {σ₀ σ : HostState} {log : List Host
   | refl => exact ⟨fun i aid calls mode h => by simp at h, by rw [init.1]; trivial⟩
   | step _ next ih => exact noticeInv_step stepSources ih next
 
-/-- B1 for the runtime failure notice: a notice dispatch at position `i`
+/-- B1 for the runtime failure notices: a notice dispatch at position `i`
 follows a durable commit, at `k < i`, of the kernel-built notice runtime
-message at the same `aid` for the dispatched call. -/
+message at the same `aid` of the attempt whose notice calls it dispatches,
+one per person of the stopped activation. -/
 theorem notice_after_durable_record {cfg : HostConfig} {σ₀ σ : HostState} {log : List HostLabel}
     (run : HostRun cfg σ₀ log σ) (init : HostInit σ₀) {i : Nat} {aid calls : Term}
     (at_ : log[i]? = some (.dispatch aid calls (b "runtime_failure_notice") false)) :
-    ∃ call, calls = list [call] ∧ ∃ k < i, ∃ events sid, log[k]? = some (.commit events nil) ∧
-      noticeRecord sid aid call ∈ events := by
-  rcases (noticeInv_run run init).dispatched i aid calls _ at_ with model | ⟨_, call, eq, before⟩
+    ∃ k < i, ∃ events sid attempt, log[k]? = some (.commit events nil) ∧
+      noticeRecord sid aid attempt ∈ events ∧ calls = noticeCallsOf attempt := by
+  rcases (noticeInv_run run init).dispatched i aid calls _ at_ with model | ⟨_, before⟩
   · exact absurd (text_inj.mp model) (by decide)
-  · exact ⟨call, eq, before⟩
+  · exact before
 
 /-- Every non-speculative dispatch is a model turn or the runtime failure notice. -/
 theorem dispatch_modes {cfg : HostConfig} {σ₀ σ : HostState} {log : List HostLabel}

@@ -72,6 +72,8 @@ defmodule CommaWeb.ProactivePeriodicRetryTest do
           :member_source_identity_mismatch,
           :member_source_unsupported,
           :missing_oauth,
+          :reauthorization_required,
+          {:missing_oauth, "OAuth connection requires reauthorization"},
           {:member_provider_error, "missing_scope"},
           {:member_provider_error, "token_revoked"},
           {:oauth_provider_http, 401},

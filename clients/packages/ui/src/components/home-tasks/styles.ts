@@ -23,8 +23,16 @@ export const homeTasksPanel = "comma-home-tasks-panel min-h-0 flex-1";
 /* A group of the board: its header row, then its cards. */
 export const homeTasksGroup = "flex flex-col pb-lg";
 
+export const homeTasksGroupRow = "relative flex items-center";
+
 export const homeTasksGroupHeader =
-  "flex h-7 w-full cursor-pointer items-center gap-sm rounded-sm border-0 bg-transparent px-xs text-left text-xs font-medium leading-4 text-tertiary outline-none transition-[background-color,color] hover:text-secondary focus-visible:shadow-focus-gray";
+  "flex h-7 w-full min-w-0 cursor-pointer items-center gap-sm rounded-sm border-0 bg-transparent px-xs text-left text-xs font-medium leading-4 text-tertiary outline-none transition-[background-color,color] hover:text-secondary focus-visible:shadow-focus-gray";
+
+export const homeTasksGroupReviewAction =
+  "absolute right-7 top-1/2 -translate-y-1/2 h-5 shrink-0 cursor-pointer rounded-full border-[0.5px] border-primary bg-primary px-sm text-xs font-medium leading-4 text-secondary shadow-xs outline-none transition-[background-color,color,border-color] hover:bg-secondary-hover hover:text-primary focus-visible:shadow-focus-gray";
+
+export const homeTasksSnoozedRestore =
+  "ml-auto shrink-0 cursor-pointer rounded-sm border-0 bg-transparent px-xs text-xs font-medium leading-4 text-tertiary outline-none hover:text-primary focus-visible:shadow-focus-gray";
 
 export const homeTasksGroupCount = "tabular-nums text-quaternary";
 

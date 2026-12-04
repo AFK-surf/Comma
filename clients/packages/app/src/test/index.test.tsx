@@ -1,3 +1,4 @@
+import { setHomeDeskEnabled } from "../components/home/homeDeskPreference";
 import type {
   CoreClient,
   ProductInboxItem,
@@ -601,6 +602,8 @@ describe("CommaApp", () => {
   });
 
   it("renders the Figma shell layout with the Home route", async () => {
+    // This test verifies the legacy 3-column Figma shell rails opt-out.
+    setHomeDeskEnabled(false);
     seedCommaSession();
     renderCommaApp();
     await settle();

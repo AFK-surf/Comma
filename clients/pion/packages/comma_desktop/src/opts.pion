@@ -1,0 +1,130 @@
+// The command line.
+//
+//   comma_desktop [--env staging|prod] [--api-base <url>] [--demo] [--data-dir <dir>] [--update-feed <url>] [<link>]
+//     <link>: a `comma://…` link the system opened the app with (Windows, Linux): the host says it to the app
+//   comma_desktop --smoke-test <url>   the whole chain against a scripted API, no window; JSON on stdout, exit 0 if it held
+//   comma_desktop --probe [<url>]      one unauthenticated HTTPS exchange with the API (TLS through the system trust store)
+//   comma_desktop --shots <dir>        the app's pages drawn offscreen (the demo account), light and dark
+
+import "comma_protocol"
+
+pub enum Mode {
+  Window
+  Demo
+  Smoke(String)
+  Probe(String)
+  Shots(String)
+  Help
+  Bad(String)
+}
+
+pub struct Opts {
+  pub mode : Mode
+  pub channel : comma_protocol::CommaChannel
+  // The dev channel's API origin (`--api-base`); empty for the channel's own.
+  pub api_base : String
+  pub data_dir : String
+  // The release feed Settings › Check for Updates asks (`--update-feed`, else COMMA_UPDATE_FEED); "" none.
+  pub update_feed : String
+}
+
+pub let USAGE : String = "usage: comma_desktop [--env staging|prod] [--api-base <url>] [--demo] [--data-dir <dir>] [--update-feed <url>] [<link>]\n       comma_desktop --smoke-test <url> | --probe [<url>] | --shots <dir>"
+
+// `args` without the program's name.
+pub fn parse_opts(args : Array[String]) -> Opts {
+  let mut mode = Mode::Window
+  let mut channel = comma_protocol::CommaChannel::Staging
+  let mut api_base = ""
+  let mut data_dir = ""
+  let mut update_feed = ""
+  let mut i = 0
+  let value = fn(at : Int) -> Option[String] { if at + 1 < args.length() { Some(args[at + 1]) } else { None } }
+  while i < args.length() {
+    let a = args[i]
+    if a == "--env" {
+      match value(i) {
+        Some("staging") => channel = comma_protocol::CommaChannel::Staging
+        Some("prod") => channel = comma_protocol::CommaChannel::Prod
+        Some(v) => return bad("unknown --env " + v)
+        None => return bad("--env needs staging or prod")
+      }
+      i = i + 2
+    } else if a == "--api-base" {
+      match value(i) {
+        Some(v) => {
+          api_base = v
+          channel = comma_protocol::CommaChannel::Dev
+        }
+        None => return bad("--api-base needs a URL")
+      }
+      i = i + 2
+    } else if a == "--data-dir" {
+      match value(i) {
+        Some(v) => data_dir = v
+        None => return bad("--data-dir needs a directory")
+      }
+      i = i + 2
+    } else if a == "--update-feed" {
+      match value(i) {
+        Some(v) => update_feed = v
+        None => return bad("--update-feed needs a URL")
+      }
+      i = i + 2
+    } else if a == "--demo" {
+      mode = Mode::Demo
+      i = i + 1
+    } else if a == "--smoke-test" {
+      match value(i) {
+        Some(v) => {
+          mode = Mode::Smoke(v)
+          api_base = v
+          channel = comma_protocol::CommaChannel::Dev
+        }
+        None => return bad("--smoke-test needs the API's URL")
+      }
+      i = i + 2
+    } else if a == "--probe" {
+      match value(i) {
+        Some(v) =>
+        if v.starts_with("http") {
+          mode = Mode::Probe(v)
+          i = i + 2
+        } else {
+          mode = Mode::Probe("")
+          i = i + 1
+        }
+        None => {
+          mode = Mode::Probe("")
+          i = i + 1
+        }
+      }
+    } else if a == "--shots" {
+      match value(i) {
+        Some(v) => mode = Mode::Shots(v)
+        None => return bad("--shots needs a directory")
+      }
+      i = i + 2
+    } else if a == "--help" || a == "-h" {
+      mode = Mode::Help
+      i = i + 1
+    } else if !a.starts_with("-") && a.contains("://") {
+      // (the link the app was started with: the host hands it over on its system channel, as for a running app)
+      i = i + 1
+    } else if a.starts_with("-psn_") {
+      // (macOS LaunchServices' process serial number, given to an app opened from the Finder)
+      i = i + 1
+    } else {
+      return bad("unknown argument " + a)
+    }
+  }
+  Opts::{ mode, channel, api_base, data_dir, update_feed }
+}
+
+fn bad(why : String) -> Opts {
+  Opts::{ mode: Mode::Bad(why), channel: comma_protocol::CommaChannel::Staging, api_base: "", data_dir: "", update_feed: "" }
+}
+
+// The API origin these options talk to.
+pub fn Opts::api(self : Opts) -> String {
+  comma_protocol::config_with_api_override(self.channel, self.api_base).api_base_url
+}

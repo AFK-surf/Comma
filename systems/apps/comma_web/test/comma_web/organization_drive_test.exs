@@ -337,12 +337,12 @@ defmodule CommaWeb.OrganizationDriveTest do
       %{
         agent_id: agent,
         group_id: group,
-        trusted_origin: task_message_origin(group, user["id"]),
         tool_disclosure:
           if(policy == "team_restricted",
             do: disclosure,
             else: %{"collaboration_policy" => policy}
-          )
+          ),
+        acting: {:person, task_message_origin(group, user["id"]), nil}
       }
     end
   end
@@ -410,7 +410,7 @@ defmodule CommaWeb.OrganizationDriveTest do
       |> Repo.update!()
 
     %{
-      tool: %{tool | trusted_origin: Principal.station_origin("device", user["id"])},
+      tool: %{tool | acting: {:person, Principal.station_origin("device", user["id"]), nil}},
       binding: binding,
       user: user
     }
@@ -425,7 +425,7 @@ defmodule CommaWeb.OrganizationDriveTest do
     %{
       agent_id: Ids.new_agent_id(group),
       group_id: group,
-      trusted_origin: %{"principal_ref" => %{"subject_id" => user["id"]}}
+      acting: {:person, %{"principal_ref" => %{"subject_id" => user["id"]}}, nil}
     }
   end
 

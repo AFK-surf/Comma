@@ -34,6 +34,7 @@ import { makeGuestModeModel, type GuestModeModel } from "./GuestModeModel";
 import { makeOverviewModel, type OverviewModel } from "./OverviewModel";
 import { makeSearchModel, type SearchModel } from "./adminSearch";
 import { makeOAuthClientsModel, type OAuthClientsModel } from "./OAuthClientsModel";
+import { makeOrganizationsModel, type OrganizationsModel } from "./OrganizationsModel";
 import { makeUsersModel, type UsersModel } from "./UsersModel";
 
 export type SectionView =
@@ -44,6 +45,7 @@ export type SectionView =
   | { readonly model: FreeRouterModelsModel; readonly section: "free-models" }
   | { readonly model: GuestModeModel; readonly section: "guest" }
   | { readonly model: OAuthClientsModel; readonly section: "oauth" }
+  | { readonly model: OrganizationsModel; readonly section: "organizations" }
   | { readonly model: OverviewModel; readonly section: "overview" }
   | { readonly model: UsersModel; readonly section: "users" };
 
@@ -65,6 +67,8 @@ export class AdminShell extends Context.Service<
     readonly select: (section: AdminSection) => Effect.Effect<void>;
     /** Opens the account's page in Users. */
     readonly openUser: (userId: string) => Effect.Effect<void>;
+    /** Opens the Organization's page in Organizations. */
+    readonly openOrganization: (orgId: string) => Effect.Effect<void>;
     readonly toggleSidebar: Effect.Effect<void>;
     readonly closeSidebar: Effect.Effect<void>;
   }
@@ -96,6 +100,8 @@ const makeView = (
       return Effect.map(makeGuestModeModel, (model) => ({ model, section }));
     case "oauth":
       return Effect.map(makeOAuthClientsModel, (model) => ({ model, section }));
+    case "organizations":
+      return Effect.map(makeOrganizationsModel, (model) => ({ model, section }));
     case "overview":
       return Effect.map(makeOverviewModel, (model) => ({ model, section }));
     case "users":
@@ -176,25 +182,34 @@ export const AdminShellLive = Layer.effect(
         }
       });
 
-    const openUser = (userId: string) =>
+    /** Opens a page inside `section`: the section's view reads `params` from the URL as it opens. */
+    const openPage = (section: AdminSection, params: Record<string, string>) =>
       Effect.gen(function* () {
         const href = yield* browser.href;
         const url = new URL(href);
-        const target = `${url.pathname}?${new URLSearchParams({ user: userId }).toString()}`;
-        if (target !== `${url.pathname}${url.search}`) yield* browser.push(target);
+        const target = new URL(adminSectionHref(section, href), url);
+        for (const [name, value] of Object.entries(params))
+          target.searchParams.set(name, value);
+        const path = `${target.pathname}${target.search}`;
+        if (path !== `${url.pathname}${url.search}`) yield* browser.push(path);
         yield* SubscriptionRef.update(
           state,
           (current): ShellState => ({
             ...current,
-            section: "users",
+            section,
             sidebarOpen: false,
           })
         );
-        if (lease) yield* showView("users");
+        if (lease) yield* showView(section);
       });
+
+    const openUser = (userId: string) => openPage("users", { user: userId });
+    const openOrganization = (orgId: string) =>
+      openPage("organizations", { org: orgId });
 
     const links = AdminShellLinks.of({
       openUser,
+      openCmftOrganization: (orgId) => openPage("cmft", { cmft_org: orgId }),
       applyRedeemCode: (target) =>
         Effect.gen(function* () {
           redeemTarget = target;
@@ -261,6 +276,7 @@ export const AdminShellLive = Layer.effect(
       search,
       select,
       openUser,
+      openOrganization,
       toggleSidebar: Effect.gen(function* () {
         const narrow = yield* browser.narrow;
         yield* SubscriptionRef.update(state, (current) =>

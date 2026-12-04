@@ -1,0 +1,143 @@
+// Made-up files the demo's Drive and the pictures show (a PNG screenshot stand-in, a Word document, a workbook and a
+// presentation), built here byte for byte: the PNG with Invar's `pixels::png`, the OOXML packages with `zip`'s
+// writer. Nothing of a person's is in them.
+
+import "ooxml_zip"
+import "pixels"
+
+///|
+/// A `w` × `h` PNG whose pixel at (x, y) is `rgb(x, y)` (0xRRGGBB, opaque): Invar's `pixels::png`.
+pub fn png_of(w : Int, h : Int, rgb : (Int, Int) -> Int) -> Bytes {
+  let rgba : FixedArray[Byte] = FixedArray::make(w * h * 4, b'\x00')
+  for y in 0..<h {
+    for x in 0..<w {
+      let c = rgb(x, y)
+      let at = (y * w + x) * 4
+      rgba[at] = ((c >> 16) & 0xFF).to_byte()
+      rgba[at + 1] = ((c >> 8) & 0xFF).to_byte()
+      rgba[at + 2] = (c & 0xFF).to_byte()
+      rgba[at + 3] = b'\xFF'
+    }
+  }
+  pixels::png(w, h, rgba)
+}
+
+fn mix(a : Int, b : Int, t : Double) -> Int {
+  let ch = fn(s : Int) { (((a >> s) & 0xFF).to_double() * (1.0 - t) + ((b >> s) & 0xFF).to_double() * t).to_int() }
+  (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+///|
+/// The demo's screenshot (home-1440x900.png, 288 × 180): a window's ground in a blue-to-violet wash, its rail, a
+/// panel with lines of text, and the deck's cards.
+pub fn sample_png() -> Bytes {
+  let w = 288
+  let h = 180
+  png_of(w, h, fn(x : Int, y : Int) {
+    let wash = mix(0xDCE7FF, 0xE9DDFF, (x + y).to_double() / (w + h).to_double())
+    if x < 40 {
+      // (the rail and its places)
+      if x >= 12 && x < 28 && (y - 20) % 22 < 12 && y >= 20 && y < 150 { 0x9AA8C8 } else { mix(wash, 0xFFFFFF, 0.35) }
+    } else if x >= 48 && x < 186 && y >= 12 && y < 168 {
+      // (the chat panel: its lines)
+      if y >= 28 && (y - 28) % 14 < 5 && x >= 60 && x < 60 + 100 - ((y / 14) % 4) * 18 { 0x5B6478 } else { 0xFFFFFF }
+    } else if x >= 194 && x < 278 && ((y >= 12 && y < 70) || (y >= 78 && y < 136)) {
+      // (the deck's two cards, their heads tinted)
+      if (y >= 12 && y < 26) || (y >= 78 && y < 92) { 0xF1EEFA } else if x >= 202 && x < 262 && y % 9 < 3 { 0xB6BCCB } else { 0xFFFFFF }
+    } else {
+      wash
+    }
+  })
+}
+
+fn package(parts : Array[(String, String)]) -> Bytes {
+  let z = ooxml_zip::ZipWriter::new()
+  for p in parts {
+    match z.add_file(p.0, p.1.to_bytes()) {
+      Ok(_) => ()
+      Err(_) => ()
+    }
+  }
+  match z.finish() {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+let ct_head : String = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+
+///|
+/// A Word document: a title, a heading, paragraphs, a bulleted list and a table.
+pub fn sample_docx() -> Bytes {
+  let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+  let para = fn(style : String, text : String) {
+    let pr = if style == "" { "" } else { "<w:pPr><w:pStyle w:val=\"" + style + "\"/></w:pPr>" }
+    "<w:p>" + pr + "<w:r><w:t xml:space=\"preserve\">" + text + "</w:t></w:r></w:p>"
+  }
+  let item = fn(text : String) { "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>" + text + "</w:t></w:r></w:p>" }
+  let cell = fn(text : String) { "<w:tc><w:p><w:r><w:t>" + text + "</w:t></w:r></w:p></w:tc>" }
+  let row = fn(a : String, b : String, c : String) { "<w:tr>" + cell(a) + cell(b) + cell(c) + "</w:tr>" }
+  let doc = ct_head + "<w:document " + w + "><w:body>" +
+    para("Title", "Q4 Report") +
+    para("", "Smoke Workspace · prepared for the quarterly review.") +
+    para("Heading1", "Highlights") +
+    item("12 pages checked, 2 style issues fixed") +
+    item("Desktop build signed and notarized") +
+    item("Inbox marks sync across devices") +
+    para("Heading1", "Numbers") +
+    "<w:tbl>" + row("Metric", "Q3", "Q4") + row("Tasks done", "184", "236") + row("Median reply", "41 s", "29 s") + "</w:tbl>" +
+    para("", "Next quarter: the phone app and Drive uploads.") +
+    "</w:body></w:document>"
+  package([
+    ("[Content_Types].xml", ct_head + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>"),
+    ("word/document.xml", doc),
+  ])
+}
+
+///|
+/// A workbook: one sheet with a header row, numbers and shared strings.
+pub fn sample_xlsx() -> Bytes {
+  let ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+  let strings = ["Region", "Q3", "Q4", "North", "South", "West"]
+  let sst = { let sb = StringBuilder(); for s in strings { sb.write_string("<si><t>" + s + "</t></si>") }; sb.to_string() }
+  let s = fn(r : String, i : Int) { "<c r=\"" + r + "\" t=\"s\"><v>\{i}</v></c>" }
+  let n = fn(r : String, v : String) { "<c r=\"" + r + "\"><v>" + v + "</v></c>" }
+  let sheet = ct_head + "<worksheet " + ns + "><sheetData>" +
+    "<row r=\"1\">" + s("A1", 0) + s("B1", 1) + s("C1", 2) + "</row>" +
+    "<row r=\"2\">" + s("A2", 3) + n("B2", "1200") + n("C2", "1450") + "</row>" +
+    "<row r=\"3\">" + s("A3", 4) + n("B3", "980") + n("C3", "1102") + "</row>" +
+    "<row r=\"4\">" + s("A4", 5) + n("B4", "760") + n("C4", "905") + "</row>" +
+    "</sheetData></worksheet>"
+  package([
+    ("[Content_Types].xml", ct_head + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>"),
+    ("xl/workbook.xml", ct_head + "<workbook " + ns + "><sheets><sheet name=\"Revenue\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+    ("xl/_rels/workbook.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+    ("xl/sharedStrings.xml", ct_head + "<sst " + ns + " count=\"6\" uniqueCount=\"6\">" + sst + "</sst>"),
+    ("xl/worksheets/sheet1.xml", sheet),
+  ])
+}
+
+///|
+/// A presentation: two slides, each a title and its points.
+pub fn sample_pptx() -> Bytes {
+  let ns = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\""
+  let shape = fn(ph : String, paras : Array[String]) {
+    let sb = StringBuilder()
+    sb.write_string("<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"s\"/><p:cNvSpPr/><p:nvPr>" + (if ph == "" { "" } else { "<p:ph type=\"" + ph + "\"/>" }) + "</p:nvPr></p:nvSpPr><p:txBody><a:bodyPr/>")
+    for t in paras {
+      sb.write_string("<a:p><a:r><a:t>" + t + "</a:t></a:r></a:p>")
+    }
+    sb.write_string("</p:txBody></p:sp>")
+    sb.to_string()
+  }
+  let slide = fn(title : String, points : Array[String]) {
+    ct_head + "<p:sld " + ns + "><p:cSld><p:spTree>" + shape("title", [title]) + shape("body", points) + "</p:spTree></p:cSld></p:sld>"
+  }
+  package([
+    ("[Content_Types].xml", ct_head + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>"),
+    ("ppt/presentation.xml", ct_head + "<p:presentation " + ns + "><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/><p:sldId id=\"257\" r:id=\"rId3\"/></p:sldIdLst></p:presentation>"),
+    ("ppt/_rels/presentation.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"slide\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId3\" Type=\"slide\" Target=\"slides/slide2.xml\"/></Relationships>"),
+    ("ppt/slides/slide1.xml", slide("Release plan", ["Desktop: signed builds", "Web: WebGL2 host"])),
+    ("ppt/slides/slide2.xml", slide("Next steps", ["Phone app beta", "Drive uploads"])),
+  ])
+}

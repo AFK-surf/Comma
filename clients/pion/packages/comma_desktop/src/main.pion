@@ -1,0 +1,271 @@
+// The Comma desktop app (Pion on Invar). Two threads:
+// - the render thread: Invar's window and frame loop, the headless core and its signals (comma_host's `NetApp`),
+//   comma_app's pages over its model, kept in step with the core by the bridge (comma_bridge); no IO, no `World`, no
+//   bearer;
+// - the net worker: comma_net's host (HTTPS/SSE, timers, the credential vault, the SQLite cache) (comma_host's
+//   `run_net`).
+// See opts.pion for the command line.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_protocol"
+import "comma_net"
+import "comma_ui"
+import "host"
+import "hostapi"
+import "ui"
+import "view"
+
+fn data_dir(w : World, opts : Opts) -> String {
+  if opts.data_dir != "" {
+    return opts.data_dir
+  }
+  let name = opts.channel.name()
+  if desktop_os() == DesktopOs::Windows {
+    // %LOCALAPPDATA%\Comma Pion\<channel> (per user, per machine: the sealed secrets never roam).
+    let base = match env_get(w, "LOCALAPPDATA") {
+      Some(x) => if x != "" { x } else { env_get(w, "USERPROFILE").unwrap_or(".") + "\\AppData\\Local" }
+      None => env_get(w, "USERPROFILE").unwrap_or(".") + "\\AppData\\Local"
+    }
+    return base + "\\Comma Pion\\" + name
+  }
+  let home = env_get(w, "HOME").unwrap_or(".")
+  if desktop_os() == DesktopOs::MacOS {
+    home + "/Library/Application Support/Comma Pion/" + name
+  } else {
+    match env_get(w, "XDG_DATA_HOME") {
+      Some(x) => if x != "" { x + "/comma-pion/" + name } else { home + "/.local/share/comma-pion/" + name }
+      None => home + "/.local/share/comma-pion/" + name
+    }
+  }
+}
+
+// The directory the executable is in: what the platform says (Windows: GetModuleFileNameW), Linux's /proc/self/exe,
+// else argv[0] (macOS gives an app opened from the Finder its full path), else the PATH entry that holds it.
+fn exe_dir(w : World) -> String {
+  match comma_net::exe_path() {
+    Some(p) => return parent_of(p)
+    None => ()
+  }
+  match fs_readlink(w, "/proc/self/exe") {
+    Ok(p) => return parent_of(p)
+    Err(_) => ()
+  }
+  let args = args_get(w)
+  if args.length() == 0 {
+    return "."
+  }
+  let a0 = args[0]
+  if a0.contains("/") {
+    return parent_of(a0)
+  }
+  match env_get(w, "PATH") {
+    Some(path) => {
+      for d in path.split(":") {
+        if d != "" && fs_exists(w, d + "/" + a0) {
+          return d
+        }
+      }
+    }
+    None => ()
+  }
+  "."
+}
+
+fn parent_of(p : String) -> String {
+  let mut i = p.length() - 1
+  // (`/`, and Windows' `\`)
+  while i >= 0 && p.code_unit_at(i) != 0x2F && p.code_unit_at(i) != 0x5C {
+    i = i - 1
+  }
+  if i < 0 { "." } else if i == 0 { "/" } else { p.slice(0, i) }
+}
+
+// Comma's faces: Inter for the app's words, Geist Mono for code (clients/packages/ui/src/fonts, made TrueType by
+// scripts/package.sh), carried in the package: `Comma.app/Contents/Resources/fonts` on macOS, `resources/fonts` beside
+// the executable in the Linux tarball and the Windows install (scripts/package-win.ps1). `COMMA_FONT` / `COMMA_MONO` (a
+// font file) take their place; with neither the system's faces stand in. Answers where they came from.
+pub fn use_fonts(w : World) -> String {
+  let dir = exe_dir(w)
+  let mut found = ""
+  for d in [dir + "/../Resources/fonts", dir + "/resources/fonts"] {
+    if found == "" && fs_exists(w, d + "/InterVariable.ttf") {
+      found = d
+    }
+  }
+  let pick = fn(env : String, file : String) -> String {
+    let o = ui::env(env)
+    if o != "" { o } else if found != "" { found + "/" + file } else { "" }
+  }
+  let inter = pick("COMMA_FONT", "InterVariable.ttf")
+  let mono = pick("COMMA_MONO", "GeistMono-Variable.ttf")
+  let ok_ui = inter != "" && ui::face_add(hostapi::face_ui, inter, weight=0)
+  let ok_code = mono != "" && ui::face_add(hostapi::face_code, mono, weight=0)
+  (if ok_ui { inter } else { "system" }) + " | " + (if ok_code { mono } else { "system" })
+}
+
+fn window(w : World, opts : Opts) -> Int {
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let queue : ui::EventQueue[comma_net::NetEvent] = ui::EventQueue::new()
+  let place = comma_host::Place::{
+    memory: false,
+    dir: data_dir(w, opts),
+    keychain_service: comma_net::KEYCHAIN_SERVICE + "." + opts.channel.name(),
+  }
+  let app = comma_host::NetApp::new(
+    host_info(opts.channel, comma_net::os_random_i64()),
+    calls,
+    opts.api_base,
+    fn(u : String) { let _ = hostapi::open_url(u) },
+    comma_bridge::apply_settings,
+  )
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
+  app.on_step(fn() { bridge.sync() })
+  // The worker's results reach the core before each frame, all of one frame's in one batch.
+  let _ = ui::on_before_frame(fn() { let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) }) })
+  // The shell (links, the tray, the global shortcut, notifications, login items, updates: shell.pion), its update
+  // checks on a thread of their own.
+  let (updates, update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let feed = if opts.update_feed != "" { opts.update_feed } else { env_get(w, "COMMA_UPDATE_FEED").unwrap_or("") }
+  let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { hostapi::log(s) })
+  let shell = install_shell(bridge, opts.channel, feed, updates, mini)
+  hostapi::window_setup(720.0, 520.0, 1280.0, 820.0, inset=true)
+  // (the net worker opens the vault and the cache only once the window is up: on Windows and Linux a second launch
+  // hands over to the running app inside `ui::run` (MBUI_SINGLE_INSTANCE=gui) and never reaches it, so it touches
+  // neither the session nor the cache)
+  let window_up : Channel[Bool] = Channel::new(1)
+  let mut said_up = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      if window_up.recv() == Some(true) {
+        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place)
+      }
+    })
+    spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
+    ui::run(
+      "Comma",
+      fn(root : view::View) {
+        if !said_up {
+          said_up = true
+          window_up.send(true)
+        }
+        comma_bridge::render_app(root, bridge)
+        comma_bridge::install_keys(root, bridge)
+        shell.follow(root)
+      },
+      theme=comma_ui::ui_theme,
+    )
+    // The window closed: the workers end (the net worker's streams' sockets shut down at once) and join with the scope.
+    updates.close()
+    if said_up {
+      app.quit()
+    } else {
+      window_up.send(false)
+    }
+  })
+  0
+}
+
+// The demo, its Mini Apps in the system's web view; `run_app` (COMMA_DEMO_APP) signed in and running that app at once
+// ("list": at Apps).
+fn demo(w : World, run_app : String) -> Int {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
+  app.on_step(fn() { bridge.sync() })
+  let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { let _ = w
+    io_println(s) })
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::MiniAppSlot(id) => mini.mount(slot, id)
+      _ => false
+    }
+  }))
+  app.start()
+  if run_app != "" {
+    bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+    bridge.act(comma_app_state::AppAction::SubmitEmail)
+    bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+    bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+    if run_app != "list" {
+      bridge.act(comma_app_state::AppAction::RunApp(Some(run_app)))
+      // (COMMA_DEMO_GRAB: what the app's page shows, once it is up, written there as a PNG)
+      let grab = env_get(w, "COMMA_DEMO_GRAB").unwrap_or("")
+      if grab != "" {
+        let frames : Array[Int] = []
+        let _ = ui::on_before_frame(fn() {
+          if frames.length() > 1000 {
+            return
+          }
+          frames.push(0)
+          if frames.length() < 60 {
+            ui::wake_after(30.0)
+            return
+          }
+          match mini.grab_page(run_app) {
+            Some(png) => {
+              for _i in 0..<1000 {
+                frames.push(0)
+              }
+              if png.length() > 0 {
+                let _ = fs_write_bytes(w, grab, png)
+              }
+              io_println("mini app " + run_app + ": page grabbed (" + png.length().to_string() + " bytes) to " + grab)
+            }
+            None => ui::wake_after(100.0)
+          }
+        })
+      }
+    }
+  }
+  hostapi::window_setup(720.0, 520.0, 1280.0, 820.0, inset=true)
+  ui::run(
+    "Comma (demo)",
+    fn(root : view::View) {
+      comma_bridge::render_app(root, bridge)
+      comma_bridge::install_keys(root, bridge)
+    },
+    theme=comma_ui::ui_theme,
+  )
+  0
+}
+
+pub fn main(world : World) -> Int {
+  let args = args_get(world)
+  let rest : Array[String] = []
+  for i, a in args {
+    if i > 0 {
+      rest.push(a)
+    }
+  }
+  let opts = parse_opts(rest)
+  match opts.mode {
+    Mode::Help => {
+      io_println(USAGE)
+      0
+    }
+    Mode::Bad(why) => {
+      io_println(why + "\n" + USAGE)
+      2
+    }
+    Mode::Probe(u) => probe(world, if u == "" { opts.api() } else { u })
+    Mode::Smoke(u) => smoke(world, u)
+    Mode::Shots(dir) => {
+      host::install()
+      let faces = use_fonts(world)
+      shots(dir, faces)
+    }
+    Mode::Demo => {
+      host::install()
+      let _ = use_fonts(world)
+      demo(world, env_get(world, "COMMA_DEMO_APP").unwrap_or(""))
+    }
+    Mode::Window => {
+      host::install()
+      let _ = use_fonts(world)
+      window(world, opts)
+    }
+  }
+}

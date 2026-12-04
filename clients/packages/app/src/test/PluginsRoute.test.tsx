@@ -115,6 +115,8 @@ type Script = {
   /** Every plugin page's personal sources (none said: none read yet). */
   personalSources?: PluginSourcesValue;
   mcpServers: McpServersValue;
+  /** The workspace the app works in (none said: no workspace selected). */
+  workspace?: { id: string; groupId: string; name: string; kind?: string };
 };
 
 let script: Script;
@@ -198,6 +200,10 @@ function scriptedCore() {
           );
         case "mcpServers":
           return script.mcpServers;
+        case "workspace":
+          return script.workspace
+            ? { status: "ready", workspace: script.workspace, selected: true }
+            : undefined;
         default:
           return undefined;
       }
@@ -439,6 +445,22 @@ describe("PluginsRoute", () => {
     expect(screen.queryByRole("dialog", { name: "Connect Lark" })).toBeNull();
   });
 
+  it("keeps a selected team workspace still being set up while its catalog falls back to another", async () => {
+    script.workspace = {
+      id: "wsp_team",
+      groupId: "grp_team",
+      name: "Acme",
+      kind: "team",
+    };
+    script.catalog = [notionPlugin];
+    render(<PluginsRoute />);
+    await flush();
+
+    // The catalog is of WS, the first workspace that can have plugins: the app stays in the team workspace.
+    expect(screen.getByRole("heading", { name: "Installed" })).toBeVisible();
+    expect(core.sentTo("workspace.select")).toEqual([]);
+  });
+
   it("reports loading until the plugin catalog is ready", async () => {
     script.catalog = { status: "loading" };
     render(<PluginsRoute />);
@@ -668,6 +690,55 @@ describe("PluginsRoute", () => {
     expect(
       screen.getByText("The service isn’t available right now. Try again in a moment.")
     ).toBeVisible();
+  });
+
+  it("says why a member's own sign-in was refused before it began, and who fixes it", async () => {
+    // The core says a refusal in the server's first answer as a failed scan
+    // (core test: "says why a Team member's sign-in was refused before it began").
+    const user = setupUser();
+    const refusals = [
+      [
+        "member_not_in_directory",
+        "Your organization's directory has no account with your Comma email. Ask your admin to add this email to your account there, or sign in to Comma with your work email.",
+      ],
+      [
+        "directory_unavailable",
+        "Comma couldn't look you up in your organization's directory. Ask your admin to add the contact:user.id:readonly permission to the organization's app and publish a new version.",
+      ],
+      [
+        "linear organization app is not configured",
+        "Your organization hasn't set up an app for this sign-in. Ask your admin to set one up in Comma for Teams under Settings → Integrations → OAuth apps.",
+      ],
+      [
+        "member_email_missing",
+        "Your Comma account has no email to match. Sign in to Comma with your work email.",
+      ],
+    ] as const;
+    answers["plugin.install"] = () => {
+      notify({
+        kind: "scan_failed",
+        origin: "plugins",
+        plugin: "linear",
+        scan: "failed",
+        scanStep: "member",
+        message: refusals[core.sentTo("plugin.install").length - 1]![0],
+      });
+      return {};
+    };
+    render(
+      <>
+        <PluginsRoute />
+        <Toaster />
+      </>
+    );
+    await flush();
+
+    for (const [code, words] of refusals) {
+      await user.click(screen.getByRole("button", { name: "Add Linear" }));
+      await flush();
+      expect(screen.getByText(words)).toBeVisible();
+      expect(screen.queryByText(code)).toBeNull();
+    }
   });
 
   it("says why an install failed in the reader's words, never the server's code", async () => {

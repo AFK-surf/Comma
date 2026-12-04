@@ -239,14 +239,14 @@ defmodule SalixAgent.AgentManagementTest do
       }
     end
 
-    lead = SalixAgent.OAuthCredentials.acting_for(%{trusted_origin: origin.("ou_lead")})
+    lead = SalixAgent.OAuthCredentials.origin_person(origin.("ou_lead"))
 
     SalixAgent.TestSupport.create_control_group!(ctx.group, %{
       "strict_governance" => true,
       "lead_principals" => [lead]
     })
 
-    for caller <- [ctx.ctx, Map.put(ctx.ctx, :trusted_origin, origin.("ou_other"))],
+    for caller <- [ctx.ctx, Map.put(ctx.ctx, :acting, {:person, origin.("ou_other"), nil})],
         change <- [%{"name" => "Renamed"}, %{"purpose" => "Something else"}] do
       assert {:error, %{"code" => "swarm_identity_locked"}} =
                AgentManagement.run(:update, Map.put(change, "agent_id", id), caller)
@@ -259,7 +259,7 @@ defmodule SalixAgent.AgentManagementTest do
              AgentManagement.run(
                :update,
                %{"agent_id" => id, "name" => "Renamed"},
-               Map.put(ctx.ctx, :trusted_origin, origin.("ou_lead"))
+               Map.put(ctx.ctx, :acting, {:person, origin.("ou_lead"), nil})
              )
   end
 

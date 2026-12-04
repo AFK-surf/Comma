@@ -1,0 +1,160 @@
+// What every page of comma_app shares: Comma's messages by name (comma_i18n), Comma's icons by their React export
+// name (iconRegistry.ts), the task status mapping onto comma_ui's, and small nodes the pages repeat.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "paint"
+import "pixels"
+import "signals"
+import "view"
+
+// (the locale the pages speak; the app sets it from the person's preference)
+let locale_said : signals::Signal[comma_i18n::Locale] = signals::signal(comma_i18n::Locale::En)
+
+///|
+/// The locale from now on.
+pub fn set_locale(l : comma_i18n::Locale) -> Unit {
+  locale_said.set(l)
+}
+
+///|
+/// The locale the pages speak now.
+pub fn locale() -> comma_i18n::Locale {
+  locale_said.get()
+}
+
+///|
+/// Comma's message `name` (packages/i18n messages) in the locale now, `args` filled in; the name itself where the
+/// catalogs have none (a page's own words a test would catch).
+pub fn msg(name : String, args~ : Array[(String, String)] = []) -> String {
+  match comma_i18n::key_named(name) {
+    Some(k) => comma_i18n::format(locale(), k, args)
+    None => name
+  }
+}
+
+///|
+/// Words a React component writes itself in English and Chinese (`isZh ? … : …`), by the locale now.
+pub fn en_zh(en : String, zh : String) -> String {
+  if locale() == comma_i18n::Locale::ZhCn { zh } else { en }
+}
+
+///|
+/// The glyph Comma's icon set names `export_name` (iconRegistry.ts, e.g. "CopyIcon"); Central's placeholder where
+/// there is none.
+pub fn ic(export_name : String) -> comma_icons::Icon {
+  comma_icons::icon_named(export_name).unwrap_or(comma_icons::outlined_square_placeholder)
+}
+
+///|
+/// comma_ui's status for a task's bucket.
+pub fn status_of(s : comma_app_state::TaskState) -> comma_ui::TaskStatus {
+  match s {
+    comma_app_state::TaskState::InProgress => comma_ui::TaskStatus::InProgress
+    comma_app_state::TaskState::NeedsReview => comma_ui::TaskStatus::NeedsReview
+    comma_app_state::TaskState::Done => comma_ui::TaskStatus::Done
+    comma_app_state::TaskState::Cancelled => comma_ui::TaskStatus::Cancelled
+    comma_app_state::TaskState::Loops => comma_ui::TaskStatus::Loops
+  }
+}
+
+///|
+/// Words in `role` at `weight` in `ink` in `parent`, on one line unless `wrap`. The node.
+pub fn words_node(
+  parent : view::View,
+  words : () -> String,
+  role : comma_tokens::TypeRole,
+  ink : () -> Int64,
+  weight~ : Int = comma_tokens::weight_regular,
+  wrap~ : Bool = false,
+  max_lines~ : Int = 0,
+) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    if wrap {
+      // (wrapping words take the width they are given, never their one-line width)
+      let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    }
+    let _ = w.words(view::Live::By(words), look=comma_ui::words_in(role, weight=weight, wrap=wrap, max_lines=max_lines)).ink(view::Live::By(ink))
+  })
+}
+
+///|
+/// A type role of `size` px on a `line` px line, `tracking` ems (a component's own `text-[13.5px] leading-…`).
+pub fn role_of(size : Double, line : Double, tracking~ : Double = 0.0) -> comma_tokens::TypeRole {
+  comma_tokens::TypeRole::{ size, line, tracking }
+}
+
+///|
+/// A box `w` × `h` in `parent` that takes no room's change (a fixed gap or slot). The node.
+pub fn gap_node(parent : view::View, w~ : Double = 0.0, h~ : Double = 0.0) -> view::View {
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h))).shrink(view::Live::Is(0.0))
+  })
+}
+
+///|
+/// A box in `parent` that grows to take the room left along its row or column.
+pub fn spring_node(parent : view::View) -> view::View {
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+  })
+}
+
+///|
+/// Comma's login mark (BrandMarks.tsx CommaMark), `side` across in `ink`.
+pub fn comma_mark_node(parent : view::View, side : Double, ink : () -> Int64) -> view::View {
+  comma_ui::icon_node(parent, comma_icons::brand_comma_mark, side, ink, label="Comma")
+}
+
+///|
+/// The Google mark (BrandMarks.tsx GoogleBrandMark) in its four colours, `side` across.
+pub fn google_mark_node(parent : view::View, side : Double) -> view::View {
+  parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .shapes(view::Live::By(fn() {
+      let k = side / 24.0
+      let out : Array[paint::Shape] = []
+      for part in comma_icons::brand_google {
+        let (dx, dy, d, color) = part
+        let outlines : Array[(Array[Double], Bool)] = []
+        for sub in pixels::svg_path(d, k * b.pixel_scale()) {
+          let (pts, closed) = sub
+          let o : Array[Double] = []
+          let mut j = 0
+          while j + 1 < pts.length() {
+            o.push((pts[j] + dx) * k)
+            o.push((pts[j + 1] + dy) * k)
+            j += 2
+          }
+          outlines.push((o, closed))
+        }
+        out.push(paint::shape_of(outlines, fill=color))
+      }
+      out
+    }))
+  })
+}
+
+///|
+/// A spinner-free task status glyph (comma_ui's status icon) for `s`, `side` across.
+pub fn status_glyph_node(parent : view::View, s : comma_app_state::TaskState, side : Double) -> view::View {
+  let st = status_of(s)
+  comma_ui::icon_node(parent, st.glyph(), side, fn() { st.look().1 })
+}
+
+///|
+/// A press target in `parent` read out as a button named `label`, drawing what `body` makes; `press` as it is pressed.
+pub fn plain_button(parent : view::View, label : () -> String, press : () -> Unit, body : (view::View) -> Unit) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
+    body(b)
+    comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+  })
+}

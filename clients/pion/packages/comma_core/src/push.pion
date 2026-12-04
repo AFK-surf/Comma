@@ -1,0 +1,141 @@
+// The phone's push token, registered with Comma for the session signed in now (`clients/packages/core/src/
+// notifications.ts` `registerDevice` :138 / `unregisterDevice` :152). A registration names the session it is for: one
+// asked under a lease that is no longer the current one is dropped (the host's gate refuses it too), so a token never
+// lands on the next account; delivery ends on its own with the session. The server takes APNs tokens only: an FCM
+// token fails `unsupported` here, before any request.
+//
+// Bounds: one registration request at a time; the same token for the same session is not sent twice.
+
+import "comma_protocol"
+import "json"
+
+pub struct PushView {
+  // apns | fcm, once one was asked for
+  pub service : Option[String]
+  // unregistered | registering | registered | unregistering | failed
+  pub status : String
+  pub registration_id : Option[String]
+  pub error : Option[String]
+}
+
+pub fn Core::push(self : Core) -> PushView {
+  let s = self.live.push
+  let (status, id, error) = match s.status {
+    PushStatus::Unregistered => ("unregistered", None, None)
+    PushStatus::Registering => ("registering", None, None)
+    PushStatus::Registered(id) => ("registered", Some(id), None)
+    PushStatus::Unregistering => ("unregistering", None, None)
+    PushStatus::PushFailed(e) => ("failed", None, Some(e))
+  }
+  PushView::{
+    service: match s.service {
+      Some(x) => Some(x.name())
+      None => None
+    },
+    status,
+    registration_id: id,
+    error,
+  }
+}
+
+pub fn Core::version_push(self : Core) -> Int {
+  self.live.ver_push
+}
+
+fn Core::bump_push(self : Core) -> Unit {
+  self.live.ver_push = self.live.ver_push + 1
+}
+
+fn Core::push_failed(self : Core, code : String) -> Unit {
+  self.live.push.status = PushStatus::PushFailed(code)
+  self.bump_push()
+}
+
+fn Core::register_push(self : Core, service : comma_protocol::PushService, device : comma_protocol::PushDevice) -> Unit {
+  let s = self.live.push
+  s.service = Some(service)
+  match service {
+    comma_protocol::PushService::Fcm => return self.push_failed("unsupported")
+    comma_protocol::PushService::Apns => ()
+  }
+  let lease = match self.lease() {
+    Some(l) => l
+    None => return self.push_failed("signed_out")
+  }
+  let w = match self.current_ws() {
+    Some(w) => w
+    None => return self.push_failed("no_workspace")
+  }
+  let same = s.session == lease.session_id && s.token == device.token && s.environment == device.environment
+  match s.status {
+    PushStatus::Registered(_) => if same { return }
+    PushStatus::Registering => if same { return }
+    _ => ()
+  }
+  let target = comma_protocol::PushTarget::{
+    token: device.token,
+    environment: device.environment,
+    workspace_id: w.id,
+    group_id: w.group_id,
+    bundle_id: device.bundle_id,
+    locale: device.locale,
+  }
+  let body = match comma_protocol::push_device_body(target) {
+    Ok(b) => b
+    Err(_) => return self.push_failed("invalid")
+  }
+  if self.live_request("POST", comma_protocol::NOTIFICATION_DEVICES_PATH, Some(body), LiveReq::PushRegister(lease.session_id, device.token)) {
+    s.session = lease.session_id
+    s.token = device.token
+    s.environment = device.environment
+    s.status = PushStatus::Registering
+    self.bump_push()
+  }
+}
+
+fn Core::on_push_registered(self : Core, session : String, token : String, r : Result[json::Json, String]) -> Unit {
+  let s = self.live.push
+  // Answered for another session or another token: not this one's.
+  let current = match self.lease() {
+    Some(l) => l.session_id == session
+    None => false
+  }
+  if !current || s.session != session || s.token != token {
+    return
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_push_registration(v, "$") {
+      Ok(id) => s.status = PushStatus::Registered(id)
+      Err(_) => s.status = PushStatus::PushFailed("bad_response")
+    }
+    Err(code) => s.status = PushStatus::PushFailed(code)
+  }
+  self.bump_push()
+}
+
+fn Core::unregister_push(self : Core) -> Unit {
+  let s = self.live.push
+  match s.status {
+    PushStatus::Unregistering => return
+    _ => ()
+  }
+  if self.live_request("DELETE", comma_protocol::NOTIFICATION_DEVICES_PATH, None, LiveReq::PushUnregister) {
+    s.status = PushStatus::Unregistering
+    self.bump_push()
+  }
+}
+
+fn Core::on_push_unregistered(self : Core, error : Option[String]) -> Unit {
+  let s = self.live.push
+  match error {
+    None => {
+      s.status = PushStatus::Unregistered
+      s.session = ""
+      s.token = ""
+      s.environment = ""
+    }
+    Some(code) => s.status = PushStatus::PushFailed(code)
+  }
+  self.bump_push()
+}

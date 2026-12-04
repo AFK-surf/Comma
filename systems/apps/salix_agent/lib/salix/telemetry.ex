@@ -96,8 +96,11 @@ defmodule Salix.Telemetry do
     # rejected also counts refused addresses and relays, unavailable also a
     # missing gateway or a full one. Hosts, users, addresses and fingerprints
     # stay out of labels.
+    # cmft_mcp_tool_call: how long a CMFT machine's tool call takes in the
+    # CFT MCP request, and whether it succeeds (ok), fails as a tool (error)
+    # or does not run or keep its effects (failed).
     "salix_agent" =>
-      ~w(browser_command browser_storage_checkpoint conversation_log_consume conversation_log_admit session_fence round_config_refresh session_kernel session_history_recent session_history_index session_history_discovery activation round lease claim schedule prepared_blob_cleanup provider_reply_obligation_rejection router_wait_yield session_work_notification_admission session_work_notification_wake loop_host_call loop_notify loop_event loop_build loop_reconcile loop_host_restart spinfoam_build script_run web_http_request ssh_connect ssh_connect_tailcat decide other),
+      ~w(cmft_mcp_tool_call browser_command browser_storage_checkpoint conversation_log_consume conversation_log_admit session_fence round_config_refresh session_kernel session_history_recent session_history_index session_history_discovery activation round lease claim schedule prepared_blob_cleanup provider_reply_obligation_rejection session_work_notification_admission session_work_notification_wake loop_host_call loop_notify loop_event loop_build loop_reconcile loop_host_restart spinfoam_build script_run web_http_request ssh_connect ssh_connect_tailcat decide other),
     "salix_env" =>
       ~w(connector_metadata connector_heartbeat runtime_auth_read runtime_auth_status runtime_auth_verify runtime_auth_login_start runtime_auth_login_cancel runtime_auth_input_begin runtime_auth_input_submit runtime_auth_input_cancel other),
     "salix_calendar" => ~w(source_sync source_transition watch other),

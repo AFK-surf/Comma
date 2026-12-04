@@ -1,0 +1,287 @@
+// comma_app's surfaces beyond showing (W8-C): an Office document read from its OOXML package, Drive's previews drawn
+// from a file's bytes, its type filter, a download and an upload asked, the composer's attachments and voice, Back
+// to bottom, Home's decisions marked done or snoozed and Show more, the Tasks filter, a task's link and outline, the
+// recent tasks, Plugins' live search, Manage and Try in Chat, and the Chat Sidebar's browser tabs.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn tester(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
+  comma_ui::set_dark(Some(false))
+  ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
+}
+
+fn words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn seen(t : ui::Tester, w : String) -> Bool {
+  words(t).contains(w)
+}
+
+fn all_words(t : ui::Tester) -> String {
+  words(t).join(" | ")
+}
+
+fn effects_of(m : comma_app_state::AppModel) -> Array[comma_app_state::Effect] {
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  fx
+}
+
+fn surface(a : comma_app_state::SurfaceAct) -> comma_app_state::AppAction {
+  comma_app_state::AppAction::Surface(a)
+}
+
+test "Office: a Word document's headings, list, table; a workbook's sheet; a presentation's slides; old formats said" {
+  match read_office("Q4-report.docx", sample_docx()) {
+    OfficeDoc::WordDoc(blocks) => {
+      debug_assert(blocks[0] == WordBlock::WordHeading(1, "Q4 Report"), "the title")
+      debug_assert(blocks.contains(WordBlock::WordHeading(1, "Highlights")) && blocks.contains(WordBlock::WordItem("Desktop build signed and notarized")), "a heading and a list item")
+      let mut table = false
+      for b in blocks {
+        match b {
+          WordBlock::WordTable(rows) => table = rows.length() == 3 && rows[1] == ["Tasks done", "184", "236"]
+          _ => ()
+        }
+      }
+      debug_assert(table, "the table's rows and cells")
+    }
+    _ => debug_assert(false, "a Word document")
+  }
+  match read_office("revenue.xlsx", sample_xlsx()) {
+    OfficeDoc::SheetDoc(sheets) => {
+      debug_assert(sheets.length() == 1 && sheets[0].name == "Revenue" && !sheets[0].cut, "one sheet")
+      debug_assert(sheets[0].rows[0] == ["Region", "Q3", "Q4"] && sheets[0].rows[2] == ["South", "980", "1102"], "shared strings and numbers")
+    }
+    _ => debug_assert(false, "a workbook")
+  }
+  match read_office("release-plan.pptx", sample_pptx()) {
+    OfficeDoc::SlideDoc(slides) => {
+      debug_assert(slides.length() == 2 && slides[0].title == "Release plan" && slides[1].lines == ["Phone app beta", "Drive uploads"], "the slides in order")
+    }
+    _ => debug_assert(false, "a presentation")
+  }
+  debug_assert(read_office("old.doc", sample_docx()) == OfficeDoc::OfficeUnread(msg("file_preview_unavailable")), "the old binary formats are not read")
+  debug_assert(read_office("broken.docx", "not a zip".to_bytes()) == OfficeDoc::OfficeUnread(msg("file_preview_failed")), "bytes that are no package")
+  debug_assert(column_of("C12") == 2 && column_of("AA3") == 26 && column_name(27) == "AB", "cell references")
+  let png = sample_png()
+  debug_assert(png.length() > 33 && png[1] == b'P' && png[12] == b'I' && png[18].to_int() * 256 + png[19].to_int() == 288, "a PNG 288 wide")
+}
+
+test "Drive: the image and the Word document previewed from their bytes; the type filter; a download and an upload asked" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let fx = effects_of(m)
+  let bytes : Map[String, Bytes] = Map::new()
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] {
+    match bytes.get(id) {
+      Some(b) => Some(Ok(b))
+      None => None
+    }
+  }))
+  let t = tester(m)
+  t.run_shown(600.0)
+  // (the image: its glyph while read, then its picture)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-shot")))
+  t.run_shown(400.0)
+  // (a small picture: the Tester's host takes at most 4 KB handed over at once)
+  bytes.set("f-shot", png_of(4, 4, fn(_x : Int, _y : Int) { 0x3366CC }))
+  m.act(surface(comma_app_state::SurfaceAct::FilesRead))
+  t.run_shown(400.0)
+  let mut picture = false
+  for d in t.drawn() {
+    match d.image {
+      Some(i) => if i.0 == "mem:comma-drive/f-shot" { picture = true }
+      None => ()
+    }
+  }
+  debug_assert(picture, "the PNG drawn as a picture")
+  // (the Word document: loading, then its words)
+  m.act(comma_app_state::AppAction::OpenDrivePath(["reports"]))
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-q4")))
+  t.run_shown(400.0)
+  debug_assert(seen(t, msg("file_preview_loading")), "loading: \{all_words(t)}")
+  bytes.set("f-q4", sample_docx())
+  m.act(surface(comma_app_state::SurfaceAct::FilesRead))
+  t.run_shown(400.0)
+  debug_assert(seen(t, "Q4 Report") && seen(t, "Highlights") && seen(t, "Tasks done") && seen(t, "236"), "the document drawn: \{all_words(t)}")
+  // (Download: a transfer row, the save asked of the host)
+  let _ = t.drive("tap " + msg("drive_preview_download", args=[("fileName", "Q4-report.docx")]))
+  t.run_shown(300.0)
+  debug_assert(m.ui.transfers.get().length() == 1 && m.ui.transfers.get()[0].stage == comma_app_state::TransferStage::Moving, "a download under way")
+  let mut save = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SaveFile(_, "f-q4", "Q4-report.docx")) => save = true
+      _ => ()
+    }
+  }
+  debug_assert(save, "the save asked")
+  m.act(surface(comma_app_state::SurfaceAct::TransferSaid(m.ui.transfers.get()[0].id, comma_app_state::TransferStage::Moved("Saved to Downloads"))))
+  m.act(surface(comma_app_state::SurfaceAct::ToggleTransfers))
+  t.run_shown(400.0)
+  debug_assert(seen(t, msg("drive_transfers_title")) && seen(t, "Q4-report.docx"), "the Transfers panel: \{all_words(t)}")
+  // (the type filter: images only, then All again)
+  m.act(comma_app_state::AppAction::OpenDrivePath([]))
+  m.act(surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterImages)))
+  t.run_shown(400.0)
+  debug_assert(seen(t, "home-1440x900.png") && !seen(t, "greet.ts") && !seen(t, "reports"), "images only: \{all_words(t)}")
+  m.act(surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterAll)))
+  t.run_shown(400.0)
+  debug_assert(seen(t, "greet.ts") && seen(t, "reports"), "all again")
+  // (Add files › Upload files: the picker asked; picked, the rows refused as the host says)
+  t.tap_text(msg("drive_toolbar_add_files"))
+  t.run_shown(300.0)
+  t.tap_text(msg("drive_add_menu_upload_files"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickUpload))), "the picker asked")
+  m.act(surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickUpload, [comma_app_state::PickedFile::{ name: "notes.txt", size: 12L }])))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::UploadFiles("s-smoke", [], [m.ui.transfers.get()[1].id]))), "the upload asked")
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "Chat: attachments go with the message once uploaded; voice asks the host; the inline task opens; Back to bottom" {
+  let m = comma_app_state::AppModel::new(chat=comma_app_state::fixture_home_chat())
+  let fx = effects_of(m)
+  let t = tester(m)
+  t.run_shown(800.0)
+  let _ = t.drive("tap " + msg("ui_ai_add_attachment"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickAttach))), "the picker asked")
+  m.act(surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [comma_app_state::PickedFile::{ name: "plan.pdf", size: 2048L }])))
+  t.run_shown(300.0)
+  let a = m.ui.attachments.get()[0]
+  debug_assert(seen(t, "plan.pdf") && a.thread == "home", "the strip: \{all_words(t)}")
+  // (still uploading: nothing sent, said)
+  m.act(comma_app_state::AppAction::Send("Read this"))
+  debug_assert(m.ui.notice.get() != None && m.ui.attachments.get().length() == 1, "held while uploading")
+  m.act(surface(comma_app_state::SurfaceAct::AttachmentSaid(a.id, comma_app_state::AttachStage::Attached("/uploads/abc-plan.pdf"))))
+  m.act(comma_app_state::AppAction::Send("Read this"))
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Read this\n\nAttached files in your workspace:\n- plan.pdf (workspace file: /uploads/abc-plan.pdf)")), "sent with its file listed")
+  debug_assert(m.ui.attachments.get().length() == 0, "the strip empties")
+  // (voice: listening asked; the host cannot: the button stands down, said)
+  m.act(surface(comma_app_state::SurfaceAct::ToggleVoice))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::StartVoice)) && m.ui.voice.get() == comma_app_state::VoiceState::VoiceListening, "listening")
+  m.act(surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable("no microphone"))))
+  debug_assert(m.ui.voice.get() == comma_app_state::VoiceState::VoiceIdle && (match m.ui.notice.get() { Some(n) => n.detail == "no microphone"; None => false }), "unavailable said")
+  t.run_shown(300.0)
+  // (the inline task chip opens its task)
+  t.tap_text("冒烟任务")
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), "the task opened")
+  t.dispose()
+  // (Back to bottom: shown while the thread is above its end, and it goes there)
+  let m2 = comma_app_state::AppModel::new(chat=comma_app_state::fixture_home_chat(), h=600.0)
+  let t2 = tester(m2, h=600.0)
+  t2.run_shown(800.0)
+  if seen(t2, msg("chat_back_to_bottom")) {
+    t2.tap_text(msg("chat_back_to_bottom"))
+    t2.run_shown(800.0)
+    debug_assert(!seen(t2, msg("chat_back_to_bottom")), "at the end, the pill goes")
+  }
+  t2.dispose()
+}
+
+test "Home: a decision marked done leaves, a snoozed one sleeps, Show more unfolds, Refresh asks, the dock folds" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  let t = tester(m)
+  t.run_shown(800.0)
+  let before = m.review_tasks().length()
+  debug_assert(before > 0, "a decision to make")
+  let first = m.review_tasks()[0]
+  t.tap_text(msg("home_review_show_more"))
+  t.run_shown(300.0)
+  debug_assert(seen(t, msg("home_review_show_less")), "unfolded")
+  t.tap_text("Mark as done")
+  t.run_shown(400.0)
+  debug_assert(m.review_tasks().length() == before - 1 && !m.review_tasks().contains(first), "marked done")
+  debug_assert(match m.ui.notice.get() { Some(n) => n.title == msg("home_review_marked_done", args=[("title", first.title)]); None => false }, "said")
+  m.act(surface(comma_app_state::SurfaceAct::UndoReviewDone(first.id)))
+  m.act(surface(comma_app_state::SurfaceAct::SnoozeReview(first.id, comma_app_state::fixture_now_ms + 3600000L)))
+  debug_assert(!m.review_tasks().contains(first), "snoozed")
+  m.act(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms + 3600001L))
+  debug_assert(m.review_tasks().contains(first), "back when its time comes")
+  let _ = t.drive("tap " + msg("common_refresh"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::RefreshHome)), "Refresh asked")
+  let _ = t.drive("tap " + msg("home_workers_dock_collapse"))
+  t.run_shown(300.0)
+  debug_assert(!seen(t, "整理 Q4 季度报告"), "the dock folded: \{all_words(t)}")
+  t.dispose()
+}
+
+test "Tasks, shell, Plugins, sidebar: the filter, a link, the outline, recent tasks, live search, Manage, Try in Chat, browser tabs" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let fx = effects_of(m)
+  let t = tester(m)
+  t.run_shown(600.0)
+  let _ = t.drive("tap " + msg("tasks_filter_by_status"))
+  t.run_shown(300.0)
+  // (the menu's row: drawn over the board's column of the same name)
+  match t.find_last(status_of(comma_app_state::TaskState::NeedsReview).label(locale())) {
+    Some((x, y)) => t.tap(x, y)
+    None => debug_assert(false, "the menu's row")
+  }
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, Some(comma_app_state::TaskState::NeedsReview), None), "filtered")
+  m.act(comma_app_state::AppAction::SetTaskFilter(None))
+  m.act(comma_app_state::AppAction::SelectTask(Some("t-smoke")))
+  t.run_shown(400.0)
+  let _ = t.drive("tap " + msg("chat_copy_link"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::CopyTaskLink("t-smoke"))), "the link copied")
+  let _ = t.drive("tap " + msg("file_preview_document_outline"))
+  t.run_shown(300.0)
+  debug_assert(m.ui.outline.get() && seen(t, msg("file_preview_document_outline")), "the outline")
+  // (recent tasks: the one opened, in the clock's menu)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_shown(300.0)
+  debug_assert(m.recent_tasks().length() == 1 && m.recent_tasks()[0].id == "t-smoke", "noted")
+  let _ = t.drive("tap " + msg("nav_recent_tasks"))
+  t.run_shown(300.0)
+  match t.find_last(m.recent_tasks()[0].title) {
+    Some((x, y)) => t.tap(x, y)
+    None => debug_assert(false, "the recent task's row")
+  }
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), "reopened from the menu")
+  m.act(comma_app_state::AppAction::Back)
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "back")
+  // (Plugins: typed words filter as typed; Manage; Try in Chat)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  t.run_shown(600.0)
+  let _ = t.drive("tap " + msg("plugins_search") + "\ntype linear")
+  t.run_shown(300.0)
+  debug_assert(m.plugin_query.get() == "linear" && seen(t, "Linear") && !seen(t, "Slack"), "live: \{all_words(t)}")
+  m.act(comma_app_state::AppAction::PluginsQuery(""))
+  m.act(surface(comma_app_state::SurfaceAct::TogglePluginsManage))
+  t.run_shown(300.0)
+  debug_assert(seen(t, msg("plugins_uninstall")), "managing")
+  m.act(comma_app_state::AppAction::OpenPlugin(Some("slack")))
+  t.run_shown(400.0)
+  t.tap_text(msg("plugins_try_in_chat"))
+  t.run_shown(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Home && m.ui.draft.get().1 == "", "Home, the prompt taken by the composer")
+  // (the editor's words are the field's own, not drawn words: the draft's hand-over is what is checked)
+  // (the sidebar's browser: a tab, an address)
+  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+  t.run_shown(300.0)
+  t.tap_text(msg("chat_sidebar_new_browser_tab"))
+  t.run_shown(300.0)
+  debug_assert(m.ui.browser_tabs.get().length() == 1 && seen(t, msg("chat_browser_new_tab")), "a new tab")
+  m.act(surface(comma_app_state::SurfaceAct::BrowseTo(m.ui.browser_at.get(), "example.com/docs")))
+  t.run_shown(300.0)
+  debug_assert(m.ui.browser_tabs.get()[0].url == "https://example.com/docs" && seen(t, "example.com"), "the address: \{all_words(t)}")
+  t.tap_text(msg("common_open"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://example.com/docs"))), "no web view here: the system's browser")
+  debug_assert(comma_app_state::browser_address("comma pion") == "https://duckduckgo.com/?q=comma+pion", "words search")
+  t.dispose()
+}

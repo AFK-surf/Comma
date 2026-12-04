@@ -4,6 +4,7 @@ defmodule SalixAgent.StateTest do
   alias SalixAgent.Handover
   alias SalixAgent.InternalSession
   alias SalixAgent.InternalSession.State, as: SessionState
+  alias SalixAgent.ProviderReplyObligation
   alias SalixAgent.State
   alias SalixAgent.TestSupport.SessionData
   alias SalixStore.{Agent, Codec, Keys, S3}
@@ -440,245 +441,64 @@ defmodule SalixAgent.StateTest do
       end
     end
 
-    test "provider-backed wakeable inputs materialize one source activation at a time" do
-      origin = fn source_message_id, thread_ts ->
-        %{
-          "provider" => "slack",
-          "source_actor_type" => "provider_user",
-          "source_message_id" => source_message_id,
-          "provider_context" => %{
-            "connect_id" => "slack-1",
-            "channel_id" => "C-thread-race",
-            "thread_ts" => thread_ts,
-            "message_ts" => thread_ts
-          }
-        }
-      end
-
-      meeting_source = "im_provider:slack:slack-1:event-meeting"
-      completion_source = "tool-call-result:join-meeting"
-      unrelated_source = "im_provider:slack:slack-1:event-unrelated"
-
+    test "every queued input joins one activation in queue order" do
       queued =
         reduce_session([
           %{type: "session_created", session_id: "s1"},
-          %{
-            type: "queue_append",
-            session_id: "s1",
-            kind: "user_message",
-            wake: true,
-            dedupe_key: meeting_source,
-            payload: %{
-              source_message_id: meeting_source,
-              content: "https://meet.google.com/nus-bxnr-wgt join",
-              trusted_origin: origin.(meeting_source, "1788502784.380329")
-            }
-          },
-          %{
-            type: "queue_append",
-            session_id: "s1",
-            kind: "user_message",
-            wake: false,
-            dedupe_key: unrelated_source <> ":source-context",
-            payload: %{
-              source_message_id: unrelated_source <> ":source-context",
-              activation_source_message_id: unrelated_source,
-              role: "summary",
-              content: "next request facts"
-            }
-          },
-          %{
-            type: "queue_append",
-            session_id: "s1",
-            kind: "user_message",
-            wake: true,
-            dedupe_key: unrelated_source,
-            payload: %{
-              source_message_id: unrelated_source,
-              content: "这个",
-              trusted_origin: origin.(unrelated_source, "1788502784.112249")
-            }
-          },
+          thread_input("app-1", "provider_system", "t1", 1_000),
+          overtake_report("report-1"),
+          overtake_context("person-1"),
+          thread_input("person-1", "provider_user", "t2", 61_000),
+          overtake_input("schedule-1", nil, nil),
+          thread_input("person-2", "provider_user", "t3", 900_000),
           %{
             type: "queue_append",
             session_id: "s1",
             kind: "runtime_message",
             wake: true,
-            dedupe_key: completion_source,
+            dedupe_key: "tool-call-result:join",
             payload: %{
-              runtime_message_id: completion_source,
+              runtime_message_id: "tool-call-result:join",
               type: "tool_call_completed",
-              content: "meeting tool completed",
-              trusted_origin: origin.(meeting_source, "1788502784.380329")
+              content: "tool completed"
             }
           }
         ])
 
-      {first_events, true, first_hwm} =
-        materialize(queued)
-
-      assert first_hwm == 1
-
-      assert materialize(queued, 1) ==
-               {first_events, true, first_hwm}
+      {events, true, hwm} = materialize(queued)
+      assert hwm == 7
 
       assert Enum.map(
-               Enum.filter(first_events, &(&1["type"] == "delivery")),
-               & &1["source_message_id"]
-             ) == [meeting_source]
+               events,
+               &(&1["source_message_id"] || &1["runtime_message_id"] || &1["type"])
+             ) ==
+               [
+                 "app-1",
+                 "report-1",
+                 "person-1:source-context",
+                 "person-1",
+                 "schedule-1",
+                 "person-2",
+                 "tool-call-result:join",
+                 "queue_ack"
+               ]
 
-      assert List.last(first_events)["queue_ack_id"] == 1
-
-      after_first =
-        SessionData.apply_events(queued, first_events)
-
-      assert Enum.map(after_first.input_queue, &queue_payload_content/1) == [
-               "next request facts",
-               "这个",
-               "meeting tool completed"
-             ]
-
-      {completion_events, true, completion_hwm} =
-        materialize(after_first)
-
-      assert completion_hwm == 2
-
-      assert materialize(after_first, 1) ==
-               {completion_events, true, completion_hwm}
-
-      assert [
-               %{"type" => "runtime_message", "runtime_message_id" => ^completion_source},
-               %{"type" => "queue_consume", "queue_id" => 4}
-             ] = completion_events
-
-      assert :ok = SessionState.validate_events(completion_events)
-
-      before_ack = SessionData.apply_events(after_first, completion_events)
-
-      assert Enum.map(before_ack.input_queue, &queue_payload_content/1) == [
-               "next request facts",
-               "这个"
-             ]
-
-      assert before_ack.queue_ack_id == 1
-      assert {[], false, 0} = materialize(before_ack)
-
-      after_ack =
-        SessionData.apply_event(before_ack, %{
-          "type" => "ack",
-          "session_id" => "s1",
-          "last_ack_message_id" => completion_hwm
-        })
-
-      {second_events, true, second_hwm} =
-        materialize(after_ack)
-
-      assert second_hwm == 4
-
-      assert Enum.map(
-               Enum.filter(second_events, &(&1["type"] == "delivery")),
-               & &1["source_message_id"]
-             ) == [unrelated_source <> ":source-context", unrelated_source]
-    end
-
-    test "a person goes ahead of waiting bot activations and keeps the bots' order" do
-      queued =
-        reduce_session([
-          %{type: "session_created", session_id: "s1"},
-          overtake_report("report-1"),
-          overtake_context("bot-1"),
-          overtake_input("bot-1", "provider_system", 1_000),
-          overtake_input("bot-2", "provider_system", 2_000),
-          overtake_context("person-1"),
-          overtake_input("person-1", "provider_user", 61_000),
-          overtake_input("person-2", "provider_user", 62_000)
-        ])
-
-      {events, true, _hwm} = materialize(queued)
-
-      # A report ahead of the passed bot goes with the person, under the ACK.
-      # The bot's own source context does not: it stays sealed to the bot. The
-      # person and its context go by exact consume, and the later person waits
-      # for its own activation.
-      assert Enum.map(Enum.filter(events, &(&1["type"] == "delivery")), & &1["source_message_id"]) ==
-               ["report-1", "person-1:source-context", "person-1"]
-
-      assert Enum.map(Enum.filter(events, &(&1["type"] == "queue_ack")), & &1["queue_ack_id"]) ==
-               [1]
-
-      assert Enum.map(Enum.filter(events, &(&1["type"] == "queue_consume")), & &1["queue_id"]) ==
-               [5, 6]
-
-      assert :ok = SessionState.validate_events(events)
-      overtaken = SessionData.apply_events(queued, events)
-
-      assert Enum.map(overtaken.input_queue, &queue_payload_content/1) ==
-               ["bot-1 context", "bot-1", "bot-2", "person-2"]
-    end
-
-    test "everything queued for one Slack thread is one activation" do
-      queued =
-        reduce_session([
-          %{type: "session_created", session_id: "s1"},
-          thread_input("app-1", "provider_system", "t1", 1_000),
-          thread_input("other-thread", "provider_system", "t2", 2_000),
-          overtake_report("report-1"),
-          overtake_context("person-1"),
-          thread_input("person-1", "provider_user", "t1", 3_000),
-          thread_input("other-person", "provider_user", "t3", 900_000),
-          thread_input("app-2", "provider_system", "t1", 901_000)
-        ])
-
-      {events, true, _hwm} = materialize(queued)
-
-      assert Enum.map(Enum.filter(events, &(&1["type"] == "delivery")), & &1["source_message_id"]) ==
-               ["app-1", "person-1:source-context", "person-1", "app-2"]
-
+      assert List.last(events)["queue_ack_id"] == 7
       assert :ok = SessionState.validate_events(events)
       activation = SessionData.apply_events(queued, events)
+      assert activation.input_queue == []
 
-      assert Enum.map(activation.input_queue, &queue_payload_content/1) ==
-               ["other-thread", "report-1", "other-person"]
+      # Each person of the batch has their own ledger entry; the app, the Worker
+      # report and the schedule open none.
+      assert activation
+             |> InternalSession.open()
+             |> ProviderReplyObligation.pending()
+             |> Enum.map(&{&1["thread_ts"], &1["source_message_ids"]})
+             |> Enum.sort() ==
+               [{"t2", ["person-1"]}, {"t3", ["person-2"]}]
     end
 
-    test "one thread's requests reply as their last person" do
-      activation = fn inputs ->
-        queued = reduce_session([%{type: "session_created", session_id: "s1"} | inputs])
-        {events, true, _hwm} = materialize(queued)
-        queued |> SessionData.apply_events(events) |> InternalSession.open()
-      end
-
-      slack = fn source, actor, thread ->
-        source
-        |> thread_input(actor, thread, 1_000)
-        |> put_in([:payload, :trusted_origin, "provider_context", "message_ts"], source)
-      end
-
-      person_then_app =
-        activation.([
-          slack.("person-1", "provider_user", "t1"),
-          slack.("app-1", "provider_system", "t1")
-        ])
-
-      assert %{
-               "source_message_id" => "person-1",
-               "trusted_origin" => %{"source_actor_type" => "provider_user"}
-             } =
-               InternalSession.terminal_reply_source_scope(person_then_app)
-
-      assert {"person-1", %{"source_actor_type" => "provider_user"}} =
-               InternalSession.current_turn_source(person_then_app, ["person-1", "app-1"])
-
-      apps =
-        activation.([
-          slack.("app-1", "provider_system", "t1"),
-          slack.("app-2", "provider_system", "t1")
-        ])
-
-      assert InternalSession.terminal_reply_source_scope(apps) == nil
-    end
-
-    test "flat DM follow-ups batch and join an unanswered activation until a reply is sent" do
+    test "input queued while an activation is open joins it, before and after a reply" do
       imessage = fn source, msg_id ->
         %{
           type: "queue_append",
@@ -704,45 +524,44 @@ defmodule SalixAgent.StateTest do
       end
 
       initial =
-        reduce_session([
-          %{type: "session_created", session_id: "s1"},
-          imessage.("im-1", "pho_1")
-        ])
+        reduce_session([%{type: "session_created", session_id: "s1"}, imessage.("im-1", "pho_1")])
 
       {events1, true, _hwm1} = materialize(initial)
       open = SessionData.apply_events(initial, events1)
 
-      # A follow-up arriving while the activation is still researching joins the open activation.
       with_followup =
         SessionData.apply_events(open, [
-          overtake_context("im-2"),
           imessage.("im-2", "pho_2"),
-          thread_input("other-thread", "provider_user", "t9", 2_000)
+          thread_input("other-thread", "provider_user", "t9", 2_000),
+          %{"provider" => "loop", "loop_id" => "lop1_1"}
+          |> then(
+            &put_in(overtake_input("loop:l1:1", nil, 2_000), [:payload, :trusted_origin], &1)
+          )
         ])
 
       {events2, true, _hwm2} = materialize(with_followup)
-      deliveries2 = Enum.filter(events2, &(&1["type"] == "delivery"))
 
-      assert Enum.map(deliveries2, & &1["source_message_id"]) ==
-               ["im-2:source-context", "im-2"]
+      assert Enum.map(
+               Enum.filter(events2, &(&1["type"] == "delivery")),
+               & &1["source_message_id"]
+             ) ==
+               ["im-2", "other-thread", "loop:l1:1"]
 
-      merged =
-        with_followup
-        |> SessionData.apply_events(events2)
-        |> InternalSession.open()
+      merged = SessionData.apply_events(with_followup, events2)
 
-      assert %{"source_message_id" => "im-2"} =
-               InternalSession.terminal_reply_source_scope(merged)
+      assert merged
+             |> InternalSession.open()
+             |> ProviderReplyObligation.pending()
+             |> Enum.map(& &1["source_message_ids"])
+             |> Enum.sort() == [["im-1", "im-2"], ["other-thread"]]
 
-      # Once the activation attempts an outbound send, active_unanswered_thread is nil
-      # and a later follow-up stays queued for the next activation.
+      # A reply already sent does not hold a later follow-up back.
       answered =
         merged
-        |> InternalSession.export()
         |> SessionData.apply_event(%{
           type: "assistant",
           session_id: "s1",
-          message_id: 10,
+          message_id: merged.next_message_id,
           content: "",
           tool_calls: [
             %{
@@ -754,132 +573,13 @@ defmodule SalixAgent.StateTest do
         })
         |> SessionData.apply_event(imessage.("im-3", "pho_3"))
 
-      assert InternalSession.active_unanswered_thread(InternalSession.open(answered)) == nil
-      assert {[], false, 0} = materialize(answered)
-    end
+      {events3, true, _hwm3} = materialize(answered)
 
-    test "a Loop or schedule with no authority beside a person leaves their reply scope" do
-      activation = fn inputs ->
-        queued = reduce_session([%{type: "session_created", session_id: "s1"} | inputs])
-        {events, true, _hwm} = materialize(queued)
-        activated = SessionData.apply_events(queued, events)
-        {events, _more, _hwm} = materialize(activated)
-        activated |> SessionData.apply_events(events) |> InternalSession.open()
-      end
-
-      person =
-        "person-1"
-        |> thread_input("provider_user", "t1", 1_000)
-        |> put_in([:payload, :trusted_origin, "provider_context", "message_ts"], "person-1")
-
-      no_authority = fn source ->
-        source
-        |> overtake_input(nil, 2_000)
-        |> update_in([:payload], &Map.delete(&1, :trusted_origin))
-      end
-
-      for later <- ["loop:l1:1", "schedule:s1:1"] do
-        assert %{
-                 "source_message_id" => "person-1",
-                 "context_source_message_ids" => ["person-1", ^later],
-                 "trusted_origin" => %{"source_actor_type" => "provider_user"}
-               } =
-                 InternalSession.terminal_reply_source_scope(
-                   activation.([person, no_authority.(later)])
-                 )
-      end
-
-      assert InternalSession.terminal_reply_source_scope(
-               activation.([no_authority.("loop:l1:1")])
-             ) == nil
-    end
-
-    test "a Loop or schedule with authority waits behind an open person activation" do
-      person =
-        "person-1"
-        |> thread_input("provider_user", "t1", 1_000)
-        |> put_in([:payload, :trusted_origin, "provider_context", "message_ts"], "person-1")
-
-      for {later, origin} <- [
-            {"loop:l1:1", %{"provider" => "loop", "loop_id" => "lop1_1"}},
-            {"schedule:s1:1", %{"provider" => "schedule", "schedule_id" => "sch1_1"}}
-          ] do
-        wake = later |> overtake_input(nil, 2_000) |> put_in([:payload, :trusted_origin], origin)
-        queued = reduce_session([%{type: "session_created", session_id: "s1"}, person, wake])
-        {events, true, hwm} = materialize(queued)
-        activated = SessionData.apply_events(queued, events)
-
-        # The wake acts with its creator's authority, so it queues behind the
-        # person instead of joining their activation and their reply scope.
-        assert {[], false, 0} = materialize(activated)
-
-        assert %{"source_message_id" => "person-1", "context_source_message_ids" => ["person-1"]} =
-                 InternalSession.terminal_reply_source_scope(InternalSession.open(activated))
-
-        acked =
-          SessionData.apply_event(activated, %{
-            "type" => "ack",
-            "session_id" => "s1",
-            "last_ack_message_id" => hwm
-          })
-
-        {events, true, _hwm} = materialize(acked)
-
-        assert Enum.map(
-                 Enum.filter(events, &(&1["type"] == "delivery")),
-                 & &1["source_message_id"]
-               ) ==
-                 [later]
-      end
-    end
-
-    test "a person overtaking other threads brings their thread's queued messages" do
-      queued =
-        reduce_session([
-          %{type: "session_created", session_id: "s1"},
-          thread_input("bot-other", "provider_system", "t1", 1_000),
-          thread_input("app-1", "provider_system", "t2", 2_000),
-          thread_input("person-1", "provider_user", "t2", 3_000)
-        ])
-
-      {events, true, _hwm} = materialize(queued)
-
-      assert Enum.map(Enum.filter(events, &(&1["type"] == "delivery")), & &1["source_message_id"]) ==
-               ["app-1", "person-1"]
-
-      assert :ok = SessionState.validate_events(events)
-    end
-
-    for {label, inputs, first} <- [
-          {"a person delivered more than five minutes later",
-           [{"bot-1", "provider_system", 1_000}, {"person-1", "provider_user", 301_001}],
-           "bot-1"},
-          {"a waiting input without a delivery time",
-           [{"bot-1", "provider_system", nil}, {"person-1", "provider_user", 2_000}], "bot-1"},
-          {"a schedule fire that is not a person",
-           [{"bot-1", "provider_system", 1_000}, {"schedule-1", nil, 2_000}], "bot-1"},
-          {"a person already first in line",
-           [{"person-1", "provider_user", 1_000}, {"person-2", "provider_user", 2_000}],
-           "person-1"}
-        ] do
-      test "arrival order holds for #{label}" do
-        queued =
-          reduce_session(
-            [%{type: "session_created", session_id: "s1"}] ++
-              Enum.map(unquote(Macro.escape(inputs)), fn {source, actor, at} ->
-                overtake_input(source, actor, at)
-              end)
-          )
-
-        {events, true, _hwm} = materialize(queued)
-
-        assert Enum.map(
-                 Enum.filter(events, &(&1["type"] == "delivery")),
-                 & &1["source_message_id"]
-               ) == [unquote(first)]
-
-        assert List.last(events)["queue_ack_id"] == 1
-      end
+      assert Enum.map(
+               Enum.filter(events3, &(&1["type"] == "delivery")),
+               & &1["source_message_id"]
+             ) ==
+               ["im-3"]
     end
 
     for {label, event, error} <- [

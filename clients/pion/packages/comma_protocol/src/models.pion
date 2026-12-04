@@ -1,0 +1,467 @@
+// The Comma API's wire shapes the client core reads, 1:1 with the zod schemas of
+// `clients/packages/core/src/comma/api-schemas.ts` and `comma/schemas.ts` (fields the core of this wave uses; every
+// other field is kept in `raw` the way `.passthrough()` keeps it, never invented).
+
+import "json"
+
+// `commaWorkspaceSchema` (api-schemas.ts:53).
+pub struct Workspace {
+  pub group_id : String
+  pub id : String
+  pub name : String
+  pub owner_user_id : Option[String]
+  pub billing_account_id : Option[String]
+  // provisioning | ready | failed
+  pub status : Option[String]
+  pub created_at : Option[Double]
+  pub updated_at : Option[Double]
+}
+
+pub fn decode_workspace(v : json::Json, path : String) -> Result[Workspace, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(Workspace::{
+    group_id: req_str(v, "group_id", path)?,
+    id: req_str(v, "id", path)?,
+    name: req_str(v, "name", path)?,
+    owner_user_id: opt_str(v, "owner_user_id", path)?,
+    billing_account_id: opt_str(v, "billing_account_id", path)?,
+    status: opt_enum(v, "status", path, ["provisioning", "ready", "failed"])?,
+    created_at: opt_num(v, "created_at", path)?,
+    updated_at: opt_num(v, "updated_at", path)?,
+  })
+}
+
+// `commaPageSchema(item)` (api-schemas.ts:807): `{data, has_more?, next_cursor?}`.
+pub struct Page[T] {
+  pub data : Array[T]
+  pub has_more : Bool
+  pub next_cursor : Option[String]
+}
+
+pub fn decode_page[T](
+  v : json::Json,
+  path : String,
+  item : (json::Json, String) -> Result[T, DecodeError],
+) -> Result[Page[T], DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "data", path)?
+  let data : Array[T] = []
+  for i, r in rows {
+    data.push(item(r, path + ".data[" + i.to_string() + "]")?)
+  }
+  Ok(Page::{
+    data,
+    has_more: opt_bool(v, "has_more", path)?.unwrap_or(false),
+    next_cursor: nullish_str(v, "next_cursor", path)?,
+  })
+}
+
+// `commaUserProfileSchema` (api-schemas.ts:68).
+pub struct UserProfile {
+  pub id : String
+  pub email : String
+  pub name : Option[String]
+  pub avatar_id : Option[String]
+  // en | zh, null until a client reports it.
+  pub locale : Option[String]
+}
+
+pub fn decode_profile(v : json::Json, path : String) -> Result[UserProfile, DecodeError] {
+  let _ = obj_of(v, path)?
+  let email = req_str(v, "email", path)?
+  if email.index_of("@") <= 0 {
+    return Err(DecodeError::new(path + ".email", "expected email"))
+  }
+  Ok(UserProfile::{
+    id: req_str_bounded(v, "id", path, 1, 256)?,
+    email,
+    name: nullish_str(v, "name", path)?,
+    avatar_id: nullish_str(v, "avatar_id", path)?,
+    locale: nullish_str(v, "locale", path)?,
+  })
+}
+
+// `commaWorkspaceBootstrapSchema` (api-schemas.ts:113): ready, or provisioning with a retry hint.
+pub enum WorkspaceBootstrap {
+  Ready(Workspace)
+  Provisioning(Workspace, Int64)
+}
+
+pub fn decode_bootstrap(v : json::Json, path : String) -> Result[WorkspaceBootstrap, DecodeError] {
+  let status = req_enum(v, "status", path, ["ready", "provisioning"])?
+  let ws = match v.get("workspace") {
+    Some(w) => decode_workspace(w, path + ".workspace")?
+    None => return Err(DecodeError::new(path + ".workspace", "expected object"))
+  }
+  if status == "ready" {
+    Ok(WorkspaceBootstrap::Ready(ws))
+  } else {
+    let retry = req_int(v, "retry_after_seconds", path)?
+    if retry <= 0L {
+      return Err(DecodeError::new(path + ".retry_after_seconds", "expected positive integer"))
+    }
+    Ok(WorkspaceBootstrap::Provisioning(ws, retry))
+  }
+}
+
+// One content block of a message (`salixContentBlockSchema`: `{type, ...}` passthrough). The kinds the
+// clients render are read into typed parts; anything else stays `Other` with its JSON.
+pub enum ContentPart {
+  Text(String)
+  // `thinking` blocks: the model's reasoning, shown collapsed.
+  Thinking(String)
+  ToolUse(String, String, json::Json)
+  ToolResult(String, json::Json)
+  // image / file / local_file and others the UI layer reads from the raw block.
+  Attachment(String, json::Json)
+  Other(String, json::Json)
+}
+
+pub fn decode_part(v : json::Json, path : String) -> Result[ContentPart, DecodeError] {
+  let ty = req_str(v, "type", path)?
+  if ty == "text" {
+    Ok(ContentPart::Text(opt_str(v, "text", path)?.unwrap_or("")))
+  } else if ty == "thinking" {
+    Ok(ContentPart::Thinking(opt_str(v, "thinking", path)?.unwrap_or(opt_str(v, "text", path)?.unwrap_or(""))))
+  } else if ty == "tool_use" {
+    Ok(ContentPart::ToolUse(
+      opt_str(v, "id", path)?.unwrap_or(""),
+      opt_str(v, "name", path)?.unwrap_or(""),
+      v.get("input").unwrap_or(json::Json::Null),
+    ))
+  } else if ty == "tool_result" {
+    Ok(ContentPart::ToolResult(opt_str(v, "tool_use_id", path)?.unwrap_or(""), v.get("content").unwrap_or(json::Json::Null)))
+  } else if ty == "image" || ty == "file" || ty == "local_file" {
+    Ok(ContentPart::Attachment(ty, v))
+  } else {
+    Ok(ContentPart::Other(ty, v))
+  }
+}
+
+// `salixMessageSchema` (api-schemas.ts:191).
+pub struct SalixMessage {
+  pub message_id : String
+  pub reply_to_message_id : Option[String]
+  pub thread_root_message_id : Option[String]
+  pub kind : String
+  pub actor_type : String
+  pub agent_id : Option[String]
+  pub user_id : Option[String]
+  pub role_label : Option[String]
+  pub content : Array[ContentPart]
+  pub client_request_id : Option[String]
+  pub created_at : Option[Double]
+  // The message's seq, where the server sends one (`metadata.seq` or top-level `seq`).
+  pub seq : Option[Int64]
+  pub raw : json::Json
+}
+
+fn non_empty_opt(v : json::Json, key : String, path : String) -> Result[Option[String], DecodeError] {
+  match opt_str(v, key, path)? {
+    Some(s) => if s == "" { Err(DecodeError::new(path + "." + key, "expected non-empty string")) } else { Ok(Some(s)) }
+    None => Ok(None)
+  }
+}
+
+pub fn decode_message(v : json::Json, path : String) -> Result[SalixMessage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let blocks = req_array(v, "content", path)?
+  let content : Array[ContentPart] = []
+  for i, b in blocks {
+    content.push(decode_part(b, path + ".content[" + i.to_string() + "]")?)
+  }
+  let seq = match opt_int(v, "seq", path)? {
+    Some(s) => Some(s)
+    None =>
+    match v.get("metadata") {
+      Some(m) => m.get_i64("seq")
+      None => None
+    }
+  }
+  Ok(SalixMessage::{
+    message_id: req_str_bounded(v, "message_id", path, 1, 1000000)?,
+    reply_to_message_id: non_empty_opt(v, "reply_to_message_id", path)?,
+    thread_root_message_id: non_empty_opt(v, "thread_root_message_id", path)?,
+    kind: req_str_bounded(v, "kind", path, 1, 1000000)?,
+    actor_type: req_str_bounded(v, "actor_type", path, 1, 1000000)?,
+    agent_id: non_empty_opt(v, "agent_id", path)?,
+    user_id: non_empty_opt(v, "user_id", path)?,
+    role_label: non_empty_opt(v, "role_label", path)?,
+    content,
+    client_request_id: opt_str(v, "client_request_id", path)?,
+    created_at: opt_num(v, "created_at", path)?,
+    seq,
+    raw: v,
+  })
+}
+
+// The text a message shows: its text blocks joined.
+pub fn SalixMessage::text(self : SalixMessage) -> String {
+  let sb = StringBuilder::new()
+  for p in self.content {
+    match p {
+      ContentPart::Text(t) => sb.write_string(t)
+      _ => ()
+    }
+  }
+  sb.to_string()
+}
+
+pub fn SalixMessage::is_user(self : SalixMessage) -> Bool {
+  self.actor_type == "user"
+}
+
+// `commaConversationSchema` (api-schemas.ts:356).
+pub struct Conversation {
+  pub group_id : String
+  pub id : String
+  pub title : String
+  pub status : String
+  // user_chat | agent_task
+  pub kind : String
+  pub activity_status : Option[String]
+  pub message_count : Option[Double]
+  pub messages : Option[Array[SalixMessage]]
+  pub after_seq : Option[Int64]
+  pub labels : Array[String]
+  pub origin : Option[String]
+  pub review_version : Option[Int64]
+  pub created_at : Option[Double]
+  pub updated_at : Option[Double]
+  pub archived_at : Option[Double]
+  pub accepted_message_id : Option[String]
+  pub raw : json::Json
+}
+
+pub fn decode_conversation(v : json::Json, path : String) -> Result[Conversation, DecodeError] {
+  let _ = obj_of(v, path)?
+  let messages = match opt_array(v, "messages", path)? {
+    None => None
+    Some(rows) => {
+      let out : Array[SalixMessage] = []
+      for i, r in rows {
+        out.push(decode_message(r, path + ".messages[" + i.to_string() + "]")?)
+      }
+      Some(out)
+    }
+  }
+  Ok(Conversation::{
+    group_id: req_str(v, "group_id", path)?,
+    id: req_str(v, "id", path)?,
+    title: req_str(v, "title", path)?,
+    status: req_str(v, "status", path)?,
+    kind: req_enum(v, "kind", path, ["user_chat", "agent_task"])?,
+    activity_status: opt_str(v, "activity_status", path)?,
+    message_count: opt_num(v, "message_count", path)?,
+    messages,
+    after_seq: opt_int(v, "after_seq", path)?,
+    labels: opt_str_array(v, "labels", path)?.unwrap_or([]),
+    origin: opt_str(v, "origin", path)?,
+    review_version: opt_int(v, "review_version", path)?,
+    created_at: opt_num(v, "created_at", path)?,
+    updated_at: opt_num(v, "updated_at", path)?,
+    archived_at: opt_num(v, "archived_at", path)?,
+    accepted_message_id: non_empty_opt(v, "accepted_message_id", path)?,
+    raw: v,
+  })
+}
+
+pub struct SeqRange {
+  pub first : Int64
+  pub last : Int64
+}
+
+fn decode_range(v : json::Json, key : String, path : String) -> Result[Option[SeqRange], DecodeError] {
+  match v.get(key) {
+    None => Ok(None)
+    Some(json::Json::Null) => Ok(None)
+    Some(r) => {
+      let first = req_int(r, "first", path + "." + key)?
+      let last = req_int(r, "last", path + "." + key)?
+      if first <= 0L || last <= 0L {
+        return Err(DecodeError::new(path + "." + key, "expected positive seq"))
+      }
+      Ok(Some(SeqRange::{ first, last }))
+    }
+  }
+}
+
+// `commaMessagePageSchema` (api-schemas.ts:796) as `CommaMessagePage` (chat/api.ts:202).
+pub struct MessagePage {
+  pub messages : Array[SalixMessage]
+  pub covered : Option[SeqRange]
+  pub bounds : Option[SeqRange]
+  pub has_older : Bool
+}
+
+pub fn decode_message_page(v : json::Json, path : String) -> Result[MessagePage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "data", path)?
+  let messages : Array[SalixMessage] = []
+  for i, r in rows {
+    messages.push(decode_message(r, path + ".data[" + i.to_string() + "]")?)
+  }
+  Ok(MessagePage::{
+    messages,
+    covered: decode_range(v, "covered", path)?,
+    bounds: decode_range(v, "bounds", path)?,
+    has_older: opt_bool(v, "has_older", path)? == Some(true),
+  })
+}
+
+// `taskConversationSchema` (comma/schemas.ts:281): one row of a workspace's Task list.
+pub struct TaskConversation {
+  pub group_id : String
+  pub id : String
+  pub kind : String
+  pub status : String
+  pub title : String
+  pub activity_status : Option[String]
+  pub origin : Option[String]
+  pub labels : Array[String]
+  pub requested_by : Option[String]
+  pub review_version : Option[Int64]
+  pub parent_message_id : Option[String]
+  pub created_at : Option[Double]
+  pub updated_at : Option[Double]
+  // The Loop's state when the Task is a Loop Task (`taskLoop`), for the `loops` bucket.
+  pub loop_state : Option[String]
+}
+
+pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, DecodeError] {
+  let _ = obj_of(v, path)?
+  let loop_state = match v.get("loop") {
+    Some(l) => l.get_str("state")
+    None => None
+  }
+  Ok(TaskConversation::{
+    group_id: req_str_bounded(v, "group_id", path, 1, 256)?,
+    id: req_str_bounded(v, "id", path, 1, 256)?,
+    kind: req_enum(v, "kind", path, ["user_chat", "agent_task"])?,
+    status: req_str_bounded(v, "status", path, 1, 256)?,
+    title: req_str_bounded(v, "title", path, 0, 2048)?,
+    activity_status: opt_str(v, "activity_status", path)?,
+    origin: opt_str(v, "origin", path)?,
+    labels: opt_str_array(v, "labels", path)?.unwrap_or([]),
+    requested_by: opt_str(v, "requested_by", path)?,
+    review_version: nullish_int(v, "review_version", path)?,
+    parent_message_id: opt_str(v, "parent_message_id", path)?,
+    created_at: opt_num(v, "created_at", path)?,
+    updated_at: opt_num(v, "updated_at", path)?,
+    loop_state,
+  })
+}
+
+// `commaConversationListEventSchema` (api-schemas.ts:700).
+pub enum ConversationListEvent {
+  ResyncRequired(String, String)
+  Invalidated(String, String)
+}
+
+pub fn decode_list_event(v : json::Json, path : String) -> Result[ConversationListEvent, DecodeError] {
+  let ty = req_enum(v, "type", path, ["conversation_list_resync_required", "conversation_list_invalidated"])?
+  let group = req_str_bounded(v, "group_id", path, 1, 1000000)?
+  let _ = req_enum(v, "kind", path, ["agent_task"])?
+  let version = req_str_bounded(v, "version", path, 1, 128)?
+  if ty == "conversation_list_invalidated" {
+    Ok(ConversationListEvent::Invalidated(group, version))
+  } else {
+    Ok(ConversationListEvent::ResyncRequired(group, version))
+  }
+}
+
+// `commaConversationEventSchema` (api-schemas.ts:495): the fields the chat runtime reads.
+pub struct ConversationEvent {
+  pub ty : String
+  pub conversation_id : Option[String]
+  pub group_id : Option[String]
+  pub draft_id : Option[String]
+  pub response_key : Option[String]
+  pub revision : Option[Int64]
+  pub delta : Option[String]
+  pub text : Option[String]
+  pub status : Option[String]
+  pub role : Option[String]
+  pub title : Option[String]
+  pub message_id : Option[String]
+  pub client_request_id : Option[String]
+  pub source_message_ids : Array[String]
+  pub messages : Option[Array[SalixMessage]]
+  pub after_seq : Option[Int64]
+  pub participant_draft : Option[DraftFrame]
+  pub raw : json::Json
+}
+
+pub fn decode_conversation_event(v : json::Json, path : String) -> Result[ConversationEvent, DecodeError] {
+  let _ = obj_of(v, path)?
+  let messages = match opt_array(v, "messages", path)? {
+    None => None
+    Some(rows) => {
+      let out : Array[SalixMessage] = []
+      for i, r in rows {
+        out.push(decode_message(r, path + ".messages[" + i.to_string() + "]")?)
+      }
+      Some(out)
+    }
+  }
+  let revision = opt_int(v, "revision", path)?
+  match revision {
+    Some(r) => if r < 0L { return Err(DecodeError::new(path + ".revision", "expected nonnegative")) }
+    None => ()
+  }
+  // `participant_draft` is `.nullish().catch(undefined)`: an invalid one is dropped, never fatal.
+  let participant_draft = match v.get("participant_draft") {
+    Some(d) => decode_participant_draft(d)
+    None => None
+  }
+  Ok(ConversationEvent::{
+    ty: req_str(v, "type", path)?,
+    conversation_id: opt_str(v, "conversation_id", path)?,
+    group_id: opt_str(v, "group_id", path)?,
+    draft_id: opt_str(v, "draft_id", path)?,
+    response_key: opt_str(v, "response_key", path)?,
+    revision,
+    delta: opt_str(v, "delta", path)?,
+    text: opt_str(v, "text", path)?,
+    status: opt_str(v, "status", path)?,
+    role: opt_str(v, "role", path)?,
+    title: opt_str(v, "title", path)?,
+    message_id: opt_str(v, "message_id", path)?,
+    client_request_id: opt_str(v, "client_request_id", path)?,
+    source_message_ids: opt_str_array(v, "source_message_ids", path)?.unwrap_or([]),
+    messages,
+    after_seq: opt_int(v, "after_seq", path)?,
+    participant_draft,
+    raw: v,
+  })
+}
+
+fn decode_participant_draft(d : json::Json) -> Option[DraftFrame] {
+  let conversation_id = d.get_str("conversation_id")?
+  let draft_id = d.get_str("draft_id")?
+  let response_key = d.get_str("response_key")?
+  let revision = d.get_i64("revision")?
+  let text = d.get_str("text")?
+  let src = d.get_array("source_message_ids")?
+  let ids : Array[String] = []
+  for s in src {
+    match s {
+      json::Json::Str(x) => if x == "" { return None } else { ids.push(x) }
+      _ => return None
+    }
+  }
+  if conversation_id == "" || draft_id == "" || response_key == "" || response_key.length() > 128 ||
+  revision < 0L || ids.length() == 0 {
+    return None
+  }
+  Some(DraftFrame::{
+    conversation_id,
+    delta: None,
+    draft_id,
+    kind: DraftFrameKind::Started,
+    response_key,
+    revision: Some(revision),
+    source_message_ids: ids,
+    text,
+  })
+}

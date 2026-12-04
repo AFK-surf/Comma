@@ -132,9 +132,10 @@ defmodule SalixIM.Provider.Feishu.MeetingActivationAuthorization do
   defp source_message_ids(context) when is_map(context) do
     values =
       List.wrap(context["source_message_ids"] || context[:source_message_ids]) ++
-        [context["source_message_id"] || context[:source_message_id]]
+        [SalixStore.ActingPerson.source_message_id(context)]
 
-    values = Enum.reject(values, &(&1 in [nil, ""]))
+    passive = SalixIM.Provider.passive_source_ids(context)
+    values = Enum.reject(values, &(&1 in [nil, ""] or &1 in passive))
 
     cond do
       not Enum.all?(values, &(is_binary(&1) and byte_size(&1) <= @max_source_id_bytes)) ->
@@ -237,7 +238,7 @@ defmodule SalixIM.Provider.Feishu.MeetingActivationAuthorization do
 
   defp trusted_origins(context) when is_map(context) do
     (List.wrap(context["trusted_origins"] || context[:trusted_origins]) ++
-       [context["trusted_origin"] || context[:trusted_origin]])
+       [SalixStore.ActingPerson.origin(context)])
     |> Enum.filter(&is_map/1)
     |> Enum.map(&stringify/1)
     |> Enum.uniq()

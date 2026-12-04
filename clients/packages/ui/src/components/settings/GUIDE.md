@@ -58,6 +58,10 @@ const registry = createSettingsRegistry({
   `label`. Use it for a row's own overflow actions (rename, delete) so the menu
   does not compete with the setting's control. Keep the labeled button for a
   menu that is the row's primary instrument.
+- A row whose control is already a picker puts its overflow menu in `overflow`
+  instead: the icon menu stands before the controls, so their trailing edges
+  line up down the card. It shows on row hover, focus or while open, and always
+  on touch. Hidden, it takes no press and keeps its place.
 - Give actionable account details an `actionLabel` to describe their action in a
   tooltip and accessible name. The value stays visible.
 - Visible copy is localized before registry creation.
@@ -79,8 +83,23 @@ const registry = createSettingsRegistry({
 - Use section `titleAction` for list actions. The shared header wraps its title
   and actions when the panel is narrow. Use `onPressTitle` to open row details
   and `density: "compact"` for resource rows with 15px vertical padding.
+- A list's Add action is `SettingsAddButton` (compact, with a plus) in the
+  section's or page's `titleAction`. An empty list says so in one line. Where
+  the reader must know what the list is for before adding to it (Model & API's
+  profiles), the empty list is one row that says so and holds the only Add
+  button.
+- A row that opens its subject's page sets `onOpen`. It keeps the native row
+  height and rule, shows its `icon` in the 32px list tile, its `status` as a dot
+  and a word, and ends in a chevron. On a narrow card its status and
+  `controlLeading` move under its name. The Devices list draws the same row.
+- A section of choices to pick from (a provider to add) sets `tiles` and no
+  `items`: one card each, two to a line where there is room, with an optional
+  `hint` under the name.
 - Category-level `titleAction` renders opposite the panel title (space-between)
   for actions that apply to the whole category, such as “Reset all to defaults”.
+- A category's `description` is one plain line under its title that says what
+  the page is for, without engineering terms. Devices passes the same line to
+  `DeviceSettings`, in the same type and place.
 - A category of repeating subjects (one card per computer or per account) is
   still `sections`: one section per subject, its identity row first and its
   settings under it. Keep such a category on the standard rows so it stays
@@ -115,36 +134,56 @@ const registry = createSettingsRegistry({
   profile) in a side panel. A new model waits for its effort. An effort or account is saved at once. The client passes
   localized labels, the models and the accounts that serve each model. Turn
   off `chooseAccount` for a model that runs on its own sign-in.
-- Every button on Devices and its compute pages takes
+- The actions over a page or a section on Devices and its compute pages (Add
+  device, Check again, View screen, Check status) take
   `deviceSettingsButtonClassName` with `size="sm"`: the 28px button with 12px
-  text that Drive's Transfer uses. Overflow menus take `deviceSettingsMenuClassName`. Text links
-  on these pages use 12px text.
+  text that Drive's Transfer uses. A row's own control (Access, Rename, Delete)
+  is the native row control (`SettingsControlView`), as on every settings page.
+  Overflow menus take `deviceSettingsMenuClassName`. Text links on these pages
+  use 12px text.
 - Use `CreatedSecretPanel` to show a just-minted credential once: its plaintext,
   an optional example command, copy actions and a dismiss action. Pass localized
   labels and stable test ids. Do not rebuild this panel in a client.
 - Keep persistence, native capabilities, and server calls outside `@comma/ui`.
   Pass their current values and callbacks into the registry.
 
-## Device card
+## Second-level pages
 
-`DeviceSettings` shows one card per computer. A card has this order: the
-header, the agents section (Codex, Claude Code), Access, a divider, and then
-the sandbox (`content`). Agents and Access belong to the station. The sandbox
-belongs to the VMM.
+Every second-level page (`SettingsDetailView`, and the Devices pages through
+`DeviceSettingsDetail`) uses the settings panel's column: cards on the
+`--spacing-xl` gutter, and the back link, title, section headers and row text one
+`--spacing-xl` further in. Both render `SettingsDetailHeader`.
 
-- On this computer, an agent row has one status line and a `source` dropdown
-  at its trailing edge. The dropdown is the same `SettingsControlView` control
-  as Access. Give the status line a `link` for the action that fixes it, for
-  example "Add workspace account".
-- Do not choose a source for the person. When two sources are available and
-  none is chosen, send no `value`. The dropdown then shows its placeholder.
-- Show a sign-in as `signIn`, before the dropdown. Show the busy state while
-  the page waits in the browser.
-- Show a failed read or save of the agents' settings as `agentsProblem`: a
-  row at the top of the agents section, the same as a failed runtime check.
-  The row has the agent rows' padding and columns: an error mark, the message,
-  and a "Try again" button where a row has its control. Do not show it as an
-  alert at the top of the card.
+- The head is the way back, the subject's mark, its name, its `status` (a dot and
+  a word beside the name) and what it is. The name is a step under a category
+  title (15px on a 20px line, over a 12px line), so the two lines fill the 40px
+  mark. One action on the subject as a whole
+  (Check now, View screen) is its `titleAction`. Do not repeat the state in a
+  card of its own.
+- What needs the reader first (an expired sign-in, a computer that cannot run
+  Tasks) is a `SettingsBanner` with the one action that fixes it. A page with a
+  banner does not also show that state beside the name.
+- Facts few readers need (hardware, identifiers, limits, diagnostics) go in one
+  `SettingsDisclosure` at the end of the page, closed. Do not use a bare
+  `<details>`.
+
+## Devices pages
+
+The Devices list is one card: this computer first, then the others online, the
+Cloud VM, Shells, and the offline computers last. A row that needs the person
+shows the whole sentence under its name and "Needs attention" at its trailing
+edge.
+
+A device's page has this order: the head (name and connection state), the
+banner (what keeps it from Tasks), Access as one row, Coding agents (installed
+state and version, with Check again in the section header), what it hosts (the
+sandbox), Manage (rename, remove), and the closed Device details (how this app
+reaches it, hardware, identity). A Shell's page follows the same order: Manage,
+then one closed Advanced card with its limits and diagnostics.
+
+Add device leads with the install command on one line that scrolls sideways.
+Other ways in (a Linux server, a Shell, a Comma device) stay folded under More
+options. Ask Router shows only where a Router can be asked.
 
 ## Rendering
 

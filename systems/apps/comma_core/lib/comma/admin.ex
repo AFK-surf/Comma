@@ -126,7 +126,11 @@ defmodule Comma.Admin do
   @doc """
   Find a User by id, a Workspace owner by Workspace or Group id, or Users by email prefix.
   A Tenant id also finds Workspace owners, except in a shared Organization Tenant.
-  The result holds at most #{@lookup_limit} accounts.
+  The result holds at most #{@lookup_limit} accounts in `data`, and at most
+  #{@lookup_limit} Comma for Teams Organizations in `organizations`
+  (`Comma.Admin.Organizations.lookup/1`: an exact id, billing account id, Tenant
+  id, or slug, or a slug or name prefix). `organizations_unavailable` is true
+  when CFT could not answer; the accounts still show.
   """
   @spec lookup(term()) :: {:ok, map()} | {:error, :invalid_filter}
   def lookup(query) when is_binary(query) do
@@ -151,7 +155,18 @@ defmodule Comma.Admin do
           %{"match" => match, "user" => decorated, "workspace" => workspace}
         end)
 
-      {:ok, %{"data" => results}}
+      {organizations, organizations_unavailable} =
+        case Comma.Admin.Organizations.lookup(term) do
+          {:ok, organizations} -> {organizations, false}
+          {:error, _reason} -> {[], true}
+        end
+
+      {:ok,
+       %{
+         "data" => results,
+         "organizations" => organizations,
+         "organizations_unavailable" => organizations_unavailable
+       }}
     end
   end
 

@@ -14,12 +14,11 @@ defmodule SalixAgent.AgentActor.SessionCommand do
     end
   end
 
-  @doc "`execute_session_tool/5` with the acting person bound apart (`AgentActor`)."
-  def execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
-      when is_binary(agent_id) and is_binary(session_id) and is_binary(tool_name) and
-             is_map(attrs) and is_list(opts) do
+  @doc "Session events of a tool run outside the Session, committed on its owner (`AgentActor`)."
+  def commit_external_tool_events(agent_id, session_id, events, opts)
+      when is_binary(agent_id) and is_binary(session_id) and is_list(events) and is_list(opts) do
     with :ok <- Control.ensure_not_stopped(agent_id) do
-      InternalSessionFleet.execute_bound_tool(agent_id, session_id, tool_name, attrs, opts)
+      InternalSessionFleet.commit_external_tool_events(agent_id, session_id, events, opts)
     end
   end
 
@@ -177,19 +176,36 @@ defmodule SalixAgent.AgentActor.SessionCommand do
   An external runtime's live state for one Session (CMFT station draft):
   `"working"` shows the agent composing, `"idle"` clears it. Runs on the agent
   owner, where the Session's activity surface lives.
+
+  Options:
+
+    * `:source`, `{source_message_id, trusted_origin}` of the input the
+      runtime answers (its thread's latest input), which places the draft
+      text;
+    * `:step`, the tool the runtime runs now on its own machine (`name`,
+      `id`), named as a Comma tool (`SalixAgent.ActivityEvent.external_tool_name/1`).
   """
-  def external_activity(agent_id, session_id, status, preview)
+  def external_activity(agent_id, session_id, status, preview, opts \\ [])
       when is_binary(agent_id) and is_binary(session_id) do
+    step = Keyword.get(opts, :step)
+
     case status do
       "idle" ->
+        SalixAgent.ExternalTurnSources.clear(agent_id, session_id)
         SalixAgent.ActivityEvent.idle(agent_id, session_id)
         clear_external_draft(agent_id, session_id)
 
+      "working" when is_map(step) ->
+        SalixAgent.ExternalTurnSources.touch(agent_id, session_id)
+        SalixAgent.ActivityEvent.external(agent_id, session_id, {:tool, step})
+
       "working" when is_binary(preview) and preview != "" ->
+        SalixAgent.ExternalTurnSources.touch(agent_id, session_id)
         SalixAgent.ActivityEvent.external(agent_id, session_id, :typing)
-        put_external_draft(agent_id, session_id, preview)
+        put_external_draft(agent_id, session_id, preview, Keyword.get(opts, :source))
 
       "working" ->
+        SalixAgent.ExternalTurnSources.touch(agent_id, session_id)
         SalixAgent.ActivityEvent.external(agent_id, session_id, :thinking)
 
       _ ->
@@ -199,28 +215,65 @@ defmodule SalixAgent.AgentActor.SessionCommand do
     {:ok, %{"status" => status}}
   end
 
-  # The draft is shown where the Session's current user activation would show
-  # a cloud draft: its visible-reply scope, which the Session's owner reads
-  # from the revision it holds. A Session with no such activation shows no
-  # draft text (the activity line still says it is composing).
-  defp put_external_draft(agent_id, session_id, preview) do
-    with {:ok, ids, scope} <-
-           SalixAgent.InternalSessionFleet.external_reply_scope(agent_id, session_id,
-             timeout: 5_000
-           ) do
-      # The cloud loop gives an activation a random response identity when it
-      # installs it; an external turn installs none, so its draft is keyed by
-      # one derived from the turn's exact inputs (same `rsp_` form).
-      SalixAgent.DraftSurface.put(
-        agent_id,
-        session_id,
-        Map.put(
-          scope,
-          "response_identity",
-          external_response_identity(agent_id, session_id, ids)
-        ),
-        preview
-      )
+  @doc """
+  A tool an external runtime calls through Comma (`SalixAgent.ExternalToolCall`)
+  becomes the step of its running turn. A call outside a turn (no external
+  activity on the Session) shows nothing. Runs on the agent owner.
+  """
+  def external_tool_step(agent_id, session_id, call)
+      when is_binary(agent_id) and is_binary(session_id) and is_map(call) do
+    case SalixAgent.ActivitySurface.get_session(agent_id, session_id) do
+      %{"runtime_kind" => "external"} ->
+        SalixAgent.ActivityEvent.external(agent_id, session_id, {:tool, call})
+
+      _none ->
+        :ok
+    end
+  end
+
+  # The draft is shown where a cloud draft of the input would show: the
+  # visible-reply scope the kernel derives for that one input from its
+  # trusted origin (`SalixAgent.VisibleReplyScope.derive/2`), without the
+  # Session (an external runtime's Session holds no turn). An input with no
+  # such scope (not a person's Comma chat message) shows no draft text; the
+  # activity line still says the agent is composing.
+  defp put_external_draft(agent_id, session_id, preview, {source_id, %{} = origin})
+       when is_binary(source_id) and source_id != "" do
+    session =
+      SalixAgent.InternalSession.open(%{
+        messages: [
+          %{
+            id: 1,
+            role: "user",
+            no_wake: true,
+            source_message_id: source_id,
+            trusted_origin: origin
+          }
+        ],
+        events: [],
+        visible_reply_egress_facts: %{},
+        last_ack_message_id: 0,
+        visible_reply_repair: nil
+      })
+
+    try do
+      with {:ok, scope} <- SalixAgent.VisibleReplyScope.derive(session, [source_id]) do
+        # The cloud loop gives an activation a random response identity when
+        # it installs it; an external turn installs none, so its draft is
+        # keyed by one derived from the turn's exact input (same `rsp_` form).
+        SalixAgent.DraftSurface.put(
+          agent_id,
+          session_id,
+          Map.put(
+            scope,
+            "response_identity",
+            external_response_identity(agent_id, session_id, [source_id])
+          ),
+          preview
+        )
+      end
+    after
+      SalixAgent.InternalSession.release(session)
     end
 
     :ok
@@ -229,6 +282,8 @@ defmodule SalixAgent.AgentActor.SessionCommand do
   catch
     :exit, _ -> :ok
   end
+
+  defp put_external_draft(_agent_id, _session_id, _preview, _source), do: :ok
 
   defp external_response_identity(agent_id, session_id, source_ids) do
     digest =

@@ -1,0 +1,123 @@
+// Settings' part of the model: the sidebar's search over labels and keywords, a preference kept and handed to the
+// host, the changes shown at once, a dialog closed once it sent what it asked, Close Settings closing its dialog.
+
+test "settings search: labels and keywords filter the 17 categories; an empty search keeps them all" {
+  let label = fn(t : SettingsTab) -> String { t.id() }
+  let all = settings_groups_for("", label)
+  let mut n = 0
+  for g in all {
+    n += g.1.length()
+  }
+  debug_assert(n == 17, "17 categories: \{n}")
+  let billing = settings_groups_for("Invoice", label)
+  debug_assert(billing.length() == 1 && billing[0].1 == [SettingsTab::UsageBilling], "a keyword, any case")
+  let zh = settings_groups_for("标签", label)
+  debug_assert(zh.length() == 1 && zh[0].1 == [SettingsTab::Labels], "a Chinese keyword")
+  debug_assert(settings_groups_for("zzz-nothing", label).length() == 0, "nothing matches")
+  debug_assert(settings_matches(SettingsTab::Voice, "Voice", " voi "), "spaces trimmed")
+}
+
+test "settings: a preference shows at once and goes to the host; a dialog closes once it sent what it asked" {
+  let m = AppModel::new()
+  let fx : Array[Effect] = []
+  m.on_effect(fn(e : Effect) { fx.push(e) })
+  debug_assert(!m.pref_on("reducedMotion", false), "off by default")
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("reducedMotion", "true"))))
+  debug_assert(m.pref_on("reducedMotion", false), "on at once")
+  debug_assert(fx == [Effect::Settings(SettingsCmd::SetPref("reducedMotion", "true"))], "handed to the host")
+  m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::EditName)))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::EditName, "open")
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SaveName("Lin Q"))))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::NoDialog, "closed after Save")
+  m.act(AppAction::OpenSettings(SettingsTab::Labels))
+  m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::NewLabel)))
+  m.act(AppAction::CloseSettings)
+  debug_assert(m.settings_dialog.get() == SettingsDialog::NoDialog, "Close Settings closes its dialog")
+}
+
+test "settings: a session signed out, a policy and a model chosen show at once; the host's read replaces them" {
+  let m = AppModel::new()
+  let s = fn(id : String, current : Bool) { DeviceSession::{ id, label: id, platform: "", last_seen_ms: 0L, current } }
+  let models = ModelsView::{ router: ("", ""), task: ("", ""), place: "salix", sandboxes: false, reply_style: "default", profiles: [] }
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, sessions: Some([s("a", true), s("b", false), s("c", false)]), models: Some(models) })))
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::RevokeSession("b"))))
+  debug_assert(m.settings_feed.get().sessions.unwrap_or([]).length() == 2, "gone at once")
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::RevokeOtherSessions)))
+  debug_assert(m.settings_feed.get().sessions.unwrap_or([]) == [s("a", true)], "only this one")
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetLabelPolicy(true))))
+  debug_assert(m.settings_feed.get().label_auto, "policy at once")
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetModel("task", "gpt-x", "pf1"))))
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetReplyStyle("concise"))))
+  let v = m.settings_feed.get().models.unwrap_or(ModelsView::{ router: ("?", "?"), task: ("?", "?"), place: "", sandboxes: false, reply_style: "", profiles: [] })
+  debug_assert(v.task == ("gpt-x", "pf1") && v.reply_style == "concise", "model and style at once")
+  m.act(AppAction::Settings(SettingsAction::Loaded(settings_feed_empty)))
+  debug_assert(m.settings_feed.get() == settings_feed_empty, "the host's read replaces it")
+  debug_assert(SettingsTab::ArchivedTasks.area() == "archived" && SettingsTab::Appearance.area() == "", "areas")
+}
+
+test "device preferences: the default Home view lands after sign-in, now or as the preferences come" {
+  let m = AppModel::new(route=Route::Login)
+  // (known before sign-in: landed at once)
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "inbox")])))
+  let _ = m.dispatch(AppAction::SignedIn)
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && !m.can_back(), "landed in the Inbox, no way back")
+  // (coming after sign-in: on to it, unless the person moved first)
+  let late = AppModel::new(route=Route::Login)
+  let _ = late.dispatch(AppAction::SignedIn)
+  debug_assert(late.route.get() == Route::Home, "Home while the preferences are not known")
+  let _ = late.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "tasks")])))
+  debug_assert(late.route.get() == Route::Tasks(TasksView::Board, None, None), "on to Tasks")
+  let moved = AppModel::new(route=Route::Login)
+  let _ = moved.dispatch(AppAction::SignedIn)
+  let _ = moved.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = moved.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "inbox")])))
+  debug_assert(moved.route.get() == Route::Place(Nav::Drive), "the person's own move kept")
+  debug_assert(home_view_route("plugins", TasksView::List) == Route::Place(Nav::Plugins) && home_view_route("?", TasksView::List) == Route::Home, "the choices")
+}
+
+test "device preferences: notifications off post none; Router replies need both switches" {
+  let t = fn(id : String, s : TaskState) { TaskItem::{ id, title: "T " + id, state: s, assignee: "", priority: 0, updated_ms: 0L, report: "" } }
+  let m = AppModel::new(tasks=[], unread=[])
+  let _ = m.dispatch(AppAction::TasksLoaded([t("a", TaskState::InProgress)]))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("systemNotifications", "false"))))
+  let off = m.dispatch(AppAction::TasksLoaded([t("a", TaskState::NeedsReview)]))
+  debug_assert(off.length() == 0 && m.unread("a"), "no notification, still unread in the Inbox")
+  // (the Router's replies: the first count says nothing; a new one notifies only with both switches on)
+  let r = AppModel::new(chat=[Message::{ id: "m1", from: "Comma", at_ms: 0L, parts: [Part::Markdown("The plan is ready.")] }])
+  debug_assert(r.dispatch(AppAction::RouterUnread(1L)).length() == 0, "the first count")
+  debug_assert(r.dispatch(AppAction::RouterUnread(2L)) == [Effect::NotifyRouter("The plan is ready.")], "a new reply")
+  let _ = r.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("routerNotifications", "false"))))
+  debug_assert(r.dispatch(AppAction::RouterUnread(3L)).length() == 0, "Router messages off")
+  let _ = r.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("routerNotifications", "true"))))
+  let _ = r.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("systemNotifications", "false"))))
+  debug_assert(r.dispatch(AppAction::RouterUnread(4L)).length() == 0, "System notifications off")
+  let _ = r.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = r.dispatch(AppAction::NoticeOpened(ROUTER_NOTICE))
+  debug_assert(r.route.get() == Route::Home, "a Router reply's notification opens Home")
+  debug_assert(font_scale_for("small") == 0.9 && font_scale_for("large") == 1.12 && font_scale_for("default") == 1.0, "font sizes")
+}
+
+test "sign-in: Try again sends the refused code once more; with fewer characters it clears them" {
+  let m = AppModel::new(route=Route::Login)
+  let _ = m.dispatch(AppAction::CodeSent("lin@example.com"))
+  let _ = m.dispatch(AppAction::TypeCode("123456"))
+  let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::CodeRejected("That code is not right")))
+  debug_assert(m.dispatch(AppAction::RetryCode) == [Effect::VerifyCode("lin@example.com", "123456")], "the same code again")
+  debug_assert(m.trouble.get() == LoginTrouble::NoTrouble, "the refusal cleared while it is asked")
+  let _ = m.dispatch(AppAction::TypeCode("12"))
+  let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::CodeRejected("x")))
+  debug_assert(m.dispatch(AppAction::RetryCode).length() == 0 && m.login.get() == LoginStage::Code("lin@example.com", ""), "cleared for a new code")
+}
+
+test "the Inbox: Unread only keeps the unread rows under the status filter" {
+  let m = AppModel::new()
+  let all = m.inbox_shown().length()
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let only = m.inbox_shown()
+  debug_assert(only.length() > 0 && only.length() < all, "fewer: \{only.length()} of \{all}")
+  for t in only {
+    debug_assert(m.unread(t.id), "unread: " + t.id)
+  }
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(false))
+  debug_assert(m.inbox_shown().length() == all, "all again")
+}

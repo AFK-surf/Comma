@@ -11,9 +11,8 @@
 //            {"type":"transcript","clipId","text"?}       the server's words for a transcribe
 //            {"type":"dictationTicket","requestId","url"?,"ticket"?}  live dictation's socket, if any
 //            {"type":"listen"}                            the menu-bar row or the global shortcut: as a double tap
-//            {"type":"workspaces","items","target"}       where sends can go; with several, a target to choose by click or Tab
 //   stdout → {"type":"ready"}
-//            {"type":"submit","requestId","text","draft","audio"?,"workspace"?}  `workspace`: the chosen target
+//            {"type":"submit","requestId","text","draft","audio"?}
 //            {"type":"transcribe","clipId","audio"}       audio between two pauses, without live dictation
 //            {"type":"dictationTicket","requestId"}       asks for live dictation's socket
 // stdin EOF quits.

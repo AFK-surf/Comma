@@ -1,0 +1,81 @@
+// Main's credential store and product gate (Electron Main's SecureStore + `/v1` proxy, utility-protocol.ts:38-110):
+// the only place a bearer exists on the device. The book's rules (what each `VaultChange` does, which bearer a request
+// carries, how a bearer is taken out of an auth answer) are comma_core's `VaultBook`, shared with the test host; this
+// store adds the gate and keeps the book as one JSON document in the platform's secret store (secret.pion), written
+// before each change is answered.
+
+import "comma_core"
+import "comma_protocol"
+
+pub struct CredentialVault {
+  secrets : dyn SecretStore
+  key : String
+  book : comma_core::VaultBook
+  mut gate : Option[comma_protocol::SessionLease]
+  readable : Bool
+}
+
+pub let VAULT_KEY : String = "comma.bearer-vault"
+
+// Opens the store from the secret store: an unreadable document makes the vault indeterminate (the core shows it as
+// `credential_store_unreadable`), never silently empty.
+pub fn CredentialVault::open(secrets : dyn SecretStore) -> CredentialVault {
+  let (book, readable) = match secrets.get(VAULT_KEY) {
+    Err(_) => (comma_core::VaultBook::new(), false)
+    Ok(None) => (comma_core::VaultBook::new(), true)
+    Ok(Some(text)) =>
+    match comma_core::VaultBook::from_document(text) {
+      Some(b) => (b, true)
+      None => (comma_core::VaultBook::new(), false)
+    }
+  }
+  CredentialVault::{ secrets, key: VAULT_KEY, book, gate: None, readable }
+}
+
+// `vault` as the core may know it: no bearer.
+pub fn CredentialVault::read(self : CredentialVault) -> comma_core::BearerVault {
+  if !self.readable {
+    return comma_core::BearerVault::Indeterminate(comma_protocol::ProblemCode::CredentialStoreUnreadable)
+  }
+  self.book.read()
+}
+
+// `change` (BearerVaultChange), each written before it is answered.
+pub fn CredentialVault::change(self : CredentialVault, c : comma_core::VaultChange) -> comma_core::VaultAnswer {
+  if !self.readable {
+    return comma_core::VaultAnswer::Failed("the credential store is unreadable")
+  }
+  // A session that ends closes the gate with it (the core also says so with `Gate`, after the answer).
+  match c {
+    comma_core::VaultChange::Invalidate(_) => self.gate = None
+    comma_core::VaultChange::SignOut => self.gate = None
+    _ => ()
+  }
+  match self.book.change(c) {
+    comma_core::BookMove::Unchanged => comma_core::VaultAnswer::Unchanged
+    comma_core::BookMove::Queued =>
+    match self.secrets.set(self.key, self.book.to_document()) {
+      Ok(_) => comma_core::VaultAnswer::Queued(true)
+      Err(_) => comma_core::VaultAnswer::Queued(false)
+    }
+    comma_core::BookMove::Wrote =>
+    match self.secrets.set(self.key, self.book.to_document()) {
+      Ok(_) => comma_core::VaultAnswer::Vault(self.book.read())
+      Err(e) => comma_core::VaultAnswer::Failed(e)
+    }
+  }
+}
+
+pub fn CredentialVault::set_gate(self : CredentialVault, lease : Option[comma_protocol::SessionLease]) -> Unit {
+  self.gate = lease
+}
+
+// The `authorization` a request goes out with. `Err` when the gate refuses it (the core's lease is gone).
+pub fn CredentialVault::authorization(self : CredentialVault, req : comma_core::HttpRequest) -> Result[Option[String], String] {
+  self.book.authorization(self.gate, req)
+}
+
+// An auth answer as the core gets it: a bearer (`token`) is kept here and replaced by its reference (`credential`).
+pub fn CredentialVault::strip_issued(self : CredentialVault, audience : String, body : Bytes) -> Bytes {
+  self.book.strip_issued(audience, body.to_string()).to_bytes()
+}

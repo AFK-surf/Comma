@@ -163,10 +163,19 @@ defmodule SalixAgent.Tools.AsyncOps do
   def request_question(args, ctx),
     do: SalixAgent.TelegramInteraction.request("question", args, ctx)
 
-  def request_permission(args, %{trusted_origin: %{"provider" => "telegram"}} = ctx),
-    do: SalixAgent.TelegramInteraction.request("permission", args, ctx)
-
+  # A prompt reaches the person the call acts for: their Telegram chat, or the
+  # Comma host. Bound to nobody (several people wait), it raises the guidance.
   def request_permission(args, ctx) do
+    case SalixStore.ActingPerson.origin!(ctx) do
+      %{"provider" => "telegram"} ->
+        SalixAgent.TelegramInteraction.request("permission", args, ctx)
+
+      _ ->
+        host_permission_request(args, ctx)
+    end
+  end
+
+  defp host_permission_request(args, ctx) do
     cap = arg(args, "capability")
     if cap == "", do: raise("'capability' is required")
 
@@ -213,10 +222,16 @@ defmodule SalixAgent.Tools.AsyncOps do
   end
 
   @doc false
-  def request_location(args, %{trusted_origin: %{"provider" => "telegram"}} = ctx),
-    do: SalixAgent.TelegramInteraction.request("location", args, ctx)
-
+  # A prompt reaches the person the call acts for: their Telegram chat, or the
+  # Comma host. Bound to nobody (several people wait), it raises the guidance.
   def request_location(args, ctx) do
+    case SalixStore.ActingPerson.origin!(ctx) do
+      %{"provider" => "telegram"} -> SalixAgent.TelegramInteraction.request("location", args, ctx)
+      _ -> host_location_request(args, ctx)
+    end
+  end
+
+  defp host_location_request(args, ctx) do
     reason = arg(args, "reason")
     if reason == "", do: raise("missing required parameter: reason")
 
@@ -269,7 +284,7 @@ defmodule SalixAgent.Tools.AsyncOps do
         %{}
 
       surface ->
-        case SalixAgent.Principal.from_origin(ctx[:trusted_origin]) do
+        case SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(ctx)) do
           {:comma_user, _user} = person ->
             requester = SalixAgent.Principal.encode!(person)
             Map.update!(surface, "surface_ref", &Map.put(&1, "requester", requester))

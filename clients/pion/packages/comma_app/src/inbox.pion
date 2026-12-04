@@ -1,0 +1,373 @@
+// The Inbox (packages/app inbox/InboxView.tsx, InboxList.tsx, InboxGroup.tsx, InboxRoute.tsx): the conversation rail
+// (`border-r-[0.5px] border-primary bg-main-panel-bg`, 320 wide) with its header (ContentHeader: "Inbox" and the
+// actions and filter buttons) over its rows grouped by day (`px-md pb-md`, 12 before the first; a heading `px-md
+// pb-md text-sm font-medium text-quaternary`; TaskListItem's sidebar rows 2 apart, 12 after a group's last), and the
+// detail pane beside it: "No notification selected" while nothing is open, else the task's
+// conversation under its header with the "1 / 3" stepper (TaskSequenceNavigator). M and K (and the arrows on the
+// list) step through the rows.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// (the task-row type: `text-sm leading-5 tracking-[-0.14px]`)
+fn inbox_role() -> comma_tokens::TypeRole {
+  comma_ui::with_tracking(comma_ui::with_line(comma_tokens::type_small, comma_ui::tw(5.0)), -0.14 / comma_tokens::type_small.size)
+}
+
+///|
+/// styles.css `--task-list-item-dot-width`: the unread dot's track, the title moved past it.
+pub let task_list_item_dot_width : Double = 16.0
+
+///|
+/// A rail toolbar icon button (taskToolbarIconButtonClassName: `size-6 rounded-full border border-primary bg-fg-button
+/// text-markdown-icon-primary shadow-xs`, its glyph `size-3`; a 40 hit area).
+pub fn toolbar_icon_button(parent : view::View, icon : String, label : () -> String, press : () -> Unit) -> view::View {
+  plain_button(parent, label, press, fn(b : view::View) {
+    let _ = b
+    .width(view::Live::Is(Some(comma_tokens::space_3xl)))
+    .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_button }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { comma_ui::colors().markdown_icon_primary })
+  })
+}
+
+///|
+/// A content header in `parent` (ContentHeader: `h-11 gap-md border-b-[0.5px] border-primary pl-xl pr-xl`, its row
+/// centred), holding what `body` makes. The node.
+pub fn content_header(parent : view::View, body : (view::View) -> Unit) -> view::View {
+  parent.box(fn(head : view::View) -> Unit {
+    let _ = head
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .height(view::Live::Is(Some(comma_ui::tw(11.0))))
+    .padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    .shrink(view::Live::Is(0.0))
+    body(head)
+    let _ = head.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+  })
+}
+
+///|
+/// The header's title (`m-0 text-sm font-medium leading-5 tracking-[-0.14px] text-primary`).
+pub fn header_title(parent : view::View, words : () -> String) -> view::View {
+  words_node(parent, words, inbox_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+}
+
+///|
+/// The words a row's tail says: how long ago `t` changed at `now` (formatCompactRelative).
+pub fn relative_words(at_ms : Int64, now_ms : Int64) -> String {
+  let (key, n) = comma_app_state::compact_relative(at_ms, now_ms)
+  msg(key, args=[("formattedCount", "\{n}")])
+}
+
+///|
+/// An Inbox row in `parent` (InboxRow over TaskListItem's sidebar layout: `rounded-xl gap-lg px-lg py-md text-sm
+/// leading-5 tracking-[-0.14px]`, `hover:bg-sidebar-bg-item`, selected `bg-sidebar-bg-item`; its status glyph in a
+/// `size-5 mr-2` slot, the unread dot (`size-2 bg-utility-brand-400`) in a 16 track that moves the title (`font-normal
+/// text-primary`, one line) past it, and the time `font-medium text-quaternary`). A press opens it. The node.
+pub fn inbox_row(parent : view::View, t : comma_app_state::TaskItem, selected : () -> Bool, unread : () -> Bool, when : () -> String, press : () -> Unit) -> view::View {
+  let role = inbox_role()
+  headless::button(parent, fn() { t.title }, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
+    let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = v
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_lg))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+    .radius(view::Live::Is(comma_tokens::radius_xl))
+    .ground(view::Live::By(fn() { let c = comma_ui::colors(); if selected() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(v)) } }))
+    let _ = v.box(fn(main : view::View) -> Unit {
+      let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = main.box(fn(slot : view::View) -> Unit {
+        let _ = slot.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = status_glyph_node(slot, t.state, comma_tokens::space_2xl)
+      })
+      // (the dot's track: 0 wide in the flow, the dot over its start; the title moved by the track's width)
+      let _ = main.box(fn(track : view::View) -> Unit {
+        let _ = track.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(if unread() { task_list_item_dot_width } else { 0.0 }) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        track.show(fn() { unread() }, fn(d : view::View) -> Unit {
+          let _ = d.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::space_xs)).ground(view::Live::By(fn() { comma_ui::colors().utility_brand_400 }))
+        })
+      })
+      let _ = main.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        .words(view::Live::Is(t.title), look=comma_ui::words_in(role, max_lines=1))
+        .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+      })
+    })
+    let _ = v.box(fn(tail : view::View) -> Unit {
+      let _ = tail.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() { when() }), look=comma_ui::words_in(role, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+    })
+    comma_ui::ring_node(v, ink=comma_ui::focus_ink_gray())
+  })
+}
+
+fn day_label(d : comma_app_state::InboxDay) -> String {
+  match d {
+    comma_app_state::InboxDay::Today => msg("inbox_today")
+    comma_app_state::InboxDay::Yesterday => msg("inbox_yesterday")
+    comma_app_state::InboxDay::On(s) => s
+  }
+}
+
+fn open_id(m : comma_app_state::AppModel) -> Option[String] {
+  match m.route.get() {
+    comma_app_state::Route::InboxOpen(id) => Some(id)
+    _ => None
+  }
+}
+
+fn open_row(m : comma_app_state::AppModel, id : String) -> Unit {
+  m.act(comma_app_state::AppAction::MarkRead(id))
+  match signals::untracked(fn() { m.route.get() }) {
+    comma_app_state::Route::InboxOpen(_) => {
+      // (a row opened from an open one replaces it, as the rail's links do)
+      m.act(comma_app_state::AppAction::Back)
+      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(id)))
+    }
+    _ => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(id)))
+  }
+}
+
+///|
+/// The Inbox's conversation rail in `parent`.
+pub fn inbox_rail(parent : view::View, f : Frame) -> view::View {
+  let m = f.model
+  let actions_open = signals::signal(false)
+  let filter_open = signals::signal(false)
+  parent.box(fn(rail : view::View) -> Unit {
+    let _ = rail
+    .width(view::Live::Is(Some(comma_app_state::inbox_conversation_rail_width)))
+    .shrink(view::Live::Is(0.0))
+    .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("inbox_region")))))
+    let _ = content_header(rail, fn(h : view::View) {
+      let _ = h.lies_along(view::Live::Is(view::Lies::Between))
+      let _ = header_title(h, fn() { msg("inbox_title") })
+      let _ = h.box(fn(tools : view::View) -> Unit {
+        let _ = tools.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+        let more = toolbar_icon_button(tools, "MoreHorizontalIcon", fn() { msg("inbox_actions") }, fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) })
+        comma_ui::menu_node(f.layer, more, actions_open, fn() {
+          [
+            comma_ui::menu_item(msg("inbox_mark_all_read"), fn() { m.act(comma_app_state::AppAction::MarkAllRead) }, icon=ic("InboxMarkUnreadIcon")),
+          ]
+        }, label=msg("inbox_actions"), width=comma_ui::tw(44.0))
+        let filt = toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { filter_open.set(!signals::untracked(fn() { filter_open.get() })) })
+        comma_ui::menu_node(f.layer, filt, filter_open, fn() {
+          let now = m.inbox_filter.get()
+          let items : Array[comma_ui::MenuRow] = [comma_ui::menu_item(msg("tasks_all"), fn() { m.act(comma_app_state::AppAction::SetInboxFilter(None)) }, checked=now == None)]
+          for s in comma_app_state::task_states() {
+            let st = s
+            items.push(comma_ui::menu_item(status_of(st).label(locale()), fn() { m.act(comma_app_state::AppAction::SetInboxFilter(Some(st))) }, checked=now == Some(st), icon=status_of(st).glyph()))
+          }
+          items
+        }, label=msg("inbox_filters_actions"), width=comma_ui::tw(44.0))
+      })
+    })
+    let _ = rail.box(fn(list : view::View) -> Unit {
+      let _ = list.fill()
+      // (the arrows step through the rows while the list has the keys, as a list box does)
+      let _ = list.on_key(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_code_down || k.code == ui::key_code_up {
+          m.act(comma_app_state::AppAction::InboxStep(if k.code == ui::key_code_down { 1 } else { -1 }))
+          true
+        } else {
+          false
+        }
+      })
+      let rows = fn() { comma_app_state::inbox_rows(m.inbox_tasks(), m.inbox_filter.get()) }
+      list.show(fn() { rows().length() > 0 }, fn(sc : view::View) -> Unit {
+        let _ = sc.fill()
+        let _ = comma_ui::scroll_area_node(sc, fn(s : view::View) {
+          let _ = s.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md)))
+          let _ = s.box(fn(col : view::View) -> Unit {
+            let _ = col.gap(view::Live::Is(comma_tokens::space_lg))
+            // (what each row shows of the model, kept by its id: the route, the unread list and the clock are read
+            // once here, and a row is told only as its own selection, dot or time changes, never as another's does;
+            // a hundred rows reading them each would tell every row of every change)
+            let is_open = col.selected(fn() { open_id(m) })
+            let looks = col.keyed_by(fn() {
+              let now = m.clock.get()
+              let unread = m.inbox_unread.get()
+              let out : Array[(String, Bool, String)] = []
+              for t in rows() {
+                out.push((t.id, unread.contains(t.id), relative_words(t.updated_ms, now)))
+              }
+              out
+            }, fn(x : (String, Bool, String)) { x.0 })
+            col.switch_by(fn() { comma_app_state::inbox_groups(rows(), m.clock.get()) }, fn(all : view::View, groups : Array[(comma_app_state::InboxDay, Array[comma_app_state::TaskItem])]) -> Unit {
+              let _ = all.gap(view::Live::Is(comma_tokens::space_lg))
+              for g in groups {
+              let (d, ts) = g
+              let _ = all.box(fn(gv : view::View) -> Unit {
+              // (the heading `pb-md` right over the first row; rows 2 apart)
+              let _ = gv.gap(view::Live::Is(0.0))
+              let _ = gv.box(fn(h : view::View) -> Unit {
+                let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
+                let _ = words_node(h, fn() { day_label(d) }, inbox_role(), fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+              })
+              let mut first = true
+              for t in ts {
+                let id = t.id
+                if !first {
+                  let _ = gap_node(gv, h=comma_tokens::space_xxs)
+                }
+                first = false
+                let _ = inbox_row(gv, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, fn() { open_row(m, id) })
+              }
+              })
+              }
+            })
+            // (the host's live Inbox with more on the server: its next page, read once at a time)
+            let feed = fn() { match m.inbox_feed.get() { Some(f) => (f.has_more, f.loading_more); None => (false, false) } }
+            col.show(fn() { feed().0 }, fn(more : view::View) -> Unit {
+              let _ = comma_ui::button_node(more, fn() { msg("common_load_more") }, fn() { m.act(comma_app_state::AppAction::LoadMoreInbox) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { feed().1 })
+            })
+          })
+        }, label=msg("inbox_list"))
+      })
+      // (no notification: the rail's own middle, level with the detail pane's words beside it)
+      list.show(fn() { rows().length() == 0 }, fn(e : view::View) -> Unit {
+        let _ = e.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = words_node(e, fn() { msg("inbox_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+      })
+    })
+    // (`border-r-[0.5px] border-primary`)
+    let _ = rail.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+  })
+}
+
+///|
+/// The detail pane while nothing is open (InboxNoSelection: InboxState's `text-sm text-tertiary` in the middle, `gap-md`).
+pub fn inbox_no_selection(parent : view::View) -> view::View {
+  parent.box(fn(p : view::View) -> Unit {
+    let _ = p.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = words_node(p, fn() { msg("inbox_no_selection") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+  })
+}
+
+///|
+/// The stepper in a task's header (TaskSequenceNavigator: "1 / 3" `px-xs text-sm tabular-nums text-quaternary`, the
+/// index `text-secondary`; one outlined pill `h-6 rounded-full border border-primary bg-fg-button shadow-xs` split in
+/// two by a 1px border-primary rule: next (ArrowDown) and previous (ArrowUp)).
+pub fn sequence_stepper(parent : view::View, at : () -> (Int, Int), step : (Int) -> Unit) -> view::View {
+  parent.box(fn(s : view::View) -> Unit {
+    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+    let _ = s.box(fn(n : view::View) -> Unit {
+      let _ = n.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+      let _ = n.words_runs(view::Live::By(fn() {
+        let (i, total) = at()
+        let a = text::plain("\{i}")
+        let b = text::plain(" / \{total}")
+        [text::Run::{ ..a, color: comma_ui::colors().text_secondary }, b]
+      }), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+    })
+    let _ = s.box(fn(pill : view::View) -> Unit {
+      let _ = pill.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0))
+      comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_button }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+      let half = fn(icon : String, label : String, d : Int, lead : Bool) {
+        let _ = plain_button(pill, fn() { label }, fn() { step(d) }, fn(b : view::View) {
+          let _ = b.height(view::Live::Is(Some(comma_tokens::space_3xl))).width(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xxs))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((if lead { comma_tokens::space_xxs } else { 0.0 }, 0.0, if lead { 0.0 } else { comma_tokens::space_xxs }, 0.0)))
+          let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_xl, fn() { comma_ui::colors().markdown_icon_primary })
+        })
+      }
+      half("ArrowDownIcon", msg("task_sequence_next"), 1, true)
+      let _ = pill.box(fn(rule : view::View) -> Unit {
+        let _ = rule.width(view::Live::Is(Some(comma_tokens::border_width_default))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      half("ArrowUpIcon", msg("task_sequence_previous"), -1, false)
+    })
+  })
+}
+
+///|
+/// The Inbox in `parent`: the rail and the detail pane.
+pub fn inbox_page(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let _ = parent.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().row(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    let _ = inbox_rail(page, f)
+    let _ = page.box(fn(pane : view::View) -> Unit {
+      let _ = pane.fill()
+      pane.show(fn() { open_id(m) == None }, fn(e : view::View) -> Unit {
+        let _ = e.fill()
+        let _ = inbox_no_selection(e)
+      })
+      pane.show(fn() { open_id(m) != None }, fn(d : view::View) -> Unit {
+        let _ = d.fill()
+        let id = match open_id(m) { Some(i) => i; None => "" }
+        let rows = fn() { comma_app_state::inbox_rows(m.inbox_tasks(), m.inbox_filter.get()) }
+        conversation_pane(d, f, id, stepper=fn(h : view::View) {
+          let _ = sequence_stepper(h, fn() { comma_app_state::inbox_position(rows(), match open_id(m) { Some(i) => i; None => "" }) }, fn(step : Int) { m.act(comma_app_state::AppAction::InboxStep(step)) })
+        })
+      })
+    })
+  })
+}
+
+///|
+/// A task's conversation in `parent` (ConversationRoute in a detail pane): its header (`h-11`, a 0.5px border-primary
+/// foot: the title text-sm medium, the copy-link button, then `stepper` and the outline button at its end) over the
+/// conversation (the model's, `ChatLoaded`) and the composer.
+pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> Unit {
+  let m = f.model
+  let _ = parent.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    let _ = page.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
+      let _ = words_node(head, fn() { match comma_app_state::find_task(m.tasks.get(), id) { Some(x) => x.title; None => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      let _ = comma_ui::icon_button_node(head, ic("ChainLinkIcon"), fn() { msg("chat_copy_link") }, fn() { copy_task_link(m, id) }, size=comma_ui::Size::Xs)
+      let _ = spring_node(head)
+      stepper(head)
+      let _ = gap_node(head, w=comma_tokens::space_md)
+      let ob = comma_ui::icon_button_node(head, ic("ListBulletsIcon"), fn() { msg("file_preview_document_outline") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleOutline)) }, size=comma_ui::Size::Xs)
+      let _ = ob.ground(view::Live::By(fn() { if m.ui.outline.get() { comma_ui::colors().bg_tertiary } else { 0L } })).radius(view::Live::Is(comma_tokens::radius_sm))
+      let _ = head.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    })
+    let _ = page.box(fn(th : view::View) -> Unit {
+      let _ = th.fill().row(view::Live::Is(true))
+      // (the conversation streams in: only the thread is made again, the composer keeps what is typed)
+      let _ = th.box(fn(conv : view::View) -> Unit {
+        let _ = conv.fill()
+        conv.switch_by(fn() { m.thread_messages(id) }, fn(t : view::View, msgs : Array[comma_app_state::Message]) -> Unit {
+          let _ = t.fill()
+          let _ = thread_node(t, msgs, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m)
+        })
+      })
+      outline_rail(th, m, fn() { m.thread_messages(id) })
+    })
+    let _ = composer_zone(page, fn(s : String) { m.act(comma_app_state::AppAction::Send(s)) }, model=m, thread=id)
+  })
+}
+
+///|
+/// How many notifications are unread (the rail's Inbox dot).
+pub fn inbox_unread_count(m : comma_app_state::AppModel) -> Int {
+  m.inbox_unread.get().length()
+}
+
+// (the plural of a count in the locale now, for the pages' "{count} …" words)
+fn counted(key : String, n : Int) -> String {
+  match comma_i18n::key_named(key) {
+    Some(k) => comma_i18n::plural(locale(), k, n, [("count", "\{n}"), ("formattedCount", "\{n}")])
+    None => "\{n}"
+  }
+}

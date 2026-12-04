@@ -872,8 +872,7 @@ defmodule SalixAgent.ToolDisclosure do
   defp normalize_role(role), do: to_string(role)
 
   defp triage_investigation_context?(ctx) when is_map(ctx) do
-    triage_investigation_origin?(ctx[:trusted_origin]) or
-      triage_investigation_origin?(ctx["trusted_origin"]) or
+    triage_investigation_origin?(SalixStore.ActingPerson.origin(ctx)) or
       Enum.any?(
         List.wrap(ctx[:trusted_origins] || ctx["trusted_origins"]),
         &triage_investigation_origin?/1

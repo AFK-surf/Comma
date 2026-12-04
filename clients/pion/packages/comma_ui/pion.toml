@@ -1,0 +1,21 @@
+[package]
+name = "comma_ui"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_tokens = { workspace = true }
+comma_icons = { workspace = true }
+comma_i18n = { workspace = true }
+mbt_compat = { workspace = true }
+halt = { workspace = true }
+dmath = { workspace = true }
+pixels = { workspace = true }
+paint = { workspace = true }
+signals = { workspace = true }
+view = { workspace = true }
+headless = { workspace = true }
+ui = { workspace = true }
+motion = { workspace = true }
+text = { workspace = true }
+markdown = { workspace = true }

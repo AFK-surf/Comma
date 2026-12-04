@@ -1,0 +1,11 @@
+# Comma's app state without IO: routes, the shell's geometry and folds, keyboard shortcuts, the window-resize settle
+# and paused surfaces, and the fixture data the pictures and tests use. Pure: `pionc test` runs it on Linux CI.
+[package]
+name = "comma_app_state"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+signals = { workspace = true }
+comma_tokens = { workspace = true }
+dmath = { workspace = true }

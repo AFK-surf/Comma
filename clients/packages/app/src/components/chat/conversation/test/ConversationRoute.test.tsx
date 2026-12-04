@@ -17,6 +17,11 @@ const harness = vi.hoisted(() => ({
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => vi.fn(),
   useParams: () => harness.params,
+  useRouter: () => ({
+    navigate: vi.fn(),
+    state: { location: { href: "/tasks/x", pathname: "/tasks/x", state: {} } },
+  }),
+  useRouterState: () => "visit",
   useSearch: () => ({}),
 }));
 

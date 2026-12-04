@@ -111,7 +111,7 @@ func Redact(value any) any {
 				} else {
 					redacted[key] = Redact(raw)
 				}
-			} else if isSensitiveKey(key) {
+			} else if isSensitiveKey(key) && !isNumericTree(raw) {
 				redacted[key] = "[REDACTED]"
 			} else {
 				redacted[key] = Redact(raw)
@@ -134,6 +134,27 @@ func Redact(value any) any {
 		return secretQueryPattern.ReplaceAllString(v, "$1[REDACTED]")
 	default:
 		return value
+	}
+}
+
+// isNumericTree reports whether value holds only numbers, such as token usage
+// counts (`token_totals`). A number is never a credential, so it stays.
+func isNumericTree(value any) bool {
+	switch v := value.(type) {
+	case float64, float32, int, int64, int32, uint, uint64, json.Number:
+		return true
+	case map[string]any:
+		if len(v) == 0 {
+			return false
+		}
+		for _, item := range v {
+			if !isNumericTree(item) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
 	}
 }
 

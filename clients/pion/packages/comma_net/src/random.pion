@@ -1,0 +1,36 @@
+extern "C" fn comma_random(buf : Ptr, n : Int) -> Int
+
+// `n` bytes from the operating system's CSPRNG.
+pub fn os_random(n : Int) -> Bytes {
+  let p = ptr_alloc(n.to_int64() + 8L)
+  let _ = comma_random(p, n)
+  let b = bytes_from_ptr(p, n)
+  ptr_free(p)
+  b
+}
+
+pub fn os_random_i64() -> Int64 {
+  let b = os_random(8)
+  let mut v = 0L
+  for i in 0..<8 {
+    v = (v << 8) | b[i].to_int().to_int64()
+  }
+  v
+}
+
+extern "C" fn comma_exe_path(out_len : Ptr) -> Ptr
+
+// The running program's full path where the platform tells it (Windows: GetModuleFileNameW); None elsewhere (the
+// caller finds it from /proc/self/exe or argv[0]).
+pub fn exe_path() -> Option[String] {
+  let lb = len_buf()
+  match take(comma_exe_path(lb), lb) {
+    Ok(Some(p)) => if p != "" { Some(p) } else { None }
+    _ => None
+  }
+}
+
+// Whether this is a Windows build (its secrets are DPAPI-sealed files, native/secret_win.c).
+pub fn on_windows() -> Bool {
+  FileSecretStore::sealing() == 1
+}

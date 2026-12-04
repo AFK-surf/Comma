@@ -1,12 +1,14 @@
 defmodule SalixIM.SlackMentionAck do
   @moduledoc """
-  Marks a delivered Slack @-mention with :eyes: at ingress.
+  Marks a delivered Slack message for the bot with :eyes: at ingress.
 
   Slack shows "is thinking..." only once the Router's turn starts, so a
-  mention queued behind other work looked unanswered for minutes. The
-  reaction is sent as soon as ingress has handed the message on, off the
-  callback process, and never affects delivery. Messages that do not mention
-  the app (thread replies, DMs) are not marked.
+  message queued behind other work looked unanswered for minutes. The
+  reaction is sent as soon as ingress has handed the message on to an agent,
+  off the callback process, and never affects delivery. Every person's
+  message delivered because it is for the bot is marked: an @-mention, a
+  direct message, or a reply in a thread the bot takes part in. A message of
+  another app, a control command, and channel talk not for the bot are not.
   """
 
   require Logger

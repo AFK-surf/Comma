@@ -89,16 +89,18 @@ defmodule SalixAgent.VisibleReplyPolicy do
 
   def mark_scheduled_task_failure_result(result), do: scheduled({:mark_result, result})
 
+  # The kernel's presentation input: the phase, the activation's origins and
+  # the one the call acts for.
   defp projection(ctx),
     do:
-      Map.take(ctx, [
+      ctx
+      |> Map.take([
         :visible_reply_phase,
-        :trusted_origin,
         :trusted_origins,
         "visible_reply_phase",
-        "trusted_origin",
         "trusted_origins"
       ])
+      |> Map.put("trusted_origin", SalixStore.ActingPerson.origin(ctx))
 
   defp restricted?(ctx), do: SalixAgent.InspectorPolicy.restricted?(ctx)
   defp policy(operation, args), do: InternalSession.presentation_policy(operation, args)

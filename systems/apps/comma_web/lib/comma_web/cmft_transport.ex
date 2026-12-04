@@ -153,8 +153,9 @@ defmodule CommaWeb.CmftTransport do
   The `session_mcp` a frame carries for `target`: the CFT MCP server, with the
   station key (station) or a fresh scoped bearer token (workspace). The token
   signs `source_message_ids`, the ids of the input the frame carries, and
-  `request` (`%{srq_id: id, thread_key: "cft_req:" <> id}`) for a Swarm Task
-  Request's own thread.
+  `claims`: `%{srq_id: id, thread_key: "cft_req:" <> id}` for a Swarm Task
+  Request's own thread, or the input's `origin` (its trusted origin) and the
+  Session's `platform` (`CommaWeb.CmftMcpToken`).
   """
   @spec session_mcp(target(), map(), map(), [String.t()], map()) ::
           {:ok, map()} | {:error, term()}
@@ -223,7 +224,9 @@ defmodule CommaWeb.CmftTransport do
           agent_id: identity.agent_id,
           cft_session_id: identity.cft_session_id,
           role: identity.role,
-          source_message_ids: source_message_ids
+          source_message_ids: source_message_ids,
+          origin: request[:origin],
+          platform: request[:platform]
         },
         target_key,
         target_id

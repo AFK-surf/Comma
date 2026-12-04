@@ -199,19 +199,18 @@ This guarantee does not cover audience filters in ordinary `call` streaming.
 Provider access controls still authorize delivery. No message content scanner decides completion.
 
 Dispatched terminal bindings keep their settlement and recovery semantics.
-Runtime failure notices, interactive Telegram cards and optional channel welcomes keep their own lifecycles.
+Runtime failure notices (one per waiting person), interactive Telegram cards and optional channel welcomes keep their own lifecycles.
 The kernel still fences their ACK and settlement against later input. Reply and delivery journals are neither rewritten nor deleted.
-A channel welcome binds outcome `done`, an interactive Telegram card `blocked`; the `end_turn` outcome does not change them.
+A channel welcome binds outcome `done`; an interactive Telegram card binds its person's entry, which waits for the answer.
 
-A plain Slack reply target is advisory. An explicit `end_turn` without a reply completes the turn and retires the target.
-Only a Task card obligation fences the ACK.
+Every person's reply target fences the ACK until it has an outcome ([Activation sources](agent-runtime.md#activation-sources)); so does a Task card obligation.
 A successful `im_api.internal.task.create` adds this obligation when a Slack reply target is pending, with four exceptions.
 The runtime already published the card, or the Task is a Triage delegation.
 The Task source is a Slack bot or app, or no person: a Worker report or schedule, also after a person was answered, or `own_work`.
 For the last two, `TaskCard` reports `task_card.status: not_applicable` and owes no card.
-A later person's Slack reply target does not become a card obligation, and a generic `wait_for` can yield.
+A later person's Slack reply target does not become a card obligation.
 A retryable model failure keeps the source and target for the retry, unless a failure notice already reached the source.
-A final model failure or exhausted guard without a destination settles locally if no send is pending.
+A final model failure or exhausted guard settles locally for people without a destination if no send is pending.
 A Worker whose input came from a Task then sends that Task one failure report.
 
 Delivery is not a cross-provider transaction or an exactly-once guarantee.

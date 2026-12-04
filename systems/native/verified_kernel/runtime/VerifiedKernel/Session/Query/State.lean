@@ -192,12 +192,10 @@ def table : OpTable :=
      if args == nil then materialize state 100
      else if args.isInteger && integerValue args > 0 then materialize state (integerValue args)
      else fail "function_clause"),
-   ("yieldable_provider_wait?", predicate yieldableProviderWait),
    ("wait_identity", query (fun state => do
      let wait ← field state "wait"
      if wait.isMap then waitIdentity wait else pure nil)),
    ("active_human_source_ids", query (fun state => return list (← activeHumanSourceIds state))),
-   ("provider_wait_yield_events", waitYieldEvents),
    ("needs_transcript_continuation?", predicate needsContinuation),
    ("visible_reply_repair_required?", predicate repairRequired),
    ("visible_reply_repair_exhausted?", predicate repairExhausted),
@@ -225,7 +223,6 @@ def table : OpTable :=
    ("total_message_count", query totalMessageCount),
    ("human_source_origin?", fun _ args => return Term.bool (← humanSourceOrigin args)),
    ("origin_thread", fun _ args => originThread args),
-   ("active_unanswered_thread", query activeUnansweredThread),
    ("pending_assistant_id", query pendingAssistantId),
    ("decision_required?", predicate decisionRequired),
    ("consecutive_timeouts", query consecutiveTimeouts),

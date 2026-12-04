@@ -674,6 +674,20 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
             date: formatDate(resetDate, locale, { dateStyle: "medium" }),
           })
         : undefined;
+    // The period the cap and the pool count in, from its start to when it resets.
+    const periodStart = teamPool?.period_start
+      ? new Date(teamPool.period_start)
+      : undefined;
+    const periodLabel =
+      periodStart &&
+      Number.isFinite(periodStart.getTime()) &&
+      resetDate &&
+      Number.isFinite(resetDate.getTime())
+        ? m.billing_team_period({
+            start: formatDate(periodStart, locale, { dateStyle: "medium" }),
+            end: formatDate(resetDate, locale, { dateStyle: "medium" }),
+          })
+        : undefined;
     const hasMemberCap =
       typeof teamPool?.member_cap_credits === "number" &&
       teamPool.member_cap_credits > 0;
@@ -681,6 +695,13 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     const memberUsed = teamPool?.member_used_credits ?? 0;
     const memberRemaining =
       teamPool?.member_remaining_credits ?? summary.current_credits;
+    // The cap is soft: use can pass it. The bar stops at full; the words say how far past.
+    const memberOver = hasMemberCap ? Math.max(0, memberUsed - memberCap) : 0;
+    const memberStanding =
+      memberOver > 0
+        ? m.billing_team_over_cap({ amount: formatUsd(memberOver) })
+        : m.billing_team_remaining({ amount: formatUsd(memberRemaining) });
+    const poolPrepaid = teamPool?.pool_prepaid_credits ?? 0;
     const memberPercent = hasMemberCap
       ? Math.min(100, Math.round((memberUsed / memberCap) * 100))
       : 0;
@@ -731,9 +752,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
               ? {
                   id: "billing.team.member.progress",
                   title: `${formatUsd(memberUsed)} / ${formatUsd(memberCap)}`,
-                  description: m.billing_team_remaining({
-                    amount: formatUsd(memberRemaining),
-                  }),
+                  description: memberStanding,
                   keywords: ["usage", "allowance", "cap", "limit", "用量", "限额"],
                   layout: "stack" as const,
                   control: {
@@ -741,16 +760,11 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                     content: (
                       <div className="flex w-full flex-col gap-2">
                         <div className="flex items-baseline justify-between gap-2">
-                          <span className="text-sm font-medium text-primary">
+                          <span className="shrink-0 text-sm font-medium whitespace-nowrap text-primary">
                             {`${formatUsd(memberUsed)} / ${formatUsd(memberCap)}`}
                           </span>
                           <TeamUsageFacts
-                            facts={[
-                              m.billing_team_remaining({
-                                amount: formatUsd(memberRemaining),
-                              }),
-                              resetLabel,
-                            ]}
+                            facts={[memberStanding, periodLabel ?? resetLabel]}
                           />
                         </div>
                         <div
@@ -775,7 +789,8 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                   title: m.billing_team_remaining({
                     amount: formatUsd(memberRemaining),
                   }),
-                  description: resetLabel ?? m.billing_team_allowance_unavailable(),
+                  description:
+                    periodLabel ?? resetLabel ?? m.billing_team_allowance_unavailable(),
                   keywords: ["usage", "allowance", "cap", "limit", "用量", "限额"],
                 },
           ],
@@ -799,12 +814,13 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                       content: (
                         <div className="flex w-full flex-col gap-2">
                           <div className="flex items-baseline justify-between gap-2">
-                            <span className="text-sm font-medium text-primary">
+                            <span className="shrink-0 text-sm font-medium whitespace-nowrap text-primary">
                               {`${formatUsd(poolUsed)} / ${formatUsd(poolTotal)}`}
                             </span>
                             <TeamUsageFacts
                               facts={[
-                                typeof teamPool.purchased_seats === "number"
+                                // A pool funded only by manual or prepaid grants has no seats to show.
+                                (teamPool.purchased_seats ?? 0) > 0
                                   ? m.billing_team_purchased_seats({
                                       count: String(teamPool.purchased_seats),
                                     })
@@ -812,6 +828,11 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                                 m.billing_team_pool_remaining({
                                   amount: formatUsd(poolRemaining),
                                 }),
+                                poolPrepaid > 0
+                                  ? m.billing_team_pool_prepaid({
+                                      amount: formatUsd(poolPrepaid),
+                                    })
+                                  : undefined,
                                 resetLabel,
                               ]}
                             />

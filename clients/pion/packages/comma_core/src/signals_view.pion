@@ -1,0 +1,136 @@
+// The core's state as Invar signals for the render thread: one signal per area, set only when that area's change
+// counter moved (`apply`), inside one `signals::batch` so a step's changes render in one frame.
+
+import "comma_protocol"
+import "signals"
+
+pub struct CoreSignals {
+  pub session : signals::Signal[comma_protocol::SessionSnapshot]
+  pub auth : signals::Signal[AuthView]
+  pub workspaces : signals::Signal[Array[comma_protocol::Workspace]]
+  pub current_workspace : signals::Signal[Option[String]]
+  pub profile : signals::Signal[Option[comma_protocol::UserProfile]]
+  pub tasks : signals::Signal[TasksView]
+  pub home : signals::Signal[HomeDesk]
+  pub settings : signals::Signal[Settings]
+  // Bumped whenever any chat changed; a chat page reads `Core::chat_view` under it.
+  pub chats_version : signals::Signal[Int]
+  // Home's Router chat, the Inbox, Drive, Plugins and the push registration (live.pion).
+  pub home_chat : signals::Signal[HomeChatView]
+  pub inbox : signals::Signal[InboxView]
+  pub drive : signals::Signal[DriveView]
+  pub plugins : signals::Signal[PluginsView]
+  pub push : signals::Signal[PushView]
+  // Bumped whenever a chat's cards changed (answers, generated UI, requests); a chat page reads `Core::chat_cards`.
+  pub cards_version : signals::Signal[Int]
+  mut seen_session : Int
+  mut seen_account : Int
+  mut seen_tasks : Int
+  mut seen_settings : Int
+  mut seen_chats : Int
+  mut seen_home : Int
+  mut seen_inbox : Int
+  mut seen_cards : Int
+  mut seen_drive : Int
+  mut seen_plugins : Int
+  mut seen_push : Int
+}
+
+pub fn CoreSignals::new(core : Core) -> CoreSignals {
+  CoreSignals::{
+    session: signals::signal_ref(core.session()),
+    auth: signals::signal_ref(core.auth()),
+    workspaces: signals::signal_ref(core.workspaces()),
+    current_workspace: signals::signal_ref(core.current_workspace()),
+    profile: signals::signal_ref(core.profile()),
+    tasks: signals::signal_ref(core.tasks_view()),
+    home: signals::signal_ref(core.home()),
+    settings: signals::signal_ref(core.settings()),
+    chats_version: signals::signal(core.version_chats()),
+    home_chat: signals::signal_ref(core.home_chat()),
+    inbox: signals::signal_ref(core.inbox()),
+    drive: signals::signal_ref(core.drive()),
+    plugins: signals::signal_ref(core.plugins()),
+    push: signals::signal_ref(core.push()),
+    cards_version: signals::signal(core.version_cards() + core.version_chats()),
+    seen_session: core.version_session(),
+    seen_account: core.version_account(),
+    seen_tasks: core.version_tasks(),
+    seen_settings: core.version_settings(),
+    seen_chats: core.version_chats(),
+    seen_home: core.version_home() + core.version_chats(),
+    seen_inbox: core.version_inbox() + core.version_tasks(),
+    seen_cards: core.version_cards() + core.version_chats(),
+    seen_drive: core.version_drive(),
+    seen_plugins: core.version_plugins(),
+    seen_push: core.version_push(),
+  }
+}
+
+// Brings the signals up to the core after a step; answers how many areas changed.
+pub fn CoreSignals::apply(self : CoreSignals, core : Core) -> Int {
+  let mut n = 0
+  signals::batch(fn() -> Unit {
+    if core.version_session() != self.seen_session {
+      self.seen_session = core.version_session()
+      self.session.set(core.session())
+      self.auth.set(core.auth())
+      n = n + 1
+    }
+    if core.version_account() != self.seen_account {
+      self.seen_account = core.version_account()
+      self.workspaces.set(core.workspaces())
+      self.current_workspace.set(core.current_workspace())
+      self.profile.set(core.profile())
+      n = n + 1
+    }
+    if core.version_tasks() != self.seen_tasks {
+      self.seen_tasks = core.version_tasks()
+      self.tasks.set(core.tasks_view())
+      self.home.set(core.home())
+      n = n + 1
+    }
+    if core.version_settings() != self.seen_settings {
+      self.seen_settings = core.version_settings()
+      self.settings.set(core.settings())
+      n = n + 1
+    }
+    if core.version_chats() != self.seen_chats {
+      self.seen_chats = core.version_chats()
+      self.chats_version.set(self.seen_chats)
+      n = n + 1
+    }
+    // (Home shows its chat and the Inbox the Task list: each moves with them too.)
+    if core.version_home() + core.version_chats() != self.seen_home {
+      self.seen_home = core.version_home() + core.version_chats()
+      self.home_chat.set(core.home_chat())
+      n = n + 1
+    }
+    if core.version_inbox() + core.version_tasks() != self.seen_inbox {
+      self.seen_inbox = core.version_inbox() + core.version_tasks()
+      self.inbox.set(core.inbox())
+      n = n + 1
+    }
+    if core.version_cards() + core.version_chats() != self.seen_cards {
+      self.seen_cards = core.version_cards() + core.version_chats()
+      self.cards_version.set(self.seen_cards)
+      n = n + 1
+    }
+    if core.version_drive() != self.seen_drive {
+      self.seen_drive = core.version_drive()
+      self.drive.set(core.drive())
+      n = n + 1
+    }
+    if core.version_plugins() != self.seen_plugins {
+      self.seen_plugins = core.version_plugins()
+      self.plugins.set(core.plugins())
+      n = n + 1
+    }
+    if core.version_push() != self.seen_push {
+      self.seen_push = core.version_push()
+      self.push.set(core.push())
+      n = n + 1
+    }
+  })
+  n
+}

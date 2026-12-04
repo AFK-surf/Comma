@@ -516,7 +516,7 @@ it("holds the Task while a file failed to reach its station, and uploads it agai
 
   // In the cloud the same file goes up again, there.
   await user().click(screen.getByRole("button", { name: "Machine" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Comma cloud" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Cloud computer" }));
   await flush();
   expect(core.sentTo("chat.uploadTaskFile")).toHaveLength(1);
   expect(screen.queryByText("Upload failed")).toBeNull();
@@ -728,7 +728,7 @@ it("turns away a file over a station's 8 MB before reading it, and takes it in t
   expect(screen.getByText("Upload failed")).toBeVisible();
 
   await user().click(screen.getByRole("button", { name: "Machine" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Comma cloud" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Cloud computer" }));
   await flush();
   expect(core.sentTo("chat.uploadTaskFile")).toHaveLength(1);
   expect(screen.queryByText("Upload failed")).toBeNull();
@@ -774,8 +774,6 @@ it("starts a coding session in a cloud sandbox with a repository, its base branc
   await flush();
 
   await user().click(screen.getByRole("button", { name: "Machine" }));
-  // Where sandboxes are not set up, no plain sandbox is offered.
-  expect(screen.queryByRole("menuitemradio", { name: "Sandbox" })).toBeNull();
   await user().click(screen.getByRole("menuitemradio", { name: "Code" }));
   await flush();
   // The account's repositories, recently pushed first; another is chosen, and its branches read.
@@ -814,11 +812,23 @@ it("starts a coding session in a cloud sandbox with a repository, its base branc
   expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_code");
 });
 
-it("starts a plain sandbox Task, with nothing checked out and no files, where sandboxes are set up", async () => {
+it("offers Cloud computer, Code and the computers, and brings a remembered plain sandbox back to Cloud computer", async () => {
+  localStorage.setItem(
+    "comma.newTaskChoice",
+    JSON.stringify({ w1: { machine: "plain_sandbox", sandboxRun: "codex" } })
+  );
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "stations"
-        ? { workspace: "w1", loading: false, stations: [] }
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [
+              station("st_studio_a1b2", "Studio Mac", "online"),
+              station("st_studio_c3d4", "Studio Mac", "online"),
+              station("st_linux", "Work Linux", "offline"),
+            ],
+          }
         : topic.topic === "models"
           ? {
               ...workspaceModels,
@@ -830,35 +840,31 @@ it("starts a plain sandbox Task, with nothing checked out and no files, where sa
               },
             }
           : undefined,
-    calls: (name) =>
-      name === "coding.start" ? { taskId: "cnv_box", groupId: "grp_1" } : null,
   });
-  const router = renderDialog(core);
+  renderDialog(core);
   await flush();
-
-  await user().click(screen.getByRole("button", { name: "Machine" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Sandbox" }));
-  await flush();
-  // No repository to choose: the sandbox starts empty.
-  expect(screen.queryByRole("button", { name: "Repository" })).toBeNull();
-  expect(core.sentTo("coding.repos")).toEqual([]);
-
-  await user().type(
-    screen.getByRole("textbox", { name: "What should it do?" }),
-    "convert the videos to mp4"
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Cloud computer"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
-  await flush();
-  expect(core.sentTo("coding.start")).toEqual([
-    {
-      workspaceId: "w1",
-      key: expect.any(String),
-      text: "convert the videos to mp4",
-      model: { provider: "codex" },
-    },
-  ]);
-  expect(router.state.location.pathname).toBe("/");
-  expect(await screen.findByTestId("new-task-created-toast")).toBeVisible();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  const rows = screen.getAllByRole("menuitemradio");
+  expect(rows.map((row) => row.getAttribute("aria-label") ?? row.textContent)).toEqual(
+    expect.not.arrayContaining([expect.stringMatching(/^Sandbox/)])
+  );
+  expect(rows).toHaveLength(5);
+  // Two computers of one name each carry a short form of their id.
+  expect(rows[2]).toHaveTextContent("ID a1b2");
+  expect(rows[3]).toHaveTextContent("ID c3d4");
+  expect(rows[4]).toHaveTextContent("Offline");
+  expect(rows[4]).not.toHaveTextContent("ID");
+  // The person's own computers stand under one heading, after Comma's own places.
+  const devices = within(screen.getByRole("group", { name: "Your devices" }));
+  expect(devices.getAllByRole("menuitemradio", { name: "Studio Mac" })).toHaveLength(2);
+  expect(
+    devices.getByRole("menuitemradio", { name: "Work Linux" })
+  ).toBeInTheDocument();
+  expect(devices.queryByRole("menuitemradio", { name: "Cloud computer" })).toBeNull();
+  localStorage.removeItem("comma.newTaskChoice");
 });
 
 it("uploads a coding session's image as a cloud Task's, and starts the session with it alone", async () => {
@@ -909,6 +915,37 @@ it("uploads a coding session's image as a cloud Task's, and starts the session w
       model: { provider: "codex" },
     },
   ]);
+});
+
+it("shows a staged video as its first frame and plays it in the preview", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : undefined,
+    calls: (name) =>
+      name === "chat.uploadTaskFile"
+        ? { name: "clip.mp4", path: `/uploads/${"f".repeat(22)}-clip.mp4`, size: 3 }
+        : null,
+  });
+  renderDialog(core);
+  await flush();
+
+  await user().upload(
+    fileInput(),
+    new File(["mp4"], "clip.mp4", { type: "video/mp4" })
+  );
+  await advance(50);
+
+  const tile = screen.getByTestId("video-attachment");
+  const frame = tile.querySelector("video")!;
+  expect(frame.getAttribute("src")).toMatch(/^blob:.*#t=/);
+
+  await user().click(within(tile).getByRole("button", { name: "Preview clip.mp4" }));
+  const preview = await screen.findByRole("dialog", { name: "clip.mp4" });
+  expect(
+    within(preview).getByLabelText("clip.mp4", { selector: "video" })
+  ).toHaveAttribute("src", frame.getAttribute("src")!.replace(/#.*$/, ""));
 });
 
 /** A signed-in subscription as the core shows it. */
@@ -1072,12 +1109,18 @@ it("offers a sandbox a runtime without its own subscription only where the accou
             }
           : undefined,
     calls: (name) =>
-      name === "coding.start" ? { taskId: "cnv_box", groupId: "grp_1" } : null,
+      name === "coding.repos"
+        ? [{ owner: "acme", name: "web", defaultBranch: "main", private: false }]
+        : name === "coding.branches"
+          ? ["main"]
+          : name === "coding.start"
+            ? { taskId: "cnv_box", groupId: "grp_1" }
+            : null,
   });
   renderDialog(core);
   await flush();
   await user().click(screen.getByRole("button", { name: "Machine" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Sandbox" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Code" }));
   await flush();
 
   // Claude Code has no subscription here, and Salix lends the sandbox nothing that runs it: it is not offered.
@@ -1127,7 +1170,7 @@ it("reads the models again as it opens, and holds a sandbox Task that nothing le
   await flush();
   expect(core.sentTo("models.refresh")).toEqual([{}]);
   await user().click(screen.getByRole("button", { name: "Machine" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Sandbox" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Code" }));
   await flush();
   await user().type(
     screen.getByRole("textbox", { name: "What should it do?" }),
@@ -1394,9 +1437,11 @@ it("switches to a New request where the person may send them, and sends the word
 const inRouter = (
   targets: unknown[],
   dialog: ReactNode,
-  swarmTargets: unknown[] = []
+  swarmTargets: unknown[] = [],
+  calls?: (name: string, params: unknown) => unknown
 ) => {
   const core = createScriptedCore({
+    ...(calls ? { calls } : {}),
     values: (topic) =>
       topic.topic === "stations"
         ? { workspace: "w1", loading: false, stations: [] }
@@ -1498,13 +1543,63 @@ it.each([
     const sample = screen.getByRole("group", {
       name: "Company Swarm / Sample Studio / Organization pays",
     });
-    expect(within(acme).getByRole("option", { name: "Support Desk" })).toBeVisible();
-    await user().click(within(sample).getByRole("option", { name: "Support Desk" }));
+    expect(
+      within(acme).getByRole("menuitemradio", { name: "Support Desk" })
+    ).toBeVisible();
+    await user().click(
+      within(sample).getByRole("menuitemradio", { name: "Support Desk" })
+    );
     expect(recipient).toHaveTextContent("Support Desk");
     expect(screen.getByTestId("swarm-request-destination")).toHaveTextContent(
       "Company Swarm / Sample Studio / Organization pays"
     );
     expect(screen.getByRole("button", { name: "Send request" })).toBeEnabled();
+  }
+);
+
+it.each([
+  {
+    refusal: { code: "inbound_whitelist_denied", status: 403 },
+    says: "This Swarm only takes requests from people with access to it. Ask a Swarm admin to add you under Access, then try again.",
+  },
+  {
+    refusal: { code: "forbidden", status: 403 },
+    says: "You can't send requests to this Swarm now.",
+  },
+])(
+  "says in words why a company Swarm refused the request ($refusal.code)",
+  async ({ refusal, says }) => {
+    const onClose = vi.fn();
+    inRouter(
+      [],
+      <NewStationTaskDialog onClose={onClose} workspace="w1" />,
+      companyTargets,
+      (name) => {
+        if (name === "taskRequests.sendSwarm")
+          throw Object.assign(new Error(refusal.code), refusal);
+        return null;
+      }
+    );
+    await flush();
+    await user().click(screen.getByRole("button", { name: "What to make" }));
+    await user().click(screen.getByRole("menuitemradio", { name: "New request" }));
+    await user().type(
+      screen.getByRole("textbox", { name: "What should it do?" }),
+      "Review the sample tickets"
+    );
+    await user().click(screen.getByRole("button", { name: /Send to/ }));
+    const acme = screen.getByRole("group", {
+      name: "Company Swarm / Acme Labs / Organization pays",
+    });
+    await user().click(
+      within(acme).getByRole("menuitemradio", { name: "Support Desk" })
+    );
+    await user().click(screen.getByRole("button", { name: "Send request" }));
+    await flush();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(says);
+    expect(screen.queryByText(refusal.code)).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
   }
 );
 
@@ -1955,7 +2050,7 @@ it("remembers the chosen Monoid workspace and model across reopening the dialog"
   renderDialog(makeCore(monoidTopic(true)), "w2");
   await flush();
   expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Comma cloud"
+    "Cloud computer"
   );
 });
 
@@ -1982,7 +2077,7 @@ it("falls back when the remembered Monoid workspace is offline without erasing t
   renderDialog(coreWith(false));
   await flush();
   expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Comma cloud"
+    "Cloud computer"
   );
   cleanup();
 
@@ -1996,7 +2091,7 @@ it("falls back when the remembered Monoid workspace is offline without erasing t
   );
 });
 
-it("remembers Comma cloud or Comma station selections even when another station is online", async () => {
+it("remembers Cloud computer or Comma station selections even when another station is online", async () => {
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "stations"
@@ -2043,7 +2138,7 @@ it("remembers Comma cloud or Comma station selections even when another station 
   expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Studio");
 
   await user().click(screen.getByRole("button", { name: "Machine" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Comma cloud" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Cloud computer" }));
   await user().click(screen.getByRole("button", { name: "Model" }));
   await user().click(screen.getByRole("menuitemradio", { name: "GPT 5.5" }));
   await flush();
@@ -2052,7 +2147,7 @@ it("remembers Comma cloud or Comma station selections even when another station 
   renderDialog(core);
   await flush();
   expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Comma cloud"
+    "Cloud computer"
   );
   expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent("GPT 5.5");
 });
@@ -2100,7 +2195,7 @@ it("keeps New task preference separate from accepting a Task request", async () 
   await flush();
   expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Studio");
   await user().click(screen.getByRole("button", { name: "Machine" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Comma cloud" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Cloud computer" }));
   await flush();
   cleanup();
 
@@ -2138,7 +2233,7 @@ it("offers a Team Workspace's Tasks only the cloud: none of the person's machine
   expect(read).not.toContain("pluginStations");
   await user().click(screen.getByRole("button", { name: "Machine" }));
   await flush();
-  expect(screen.getByRole("menuitemradio", { name: "Comma cloud" })).toBeVisible();
+  expect(screen.getByRole("menuitemradio", { name: "Cloud computer" })).toBeVisible();
   expect(screen.queryByRole("menuitemradio", { name: /Studio/ })).toBeNull();
 });
 
@@ -2341,9 +2436,9 @@ it("collapses multi-version sandbox subscription model families into submenus", 
   render(<RouterProvider router={router} />);
   await flush();
 
-  // Switch machine to Sandbox.
+  // Switch machine to Code.
   await user().click(screen.getByRole("button", { name: "Machine" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Sandbox" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Code" }));
 
   await user().click(screen.getByRole("button", { name: "Model" }));
   const rootMenu = screen.getByRole("menu", { name: "Model" });
@@ -2408,15 +2503,8 @@ it("explains each place in a tooltip beside its row while the pointer is over it
 
   await user().click(screen.getByRole("button", { name: "Machine" }));
   for (const [name, hint] of [
-    [
-      "Comma cloud",
-      "Runs in Comma's cloud. It never touches your computer, so it can't use your sign-ins.",
-    ],
+    ["Cloud computer", "Runs on Comma's cloud computer."],
     ["Code", "For coding. It clones the repo, makes the changes, and opens a PR."],
-    [
-      "Sandbox",
-      "For things you're not sure about. A throwaway, isolated machine: if it breaks, nothing of yours does.",
-    ],
   ] as const) {
     const row = screen.getByRole("menuitemradio", { name });
     await user().hover(row);

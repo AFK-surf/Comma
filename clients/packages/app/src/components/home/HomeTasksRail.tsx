@@ -1,12 +1,13 @@
 import { HomeTasks, type HomeTaskOpenOptions } from "@comma/ui/components/home-tasks";
 import { useNavigate } from "@tanstack/react-router";
-import { memo, useCallback } from "react";
+import { memo, useCallback, useMemo } from "react";
 import { openTaskTarget } from "../tasks/openTaskTarget";
 import { useOpenTasksFilter } from "../tasks/taskChips";
 import { TaskStepCards } from "../tasks/taskSteps";
 import { useTaskBadges } from "../tasks/useTaskBadges";
 import { useTaskOrder } from "../tasks/useTaskOrder";
 import { useWorkspaceTasks, type TaskViewModel } from "../tasks/useWorkspaceTasks";
+import { unsnoozeReviewItem, useSnoozedReviewItems } from "./reviewSnooze";
 
 const EMPTY_TASKS: readonly TaskViewModel[] = [];
 
@@ -40,15 +41,33 @@ export function HomeTasksRailLoading() {
 export const HomeTasksRail = memo(function HomeTasksRail({
   enabled = true,
   onOpenBeside,
+  onReviewNeedsReview,
 }: {
   enabled?: boolean;
   onOpenBeside?: ((task: TaskViewModel) => void) | undefined;
+  onReviewNeedsReview?: (() => void) | undefined;
 } = {}) {
   const navigate = useNavigate();
-  const { activeGroupId, loading, taskLoadError, tasks } = useWorkspaceTasks({
-    enabled,
-    stationTasks: true,
-  });
+  const { activeGroupId, activeWorkspaceId, loading, taskLoadError, tasks } =
+    useWorkspaceTasks({
+      enabled,
+      stationTasks: true,
+    });
+  const snoozedEntries = useSnoozedReviewItems(activeWorkspaceId ?? "");
+  const snoozedTaskIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of snoozedEntries) {
+      if (entry.kind === "task") ids.add(entry.key);
+    }
+    return ids.size > 0 ? ids : undefined;
+  }, [snoozedEntries]);
+  const handleUnsnoozeTask = useCallback(
+    (task: TaskViewModel) => {
+      if (!activeWorkspaceId) return;
+      unsnoozeReviewItem(activeWorkspaceId, "task", task.id);
+    },
+    [activeWorkspaceId]
+  );
   const { orders, setBucketOrder } = useTaskOrder(activeGroupId, tasks);
   // The Tasks board's Loops, label and platform chips, so a card reads the
   // same here.
@@ -75,10 +94,13 @@ export const HomeTasksRail = memo(function HomeTasksRail({
       <HomeTasks
         active={enabled}
         onOpenTask={openTask}
+        onReviewNeedsReview={onReviewNeedsReview}
         onShowAll={showAll}
         onTaskOrderChange={setBucketOrder}
+        onUnsnoozeTask={handleUnsnoozeTask}
         ready={!loading && taskLoadError === undefined}
         renderTaskBadges={renderTaskBadges}
+        snoozedTaskIds={snoozedTaskIds}
         taskOrder={orders}
         tasks={tasks}
       />

@@ -188,7 +188,7 @@ test("Shell preparation action and readable runtime policy stay visible", async 
   await expect(
     page.getByRole("button", { name: "Retry preparation", exact: true })
   ).toBeEnabled();
-  await page.getByText("Runtime policy", { exact: true }).first().click();
+  await page.getByRole("button", { name: "Advanced", exact: true }).click();
   await expect(
     page.getByText("No external network access", { exact: true })
   ).toBeVisible();
@@ -282,7 +282,7 @@ test("preparing details show Internet policy without missing usage noise", async
   await page.goto("/preview.html?scene=preparing&locale=en");
   await page.getByRole("button", { name: "Default Shell", exact: true }).click();
   await screen(page, "workload");
-  await page.getByText("Runtime policy", { exact: true }).first().click();
+  await page.getByRole("button", { name: "Advanced", exact: true }).click();
   await expect(page.getByText("Internet access", { exact: true })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   await shot(page, "preparing-details");
@@ -291,7 +291,7 @@ test("preparing details show Internet policy without missing usage noise", async
 test("absent policy remains distinct from a failed network", async ({ page }) => {
   await page.goto("/preview.html?scene=missing-policy&locale=en");
   await page.getByRole("button", { name: "Default Shell", exact: true }).click();
-  await page.getByText("Runtime policy", { exact: true }).first().click();
+  await page.getByRole("button", { name: "Advanced", exact: true }).click();
   const network = page
     .locator(".compute-fact")
     .filter({ has: page.getByText("Network access", { exact: true }) })

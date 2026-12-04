@@ -1,0 +1,126 @@
+// Floating parts as a person meets them: menus and dropdowns open and close by pointer and keys, a dialog is modal and
+// leaves on Escape, a toast shows and goes, a tooltip shows on keyboard focus.
+
+import "signals"
+import "ui"
+import "view"
+
+fn layered(make : (view::View, Layer) -> Unit) -> ui::Tester {
+  set_dark(Some(false))
+  let layer = Layer::new()
+  ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      layer_node(root, layer)
+      let _ = root.box(fn(page : view::View) -> Unit {
+        let _ = page.fill().padding(view::Live::Is((40.0, 40.0, 40.0, 40.0))).gap(view::Live::Is(16.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+        make(page, layer)
+      })
+    },
+    w=900.0,
+    h=700.0,
+    theme=ui_theme,
+    platform=0,
+  )
+}
+
+test "menu: opens, a row acts and closes it, Escape closes it" {
+  let open = signals::signal(false)
+  let acted = ui::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "More" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+    menu_node(layer, a, open, fn() { [menu_item("Rename", fn() { acted.v = acted.v + 1 }), menu_item("Delete", fn() { () }, danger=true, divided=true)] })
+  })
+  t.click(view::Role::Button, label="More")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Menu, label="Menu") is Some(_), "the menu is open")
+  t.click(view::Role::MenuItem, label="Rename")
+  t.run_shown(400.0)
+  debug_assert(acted.v == 1 && !open.get(), "a row acts and closes the menu")
+  open.set(true)
+  t.run_shown(400.0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "Escape closes it")
+  t.dispose()
+}
+
+test "dropdown: choosing an option sets it and closes the list" {
+  let chosen = signals::signal(-1)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = dropdown_node(p, layer, ["Auto detect", "English"], chosen, label="Language", width=200.0)
+  })
+  t.click(view::Role::Button, label="Language")
+  t.run_shown(400.0)
+  t.click(view::Role::MenuItemRadio, label="English")
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == 1, "English chosen")
+  debug_assert(t.query(view::Role::MenuItemRadio, label="English") is None, "the list closed")
+  t.dispose()
+}
+
+test "dialog: modal, read out by its title, Escape closes it" {
+  let open = signals::signal(true)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Delete this chat?" }, description=fn() { "It goes for everyone." }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { open.set(false) })
+    })
+  })
+  t.run_shown(600.0)
+  let d = t.get(view::Role::Dialog, label="Delete this chat?")
+  debug_assert(d.rect.2 > 400.0, "the panel is dialog-width-default wide: \{d.rect.2}")
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(!open.get(), "Escape closes it")
+  t.dispose()
+}
+
+test "toast shows its title and goes after its time" {
+  let toaster = Toaster::new()
+  let t = layered(fn(_p : view::View, layer : Layer) { toaster_node(layer, toaster) })
+  toaster.show("Saved", stays=1000.0)
+  t.run_shown(500.0)
+  debug_assert(t.find("Saved") is Some(_), "the toast is shown")
+  t.run_shown(5000.0)
+  debug_assert(signals::untracked(fn() { toaster.shown.get() }).length() == 0, "and gone after its time")
+  t.dispose()
+}
+
+test "tooltip shows while the keyboard's focus is on its anchor" {
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Help" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    tooltip_node(layer, a, fn() { "Opens the guide" })
+  })
+  t.tab()
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Opens the guide") is Some(_), "focus shows the tooltip")
+  t.dispose()
+}
+
+test "the gallery's toast shot shows its toasts at the window's bottom-right" {
+  set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { gallery_page(root, open=GalleryOpen::Toast) }, w=1440.0, h=900.0, theme=ui_theme, platform=0)
+  t.tap_text("Show toast")
+  t.run_shown(1500.0)
+  let at = t.find("Saved")
+  debug_assert(at is Some(_), "the toast is drawn")
+  match at {
+    Some((x, y)) => debug_assert(x > 900.0 && y > 600.0 && x < 1440.0 && y < 900.0, "at the bottom-right: \{x}, \{y}")
+    None => ()
+  }
+  t.dispose()
+}
+
+test "the gallery's toast is opaque once settled" {
+  set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { gallery_page(root, open=GalleryOpen::Toast) }, w=1440.0, h=900.0, theme=ui_theme, platform=0)
+  t.tap_text("Show toast")
+  t.run_shown(1500.0)
+  let mut seen = false
+  for d in t.drawn() {
+    if d.words == "Saved" && d.alpha >= 0.999 {
+      seen = true
+    }
+  }
+  debug_assert(seen, "the toast's title is drawn whole")
+  t.dispose()
+}

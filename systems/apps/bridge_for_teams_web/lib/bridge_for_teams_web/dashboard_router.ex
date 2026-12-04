@@ -26,9 +26,9 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   import Plug.Conn
 
   alias BridgeForTeams.Auth
-  alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.CLI.Login, as: CLILogin
-  alias BridgeForTeams.Accounts
+  alias BridgeForTeams.Orgs
+  alias BridgeForTeamsWeb.CLISessionAuth
   alias BridgeForTeamsWeb.JSON
 
   import BridgeForTeamsWeb.Dashboard.Auth, only: [fetch_current_user: 2, require_authenticated: 2]
@@ -42,12 +42,20 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     plug(:accepts, ["json", "csv"])
   end
 
+  # A request without an `Authorization` header uses the browser session
+  # cookie and CSRF protection. A request with one is a BFT CLI session and
+  # never falls back to the cookie. The scopes below add
+  # `:dashboard_api_cli_org_grant` or `:dashboard_api_browser_only`.
   pipeline :dashboard_api_session do
-    plug(:fetch_session)
-    plug(:protect_from_forgery)
-    plug(:put_secure_browser_headers)
-    plug(:fetch_current_user)
-    plug(:require_dashboard_api_authenticated)
+    plug(:authenticate_dashboard_api)
+  end
+
+  pipeline :dashboard_api_browser_only do
+    plug(:reject_cli_session)
+  end
+
+  pipeline :dashboard_api_cli_org_grant do
+    plug(:authorize_cli_session_org_grant)
   end
 
   pipeline :provisioner_api do
@@ -84,6 +92,14 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     plug(:accepts, ["json"])
     plug(:fetch_session)
     plug(:put_secure_browser_headers)
+  end
+
+  # The remote MCP server (Streamable HTTP, JSON-RPC 2.0) for BFT CLI Bearer
+  # sessions. It authenticates itself and sends each tool call back through
+  # this router (`BridgeForTeamsWeb.MCP.Server`).
+  scope "/", BridgeForTeamsWeb.MCP do
+    post("/mcp", Server, :post)
+    get("/mcp", Server, :get)
   end
 
   scope "/", BridgeForTeamsWeb do
@@ -135,15 +151,70 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     post("/billing/m2square/webhook", M2squareWebhookController, :webhook)
   end
 
+  # The signed-in user, for a browser or a BFT CLI session.
+  scope "/dashboard/api/v1", BridgeForTeamsWeb do
+    pipe_through([:dashboard_api, :dashboard_api_session, :dashboard_locale])
+
+    get("/session", DashboardAPIController, :session)
+  end
+
+  # Browser-only user actions: a BFT CLI session gets 403.
+  scope "/dashboard/api/v1", BridgeForTeamsWeb do
+    pipe_through([
+      :dashboard_api,
+      :dashboard_api_session,
+      :dashboard_api_browser_only,
+      :dashboard_locale
+    ])
+
+    delete(
+      "/orgs/:org/settings/cli-sessions/:id",
+      DashboardAPIController,
+      :revoke_settings_cli_session
+    )
+
+    # The signed-in user's personal Comma links (`BridgeForTeams.PersonalBridge`).
+    get("/personal-links", DashboardAPIController, :personal_links)
+    post("/personal-links/describe", DashboardAPIController, :describe_personal_link)
+    post("/orgs/:org/personal-link/approve", DashboardAPIController, :approve_personal_link)
+    delete("/orgs/:org/personal-link", DashboardAPIController, :unlink_personal_link)
+
+    get("/cli/device-login/:user_code", DashboardAPIController, :cli_login)
+    post("/cli/device-login/:user_code/approve", DashboardAPIController, :approve_cli_login)
+    post("/cli/device-login/:user_code/deny", DashboardAPIController, :deny_cli_login)
+
+    # The first-run onboarding wizard; it belongs to the user, not to an org.
+    get("/onboarding", DashboardAPIController, :onboarding_wizard)
+    get("/onboarding/integrations", DashboardAPIController, :onboarding_wizard_integrations)
+    put("/onboarding/capabilities", DashboardAPIController, :save_onboarding_capabilities)
+    post("/onboarding/profile", DashboardAPIController, :save_onboarding_profile)
+    post("/onboarding/connect", DashboardAPIController, :connect_onboarding_toolkit)
+    post("/onboarding/complete", DashboardAPIController, :complete_onboarding)
+    post("/onboarding/skip", DashboardAPIController, :skip_onboarding)
+  end
+
+  # Org-scoped API: a BFT CLI session reaches only orgs granted to it.
   scope "/dashboard/api/v1", BridgeForTeamsWeb.Dashboard do
-    pipe_through([:dashboard_download_api, :dashboard_api_session, :dashboard_locale])
+    pipe_through([
+      :dashboard_download_api,
+      :dashboard_api_session,
+      :dashboard_api_cli_org_grant,
+      :dashboard_locale
+    ])
 
     get("/orgs/:org/billing/usage-audit/export", BillingUsageAuditController, :export)
   end
 
-  # JSON API for the React dashboard; same browser session and locale as the pages.
+  # JSON API for the React dashboard; same browser session and locale as the
+  # pages. Every route here is org-scoped: a BFT CLI session reaches only orgs
+  # granted to it.
   scope "/dashboard/api/v1", BridgeForTeamsWeb do
-    pipe_through([:dashboard_api, :dashboard_api_session, :dashboard_locale])
+    pipe_through([
+      :dashboard_api,
+      :dashboard_api_session,
+      :dashboard_api_cli_org_grant,
+      :dashboard_locale
+    ])
 
     post(
       "/orgs/:org/projects/:project/compute-nodes/agent-vmm/install-commands",
@@ -163,7 +234,6 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       :agent_vmm_replace_credential
     )
 
-    get("/session", DashboardAPIController, :session)
     get("/orgs/:org/context", DashboardAPIController, :context)
     get("/orgs/:org/overview", DashboardAPIController, :overview)
     get("/orgs/:org/group-coverage/chats", DashboardAPIController, :group_coverage_chats)
@@ -656,12 +726,6 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
 
     post("/orgs/:org/settings/billing/renew", DashboardAPIController, :teams_billing_renew)
 
-    delete(
-      "/orgs/:org/settings/cli-sessions/:id",
-      DashboardAPIController,
-      :revoke_settings_cli_session
-    )
-
     get("/orgs/:org/settings/models", DashboardAPIController, :settings_models)
     put("/orgs/:org/settings/models", DashboardAPIController, :update_settings_models)
 
@@ -711,12 +775,6 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       :update_settings_cxo_global_read
     )
 
-    # The signed-in user's personal Comma links (`BridgeForTeams.PersonalBridge`).
-    get("/personal-links", DashboardAPIController, :personal_links)
-    post("/personal-links/describe", DashboardAPIController, :describe_personal_link)
-    post("/orgs/:org/personal-link/approve", DashboardAPIController, :approve_personal_link)
-    delete("/orgs/:org/personal-link", DashboardAPIController, :unlink_personal_link)
-
     get("/orgs/:org/settings/sso", DashboardAPIController, :settings_sso)
     put("/orgs/:org/settings/sso", DashboardAPIController, :update_settings_sso)
     post("/orgs/:org/settings/sso/checks", DashboardAPIController, :run_settings_sso_checks)
@@ -765,23 +823,10 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       DashboardAPIController,
       :delete_settings_feishu_app
     )
-
-    get("/cli/device-login/:user_code", DashboardAPIController, :cli_login)
-    post("/cli/device-login/:user_code/approve", DashboardAPIController, :approve_cli_login)
-    post("/cli/device-login/:user_code/deny", DashboardAPIController, :deny_cli_login)
-
-    # The first-run onboarding wizard; it belongs to the user, not to an org.
-    get("/onboarding", DashboardAPIController, :onboarding_wizard)
-    get("/onboarding/integrations", DashboardAPIController, :onboarding_wizard_integrations)
-    put("/onboarding/capabilities", DashboardAPIController, :save_onboarding_capabilities)
-    post("/onboarding/profile", DashboardAPIController, :save_onboarding_profile)
-    post("/onboarding/connect", DashboardAPIController, :connect_onboarding_toolkit)
-    post("/onboarding/complete", DashboardAPIController, :complete_onboarding)
-    post("/onboarding/skip", DashboardAPIController, :skip_onboarding)
   end
 
   scope "/dashboard", BridgeForTeamsWeb do
-    pipe_through([:dashboard_api, :dashboard_api_session])
+    pipe_through([:dashboard_api, :dashboard_api_session, :dashboard_api_browser_only])
 
     post(
       "/orgs/:org/projects/:project/runtime-auth",
@@ -1194,7 +1239,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   end
 
   defp authenticate_provisioner_api_key(conn, _opts) do
-    with {:ok, token} <- bearer_token(conn),
+    with {:ok, token} <- CLISessionAuth.bearer_token(conn),
          {:ok, %{org_id: org_id, scopes: scopes, runner_stable_id: runner_stable_id}} <-
            Auth.authenticate_api_key(token) do
       conn
@@ -1249,18 +1294,14 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   end
 
   defp authenticate_cli_session(conn, _opts) do
-    with {:ok, token} <- bearer_token(conn),
-         {:ok, session} <- Sessions.fetch(token, touch: false),
-         :ok <- CLILogin.validate_cli_session(session),
-         {:ok, user} <- Accounts.get_user(session.user_id),
-         "active" <- user.status,
-         {:ok, _session} <- CLILogin.refresh_cli_session(session) do
-      conn
-      |> assign(:current_user, user)
-      |> assign(:current_cli_token, token)
-      |> assign(:current_cli_session, session)
-    else
-      {:error, {:cli_session_refresh_failed, _reason}} ->
+    case CLISessionAuth.authenticate(conn) do
+      {:ok, %{user: user, token: token, session: session}} ->
+        conn
+        |> assign(:current_user, user)
+        |> assign(:current_cli_token, token)
+        |> assign(:current_cli_session, session)
+
+      {:error, :refresh_failed} ->
         conn
         |> send_cli_error(
           500,
@@ -1269,10 +1310,71 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
         )
         |> halt()
 
-      _ ->
+      {:error, :unauthenticated} ->
         conn
         |> send_cli_error(401, "unauthenticated", "Run bft auth login first.")
         |> halt()
+    end
+  end
+
+  defp authenticate_dashboard_api(conn, _opts) do
+    plugs =
+      case get_req_header(conn, "authorization") do
+        [] ->
+          [
+            &fetch_session/2,
+            &protect_from_forgery/2,
+            &put_secure_browser_headers/2,
+            &fetch_current_user/2,
+            &require_dashboard_api_authenticated/2
+          ]
+
+        _present ->
+          [&put_secure_browser_headers/2, &authenticate_cli_session/2]
+      end
+
+    Enum.reduce_while(plugs, conn, fn plug, conn ->
+      conn = plug.(conn, [])
+      if conn.halted, do: {:halt, conn}, else: {:cont, conn}
+    end)
+  end
+
+  # Runs after routing, so it reads the decoded `:org` path parameter. An
+  # unknown org and an org not granted to the CLI session get the same 404, as
+  # the dashboard API does for a non-member. A route without `:org` is not
+  # org-scoped and gets 403.
+  defp authorize_cli_session_org_grant(conn, _opts) do
+    case {conn.assigns[:current_cli_session], conn.path_params} do
+      {nil, _params} ->
+        conn
+
+      {session, %{"org" => slug}} ->
+        with {:ok, org} <- Orgs.get_org_by_slug(slug),
+             :ok <- CLILogin.authorize_cli_session_org(session, org.id) do
+          conn
+        else
+          _ ->
+            conn
+            |> send_cli_error(404, "org_not_found", "Organization not found.")
+            |> halt()
+        end
+
+      {_session, _params} ->
+        reject_cli_session(conn, [])
+    end
+  end
+
+  defp reject_cli_session(conn, _opts) do
+    if conn.assigns[:current_cli_session] do
+      conn
+      |> send_cli_error(
+        403,
+        "cli_session_not_allowed",
+        "A BFT CLI session cannot use this endpoint. Use the BFT dashboard."
+      )
+      |> halt()
+    else
+      conn
     end
   end
 
@@ -1283,13 +1385,6 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       conn
       |> send_cli_error(401, "unauthenticated", "Log in to the BFT dashboard first.")
       |> halt()
-    end
-  end
-
-  defp bearer_token(conn) do
-    case get_req_header(conn, "authorization") do
-      ["Bearer " <> token | _] -> {:ok, String.trim(token)}
-      _ -> {:error, :missing_bearer_token}
     end
   end
 

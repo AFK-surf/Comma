@@ -14,7 +14,7 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
   alias SalixStore.Ids
 
   import SalixIM.TestSupport.ProviderFixture,
-    only: [create_control_agent: 2, create_slack_task!: 4, call: 5]
+    only: [create_control_agent: 2, create_slack_task!: 4, create_slack_task!: 5, call: 5]
 
   @token "lark-verification-token"
 
@@ -601,6 +601,90 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
 
       assert SalixIM.LarkThreads.joined?(connect, "oc_task", "omt_om_source")
       refute SalixIM.LarkThreads.joined?(connect, "oc_task", "omt_other")
+    end
+
+    test "Tasks that answer one Lark thread share one card, updated in place", ctx do
+      refs = %{
+        "task_reply_source" => %{
+          "provider" => "lark",
+          "connect_id" => ctx.connect_id,
+          "chat_id" => "oc_task",
+          "message_id" => "om_source",
+          "source_message_id" => "im_provider:lark:om_source"
+        }
+      }
+
+      API.messages(%{"om_source" => "oc_task"})
+
+      post = fn conversation_id ->
+        call(ctx.router_id, "lark", "lark.post_task_card", ctx.connect_id, %{
+          "conversation_id" => conversation_id,
+          "chat_id" => "oc_task",
+          "message_id" => "om_source"
+        })
+      end
+
+      rollup_card? = fn title, status, text ->
+        case List.last(API.requests(:patch_card)) do
+          %{message_id: "om_reply_om_source"} = patch ->
+            card = card(patch)
+
+            get_in(card, ["header", "title", "content"]) == title and
+              card_status(card) == status and card_text(card) == [text]
+
+          _none ->
+            false
+        end
+      end
+
+      task! = fn title ->
+        create_slack_task!(ctx.tenant, ctx.group_id, ctx.router_id, title, source_refs: refs)
+      end
+
+      {first, _worker} = task!.("Research the fix")
+      assert {:ok, %{"delivery_status" => "queued"} = first_card} = post.(first)
+      refute Map.has_key?(first_card, "rollup_conversation_id")
+      assert eventually(fn -> card_message_id(ctx.group_id, first) == "om_reply_om_source" end)
+      [reply] = API.requests(:reply)
+      assert get_in(card(reply), ["header", "title", "content"]) == "Research the fix"
+
+      {second, _worker} = task!.("Fix the parser")
+      {third, _worker} = task!.("Fix the renderer")
+      assert {:ok, %{"rollup_conversation_id" => ^first}} = post.(second)
+      assert {:ok, %{"rollup_conversation_id" => ^first}} = post.(third)
+
+      assert eventually(fn ->
+               rollup_card?.(
+                 "3 parallel tasks (0/3 done)",
+                 "Work in progress",
+                 "- **Work in progress** · Research the fix\n" <>
+                   "- **Work in progress** · Fix the parser\n" <>
+                   "- **Work in progress** · Fix the renderer"
+               )
+             end)
+
+      assert {:ok, %{"status" => "ready_for_review"}} =
+               ConversationServer.update_group_conversation(ctx.group_id, second, %{
+                 "status" => "ready_for_review"
+               })
+
+      assert {:ok, %{"status" => "failed"}} =
+               ConversationServer.update_group_conversation(ctx.group_id, third, %{
+                 "status" => "failed"
+               })
+
+      assert eventually(fn ->
+               rollup_card?.(
+                 "3 parallel tasks (1/3 done)",
+                 "Work in progress",
+                 "- **Work in progress** · Research the fix\n" <>
+                   "- **Ready for review** · Fix the parser\n" <>
+                   "- **Failed** · Fix the renderer"
+               )
+             end)
+
+      assert length(API.requests(:reply)) == 1
+      assert Enum.all?(API.requests(:patch_card), &(&1.message_id == "om_reply_om_source"))
     end
 
     test "a card in a private chat opens no thread", ctx do

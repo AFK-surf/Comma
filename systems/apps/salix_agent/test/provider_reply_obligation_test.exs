@@ -13,8 +13,6 @@ defmodule SalixAgent.ProviderReplyObligationTest do
   @thread_a "1787626579.346779"
   @thread_b "1787627519.273859"
   @source_a1 "im_provider:slack:slack-1:C0AQ0C0KVMH:1787628850.000001"
-  @context_a "meeting-activation:meeting-completed-a1"
-  @internal_context "internal:group-health-refresh"
   @source_b "im_provider:slack:slack-1:C0AQ0C0KVMH:1787628878.353279"
   @source_a2 "im_provider:slack:slack-1:C0AQ0C0KVMH:1787628913.646619"
 
@@ -249,7 +247,20 @@ defmodule SalixAgent.ProviderReplyObligationTest do
          "conversation_id" => @task_conversation_id,
          "conversation_kind" => "agent_task",
          "worker_agent_id" => "agt1_0000000000000000001_0000000000000000002_0000000000000000009"
-       }}
+       }
+       |> then(
+         &if(get_in(args, ["params", "test_server_reply_source"]) == true,
+           do:
+             Map.put(&1, "task_reply_source", %{
+               "provider" => "slack",
+               "connect_id" => "slack-1",
+               "channel" => "C0THREAD",
+               "thread_ts" => "1787630100.000100",
+               "source_message_id" => "im_provider:slack:slack-1:C0THREAD:1787630100.000100"
+             }),
+           else: &1
+         )
+       )}
     end
   end
 
@@ -287,230 +298,6 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     end)
 
     {:ok, agent_id: agent_id, session_id: session_id}
-  end
-
-  test "queued Slack sources wait for the current Router activation to settle", %{
-    agent_id: agent_id,
-    session_id: session_id
-  } do
-    deliver!(
-      agent_id,
-      @source_a1,
-      slack_input(@thread_a, "A1: keep the Home Agent busy"),
-      obligation(@thread_a)
-    )
-
-    {first_pid, first_messages, _tools} = await_request!()
-    assert request_text(first_messages) =~ "A1: keep the Home Agent busy"
-
-    # Identified provider-system context can arrive while A1 is active. It is
-    # useful group context, but its no-wake source must not replace A1's
-    # singular provider reply authority.
-    deliver_context!(
-      agent_id,
-      @context_a,
-      "A1 meeting completed context",
-      @thread_a
-    )
-
-    # Source-less/internal work keeps its existing same-activation behavior,
-    # but it must not replace A1 as the singular external reply authority.
-    deliver_internal!(agent_id, @internal_context, "group health refreshed")
-
-    # Reproduce the incident ordering: B and another A message arrive while
-    # the Router is still deciding the current A round.
-    deliver!(
-      agent_id,
-      @source_b,
-      slack_input(@thread_b, "B: convert this to MP3 and send it"),
-      obligation(@thread_b)
-    )
-
-    deliver!(
-      agent_id,
-      @source_a2,
-      slack_input(@thread_a, "A2: continue the Home Agent work"),
-      obligation(@thread_a)
-    )
-
-    # The zero-wait Task tool completes after B and A2 are already queued. Its
-    # wakeable runtime notification must bypass those deferred provider users
-    # without consuming or exposing either one to A1's activation.
-    SystemsRuntime.Proc.send(
-      first_pid,
-      {:reply_obligation_llm_response, task_create("create-task-a1")}
-    )
-
-    settle_receive({:reply_obligation_task_create, ^agent_id, _args, task_create_pid})
-
-    # The deliberately wakeable internal input may start another round while
-    # the Task tool runs in the background. It stays under A1's source
-    # authority and must still exclude the deferred provider messages.
-    {waiting_pid, waiting_messages, _tools} = await_request!()
-    waiting_text = request_text(waiting_messages)
-    assert waiting_text =~ "A1 meeting completed context"
-    assert waiting_text =~ "group health refreshed"
-    refute waiting_text =~ "B: convert this to MP3 and send it"
-    refute waiting_text =~ "A2: continue the Home Agent work"
-
-    # Queue the completion while A1's model request is still active. A generic
-    # wait with no ready completion now yields to B, even if this tool runs.
-    SystemsRuntime.Proc.send(task_create_pid, :reply_obligation_complete_task_create)
-
-    assert Enum.reduce_while(1..500, false, fn _, _ ->
-             state = read_session!(agent_id, session_id)
-
-             if Enum.any?(state.async_results, &(&1["tool_call_id"] == "create-task-a1")) do
-               {:halt, true}
-             else
-               settle()
-               {:cont, false}
-             end
-           end)
-
-    SystemsRuntime.Proc.send(
-      waiting_pid,
-      {:reply_obligation_llm_response, wait_for("wait-for-task-a1")}
-    )
-
-    {task_result_pid, task_result_messages, _tools} = await_request!()
-    task_result_text = request_text(task_result_messages)
-    assert task_result_text =~ CaptureSlack.task_conversation_id()
-    assert task_result_text =~ "A1 meeting completed context"
-    assert task_result_text =~ "group health refreshed"
-    refute task_result_text =~ "B: convert this to MP3 and send it"
-    refute task_result_text =~ "A2: continue the Home Agent work"
-
-    SystemsRuntime.Proc.send(
-      task_result_pid,
-      {:reply_obligation_llm_response, slack_post("reply-a1", @thread_a)}
-    )
-
-    assert_slack_call!(agent_id, @thread_a, @source_a1)
-
-    {card_pid, card_messages, _tools} = await_request!()
-    card_text = request_text(card_messages)
-    refute card_text =~ "B: convert this to MP3 and send it"
-    refute card_text =~ "A2: continue the Home Agent work"
-
-    SystemsRuntime.Proc.send(
-      card_pid,
-      {:reply_obligation_llm_response, card_post("publish-card-a1", @thread_a)}
-    )
-
-    settle_receive(
-      {:reply_obligation_card_post, ^agent_id,
-       %{
-         "params" => %{"thread_ts" => @thread_a},
-         "tool_context" => %{"source_message_id" => @source_a1}
-       }}
-    )
-
-    # Provider calls are intermediate tool turns. B and A2 must stay queued
-    # while A1 continues to its explicit terminal decision.
-    {a1_terminal_pid, a1_terminal_messages, _tools} = await_request!()
-    a1_terminal_text = request_text(a1_terminal_messages)
-    refute a1_terminal_text =~ "B: convert this to MP3 and send it"
-    refute a1_terminal_text =~ "A2: continue the Home Agent work"
-
-    SystemsRuntime.Proc.send(
-      a1_terminal_pid,
-      {:reply_obligation_llm_response, end_turn("settle-a1")}
-    )
-
-    {b_pid, b_messages, _tools} = await_request!()
-    b_text = request_text(b_messages)
-    assert b_text =~ "B: convert this to MP3 and send it"
-    refute b_text =~ "A2: continue the Home Agent work"
-
-    SystemsRuntime.Proc.send(
-      b_pid,
-      {:reply_obligation_llm_response, slack_post("reply-b", @thread_b)}
-    )
-
-    assert_slack_call!(agent_id, @thread_b, @source_b)
-
-    {b_terminal_pid, b_terminal_messages, _tools} = await_request!()
-    refute request_text(b_terminal_messages) =~ "A2: continue the Home Agent work"
-
-    SystemsRuntime.Proc.send(
-      b_terminal_pid,
-      {:reply_obligation_llm_response, end_turn("settle-b")}
-    )
-
-    {a2_pid, a2_messages, _tools} = await_request!()
-    assert request_text(a2_messages) =~ "A2: continue the Home Agent work"
-
-    SystemsRuntime.Proc.send(
-      a2_pid,
-      {:reply_obligation_llm_response, slack_post("reply-a2", @thread_a)}
-    )
-
-    assert_slack_call!(agent_id, @thread_a, @source_a2)
-
-    {a2_terminal_pid, _messages, _tools} = await_request!()
-
-    SystemsRuntime.Proc.send(
-      a2_terminal_pid,
-      {:reply_obligation_llm_response, end_turn("settle-a2")}
-    )
-
-    settled = await_source_settled!(agent_id, session_id, @source_a2)
-    assert ProviderReplyObligation.pending_count(SalixAgent.InternalSession.open(settled)) == 0
-  end
-
-  test "a replied source waiting without running work yields to a new provider request", %{
-    agent_id: agent_id,
-    session_id: session_id
-  } do
-    deliver!(
-      agent_id,
-      @source_a1,
-      slack_input(@thread_a, "A: inspect my environment"),
-      obligation(@thread_a)
-    )
-
-    {a_pid, _, _} = await_request!()
-
-    SystemsRuntime.Proc.send(
-      a_pid,
-      {:reply_obligation_llm_response, slack_post("answer-a", @thread_a)}
-    )
-
-    assert_slack_call!(agent_id, @thread_a, @source_a1)
-    {wait_pid, _, _} = await_request!()
-
-    SystemsRuntime.Proc.send(
-      wait_pid,
-      {:reply_obligation_llm_response, wait_for("wait-for-user", 1800)}
-    )
-
-    waiting = await_waiting!(agent_id, session_id)
-    refute ProviderReplyObligation.pending?(SalixAgent.InternalSession.open(waiting))
-
-    deliver!(
-      agent_id,
-      @source_b,
-      slack_input(@thread_b, "B: a fresh request"),
-      obligation(@thread_b)
-    )
-
-    {b_pid, messages, _} = await_request!()
-    assert request_text(messages) =~ "B: a fresh request"
-    current = read_session!(agent_id, session_id)
-    assert current.last_ack_message_id >= waiting.next_message_id - 1
-    assert current.wait == nil
-    assert Enum.any?(current.events, &(&1["kind"] == "provider_wait_yielded"))
-
-    SystemsRuntime.Proc.send(
-      b_pid,
-      {:reply_obligation_llm_response, slack_post("answer-b", @thread_b)}
-    )
-
-    assert_slack_call!(agent_id, @thread_b, @source_b)
-    {end_pid, _, _} = await_request!()
-    SystemsRuntime.Proc.send(end_pid, {:reply_obligation_llm_response, end_turn("end-b")})
-    await_source_settled!(agent_id, session_id, @source_b)
   end
 
   for {provider, operation, destination, params} <- [
@@ -568,7 +355,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
           key != "text",
           do: assert(args["params"][key] == value)
 
-      assert args["tool_context"]["source_message_id"] == source
+      assert args["tool_context"]["acting"]["source_message_id"] == source
       refute inspect(args["params"]) =~ "private credential"
       await_source_settled!(agent_id, session_id, source)
       settle_refute_receive({:reply_obligation_llm_request, _, _, _}, 100)
@@ -800,7 +587,8 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     )
 
     settle_receive(
-      {:telegram_call, ^agent_id, %{"tool_context" => %{"source_message_id" => "tg-with-loop"}}}
+      {:telegram_call, ^agent_id,
+       %{"tool_context" => %{"acting" => %{"source_message_id" => "tg-with-loop"}}}}
     )
 
     settled = await_source_settled!(agent_id, session_id, "tg-with-loop")
@@ -820,7 +608,10 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     SystemsRuntime.Proc.send(second, {:reply_obligation_llm_response, end_turn("bare-done")})
 
     {third, messages, _} = await_request!()
-    assert request_text(messages) =~ "unanswered_person"
+    # The refused end_turn's result rides on its settled assistant round.
+    assert inspect(messages, limit: :infinity, printable_limit: :infinity) =~
+             "provider_reply_required"
+
     pending = read_session!(agent_id, session_id)
     assert pending.last_ack_message_id < find_source_message!(pending, "tg-unanswered").id
     settle_refute_receive({:telegram_call, ^agent_id, _}, 50)
@@ -831,7 +622,8 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     )
 
     settle_receive(
-      {:telegram_call, ^agent_id, %{"tool_context" => %{"source_message_id" => "tg-unanswered"}}}
+      {:telegram_call, ^agent_id,
+       %{"tool_context" => %{"acting" => %{"source_message_id" => "tg-unanswered"}}}}
     )
 
     await_source_settled!(agent_id, session_id, "tg-unanswered")
@@ -851,7 +643,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     settle_refute_receive({:telegram_call, ^agent_id, _}, 50)
   end
 
-  test "an end_turn reply retains a failed source and admits input queued during its successful retry",
+  test "an end_turn reply retains a failed source; input arriving during its retry stays open",
        %{agent_id: agent_id, session_id: session_id} do
     CaptureSlack.telegram_response({:error, "telegram request rejected"})
     deliver_telegram!(agent_id, "tg-terminal-A", "A: answer once")
@@ -885,19 +677,25 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     )
 
     settle_receive(
-      {:telegram_call, ^agent_id, %{"tool_context" => %{"source_message_id" => "tg-terminal-A"}}}
+      {:telegram_call, ^agent_id,
+       %{"tool_context" => %{"acting" => %{"source_message_id" => "tg-terminal-A"}}}}
     )
 
     settle_receive({:telegram_reply_pending, sender})
     deliver_telegram!(agent_id, "tg-terminal-B", "B: independent next request")
     SystemsRuntime.Proc.send(sender, {:complete_telegram_reply, {:ok, %{"ok" => true}}})
 
+    # B joined the activation while A's reply was in flight: the reply answered
+    # A only, so the chat's entry stays open for B and nothing is acknowledged.
     {next, messages, _} = await_request!()
     assert request_text(messages) =~ "B: independent next request"
     current = read_session!(agent_id, session_id)
-    assert current.last_ack_message_id >= find_source_message!(current, "tg-terminal-A").id
     assert current.last_ack_message_id < find_source_message!(current, "tg-terminal-B").id
-    assert Enum.count(current.events, &(&1["kind"] == "terminal_reply_delivered")) == 1
+    refute Enum.any?(current.events, &(&1["kind"] == "terminal_reply_delivered"))
+
+    # B's round can start before A's reply completion lands.
+    await_pending_sources!(agent_id, session_id, [["tg-terminal-B"]])
+
     settle_refute_receive({:telegram_call, ^agent_id, _}, 100)
 
     SystemsRuntime.Proc.send(
@@ -906,91 +704,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     )
 
     await_source_settled!(agent_id, session_id, "tg-terminal-B")
-    settle_refute_receive({:reply_obligation_llm_request, _, _, _}, 100)
-    settle_refute_receive({:telegram_call, ^agent_id, _}, 100)
-  end
-
-  @tag :terminal_reply
-  test "queued human source context does not add a model round to terminal replies", %{
-    agent_id: agent_id,
-    session_id: session_id
-  } do
-    context = fn source ->
-      [
-        %{
-          source_message_id: source <> ":source-context",
-          role: "summary",
-          content: source <> " facts"
-        }
-      ]
-    end
-
-    deliver_telegram!(agent_id, "context-A", "A: answer once", nil, context.("context-A"))
-    {first, messages, _} = await_request!()
-    assert request_text(messages) =~ "context-A facts"
-
-    # B's context arrives while A's model runs; C arrives while its reply runs.
-    # Neither may block A's terminal admission or its result-time settlement.
-    deliver_telegram!(agent_id, "context-B", "B: answer once", nil, context.("context-B"))
-    CaptureSlack.telegram_response(:controlled)
-
-    SystemsRuntime.Proc.send(
-      first,
-      {:reply_obligation_llm_response, terminal_telegram_reply("reply-A")}
-    )
-
-    first_result =
-      settle_until(fn ->
-        SystemsRuntime.Proc.receive do
-          {:telegram_call, ^agent_id, _} = call -> call
-          {:reply_obligation_llm_request, _, _, _} = extra_round -> extra_round
-        after
-          0 -> nil
-        end
-      end)
-
-    assert {:telegram_call, ^agent_id,
-            %{
-              "tool_context" => %{
-                "source_message_id" => "context-A",
-                "source_message_ids" => ["context-A"]
-              }
-            }} = first_result
-
-    settle_receive({:telegram_reply_pending, sender})
-    deliver_telegram!(agent_id, "context-C", "C: answer once", nil, context.("context-C"))
-    SystemsRuntime.Proc.send(sender, {:complete_telegram_reply, {:ok, %{"ok" => true}}})
-    CaptureSlack.telegram_response({:ok, %{"ok" => true}})
-
-    for source <- ["context-B", "context-C"] do
-      {pid, messages, _} = await_request!()
-      text = request_text(messages)
-      assert text =~ source <> " facts"
-      if source == "context-B", do: refute(text =~ "context-C facts")
-
-      SystemsRuntime.Proc.send(
-        pid,
-        {:reply_obligation_llm_response, terminal_telegram_reply("reply-" <> source)}
-      )
-
-      settle_receive(
-        {:telegram_call, ^agent_id,
-         %{"tool_context" => %{"source_message_id" => ^source, "source_message_ids" => [^source]}}}
-      )
-    end
-
-    settled = await_source_settled!(agent_id, session_id, "context-C")
-    assert Enum.count(settled.events, &(&1["kind"] == "terminal_reply_delivered")) == 3
-
-    assert Enum.filter(
-             settled.messages,
-             &(&1.role == "summary" and
-                 String.starts_with?(Map.get(&1, :source_message_id, ""), "context-"))
-           )
-           |> Enum.map(& &1.source_message_id) ==
-             ["context-A:source-context", "context-B:source-context", "context-C:source-context"]
-
-    assert settled.input_queue == []
+    drain_completion_wakes!()
     settle_refute_receive({:reply_obligation_llm_request, _, _, _}, 100)
     settle_refute_receive({:telegram_call, ^agent_id, _}, 100)
   end
@@ -1086,23 +800,24 @@ defmodule SalixAgent.ProviderReplyObligationTest do
         {:native_prompt, sender, scope, ^type, %{"locale" => "zh-CN"}, "native-question"}
       )
 
-      assert scope["context_source_message_ids"] == ["native-A"]
+      assert scope["source_message_ids"] == ["native-A"]
       assert scope["reply_to_message_id"] == "501"
       deliver_telegram!(c.agent_id, "native-B", "B: independent message")
       SystemsRuntime.Proc.send(sender, :delivered)
+      # B joins the activation while the card may still be in flight.
       {b_pid, b_messages, _} = await_request!()
       assert request_text(b_messages) =~ "B: independent message"
-      current = read_session!(c.agent_id, c.session_id)
-      assert current.wait == nil
-      refute Enum.any?(current.async_tool_calls, fn {_, call} -> call["status"] == "running" end)
-      assert Enum.any?(current.events, &(&1["kind"] == "terminal_reply_delivered"))
 
       SystemsRuntime.Proc.send(
         b_pid,
         {:reply_obligation_llm_response, silent_end_turn("native-B-end")}
       )
 
-      await_source_settled!(c.agent_id, c.session_id, "native-B")
+      # The card left A awaiting their answer; B's own entry was declined.
+      settled = await_source_settled!(c.agent_id, c.session_id, "native-B")
+      drain_completion_wakes!()
+      assert Enum.any?(settled.events, &(&1["kind"] == "activation_source_awaiting"))
+      assert ProviderReplyObligation.pending(SalixAgent.InternalSession.open(settled)) == []
       deliver_telegram!(c.agent_id, "native-C", "Answer to native-A: 杭州")
       {c_pid, c_messages, _} = await_request!()
       assert request_text(c_messages) =~ "Answer to native-A: 杭州"
@@ -1141,28 +856,20 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     # Queue a second source while A's final delivery is still in flight.
     deliver_telegram!(agent_id, "tg-next", "The next independent request")
     SystemsRuntime.Proc.send(sender, {:complete_telegram_reply, {:ok, %{"ok" => true}}})
-    {finish, _, _} = await_request!()
 
-    SystemsRuntime.Proc.send(
-      finish,
-      {:reply_obligation_llm_response,
-       {:assistant, "",
-        [
-          %{
-            id: "question-end",
-            name: "end_turn",
-            args: %{"outcome" => "blocked", "reason" => "The account is required"}
-          }
-        ]}}
-    )
-
+    # The reply answered A only: the chat's entry stays open for the input that
+    # arrived while it was in flight, and that input is in this activation.
     {next, messages, _} = await_request!()
     assert request_text(messages) =~ "The next independent request"
     current = read_session!(agent_id, session_id)
     assert current.last_ack_message_id < find_source_message!(current, "tg-next").id
-    refute Enum.any?(current.events, &(&1["kind"] == "terminal_reply_delivered"))
+
+    # tg-next's round can start before A's reply completion lands.
+    await_pending_sources!(agent_id, session_id, [["tg-next"]])
+
     SystemsRuntime.Proc.send(next, {:reply_obligation_llm_response, silent_end_turn("next-end")})
     await_source_settled!(agent_id, session_id, "tg-next")
+    drain_completion_wakes!()
 
     [{actor, _}] =
       SystemsRuntime.Registry.lookup(
@@ -1199,7 +906,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     end
 
     settle_receive({:telegram_call, ^agent_id, args})
-    assert args["tool_context"]["source_message_id"] == "tg-exhausted-model"
+    assert args["tool_context"]["acting"]["source_message_id"] == "tg-exhausted-model"
     refute args["params"]["text"] =~ "private outage"
     await_source_settled!(agent_id, session_id, "tg-exhausted-model")
     settle_refute_receive({:reply_obligation_llm_request, _, _, _}, 200)
@@ -1226,7 +933,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
 
     settle_receive({:telegram_call, ^agent_id, args})
     assert args["params"]["chat_id"] == "42"
-    assert args["tool_context"]["source_message_id"] == "tg-model-failure"
+    assert args["tool_context"]["acting"]["source_message_id"] == "tg-model-failure"
     assert args["params"]["text"] =~ "model"
     refute args["params"]["text"] =~ "private-key-identifier"
     settle_receive({:telegram_reply_pending, sender})
@@ -1239,12 +946,16 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     current = read_session!(agent_id, session_id)
     assert current.last_ack_message_id < find_source_message!(current, "tg-model-next").id
 
-    assert Enum.any?(
-             current.events,
-             &(&1["kind"] == "runtime_failure_reply_settled" and
-                 &1["event"]["source_message_id"] == "tg-model-failure" and
-                 &1["event"]["outcome"] == "blocked")
-           )
+    # The next request's round can start before the notice's completion lands.
+    settle_until(fn ->
+      Enum.any?(
+        read_session!(agent_id, session_id).events,
+        &(&1["kind"] == "runtime_failure_reply_settled" and
+            "tg-model-failure" in &1["event"]["context_source_message_ids"] and
+            &1["event"]["notification_outcome"] == "delivered" and
+            &1["event"]["outcome"] == "blocked")
+      )
+    end)
 
     SystemsRuntime.Proc.send(
       next,
@@ -1334,7 +1045,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
 
     assert {:ok, actor} = SalixAgent.InternalSessionFleet.ensure_started(agent_id, session_id)
     settle_receive({:telegram_call, ^agent_id, args})
-    assert args["tool_context"]["source_message_id"] == source
+    assert args["tool_context"]["acting"]["source_message_id"] == source
     await_source_settled!(agent_id, session_id, source)
     settle_refute_receive({:reply_obligation_llm_request, _, _, _}, 100)
 
@@ -1371,7 +1082,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
 
       settle_receive({:telegram_call, ^agent_id, args})
       assert args["params"]["chat_id"] == "42"
-      assert args["tool_context"]["source_message_id"] == "tg-guard"
+      assert args["tool_context"]["acting"]["source_message_id"] == "tg-guard"
       assert args["params"]["text"] =~ "couldn't complete"
       settle_receive({:telegram_reply_pending, sender})
       deliver_telegram!(agent_id, "tg-after-guard", "A new independent request")
@@ -1385,25 +1096,24 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       {next, messages, _} = await_request!()
       assert request_text(messages) =~ "A new independent request"
       settle_refute_receive({:telegram_call, ^agent_id, _}, 100)
-      current = read_session!(agent_id, session_id)
+      outcome = if @notification == :success, do: "delivered", else: "unknown"
 
-      if @notification == :success do
-        assert Enum.any?(
-                 current.events,
-                 &(&1["kind"] == "terminal_reply_delivered" and
-                     &1["event"]["source_message_id"] == "tg-guard" and
-                     &1["event"]["outcome"] == "blocked")
-               )
-      else
-        assert Enum.any?(
-                 current.events,
-                 &(&1["kind"] == "runtime_failure_reply_settled" and
-                     &1["event"]["source_message_id"] == "tg-guard" and
-                     &1["event"]["notification_outcome"] == "unknown")
-               )
+      # The next request's round can start before the notice's completion lands.
+      current =
+        settle_until(fn ->
+          session = read_session!(agent_id, session_id)
 
-        refute Enum.any?(current.events, &(&1["kind"] == "terminal_reply_delivered"))
-      end
+          if Enum.any?(
+               session.events,
+               &(&1["kind"] == "runtime_failure_reply_settled" and
+                   "tg-guard" in &1["event"]["context_source_message_ids"] and
+                   &1["event"]["notification_outcome"] == outcome and
+                   (outcome == "unknown" or &1["event"]["outcome"] == "blocked"))
+             ),
+             do: session
+        end)
+
+      refute Enum.any?(current.events, &(&1["kind"] == "terminal_reply_delivered"))
 
       assert current.last_ack_message_id < find_source_message!(current, "tg-after-guard").id
 
@@ -1412,6 +1122,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
         {:reply_obligation_llm_response, silent_end_turn("next-guard-end")}
       )
 
+      drain_completion_wakes!()
       await_source_settled!(agent_id, session_id, "tg-after-guard")
       settle_refute_receive({:telegram_call, ^agent_id, _}, 100)
     end
@@ -1659,10 +1370,11 @@ defmodule SalixAgent.ProviderReplyObligationTest do
   end
 
   @tag :terminal_reply
-  test "repeated unsettled Telegram rounds retire without requiring a blocked reply", %{
-    agent_id: agent_id,
-    session_id: session_id
-  } do
+  test "repeated unsettled Telegram rounds retire with one runtime notice and no blocked reply",
+       %{
+         agent_id: agent_id,
+         session_id: session_id
+       } do
     previous_cap = SystemsRuntime.get_env(:salix_agent, :runaway_unsettled_round_cap)
     SystemsRuntime.put_env(:salix_agent, :runaway_unsettled_round_cap, 3)
     on_exit(fn -> put_or_delete_env(:salix_agent, :runaway_unsettled_round_cap, previous_cap) end)
@@ -1678,6 +1390,8 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       )
     end
 
+    # The person can be told, so the runaway sends them one runtime notice.
+    settle_receive({:telegram_call, ^agent_id, %{"params" => %{"chat_id" => "42"}}})
     settled = await_source_settled!(agent_id, session_id, "tg-refused")
 
     assert Enum.any?(
@@ -1690,10 +1404,101 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     settle_refute_receive({:telegram_call, ^agent_id, _}, 100)
   end
 
-  for {kind, no_wake, actor_type} <- [
-        {"meeting context", true, "provider_system"},
-        {"Worker report", false, "agent"}
-      ] do
+  for {label, repair_call?} <- [{"a malformed call", true}, {"a reply without a tool", false}] do
+    test "an exhausted visible-reply repair (#{label}) sends the waiting person one runtime notice",
+         %{
+           agent_id: agent_id,
+           session_id: session_id
+         } do
+      deliver_telegram!(agent_id, "tg-repair", "Please answer this")
+
+      # A malformed call opens the repair; each repair round then fails it again
+      # (another malformed call, or text with no tool), and the budget runs out.
+      for n <- 1..3 do
+        {pid, _, _} = await_request!()
+
+        response =
+          if n == 1 or unquote(repair_call?),
+            do:
+              {:assistant, "malformed envelope",
+               [%{id: "bad-#{n}", name: "call", args: %{"params" => %{}}}]},
+            else: {:assistant, "Here is my answer #{n}.", []}
+
+        SystemsRuntime.Proc.send(pid, {:reply_obligation_llm_response, response})
+      end
+
+      settle_receive(
+        {:telegram_call, ^agent_id,
+         %{
+           "params" => %{"chat_id" => "42"},
+           "tool_context" => %{"acting" => %{"source_message_id" => "tg-repair"}}
+         }}
+      )
+
+      settled = await_source_settled!(agent_id, session_id, "tg-repair")
+
+      assert Enum.any?(
+               settled.events,
+               &(&1["kind"] == "runtime_failure_reply_settled" and
+                   &1["event"]["failure_reason"] == "repair" and
+                   &1["event"]["notification_outcome"] == "delivered")
+             )
+
+      settle_refute_receive({:telegram_call, ^agent_id, _}, 100)
+    end
+  end
+
+  test "a no_wake message queued before the repair runs out does not park the waiting person's notice",
+       %{agent_id: agent_id, session_id: session_id} do
+    deliver_telegram!(agent_id, "tg-repair-ctx", "Please answer this")
+
+    for n <- 1..3 do
+      {pid, _, _} = await_request!()
+
+      # Context that wakes nothing arrives while the last repair round runs:
+      # nothing queued wakes the session after the budget runs out.
+      if n == 3 do
+        assert {:ok, :created} =
+                 SalixAgent.deliver(
+                   agent_id,
+                   %{
+                     content: "FYI: meeting notes",
+                     role: "user",
+                     created_at: SystemsClock.system_time(:second),
+                     trusted_origin: %{
+                       "provider" => "internal",
+                       "source_actor_type" => "provider_system",
+                       "source_message_id" => "ctx-notes"
+                     }
+                   },
+                   source_message_id: "ctx-notes",
+                   no_wake: true
+                 )
+      end
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response,
+         {:assistant, "malformed envelope",
+          [%{id: "bad-ctx-#{n}", name: "call", args: %{"params" => %{}}}]}}
+      )
+    end
+
+    settle_receive(
+      {:telegram_call, ^agent_id,
+       %{
+         "params" => %{"chat_id" => "42"},
+         "tool_context" => %{"acting" => %{"source_message_id" => "tg-repair-ctx"}}
+       }}
+    )
+
+    settled = await_source_settled!(agent_id, session_id, "tg-repair-ctx")
+
+    assert Enum.any?(
+             settled.events,
+             &(&1["kind"] == "runtime_failure_reply_settled" and
+                 &1["event"]["failure_reason"] == "repair")
+           )
   end
 
   @tag :terminal_reply
@@ -1750,6 +1555,8 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       )
     end
 
+    # Only the Telegram person has a destination: they get the one notice.
+    settle_receive({:telegram_call, ^agent_id, %{"params" => %{"chat_id" => "42"}}})
     retired = await_settled!(agent_id, session_id)
     settle_refute_receive({:telegram_call, ^agent_id, _}, 300)
     settle_refute_receive({:reply_obligation_llm_request, _, _, _}, 300)
@@ -1760,14 +1567,8 @@ defmodule SalixAgent.ProviderReplyObligationTest do
 
     fact = Enum.find(retired.events, &(&1["kind"] == "runtime_runaway_retired"))
     assert fact["event"]["outcome"] == "blocked"
-    assert fact["event"]["source_message_ids"] == Enum.map(1..3, &"legacy-source-#{&1}")
-    assert fact["event"]["consecutive_unsettled_rounds"] == 3
-  end
-
-  for {label, intent} <- [
-        {"undeclared", %{}},
-        {"final-labelled", %{"reply_mode" => "final", "final_outcome" => "done"}}
-      ] do
+    assert fact["event"]["context_source_message_ids"] == Enum.map(1..3, &"legacy-source-#{&1}")
+    assert fact["event"]["notification_outcome"] == "delivered"
   end
 
   @tag :comma_reply_delivery
@@ -1862,7 +1663,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
 
   for outcome <- ["done", "blocked"] do
     @tag :advisory_reply
-    test "explicit #{outcome} retires an unanswered source and admits the next Slack thread", %{
+    test "explicit #{outcome} settles an unanswered source and admits the next Slack thread", %{
       agent_id: agent_id,
       session_id: session_id
     } do
@@ -1903,6 +1704,9 @@ defmodule SalixAgent.ProviderReplyObligationTest do
             }
           ]}}
       )
+
+      # A blocked end leaves A one runtime notice; a declared silence sends nothing.
+      if outcome == "blocked", do: assert_slack_call!(agent_id, @thread_a)
 
       {b_pid, b_messages, _tools} = await_request!()
       assert request_text(b_messages) =~ "B: independent request"
@@ -2066,126 +1870,10 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     end
   end
 
-  # Staging, 2026-11-06: a Router that had answered its person kept the
-  # activation open for nine minutes on work of its own while two people
-  # waited behind it. Once everyone in the activation has had their reply and
-  # a person is queued, work of its own is refused and runs nothing; the
-  # queued person's activation then starts within a bounded number of rounds,
-  # with that person's own source and thread.
-  test "an answered activation with a person queued runs no other work and yields to them",
-       %{agent_id: agent_id} do
-    deliver!(
-      agent_id,
-      @source_a1,
-      slack_input(@thread_a, "A: does Photon do WhatsApp?"),
-      obligation(@thread_a)
-    )
-
-    {first_pid, _messages, _tools} = await_request!()
-
-    SystemsRuntime.Proc.send(
-      first_pid,
-      {:reply_obligation_llm_response, slack_post("reply-a", @thread_a)}
-    )
-
-    assert_slack_call!(agent_id, @thread_a, @source_a1)
-
-    {own_work_pid, _messages, _tools} = await_request!()
-
-    deliver!(
-      agent_id,
-      @source_b,
-      slack_input(@thread_b, "B: the customer wants Slack"),
-      obligation(@thread_b)
-    )
-
-    b_pid = until_queued_person_admitted!(own_work_pid, "B: the customer wants Slack")
-    settle_refute_receive({:telegram_call, ^agent_id, _args}, 100)
-
-    SystemsRuntime.Proc.send(
-      b_pid,
-      {:reply_obligation_llm_response, slack_post("reply-b", @thread_b)}
-    )
-
-    assert_slack_call!(agent_id, @thread_b, @source_b)
-  end
-
-  # The guard is decided on the session each response is accepted against:
-  # while nobody is queued the Router's own work runs; a person who arrives
-  # after the answer engages it.
-  test "a person queued after the answer engages the guard from then on",
-       %{agent_id: agent_id} do
-    deliver!(agent_id, @source_a1, slack_input(@thread_a, "A: question"), obligation(@thread_a))
-    {first_pid, _messages, _tools} = await_request!()
-
-    SystemsRuntime.Proc.send(
-      first_pid,
-      {:reply_obligation_llm_response, slack_post("reply-a", @thread_a)}
-    )
-
-    assert_slack_call!(agent_id, @thread_a, @source_a1)
-
-    {free_pid, _messages, _tools} = await_request!()
-
-    SystemsRuntime.Proc.send(
-      free_pid,
-      {:reply_obligation_llm_response, telegram_post("before-b")}
-    )
-
-    settle_receive({:telegram_call, ^agent_id, %{"tool_call_id" => "before-b"}})
-
-    {late_pid, messages, _tools} = await_request!()
-    refute request_text(messages) =~ "queued person"
-
-    deliver!(agent_id, @source_b, slack_input(@thread_b, "B: late"), obligation(@thread_b))
-    b_pid = until_queued_person_admitted!(late_pid, "B: late")
-    settle_refute_receive({:telegram_call, ^agent_id, _args}, 100)
-
-    SystemsRuntime.Proc.send(
-      b_pid,
-      {:reply_obligation_llm_response, slack_post("reply-b", @thread_b)}
-    )
-
-    assert_slack_call!(agent_id, @thread_b, @source_b)
-  end
-
-  # A person not yet answered still owns the activation: the Router keeps
-  # working for them, whoever is queued.
-  test "an unanswered activation with a person queued is not guarded", %{agent_id: agent_id} do
-    deliver!(
-      agent_id,
-      @source_a1,
-      slack_input(@thread_a, "A: does Photon do WhatsApp?"),
-      obligation(@thread_a)
-    )
-
-    {first_pid, _messages, _tools} = await_request!()
-
-    deliver!(
-      agent_id,
-      @source_b,
-      slack_input(@thread_b, "B: the customer wants Slack"),
-      obligation(@thread_b)
-    )
-
-    SystemsRuntime.Proc.send(
-      first_pid,
-      {:reply_obligation_llm_response, telegram_post("research-for-a")}
-    )
-
-    settle_receive({:telegram_call, ^agent_id, %{"tool_call_id" => "research-for-a"}})
-
-    {_next_pid, messages, _tools} = await_request!()
-    text = request_text(messages)
-    refute text =~ "queued person"
-    refute text =~ "B: the customer wants Slack"
-  end
-
-  # Two people in one thread share one reply target and batch into one
-  # activation: neither is answered until that target resolves, and only then
-  # does the person queued behind them engage the guard.
-  test "two people in one activation are answered together by their thread's reply",
-       %{agent_id: agent_id} do
+  # People of one thread share one entry: the thread's reply answers every one
+  # of them its round saw, while another thread's person keeps their own entry.
+  test "people of one thread are answered together by its reply; another thread keeps waiting",
+       %{agent_id: agent_id, session_id: session_id} do
     deliver!(agent_id, @source_a1, slack_input(@thread_a, "A1: first"), obligation(@thread_a))
     {first_pid, _messages, _tools} = await_request!()
 
@@ -2209,47 +1897,43 @@ defmodule SalixAgent.ProviderReplyObligationTest do
 
     deliver!(agent_id, @source_b, slack_input(@thread_b, "B: waiting"), obligation(@thread_b))
 
-    SystemsRuntime.Proc.send(
-      first_pid,
-      {:reply_obligation_llm_response, slack_post("reply-a1", @thread_a)}
-    )
-
-    assert_slack_call!(agent_id, @thread_a, @source_a1)
-    {end_pid, _messages, _tools} = await_request!()
-    SystemsRuntime.Proc.send(end_pid, {:reply_obligation_llm_response, end_turn("end-a1")})
-
-    # A2 and A3 share the next activation; B still waits behind it.
+    # The next round holds everyone queued meanwhile.
+    SystemsRuntime.Proc.send(first_pid, {:reply_obligation_llm_response, telegram_post("look")})
+    settle_receive({:telegram_call, ^agent_id, %{"tool_call_id" => "look"}})
     {work_pid, messages, _tools} = await_request!()
     text = request_text(messages)
     assert text =~ "A2: second"
     assert text =~ "A3: third"
-    refute text =~ "B: waiting"
-
-    # Not answered yet: work for the thread runs.
-    SystemsRuntime.Proc.send(work_pid, {:reply_obligation_llm_response, telegram_post("for-a")})
-    settle_receive({:telegram_call, ^agent_id, %{"tool_call_id" => "for-a"}})
-
-    {reply_pid, _messages, _tools} = await_request!()
+    assert text =~ "B: waiting"
 
     SystemsRuntime.Proc.send(
-      reply_pid,
+      work_pid,
       {:reply_obligation_llm_response, slack_post("reply-a", @thread_a)}
     )
 
-    settle_receive(
-      {:reply_obligation_slack_call, ^agent_id, %{"params" => %{"thread_ts" => @thread_a}}}
-    )
+    assert_slack_call!(agent_id, @thread_a)
+    {end_pid, _messages, _tools} = await_request!()
+    SystemsRuntime.Proc.send(end_pid, {:reply_obligation_llm_response, end_turn("end-a")})
 
-    {after_pid, _messages, _tools} = await_request!()
-    b_pid = until_queued_person_admitted!(after_pid, "B: waiting")
-    settle_refute_receive({:telegram_call, ^agent_id, _args}, 100)
+    # The done is refused: B still waits; thread A is answered.
+    {b_pid, _messages, _tools} = await_request!()
+    session = read_session!(agent_id, session_id)
+
+    assert Enum.map(
+             ProviderReplyObligation.pending(SalixAgent.InternalSession.open(session)),
+             & &1["thread_ts"]
+           ) == [@thread_b]
 
     SystemsRuntime.Proc.send(
       b_pid,
       {:reply_obligation_llm_response, slack_post("reply-b", @thread_b)}
     )
 
-    assert_slack_call!(agent_id, @thread_b, @source_b)
+    assert_slack_call!(agent_id, @thread_b)
+    {last_pid, _messages, _tools} = await_request!()
+    SystemsRuntime.Proc.send(last_pid, {:reply_obligation_llm_response, end_turn("end-all")})
+    settled = await_source_settled!(agent_id, session_id, @source_b)
+    assert ProviderReplyObligation.pending_count(SalixAgent.InternalSession.open(settled)) == 0
   end
 
   # A Router can start a duty of its own (a PR brief poll) while a person's
@@ -2309,8 +1993,8 @@ defmodule SalixAgent.ProviderReplyObligationTest do
   end
 
   # A Slack bot gets no automatic Task card, so its Task must not leave a card
-  # obligation that blocks the Router's wait from yielding to a person.
-  test "a Task for a Slack bot's request adds no card obligation and its wait yields", %{
+  # obligation behind.
+  test "a Task for a Slack bot's request adds no card obligation", %{
     agent_id: agent_id,
     session_id: session_id
   } do
@@ -2360,10 +2044,13 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       obligation(@thread_b)
     )
 
+    # The person joins the activation; no card obligation holds anything up.
     {b_pid, messages, _tools} = await_request!()
     assert request_text(messages) =~ "B: a person asks a question"
     current = read_session!(agent_id, session_id)
-    assert Enum.any?(current.events, &(&1["kind"] == "provider_wait_yielded"))
+
+    assert [%{"thread_ts" => @thread_b}] =
+             ProviderReplyObligation.pending(SalixAgent.InternalSession.open(current))
 
     SystemsRuntime.Proc.send(
       b_pid,
@@ -2376,7 +2063,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     await_source_settled!(agent_id, session_id, @source_b)
   end
 
-  test "archive movement and restart preserve reply targets until explicit settlement" do
+  test "archive movement and restart preserve a waiting person until their entry resolves" do
     state = fresh_state("session")
 
     state =
@@ -2389,7 +2076,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
           "source_message_id" => @source_b,
           "role" => "user",
           "content" => "B request",
-          "provider_reply_obligation" => obligation(@thread_b)
+          "trusted_origin" => slack_person(@source_b, @thread_b)
         },
         %{
           "type" => "compaction",
@@ -2416,49 +2103,65 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       |> SalixAgent.InternalSession.persist()
       |> SalixAgent.InternalSession.load()
 
-    restarted =
-      restored
-      |> SalixAgent.InternalSession.apply_event(%{
-        "type" => "ack",
-        "session_id" => "session",
-        "last_ack_message_id" => 1
-      })
-      |> SalixAgent.InternalSession.export()
+    ack = %{"type" => "ack", "session_id" => "session", "last_ack_message_id" => 1}
 
-    assert restarted.last_ack_message_id == 1
-    assert ProviderReplyObligation.pending_count(SalixAgent.InternalSession.open(restarted)) == 0
+    # B still waits: the ACK is fenced until their entry has an outcome.
+    fenced = SalixAgent.InternalSession.apply_event(restored, ack)
+    assert SalixAgent.InternalSession.last_ack_message_id(fenced) == 0
+    assert ProviderReplyObligation.pending_count(fenced) == 1
+
+    [answer] =
+      egress_events("im_api.slack.reply_message", @thread_b)
+
+    # The answering round runs after the restart, so its call is in the transcript.
+    round = %{
+      "type" => "assistant",
+      "session_id" => "session",
+      "message_id" => 2,
+      "content" => "",
+      "tool_calls" => [%{"id" => "provider-call", "name" => "call", "args" => %{}}]
+    }
+
+    settled = SalixAgent.InternalSession.apply_events(fenced, [round, answer, ack])
+    assert SalixAgent.InternalSession.last_ack_message_id(settled) == 1
+    assert ProviderReplyObligation.pending_count(settled) == 0
   end
 
-  test "same-thread inputs coalesce and only successful exact-target visible calls resolve" do
-    state = fresh_state("session")
-    state = add_obligation(state, obligation(@thread_b))
-    state = add_obligation(state, obligation(@thread_b))
-    assert ProviderReplyObligation.pending_count(SalixAgent.InternalSession.open(state)) == 1
+  test "same-thread inputs share one entry and only successful sends to its place resolve it" do
+    state =
+      SessionData.apply_events(fresh_state("session"), [
+        slack_delivery(1, @source_a1, @thread_b),
+        slack_delivery(2, @source_a2, @thread_b)
+      ])
 
-    [pending] = ProviderReplyObligation.pending(SalixAgent.InternalSession.open(state))
+    assert [%{"source_message_ids" => [@source_a1, @source_a2]}] =
+             ProviderReplyObligation.pending(SalixAgent.InternalSession.open(state))
 
-    for operation <- [
-          "im_api.slack.reply_message",
-          "im_api.slack.upload_file",
-          "im_api.slack.post_task_card",
-          "im_api.slack.bind_thread_to_task"
-        ] do
-      assert [%{"obligation_key" => key}] =
-               ProviderReplyObligation.resolution_events(
-                 "session",
-                 successful_provider_result(operation, @thread_b)
-               )
-
-      assert key == pending["key"]
+    pending = fn events ->
+      ProviderReplyObligation.pending_count(
+        SalixAgent.InternalSession.open(SessionData.apply_events(state, events))
+      )
     end
 
-    [wrong] =
-      ProviderReplyObligation.resolution_events(
-        "session",
-        successful_provider_result("im_api.slack.reply_message", @thread_a)
-      )
+    for operation <- ["im_api.slack.reply_message", "im_api.slack.upload_file"] do
+      events =
+        egress_events(operation, @thread_b)
 
-    refute wrong["obligation_key"] == pending["key"]
+      assert pending.(events) == 0
+    end
+
+    # A Task card post or thread binding is no reply to the person.
+    for operation <- ["im_api.slack.post_task_card", "im_api.slack.bind_thread_to_task"] do
+      events =
+        egress_events(operation, @thread_b)
+
+      assert pending.(events) == 1
+    end
+
+    wrong =
+      egress_events("im_api.slack.reply_message", @thread_a)
+
+    assert pending.(wrong) == 1
 
     for mutation <- [
           &Map.put(&1, :error, true),
@@ -2468,20 +2171,32 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       result = mutation.(successful_provider_result("im_api.slack.reply_message", @thread_b))
       assert ProviderReplyObligation.resolution_events("session", result) == []
     end
+  end
 
-    assert ProviderReplyObligation.pending_count(
-             SalixAgent.InternalSession.open(SessionData.apply_event(state, wrong))
-           ) == 1
+  defp slack_person(source, thread) do
+    %{
+      "provider" => "slack",
+      "source_actor_type" => "provider_user",
+      "source_message_id" => source,
+      "provider_context" => %{
+        "connect_id" => "slack-1",
+        "channel_id" => @channel,
+        "thread_ts" => thread
+      }
+    }
+  end
 
-    [exact] =
-      ProviderReplyObligation.resolution_events(
-        "session",
-        successful_provider_result("im_api.slack.reply_message", @thread_b)
-      )
-
-    assert ProviderReplyObligation.pending_count(
-             SalixAgent.InternalSession.open(SessionData.apply_event(state, exact))
-           ) == 0
+  defp slack_delivery(id, source, thread) do
+    %{
+      "type" => "delivery",
+      "from_queue" => true,
+      "session_id" => "session",
+      "message_id" => id,
+      "source_message_id" => source,
+      "role" => "user",
+      "content" => source,
+      "trusted_origin" => slack_person(source, thread)
+    }
   end
 
   test "Telegram task creation opens a topic through disclosed tool dispatch", context do
@@ -2492,19 +2207,20 @@ defmodule SalixAgent.ProviderReplyObligationTest do
         group_id: "test-group",
         role: "router",
         runtime_kind: :internal,
-        source_message_id: "telegram-human",
         llm_tool_envelope: false,
-        trusted_origin: %{
-          "provider" => "telegram",
-          "source_actor_type" => "provider_user",
-          "agent_group_id" => "test-group",
-          "source_message_id" => "telegram-human",
-          "provider_context" => %{
-            "connect_id" => "telegram-1",
-            "chat_id" => "42001",
-            "chat_type" => "private"
-          }
-        }
+        acting:
+          {:person,
+           %{
+             "provider" => "telegram",
+             "source_actor_type" => "provider_user",
+             "agent_group_id" => "test-group",
+             "source_message_id" => "telegram-human",
+             "provider_context" => %{
+               "connect_id" => "telegram-1",
+               "chat_id" => "42001",
+               "chat_type" => "private"
+             }
+           }, "telegram-human"}
       }
       |> SalixAgent.TestSupport.with_plugin_projection()
 
@@ -2569,9 +2285,8 @@ defmodule SalixAgent.ProviderReplyObligationTest do
           group_id: "test-group",
           role: "router",
           runtime_kind: :internal,
-          source_message_id: "worker-report",
           llm_tool_envelope: false,
-          trusted_origin: unquote(Macro.escape(origin))
+          acting: {:person, unquote(Macro.escape(origin)), "worker-report"}
         }
         |> SalixAgent.TestSupport.with_plugin_projection()
 
@@ -2615,15 +2330,429 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     end
   end
 
+  # A Router woken by a Worker report may split the reported work into Tasks.
+  # The server gives such a Task the reply source of the thread it serves; that
+  # source, never the model's arguments, places its card in the thread.
+  for {label, extra, card?} <- [
+        {"a server reply source gets its card in that thread",
+         %{"test_server_reply_source" => true}, true},
+        {"own_work gets no card despite a server reply source",
+         %{"test_server_reply_source" => true, "own_work" => true}, false},
+        {"a reply source only in the model's arguments gets no card",
+         %{
+           "task_reply_source" => %{
+             "provider" => "slack",
+             "connect_id" => "slack-1",
+             "channel" => "C0FORGED",
+             "thread_ts" => "1787630200.000200"
+           }
+         }, false}
+      ] do
+    test "a Task created for a Worker report with #{label}", context do
+      ctx =
+        %{
+          agent_id: context.agent_id,
+          session_id: context.session_id,
+          group_id: "test-group",
+          role: "router",
+          runtime_kind: :internal,
+          llm_tool_envelope: false,
+          tool_deadline_ms: SystemsClock.monotonic_time(:millisecond) + 60_000,
+          acting:
+            {:person,
+             %{
+               "provider" => "internal",
+               "source_actor_type" => "agent",
+               "agent_group_id" => "test-group",
+               "source_message_id" => "worker-report"
+             }, "worker-report"}
+        }
+        |> SalixAgent.TestSupport.with_plugin_projection()
+
+      ctx =
+        Map.put(
+          ctx,
+          :tool_disclosure,
+          SalixAgent.ToolDisclosure.materialize("router", :internal, ctx)
+        )
+
+      args =
+        Map.merge(
+          %{"connect_id" => "internal", "test_auto_card" => true, "content" => "Split off"},
+          unquote(Macro.escape(extra))
+        )
+
+      task =
+        SystemsRuntime.Task.async(fn ->
+          SalixAgent.SessionToolDispatch.execute(
+            [%{id: "internal-split", name: "im_api.internal.task.create", args: args}],
+            ctx
+          )
+        end)
+
+      settle_receive({:reply_obligation_task_create, _, _, pid})
+      SystemsRuntime.Proc.send(pid, :reply_obligation_complete_task_create)
+      assert [%{error: false, content: content}] = settled_await(task)
+      card = Jason.decode!(content)["task_card"]
+
+      if unquote(card?) do
+        assert_received {:reply_obligation_card_post, _agent_id,
+                         %{"connect_id" => "slack-1", "params" => params}}
+
+        assert params == %{
+                 "conversation_id" => CaptureSlack.task_conversation_id(),
+                 "channel" => "C0THREAD",
+                 "thread_ts" => "1787630100.000100"
+               }
+
+        assert card["status"] == "queued"
+      else
+        refute_received {:reply_obligation_card_post, _agent_id, _args}
+        assert card["status"] == "not_applicable"
+      end
+    end
+  end
+
+  # Three people write the Router in their own Slack DMs at once. Every queued
+  # input joins the open activation, so the three share one activation, and
+  # each of them must get an outcome before it ends.
+  @people [
+    {"D0PERSONAA", "1787630001.000001", "A"},
+    {"D0PERSONBB", "1787630002.000002", "B"},
+    {"D0PERSONCC", "1787630003.000003", "C"}
+  ]
+
+  defp dm_source({channel, ts, _name}), do: "im_provider:slack:slack-1:#{channel}:#{ts}"
+
+  defp deliver_people!(agent_id) do
+    for {channel, ts, name} = person <- @people do
+      deliver!(
+        agent_id,
+        dm_source(person),
+        "Slack DM channel=#{channel}\n#{name}: please answer me",
+        %{
+          "provider" => "slack",
+          "connect_id" => "slack-1",
+          "channel" => channel,
+          "thread_ts" => ts
+        },
+        %{
+          "provider_context" => %{
+            "connect_id" => "slack-1",
+            "channel_id" => channel,
+            "message_ts" => ts,
+            "thread_ts" => ts,
+            "chat_type" => "im",
+            "user_id" => "U#{name}"
+          }
+        }
+      )
+    end
+  end
+
+  defp dm_reply_call({channel, ts, name}),
+    do: %{
+      id: "reply-#{name}",
+      name: "call",
+      args: %{
+        "tool" => "im_api.slack.reply_message",
+        "params" => %{
+          "connect_id" => "slack-1",
+          "channel" => channel,
+          "thread_ts" => ts,
+          "text" => "answer for #{name}"
+        }
+      }
+    }
+
+  # Answer requests with a read until the three people share one request.
+  defp await_people_request!(rounds \\ 4)
+  defp await_people_request!(0), do: flunk("the three people never shared an activation")
+
+  defp await_people_request!(rounds) do
+    {pid, messages, tools} = await_request!()
+    text = request_text(messages)
+
+    if Enum.all?(@people, fn {_c, _t, name} -> text =~ "#{name}: please answer me" end) do
+      {pid, messages, tools}
+    else
+      SystemsRuntime.Proc.send(pid, {:reply_obligation_llm_response, idle_call("read-#{rounds}")})
+      await_people_request!(rounds - 1)
+    end
+  end
+
+  defp assert_dm_call!(agent_id, {channel, _ts, _name}, text_pattern) do
+    settle_receive(
+      {:reply_obligation_slack_call, ^agent_id, %{"params" => %{"channel" => ^channel} = params}}
+    )
+
+    assert params["text"] =~ text_pattern
+  end
+
+  defp person_message!(session, person), do: find_source_message!(session, dm_source(person))
+
+  describe "three people in one activation" do
+    test "a reply to one person does not end the activation of the other two",
+         %{agent_id: agent_id, session_id: session_id} do
+      deliver_people!(agent_id)
+      {pid, _messages, _tools} = await_people_request!()
+      [a, b, c] = @people
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response, {:assistant, "", [dm_reply_call(a)]}}
+      )
+
+      assert_dm_call!(agent_id, a, "answer for A")
+
+      {end_pid, _messages, _tools} = await_request!()
+      SystemsRuntime.Proc.send(end_pid, {:reply_obligation_llm_response, end_turn("end-after-a")})
+
+      # The done is refused: B and C still wait, and nothing acknowledged them.
+      {next_pid, _messages, _tools} = await_request!()
+      session = read_session!(agent_id, session_id)
+      assert session.last_ack_message_id < person_message!(session, b).id
+
+      waiting =
+        session
+        |> SalixAgent.InternalSession.open()
+        |> ProviderReplyObligation.pending()
+        |> Enum.map(& &1["channel"])
+
+      assert Enum.sort(waiting) == ["D0PERSONBB", "D0PERSONCC"]
+
+      SystemsRuntime.Proc.send(
+        next_pid,
+        {:reply_obligation_llm_response, {:assistant, "", [dm_reply_call(b), dm_reply_call(c)]}}
+      )
+
+      assert_dm_call!(agent_id, b, "answer for B")
+      assert_dm_call!(agent_id, c, "answer for C")
+      {last_pid, _messages, _tools} = await_request!()
+      SystemsRuntime.Proc.send(last_pid, {:reply_obligation_llm_response, end_turn("end-all")})
+
+      settled = await_settled!(agent_id, session_id)
+      assert settled.last_ack_message_id >= person_message!(settled, c).id
+      assert ProviderReplyObligation.pending(SalixAgent.InternalSession.open(settled)) == []
+    end
+
+    test "an end_turn reply answers only its own person",
+         %{agent_id: agent_id, session_id: session_id} do
+      deliver_people!(agent_id)
+      {pid, _messages, _tools} = await_people_request!()
+      [a, b, _c] = @people
+      reply = Map.take(dm_reply_call(a).args, ["tool", "params"])
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response,
+         {:assistant, "",
+          [%{id: "end-with-a", name: "end_turn", args: %{"outcome" => "done", "reply" => reply}}]}}
+      )
+
+      assert_dm_call!(agent_id, a, "answer for A")
+      {_next_pid, _messages, _tools} = await_request!()
+      session = read_session!(agent_id, session_id)
+      assert session.last_ack_message_id < person_message!(session, b).id
+
+      waiting =
+        session
+        |> SalixAgent.InternalSession.open()
+        |> ProviderReplyObligation.pending()
+        |> Enum.map(& &1["channel"])
+
+      assert Enum.sort(waiting) == ["D0PERSONBB", "D0PERSONCC"]
+    end
+
+    test "a permanent model error notifies each of the three people",
+         %{agent_id: agent_id, session_id: session_id} do
+      deliver_people!(agent_id)
+      {pid, _messages, _tools} = await_people_request!()
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response,
+         LLM.Error.http("openai_responses", 402, ~s({"error":{"message":"Insufficient credits"}}))}
+      )
+
+      for person <- @people, do: assert_dm_call!(agent_id, person, "stopped")
+      settled = await_settled!(agent_id, session_id)
+      assert settled.last_ack_message_id >= person_message!(settled, List.last(@people)).id
+      settle_refute_receive({:reply_obligation_slack_call, ^agent_id, _}, 100)
+    end
+
+    test "the repeated-result guard notifies each of the three people",
+         %{agent_id: agent_id, session_id: session_id} do
+      deliver_people!(agent_id)
+      {pid, _messages, _tools} = await_people_request!()
+      SystemsRuntime.Proc.send(pid, {:reply_obligation_llm_response, idle_call("same-1")})
+
+      for n <- 2..5 do
+        {pid, _, _} = await_request!()
+        SystemsRuntime.Proc.send(pid, {:reply_obligation_llm_response, idle_call("same-#{n}")})
+      end
+
+      for person <- @people, do: assert_dm_call!(agent_id, person, "couldn't complete")
+      settled = await_settled!(agent_id, session_id)
+      assert settled.last_ack_message_id >= person_message!(settled, List.last(@people)).id
+    end
+
+    test "runaway retirement notifies each of the three people",
+         %{agent_id: agent_id, session_id: session_id} do
+      deliver_people!(agent_id)
+      {pid, _messages, _tools} = await_people_request!()
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response, {:assistant, "Thinking.", []}}
+      )
+
+      {pid, _, _} = await_request!()
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response, {:assistant, "Still thinking.", []}}
+      )
+
+      for person <- @people, do: assert_dm_call!(agent_id, person, "couldn't complete")
+      settled = await_settled!(agent_id, session_id)
+
+      assert Enum.any?(settled.events, &(&1["kind"] == "runtime_runaway_retired"))
+      assert settled.last_ack_message_id >= person_message!(settled, List.last(@people)).id
+    end
+
+    test "a blocked end_turn notifies each person still waiting",
+         %{agent_id: agent_id, session_id: session_id} do
+      deliver_people!(agent_id)
+      {pid, _messages, _tools} = await_people_request!()
+      [a | rest] = @people
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response, {:assistant, "", [dm_reply_call(a)]}}
+      )
+
+      assert_dm_call!(agent_id, a, "answer for A")
+      {pid, _, _} = await_request!()
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response,
+         {:assistant, "",
+          [
+            %{
+              id: "blocked",
+              name: "end_turn",
+              args: %{"outcome" => "blocked", "reason" => "no access"}
+            }
+          ]}}
+      )
+
+      for person <- rest, do: assert_dm_call!(agent_id, person, "couldn't complete")
+      settled = await_settled!(agent_id, session_id)
+      assert settled.last_ack_message_id >= person_message!(settled, List.last(@people)).id
+
+      settle_refute_receive(
+        {:reply_obligation_slack_call, ^agent_id, %{"params" => %{"channel" => "D0PERSONAA"}}},
+        100
+      )
+    end
+
+    test "a bare no_reply is refused while several people wait",
+         %{agent_id: agent_id, session_id: session_id} do
+      deliver_people!(agent_id)
+      {pid, _messages, _tools} = await_people_request!()
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response, silent_end_turn("bare-silence")}
+      )
+
+      {_next, _messages, _tools} = await_request!()
+      session = read_session!(agent_id, session_id)
+      assert session.last_ack_message_id < person_message!(session, hd(@people)).id
+
+      assert session
+             |> SalixAgent.InternalSession.open()
+             |> ProviderReplyObligation.pending()
+             |> length() == 3
+    end
+
+    test "a no_reply that names B declines only B",
+         %{agent_id: agent_id, session_id: session_id} do
+      deliver_people!(agent_id)
+      {pid, _messages, _tools} = await_people_request!()
+      [a, b, _c] = @people
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response, {:assistant, "", [dm_reply_call(a)]}}
+      )
+
+      assert_dm_call!(agent_id, a, "answer for A")
+      {pid, _, _} = await_request!()
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response,
+         {:assistant, "",
+          [
+            %{
+              id: "decline-b",
+              name: "end_turn",
+              args: %{
+                "outcome" => "done",
+                "no_reply" => true,
+                "declined_source_message_ids" => [dm_source(b)]
+              }
+            }
+          ]}}
+      )
+
+      {_next, _messages, _tools} = await_request!()
+      session = read_session!(agent_id, session_id)
+
+      assert session
+             |> SalixAgent.InternalSession.open()
+             |> ProviderReplyObligation.pending()
+             |> Enum.map(& &1["channel"]) == ["D0PERSONCC"]
+
+      assert Enum.any?(session.events, fn fact ->
+               fact["kind"] == "activation_sources_declined" and
+                 fact["event"]["source_message_ids"] == [dm_source(b)]
+             end)
+    end
+
+    test "a send acts for the person whose place it goes to, and a Task needs its person named",
+         %{agent_id: agent_id} do
+      deliver_people!(agent_id)
+      {pid, _messages, _tools} = await_people_request!()
+      [_a, b, _c] = @people
+      source_b = dm_source(b)
+
+      SystemsRuntime.Proc.send(
+        pid,
+        {:reply_obligation_llm_response, {:assistant, "", [dm_reply_call(b)]}}
+      )
+
+      settle_receive(
+        {:reply_obligation_slack_call, ^agent_id,
+         %{
+           "params" => %{"channel" => "D0PERSONBB"},
+           "tool_context" => %{"acting" => %{"source_message_id" => ^source_b}}
+         }}
+      )
+
+      {pid, _, _} = await_request!()
+      SystemsRuntime.Proc.send(pid, {:reply_obligation_llm_response, task_create("unnamed-task")})
+      {_pid, messages, _} = await_request!()
+      assert request_text(messages) =~ "acting_source_required"
+      settle_refute_receive({:reply_obligation_task_create, ^agent_id, _, _}, 100)
+    end
+  end
+
   defp fresh_state(session_id),
     do: SalixAgent.InternalSession.export(SalixAgent.InternalSession.new("agent", session_id))
-
-  # Seeds a pending reply target the way a materialized delivery leaves it.
-  defp add_obligation(state, raw) do
-    %{"key" => key} = target = SalixAgent.InternalSession.normalize_obligation(raw)
-    obligations = Map.put(state.provider_reply_obligations || %{}, key, target)
-    %{state | provider_reply_obligations: obligations}
-  end
 
   defp obligation(thread_ts) do
     %{
@@ -2795,6 +2924,19 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     }
   end
 
+  # The egress fact the provider seam records once Slack confirmed the send
+  # (`SalixAgent.Tools.ImRouter`); none for an operation that sends nothing.
+  defp egress_events(operation, thread_ts) do
+    "session"
+    |> SalixAgent.InternalSession.provider_egress_event(
+      operation,
+      provider_params(thread_ts),
+      nil,
+      "provider-call"
+    )
+    |> List.wrap()
+  end
+
   defp provider_params(thread_ts) do
     %{
       "connect_id" => "slack-1",
@@ -2834,32 +2976,6 @@ defmodule SalixAgent.ProviderReplyObligationTest do
              )
   end
 
-  defp deliver_context!(agent_id, source_message_id, content, thread_ts) do
-    assert {:ok, :created} =
-             SalixAgent.deliver(
-               agent_id,
-               %{
-                 content: content,
-                 role: "user",
-                 created_at: SystemsClock.system_time(:second),
-                 trusted_origin: %{
-                   "provider" => "slack",
-                   "source_actor_type" => "provider_system",
-                   "source_message_id" => source_message_id,
-                   "provider_context" => %{
-                     "connect_id" => "slack-1",
-                     "channel_id" => @channel,
-                     "thread_ts" => thread_ts,
-                     "message_ts" => thread_ts,
-                     "event_type" => "meeting.completed"
-                   }
-                 }
-               },
-               source_message_id: source_message_id,
-               no_wake: true
-             )
-  end
-
   defp deliver_internal!(agent_id, source_message_id, content) do
     assert {:ok, :created} =
              SalixAgent.deliver(
@@ -2876,26 +2992,6 @@ defmodule SalixAgent.ProviderReplyObligationTest do
   # Answer every request with work of its own (a Telegram send) until the
   # queued person's input shows up, at most four rounds. Each refused round
   # carries the guard's guidance; the caller checks that no send ran.
-  defp until_queued_person_admitted!(pid, marker, rounds \\ 4)
-
-  defp until_queued_person_admitted!(_pid, marker, 0),
-    do: flunk("queued person not admitted: #{marker}")
-
-  defp until_queued_person_admitted!(pid, marker, rounds) do
-    SystemsRuntime.Proc.send(
-      pid,
-      {:reply_obligation_llm_response, telegram_post("own-work-#{rounds}")}
-    )
-
-    {next_pid, messages, _tools} = await_request!()
-    text = request_text(messages)
-    assert text =~ "queued person"
-
-    if text =~ marker,
-      do: next_pid,
-      else: until_queued_person_admitted!(next_pid, marker, rounds - 1)
-  end
-
   defp await_request! do
     settle_receive({:reply_obligation_llm_request, pid, messages, tools})
     {pid, messages, tools}
@@ -2922,7 +3018,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
            "thread_ts" => ^thread_ts
          },
          "tool_context" => %{
-           "source_message_id" => ^source_message_id,
+           "acting" => %{"source_message_id" => ^source_message_id},
            "source_message_ids" => [^source_message_id]
          }
        }}
@@ -2965,6 +3061,41 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       if session.last_ack_message_id >= source.id and
            ProviderReplyObligation.pending_count(SalixAgent.InternalSession.open(session)) == 0,
          do: session
+    end)
+  end
+
+  # A reply's completion that lands after the next input's round started wakes
+  # one more round of its own: end it quietly.
+  defp drain_completion_wakes!(rounds \\ 3)
+  defp drain_completion_wakes!(0), do: :ok
+
+  defp drain_completion_wakes!(rounds) do
+    settle()
+
+    receive do
+      {:reply_obligation_llm_request, pid, _messages, _tools} ->
+        SystemsRuntime.Proc.send(
+          pid,
+          {:reply_obligation_llm_response, silent_end_turn("completion-wake-#{rounds}")}
+        )
+
+        drain_completion_wakes!(rounds - 1)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp await_pending_sources!(agent_id, session_id, expected) do
+    settle_until(fn ->
+      session = read_session!(agent_id, session_id)
+
+      sources =
+        session
+        |> SalixAgent.InternalSession.open()
+        |> ProviderReplyObligation.pending()
+        |> Enum.map(& &1["source_message_ids"])
+
+      if sources == expected, do: session
     end)
   end
 

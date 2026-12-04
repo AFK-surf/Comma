@@ -8,8 +8,8 @@ defmodule SalixAgent.LLM.Mock do
   fixture shorthand: when dequeued, the mock returns an assistant response with
   one `end_turn(outcome: "done", no_reply: true)` call. An exhausted script
   uses that same explicit-done response. It sends nothing, so it declares the
-  silence: a Router's done that leaves its person with nothing is otherwise
-  refused (`SalixAgent.UnansweredPersonGuard`). Use `{:assistant, content, []}` when a test needs to
+  silence: a Router's done that leaves a person of the activation without an
+  outcome is otherwise refused (the kernel's source ledger). Use `{:assistant, content, []}` when a test needs to
   exercise a genuine missing completion decision, or `{:raw, response}` when a
   seam test needs the response tuple unchanged.
 

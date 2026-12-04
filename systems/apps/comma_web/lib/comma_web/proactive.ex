@@ -156,7 +156,7 @@ defmodule CommaWeb.Proactive do
   defp link_target(url), do: url |> String.replace(" ", "%20") |> String.replace(")", "%29")
 
   def scope(ctx) do
-    principal = SalixAgent.Principal.from_origin(ctx[:trusted_origin])
+    principal = SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(ctx))
 
     with true <- not is_nil(principal),
          {:ok, user_id} <- principal_owner(SalixAgent.Principal.key(principal), ctx),

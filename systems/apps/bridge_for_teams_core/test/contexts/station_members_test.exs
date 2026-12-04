@@ -58,6 +58,28 @@ defmodule BridgeForTeams.StationMembersTest do
     refute StationMembers.manager_role?("user")
   end
 
+  test "a standard or cxo Swarm keeps sandboxes running in its Organization's quota tenant; a privacy or archived one does not",
+       %{org: org, project: project} do
+    tenant = org.salix_tenant_id
+
+    quota = fn project ->
+      SalixStore.StationMembers.canonical_quota_tenant(tenant, project.salix_group_id)
+    end
+
+    assert quota.(project) == {:ok, tenant}
+    {:ok, cxo} = Projects.create_project(org.id, %{name: "Board", slug: "board"}, kind: "cxo")
+    assert quota.(cxo) == {:ok, tenant}
+
+    privacy = project |> Ecto.Changeset.change(kind: "privacy") |> BridgeForTeams.Repo.update!()
+    assert quota.(privacy) == {:denied, :keepalive_disallowed_in_privacy_swarm}
+
+    {:ok, _} = Projects.archive_project(cxo)
+    assert quota.(cxo) == {:denied, :keepalive_workspace_inactive}
+
+    assert SalixStore.StationMembers.canonical_quota_tenant("tnt_other", cxo.salix_group_id) ==
+             {:denied, :keepalive_unknown_workspace}
+  end
+
   test "answers :none for a Group of another tenant, an archived Project or a non-BFT user id",
        %{org: org, project: project, users: users} do
     assert StationMembers.role("tnt_other", project.salix_group_id, users.owner.id) == :none

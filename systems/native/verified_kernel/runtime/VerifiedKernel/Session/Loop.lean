@@ -222,41 +222,34 @@ private def noticeText (binding : Term) : String :=
     "Billing is unavailable for this request. Ask your workspace administrator to check the billing account, then try again."
   else if key binding "failure_reason" == b "model" then modelSummary else failureSummary
 
-/-- The send operation of the failure notice. The runtime dispatches it; it is
-not a model call and the transcript does not record it. Its text is the
-runtime's own. -/
-private def noticeCall (binding : Term) : Term :=
-  let model := key binding "failure_reason" == b "model"
-  let summary := b (noticeText binding)
-  let target := key binding "reply_target"
-  let (tool, params) :=
-    if target.isMap then
-      let tool := key target "tool"
-      let params := key target "params"
-      (tool, if tool == b "im_api.internal.send_message" then
-          params.put (b "content") (list [.map [(b "type", b "text"), (b "text", summary)]])
-        else params.put (b "text") summary)
-    else
-      let thread := key binding "message_thread_id"
-      let params := Term.map [(b "connect_id", key binding "connect_id"), (b "chat_id", key binding "chat_id"),
-        (b "text", summary)]
-      (b "im_api.telegram.send_message",
-        if thread == nil || thread == b "" then params else params.put (b "message_thread_id") thread)
+/-- The send operation of one failure notice, to its person's own destination.
+The runtime dispatches it; it is not a model call and the transcript does not
+record it. Its text is the runtime's own. -/
+private def noticeCall (attempt notice : Term) : Term :=
+  let model := key attempt "failure_reason" == b "model"
+  let summary := b (noticeText attempt)
+  let target := key notice "reply_target"
+  let tool := key target "tool"
+  let params := key target "params"
+  let params := if tool == b "im_api.internal.send_message" then
+      params.put (b "content") (list [.map [(b "type", b "text"), (b "text", summary)]])
+    else params.put (b "text") summary
   let intent := if model then [(b "reply_mode", b "progress")]
     else [(b "reply_mode", b "final"), (b "final_outcome", b "blocked")]
-  .map [(b "id", key binding "tool_call_id"), (b "name", b "call"),
+  .map [(b "id", key notice "tool_call_id"), (b "name", b "call"),
     (b "args", .map ([(b "tool", tool), (b "params", params)] ++ intent)),
-    (b "runtime_failure_reply", binding)]
+    (b "runtime_failure_reply", attempt), (b "obligation_key", key notice "key")]
 
-/-- The transcript record of the failure notice `call`: a no-wake runtime
-message at `aid`, keyed by the notice id. It is the only transcript entry of
-the notice, so the model sees the runtime's notice and no call of its own. -/
-private def noticeRecord (sid aid call : Term) : Term :=
+/-- The transcript record of the failure notices: one no-wake runtime message
+at `aid`, keyed by the attempt id. It is the only transcript entry of the
+notices, so the model sees the runtime's notice and no call of its own. -/
+private def noticeRecord (sid aid attempt : Term) : Term :=
+  let count := (wrap (key attempt "notices")).length
   .map [(b "type", b "runtime_message"), (b "session_id", sid), (b "from_queue", a "true"),
-    (b "message_id", aid), (b "runtime_message_id", key call "id"),
-    (b "runtime_message_type", b "runtime_failure_reply"), (b "dedupe_key", key call "id"),
-    (b "summary", b ("Runtime failure notice for the current source: " ++
-      noticeText (key call "runtime_failure_reply"))),
+    (b "message_id", aid), (b "runtime_message_id", key attempt "tool_call_id"),
+    (b "runtime_message_type", b "runtime_failure_reply"), (b "dedupe_key", key attempt "tool_call_id"),
+    (b "summary", b (s!"Runtime failure notice for each of the {count} people waiting in this activation: " ++
+      noticeText attempt)),
     (b "no_wake", a "true")]
 
 /-- A round entered for a pending failure notice reports whether the notice
@@ -282,59 +275,46 @@ private def park (ask : Ask) (state machine : Term) : KernelM Term := do
     [notify "guard_parked" (.tuple [b guard, detail]), notify "report" (b guard),
      notify "activity" (a "llm_failed"), notify "activity" (a "idle"), cont]
 
-/-- `GuardFailureReply`: retire, settle locally, or reserve one notice. -/
+/-- `GuardFailureReply`: settle locally, or reserve one notice per person. -/
 private def guardNotice (ask : Ask) (state machine : Term) : KernelM Term := do
   let (stopped, stopEffects) := finalStop machine
-  let retire ← ask state "runaway_retirement" nil
-  if retire.isList then return result stopped (commit (← asList retire) :: stopEffects)
   let settle ← ask state "guard_failure_local_settlement" nil
   if settle.isList then return result stopped (commit (← asList settle) :: stopEffects)
   if (← field state "runtime_failure_reply").isMap then return result stopped stopEffects
   if !(fact machine "guard_config").truthy then return result stopped stopEffects
   let sid ← field state "session_id"
   let aid ← field state "next_message_id"
-  let callId := b s!"runtime-failure-reply:{← text sid}:{← text aid}"
-  let sources ← ask state "current_source_ids" nil
-  let scope ← ask state "terminal_reply_source_scope" nil
-  let router := fact machine "role" == b "router" && (fact machine "canonical_router").truthy
-  let send ← ask state "terminal_reply_context" (.map [(b "role", fact machine "role"),
-    (b "router_authority", Term.bool router), (b "agent_id", ← field state "agent_id"),
-    (b "trusted_origin", key scope "trusted_origin"), (b "source_message_id", key scope "source_message_id"),
-    (b "source_message_ids", sources), (b "assistant_id", aid), (b "call_count", i 1)])
-  let disposition ← ask state "guard_disposition_binding" aid
-  if !disposition.isMap then return result stopped stopEffects
-  let binding := match disposition with
-    | .map xs => Term.map (xs.filter (fun (k, _) => k != b "eligible"))
-    | other => other
-  let binding := (binding.put (b "outcome") (b "blocked")).put (b "tool_call_id") callId
-  let attempt ← ask state "guard_failure_prepare" binding
-  if !attempt.isMap then return result stopped stopEffects
-  let call := noticeCall (key attempt "event")
-  let machine := ((machine.put (b "notice") call).put (b "notice_aid") aid).put (b "notice_authorized")
-    (Term.bool send.isMap)
-  return result (phase machine "notice_cleanup") [commit [noticeRecord sid aid call, attempt] aid, cont]
+  let reserved ← ask state "guard_failure_prepare" aid
+  if !reserved.isMap then return result stopped stopEffects
+  let attempt := key reserved "attempt"
+  let calls := (wrap (key attempt "notices")).map (noticeCall attempt)
+  let authorized := fact machine "role" == b "router" && (fact machine "canonical_router").truthy
+  let machine := ((machine.put (b "notice") (list calls)).put (b "notice_aid") aid).put (b "notice_authorized")
+    (Term.bool authorized)
+  return result (phase machine "notice_cleanup")
+    [commit (noticeRecord sid aid attempt :: wrap (key reserved "events")) aid, cont]
 
 private def noticeCleanup (ask : Ask) (state machine : Term) : KernelM Term := do
   let now ← observe (a "time")
   let events ← ask state "guard_failure_cleanup_events" (.tuple [nil, now])
   if events == nil then return result machine [stop (.tuple [a "error", a "guard_failure_foreign_running_work"])]
-  let call := key machine "notice"
-  let pending := Term.map [(b "calls", list [call]), (b "aid", key machine "notice_aid"),
+  let calls := key machine "notice"
+  let pending := Term.map [(b "calls", calls), (b "aid", key machine "notice_aid"),
     (b "track", a "false"), (b "checkpoint", nil)]
   let machine := (phase machine "notice_results").put (b "pending") pending
   let cleanupEvents ← asList events
   let cleanup := if cleanupEvents.isEmpty then [] else [commit cleanupEvents]
   if (key machine "notice_authorized").truthy then
     return result machine (cleanup ++
-      [.tuple [a "run_tools", list [call], .map [(b "mode", b "runtime_failure_notice"),
+      [.tuple [a "run_tools", calls, .map [(b "mode", b "runtime_failure_notice"),
         (b "aid", key machine "notice_aid")]]])
-  -- No send authority: the notice is refused without a provider side effect.
-  let refusal := Term.map [(a "id", key call "id"), (a "name", key (key call "args") "tool"),
-    (a "status", b "guidance"), (a "error", a "true"),
+  -- No send authority: the notices are refused without a provider side effect.
+  let refusals := (wrap calls).map (fun call => Term.map [(a "id", key call "id"),
+    (a "name", key (key call "args") "tool"), (a "status", b "guidance"), (a "error", a "true"),
     (a "content", b "Runtime failure notification was refused: this session has no send authority."),
-    (a "runtime_failure_reply", key call "runtime_failure_reply")]
-  let machine := (machine.put (b "results") (list [refusal])).put (b "async") (a "false")
-  return result machine (cleanup ++ [.tuple [a "store_results", pending, list [refusal]]])
+    (a "runtime_failure_reply", key call "runtime_failure_reply")])
+  let machine := (machine.put (b "results") (list refusals)).put (b "async") (a "false")
+  return result machine (cleanup ++ [.tuple [a "store_results", pending, list refusals]])
 
 /-! ## Final output -/
 
@@ -343,12 +323,16 @@ private def noticeCleanup (ask : Ask) (state machine : Term) : KernelM Term := d
 standalone `end_turn`, and `:false` for plain text. -/
 def finishTerminal (terminal : Term) : Term :=
   if !terminal.isMap then a "false"
-  else if key terminal "no_reply" == a "true" then a "silent"
+  else if key terminal "no_reply" == a "true" then
+    (match key terminal "declined" with
+      | .list (id :: ids) => .tuple [a "silent", list (id :: ids)]
+      | _ => a "silent")
+  else if key terminal "outcome" == b "blocked" then a "blocked"
   else a "true"
 
 private def finalize (ask : Ask) (state machine : Term) (terminal : Term) : KernelM Term := do
   let prep ← ask state "output_preparation" (.tuple [fact machine "vphase", key terminal "outcome",
-    Term.bool (key terminal "no_reply" == a "true")])
+    Term.bool (key terminal "no_reply" == a "true"), key terminal "declined"])
   let .tuple [terminalResult, _] := prep | fail "function_clause"
   let machine := (phase machine "final_record").put (b "terminal") terminal
   return result machine [.tuple [a "build_record", recordSpec machine "final"
@@ -361,7 +345,7 @@ private def finalRecord (ask : Ask) (state machine record : Term) : KernelM Term
   let terminal := key machine "terminal"
   let vphase := fact machine "vphase"
   let prep ← ask state "output_preparation" (.tuple [vphase, key terminal "outcome",
-    Term.bool (key terminal "no_reply" == a "true")])
+    Term.bool (key terminal "no_reply" == a "true"), key terminal "declined"])
   let .tuple [_, preparation] := prep | fail "function_clause"
   let aid := key record "aid"
   let sid ← field state "session_id"
@@ -391,6 +375,9 @@ private def outputCommitted (ask : Ask) (state machine : Term) : KernelM Term :=
   if outcome == a "park" then
     let .tuple [next, parked] ← park ask state machine | fail "function_clause"
     return result next (reports ++ (wrap parked))
+  -- A blocked turn: each person still waiting gets the runtime notice.
+  if outcome == a "dispose" then
+    return result (phase machine "guard_notice") (reports ++ [notify "activity" (a "idle"), cont])
   return result (phase machine "done") (reports ++ [stop outcome])
 
 /-! ## Model failure and context overflow -/
@@ -578,15 +565,6 @@ private def activation (ask : Ask) (state machine : Term) : KernelM Term := do
   let machine := phase machine "activation"
   let done := phase machine "done"
   match ← ask state "activation_next" (key machine "router") with
-  | .atom "check_router" => return result (phase machine "router") [fetch (a "canonical_router")]
-  | .atom "yield" =>
-    let expected := Term.map [(b "wait_identity", ← ask state "wait_identity" nil),
-      (b "next_message_id", ← field state "next_message_id"),
-      (b "last_ack_message_id", ← field state "last_ack_message_id"),
-      (b "active_human_source_ids", ← ask state "active_human_source_ids" nil)]
-    let events ← asList (← ask state "provider_wait_yield_events" expected)
-    if events.isEmpty then fail "provider_wait_not_yieldable"
-    return result machine [.tuple [a "write", list events], cont]
   | .atom "expire" => expireEntry state machine
   | .atom "materialize" => return result done [materialize "until_wake"]
   | .atom "wait" => return result done [stop (a "wait")]
@@ -631,7 +609,7 @@ private def classify (ask : Ask) (state machine : Term) : KernelM Term := do
         (decision.get (a "outcome"))
     else
       finalize ask state machine (.map [(b "call", call), (b "outcome", decision.get (a "outcome")),
-        (b "no_reply", decision.get (a "no_reply"))])
+        (b "no_reply", decision.get (a "no_reply")), (b "declined", decision.get (a "declined"))])
   | _ =>
     if (wrap calls).isEmpty then finalize ask state machine nil else toolTurn machine nil
 
@@ -681,8 +659,7 @@ def stepWith (ask : Ask) (state args : Term) : KernelM Term := do
       (b "wait_id", waitId), (b "source", source)])
   | .tuple [.atom "fact", value] =>
     let current := key machine "phase"
-    if current == b "router" then activation ask state (machine.put (b "router") value)
-    else if current == b "busy" then expire state machine value
+    if current == b "busy" then expire state machine value
     else fail "loop_order" [current]
   | .atom "continue" =>
     let current := key machine "phase"

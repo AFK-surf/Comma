@@ -211,7 +211,7 @@ private def drain (machine : Term) : KernelM Step := do
     let machine := set machine [("pending", list rest)]
     match effect with
     | .atom "continue" => return .next machine (.tuple [a "loop", a "continue"])
-    | .tuple [.atom "notify", _, _] | .tuple [.atom "commit", _, _, _] | .tuple [.atom "write", _]
+    | .tuple [.atom "notify", _, _] | .tuple [.atom "commit", _, _, _]
     | .tuple [.atom "set_timer", _, _] | .tuple [.atom "cancel_timer", _] =>
       return emitIn (set machine [("rebuild", a "loop")]) "loop_io" effect
     | .tuple [.atom "fact", _] => return emitIn machine "loop_answer" effect

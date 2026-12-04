@@ -3,6 +3,8 @@ defmodule SalixAgent.InternalSession.Command do
 
   @moduledoc false
 
+  require SalixAgent.InternalSession
+
   alias SalixAgent.{InternalSession, InternalSessionStore}
   alias InternalSessionStore.Revision
 
@@ -10,6 +12,8 @@ defmodule SalixAgent.InternalSession.Command do
 
   def run(agent_id, session_id, %Revision{} = revision, command, {entry, _born}, checkpoint)
       when command in [:input, :stage_conversation] do
+    entry = detach_requester(entry, revision.state)
+
     case InternalSessionStore.input_command(
            agent_id,
            session_id,
@@ -61,6 +65,41 @@ defmodule SalixAgent.InternalSession.Command do
 
     confirmed |> InternalSession.command_step(:next, nil) |> drive_native(io)
   end
+
+  # A scheduled fire is no member's request. The Session keeps the last
+  # non-empty billing context it received, so a fire after a member's Swarm
+  # request would be metered to that member. The fire carries the Session's
+  # own billing context without `bft_user_id`: the organization still pays,
+  # and the Session keeps no requester for the turns after it.
+  @doc false
+  def detach_requester(entry, session) when is_map(entry) do
+    with {key, payload} when is_map(payload) <- entry_payload(entry),
+         "schedule" <- payload[:kind] || payload["kind"],
+         true <- blank_map?(payload[:billing_context] || payload["billing_context"]),
+         %{"bft_user_id" => _} = context <- session_billing_context(session) do
+      context_key = if Map.has_key?(payload, :kind), do: :billing_context, else: "billing_context"
+      Map.put(entry, key, Map.put(payload, context_key, Map.delete(context, "bft_user_id")))
+    else
+      _ -> entry
+    end
+  end
+
+  def detach_requester(entry, _session), do: entry
+
+  defp entry_payload(%{payload: payload}), do: {:payload, payload}
+  defp entry_payload(%{"payload" => payload}), do: {"payload", payload}
+  defp entry_payload(_entry), do: nil
+
+  defp blank_map?(value), do: not is_map(value) or map_size(value) == 0
+
+  defp session_billing_context(session) when InternalSession.is_session(session) do
+    case InternalSession.get(session, :billing_context) do
+      %{} = context -> Map.new(context, fn {key, value} -> {to_string(key), value} end)
+      _ -> %{}
+    end
+  end
+
+  defp session_billing_context(_session), do: %{}
 
   # Admission must check the same identities that the store will apply.
   # UTF-8 repair can merge distinct raw identities, so run it before admission.

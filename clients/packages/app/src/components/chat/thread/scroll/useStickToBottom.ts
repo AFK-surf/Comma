@@ -596,13 +596,13 @@ export function useStickToBottom(
 
     const viewportRect = node.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
-    if (targetRect.top < viewportRect.top) {
-      node.scrollTop = Math.max(
-        0,
-        node.scrollTop - (viewportRect.top - targetRect.top)
-      );
-    } else if (targetRect.bottom > viewportRect.bottom) {
-      node.scrollTop += targetRect.bottom - viewportRect.bottom;
+    const glideOffset = transcriptGlideOffset(target);
+    const targetTop = targetRect.top - glideOffset;
+    const targetBottom = targetRect.bottom - glideOffset;
+    if (targetTop < viewportRect.top) {
+      node.scrollTop = Math.max(0, node.scrollTop - (viewportRect.top - targetTop));
+    } else if (targetBottom > viewportRect.bottom) {
+      node.scrollTop += targetBottom - viewportRect.bottom;
     }
     syncShowScrollToBottom(node);
     return true;
@@ -626,9 +626,12 @@ export function useStickToBottom(
       const projectedScrollDelta = targetScrollTop - geometry.scrollTop;
       const viewportRect = node.getBoundingClientRect();
       const targetRect = target.getBoundingClientRect();
+      const glideOffset = transcriptGlideOffset(target);
+      const targetTop = targetRect.top - glideOffset;
+      const targetBottom = targetRect.bottom - glideOffset;
       return (
-        targetRect.top - projectedScrollDelta < viewportRect.top ||
-        targetRect.bottom - projectedScrollDelta > viewportRect.bottom
+        targetTop - projectedScrollDelta < viewportRect.top ||
+        targetBottom - projectedScrollDelta > viewportRect.bottom
       );
     },
     [measureScrollPosition]

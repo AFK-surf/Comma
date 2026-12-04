@@ -201,7 +201,10 @@ def validateEvent (raw : Term) : KernelM Term := do
   if type == b "runtime_message" then return err (a "runtime_message_must_come_from_queue")
   if type == b "delivery" && get "from_queue" == a "true" then return ok
   if type == b "provider_reply_obligation_resolved" then
-    return if validObligationKey (get "obligation_key") then ok
+    let named := validObligationKey (get "obligation_key")
+    let answered := (get "egress").isMap
+    let handed := get "handed_off" == a "true" && (get "source_message_id" == nil || (get "source_message_id").isBinary)
+    return if named || answered || handed then ok
       else err (a "invalid_provider_reply_obligation_resolution")
   if type == b "provider_card_obligation_added" then
     let conversation := get "conversation_id"
@@ -227,7 +230,8 @@ def validateEvent (raw : Term) : KernelM Term := do
     let detail := get "event"
     let id := detail.get (b "tool_call_id")
     let valid := detail.isMap && detail.has (b "kind") && detail.has (b "tool_call_id") &&
-      ProviderReplies.failureProvider (detail.get (b "kind")) && id.isBinary && id != b ""
+      (detail.get (b "kind") == b "ledger" || ProviderReplies.failureProvider (detail.get (b "kind"))) &&
+      id.isBinary && id != b ""
     return if valid then ok else err (a "invalid_runtime_failure_reply")
   if type == b "tool_result_stored" then return ← validateStoredResult event
   if type == b "visible_reply_repair" then

@@ -49,7 +49,7 @@ defmodule SalixIM.Ports.TaskStations do
 
   @doc """
   Sets (`days`) or releases (`false`) the runtime keepalive lease of a Task on
-  a member sandbox (`SalixWeb.CodingSandboxes.Keepalive.set/3`).
+  a managed sandbox (`SalixWeb.CodingSandboxes.Keepalive.set/4`).
   """
   @callback keepalive(String.t(), String.t(), pos_integer() | false) ::
               {:ok, map()} | {:error, term()}

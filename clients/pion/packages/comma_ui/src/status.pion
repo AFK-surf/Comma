@@ -1,0 +1,167 @@
+// Comma's Indicator (components/indicator/Indicator.tsx) and StatusIndicator (components/status-indicator: the
+// `status-indicator` element with Comma's `--si-*` tokens and BUCKET_PRESENTATION): a task's statuses in a row, the
+// chosen one a pill (`--si-pill-bg`) with its glyph in its colour and its name, the others dots (`--si-dot`), lit
+// under the hand (`--si-dot-hover` on `--si-dot-hover-bg`); a press or the arrows choose (a radio group).
+
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "signals"
+import "view"
+
+///|
+/// An indicator's colour (IndicatorColor).
+#derive(Eq, Debug)
+pub enum Signal {
+  Idle
+  Info
+  Good
+  Caution
+  Bad
+}
+
+///|
+/// Comma's indicator in `parent`: a dot (`size` 0 `size-1.5`, 1 `size-2`, 2 `size-2.5`) in its colour; read out as an
+/// image named `label`.
+pub fn indicator_node(parent : view::View, signal : Signal, label~ : String = "", size~ : Int = 1) -> view::View {
+  let side = match size {
+    0 => tw(1.5)
+    2 => tw(2.5)
+    _ => tw(2.0)
+  }
+  parent.box(fn(d : view::View) -> Unit {
+    let _ = d
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(side / 2.0))
+    .ground(view::Live::By(fn() {
+      let c = colors()
+      match signal {
+        Signal::Idle => c.fg_quaternary
+        Signal::Info => c.fg_brand_primary
+        Signal::Good => c.fg_success_primary
+        Signal::Caution => c.fg_warning_primary
+        Signal::Bad => c.fg_error_primary
+      }
+    }))
+    if label != "" {
+      let _ = d.says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
+    }
+  })
+}
+
+///|
+/// A task's status (statusMapping.ts: the visible buckets, in order).
+#derive(Eq, Debug)
+pub enum TaskStatus {
+  InProgress
+  NeedsReview
+  Done
+  Cancelled
+  Loops
+}
+
+///|
+/// The statuses in StatusIndicator's order (`statusIds`).
+pub fn task_statuses() -> Array[TaskStatus] {
+  [TaskStatus::InProgress, TaskStatus::NeedsReview, TaskStatus::Done, TaskStatus::Cancelled, TaskStatus::Loops]
+}
+
+///|
+/// A status's glyph (BUCKET_PRESENTATION icon).
+pub fn TaskStatus::glyph(self : TaskStatus) -> comma_icons::Icon {
+  match self {
+    TaskStatus::InProgress => comma_icons::outlined_loader
+    TaskStatus::Loops => comma_icons::outlined_infinity
+    TaskStatus::NeedsReview => comma_icons::outlined_bubble_alert
+    TaskStatus::Done => comma_icons::outlined_circle_check
+    TaskStatus::Cancelled => comma_icons::outlined_circle_x
+  }
+}
+
+///|
+/// A status's glyph and colour now (BUCKET_PRESENTATION).
+pub fn TaskStatus::look(self : TaskStatus) -> (comma_icons::Icon, Int64) {
+  let c = colors()
+  match self {
+    TaskStatus::InProgress => (comma_icons::outlined_loader, c.markdown_icon_primary)
+    TaskStatus::Loops => (comma_icons::outlined_infinity, c.markdown_icon_primary)
+    TaskStatus::NeedsReview => (comma_icons::outlined_bubble_alert, comma_tokens::palette_yellow_500)
+    TaskStatus::Done => (comma_icons::outlined_circle_check, c.fg_success_primary)
+    TaskStatus::Cancelled => (comma_icons::outlined_circle_x, comma_tokens::palette_error_500)
+  }
+}
+
+///|
+/// A status's name in `loc` (i18n task-status.ts taskStatusBucketLabel).
+pub fn TaskStatus::label(self : TaskStatus, loc : comma_i18n::Locale) -> String {
+  let key = match self {
+    TaskStatus::InProgress => comma_i18n::m_tasks_in_progress
+    TaskStatus::NeedsReview => comma_i18n::m_tasks_needs_review
+    TaskStatus::Done => comma_i18n::m_tasks_done
+    TaskStatus::Cancelled => comma_i18n::m_tasks_cancelled
+    TaskStatus::Loops => comma_i18n::m_tasks_status_loops
+  }
+  comma_i18n::text(loc, key)
+}
+
+///|
+/// Comma's status indicator in `parent`, `chosen` the status shown; a press on another sets it. The node.
+pub fn status_node(parent : view::View, chosen : signals::Signal[TaskStatus], loc~ : comma_i18n::Locale = comma_i18n::Locale::En, label~ : String = "Status") -> view::View {
+  headless::radio_group(parent, fn() { label }, fn() { chosen.get() }, fn(s : TaskStatus) { chosen.set(s) }, fn(g : view::View, rg : headless::RadioGroup[TaskStatus]) -> Unit {
+    let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+    for s in task_statuses() {
+      let st = s
+      let _ = rg.item(g, fn() { st }, fn() { st.label(loc) }, fn(item : view::View, it : headless::RadioItem) -> Unit {
+        let on = fn() { it.chosen() }
+        let hand = eased_by(item, fn() { lit(item, fn() { !on() }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+        let pill = eased_by(item, on, comma_tokens::ms_feedback_out, comma_tokens::ease_surface_smooth_out)
+        // (StatusIndicator.tsx: blockSize calc(var(--spacing-3xl) + var(--spacing-xs)))
+        let h = comma_tokens::space_3xl + comma_tokens::space_xs
+        let _ = item
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_xs))
+        .height(view::Live::Is(Some(h)))
+        .padding(view::Live::By(fn() { if on() { (comma_tokens::space_sm, 0.0, comma_tokens::space_md, 0.0) } else { (comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0) } }))
+        .radius(view::Live::Is(h / 2.0))
+        .ground(view::Live::By(fn() {
+          let p = pill.shown(item)
+          let k = hand.shown(item)
+          alpha(colors().bg_quaternary, if p > k { p } else { k })
+        }))
+        let _ = item.pick(fn() { on() }, fn(p : view::View, chose : Bool) -> Unit {
+          let _ = p.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+          if chose {
+            let _ = icon_node(p, st.glyph(), comma_tokens::space_xl, fn() { st.look().1 })
+            let _ = p.box(fn(w : view::View) -> Unit {
+              let _ = w.words(view::Live::Is(st.label(loc)), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().text_primary }))
+            })
+          } else {
+            let _ = p.box(fn(slot : view::View) -> Unit {
+              let _ = slot
+              .width(view::Live::Is(Some(comma_tokens::space_xl)))
+              .height(view::Live::Is(Some(comma_tokens::space_xl)))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              let _ = slot.box(fn(d : view::View) -> Unit {
+                let _ = d
+                .width(view::Live::Is(Some(comma_tokens::space_sm)))
+                .height(view::Live::Is(Some(comma_tokens::space_sm)))
+                .radius(view::Live::Is(comma_tokens::space_sm / 2.0))
+                .ground(view::Live::By(fn() { let c = colors(); mix(c.markdown_icon_primary, hand.shown(item), c.fg_disabled) }))
+              })
+            })
+          }
+        }, along_row=true)
+        ring_node(item, ink=colors_untracked_fg_primary())
+      })
+    }
+  })
+}
+
+fn colors_untracked_fg_primary() -> Int64 {
+  signals::untracked(fn() { colors().fg_primary })
+}

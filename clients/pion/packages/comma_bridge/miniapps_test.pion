@@ -1,0 +1,99 @@
+// Mini Apps through the bridge over the demo core: Apps lists the Workspace's apps, an app run opens a session and
+// reads its real ustar bundle, its frame's calls reach the broker (a granted op answered, one the manifest does not
+// ask for refused, a Once grant asked on the page and made), the Standup Board's notes kept in the app's storage, the
+// app closed, and a Mini App link run through its token.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+fn mini_run_standup(r : Run) -> String {
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  r.b.mini_app_key("a-standup").unwrap_or("")
+}
+
+fn mini_call(r : Run, key : String, call : String, op : String, args : String) -> json::Json {
+  r.b.mini_app_invoke(key, call, op, args)
+  for a in r.b.mini_app_take(key) {
+    if a.0 == call {
+      return a.1
+    }
+  }
+  json::Json::Null
+}
+
+test "mini apps: Apps lists the Workspace's apps; a run opens a session and reads its bundle" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  let apps = r.b.model.apps.get()
+  debug_assert(apps.length() == 3 && apps[0].name == "Standup Board" && apps[0].runnable, "listed")
+  debug_assert(!apps[1].runnable, "a draft does not run")
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/apps") == 1, "read once")
+  let key = mini_run_standup(r)
+  debug_assert(key != "", "a session for the run")
+  match r.b.mini_app_session("a-standup") {
+    Some(s) => debug_assert(s.status == comma_core::MiniAppSessionStatus::SessionOpen && s.bundle == comma_core::MiniAppBundleStatus::BundleReady && s.version == 3L, "open, bundle read")
+    None => debug_assert(false, "no session")
+  }
+  match r.b.mini_app_files(key) {
+    Some(files) => {
+      debug_assert(files.length() == 3, "index.html, style.css, app.js")
+      match comma_protocol::mini_app_bundle_file(files, "app.js") {
+        Some(f) => debug_assert(f.mime == "text/javascript", "typed")
+        None => debug_assert(false, "no app.js")
+      }
+    }
+    None => debug_assert(false, "no files")
+  }
+  let init = r.b.mini_app_init(key, true, fn(_c : String) { true })
+  debug_assert(init.contains("\"theme\":\"dark\"") && init.contains("\"name\":\"Lin\"") && !init.contains("demo-bearer"), "the frame's init, no bearer")
+  // Closed: the session ends.
+  r.b.act(comma_app_state::AppAction::RunApp(None))
+  debug_assert(r.b.mini_app_key("a-standup").is_none() && r.app.host.core.mini_app_session(key).is_none(), "closed")
+}
+
+test "mini apps: a frame's calls reach the broker; the Standup Board keeps its notes" {
+  let r = signed_in()
+  let key = mini_run_standup(r)
+  let viewer = mini_call(r, key, "1", "viewer", "{}")
+  debug_assert(viewer.get_str("status") == Some("done") && viewer.get("value").unwrap_or(json::Json::Null).get_str("name") == Some("Lin"), "viewer")
+  debug_assert(mini_call(r, key, "2", "ai.chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}").get_str("code") == Some("not_granted"), "not in the manifest")
+  let notes = mini_call(r, key, "3", "storage.app.get", "{\"key\":\"notes\"}")
+  debug_assert(notes.get("value").unwrap_or(json::Json::Null).get_i64("version") == Some(1L) && comma_protocol::encode(notes).contains("Kai"), "Kai's and Mia's notes")
+  let put = mini_call(r, key, "4", "storage.app.put", "{\"key\":\"notes\",\"value\":[{\"by\":\"Lin\",\"text\":\"Shipped the board\"}],\"ifVersion\":1}")
+  debug_assert(put.get("value").unwrap_or(json::Json::Null).get_i64("version") == Some(2L), "kept at version 2")
+  debug_assert(mini_call(r, key, "5", "storage.app.put", "{\"key\":\"notes\",\"value\":[],\"ifVersion\":7}").get_str("code") == Some("conflict"), "a stale write is a conflict")
+  let got = mini_call(r, key, "6", "storage.app.get", "{\"key\":\"notes\"}")
+  debug_assert(comma_protocol::encode(got).contains("Shipped the board"), "read back")
+  // A Once grant is asked on the page, then the call is made.
+  debug_assert(mini_call(r, key, "7", "notify", "{\"title\":\"Standup\"}").is_null(), "waits for the viewer")
+  match r.b.mini_app_prompt() {
+    Some(p) => debug_assert(p.kind == "grant" && p.capability == "notifications" && p.app == "Standup Board", "the grant asked")
+    None => debug_assert(false, "no prompt")
+  }
+  r.b.mini_app_answer_prompt(true)
+  debug_assert(asked(r, "PUT", "/v1/comma/workspaces/ws_demo/apps/a-standup/grants") == 1, "granted on the server")
+  let after = r.b.mini_app_take(key)
+  debug_assert(after.length() == 1 && after[0].1.get_str("status") == Some("host"), "made again, the host's to show")
+  // An Each confirm declined is the frame's `denied`.
+  r.b.mini_app_invoke(key, "8", "links.open", "{\"url\":\"https://example.com\"}")
+  let _ = r.b.mini_app_take(key)
+  r.b.mini_app_answer_prompt(false)
+  let denied = r.b.mini_app_take(key)
+  debug_assert(denied.length() == 1 && denied[0].1.get_str("code") == Some("denied"), "declined")
+}
+
+test "mini apps: the page's host — status, details, reload — and a link run through its token" {
+  let r = signed_in()
+  let key = mini_run_standup(r)
+  let rows = r.b.mini_details("a-standup")
+  debug_assert(rows.length() >= 5 && rows[0].1 == "Standup Board", "details")
+  debug_assert(r.b.mini_status_words("a-standup").is_none(), "running")
+  r.b.mini_app_reload("a-standup")
+  let again = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(again != "" && again != key && r.b.mini_app_reloaded("a-standup"), "a new session, the page loads again")
+  r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkMiniApp("tok_unknown")))
+  debug_assert(asked(r, "GET", "/v1/comma/apps/links/tok_unknown") == 1, "the link resolved")
+}

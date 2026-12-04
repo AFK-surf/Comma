@@ -13,7 +13,7 @@ import {
   usdCredits,
 } from "./billingView";
 import { DialogError } from "./dialogs";
-import { formatInteger } from "./format";
+import { formatInteger, formatUtcDayRange } from "./format";
 import { messages } from "./messages";
 import { dataKey, useApi, useResource } from "./resource";
 import { FormSection, useWrite } from "./settingsForm";
@@ -21,14 +21,39 @@ import { ErrorState, Skeleton } from "./states";
 
 const t = messages.billing;
 const day = 86_400_000;
-const ranges = [
+/**
+ * The window the server picks when none is asked for comes first: the org's current billing period, or the last
+ * 30 days for an org without one (then the 30-day choice is that one).
+ */
+const rangesFor = (period: DefaultPeriod | null) => [
+  { id: "period", label: period ? t.currentPeriod : t.last30 },
   { id: "7", label: t.last7 },
-  { id: "30", label: t.last30 },
+  ...(period ? [{ id: "30", label: t.last30 }] : []),
   { id: "90", label: t.last90 },
   { id: "custom", label: t.custom },
 ];
 const personLabel = (name: string | null, email: string | null) =>
   name ?? email ?? t.unattributed;
+/** A charge with no member is the org's own: group chats and Swarm Tasks. */
+const memberLabel = (row: {
+  member_user_id: string | null;
+  member_name: string | null;
+  member_email: string | null;
+}) =>
+  row.member_user_id === null && row.member_name === null && row.member_email === null
+    ? t.unassignedMember
+    : personLabel(row.member_name, row.member_email);
+
+/** The org's current billing period, as the server's default read said. */
+type DefaultPeriod = { start: string; end: string; label: string };
+
+function defaultPeriodOf(data: BillingAudit): DefaultPeriod | null {
+  if (data.period_kind !== "billing_period") return null;
+  const start = data.period_start ?? data.filters.from;
+  const end = data.period_end ?? data.filters.to;
+  const label = formatUtcDayRange(start, end);
+  return label ? { start, end, label } : null;
+}
 
 const money = (amount: string | null) =>
   amount === null ? t.noValue : formatUsd(Number(amount));
@@ -48,7 +73,7 @@ export function SettingsBillingAudit({
   swarms: readonly { id: string; name: string }[];
 }) {
   const api = useApi();
-  const [range, setRange] = useState("30");
+  const [range, setRange] = useState("period");
   const [dates, setDates] = useState({ start: "", end: "" });
   const [model, setModel] = useState("");
   const [filters, setFilters] = useState<BillingAuditFilters>({});
@@ -59,6 +84,16 @@ export function SettingsBillingAudit({
   );
   const [shown, setShown] = useState<BillingAudit | null>(null);
   if (resource.state === "ready" && resource.data !== shown) setShown(resource.data);
+  // Read off the default window's answer, and kept while another range is shown.
+  const [period, setPeriod] = useState<DefaultPeriod | null>(null);
+  if (
+    resource.state === "ready" &&
+    filters.from === undefined &&
+    resource.data !== shown
+  ) {
+    const next = defaultPeriodOf(resource.data);
+    if (next?.label !== period?.label) setPeriod(next);
+  }
   const [members] = useResource(`billing:audit-members:${org}`, (signal) =>
     api.members(org, signal)
   );
@@ -97,6 +132,11 @@ export function SettingsBillingAudit({
     setRange(next);
     setInvalid(false);
     const now = new Date().getTime();
+    if (next === "period") {
+      // No range asked for: the server reads its default window.
+      setFilters(({ from: _from, to: _to, ...current }) => current);
+      return;
+    }
     if (next !== "custom") {
       setFilters((current) => ({
         ...current,
@@ -106,9 +146,14 @@ export function SettingsBillingAudit({
       return;
     }
     // Start from the days the previous range covered, so nothing jumps.
-    const days = range === "custom" ? 30 : Number(range);
-    const start = utcDay(now - (days - 1) * day);
-    const end = utcDay(now);
+    const days = range === "custom" || range === "period" ? 30 : Number(range);
+    const fromPeriod = range === "period" && period;
+    const start = fromPeriod
+      ? utcDay(Date.parse(period.start))
+      : utcDay(now - (days - 1) * day);
+    const end = fromPeriod
+      ? utcDay(Math.min(now, Date.parse(period.end) - 1))
+      : utcDay(now);
     setDates({ start, end });
     applyDays(start, end);
   };
@@ -164,7 +209,7 @@ export function SettingsBillingAudit({
       <div className="bft-billing-fields bft-billing-filters">
         <Dropdown
           className="bft-form-field"
-          items={ranges}
+          items={rangesFor(period)}
           label={t.dateRange}
           size="sm"
           value={range}
@@ -239,7 +284,12 @@ export function SettingsBillingAudit({
         <ErrorState onRetry={retry} />
       ) : shown ? (
         <div aria-busy={resource.state === "loading"} className="bft-form">
-          <AuditResults data={shown} org={org} key={dataKey(shown)} />
+          <AuditResults
+            data={shown}
+            org={org}
+            period={range === "period" ? period?.label : undefined}
+            key={dataKey(shown)}
+          />
         </div>
       ) : (
         <Skeleton height={32} />
@@ -256,7 +306,16 @@ function exportFilters(data: BillingAudit): BillingAuditFilters {
   return filters;
 }
 
-function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
+/** `period` names the billing period's days when the results are that period's. */
+function AuditResults({
+  data,
+  org,
+  period,
+}: {
+  data: BillingAudit;
+  org: string;
+  period?: string | undefined;
+}) {
   const api = useApi();
   const write = useWrite();
   const [page, setPage] = useState(data);
@@ -293,6 +352,7 @@ function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
         <p className="bft-billing-total-line">
           <span className="bft-billing-total-main">{money(total.usd_amount)}</span>
           <span>{t.entries(formatInteger(total.row_count), total.row_count)}</span>
+          {period ? <span>{period}</span> : null}
           {total.grace_credits > 0 ? (
             <span data-tone="warn">
               {t.beyondBalance(usdCredits(total.grace_credits))}
@@ -305,10 +365,8 @@ function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
         {applied.member_user_id ? null : (
           <AuditBreakdown
             title={t.byMember}
-            rows={by_member.map((row) => ({
-              label: personLabel(row.member_name, row.member_email),
-              amount: row.usd_amount,
-            }))}
+            rows={memberBreakdown(by_member, total)}
+            all
           />
         )}
         {applied.project_id || applied.source === "team_workspace" ? null : (
@@ -347,7 +405,7 @@ function AuditResults({ data, org }: { data: BillingAudit; org: string }) {
               <BillingTime iso={row.inserted_at} />
             </td>
             <td>
-              {personLabel(row.member_name, row.member_email)}
+              {memberLabel(row)}
               {row.member_name && row.member_email ? (
                 <div className="bft-form-section-note">
                   <Email address={row.member_email} />
@@ -421,12 +479,47 @@ function Email({ address }: { address: string }) {
   );
 }
 
+type BreakdownRow = { label: string; amount: string | null };
+
+type MemberRow = BillingAudit["summary"]["by_member"][number];
+const sumCredits = (list: readonly MemberRow[]) =>
+  list.reduce((sum, row) => sum + row.charged_credits, 0);
+const sumUsd = (list: readonly MemberRow[]) =>
+  list.reduce((sum, row) => sum + Number(row.usd_amount ?? 0), 0);
+
+/**
+ * The top members, the org's own unassigned charges, and the rest as one row: the rows add up to the total.
+ */
+export function memberBreakdown(
+  rows: readonly MemberRow[],
+  total: BillingAudit["summary"]["total"]
+): BreakdownRow[] {
+  const top = rows.filter((row) => row.member_user_id !== null).slice(0, 5);
+  const unassigned = rows.find((row) => row.member_user_id === null);
+  const listed = unassigned ? [...top, unassigned] : top;
+  const out: BreakdownRow[] = top.map((row) => ({
+    label: memberLabel(row),
+    amount: row.usd_amount,
+  }));
+  if (total.charged_credits > sumCredits(listed) && total.usd_amount !== null)
+    out.push({
+      label: t.otherMembers,
+      amount: String(Math.max(0, Number(total.usd_amount) - sumUsd(listed))),
+    });
+  if (unassigned)
+    out.push({ label: t.unassignedMember, amount: unassigned.usd_amount });
+  return out;
+}
+
 function AuditBreakdown({
   title,
   rows,
+  all = false,
 }: {
   title: string;
-  rows: { label: string; amount: string | null }[];
+  rows: BreakdownRow[];
+  /** Every row, not the first five. */
+  all?: boolean;
 }) {
   const headingId = useId();
   if (!rows.length) return null;
@@ -436,7 +529,7 @@ function AuditBreakdown({
         {title}
       </h3>
       <ul className="bft-list bft-setting-rows">
-        {rows.slice(0, 5).map((row, index) => (
+        {(all ? rows : rows.slice(0, 5)).map((row, index) => (
           <li className="bft-setting-row bft-billing-breakdown" key={index}>
             <span>{row.label}</span>
             <span className="bft-billing-num">{money(row.amount)}</span>

@@ -5,7 +5,8 @@ import VerifiedKernelProofs.Loop.Host
 /-! # Activation chains on the host model (property C, internal work)
 
 An activation chain is a sequence of internal loop steps in the activation
-phases (`activation`, `router`, `busy`, `timeout`). The host answers each
+phases (`activation`, `busy`, `timeout`; `router` is a phase no step enters
+since the provider-wait yield is removed). The host answers each
 internal effect at once. This module bounds the number of kernel steps in such
 a chain on the host model of `Host.lean`. The bound is linear in the
 environment writes that happen during the chain, and in no other count.
@@ -26,9 +27,8 @@ kernel step lowers the potential (`chain_step`):
 
 * `act_step`: an internal step drops the phase rank, or it is a provider-wait
   yield, a wait extension, or a changed wait.
-* A yield writes the answer of `provider_wait_yield_events`. After it applies,
-  the session has no wait (`RoundFrames.yield_clears_wait_of`), so the yield
-  unit is spent.
+* `activation_next` never answers `yield` (`RoundFrames.activationNext_no_yield`),
+  so the yield unit of the potential is never spent; it stays an upper bound.
 * An extension commits a wait with at least one more second of
   `extended_ms`, within the ceiling (`WaitBudget.wait_extension_budget`).
 * A changed wait needs a wait that differs from the wait that the busy request
@@ -276,17 +276,11 @@ theorem act_continue {state m : Term} (phase : ActPhase m) :
       · rw [inRank_of outPhase, inRank_of inPhase]
         simp (config := {decide := true}) only [phaseRank, if_false, if_true]
         split <;> omega
-    · refine ⟨Or.inl outPhase, ceiling, fun busy => ?_, fun router => ?_,
-        Or.inr (Or.inl ⟨es, nonempty, ?_, ?_, not_busy_of outPhase (by decide), effects⟩)⟩
-      · rw [outPhase] at busy; exact absurd (text_eq busy) (by decide)
-      · rw [outPhase] at router; exact absurd (text_eq router) (by decide)
-      · rw [queryAsk_yield_events] at yielded
-        rcases Sat.use waitYieldEvents_shape yielded with empty | ⟨events', same, shape⟩
-        · cases empty; exact absurd rfl nonempty
-        · cases same; exact shape
-      · obtain ⟨k, k', run⟩ := answered
-        rw [queryAsk_activation_next] at run
-        exact Sat.use activationNext_yield_wait run rfl
+    · -- `activation_next` never answers `yield`.
+      exfalso
+      obtain ⟨k, k', run⟩ := answered
+      rw [queryAsk_activation_next] at run
+      exact Sat.use activationNext_no_yield run rfl
   · -- timeout
     have inPhase : mkey m "phase" = b "timeout" := phase_of_beq ‹(_ == b "timeout") = true›
     refine Sat.mono timeoutEntry_act (fun out entry internal => ?_)
@@ -308,34 +302,6 @@ theorem act_fact {state m v : Term} (phase : ActPhase m) (present : mkey m "phas
   all_goals first
     | act_absurd
     | skip
-  · -- router
-    have inPhase : mkey m "phase" = b "router" := phase_of_beq ‹(_ == b "router") = true›
-    refine Sat.mono activation_act (fun out act internal => ?_)
-    obtain ⟨ceiling, cases⟩ := act internal
-    rw [fact_put_ne _ _ (by decide)] at ceiling
-    rcases cases with ⟨outPhase, answered, plain⟩ | ⟨outPhase, expected, plain⟩ |
-        ⟨outPhase, answered, es, expected, j, j', yielded, nonempty, effects⟩
-    · exfalso
-      have absent := check_router_absent answered
-      rw [mkey_put_same] at absent
-      rw [present inPhase] at absent
-      cases absent
-    · refine ⟨Or.inr (Or.inr (Or.inl outPhase)), ceiling, fun _ => expected, fun router => ?_,
-        Or.inl ⟨?_, plain⟩⟩
-      · rw [outPhase] at router; exact absurd (text_eq router) (by decide)
-      · rw [inRank_of outPhase, inRank_of inPhase]
-        simp (config := {decide := true}) [phaseRank]
-    · refine ⟨Or.inl outPhase, ceiling, fun busy => ?_, fun router => ?_,
-        Or.inr (Or.inl ⟨es, nonempty, ?_, ?_, not_busy_of outPhase (by decide), effects⟩)⟩
-      · rw [outPhase] at busy; exact absurd (text_eq busy) (by decide)
-      · rw [outPhase] at router; exact absurd (text_eq router) (by decide)
-      · rw [queryAsk_yield_events] at yielded
-        rcases Sat.use waitYieldEvents_shape yielded with empty | ⟨events', same, shape⟩
-        · cases empty; exact absurd rfl nonempty
-        · cases same; exact shape
-      · obtain ⟨k, k', run⟩ := answered
-        rw [queryAsk_activation_next] at run
-        exact Sat.use activationNext_yield_wait run rfl
   · -- busy
     have inPhase : mkey m "phase" = b "busy" := phase_of_beq ‹(_ == b "busy") = true›
     refine Sat.mono expire_act (fun out exp internal => ?_)
@@ -402,17 +368,11 @@ theorem act_enter {state ev : Term} (entry : ChainEntry ev) :
       · rw [plain]; exact plain_fetch _
     · refine ⟨Or.inr (Or.inr (Or.inl outPhase)), ceiling, fun _ => expected, fun router => ?_, Or.inl plain⟩
       rw [outPhase] at router; exact absurd (text_eq router) (by decide)
-    · refine ⟨Or.inl outPhase, ceiling, fun busy => ?_, fun router => ?_,
-        Or.inr ⟨es, nonempty, ?_, ?_, not_busy_of outPhase (by decide), effects⟩⟩
-      · rw [outPhase] at busy; exact absurd (text_eq busy) (by decide)
-      · rw [outPhase] at router; exact absurd (text_eq router) (by decide)
-      · rw [queryAsk_yield_events] at yielded
-        rcases Sat.use waitYieldEvents_shape yielded with empty | ⟨events', same, shape⟩
-        · cases empty; exact absurd rfl nonempty
-        · cases same; exact shape
-      · obtain ⟨k, k', run⟩ := answered
-        rw [queryAsk_activation_next] at run
-        exact Sat.use activationNext_yield_wait run rfl
+    · -- `activation_next` never answers `yield`.
+      exfalso
+      obtain ⟨k, k', run⟩ := answered
+      rw [queryAsk_activation_next] at run
+      exact Sat.use activationNext_no_yield run rfl
   · unfold Loop.stepWith
     dsimp only
     apply Sat.bind
@@ -1355,7 +1315,7 @@ theorem model_continue_drop {ask : Loop.Ask} {state m : Term} (outside : ¬ ActP
   · unfold DropStep; loop_unfold; simp [Internal]
 
 /-- A `fact` answer on a machine outside the activation phases fails: only the
-`router` and `busy` phases take a fact. -/
+`busy` phase takes a fact. -/
 theorem model_fact_none {ask : Loop.Ask} {state m v : Term} (outside : ¬ ActPhase m) :
     Sat (fun _ => False) (Loop.stepWith ask state (.tuple [m, .tuple [a "fact", v]])) := by
   unfold Loop.stepWith
@@ -1364,7 +1324,6 @@ theorem model_fact_none {ask : Loop.Ask} {state m v : Term} (outside : ¬ ActPha
   intro sid _ _ _
   simp only [a]
   sat_walk
-  · exact (outside (Or.inr (Or.inl (phase_of_beq ‹(_ == b "router") = true›)))).elim
   · exact (outside (Or.inr (Or.inr (Or.inl (phase_of_beq ‹(_ == b "busy") = true›))))).elim
 
 /-- `model_chain_bounded`: an internal chain whose steps after the first read

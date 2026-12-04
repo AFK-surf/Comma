@@ -147,7 +147,7 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
     assert {:error, :router_current_human_request_required} =
              AgentMeeting.join(group_id, %{}, %{context | "role" => "worker"})
 
-    forged = put_in(context, ["trusted_origin", "source_actor_type"], "agent")
+    forged = put_in(context, ["acting", "origin", "source_actor_type"], "agent")
 
     assert {:error, :router_current_human_request_required} =
              AgentMeeting.join(group_id, %{}, forged)
@@ -168,23 +168,26 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
       "agent_id" => router_id,
       "group_id" => group_id,
       "role" => "router",
-      "source_message_id" => source_msg_id,
-      "trusted_origin" => %{
-        "provider" => "telegram",
-        "agent_group_id" => group_id,
-        "source_actor_type" => "provider_user",
-        "source_message_id" => source_msg_id,
-        "source_text" => "帮我加入 meet.google.com/abc-defg-hij",
-        "provider_context" => %{
-          "connect_id" => connect_id,
-          "chat_id" => "888001",
-          "chat_type" => "private",
-          "message_id" => "42",
-          "message_thread_id" => "7",
-          "from_user_id" => "888001",
-          "from_is_bot" => false
-        }
-      }
+      "acting" =>
+        SalixStore.ActingPerson.encode(
+          {:person,
+           %{
+             "provider" => "telegram",
+             "agent_group_id" => group_id,
+             "source_actor_type" => "provider_user",
+             "source_message_id" => source_msg_id,
+             "source_text" => "帮我加入 meet.google.com/abc-defg-hij",
+             "provider_context" => %{
+               "connect_id" => connect_id,
+               "chat_id" => "888001",
+               "chat_type" => "private",
+               "message_id" => "42",
+               "message_thread_id" => "7",
+               "from_user_id" => "888001",
+               "from_is_bot" => false
+             }
+           }, source_msg_id}
+        )
     }
 
     assert {:ok, %{"meeting_id" => meeting_id, "provider" => "comma", "status" => "joining"}} =
@@ -242,21 +245,24 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
       "agent_id" => router_id,
       "group_id" => group_id,
       "role" => "router",
-      "source_message_id" => "im_provider:telegram:#{connect_id}:2001",
-      "trusted_origin" => %{
-        "provider" => "telegram",
-        "agent_group_id" => group_id,
-        "source_actor_type" => "provider_user",
-        "source_message_id" => "im_provider:telegram:#{connect_id}:2001",
-        "source_text" => "https://meet.google.com/abc-defg-hij",
-        "provider_context" => %{
-          "connect_id" => connect_id,
-          "chat_id" => "888001",
-          "message_id" => "43",
-          "from_user_id" => "999",
-          "from_is_bot" => true
-        }
-      }
+      "acting" =>
+        SalixStore.ActingPerson.encode(
+          {:person,
+           %{
+             "provider" => "telegram",
+             "agent_group_id" => group_id,
+             "source_actor_type" => "provider_user",
+             "source_message_id" => "im_provider:telegram:#{connect_id}:2001",
+             "source_text" => "https://meet.google.com/abc-defg-hij",
+             "provider_context" => %{
+               "connect_id" => connect_id,
+               "chat_id" => "888001",
+               "message_id" => "43",
+               "from_user_id" => "999",
+               "from_is_bot" => true
+             }
+           }, "im_provider:telegram:#{connect_id}:2001"}
+        )
     }
 
     assert {:error, :router_current_human_request_required} =
@@ -264,8 +270,8 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
 
     inactive_context =
       bot_context
-      |> put_in(["trusted_origin", "provider_context", "from_is_bot"], false)
-      |> put_in(["trusted_origin", "provider_context", "connect_id"], "cnt_missing")
+      |> put_in(["acting", "origin", "provider_context", "from_is_bot"], false)
+      |> put_in(["acting", "origin", "provider_context", "connect_id"], "cnt_missing")
 
     assert {:error, :router_current_human_request_required} =
              AgentMeeting.join(group_id, %{}, inactive_context)
@@ -284,21 +290,24 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
       "agent_id" => router_id,
       "group_id" => group_id,
       "role" => "router",
-      "source_message_id" => source_msg_id,
-      "trusted_origin" => %{
-        "provider" => "signal",
-        "agent_group_id" => group_id,
-        "source_actor_type" => "provider_user",
-        "source_message_id" => source_msg_id,
-        "source_text" => "Please join https://meet.google.com/xyz-uvwx-rst",
-        "provider_context" => %{
-          "connect_id" => connect_id,
-          "chat_id" => "aci-user",
-          "chat_type" => "private",
-          "message_id" => "1700000001000",
-          "from_user_id" => "aci-user"
-        }
-      }
+      "acting" =>
+        SalixStore.ActingPerson.encode(
+          {:person,
+           %{
+             "provider" => "signal",
+             "agent_group_id" => group_id,
+             "source_actor_type" => "provider_user",
+             "source_message_id" => source_msg_id,
+             "source_text" => "Please join https://meet.google.com/xyz-uvwx-rst",
+             "provider_context" => %{
+               "connect_id" => connect_id,
+               "chat_id" => "aci-user",
+               "chat_type" => "private",
+               "message_id" => "1700000001000",
+               "from_user_id" => "aci-user"
+             }
+           }, source_msg_id}
+        )
     }
 
     assert {:ok, %{"meeting_id" => meeting_id, "provider" => "comma", "status" => "joining"}} =
@@ -454,14 +463,18 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
       "agent_id" => router_id,
       "group_id" => group_id,
       "role" => "router",
-      "trusted_origin" => %{
-        "provider" => "internal",
-        "agent_group_id" => group_id,
-        "conversation_id" => task_id,
-        "conversation_kind" => "agent_task",
-        "message_id" => task_msg_id,
-        "source_actor_type" => "user"
-      }
+      "acting" =>
+        SalixStore.ActingPerson.encode(
+          {:person,
+           %{
+             "provider" => "internal",
+             "agent_group_id" => group_id,
+             "conversation_id" => task_id,
+             "conversation_kind" => "agent_task",
+             "message_id" => task_msg_id,
+             "source_actor_type" => "user"
+           }, nil}
+        )
     }
 
     assert {:ok, %{"meeting_id" => ^meeting_id, "status" => "cancelled"}} =
@@ -485,14 +498,18 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
       "agent_id" => router_id,
       "group_id" => group_id,
       "role" => "router",
-      "trusted_origin" => %{
-        "provider" => "internal",
-        "agent_group_id" => group_id,
-        "conversation_id" => conversation_id,
-        "conversation_kind" => "user_chat",
-        "message_id" => message_id,
-        "source_actor_type" => "user"
-      }
+      "acting" =>
+        SalixStore.ActingPerson.encode(
+          {:person,
+           %{
+             "provider" => "internal",
+             "agent_group_id" => group_id,
+             "conversation_id" => conversation_id,
+             "conversation_kind" => "user_chat",
+             "message_id" => message_id,
+             "source_actor_type" => "user"
+           }, nil}
+        )
     }
   end
 

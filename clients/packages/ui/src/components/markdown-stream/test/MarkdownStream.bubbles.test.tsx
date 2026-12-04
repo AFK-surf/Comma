@@ -381,6 +381,70 @@ describe("MarkdownStream bubble presentation", () => {
       2
     );
   });
+
+  it("marks table surfaces and reports table slot presence", () => {
+    const reports: boolean[] = [];
+    const onTablePresenceChange = (present: boolean) => {
+      reports.push(present);
+    };
+    const tableSource = [
+      "Summary.",
+      "",
+      "| Col A | Col B | Col C |",
+      "| --- | --- | --- |",
+      "| one | two | three |",
+    ].join("\n");
+    const { container, rerender, unmount } = render(
+      <MarkdownStream
+        blockPresentation="bubbles"
+        content={tableSource}
+        final
+        onTablePresenceChange={onTablePresenceChange}
+      />
+    );
+    expect(reports).toEqual([true]);
+
+    const tableBubble = container.querySelector<HTMLElement>(
+      '.markdown-stream-bubble[data-kind="table"]'
+    )!;
+    expect(tableBubble).not.toBeNull();
+    expect(tableBubble.querySelector(".markdown-stream-table")).not.toBeNull();
+
+    rerender(
+      <MarkdownStream
+        blockPresentation="bubbles"
+        content="Only prose now."
+        final
+        onTablePresenceChange={onTablePresenceChange}
+      />
+    );
+    expect(reports).toEqual([true, false]);
+
+    rerender(
+      <MarkdownStream
+        blockPresentation="document"
+        content={tableSource}
+        final
+        onTablePresenceChange={onTablePresenceChange}
+      />
+    );
+    expect(reports).toEqual([true, false]);
+
+    rerender(
+      <MarkdownStream
+        blockPresentation="bubbles"
+        nodes={createMarkdownStreamDocumentNodes([
+          { type: "markdown", text: tableSource },
+        ])}
+        final
+        onTablePresenceChange={onTablePresenceChange}
+      />
+    );
+    expect(reports).toEqual([true, false, true]);
+
+    unmount();
+    expect(reports).toEqual([true, false, true, false]);
+  });
 });
 
 function firstMarkdownRoot(text: string) {

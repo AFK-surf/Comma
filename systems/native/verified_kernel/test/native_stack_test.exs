@@ -120,56 +120,6 @@ defmodule SalixVerifiedKernel.NativeStackTest do
     assert List.last(events)["queue_ack_id"] == 12_000
   end
 
-  test "selective materialization skips a foreign human input and selects wide runtime completions" do
-    original = Session.new("agent", "session") |> Session.export()
-
-    origin = %{
-      "provider" => "internal",
-      "source_actor_type" => "user",
-      "source_message_id" => "active"
-    }
-
-    active = %{id: 1, seq: 1, role: "user", source_message_id: "active", trusted_origin: origin}
-
-    deferred = %{
-      "queue_id" => 1,
-      "kind" => "user_message",
-      "wake" => true,
-      "payload" => %{
-        "content" => "later",
-        "trusted_origin" => Map.put(origin, "source_message_id", "later")
-      }
-    }
-
-    completions =
-      for id <- 2..12_001,
-          do: %{
-            "queue_id" => id,
-            "kind" => "runtime_message",
-            "wake" => true,
-            "payload" => %{
-              "content" => "completion-#{id}",
-              "trusted_origin_source_message_ids" => ["active"]
-            }
-          }
-
-    session =
-      Session.open(%{
-        original
-        | messages: [active],
-          last_seq: 1,
-          next_message_id: 2,
-          input_queue: [deferred | completions],
-          next_queue_id: 12_002
-      })
-
-    {events, true, _} = Session.query(session, :materialize_pending_input_events, 12_000)
-    consumes = Enum.filter(events, &(&1["type"] == "queue_consume"))
-    assert Enum.map(consumes, & &1["queue_id"]) == Enum.to_list(2..12_001)
-    refute Enum.any?(events, &(&1["type"] in ["queue_ack", "delivery"]))
-    assert Session.get(session, :input_queue) == [deferred | completions]
-  end
-
   test "wide keyed observation preludes preserve a later positional clock result" do
     # No keyed entry answers :time, so observe must scan past every one and
     # consume only the positional observation. The keyed entries remain settled.

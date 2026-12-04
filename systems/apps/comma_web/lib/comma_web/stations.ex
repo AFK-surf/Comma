@@ -189,7 +189,7 @@ defmodule CommaWeb.Stations do
   # their organization email; any failure refuses (fail closed).
   defp app_member_scope(ctx, tenant_id, group_id) do
     with {:provider_user, connect_id, subject} <-
-           SalixAgent.Principal.from_origin(ctx[:trusted_origin]),
+           SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(ctx)),
          {:ok, role} <- SalixStore.StationMembers.app_member_role(tenant_id, group_id),
          {:ok, %{"provider" => provider} = connect} when provider in ~w(slack feishu lark) <-
            SalixIM.ProviderConnects.get_active_connect_by_id(group_id, connect_id) do
@@ -254,7 +254,7 @@ defmodule CommaWeb.Stations do
   @doc false
   # The Comma user who asked for the current turn (also used by CommaWeb.StationWorkers).
   def requester(ctx) do
-    case SalixAgent.Principal.from_origin(ctx[:trusted_origin]) do
+    case SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(ctx)) do
       {:comma_user, user_id} ->
         {:ok, user_id}
 
@@ -296,7 +296,7 @@ defmodule CommaWeb.Stations do
   defp requester_args(_op, args, _scope), do: args
 
   defp conversation(ctx) do
-    origin = ctx[:trusted_origin]
+    origin = SalixStore.ActingPerson.origin(ctx)
     conversation = if is_map(origin), do: origin["conversation_id"]
     to_string(conversation || ctx[:session_id] || "")
   end

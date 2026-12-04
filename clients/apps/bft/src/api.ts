@@ -267,6 +267,10 @@ export type BftMemberTeamWorkspace = z.infer<typeof memberTeamWorkspaceSchema>;
 
 export const teamWorkspacePoolSchema = z.object({
   exists: z.boolean().catch(false),
+  // Whether this org's members can see Team Workspaces (the deployment flag
+  // or the org allowlist). Lets an admin bind the first member before any
+  // pool, seat or binding exists.
+  team_workspaces_enabled: z.boolean().catch(false),
   pool_billing_account_id: nullableText.optional().default(null),
   purchased_seats: z.number().int().nonnegative().catch(0),
   member_count: z.number().int().nonnegative().catch(0),
@@ -864,6 +868,14 @@ export const catalogSwarmSchema = z.object({
   department_id: nullableText,
 });
 
+/**
+ * What an Agent Swarm is: a department Swarm, the organization's one privacy
+ * bot, or its one CXO Swarm. Only an owner creates or sees the last two.
+ */
+export const swarmKinds = ["standard", "privacy", "cxo"] as const;
+export type BftSwarmKind = (typeof swarmKinds)[number];
+export const restrictedSwarmKinds = ["privacy", "cxo"] as const;
+
 /** One Agent Swarm row; a create answers with the new row. */
 export const swarmSchema = z.object({
   id: z.string(),
@@ -875,6 +887,8 @@ export const swarmSchema = z.object({
   department_id: nullableText,
   department_name: nullableText,
   extra_targets: z.array(searchTargetSchema).catch([]),
+  // A kind this client does not know reads as a plain department Swarm.
+  kind: z.enum(swarmKinds).catch("standard"),
 });
 
 /**
@@ -887,6 +901,19 @@ export const swarmsPageSchema = z.object({
   viewer: z.object({
     can_create: z.boolean().catch(false),
     can_manage_departments: z.boolean().catch(false),
+    /** Strict Agent Swarm governance is on. */
+    strict_swarm_governance: z.boolean().catch(false),
+    /** The caller asks an owner for a new Agent Swarm instead of creating one. */
+    can_request: z.boolean().catch(false),
+    /**
+     * Owners only: the restricted kinds the organization already holds (at
+     * most one Swarm each). Absent for everyone else, who cannot create them.
+     */
+    existing_restricted_kinds: z
+      .array(z.string())
+      .transform((kinds) => restrictedSwarmKinds.filter((kind) => kinds.includes(kind)))
+      .optional()
+      .catch(undefined),
   }),
   departments: z.array(departmentSchema).catch([]),
   catalog_swarms: z.array(catalogSwarmSchema).catch([]),
@@ -3079,6 +3106,59 @@ const personalLinkRequestSchema = z.object({
 const personalLinkApprovalSchema = z.object({ grant: z.string() });
 export type BftPersonalLinkRequest = z.infer<typeof personalLinkRequestSchema>;
 
+const swarmGovernanceSchema = z.object({
+  strict_swarm_governance: z.boolean(),
+});
+
+export type BftSwarmGovernance = z.infer<typeof swarmGovernanceSchema>;
+
+export const swarmRequestStatuses = [
+  "pending",
+  "approved",
+  "rejected",
+  "cancelled",
+] as const;
+export type BftSwarmRequestStatus = (typeof swarmRequestStatuses)[number];
+
+const requestPersonSchema = z
+  .object({ id: z.string(), name: nullableText, email: nullableText })
+  .nullable()
+  .catch(null);
+
+/** A request for a new Agent Swarm under strict Agent Swarm governance. */
+export const swarmRequestSchema = z.object({
+  id: z.string(),
+  // An unknown status reads as decided: it offers no action.
+  status: z.enum(swarmRequestStatuses).catch("cancelled"),
+  name: z.string(),
+  reason: nullableText,
+  requester: requestPersonSchema,
+  lead: requestPersonSchema,
+  decided_by: requestPersonSchema,
+  decided_at: nullableText,
+  decision_note: nullableText,
+  created_project_id: nullableText,
+  created_at: nullableText,
+});
+
+export type BftSwarmRequest = z.infer<typeof swarmRequestSchema>;
+
+/** Newest first: an owner's are the organization's, anyone else's their own. */
+export const swarmRequestsPageSchema = z.object({
+  requests: z.array(swarmRequestSchema),
+  next_cursor: nullableText,
+});
+
+export type BftSwarmRequestsPage = z.infer<typeof swarmRequestsPageSchema>;
+
+const swarmRequestReplySchema = z.object({ request: swarmRequestSchema });
+const swarmRequestApprovalSchema = z.object({
+  request: swarmRequestSchema,
+  project: z.object({ id: z.string(), name: z.string(), slug: nullableText }),
+});
+
+export type BftSwarmRequestApproval = z.infer<typeof swarmRequestApprovalSchema>;
+
 const taskHandoffPolicySchema = z.object({
   allow_cft_to_personal: z.boolean(),
   allow_personal_to_cft: z.boolean(),
@@ -3180,6 +3260,8 @@ const errorEnvelopeSchema = z.object({
       .object({
         fields: z.unknown(),
         retry_after_seconds: z.number().int().nonnegative(),
+        // The Agent Swarms a refusal is about, such as those with several leads.
+        swarms: z.array(z.object({ name: z.string() })).catch([]),
       })
       .partial()
       .optional()
@@ -3219,13 +3301,16 @@ export class BftApiError extends Error {
   readonly code: string | undefined;
   readonly fields: BftFieldErrors;
   readonly retryAfterSeconds: number | undefined;
+  /** The names of the Agent Swarms the refusal is about, if it names any. */
+  readonly swarmNames: string[];
 
   constructor(
     status: number,
     message: string,
     code?: string,
     fields: BftFieldErrors = {},
-    retryAfterSeconds?: number
+    retryAfterSeconds?: number,
+    swarmNames: string[] = []
   ) {
     super(message);
     this.name = "BftApiError";
@@ -3233,6 +3318,7 @@ export class BftApiError extends Error {
     this.code = code;
     this.fields = fields;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.swarmNames = swarmNames;
   }
 }
 
@@ -3317,8 +3403,26 @@ export interface BftApi {
   ): Promise<BftSwarmsPage>;
   createSwarm(
     org: string,
-    swarm: { name: string; slug: string; department_id?: string | null }
+    swarm: {
+      name: string;
+      slug: string;
+      department_id?: string | null;
+      kind?: BftSwarmKind;
+    }
   ): Promise<BftSwarm>;
+  /** One page of Agent Swarm requests; `status` filters, `cursor` continues. */
+  swarmRequests(
+    org: string,
+    filter: { status?: BftSwarmRequestStatus | undefined; cursor?: string | null },
+    signal?: AbortSignal
+  ): Promise<BftSwarmRequestsPage>;
+  requestSwarm(
+    org: string,
+    request: { name: string; reason?: string }
+  ): Promise<BftSwarmRequest>;
+  cancelSwarmRequest(org: string, id: string): Promise<BftSwarmRequest>;
+  approveSwarmRequest(org: string, id: string): Promise<BftSwarmRequestApproval>;
+  rejectSwarmRequest(org: string, id: string, note?: string): Promise<BftSwarmRequest>;
   /** Department writes answer the first page again, filtered by `query`. */
   createDepartment(
     org: string,
@@ -4096,6 +4200,8 @@ export interface BftApi {
     org: string,
     change: Partial<BftTaskHandoffPolicy>
   ): Promise<BftTaskHandoffPolicy>;
+  swarmGovernance(org: string, signal?: AbortSignal): Promise<BftSwarmGovernance>;
+  setSwarmGovernance(org: string, strict: boolean): Promise<BftSwarmGovernance>;
   dataPolicy(
     org: string,
     project: string,
@@ -4345,6 +4451,9 @@ const searchOf = (params: Record<string, string | null>) =>
     Object.entries(params).filter((entry): entry is [string, string] => !!entry[1])
   ).toString();
 
+const withSearch = (path: string, search: string) =>
+  search ? `${path}?${search}` : path;
+
 const withCursor = (path: string, cursor: string | null | undefined) =>
   cursor ? `${path}?cursor=${encodeURIComponent(cursor)}` : path;
 
@@ -4434,7 +4543,8 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
           message,
           code,
           fieldErrors(details?.fields, message),
-          details?.retry_after_seconds
+          details?.retry_after_seconds,
+          details?.swarms?.map((swarm) => swarm.name)
         );
       }
       if (direct) {
@@ -4581,6 +4691,41 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
     },
     createSwarm: (org, swarm) =>
       send("POST", `${orgPath(org)}/projects`, swarmSchema, swarm),
+    swarmRequests: (org, { status, cursor }, signal) =>
+      getJson(
+        withSearch(
+          `${orgPath(org)}/project-creation-requests`,
+          searchOf({ status: status ?? null, cursor: cursor ?? null })
+        ),
+        swarmRequestsPageSchema,
+        signal
+      ),
+    requestSwarm: (org, body) =>
+      send(
+        "POST",
+        `${orgPath(org)}/project-creation-requests`,
+        swarmRequestReplySchema,
+        body
+      ).then((reply) => reply.request),
+    cancelSwarmRequest: (org, id) =>
+      send(
+        "POST",
+        `${orgPath(org)}/project-creation-requests/${encodeURIComponent(id)}/cancel`,
+        swarmRequestReplySchema
+      ).then((reply) => reply.request),
+    approveSwarmRequest: (org, id) =>
+      send(
+        "POST",
+        `${orgPath(org)}/project-creation-requests/${encodeURIComponent(id)}/approve`,
+        swarmRequestApprovalSchema
+      ),
+    rejectSwarmRequest: (org, id, note) =>
+      send(
+        "POST",
+        `${orgPath(org)}/project-creation-requests/${encodeURIComponent(id)}/reject`,
+        swarmRequestReplySchema,
+        note ? { note } : {}
+      ).then((reply) => reply.request),
     createDepartment: (org, body, query) =>
       send(
         "POST",
@@ -5385,6 +5530,16 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         taskHandoffPolicySchema,
         change
       ),
+    swarmGovernance: (org, signal) =>
+      getJson(
+        `${orgPath(org)}/settings/swarm-governance`,
+        swarmGovernanceSchema,
+        signal
+      ),
+    setSwarmGovernance: (org, strict) =>
+      send("PUT", `${orgPath(org)}/settings/swarm-governance`, swarmGovernanceSchema, {
+        strict_swarm_governance: strict,
+      }),
     dataPolicy: (org, project, signal) =>
       getJson(dataPolicyPath(org, project), dataPolicySchema, signal),
     dataPolicyPeople: (org, project, connect, query) =>

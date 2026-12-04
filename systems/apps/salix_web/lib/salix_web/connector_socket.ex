@@ -61,6 +61,8 @@ defmodule SalixWeb.ConnectorSocket do
   # this times the attempts so far (`push_sandbox_profiles/2`).
   @sandbox_profile_attempts 3
   @sandbox_profile_retry_ms 1_000
+  # Backoff before retrying a station_profiles push when ConnectorRequestTaskSupervisor is saturated.
+  @profiles_retry_ms 1_000
   # For a read and its push together: the push alone is given 20 seconds (StationPlace), a read nothing.
   @mesh_read_deadline_ms 30_000
 
@@ -121,6 +123,10 @@ defmodule SalixWeb.ConnectorSocket do
       relay: nil,
       peer_heartbeats: 0,
       device_read_only: false,
+      profiles_subscribed: false,
+      profiles_push: nil,
+      profiles_again: false,
+      profiles_retry_timer: nil,
       # The station asked for the mesh's facts: the number of the last it was told, as they change.
       mesh_seq: nil,
       # The read and push under way, one at a time, and whether a change was heard since it began.
@@ -231,10 +237,16 @@ defmodule SalixWeb.ConnectorSocket do
   defp sandbox_connected(state) do
     connection = station_connection(state)
 
-    SystemsRuntime.TaskSupervisor.start_child(SalixWeb.StationTasks.Supervisor, fn ->
-      _ = push_sandbox_profiles(connection, 1)
-      SalixWeb.CodingSandboxes.connected(connection)
-    end)
+    case SystemsRuntime.TaskSupervisor.start_child(SalixWeb.StationTasks.Supervisor, fn ->
+           _ = push_sandbox_profiles(connection, 1)
+           SalixWeb.CodingSandboxes.connected(connection)
+         end) do
+      {:ok, pid} ->
+        %{state | profiles_push: SystemsRuntime.Proc.monitor(pid), profiles_again: false}
+
+      _error ->
+        state
+    end
   end
 
   # A woken sandbox's disk holds the platform model key of the generation
@@ -281,18 +293,23 @@ defmodule SalixWeb.ConnectorSocket do
 
     # A Workload's station is given the workspace's accounts it runs with, once it is connected,
     # and is placed in its Group's station roster (SalixWeb.StationPlace).
-    if state.managed_compute do
-      # A coding Task's sandbox is not placed in a roster; its Task is told it
-      # is up (`SalixWeb.CodingSandboxes`). It asks for no mesh facts: its
-      # station is told them when its Task's owner asks to see its screen
-      # (`SalixWeb.CodingSandboxes.show_screen/4`).
-      if state.workload_owner == "coding_task" do
-        sandbox_connected(state)
+    state =
+      if state.managed_compute do
+        state = profiles_listen(state)
+        # A coding Task's sandbox is not placed in a roster; its Task is told it
+        # is up (`SalixWeb.CodingSandboxes`). It asks for no mesh facts: its
+        # station is told them when its Task's owner asks to see its screen
+        # (`SalixWeb.CodingSandboxes.show_screen/4`).
+        if state.workload_owner == "coding_task" do
+          sandbox_connected(state)
+        else
+          send(self(), :push_station_profiles)
+          send(self(), :push_station_place)
+          state
+        end
       else
-        send(self(), :push_station_profiles)
-        send(self(), :push_station_place)
+        state
       end
-    end
 
     connected =
       %{
@@ -319,16 +336,59 @@ defmodule SalixWeb.ConnectorSocket do
 
   defp maybe_put_connected(map, _key, _value), do: map
 
+  defp profiles_listen(%State{profiles_subscribed: true} = state), do: state
+
+  defp profiles_listen(state) do
+    SalixStore.Stations.Events.subscribe(
+      SalixStore.Stations.Events.profiles_topic(state.tenant_id)
+    )
+
+    %{state | profiles_subscribed: true}
+  end
+
+  defp profiles_eligible?(%State{managed_compute: true}), do: true
+
+  defp profiles_eligible?(%State{relay: relay, device_read_only: read_only}),
+    do: not is_nil(relay) and not read_only
+
+  # Per-tenant fan-out is bounded by active eligible stations connected to this
+  # node and fires only on user account edits or real sign-outs (not routine
+  # token refreshes). Each socket keeps at most one push in flight, coalescing
+  # concurrent changes into a single follow-up read, and retries after
+  # `@profiles_retry_ms` if `ConnectorRequestTaskSupervisor` hits `max_children`.
+  defp push_station_profiles(%State{profiles_push: monitor} = state) when is_reference(monitor),
+    do: %{state | profiles_again: true}
+
   defp push_station_profiles(state) do
+    state = cancel_profiles_retry(state)
     connection = station_connection(state)
     run = connection.connector_run_id
+    socket = self()
 
-    SystemsRuntime.TaskSupervisor.start_child(SalixWeb.ConnectorRequestTaskSupervisor, fn ->
-      case SalixWeb.StationProfiles.push(connection) do
-        :ok -> :ok
-        error -> Logger.warning("station profiles not sent: run=#{run} #{inspect(error)}")
-      end
-    end)
+    case SystemsRuntime.TaskSupervisor.start_child(SalixWeb.ConnectorRequestTaskSupervisor, fn ->
+           stop_with_socket(socket)
+
+           case SalixWeb.StationProfiles.push(connection) do
+             :ok -> :ok
+             error -> Logger.warning("station profiles not sent: run=#{run} #{inspect(error)}")
+           end
+         end) do
+      {:ok, pid} ->
+        %{state | profiles_push: SystemsRuntime.Proc.monitor(pid), profiles_again: false}
+
+      error ->
+        Logger.warning("station profiles task not started: run=#{run} #{inspect(error)}")
+
+        timer = SystemsClock.send_after(self(), :push_station_profiles, @profiles_retry_ms)
+        %{state | profiles_push: nil, profiles_again: false, profiles_retry_timer: timer}
+    end
+  end
+
+  defp cancel_profiles_retry(%State{profiles_retry_timer: nil} = state), do: state
+
+  defp cancel_profiles_retry(%State{profiles_retry_timer: timer} = state) do
+    SystemsClock.cancel_timer(timer)
+    %{state | profiles_retry_timer: nil}
   end
 
   # The station of this run, as SalixWeb.StationProfiles lends to it: a Workload's, or its owner's device station.
@@ -631,8 +691,13 @@ defmodule SalixWeb.ConnectorSocket do
 
         # A device's run is a station's once it proves one: it is given the workspace's accounts then, without
         # placement. A Workload's station was given them at connect.
-        if is_nil(state.relay) and state.managed_compute != true and not state.device_read_only,
-          do: send(self(), :push_station_profiles)
+        state =
+          if is_nil(state.relay) and state.managed_compute != true and not state.device_read_only do
+            send(self(), :push_station_profiles)
+            profiles_listen(state)
+          else
+            state
+          end
 
         # The proven endpoint id is the station's id: the Device records which station it runs.
         patch = %{"station_id" => SalixWeb.StationTaskIndex.station_id(relay)}
@@ -1964,8 +2029,15 @@ defmodule SalixWeb.ConnectorSocket do
 
   @impl true
   def handle_info(:push_station_profiles, state) do
-    _ = push_station_profiles(state)
-    {:ok, state}
+    if profiles_eligible?(state),
+      do: {:ok, push_station_profiles(state)},
+      else: {:ok, cancel_profiles_retry(state)}
+  end
+
+  def handle_info({:comma_station_profiles, :changed}, state) do
+    if profiles_eligible?(state),
+      do: {:ok, push_station_profiles(state)},
+      else: {:ok, state}
   end
 
   def handle_info(:push_station_place, state) do
@@ -2563,6 +2635,17 @@ defmodule SalixWeb.ConnectorSocket do
   end
 
   def handle_info(
+        {:DOWN, monitor, :process, _pid, _reason},
+        %State{profiles_push: monitor} = state
+      ) do
+    state = %{state | profiles_push: nil}
+
+    if state.profiles_again and profiles_eligible?(state),
+      do: {:ok, push_station_profiles(%{state | profiles_again: false})},
+      else: {:ok, %{state | profiles_again: false}}
+  end
+
+  def handle_info(
         {:DOWN, monitor, :process, _pid, :normal},
         %State{mesh_read: %{monitor: monitor}} = state
       ),
@@ -2992,9 +3075,14 @@ defmodule SalixWeb.ConnectorSocket do
        when is_binary(scope) do
     read_only = scope == "local_file_read"
 
-    if state.device_read_only and not read_only and not is_nil(state.relay) and
-         state.managed_compute != true,
-       do: send(self(), :push_station_profiles)
+    state =
+      if state.device_read_only and not read_only and not is_nil(state.relay) and
+           state.managed_compute != true do
+        send(self(), :push_station_profiles)
+        profiles_listen(state)
+      else
+        state
+      end
 
     %{state | device_read_only: read_only}
   end

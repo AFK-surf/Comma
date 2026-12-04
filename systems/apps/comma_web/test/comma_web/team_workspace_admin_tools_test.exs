@@ -116,8 +116,8 @@ defmodule CommaWeb.TeamWorkspaceAdminToolsTest do
   defp turn(who, call_id \\ nil) do
     %{
       group_id: who.ws["default_group_id"],
-      trusted_origin: %{"principal_ref" => %{"subject_id" => who.user["id"]}},
-      tool_call_id: call_id || "call_#{uniq()}"
+      tool_call_id: call_id || "call_#{uniq()}",
+      acting: {:person, %{"principal_ref" => %{"subject_id" => who.user["id"]}}, nil}
     }
   end
 
@@ -355,11 +355,13 @@ defmodule CommaWeb.TeamWorkspaceAdminToolsTest do
 
     unsealed_turn = %{
       turn(owner)
-      | trusted_origin: %{
-          "provider" => "internal",
-          "participant_id" => owner.user["id"],
-          "source_actor_type" => "agent"
-        }
+      | acting:
+          {:person,
+           %{
+             "provider" => "internal",
+             "participant_id" => owner.user["id"],
+             "source_actor_type" => "agent"
+           }, nil}
     }
 
     for call <- calls,

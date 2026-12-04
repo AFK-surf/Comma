@@ -590,7 +590,7 @@ defmodule SalixIM.QQProviderTest do
     Provider.call_api(ctx.router_id, "qq", api, %{
       "connect_id" => ctx.connect["connect_id"],
       "params" => params,
-      "tool_context" => %{"trusted_origin" => origin}
+      "tool_context" => %{"acting" => SalixStore.ActingPerson.encode({:person, origin, nil})}
     })
   end
 
@@ -599,7 +599,10 @@ defmodule SalixIM.QQProviderTest do
     Provider.call_api(ctx.router_id, "qq", "qq.send_message", %{
       "connect_id" => ctx.connect["connect_id"],
       "params" => params,
-      "tool_context" => %{"trusted_origin" => person, "reply_origin" => reply}
+      "tool_context" => %{
+        "acting" => SalixStore.ActingPerson.encode({:person, person, nil}),
+        "reply_origin" => reply
+      }
     })
   end
 
@@ -1445,7 +1448,7 @@ defmodule SalixIM.QQProviderTest do
       Provider.call_api(ctx.router_id, "qq", "qq.search_messages", %{
         "connect_id" => ctx.connect["connect_id"],
         "params" => params,
-        "tool_context" => %{"trusted_origin" => origin}
+        "tool_context" => %{"acting" => SalixStore.ActingPerson.encode({:person, origin, nil})}
       })
     end
 
@@ -1768,7 +1771,7 @@ defmodule SalixIM.QQProviderTest do
         Provider.call_api(ctx.router_id, "qq", "qq.fetch_file", %{
           "connect_id" => ctx.connect["connect_id"],
           "params" => params,
-          "tool_context" => %{"trusted_origin" => source}
+          "tool_context" => %{"acting" => SalixStore.ActingPerson.encode({:person, source, nil})}
         })
       end
 

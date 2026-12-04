@@ -33,12 +33,23 @@ export function peopleMentionMenu(
   labels: {
     peopleGroupLabel: string;
     collaborateLabel: string;
+    /** What Collaborate does, in plain words: the choice's tooltip. */
+    collaborateHint: string;
     requestLabel: string;
+    /** What Request their Comma does, in plain words: the choice's tooltip. */
+    requestHint: string;
     noResultsLabel: string;
   },
   renderAvatar: (person: PeopleMentionEntry) => ReactNode
 ): AiInputMenuGroup {
-  const { peopleGroupLabel, collaborateLabel, requestLabel, noResultsLabel } = labels;
+  const {
+    peopleGroupLabel,
+    collaborateLabel,
+    collaborateHint,
+    requestLabel,
+    requestHint,
+    noResultsLabel,
+  } = labels;
   const entries: PeopleMentionEntry[] = [];
   const byUserId = new Map<string, PeopleMentionEntry>();
 
@@ -99,6 +110,7 @@ export function peopleMentionMenu(
         id: `share:${entry.share.userId}`,
         opaqueId: true,
         label: collaborateLabel,
+        tooltip: collaborateHint,
         icon: collaborateIcon,
         tokenLabel: entry.name,
         ...(collaborateTokenIconMarkup
@@ -113,6 +125,7 @@ export function peopleMentionMenu(
         id: `request:${request.grantId}`,
         opaqueId: true,
         label: requestLabel,
+        tooltip: requestHint,
         ...(entry.requests.length > 1 && request.workspace
           ? { description: request.workspace }
           : {}),

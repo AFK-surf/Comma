@@ -22,6 +22,7 @@ theorem sessionAck_keeps_rounds {s e t : Term} {j r : List Term}
   obtain ⟨_, _, _, call⟩ := bind_ok call
   obtain ⟨_, _, _, call⟩ := bind_ok call
   obtain ⟨advanced, _, _, call⟩ := bind_ok call
+  obtain ⟨_, _, _, call⟩ := bind_ok call
   split at call
   · rw [pure_ok call]
   obtain ⟨keep, _, kread, call⟩ := bind_ok call
@@ -37,7 +38,7 @@ theorem sessionAck_keeps_rounds {s e t : Term} {j r : List Term}
   obtain ⟨_, _, same, _⟩ := read
   obtain ⟨_, _, _, call⟩ := bind_ok call
   have kept := write_last
-    (pre := [("last_ack_message_id", _), ("provider_reply_obligations", _), ("active_source_message_ids", _),
+    (pre := [("last_ack_message_id", _), ("activation_sources", _), ("active_source_message_ids", _),
       ("visible_reply_activation_scope", _), ("visible_reply_egress_facts", _), ("runaway_unsettled_streak", _)])
     call rfl
   rw [kept, ← same]

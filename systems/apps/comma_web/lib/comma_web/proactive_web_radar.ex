@@ -54,11 +54,30 @@ defmodule CommaWeb.ProactiveWebRadar do
 
   @doc "Queues a 6-hourly public web mention sweep for `profile` when enabled."
   def enqueue(%RecommendationProfile{} = profile) do
-    if enabled?() do
+    if enabled?() and not ProactiveCheck.billing_cooldown_active?(profile.id) do
       %{"profile_id" => profile.id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
     else
       {:ok, :skipped}
     end
+  end
+
+  @doc false
+  def ready_to_sweep?(
+        conversation,
+        %RecommendationProfile{} = profile,
+        now \\ SystemsClock.utc_now()
+      ) do
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    not ProactiveCheck.billing_cooldown_active?(profile.id, now) and
+      match?(
+        {:open, _},
+        MailInteraction.signal_budget(conversation, profile.user_id, :handoff, now_ms)
+      ) and
+      match?(
+        {:open, _},
+        MailInteraction.signal_budget(conversation, profile.user_id, :notification, now_ms)
+      )
   end
 
   @impl Oban.Worker
@@ -93,7 +112,7 @@ defmodule CommaWeb.ProactiveWebRadar do
       terms =
         statements |> MemberPortrait.web_radar_terms() |> Enum.take(@max_terms)
 
-      if terms == [] do
+      if terms == [] or not ready_to_sweep?(conversation, profile, now) do
         :ok
       else
         since_iso = now |> DateTime.add(-@published_window_s, :second) |> DateTime.to_iso8601()

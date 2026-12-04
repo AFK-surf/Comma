@@ -328,7 +328,7 @@ defmodule SalixIM.TaskExecutionTest do
 
   test "a Task keeps the provider that asked for it in the user chat as its origin", f do
     own = router_context_saying(f, "Summarize today's notes")
-    chat = own["trusted_origin"]["conversation_id"]
+    chat = SalixStore.ActingPerson.origin(own)["conversation_id"]
     assert origin_provider(f, router_create_task(f, own)) == "comma"
 
     # The Linear bridge hands an issue to the Router in a user chat as a
@@ -607,7 +607,7 @@ defmodule SalixIM.TaskExecutionTest do
 
     for changed <- [
           Map.put(context, "session_id", Ids.new_session_id()),
-          Map.put(context, "source_message_id", "another-source"),
+          put_in(context, ["acting", "source_message_id"], "another-source"),
           Map.put(context, "source_message_ids", [])
         ] do
       assert {:error, _} = remove_keyboard(f, changed)
@@ -649,8 +649,8 @@ defmodule SalixIM.TaskExecutionTest do
   test "a call that binds the acting person apart keeps the signed Task command's grant beside other pending inputs",
        f do
     {_task, context} = create_task(f)
-    command = context["source_message_id"]
-    origin = context["trusted_origin"]
+    command = SalixStore.ActingPerson.source_message_id(context)
+    origin = SalixStore.ActingPerson.origin(context)
 
     # Another input of the same Session is still pending and is the last
     # source the call names, as in a CMFT call bound to the Task command.
@@ -659,14 +659,14 @@ defmodule SalixIM.TaskExecutionTest do
     pending =
       f
       |> runtime_context(context, "worker")
-      |> Map.merge(%{source_message_ids: replies, source_message_id: "src_other_pending"})
+      |> Map.merge(%{source_message_ids: replies})
 
     bound = SalixAgent.SessionToolExecution.bind_requester(pending, [command], origin)
     unbound = SalixAgent.SessionToolExecution.bind_requester(pending, [], nil)
 
     # Replies keep the call's sources; the grant pairs the command with its origin.
     assert bound.source_message_ids == replies
-    assert bound.source_message_id == command
+    assert SalixStore.ActingPerson.source_message_id(bound) == command
 
     delegated = fn ctx ->
       result = execute(ctx, "im.connects_list", %{})
@@ -780,7 +780,7 @@ defmodule SalixIM.TaskExecutionTest do
     forged =
       put_in(
         tool_context(f, router, report_payload),
-        ["trusted_origin", "source_message_id"],
+        ["acting", "origin", "source_message_id"],
         "other"
       )
 
@@ -792,7 +792,7 @@ defmodule SalixIM.TaskExecutionTest do
     # Drop the Router's earlier Task deliveries so the next one is the user's.
     flush_deliveries(router)
     human = router_request_context(f)
-    assert human["trusted_origin"]["source_actor_type"] == "user"
+    assert SalixStore.ActingPerson.origin(human)["source_actor_type"] == "user"
     assert {:ok, %{"status" => "active"}} = reopen.(human)
   end
 
@@ -831,7 +831,8 @@ defmodule SalixIM.TaskExecutionTest do
   end
 
   defp runtime_context(f, context, role) do
-    origin = context["trusted_origin"]
+    origin = SalixStore.ActingPerson.origin(context)
+    source = SalixStore.ActingPerson.source_message_id(context)
 
     {:ok, message} =
       Conversations.get_group_conversation_message(
@@ -844,7 +845,7 @@ defmodule SalixIM.TaskExecutionTest do
       id: 1,
       role: "user",
       content: message["content"],
-      source_message_id: context["source_message_id"],
+      source_message_id: source,
       trusted_origin: origin
     }
 
@@ -856,8 +857,7 @@ defmodule SalixIM.TaskExecutionTest do
         group_id: f.group,
         role: role,
         runtime_kind: :internal,
-        trusted_origin: origin,
-        source_message_id: context["source_message_id"],
+        acting: {:person, origin, source},
         source_message_ids: context["source_message_ids"],
         input_messages: [input]
       }
@@ -920,8 +920,10 @@ defmodule SalixIM.TaskExecutionTest do
       "tenant_id" => f.tenant,
       "group_id" => f.group,
       "session_id" => payload[:session_id],
-      "trusted_origin" => payload[:trusted_origin],
-      "source_message_id" => payload[:trusted_origin]["source_message_id"],
+      "acting" =>
+        SalixStore.ActingPerson.encode(
+          {:person, payload[:trusted_origin], payload[:trusted_origin]["source_message_id"]}
+        ),
       "source_message_ids" => [payload[:trusted_origin]["source_message_id"]]
     }
   end

@@ -24,6 +24,8 @@ defmodule CommaWeb.ProactiveUnreadFallback do
 
   @delay_seconds 180
   @unique_period_seconds 600
+  @dedup_ttl_s 86_400
+  @dedup_redis Comma.MiniApps.RateLimit.Redis
   @page_limit 30
   @max_text_chars 4_000
 
@@ -174,10 +176,12 @@ defmodule CommaWeb.ProactiveUnreadFallback do
 
       Enum.each(targets, fn target ->
         send_target(
+          workspace_id,
+          home_id,
+          reminder_seq,
           workspace["router_agent_id"],
           target,
           bounded_text,
-          request_id,
           dispatch
         )
       end)
@@ -299,10 +303,24 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   end
 
   defp find_reminder_message(messages, router_agent_id, key) when is_binary(router_agent_id) do
-    messages
-    |> Enum.reduce_while(:not_found, fn msg, :not_found ->
+    case Enum.split_while(messages, &(not own_mail_notify?(&1, key))) do
+      {before_notify, [_own_notify | after_notify]} ->
+        case find_reply_after_notify(after_notify, router_agent_id, key) do
+          {:ok, _seq, _text} = found -> found
+          :not_found -> find_reply_before_notify(before_notify, router_agent_id, key)
+        end
+
+      {all_messages, []} ->
+        find_reply_after_notify(all_messages, router_agent_id, key)
+    end
+  end
+
+  defp find_reminder_message(_messages, _router_agent_id, _key), do: :not_found
+
+  defp find_reply_after_notify(messages, router_agent_id, key) do
+    Enum.reduce_while(messages, :not_found, fn msg, :not_found ->
       cond do
-        different_mail_event?(msg, key) ->
+        different_mail_present?(msg, key) ->
           {:halt, :not_found}
 
         visible_router_reply?(msg, router_agent_id) ->
@@ -317,20 +335,62 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     end)
   end
 
-  defp find_reminder_message(_messages, _router_agent_id, _key), do: :not_found
+  defp find_reply_before_notify(messages, router_agent_id, key) do
+    Enum.reduce_while(messages, :not_found, fn msg, :not_found ->
+      cond do
+        different_mail_notify?(msg, key) ->
+          {:halt, :not_found}
 
-  defp different_mail_event?(
+        visible_router_reply?(msg, router_agent_id) ->
+          case extract_text(msg["content"]) do
+            text when is_binary(text) and text != "" -> {:halt, {:ok, msg["seq"], text}}
+            _ -> {:cont, :not_found}
+          end
+
+        true ->
+          {:cont, :not_found}
+      end
+    end)
+  end
+
+  defp own_mail_notify?(
          %{
            "actor_type" => "system",
            "kind" => "app_event",
-           "metadata" => %{"event_type" => event_type, "mail_source" => source}
+           "metadata" => %{"event_type" => "mail.notify", "mail_source" => source}
          },
          key
        )
-       when event_type in ~w(mail.notify mail.present) and is_binary(source),
+       when is_binary(source),
+       do: source == key
+
+  defp own_mail_notify?(_msg, _key), do: false
+
+  defp different_mail_present?(
+         %{
+           "actor_type" => "system",
+           "kind" => "app_event",
+           "metadata" => %{"event_type" => "mail.present", "mail_source" => source}
+         },
+         key
+       )
+       when is_binary(source),
        do: source != key
 
-  defp different_mail_event?(_msg, _key), do: false
+  defp different_mail_present?(_msg, _key), do: false
+
+  defp different_mail_notify?(
+         %{
+           "actor_type" => "system",
+           "kind" => "app_event",
+           "metadata" => %{"event_type" => "mail.notify", "mail_source" => source}
+         },
+         key
+       )
+       when is_binary(source),
+       do: source != key
+
+  defp different_mail_notify?(_msg, _key), do: false
 
   defp visible_router_reply?(msg, router_agent_id) do
     is_integer(msg["seq"]) and msg["seq"] > 0 and
@@ -392,43 +452,122 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     end
   end
 
-  defp send_target(router_agent_id, target, text, request_id, dispatch) do
+  defp send_target(workspace_id, home_id, reminder_seq, router_agent_id, target, text, dispatch) do
     provider = target["provider"]
     api = String.replace_prefix(target["tool"], "im_api.", "")
     connect_id = target["connect_id"]
 
-    params =
-      %{"text" => text}
-      |> then(fn map ->
-        case target["chat_id"] do
-          chat when is_binary(chat) and chat != "" -> Map.put(map, "chat_id", chat)
-          _ -> map
+    case claim_delivery(workspace_id, home_id, reminder_seq, connect_id) do
+      :duplicate ->
+        Logger.info("proactive_unread_fallback provider=#{provider} outcome=duplicate_skipped")
+        :ok
+
+      :claimed ->
+        params =
+          %{"text" => text}
+          |> then(fn map ->
+            case target["chat_id"] do
+              chat when is_binary(chat) and chat != "" -> Map.put(map, "chat_id", chat)
+              _ -> map
+            end
+          end)
+
+        args = %{
+          "connect_id" => connect_id,
+          "params" => params,
+          "tool_call_id" => "proactive-unread-fallback:#{provider}:#{home_id}:#{reminder_seq}"
+        }
+
+        outcome =
+          try do
+            case dispatch.(router_agent_id, provider, api, args) do
+              {:ok, _} ->
+                "sent"
+
+              _ ->
+                release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
+                "error"
+            end
+          rescue
+            _ ->
+              release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
+              "exception"
+          catch
+            _, _ ->
+              release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
+              "exception"
+          end
+
+        if outcome == "exception" do
+          Logger.warning("proactive_unread_fallback provider=#{provider} outcome=exception")
+        else
+          Logger.info("proactive_unread_fallback provider=#{provider} outcome=#{outcome}")
         end
-      end)
 
-    args = %{
-      "connect_id" => connect_id,
-      "params" => params,
-      "tool_call_id" => "proactive-unread-fallback:#{provider}:#{request_id}"
-    }
+        :ok
+    end
+  end
 
-    outcome =
-      case dispatch.(router_agent_id, provider, api, args) do
-        {:ok, _} -> "sent"
-        {:error, _} -> "error"
-        _ -> "error"
-      end
+  defp claim_delivery(workspace_id, home_id, reminder_seq, connect_id) do
+    case dedup_redis() do
+      nil ->
+        :claimed
 
-    Logger.info("proactive_unread_fallback provider=#{provider} outcome=#{outcome}")
-    :ok
+      conn ->
+        case Redix.command(
+               conn,
+               [
+                 "SET",
+                 dedup_key(workspace_id, home_id, reminder_seq, connect_id),
+                 "1",
+                 "NX",
+                 "EX",
+                 Integer.to_string(@dedup_ttl_s)
+               ],
+               timeout: 1_500
+             ) do
+          {:ok, "OK"} -> :claimed
+          {:ok, nil} -> :duplicate
+          _ -> :claimed
+        end
+    end
   rescue
-    _ ->
-      Logger.warning("proactive_unread_fallback provider=#{target["provider"]} outcome=exception")
-      :ok
+    _ -> :claimed
   catch
-    _, _ ->
-      Logger.warning("proactive_unread_fallback provider=#{target["provider"]} outcome=exception")
-      :ok
+    _, _ -> :claimed
+  end
+
+  defp release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id) do
+    case dedup_redis() do
+      nil ->
+        :ok
+
+      conn ->
+        _ =
+          Redix.command(
+            conn,
+            ["DEL", dedup_key(workspace_id, home_id, reminder_seq, connect_id)],
+            timeout: 1_500
+          )
+
+        :ok
+    end
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp dedup_redis do
+    case SystemsRuntime.get_env(:comma_web, :unread_fallback_dedup_redis, @dedup_redis) do
+      pid when is_pid(pid) -> if Process.alive?(pid), do: pid, else: nil
+      name when is_atom(name) -> if Process.whereis(name), do: name, else: nil
+      _ -> nil
+    end
+  end
+
+  defp dedup_key(workspace_id, home_id, reminder_seq, connect_id) do
+    "comma:unread_fallback:sent:#{workspace_id}:#{home_id}:#{reminder_seq}:#{connect_id}"
   end
 
   defp default_dispatch(router_agent_id, provider, api, args) do

@@ -15,7 +15,7 @@ defmodule SalixAgent.BoundRequesterTest do
       send(self(), {:discovery_context, context})
 
       delegated =
-        case context["trusted_origin"] do
+        case SalixStore.ActingPerson.origin(context) do
           %{"conversation_kind" => "agent_task"} ->
             [
               %{
@@ -77,12 +77,15 @@ defmodule SalixAgent.BoundRequesterTest do
     bound =
       unbound
       |> Map.put(:requester_source_message_ids, ["src_task"])
-      |> Map.put(:trusted_origin, @task_origin)
+      |> Map.put(:acting, {:person, @task_origin, "src_task"})
 
     assert connect_ids(bound) == ["sl_delegated", "internal"]
 
-    # A caller that binds no person apart keeps the activation's origins.
-    assert connect_ids(Map.delete(unbound, :requester_source_message_ids)) ==
+    # A context without a binding binds the activation's one source, never
+    # the last of several.
+    assert connect_ids(Map.delete(unbound, :requester_source_message_ids)) == ["internal"]
+
+    assert connect_ids(%{source_message_ids: ["src_task"], trusted_origins: [@task_origin]}) ==
              ["sl_delegated", "internal"]
   end
 
@@ -99,33 +102,30 @@ defmodule SalixAgent.BoundRequesterTest do
       SalixAgent.SessionToolExecution.bind_requester(%{trusted_origins: replies}, ["src_a"], a)
     end
 
-    assert %{trusted_origin: ^a, reply_origin: ^b} = bind.([b])
+    assert %{acting: {_kind, ^a, "src_a"}, reply_origin: ^b} = bind.([b])
     assert bind.([a, a_later]).reply_origin == a_later
     assert bind.([a, b]).reply_origin == nil
     assert bind.([]).reply_origin == nil
 
     # The provider context carries it, nil included, so a send never falls
     # back to the person's origin.
-    _ = connect_ids(%{requester_source_message_ids: [], reply_origin: nil, trusted_origin: a})
+    _ =
+      connect_ids(%{
+        requester_source_message_ids: [],
+        reply_origin: nil,
+        acting: {:person, a, "src_a"}
+      })
+
     assert_received {:discovery_context, %{"reply_origin" => nil}}
   end
 
-  test "an owner without the bound execution RPC is outdated, never a fallback" do
+  test "an owner without a versioned owner RPC is outdated, never a fallback" do
     assert {:error, :session_owner_outdated} =
              AgentActor.call_bound_owner(
                SystemsRuntime.Proc.node(),
-               :execute_bound_session_tool_from_a_later_release,
-               ["agt", "ses", "oauth.list_credentials", %{}, []],
+               :commit_external_tool_events_from_a_later_release,
+               ["agt", "ses", [], []],
                5_000
-             )
-
-    assert {:error, :requester_sources_required} =
-             AgentActor.execute_bound_session_tool(
-               "agt",
-               "ses",
-               "oauth.list_credentials",
-               %{},
-               []
              )
   end
 end

@@ -19,15 +19,79 @@ defmodule SalixAgent.Tools.TaskCard do
   # the Task, whatever arrived after them, unless the Router says the Task is
   # its own work: a duty or initiative of its own that no source asked for,
   # which nothing in the activation can tell apart from the person's request.
+  #
+  # Without a current person, a Task that the server gave a
+  # `task_reply_source` (returned by `internal.task.create`, never taken from
+  # the model's arguments) still gets its card in that thread, for example a
+  # Task the Router splits off when a Worker reports. The card joins the
+  # thread's existing card (`SalixIM.TaskCardProjection.rollup_anchor/3`).
   def after_create(result, ctx, params \\ %{}) do
-    if own_work?(params) or person_superseded?(ctx) do
-      if result["created"] == true,
-        do: Map.put(result, "task_card", @no_slack_card),
-        else: result
-    else
-      publish_card(result, ctx)
+    cond do
+      own_work?(params) ->
+        no_card(result)
+
+      person_superseded?(ctx) ->
+        reply_source_card(result, ctx) || no_card(result)
+
+      true ->
+        publish_card(result, ctx, SalixStore.ActingPerson.origin(ctx))
     end
   end
+
+  defp no_card(result) do
+    if result["created"] == true,
+      do: Map.put(result, "task_card", @no_slack_card),
+      else: result
+  end
+
+  # The card call for the server-written reply source of the created Task,
+  # or nil when it has none.
+  defp reply_source_card(%{"created" => true} = result, ctx) do
+    case reply_source_call(result["task_reply_source"], result["conversation_id"], ctx) do
+      nil -> nil
+      call -> Map.put(result, "task_card", publish_with_budget(call, ctx))
+    end
+  end
+
+  defp reply_source_card(_result, _ctx), do: nil
+
+  defp reply_source_call(%{"provider" => "slack"} = source, conversation_id, ctx) do
+    if present?(source["connect_id"]) and present?(source["channel"]) and
+         present?(source["thread_ts"]) and present?(conversation_id) do
+      %{
+        id: to_string(ctx[:tool_call_id]) <> ":task-card",
+        name: "im_api.slack.post_task_card",
+        args: %{
+          "connect_id" => source["connect_id"],
+          "conversation_id" => conversation_id,
+          "channel" => source["channel"],
+          "thread_ts" => source["thread_ts"]
+        }
+      }
+    end
+  end
+
+  defp reply_source_call(%{"provider" => provider} = source, conversation_id, ctx)
+       when provider in ["feishu", "lark"] do
+    reply_to = Enum.find([source["root_message_id"], source["message_id"]], &present?/1)
+
+    if present?(source["connect_id"]) and present?(source["chat_id"]) and present?(reply_to) and
+         present?(conversation_id) do
+      %{
+        id: to_string(ctx[:tool_call_id]) <> ":task-card",
+        name: "im_api.#{provider}.post_task_card",
+        args: %{
+          "connect_id" => source["connect_id"],
+          "conversation_id" => conversation_id,
+          "chat_id" => source["chat_id"],
+          "message_id" => reply_to,
+          "chat_type" => if(source["chat_type"] == "p2p", do: "p2p", else: "group")
+        }
+      }
+    end
+  end
+
+  defp reply_source_call(_source, _conversation_id, _ctx), do: nil
 
   @doc false
   def own_work?(params) when is_map(params),
@@ -37,7 +101,7 @@ defmodule SalixAgent.Tools.TaskCard do
 
   @doc false
   def person_superseded?(ctx) do
-    case ctx[:trusted_origin] do
+    case SalixStore.ActingPerson.origin(ctx) do
       %{"source_message_id" => source} = origin when is_binary(source) ->
         not no_person?(origin) and answered?(origin, ctx[:pending_reply_targets]) and
           ctx
@@ -79,13 +143,12 @@ defmodule SalixAgent.Tools.TaskCard do
   # Use the same authorization, archive, timeout and provider delivery path as
   # an explicit provider tool call. Only an admitted human source supplies
   # the destination. A worker result cannot publish a new Task surface.
-  defp publish_card(result, %{trusted_origin: %{"provider" => "telegram"}} = ctx) do
-    origin = ctx.trusted_origin
+  defp publish_card(result, ctx, %{"provider" => "telegram"} = origin) do
     target = origin["provider_context"] || %{}
 
     if result["created"] == true and origin["source_actor_type"] == "provider_user" and
          origin["agent_group_id"] == ctx[:group_id] and
-         origin["source_message_id"] == ctx[:source_message_id] and
+         origin["source_message_id"] == SalixStore.ActingPerson.source_message_id(ctx) and
          target["chat_type"] == "private" and target["app_authored"] != true do
       call = %{
         id: to_string(ctx[:tool_call_id]) <> ":task-topic",
@@ -115,13 +178,13 @@ defmodule SalixAgent.Tools.TaskCard do
     end
   end
 
-  defp publish_card(result, %{trusted_origin: %{"provider" => "qq"} = origin} = ctx) do
+  defp publish_card(result, ctx, %{"provider" => "qq"} = origin) do
     target = origin["provider_context"] || %{}
 
     if result["created"] == true and origin["source_actor_type"] == "provider_user" and
          is_nil(origin["triage_delegation"]) and origin["agent_group_id"] == ctx[:group_id] and
          present?(origin["source_message_id"]) and
-         origin["source_message_id"] == ctx[:source_message_id] and
+         origin["source_message_id"] == SalixStore.ActingPerson.source_message_id(ctx) and
          target["app_authored"] != true and present?(target["connect_id"]) and
          present?(target["chat_id"]) do
       call = %{
@@ -140,7 +203,7 @@ defmodule SalixAgent.Tools.TaskCard do
     end
   end
 
-  defp publish_card(result, %{trusted_origin: %{"provider" => "feishu"} = origin} = ctx) do
+  defp publish_card(result, ctx, %{"provider" => "feishu"} = origin) do
     target = origin["provider_context"] || %{}
     chat_type = if target["chat_type"] == "p2p", do: "p2p", else: "group"
 
@@ -150,7 +213,7 @@ defmodule SalixAgent.Tools.TaskCard do
     if result["created"] == true and origin["source_actor_type"] == "provider_user" and
          is_nil(origin["triage_delegation"]) and origin["agent_group_id"] == ctx[:group_id] and
          is_binary(origin["source_message_id"]) and
-         origin["source_message_id"] == ctx[:source_message_id] and
+         origin["source_message_id"] == SalixStore.ActingPerson.source_message_id(ctx) and
          target["app_authored"] != true and present?(target["connect_id"]) and
          present?(target["chat_id"]) and is_binary(reply_to) do
       call = %{
@@ -173,7 +236,7 @@ defmodule SalixAgent.Tools.TaskCard do
 
   # A Task a person asked for in Lark gets its card under that message, or
   # under the root message of its thread.
-  defp publish_card(result, %{trusted_origin: %{"provider" => "lark"} = origin} = ctx) do
+  defp publish_card(result, ctx, %{"provider" => "lark"} = origin) do
     target = origin["provider_context"] || %{}
     chat_type = if target["chat_type"] == "p2p", do: "p2p", else: "group"
 
@@ -183,7 +246,7 @@ defmodule SalixAgent.Tools.TaskCard do
     if result["created"] == true and origin["source_actor_type"] == "provider_user" and
          is_nil(origin["triage_delegation"]) and origin["agent_group_id"] == ctx[:group_id] and
          is_binary(origin["source_message_id"]) and
-         origin["source_message_id"] == ctx[:source_message_id] and
+         origin["source_message_id"] == SalixStore.ActingPerson.source_message_id(ctx) and
          target["app_authored"] != true and present?(target["connect_id"]) and
          present?(target["chat_id"]) and is_binary(reply_to) do
       call = %{
@@ -204,15 +267,17 @@ defmodule SalixAgent.Tools.TaskCard do
     end
   end
 
-  defp publish_card(result, ctx) do
-    case ctx[:trusted_origin] do
+  defp publish_card(result, ctx, _origin) do
+    case SalixStore.ActingPerson.origin(ctx) do
       %{"provider" => "slack"} = origin ->
         after_slack_create(result, origin, ctx)
 
       origin ->
-        if result["created"] == true and no_person?(origin),
-          do: Map.put(result, "task_card", @no_slack_card),
-          else: result
+        cond do
+          not no_person?(origin) -> result
+          card = reply_source_card(result, ctx) -> card
+          true -> no_card(result)
+        end
     end
   end
 
@@ -225,14 +290,13 @@ defmodule SalixAgent.Tools.TaskCard do
     do: false
 
   defp no_person?(%{} = origin), do: Map.get(origin, "provider") in [nil, "internal"]
-  defp no_person?(_origin), do: false
 
   defp after_slack_create(result, origin, ctx) do
     with true <- result["created"] == true,
          nil <- origin["triage_delegation"],
          true <- origin["agent_group_id"] == ctx[:group_id],
          source when is_binary(source) <- origin["source_message_id"],
-         true <- source == ctx[:source_message_id],
+         true <- source == SalixStore.ActingPerson.source_message_id(ctx),
          %{} = target <- origin["provider_context"] do
       if origin["source_actor_type"] == "provider_user" and target["app_authored"] != true,
         do: publish_slack_card(result, target, ctx),

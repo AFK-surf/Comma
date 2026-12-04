@@ -540,6 +540,8 @@
     <string name="cft_swarm_uncertain_detail">Comma is checking whether dispatch succeeded. This request does not count toward the in-flight limit.</string>
     <string name="cft_swarm_sent_details">View request</string>
     <string name="cft_swarm_load_more">Load more Swarm requests</string>
+    <string name="cft_swarm_request_whitelist_denied">This Swarm only takes requests from people with access to it. Ask a Swarm admin to add you under Access, then try again.</string>
+    <string name="cft_swarm_request_forbidden">You can\'t send requests to this Swarm now.</string>
     <string name="cft_review_source">Company request · Needs your review</string>
     <string name="cft_review_visibility">Organization members in the original thread will be able to read your reply.</string>
     <string name="cft_review_draft">Reply draft</string>

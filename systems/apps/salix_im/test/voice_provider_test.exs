@@ -104,7 +104,10 @@ defmodule SalixIM.VoiceProviderTest do
                  "connect_id" => connect["connect_id"],
                  "params" => %{"text" => "It is sunny today."},
                  "tool_context" => %{
-                   "trusted_origin" => voice_origin(connect["connect_id"], call_id, "dlg_1")
+                   "acting" =>
+                     SalixStore.ActingPerson.encode(
+                       {:person, voice_origin(connect["connect_id"], call_id, "dlg_1"), nil}
+                     )
                  }
                })
 
@@ -128,7 +131,10 @@ defmodule SalixIM.VoiceProviderTest do
                  "connect_id" => connect["connect_id"],
                  "params" => %{"call_id" => other_call},
                  "tool_context" => %{
-                   "trusted_origin" => voice_origin(connect["connect_id"], call_id, "dlg_1")
+                   "acting" =>
+                     SalixStore.ActingPerson.encode(
+                       {:person, voice_origin(connect["connect_id"], call_id, "dlg_1"), nil}
+                     )
                  }
                })
 

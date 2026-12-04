@@ -2814,7 +2814,19 @@ export const connectorRuntimeCopyConnectCommandCapability = defineNativeCapabili
 // interface's token; the renderer sees only the view below. Remote devices'
 // accounts are not here: they stay on the mesh.
 
-export const localStationRuntimeSchema = z.enum(["codex", "claude", "agy"]);
+export const localStationRuntimeSchema = z.enum([
+  "codex",
+  "claude",
+  "agy",
+  "grok",
+  "devin",
+  "hermes",
+  "kiro",
+  "dsh",
+  "pi",
+  "cursor",
+  "copilot",
+]);
 export const localStationAccountSourceSchema = z.enum([
   "none",
   "local",
@@ -2869,8 +2881,16 @@ export const localStationAccountsSchema = z.object({
         runtimes: z.object({
           codex: localStationRuntimeAccountsSchema,
           claude: localStationRuntimeAccountsSchema,
-          /** Antigravity CLI, on this Mac's own sign-in only; a station from before sends none of it. */
+          /** Local-only CLIs on this computer's own sign-in; older stations omit them. */
           agy: localStationRuntimeAccountsSchema.optional(),
+          grok: localStationRuntimeAccountsSchema.optional(),
+          devin: localStationRuntimeAccountsSchema.optional(),
+          hermes: localStationRuntimeAccountsSchema.optional(),
+          kiro: localStationRuntimeAccountsSchema.optional(),
+          dsh: localStationRuntimeAccountsSchema.optional(),
+          pi: localStationRuntimeAccountsSchema.optional(),
+          cursor: localStationRuntimeAccountsSchema.optional(),
+          copilot: localStationRuntimeAccountsSchema.optional(),
         }),
       })
     )

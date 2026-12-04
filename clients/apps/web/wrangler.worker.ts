@@ -1,4 +1,9 @@
 import {
+  htmlPreviewRuntimeCsp,
+  htmlPreviewRuntimeDocument,
+  htmlPreviewWebRuntimePath,
+} from "@comma/chat-contract/html-preview-runtime";
+import {
   miniAppRuntimeCsp,
   miniAppRuntimeDocument,
   miniAppWebRuntimePath,
@@ -57,6 +62,22 @@ function serveMiniAppRuntime(): Response {
     headers: {
       "content-type": "text/html; charset=utf-8",
       "content-security-policy": miniAppRuntimeCsp,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+// The offline HTML file preview runtime: one fixed document that a sandboxed
+// opaque iframe loads. File bytes reach it only over the transferred port.
+function serveHtmlPreviewRuntime(request: Request): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response(null, { status: 405, headers: { allow: "GET, HEAD" } });
+  }
+  return new Response(request.method === "HEAD" ? null : htmlPreviewRuntimeDocument(), {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": htmlPreviewRuntimeCsp,
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
     },
@@ -124,6 +145,9 @@ function serve(request: Request, pathname: string, env: Env): Promise<Response> 
   }
   if (collabGuestPath.test(pathname)) {
     return serveTokenPage(request, env, "/collab.html");
+  }
+  if (pathname === htmlPreviewWebRuntimePath) {
+    return Promise.resolve(serveHtmlPreviewRuntime(request));
   }
   if (pathname === miniAppWebRuntimePath) {
     return Promise.resolve(serveMiniAppRuntime());

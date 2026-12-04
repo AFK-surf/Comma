@@ -25,19 +25,15 @@ defmodule SalixAgent.ImageRefs.ScreenshotCache do
   longer asked for, and newer entries push them out.
   """
 
+  alias SalixAgent.ByteBudgetCache
+
   @table __MODULE__
-  @order __MODULE__.Order
-  @bytes_key :bytes
   @default_max_bytes 128 * 1024 * 1024
   # Per entry, so a key and its bookkeeping count against the budget.
   @entry_overhead 256
 
   @doc "Creates the cache tables. The application owns them."
-  def create_table do
-    SystemsRuntime.ETS.new(@table, [:named_table, :public, :set, read_concurrency: true])
-    SystemsRuntime.ETS.new(@order, [:named_table, :public, :ordered_set])
-    SystemsRuntime.ETS.insert(@table, {@bytes_key, 0})
-  end
+  def create_table, do: ByteBudgetCache.create(@table)
 
   @doc "The byte budget of the cache on this node."
   def max_bytes,
@@ -52,13 +48,17 @@ defmodule SalixAgent.ImageRefs.ScreenshotCache do
   def fetch(nil, resolve), do: resolve.()
 
   def fetch(key, resolve) do
-    case lookup(key) do
+    case ByteBudgetCache.lookup(@table, key) do
       {:ok, result} ->
         result
 
       :miss ->
         result = resolve.()
-        if keep?(result), do: put(key, result)
+
+        if keep?(result),
+          do:
+            ByteBudgetCache.put(@table, key, result, size(result) + @entry_overhead, max_bytes())
+
         result
     end
   end
@@ -77,85 +77,6 @@ defmodule SalixAgent.ImageRefs.ScreenshotCache do
   defp keep?({:ok, _blocks}), do: true
   defp keep?({:error, :screenshot_expired}), do: true
   defp keep?(_result), do: false
-
-  defp lookup(key) do
-    case SystemsRuntime.ETS.lookup(@table, key) do
-      [{^key, result, _bytes, order}] ->
-        touch(key, order)
-        {:ok, result}
-
-      [] ->
-        :miss
-    end
-  end
-
-  # The entry becomes the most recently used. A race with an eviction can only
-  # leave an order row that names nothing, which an eviction then skips.
-  defp touch(key, old) do
-    new = SystemsRuntime.Proc.unique_integer([:monotonic, :positive])
-
-    if SystemsRuntime.ETS.update_element(@table, key, {4, new}) do
-      SystemsRuntime.ETS.insert(@order, {new, key})
-      SystemsRuntime.ETS.delete(@order, old)
-    end
-  end
-
-  defp put(key, result) do
-    bytes = size(result) + @entry_overhead
-
-    if bytes <= div(max_bytes(), 4) do
-      order = SystemsRuntime.Proc.unique_integer([:monotonic, :positive])
-
-      if SystemsRuntime.ETS.insert_new(@table, {key, result, bytes, order}) do
-        SystemsRuntime.ETS.insert(@order, {order, key})
-        total = SystemsRuntime.ETS.update_counter(@table, @bytes_key, bytes)
-        evict(total)
-      end
-    end
-
-    :ok
-  end
-
-  defp evict(total) do
-    if total > max_bytes() do
-      case SystemsRuntime.ETS.first(@order) do
-        :"$end_of_table" ->
-          :ok
-
-        order ->
-          evict(remove(order) || current_bytes())
-      end
-    else
-      :ok
-    end
-  end
-
-  # Removes the oldest order row and its entry if the entry is still at that
-  # order. Answers the new total, or nil when another caller took the row.
-  defp remove(order) do
-    case SystemsRuntime.ETS.take(@order, order) do
-      [{^order, key}] ->
-        case SystemsRuntime.ETS.lookup(@table, key) do
-          [{^key, _result, bytes, ^order}] ->
-            deleted =
-              SystemsRuntime.ETS.select_delete(@table, [
-                {{key, :_, :_, order}, [], [true]}
-              ])
-
-            if deleted == 1,
-              do: SystemsRuntime.ETS.update_counter(@table, @bytes_key, -bytes),
-              else: nil
-
-          _ ->
-            nil
-        end
-
-      [] ->
-        nil
-    end
-  end
-
-  defp current_bytes, do: SystemsRuntime.ETS.lookup_element(@table, @bytes_key, 2)
 
   defp size({:ok, blocks}), do: Enum.reduce(blocks, 0, &(block_size(&1) + &2))
   defp size({:error, _reason}), do: 0

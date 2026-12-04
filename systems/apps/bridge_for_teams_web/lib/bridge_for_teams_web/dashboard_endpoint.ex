@@ -63,7 +63,17 @@ defmodule BridgeForTeamsWeb.DashboardEndpoint do
     %{conn | body_params: %{}, params: conn.query_params}
   end
 
+  # The MCP server decodes its own JSON-RPC body: a malformed body is a
+  # JSON-RPC parse error, not a Plug parse error.
+  defp parse_request_body(%Plug.Conn{method: "POST", path_info: ["mcp"]} = conn, _opts) do
+    conn = conn |> Plug.Conn.fetch_query_params() |> BridgeForTeamsWeb.MCP.Server.read_body()
+    %{conn | body_params: %{}, params: conn.query_params}
+  end
+
   defp parse_request_body(conn, _opts) do
     Plug.Parsers.call(conn, @parsers_opts)
   end
+
+  @doc false
+  def parsers_opts, do: @parsers_opts
 end

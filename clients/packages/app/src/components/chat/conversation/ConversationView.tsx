@@ -22,6 +22,12 @@ import { ConversationParticipants } from "../session-history/SessionHistory";
 import { useOptionalChatSidebarActions } from "../../chat-sidebar/ChatSidebarContext";
 import { getNativeBridge } from "@comma/native-bridge";
 import { CodingPullRequestPrompt } from "../tasks/CodingPullRequestPrompt";
+import {
+  DocImportPrompt,
+  useDocImportAccess,
+  useDraftDocLink,
+} from "../tasks/DocImportPrompt";
+import { noteDocSnapshotChange } from "../tasks/docSnapshotChanges";
 import { publishCodingTaskFacts } from "../tasks/CodingSession";
 import { useRouter } from "@tanstack/react-router";
 import { acceptedSendPromise } from "./sendAcceptance";
@@ -688,6 +694,16 @@ export const ConversationView = memo(function ConversationView({
     shownTaskStatus === "completed" ||
     shownTaskStatus === "ready_for_review" ||
     shownTaskStatus === "cancelled";
+  // A Team Workspace's Task together takes read-only snapshots of Feishu or Lark documents, until it is closed
+  // (cancelled or archived): a document link written in its message offers one. A personal one never does.
+  const docImportAccess = useDocImportAccess(
+    taskGroupId,
+    taskConversationId,
+    togetherRole
+  );
+  const docImportsOpen =
+    docImportAccess !== undefined && shownTaskStatus !== "cancelled" && !isArchived;
+  const draftDocLink = useDraftDocLink(draftSource, docImportsOpen);
   const headerTaskStatus =
     isTask && shownTaskStatus
       ? taskStatusBucket(shownTaskStatus, {
@@ -967,6 +983,14 @@ export const ConversationView = memo(function ConversationView({
   const conversationId = state.conversation?.id;
   const conversationIdRef = useRef(conversationId);
   conversationIdRef.current = conversationId;
+  // Where the draft's files upload: a staged video plays from there.
+  const draftFiles = useMemo(
+    () =>
+      threadGroupId && conversationId
+        ? { groupId: threadGroupId, conversationId }
+        : undefined,
+    [conversationId, threadGroupId]
+  );
 
   // Where the Task's Worker runs; a started Task reads as working until it reports.
   const runPlace = state.taskRun?.place;
@@ -2854,6 +2878,7 @@ export const ConversationView = memo(function ConversationView({
                 closeReplyThread={closeReplyThread}
                 conversationId={conversationId}
                 groupId={threadGroupId}
+                includeWorkspaceReviewTasks={variant === "home"}
                 labelCatalog={isTask ? undefined : labelCatalog}
                 messages={state.messages}
                 openReplyThread={openMessageReplyThread}
@@ -2861,6 +2886,7 @@ export const ConversationView = memo(function ConversationView({
                 replyTouched={replyThreadTouched}
                 requests={liveAgentRequests}
                 revealTurnHandle={revealTurnHandleRef}
+                surfaceActive={surfaceActive}
                 taskLinkAdapter={resolvedInlineTaskLinkAdapter}
                 workspaceId={threadWorkspaceId}
               />
@@ -2879,6 +2905,18 @@ export const ConversationView = memo(function ConversationView({
                 working={taskAgentWorking}
               />
             ) : null}
+            {draftDocLink.link && taskGroupId && taskConversationId ? (
+              <DocImportPrompt
+                conversationId={taskConversationId}
+                groupId={taskGroupId}
+                key={draftDocLink.link.url}
+                link={draftDocLink.link}
+                onDismiss={draftDocLink.dismiss}
+                onImported={() =>
+                  noteDocSnapshotChange(taskGroupId, taskConversationId)
+                }
+              />
+            ) : null}
             <SourcedComposer
               controlCommandsEnabled={state.conversation?.kind === "user_chat"}
               dictationScopeKey={conversationId}
@@ -2887,6 +2925,7 @@ export const ConversationView = memo(function ConversationView({
               suggestion={isArchived ? undefined : suggestionItems[0]?.prompt}
               onAcceptSuggestion={clearSuggestions}
               draftAttachments={state.draftAttachments}
+              draftFiles={draftFiles}
               draftQuotes={draftQuotes}
               draftSnippets={draftSnippets}
               stagedAttachments={selectionAttachments}

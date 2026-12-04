@@ -11,7 +11,7 @@ defmodule Comma.RecommendationContract do
   @max_summary_characters 1_200
   @templates ~w(text-list@1 media-list@1)
   @actions ~w(open_url open_task_form send_to_comma)
-  @snapshot_fields ~w(cards generatedAt generation protocolVersion sourceRevision summary templateCatalogVersion warnings prompts attentionItems)
+  @snapshot_fields ~w(cards generatedAt generation protocolVersion sourceRevision summary templateCatalogVersion warnings prompts origins briefs attentionItems)
 
   def validate(snapshot) when is_map(snapshot) do
     encoded = Jason.encode!(snapshot)
@@ -28,6 +28,8 @@ defmodule Comma.RecommendationContract do
          :ok <- validate_summary(summary),
          :ok <- validate_cards(cards),
          :ok <- validate_prompts(snapshot),
+         :ok <- validate_origins(snapshot),
+         :ok <- validate_briefs(snapshot),
          :ok <- validate_attention(snapshot),
          :ok <- validate_warnings(snapshot["warnings"]) do
       :ok
@@ -312,6 +314,81 @@ defmodule Comma.RecommendationContract do
     if valid?, do: :ok, else: {:error, :invalid_recommendation_prompt}
   end
 
+  defp validate_origins(snapshot) do
+    origins = Map.get(snapshot, "origins", %{})
+    prompts = Map.get(snapshot, "prompts", %{})
+
+    valid? =
+      is_map(origins) and map_size(origins) <= @max_total_items and
+        Enum.all?(origins, fn {id, origin} ->
+          Map.has_key?(prompts, id) and valid_origin?(origin)
+        end)
+
+    if valid?, do: :ok, else: {:error, :invalid_recommendation_origin}
+  end
+
+  defp valid_origin?(origin) when is_map(origin) and map_size(origin) > 0 do
+    only_keys?(origin, ~w(channel author authorAvatarRef subject relationship occurredAt)) and
+      optional_nonblank?(origin["channel"], 80) and
+      optional_nonblank?(origin["author"], 80) and
+      optional_avatar_ref?(origin["authorAvatarRef"]) and
+      optional_nonblank?(origin["subject"], 120) and
+      optional_nonblank?(origin["relationship"], 64) and
+      (is_nil(origin["occurredAt"]) or
+         (is_integer(origin["occurredAt"]) and origin["occurredAt"] >= 0))
+  end
+
+  defp valid_origin?(_origin), do: false
+
+  defp optional_avatar_ref?(nil), do: true
+
+  defp optional_avatar_ref?(value) when is_binary(value) do
+    String.length(value) <= 1024 and
+      Regex.match?(~r/^v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/, value)
+  end
+
+  defp optional_avatar_ref?(_value), do: false
+
+  defp optional_nonblank?(nil, _max), do: true
+  defp optional_nonblank?(value, max), do: nonblank?(value, max)
+
+  @brief_delivery_modes ~w(send send_as_bot draft prepare)
+  @brief_option_effects ~w(reply task)
+
+  defp validate_briefs(snapshot) do
+    briefs = Map.get(snapshot, "briefs", %{})
+    prompts = Map.get(snapshot, "prompts", %{})
+
+    valid? =
+      is_map(briefs) and map_size(briefs) <= @max_total_items and
+        Enum.all?(briefs, fn {id, brief} ->
+          Map.has_key?(prompts, id) and valid_brief?(brief)
+        end)
+
+    if valid?, do: :ok, else: {:error, :invalid_recommendation_brief}
+  end
+
+  defp valid_brief?(brief) when is_map(brief) do
+    only_keys?(brief, ~w(understanding deliveryMode options)) and
+      nonblank?(brief["understanding"], 360) and
+      markdown_prose?(brief["understanding"]) and
+      brief["deliveryMode"] in @brief_delivery_modes and
+      is_list(brief["options"]) and
+      length(brief["options"]) in 1..3 and
+      Enum.all?(brief["options"], &valid_brief_option?/1)
+  end
+
+  defp valid_brief?(_brief), do: false
+
+  defp valid_brief_option?(option) when is_map(option) do
+    only_keys?(option, ~w(label effect draft)) and
+      nonblank?(option["label"], 60) and
+      option["effect"] in @brief_option_effects and
+      (not Map.has_key?(option, "draft") or nonblank?(option["draft"], 1_200))
+  end
+
+  defp valid_brief_option?(_option), do: false
+
   defp validate_warnings(warnings) when is_list(warnings) and length(warnings) <= 12 do
     if Enum.all?(warnings, &valid_warning?/1),
       do: :ok,
@@ -394,6 +471,16 @@ defmodule Comma.RecommendationContract do
         MapSet.subset?(
           http_urls(prompt),
           MapSet.new(Map.get(evidence, prompt["sourceId"], []))
+        )
+      end) ->
+        {:error, :invalid_recommendation_evidence}
+
+      not Enum.all?(Map.get(snapshot, "briefs", %{}), fn {id, brief} ->
+        source_id = get_in(snapshot, ["prompts", id, "sourceId"])
+
+        MapSet.subset?(
+          http_urls(brief),
+          MapSet.new(Map.get(evidence, source_id, []))
         )
       end) ->
         {:error, :invalid_recommendation_evidence}

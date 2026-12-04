@@ -164,8 +164,6 @@
   font-size: var(--text-md);
   line-height: var(--text-md--line-height);
   letter-spacing: var(--text-md--letter-spacing);
-  /* A space between Han and Latin text the source wrote without one. */
-  text-autospace: normal;
 }
 
 /* The document page renders as one MarkdownStream inside its own scroll area:
@@ -420,7 +418,6 @@
   line-height: var(--text-md--line-height);
   letter-spacing: var(--text-md--letter-spacing);
   overflow-wrap: anywhere;
-  text-autospace: normal;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -576,6 +573,10 @@
    edited: it is part of the page, not a card on it as a chat's table is. */
 .comma-document .markdown-stream-surface:has(> * table, > table) {
   border-radius: 0;
+}
+
+.comma-document .markdown-stream-table {
+  width: 100%;
 }
 
 .comma-document-prose table {

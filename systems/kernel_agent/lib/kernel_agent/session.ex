@@ -285,7 +285,7 @@ defmodule KernelAgent.Session do
   end
 
   defp perform(ctx, {:run_tools, calls, flags}) do
-    results = ctx |> operations(calls, flags) |> Tools.run(ctx.root)
+    results = ctx |> operations(calls, flags) |> Tools.run(ctx.root) |> Enum.map(&egress(ctx, &1))
     answer(ctx, {:tools_done, results, false})
   end
 
@@ -295,6 +295,21 @@ defmodule KernelAgent.Session do
     {:ok, events, hwm} = Driver.query(ctx.rev, :tool_batch_events, {batch, results, %{}})
     answer(ctx, {:results_stored, events, hwm, base, results})
   end
+
+  # This runtime's send seam: a delivered send carries its egress fact (kernel
+  # `provider_egress_event`), which settles the ledger entry of its place.
+  defp egress(ctx, %{status: "completed", name: name, input: input} = result) do
+    event =
+      Driver.query(
+        ctx.rev,
+        :provider_egress_event,
+        {Driver.get(ctx.rev, :session_id), name, JSON.decode!(input), nil, result[:id]}
+      )
+
+    if is_map(event), do: Map.put(result, :events, [event]), else: result
+  end
+
+  defp egress(_ctx, result), do: result
 
   # This runtime never plans admission (`"admission" => nil`).
   defp perform(_ctx, {:commit_planned_results, _pending, _results}),

@@ -83,6 +83,9 @@ defmodule SalixAgent.InternalSessionStore do
     do: PG.recent_messages(agent_id, session_id, limit, pick)
 
   defdelegate input_committed?(agent_id, session_id, source_id), to: PG
+  defdelegate prepare_external_delivery(agent_id, session_id, entry, epoch), to: PG
+  defdelegate commit_external_delivery(agent_id, session_id, entry, epoch), to: PG
+  defdelegate load_session_sources(agent_id, session_id), to: PG
 
   def read_or_new_revision(agent_id, session_id, attrs \\ %{}) do
     with :ok <- ensure_session_owner(agent_id, session_id),
@@ -93,7 +96,8 @@ defmodule SalixAgent.InternalSessionStore do
     case read_revision(agent_id, session_id) do
       {:error, :not_found} ->
         with true <- Ids.valid_session_id?(session_id),
-             {:ok, side} when side in [:new, :internal] <- PG.birth(agent_id, session_id) do
+             {:ok, side} when side in [:new, :internal] <- PG.birth(agent_id, session_id),
+             {:ok, attrs} <- born_sources(agent_id, session_id, side, attrs) do
           {:ok,
            InternalSession.new(agent_id, session_id, attrs)
            |> InternalSession.start_revision(nil)
@@ -106,6 +110,17 @@ defmodule SalixAgent.InternalSessionStore do
 
       result ->
         result
+    end
+  end
+
+  # A Session born without state (an external runtime took its inputs,
+  # `PG.commit_external_delivery/4`) starts from the conversation frontiers it
+  # already took, so no Conversation replays what it took.
+  defp born_sources(_agent_id, _session_id, :new, attrs), do: {:ok, attrs}
+
+  defp born_sources(agent_id, session_id, :internal, attrs) do
+    with {:ok, sources} <- PG.load_session_sources(agent_id, session_id) do
+      {:ok, if(sources == %{}, do: attrs, else: Map.put(attrs, "conversation_sources", sources))}
     end
   end
 

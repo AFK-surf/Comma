@@ -39,10 +39,13 @@ defmodule SalixIM.Triage.DelegationAuthorization do
   end
 
   defp authorize(scope, context, params, opts) do
-    origin = field(context, :trusted_origin) || %{}
+    origin = SalixStore.ActingPerson.origin(context) || %{}
     handoff = origin["triage_delegation"] || %{}
     ref = params["triage_delegation_ref"]
-    source_ids = field(context, :source_message_ids) || [field(context, :source_message_id)]
+
+    source_ids =
+      field(context, :source_message_ids) || [SalixStore.ActingPerson.source_message_id(context)]
+
     authority = Keyword.get(opts, :authority_port, TriageDelegation)
     freshness = Keyword.get(opts, :freshness_port, Freshness)
 
@@ -91,10 +94,13 @@ defmodule SalixIM.Triage.DelegationAuthorization do
   end
 
   defp triage_call?(context, params) do
-    origins = [field(context, :trusted_origin) | List.wrap(field(context, :trusted_origins))]
+    origins = [
+      SalixStore.ActingPerson.origin(context) | List.wrap(field(context, :trusted_origins))
+    ]
 
     sources =
-      List.wrap(field(context, :source_message_ids)) ++ [field(context, :source_message_id)]
+      List.wrap(field(context, :source_message_ids)) ++
+        [SalixStore.ActingPerson.source_message_id(context)]
 
     not is_nil(params["triage_delegation_ref"]) or
       Enum.any?(origins, &(is_map(&1) and Map.has_key?(&1, "triage_delegation"))) or

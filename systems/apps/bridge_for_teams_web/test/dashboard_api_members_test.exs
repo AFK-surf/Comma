@@ -83,6 +83,30 @@ defmodule BridgeForTeamsWeb.DashboardAPIMembersTest do
       assert length(data["members"]) == 2
     end
 
+    test "says whether the org's members have Team Workspaces, to admins and members alike",
+         %{conn: conn, org: org} do
+      member_conn = build_conn() |> log_in_user(add_member(org, "member"))
+
+      enabled? = fn conn ->
+        conn
+        |> get(members_path(org))
+        |> json_response(200)
+        |> get_in(["data", "team_workspace_pool", "team_workspaces_enabled"])
+      end
+
+      # An org with no pool, no seats and no binding: only the flag decides.
+      SystemsRuntime.Test.put_env(:comma_core, :team_workspaces_enabled, false)
+      SystemsRuntime.Test.put_env(:comma_core, :team_workspaces_org_ids, [])
+      assert {enabled?.(conn), enabled?.(member_conn)} == {false, false}
+
+      SystemsRuntime.Test.put_env(:comma_core, :team_workspaces_org_ids, [org.id])
+      assert {enabled?.(conn), enabled?.(member_conn)} == {true, true}
+
+      SystemsRuntime.Test.put_env(:comma_core, :team_workspaces_org_ids, ["org_other"])
+      SystemsRuntime.Test.put_env(:comma_core, :team_workspaces_enabled, true)
+      assert {enabled?.(conn), enabled?.(member_conn)} == {true, true}
+    end
+
     test "answers 404 to a non-member", %{org: org} do
       outsider = user_fixture()
 

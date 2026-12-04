@@ -1,0 +1,403 @@
+// `FakeHost` + `TestClock`: the deterministic offline host the core's tests drive, the counterpart of
+// `clients/packages/core/src/testing` (`startTestCore`, `FakeHost`, `FakeCommaApi`, `TestTime`). No network, no sleep:
+// time moves only by `advance`, the server answers only what a test says, and the credential store is Main's: a
+// bearer the server issues is taken out of the answer here and the core sees only its reference, exactly as Electron's
+// Main does (electron-lifecycle.ts:9-15). Requests the host sends to the server carry the bearer
+// (`authorization`), which tests check on the server side.
+
+import "comma_protocol"
+
+pub struct SentRequest {
+  pub id : Int
+  pub req : HttpRequest
+  // The authorization header the host attached (what the server sees), if any.
+  pub authorization : Option[String]
+  // `false` when the host refused it itself (its gate holds another lease).
+  pub admitted : Bool
+}
+
+pub struct FakeHost {
+  pub core : Core
+  mut now : Int64
+  timers : Map[Int, Int64]
+  inputs : Array[Input]
+  // Requests the server has not answered yet, oldest first.
+  mut inbox : Array[SentRequest]
+  // Every request the host sent (for assertions), in order.
+  pub sent : Array[SentRequest]
+  // Open streams: id -> path.
+  streams : Map[Int, String]
+  pub closed_streams : Array[Int]
+  mut gate : Option[comma_protocol::SessionLease]
+  // Main's credential store: the same book the native vault keeps (vault_book.pion).
+  book : VaultBook
+  pub store : Map[String, String]
+  pub google_windows : Array[(Int, String, String)]
+  pub google_done : Array[(String, Bool)]
+  // Every answer body the core was given (to prove no bearer ever reached it).
+  pub core_saw : Array[String]
+  mut effects_seen : Int
+}
+
+pub fn test_host_info() -> HostInfo {
+  HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 42L,
+    google: true,
+    timezone: Some("Asia/Shanghai"),
+  }
+}
+
+pub fn FakeHost::new(info : HostInfo) -> FakeHost {
+  FakeHost::{
+    core: Core::new(info),
+    now: 1700000000000L,
+    timers: Map::new(),
+    inputs: [],
+    inbox: [],
+    sent: [],
+    streams: Map::new(),
+    closed_streams: [],
+    gate: None,
+    book: VaultBook::new(),
+    store: Map::new(),
+    google_windows: [],
+    google_done: [],
+    core_saw: [],
+    effects_seen: 0,
+  }
+}
+
+// A credential the device already holds from an earlier sign-in (a warm start).
+pub fn FakeHost::seed_credential(self : FakeHost, bearer : String, session_id : String, user_id : String, email : String) -> Unit {
+  self.book.active = Some(BookCred::{
+    ref_: self.book.new_ref(),
+    bearer,
+    session_id,
+    user_id,
+    email,
+    expires_at: 2000000000L,
+    audience: self.core.config().api_base_url,
+  })
+}
+
+pub fn FakeHost::now(self : FakeHost) -> Int64 {
+  self.now
+}
+
+pub fn FakeHost::start(self : FakeHost) -> Unit {
+  let entries : Array[(String, String)] = []
+  for k in self.store.keys() {
+    match self.store.get(k) {
+      Some(v) => entries.push((k, v))
+      None => ()
+    }
+  }
+  self.inputs.push(Input::Start(entries))
+  self.pump()
+}
+
+pub fn FakeHost::cmd(self : FakeHost, c : CoreCmd) -> Unit {
+  self.inputs.push(Input::Cmd(c))
+  self.pump()
+}
+
+// Runs every queued input (and what its effects queue) to quiescence.
+pub fn FakeHost::pump(self : FakeHost) -> Unit {
+  let mut spins = 0
+  while self.inputs.length() > 0 {
+    spins = spins + 1
+    debug_assert(spins < 100000, "the core does not settle")
+    let input = self.inputs[0]
+    let rest : Array[Input] = []
+    let mut i = 1
+    while i < self.inputs.length() {
+      rest.push(self.inputs[i])
+      i = i + 1
+    }
+    self.inputs.clear()
+    for r in rest {
+      self.inputs.push(r)
+    }
+    let effects = self.core.step(self.now, input)
+    for e in effects {
+      self.effects_seen = self.effects_seen + 1
+      self.run(e)
+    }
+  }
+}
+
+// Moves the test clock by `ms`, firing due timers in time order.
+pub fn FakeHost::advance(self : FakeHost, ms : Int64) -> Unit {
+  let target = self.now + ms
+  while true {
+    let mut best_id = -1
+    let mut best_at = 0L
+    for id in self.timers.keys() {
+      match self.timers.get(id) {
+        Some(at) =>
+        if at <= target && (best_id < 0 || at < best_at || (at == best_at && id < best_id)) {
+          best_id = id
+          best_at = at
+        }
+        None => ()
+      }
+    }
+    if best_id < 0 {
+      break
+    }
+    self.timers.remove(best_id)
+    if best_at > self.now {
+      self.now = best_at
+    }
+    self.inputs.push(Input::TimerFired(best_id))
+    self.pump()
+  }
+  self.now = target
+}
+
+fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
+  match e {
+    Effect::Http(id, req, _timeout) => self.send(id, req, false)
+    Effect::OpenStream(id, req) => self.send(id, req, true)
+    Effect::Abort(id) => self.take(id)
+    Effect::CloseStream(id) => {
+      self.streams.remove(id)
+      self.closed_streams.push(id)
+    }
+    Effect::SetTimer(id, at) => self.timers.set(id, at)
+    Effect::CancelTimer(id) => self.timers.remove(id)
+    Effect::ReadVault(id) => self.inputs.push(Input::VaultRead(id, Ok(self.book.read())))
+    Effect::ChangeVault(id, change) => {
+      let answer = match self.book.change(change) {
+        BookMove::Wrote => VaultAnswer::Vault(self.book.read())
+        BookMove::Unchanged => VaultAnswer::Unchanged
+        BookMove::Queued => VaultAnswer::Queued(true)
+      }
+      self.inputs.push(Input::VaultChanged(id, answer))
+    }
+    Effect::Gate(lease) => self.gate = lease
+    Effect::GoogleSignIn(id, client, nonce) => self.google_windows.push((id, client, nonce))
+    Effect::CancelGoogle(_) => ()
+    Effect::GoogleDone(g, ok) => self.google_done.push((g, ok))
+    Effect::StorePut(k, v) => self.store.set(k, v)
+    Effect::StoreDelete(k) => self.store.remove(k)
+    Effect::StoreDeletePrefix(p) => {
+      for k in self.store.keys() {
+        if k.starts_with(p) {
+          self.store.remove(k)
+        }
+      }
+    }
+  }
+}
+
+fn FakeHost::send(self : FakeHost, id : Int, req : HttpRequest, stream : Bool) -> Unit {
+  // Main's gate: a request for a lease it does not hold is refused here, never sent.
+  let (admitted, auth) = match self.book.authorization(self.gate, req) {
+    Ok(a) => (true, a)
+    Err(_) => (req.lease.is_none(), None)
+  }
+  let s = SentRequest::{ id, req, authorization: auth, admitted }
+  self.sent.push(s)
+  if !admitted {
+    if stream {
+      self.inputs.push(Input::StreamEnded(id, Some("Session lease changed")))
+    } else {
+      self.inputs.push(Input::HttpDone(id, HttpResult::Failed("Session lease changed")))
+    }
+    return
+  }
+  if stream {
+    self.streams.set(id, req.path)
+  }
+  self.inbox.push(s)
+}
+
+// The oldest unanswered request whose method and path start as given.
+pub fn FakeHost::find(self : FakeHost, method : String, path_prefix : String) -> Option[SentRequest] {
+  for r in self.inbox {
+    if r.req.method == method && r.req.path.starts_with(path_prefix) {
+      return Some(r)
+    }
+  }
+  None
+}
+
+pub fn FakeHost::has_request(self : FakeHost, method : String, path_prefix : String) -> Bool {
+  self.find(method, path_prefix).is_some()
+}
+
+fn FakeHost::take(self : FakeHost, id : Int) -> Unit {
+  let keep : Array[SentRequest] = []
+  for r in self.inbox {
+    if r.id != id {
+      keep.push(r)
+    }
+  }
+  self.inbox = keep
+}
+
+// The server answers the oldest matching request.
+pub fn FakeHost::respond(self : FakeHost, method : String, path_prefix : String, status : Int, body : String) -> Bool {
+  self.respond_with(method, path_prefix, status, [], body)
+}
+
+pub fn FakeHost::respond_with(
+  self : FakeHost,
+  method : String,
+  path_prefix : String,
+  status : Int,
+  headers : Array[(String, String)],
+  body : String,
+) -> Bool {
+  match self.find(method, path_prefix) {
+    None => false
+    Some(r) => {
+      self.take(r.id)
+      let core_body = if r.req.lease.is_none() { self.book.strip_issued(self.core.config().api_base_url, body) } else { body }
+      self.core_saw.push(core_body)
+      self.inputs.push(Input::HttpDone(r.id, HttpResult::Answered(status, headers, core_body.to_bytes())))
+      self.pump()
+      true
+    }
+  }
+}
+
+// The requests waiting for an answer, oldest first.
+pub fn FakeHost::waiting(self : FakeHost) -> Array[SentRequest] {
+  let out : Array[SentRequest] = []
+  for r in self.inbox {
+    out.push(r)
+  }
+  out
+}
+
+// The waiting request `id` answered (a scripted API that matches paths itself).
+pub fn FakeHost::answer_id(self : FakeHost, id : Int, status : Int, headers : Array[(String, String)], body : Bytes) -> Unit {
+  self.take(id)
+  self.inputs.push(Input::HttpDone(id, HttpResult::Answered(status, headers, body)))
+  self.pump()
+}
+
+// The server answers the oldest matching request with raw bytes (a file's: an image, a document).
+pub fn FakeHost::respond_bytes(self : FakeHost, method : String, path_prefix : String, status : Int, body : Bytes) -> Bool {
+  match self.find(method, path_prefix) {
+    None => false
+    Some(r) => {
+      self.take(r.id)
+      self.inputs.push(Input::HttpDone(r.id, HttpResult::Answered(status, [], body)))
+      self.pump()
+      true
+    }
+  }
+}
+
+// The request gets no answer (the network went away).
+pub fn FakeHost::fail(self : FakeHost, method : String, path_prefix : String, why : String) -> Bool {
+  match self.find(method, path_prefix) {
+    None => false
+    Some(r) => {
+      self.take(r.id)
+      self.inputs.push(Input::HttpDone(r.id, HttpResult::Failed(why)))
+      self.pump()
+      true
+    }
+  }
+}
+
+fn FakeHost::stream_id(self : FakeHost, path_prefix : String) -> Option[Int] {
+  let mut best = -1
+  for id in self.streams.keys() {
+    match self.streams.get(id) {
+      Some(p) => if p.starts_with(path_prefix) && id > best { best = id }
+      None => ()
+    }
+  }
+  if best < 0 { None } else { Some(best) }
+}
+
+pub fn FakeHost::stream_open(self : FakeHost, path_prefix : String) -> Bool {
+  self.stream_id(path_prefix).is_some()
+}
+
+// The newest open stream on the path answers its head.
+pub fn FakeHost::stream_accept(self : FakeHost, path_prefix : String, status : Int, body : String) -> Bool {
+  match self.stream_id(path_prefix) {
+    None => false
+    Some(id) => {
+      self.take(id)
+      if status < 200 || status >= 300 {
+        self.streams.remove(id)
+      }
+      self.inputs.push(Input::StreamOpened(id, status, body.to_bytes()))
+      self.pump()
+      true
+    }
+  }
+}
+
+// The newest open stream on the path delivers bytes (any split; frames may span calls).
+pub fn FakeHost::stream_push(self : FakeHost, path_prefix : String, text : String) -> Bool {
+  match self.stream_id(path_prefix) {
+    None => false
+    Some(id) => {
+      self.inputs.push(Input::StreamChunk(id, text.to_bytes()))
+      self.pump()
+      true
+    }
+  }
+}
+
+pub fn FakeHost::stream_end(self : FakeHost, path_prefix : String, reason : Option[String]) -> Bool {
+  match self.stream_id(path_prefix) {
+    None => false
+    Some(id) => {
+      self.streams.remove(id)
+      self.take(id)
+      self.inputs.push(Input::StreamEnded(id, reason))
+      self.pump()
+      true
+    }
+  }
+}
+
+pub fn FakeHost::grant_google(self : FakeHost, code : String) -> Bool {
+  if self.google_windows.length() == 0 {
+    return false
+  }
+  let (id, _, _) = self.google_windows[self.google_windows.length() - 1]
+  self.inputs.push(Input::GoogleGranted(id, Ok(comma_protocol::GoogleGrant::{
+    authorization_code: code,
+    code_verifier: "verifier-1",
+    redirect_uri: "http://127.0.0.1:53682/callback",
+    grant: "grant-1",
+  })))
+  self.pump()
+  true
+}
+
+pub fn FakeHost::gate(self : FakeHost) -> Option[comma_protocol::SessionLease] {
+  self.gate
+}
+
+pub fn FakeHost::pending_revocations(self : FakeHost) -> Int {
+  self.book.pending.length()
+}
+
+pub fn FakeHost::active_bearer(self : FakeHost) -> Option[String] {
+  match self.book.active {
+    Some(a) => Some(a.bearer)
+    None => None
+  }
+}
+
+pub fn FakeHost::timer_count(self : FakeHost) -> Int {
+  self.timers.length()
+}
+
+pub fn FakeHost::unanswered(self : FakeHost) -> Int {
+  self.inbox.length()
+}

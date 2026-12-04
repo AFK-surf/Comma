@@ -1,10 +1,18 @@
 import userEvent from "@testing-library/user-event";
-import { act, render, renderHook, screen, waitFor } from "@comma/test-utils/render";
+import {
+  act,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { Toaster } from "@comma/ui/components/toast";
-import { createContext, useContext } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HomeRoute } from "../components/RouteScreens";
+import { setHomeDeskEnabled } from "../components/home/homeDeskPreference";
 import type { ChatMessage } from "@comma/core/chat";
 import { ChatSidebarProvider } from "../components/chat-sidebar/ChatSidebarContext";
 import { announceOnboardingHandoff } from "../components/onboarding/onboardingHandoff";
@@ -95,12 +103,25 @@ const harness = vi.hoisted(() => ({
   retryWorkspaceChat: vi.fn(),
   resolveWorkspaceChat: vi.fn(),
   retain: vi.fn(),
+  /** The workspace Task list a test gives Home, in place of the core's. */
+  workspaceTasks: null as {
+    result: { activeWorkspaceId: string | undefined };
+    tasks: readonly unknown[];
+  } | null,
 }));
 
 // Workspace updates must notify HomeRoute even when its props are unchanged.
 // Context preserves the mounted route and editor across each test handoff.
 const WorkspaceChatStateContext = createContext<typeof harness.chatState>({
   status: "loading",
+});
+
+vi.mock("@tanstack/react-router", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tanstack/react-router")>();
+  return {
+    ...actual,
+    useNavigate: () => vi.fn(),
+  };
 });
 
 vi.mock("../components/AuthGate", () => ({
@@ -122,6 +143,20 @@ vi.mock("../components/activeWorkspace", async (importOriginal) => {
 
 // The rail's data wiring is covered by its own tests; stub it so this suite
 // stays focused on the home layout.
+vi.mock("../components/tasks/useWorkspaceTasks", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../components/tasks/useWorkspaceTasks")>();
+  return {
+    ...actual,
+    useWorkspaceTasks: (options: Parameters<typeof actual.useWorkspaceTasks>[0]) =>
+      harness.workspaceTasks
+        ? (harness.workspaceTasks as unknown as ReturnType<
+            typeof actual.useWorkspaceTasks
+          >)
+        : actual.useWorkspaceTasks(options),
+  };
+});
+
 vi.mock("../components/home/HomeTasksRail", () => ({
   HomeTasksRail: () => (
     <div data-comma-tasks-rail="live" data-testid="home-tasks-section" />
@@ -223,7 +258,10 @@ function HomeRouteUnderTest({
 
 const homeUi = (
   workspaceId?: string,
-  draftHandOver: { onRequestedDraftTaken?: () => void; requestedDraft?: string } = {}
+  draftHandOver: {
+    onRequestedDraftTaken?: () => void;
+    requestedDraft?: string;
+  } = {}
 ) => (
   <WorkspaceChatStateContext.Provider value={harness.chatState}>
     <Toaster />
@@ -233,6 +271,7 @@ const homeUi = (
 
 describe("HomeRoute startup draft", () => {
   beforeEach(() => {
+    setHomeDeskEnabled(false);
     harness.activeWorkspace = null;
     analytics.begin.mockClear();
     analytics.finish.mockClear();
@@ -294,7 +333,10 @@ describe("HomeRoute startup draft", () => {
         expect(harness.leaseChannel.send).toHaveBeenCalledWith("Send to B")
       );
       expect(harness.resolveWorkspaceChat).toHaveBeenCalledWith(
-        expect.objectContaining({ workspaceId: "workspace-b", exactWorkspace: true })
+        expect.objectContaining({
+          workspaceId: "workspace-b",
+          exactWorkspace: true,
+        })
       );
       expect(harness.retain).toHaveBeenCalledWith("workspace-b", "group-b", "chat-b");
       expect(harness.conversationChannel.send).not.toHaveBeenCalled();
@@ -667,7 +709,10 @@ describe("HomeRoute startup draft", () => {
     editor.blur();
 
     rerender(
-      homeUi(undefined, { onRequestedDraftTaken: taken, requestedDraft: "/lark " })
+      homeUi(undefined, {
+        onRequestedDraftTaken: taken,
+        requestedDraft: "/lark ",
+      })
     );
 
     await waitFor(() => expect(editor).toHaveTextContent(/^first\s+\/lark$/));
@@ -812,7 +857,10 @@ describe("HomeRoute startup draft", () => {
     {
       feedback: "Chat is temporarily unavailable",
       label: "resolver error",
-      state: { message: "Workspace resolution failed", status: "error" } as const,
+      state: {
+        message: "Workspace resolution failed",
+        status: "error",
+      } as const,
     },
   ])("keeps the complete Home composition for $label", async ({ feedback, state }) => {
     harness.chatState = state;
@@ -964,3 +1012,179 @@ function setRichEditorCaret(editor: HTMLElement, offset: number) {
   selection?.removeAllRanges();
   selection?.addRange(range);
 }
+
+/** A Task waiting for review, as the workspace Task list holds it. */
+const reviewTask = (workspaceId: string) => ({
+  activityStatus: "ready_for_review",
+  conversationId: "cnv_review",
+  groupId: "grp_chat",
+  id: `${workspaceId}:cnv_review`,
+  messages: [],
+  origin: undefined,
+  statusBucket: "needs_review",
+  title: "Approve the pricing page",
+  updatedAt: 1_796_000_000_000,
+  workspaceId,
+});
+
+describe("HomeRoute default Two-Hemisphere Home", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    harness.activeWorkspace = null;
+    harness.workspaceTasks = null;
+    harness.chatState = readyState();
+    harness.chatApi = {};
+    harness.homeConversationTarget = undefined;
+    harness.conversationState.activity = undefined;
+    harness.conversationState.assistantDraft = undefined;
+    harness.conversationState.draft = "";
+    harness.conversationState.errorKind = undefined;
+    harness.conversationState.messages = [];
+    harness.conversationState.pending = [];
+    harness.conversationState.status = "ready";
+  });
+
+  it("renders the Two-Hemisphere Home desk by default when no opt-out is stored", () => {
+    const core = createScriptedCore({
+      owns: () => true,
+    });
+    render(homeUi(), { wrapper: ({ children }) => core.wrap(children) });
+    expect(screen.getByTestId("home-first-principles")).toBeVisible();
+    // The decision deck takes Home's trailing rail; Router Chat keeps
+    // ConversationView's home layout without the classic Greet or Tasks rails.
+    const trailingRails = screen.getAllByTestId("home-tasks-rail");
+    expect(trailingRails).toHaveLength(1);
+    expect(
+      within(trailingRails[0]!).getByTestId("fp-deck-hemisphere")
+    ).toBeInTheDocument();
+    // Router Chat comes first in reading order, the deck after it.
+    expect(
+      screen
+        .getByTestId("fp-router-hemisphere")
+        .compareDocumentPosition(trailingRails[0]!) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(screen.queryByTestId("home-greet-rail")).toBeNull();
+  });
+
+  it("starts the deck afresh in another workspace, with no personal briefing in a Team one", async () => {
+    const user = userEvent.setup();
+    const source = {
+      appId: "linear",
+      appName: "Linear",
+      connectionId: "conn-linear",
+      enabled: true,
+      kind: "composio",
+      label: "Linear",
+    };
+    const briefing = {
+      workspace: "wsp_chat",
+      envelope: {
+        state: "fresh",
+        settings: {
+          autoEnableNewSources: true,
+          schedule: { enabled: true, hour: 8, minute: 0, timezone: "UTC" },
+          sourceRevision: 1,
+          sourcesCheckedAt: "2026-12-03T00:00:00Z",
+          sources: [source],
+        },
+        snapshot: {
+          cards: [
+            {
+              fallbackText: "Linear",
+              id: "linear-1",
+              items: [
+                {
+                  action: {
+                    label: "Use prompt",
+                    prompt: "Triage the Q1 launch issues",
+                    requiresConfirmation: true,
+                    type: "send_to_comma",
+                  },
+                  id: "row-1",
+                  parts: [
+                    {
+                      kind: "inline-link",
+                      link: {
+                        href: "https://linear.example.com/issue/GLASS-412",
+                        label: "Triage the Q1 launch issues",
+                        objective: "Triage the Q1 launch issues",
+                        sourceId: source.connectionId,
+                      },
+                    },
+                  ],
+                },
+              ],
+              sourceIds: [source.connectionId],
+              template: "text-list@1",
+              title: "Linear",
+            },
+          ],
+          generatedAt: 1_796_256_000_000,
+          generation: 1,
+          protocolVersion: 1,
+          sourceRevision: 1,
+          summary: [],
+          templateCatalogVersion: 1,
+          warnings: [],
+        },
+      },
+      failure: null,
+      discovering: false,
+      refreshing: false,
+    };
+    const core = createScriptedCore({
+      owns: () => true,
+      values: (topic) => (topic.topic === "recommendations" ? briefing : undefined),
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => core.wrap(children);
+    harness.activeWorkspace = { groupId: "grp_chat", id: "wsp_chat", name: "Lin" };
+    const view = render(homeUi("wsp_chat"), { wrapper });
+
+    const card = await screen.findByTestId("fp-card-routine:linear-1:row-1");
+    expect(
+      within(card).getByTestId("fp-primary-routine:linear-1:row-1")
+    ).toHaveTextContent("Ask Comma");
+    await user.click(within(card).getByTestId("fp-dismiss-routine:linear-1:row-1"));
+    expect(screen.getByTestId("fp-settled-banner")).toBeVisible();
+
+    // The Team workspace has neither this workspace's settled note nor the
+    // personal briefing.
+    harness.activeWorkspace = {
+      groupId: "grp_team",
+      id: "wsp_team",
+      kind: "team",
+      name: "Acme Corp",
+      orgName: "Acme Corp",
+    };
+    harness.chatState = {
+      ...readyState(),
+      groupId: "grp_team",
+      workspaceId: "wsp_team",
+    };
+    view.rerender(homeUi("wsp_team"));
+    expect(screen.getByTestId("home-first-principles")).toBeVisible();
+    expect(screen.queryByTestId("fp-settled-banner")).toBeNull();
+    expect(screen.queryByTestId("fp-card-routine:linear-1:row-1")).toBeNull();
+    // The dismiss made in the personal workspace went to it, not the Team one.
+    expect(core.sentTo("recommendations.dismiss")).toEqual([
+      {
+        workspace: "wsp_chat",
+        sourceId: "conn-linear",
+        sourceUrl: "https://linear.example.com/issue/GLASS-412",
+      },
+    ]);
+  });
+
+  it("keeps needs_review Tasks out of the right-hand Home deck", () => {
+    const core = createScriptedCore({ owns: () => true });
+    const wrapper = ({ children }: { children: ReactNode }) => core.wrap(children);
+    harness.activeWorkspace = { groupId: "grp_chat", id: "wsp_chat", name: "Lin" };
+    harness.workspaceTasks = {
+      result: { activeWorkspaceId: "wsp_chat" },
+      tasks: [reviewTask("wsp_chat")],
+    };
+    render(homeUi("wsp_chat"), { wrapper });
+    expect(screen.getByTestId("home-first-principles")).toBeVisible();
+    expect(screen.queryByTestId("fp-card-task:wsp_chat:cnv_review")).toBeNull();
+  });
+});

@@ -947,6 +947,55 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   def get_org_icon(_org_id), do: {:error, :not_found}
 
+  @doc "Comma Admin: one page of Organizations (`BridgeForTeams.CommaAdminOrgs`)."
+  defdelegate list_orgs_for_admin(params), to: BridgeForTeams.CommaAdminOrgs
+
+  @doc "Comma Admin: one Organization with its counts (`BridgeForTeams.CommaAdminOrgs`)."
+  defdelegate get_org_for_admin(org_id), to: BridgeForTeams.CommaAdminOrgs
+
+  @doc """
+  Records a member's block or unblock of a colleague (Comma Task requests to
+  their Team Workspace) in the org's audit log, as `team_workspace.colleague_blocked`
+  or `team_workspace.colleague_unblocked`.
+  """
+  @spec record_colleague_block(map()) :: :ok | {:error, term()}
+  def record_colleague_block(
+        %{org_id: org_id, action: action, comma_user_id: comma_user_id, workspace_id: ws} =
+          params
+      )
+      when action in ["blocked", "unblocked"] do
+    with {:ok, org_uuid} <- Ecto.UUID.cast(org_id),
+         {:ok, _audit} <-
+           BridgeForTeams.Observability.record_audit(%{
+             org_id: org_uuid,
+             actor_type: "user",
+             actor_user_id: uuid_or_nil(params[:actor_bft_user_id]),
+             action: "team_workspace.colleague_" <> action,
+             resource_type: "org_member",
+             resource_id: params[:colleague_bft_user_id],
+             result: "ok",
+             metadata: %{
+               "source" => "comma",
+               "comma_user_id" => comma_user_id,
+               "workspace_id" => ws
+             }
+           }) do
+      :ok
+    else
+      :error -> {:error, :invalid_params}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  def record_colleague_block(_params), do: {:error, :invalid_params}
+
+  defp uuid_or_nil(value) do
+    case Ecto.UUID.cast(value) do
+      {:ok, uuid} -> uuid
+      :error -> nil
+    end
+  end
+
   @doc "Find or create the BFT user for a registered Comma principal's verified email."
   @spec find_or_create_bft_user_for_comma_user(map()) :: {:ok, map()} | {:error, term()}
   def find_or_create_bft_user_for_comma_user(principal) do

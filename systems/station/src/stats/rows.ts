@@ -18,6 +18,8 @@ export type UsageRow = {
   output: number;
   /// At list prices, dollars; null for a model without one.
   cost: number | null;
+  /// The calls were made in fast mode. Left out when they were not.
+  fast?: boolean;
   /// Of an outside source with stations of its own (Comma's workspace): the one it was spent on, when not the
   /// one on this machine.
   station?: string;

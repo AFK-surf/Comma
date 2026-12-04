@@ -1,0 +1,1938 @@
+// Mini Apps (`clients/packages/core/src/miniapps.ts`): a Workspace's apps (the Apps list, an app's settings, its link
+// and grants), and the broker every opened app's frame calls through.
+//
+// The host opens an app (`MiniAppCmd::OpenSession`) under a key it makes and keeps: the session is bound to the app,
+// its Version and digest, the access path and the client (window) that opened it. Every effect the frame asks for is
+// one `MiniAppCmd::Invoke` naming that session: the app's identity comes from the session, never from the frame. The
+// broker allows only ops of the manifest's capabilities that this platform and viewer can use, applies the guest rules,
+// the viewer's grants (Once: kept on the Install or the app, or while the core runs for a link; Each time: a confirm in
+// the host's UI; None) and a per-app rate limit on this device, then maps the op to the app's own server routes
+// (`x-comma-app-via`), this device's storage, or an existing core call (a Task proposed through Home's Router chat).
+// What only the host can do (put text in the composer, the clipboard, a notification, an outside link, a file picker,
+// a device) is answered `host`: the core allowed it and the host does it. The bearer never reaches the frame: every
+// request is the core's, under its lease. Answers wait in `answers` until the host takes them (`take_mini_app_answers`).
+//
+// Bounds: one read per list or app shown (and per refresh); one request per call. At most 8 open sessions per client
+// and 64 in all (the oldest goes first); 60 invocations a minute per app on this device, 5 of them notifications.
+// Device storage: 1 MiB per app (32 KiB per value), for at most 128 apps per account (the least recently written go
+// first). Bundles kept in memory by digest: at most 8, 64 MiB in all (least recently used first).
+
+import "comma_protocol"
+import "json"
+
+///|
+/// What the host asks of Mini Apps.
+pub enum MiniAppCmd {
+  // The current workspace's apps (read again each time).
+  OpenApps
+  // An app's settings page: the app with its Versions and its link.
+  OpenApp(String)
+  // A link's token resolved to the app it opens.
+  ResolveLink(String)
+  // (session key, client, app, access path, platform mac | web | ios | android, the Version a Task's card pins)
+  OpenSession(String, String, String, comma_protocol::MiniAppVia, String, Option[Int64])
+  CloseSession(String)
+  // The session's bundle read (kept by digest).
+  LoadBundle(String)
+  // (session key, call id, op, its args as JSON, confirmed by the viewer)
+  Invoke(String, String, String, String, Bool)
+  // A Once capability granted by the viewer, then the call that asked for it made again: (session, capability, call,
+  // op, args).
+  GrantAndInvoke(String, String, String, String, String)
+  Create(String, String)
+  // (app, name, description, visibility)
+  Update(String, Option[String], Option[String], Option[String])
+  Disable(String)
+  Enable(String)
+  Delete(String)
+  Rollback(String, Int64)
+  // (app, group, conversation, review Version, Version, visibility)
+  Publish(String, String, String, Int64, Int64, Option[String])
+  LinkPublish(String)
+  LinkReset(String)
+  LinkRevoke(String)
+  SetGrants(String, ImmArray[String])
+  SetSecret(String, String, String)
+  DeleteSecret(String, String)
+  Install(String, Option[Int64])
+  Uninstall(String)
+  Report(String, String)
+  Remix(String)
+}
+
+// What a Mini Apps request's answer is for.
+enum MiniReq {
+  List(String)
+  // (workspace, app)
+  Detail(String, String)
+  LinkRead(String, String)
+  // (session key)
+  Open(String)
+  // (session key, digest)
+  Bundle(String, String)
+  // (session key, call id, op)
+  Invoke(String, String, String)
+  // (session key, capability, call, op, args)
+  Grant(String, String, String, String, String)
+  // (workspace, app, what the answer is: app | versions | gone | link | unlinked | secrets | none | remix)
+  Change(String, String, String)
+  Resolve(String)
+}
+
+///|
+/// Where an opened app is.
+#derive(Eq, Debug)
+pub enum MiniAppSessionStatus {
+  SessionOpening
+  SessionOpen
+  // The app could not be opened: its error code.
+  SessionFailed(String)
+}
+
+///|
+/// Where its bundle is.
+#derive(Eq, Debug)
+pub enum MiniAppBundleStatus {
+  BundleIdle
+  BundleLoading
+  BundleReady
+  BundleFailed(String)
+}
+
+struct MiniSession {
+  key : String
+  client : String
+  app_id : String
+  via : comma_protocol::MiniAppVia
+  platform : String
+  pinned : Option[Int64]
+  account : String
+  mut status : MiniAppSessionStatus
+  mut app : Option[comma_protocol::MiniApp]
+  mut version : Int64
+  mut digest : String
+  mut guest : Bool
+  mut viewer_id : String
+  mut viewer_name : String
+  mut viewer_avatar : Option[String]
+  mut grants : Array[String]
+  mut storage : Array[String]
+  mut paused : Bool
+  mut bundle : MiniAppBundleStatus
+}
+
+///|
+/// An app's settings page as read: the app, its Versions and its link (None: none, or not the owner's to see).
+pub struct MiniAppDetail {
+  // loading | ready | missing | failed
+  pub status : String
+  pub app : Option[comma_protocol::MiniApp]
+  pub versions : Array[comma_protocol::MiniAppVersion]
+  pub link : Option[comma_protocol::MiniAppLink]
+  pub error : Option[String]
+}
+
+///|
+/// A link resolved: loading, the app it opens and its Version, or why not.
+pub enum MiniAppLinkStatus {
+  LinkResolving
+  LinkResolved(comma_protocol::MiniApp, Int64)
+  LinkFailed(String)
+}
+
+struct MiniAppsState {
+  mut workspace : String
+  mut open : Bool
+  mut apps : Array[comma_protocol::MiniApp]
+  mut loaded : Bool
+  mut loading : Bool
+  mut error : Option[String]
+  details : Map[String, MiniAppDetail]
+  // The app shown on its settings page.
+  mut shown : String
+  // App ids with a change in flight, and the last change's refusal.
+  busy : Array[String]
+  mut action_error : Option[String]
+  mut remixed : Option[(String, String, String)]
+  links : Map[String, MiniAppLinkStatus]
+  sessions : Map[String, MiniSession]
+  // Session keys, oldest first.
+  order : Array[String]
+  // Grants a link viewer gave, kept while the core runs (account + app -> capabilities).
+  link_grants : Map[String, Array[String]]
+  // Invocation times per app on this device, the last minute's.
+  calls : Map[String, Array[Int64]]
+  notifies : Map[String, Array[Int64]]
+  bundles : Map[String, Array[comma_protocol::MiniAppFile]]
+  // Digests, least recently used first.
+  bundle_order : Array[String]
+  // Answers to calls the host has not taken: (session key, call id, the answer).
+  answers : Array[(String, String, comma_protocol::MiniAppAnswer)]
+}
+
+fn new_mini_apps() -> MiniAppsState {
+  MiniAppsState::{
+    workspace: "",
+    open: false,
+    apps: [],
+    loaded: false,
+    loading: false,
+    error: None,
+    details: Map::new(),
+    shown: "",
+    busy: [],
+    action_error: None,
+    remixed: None,
+    links: Map::new(),
+    sessions: Map::new(),
+    order: [],
+    link_grants: Map::new(),
+    calls: Map::new(),
+    notifies: Map::new(),
+    bundles: Map::new(),
+    bundle_order: [],
+    answers: [],
+  }
+}
+
+///|
+/// The Apps list as the core holds it.
+pub struct MiniAppsView {
+  pub workspace_id : Option[String]
+  pub apps : Array[comma_protocol::MiniApp]
+  pub loading : Bool
+  pub error : Option[String]
+  pub busy : Array[String]
+  pub action_error : Option[String]
+  // The last remix: (the new app, its Task's group, conversation).
+  pub remixed : Option[(String, String, String)]
+}
+
+///|
+/// An opened app as its host shows it.
+pub struct MiniAppSessionView {
+  pub key : String
+  pub status : MiniAppSessionStatus
+  pub app : Option[comma_protocol::MiniApp]
+  pub version : Int64
+  pub digest : String
+  pub guest : Bool
+  pub viewer_name : String
+  // The capabilities this platform and viewer can use, and those granted.
+  pub capabilities : Array[String]
+  pub grants : Array[String]
+  pub storage : Array[String]
+  pub backend : Bool
+  pub bundle : MiniAppBundleStatus
+}
+
+pub fn Core::version_mini_apps(self : Core) -> Int {
+  self.ver_mini
+}
+
+fn Core::bump_mini(self : Core) -> Unit {
+  self.ver_mini = self.ver_mini + 1
+}
+
+pub fn Core::mini_apps(self : Core) -> MiniAppsView {
+  let s = self.mini
+  MiniAppsView::{
+    workspace_id: if s.workspace == "" { None } else { Some(s.workspace) },
+    apps: s.apps,
+    loading: s.loading,
+    error: s.error,
+    busy: s.busy,
+    action_error: s.action_error,
+    remixed: s.remixed,
+  }
+}
+
+pub fn Core::mini_app_detail(self : Core, app : String) -> Option[MiniAppDetail] {
+  self.mini.details.get(app)
+}
+
+pub fn Core::mini_app_link(self : Core, token : String) -> Option[MiniAppLinkStatus] {
+  self.mini.links.get(token)
+}
+
+fn link_only(s : MiniSession) -> Bool {
+  match s.via {
+    comma_protocol::MiniAppVia::ViaLink(_) => true
+    _ => false
+  }
+}
+
+fn session_capabilities(s : MiniSession) -> Array[String] {
+  let out : Array[String] = []
+  match s.app {
+    Some(a) => {
+      for c in a.capabilities {
+        if comma_protocol::mini_app_capability_supported(c, s.platform, s.guest, link_only(s)) {
+          out.push(c)
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn session_grants(s : MiniSession) -> Array[String] {
+  let out : Array[String] = []
+  for g in s.grants {
+    if comma_protocol::mini_app_capability_supported(g, s.platform, s.guest, link_only(s)) {
+      out.push(g)
+    }
+  }
+  out
+}
+
+pub fn Core::mini_app_session(self : Core, key : String) -> Option[MiniAppSessionView] {
+  match self.mini.sessions.get(key) {
+    None => None
+    Some(s) =>
+    Some(MiniAppSessionView::{
+      key,
+      status: s.status,
+      app: s.app,
+      version: s.version,
+      digest: s.digest,
+      guest: s.guest,
+      viewer_name: s.viewer_name,
+      capabilities: session_capabilities(s),
+      grants: session_grants(s),
+      storage: s.storage,
+      backend: match s.app { Some(a) => a.has_backend; None => false },
+      bundle: s.bundle,
+    })
+  }
+}
+
+///|
+/// The opened app's init for its frame (`MiniAppSessionInfo` with the viewer, the theme the host adds): what the frame
+/// may know of itself; None until it is open.
+pub fn Core::mini_app_init(self : Core, key : String) -> Option[json::Json] {
+  match self.mini.sessions.get(key) {
+    Some(s) =>
+    match (s.status, s.app) {
+      (MiniAppSessionStatus::SessionOpen, Some(a)) => {
+        let strs = fn(xs : Array[String]) {
+          let out : Array[json::Json] = []
+          for x in xs {
+            out.push(comma_protocol::jstr(x))
+          }
+          json::Json::Array(out)
+        }
+        Some(comma_protocol::jobj([
+          ("session", comma_protocol::jstr(key)),
+          ("app", comma_protocol::jobj([("id", comma_protocol::jstr(a.id)), ("name", comma_protocol::jstr(a.name)), ("version", comma_protocol::jint(s.version))])),
+          ("version", comma_protocol::jint(s.version)),
+          ("digest", comma_protocol::jstr(s.digest)),
+          ("guest", json::Json::Bool(s.guest)),
+          ("viewer", comma_protocol::jobj([
+            ("id", comma_protocol::jstr(s.viewer_id)),
+            ("name", comma_protocol::jstr(s.viewer_name)),
+            ("avatarUrl", match s.viewer_avatar { Some(u) => comma_protocol::jstr(u); None => json::Json::Null }),
+            ("guest", json::Json::Bool(s.guest)),
+          ])),
+          ("capabilities", strs(session_capabilities(s))),
+          ("grants", strs(session_grants(s))),
+          ("storage", strs(s.storage)),
+          ("backend", json::Json::Bool(a.has_backend)),
+        ]))
+      }
+      _ => None
+    }
+    None => None
+  }
+}
+
+///|
+/// The session's bundle files, once read.
+pub fn Core::mini_app_files(self : Core, key : String) -> Option[Array[comma_protocol::MiniAppFile]] {
+  match self.mini.sessions.get(key) {
+    Some(s) => if s.bundle == MiniAppBundleStatus::BundleReady { self.mini.bundles.get(s.digest) } else { None }
+    None => None
+  }
+}
+
+///|
+/// The answers waiting for `key`'s frame, taken: (call id, the answer).
+pub fn Core::take_mini_app_answers(self : Core, key : String) -> Array[(String, comma_protocol::MiniAppAnswer)] {
+  let mine : Array[(String, comma_protocol::MiniAppAnswer)] = []
+  let rest : Array[(String, String, comma_protocol::MiniAppAnswer)] = []
+  for a in self.mini.answers {
+    if a.0 == key {
+      mine.push((a.1, a.2))
+    } else {
+      rest.push(a)
+    }
+  }
+  if mine.length() > 0 {
+    self.mini.answers.clear()
+    for a in rest {
+      self.mini.answers.push(a)
+    }
+  }
+  mine
+}
+
+///|
+/// Whether answers wait for any frame.
+pub fn Core::mini_app_answers_waiting(self : Core) -> Bool {
+  self.mini.answers.length() > 0
+}
+
+// --- Lifecycle -----------------------------------------------------------------------------------------------------
+
+// Another account (or none): nothing opened for the last one runs on (miniapps.ts:561).
+fn Core::forget_mini_apps(self : Core) -> Unit {
+  let s = self.mini
+  for k in s.sessions.keys() {
+    s.answers.push((k, "", comma_protocol::MiniAppAnswer::Refused("unavailable", "Signed out.")))
+  }
+  self.mini = new_mini_apps()
+  // (the frames still mounted are told their calls end)
+  for a in s.answers {
+    self.mini.answers.push(a)
+  }
+  self.bump_mini()
+}
+
+// The lease closed: nothing is in flight any more.
+fn Core::close_mini_apps(self : Core) -> Unit {
+  self.mini.loading = false
+  self.mini.busy.clear()
+  self.bump_mini()
+}
+
+// A lease opened: what is shown is read again.
+fn Core::reopen_mini_apps(self : Core) -> Unit {
+  if self.mini.open {
+    self.request_mini_list()
+  }
+  if self.mini.shown != "" {
+    self.request_mini_detail(self.mini.shown)
+  }
+}
+
+// --- Requests ------------------------------------------------------------------------------------------------------
+
+// A product request of Mini Apps under the current lease, with `extra` headers (the access path) and a body of
+// `content_type`; false when no lease is open.
+fn Core::mini_request(
+  self : Core,
+  method : String,
+  path : String,
+  body : Option[String],
+  content_type : String,
+  extra : Array[(String, String)],
+  req : MiniReq,
+  timeout~ : Int64 = comma_protocol::REQUEST_TIMEOUT_MS,
+  accept~ : String = "application/json",
+) -> Bool {
+  match self.lease() {
+    None => false
+    Some(lease) => {
+      let id = self.fresh_id()
+      let headers : Array[(String, String)] = [("accept", accept)]
+      for h in self.base_headers() {
+        if h.0 != "accept" {
+          headers.push(h)
+        }
+      }
+      for h in extra {
+        headers.push(h)
+      }
+      match body {
+        Some(_) => headers.push(("content-type", content_type))
+        None => ()
+      }
+      self.pending.set(id, Pending::Mini(lease.generation, req))
+      let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+      self.timeouts.set(id, t)
+      self.emit(Effect::Http(id, HttpRequest::{ method, path, headers, body, lease: Some(lease), credential: None }, timeout))
+      true
+    }
+  }
+}
+
+fn Core::mini_json(self : Core, method : String, path : String, body : Option[json::Json], req : MiniReq, extra~ : Array[(String, String)] = []) -> Bool {
+  let b = match body {
+    Some(j) => Some(comma_protocol::encode(j))
+    None => None
+  }
+  self.mini_request(method, path, b, "application/json", extra, req)
+}
+
+// An answer: its status, headers and body; or the error. `any_status`: every answer is the caller's (a backend's).
+fn Core::mini_answer(self : Core, r : HttpResult, timed_out : Bool, any_status : Bool) -> Result[(Int, Array[(String, String)], Bytes), comma_protocol::ApiError] {
+  match r {
+    HttpResult::Failed(msg) =>
+    if timed_out {
+      Err(comma_protocol::ApiError::{ code: "timeout", message: "took too long", status: None })
+    } else {
+      Err(comma_protocol::api_network_error(msg))
+    }
+    HttpResult::Answered(status, headers, body) =>
+    if (status >= 200 && status < 300) || any_status {
+      Ok((status, headers, body))
+    } else {
+      let parsed = comma_protocol::parse_body(body)
+      match comma_protocol::session_refusal(status, parsed) {
+        comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+        comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+        comma_protocol::SessionRefusal::NotSession => ()
+      }
+      Err(comma_protocol::api_refusal("", "", status, parsed))
+    }
+  }
+}
+
+fn json_of(r : Result[(Int, Array[(String, String)], Bytes), comma_protocol::ApiError]) -> Result[json::Json, comma_protocol::ApiError] {
+  match r {
+    Ok((status, _, body)) =>
+    match comma_protocol::parse_body(body) {
+      Some(v) => Ok(v)
+      None => if body.length() == 0 { Ok(json::Json::Null) } else { Err(comma_protocol::ApiError::{ code: "bad_response", message: "the answer was not JSON", status: Some(status) }) }
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn bad(e : comma_protocol::DecodeError) -> comma_protocol::ApiError {
+  comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: None }
+}
+
+fn Core::on_mini_http(self : Core, gen : Int, req : MiniReq, r : HttpResult, timed_out : Bool) -> Unit {
+  if gen != self.lease_gen() {
+    // (the lease the request went out under is gone: a frame waiting on it is told so)
+    match req {
+      MiniReq::Invoke(key, call, _) | MiniReq::Grant(key, _, call, _, _) => self.answer(key, call, comma_protocol::MiniAppAnswer::Refused("unavailable", "Signed out."))
+      _ => ()
+    }
+    return
+  }
+  let any_status = match req {
+    MiniReq::Invoke(_, _, op) => op == "backend.fetch"
+    _ => false
+  }
+  let got = self.mini_answer(r, timed_out, any_status)
+  match req {
+    MiniReq::List(ws) => self.on_mini_list(ws, json_of(got))
+    MiniReq::Detail(ws, app) => self.on_mini_detail(ws, app, json_of(got))
+    MiniReq::LinkRead(ws, app) => self.on_mini_link_read(ws, app, json_of(got))
+    MiniReq::Open(key) => self.on_mini_open(key, json_of(got))
+    MiniReq::Bundle(key, digest) => self.on_mini_bundle(key, digest, got)
+    MiniReq::Invoke(key, call, op) => self.on_mini_invoke(key, call, op, got)
+    MiniReq::Grant(key, cap, call, op, args) => self.on_mini_grant(key, cap, call, op, args, json_of(got))
+    MiniReq::Change(ws, app, kind) => self.on_mini_change(ws, app, kind, json_of(got))
+    MiniReq::Resolve(token) => self.on_mini_resolve(token, json_of(got))
+  }
+  self.bump_mini()
+}
+
+// --- Commands ------------------------------------------------------------------------------------------------------
+
+fn Core::on_mini_cmd(self : Core, c : MiniAppCmd) -> Unit {
+  match c {
+    MiniAppCmd::OpenApps => {
+      self.mini_workspace()
+      self.mini.open = true
+      self.request_mini_list()
+    }
+    MiniAppCmd::OpenApp(app) => {
+      self.mini_workspace()
+      self.mini.shown = app
+      self.request_mini_detail(app)
+    }
+    MiniAppCmd::ResolveLink(token) =>
+    if token != "" && token.length() <= 512 && self.mini_json("GET", comma_protocol::mini_app_link_path(token), None, MiniReq::Resolve(token)) {
+      self.mini.links.set(token, MiniAppLinkStatus::LinkResolving)
+    }
+    MiniAppCmd::OpenSession(key, client, app, via, platform, version) => self.open_mini_session(key, client, app, via, platform, version)
+    MiniAppCmd::CloseSession(key) => self.close_mini_session(key)
+    MiniAppCmd::LoadBundle(key) => self.load_mini_bundle(key)
+    MiniAppCmd::Invoke(key, call, op, args, confirmed) => self.invoke_mini(key, call, op, parse_args(args), confirmed)
+    MiniAppCmd::GrantAndInvoke(key, cap, call, op, args) => self.grant_mini(key, cap, call, op, args)
+    MiniAppCmd::Create(name, description) => {
+      self.mini_workspace()
+      let ws = self.mini.workspace
+      if ws == "" || name.trim() == "" || name.length() > 60 || description.length() > 4000 {
+        return
+      }
+      let pairs : Array[(String, json::Json)] = [("name", comma_protocol::jstr(name.trim()))]
+      if description != "" {
+        pairs.push(("description", comma_protocol::jstr(description)))
+      }
+      self.mini_change("POST", comma_protocol::mini_apps_path(ws), Some(comma_protocol::jobj(pairs)), "", "app")
+    }
+    MiniAppCmd::Update(app, name, description, visibility) => {
+      let pairs : Array[(String, json::Json)] = []
+      match name {
+        Some(n) => if n.trim() == "" || n.length() > 60 { return } else { pairs.push(("name", comma_protocol::jstr(n))) }
+        None => ()
+      }
+      match description {
+        Some(d) => if d.length() > 4000 { return } else { pairs.push(("description", comma_protocol::jstr(d))) }
+        None => ()
+      }
+      match visibility {
+        Some(v) => if v != "private" && v != "workspace" && v != "link" { return } else { pairs.push(("visibility", comma_protocol::jstr(v))) }
+        None => ()
+      }
+      self.mini_app_change("PATCH", app, "", Some(comma_protocol::jobj(pairs)), "app")
+    }
+    MiniAppCmd::Disable(app) => self.mini_app_change("POST", app, "/disable", Some(comma_protocol::jobj([])), "app")
+    MiniAppCmd::Enable(app) => self.mini_app_change("POST", app, "/enable", Some(comma_protocol::jobj([])), "app")
+    MiniAppCmd::Delete(app) => self.mini_app_change("DELETE", app, "", None, "gone")
+    MiniAppCmd::Rollback(app, version) => if version > 0L { self.mini_app_change("POST", app, "/rollback", Some(comma_protocol::jobj([("version", comma_protocol::jint(version))])), "versions") }
+    MiniAppCmd::Publish(app, group, conversation, review, version, visibility) => {
+      if group == "" || conversation == "" || review <= 0L || version <= 0L {
+        return
+      }
+      let pairs : Array[(String, json::Json)] = [
+        ("group_id", comma_protocol::jstr(group)),
+        ("conversation_id", comma_protocol::jstr(conversation)),
+        ("review_version", comma_protocol::jint(review)),
+        ("version", comma_protocol::jint(version)),
+      ]
+      match visibility {
+        Some(v) => if v == "private" || v == "workspace" || v == "link" { pairs.push(("visibility", comma_protocol::jstr(v))) } else { return }
+        None => ()
+      }
+      self.mini_app_change("POST", app, "/publish", Some(comma_protocol::jobj(pairs)), "versions")
+    }
+    MiniAppCmd::LinkPublish(app) => self.mini_app_change("PUT", app, "/link", Some(comma_protocol::jobj([])), "link")
+    MiniAppCmd::LinkReset(app) => self.mini_app_change("POST", app, "/link/reset", None, "link")
+    MiniAppCmd::LinkRevoke(app) => self.mini_app_change("DELETE", app, "/link", None, "unlinked")
+    MiniAppCmd::SetGrants(app, grants) => {
+      let list : Array[json::Json] = []
+      for g in grants.to_array() {
+        if g.length() <= 64 && comma_protocol::mini_app_capability_grant(g).is_some() && list.length() < 32 {
+          list.push(comma_protocol::jstr(g))
+        }
+      }
+      self.mini_app_change("PUT", app, "/grants", Some(comma_protocol::jobj([("grants", json::Json::Array(list))])), "grants")
+    }
+    MiniAppCmd::SetSecret(app, name, value) =>
+    if secret_name(name) && value != "" && value.length() <= 8192 {
+      self.mini_app_change("PUT", app, "/secrets/" + comma_protocol::enc(name), Some(comma_protocol::jobj([("value", comma_protocol::jstr(value))])), "secrets")
+    }
+    MiniAppCmd::DeleteSecret(app, name) => if secret_name(name) { self.mini_app_change("DELETE", app, "/secrets/" + comma_protocol::enc(name), None, "secrets") }
+    MiniAppCmd::Install(token, pinned) => {
+      self.mini_workspace()
+      let ws = self.mini.workspace
+      if ws == "" || token == "" || token.length() > 512 {
+        return
+      }
+      let pairs : Array[(String, json::Json)] = [("token", comma_protocol::jstr(token))]
+      match pinned {
+        Some(v) => if v > 0L { pairs.push(("pinned_version", comma_protocol::jint(v))) } else { return }
+        None => ()
+      }
+      self.mini_change("POST", comma_protocol::mini_apps_path(ws) + "/install", Some(comma_protocol::jobj(pairs)), "", "app")
+    }
+    MiniAppCmd::Uninstall(app) => self.mini_app_change("DELETE", app, "/install", None, "gone")
+    MiniAppCmd::Report(app, reason) =>
+    if reason.trim() != "" && reason.length() <= 2000 {
+      self.mini_app_change("POST", app, "/report", Some(comma_protocol::jobj([("reason", comma_protocol::jstr(reason))])), "none")
+    }
+    MiniAppCmd::Remix(token) => {
+      self.mini_workspace()
+      let ws = self.mini.workspace
+      if ws != "" && token != "" && token.length() <= 512 {
+        self.mini_change("POST", comma_protocol::mini_apps_path(ws) + "/remix", Some(comma_protocol::jobj([("token", comma_protocol::jstr(token))])), "", "remix")
+      }
+    }
+  }
+  self.bump_mini()
+}
+
+fn secret_name(name : String) -> Bool {
+  if name.length() < 1 || name.length() > 64 {
+    return false
+  }
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    let upper = c >= 65 && c <= 90
+    if !(upper || (i > 0 && ((c >= 48 && c <= 57) || c == 95))) {
+      return false
+    }
+  }
+  true
+}
+
+fn parse_args(text : String) -> json::Json {
+  match json::parse(text) {
+    Ok(v) =>
+    match v {
+      json::Json::Object(_) => v
+      _ => comma_protocol::jobj([])
+    }
+    Err(_) => comma_protocol::jobj([])
+  }
+}
+
+// The workspace Mini Apps work in: the current one (another one: what was shown of the last goes).
+fn Core::mini_workspace(self : Core) -> Unit {
+  let ws = self.current_workspace.unwrap_or("")
+  if ws != self.mini.workspace {
+    let s = self.mini
+    s.workspace = ws
+    s.apps = []
+    s.loaded = false
+    s.loading = false
+    s.error = None
+    s.details.clear()
+    s.shown = ""
+    s.busy.clear()
+    s.action_error = None
+  }
+}
+
+fn Core::request_mini_list(self : Core) -> Unit {
+  let s = self.mini
+  if s.loading || s.workspace == "" {
+    return
+  }
+  s.loading = self.mini_json("GET", comma_protocol::mini_apps_path(s.workspace), None, MiniReq::List(s.workspace))
+}
+
+fn Core::request_mini_detail(self : Core, app : String) -> Unit {
+  let ws = self.mini.workspace
+  if ws == "" || app == "" {
+    return
+  }
+  if self.mini_json("GET", comma_protocol::mini_app_path(ws, app), None, MiniReq::Detail(ws, app)) {
+    match self.mini.details.get(app) {
+      Some(_) => ()
+      None => self.mini.details.set(app, MiniAppDetail::{ status: "loading", app: None, versions: [], link: None, error: None })
+    }
+  }
+}
+
+// A change of one app the server answers (`#appChange`, `#linkChange`, `#secretChange`).
+fn Core::mini_app_change(self : Core, method : String, app : String, suffix : String, body : Option[json::Json], kind : String) -> Unit {
+  self.mini_workspace()
+  let ws = self.mini.workspace
+  if ws == "" || app == "" || self.mini.busy.contains(app) {
+    return
+  }
+  self.mini_change(method, comma_protocol::mini_app_path(ws, app) + suffix, body, app, kind)
+}
+
+fn Core::mini_change(self : Core, method : String, path : String, body : Option[json::Json], app : String, kind : String) -> Unit {
+  let ws = self.mini.workspace
+  if self.mini_json(method, path, body, MiniReq::Change(ws, app, kind)) {
+    if app != "" {
+      self.mini.busy.push(app)
+    }
+    self.mini.action_error = None
+  }
+}
+
+// --- Answers -------------------------------------------------------------------------------------------------------
+
+fn Core::on_mini_list(self : Core, ws : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let s = self.mini
+  if ws != s.workspace {
+    return
+  }
+  s.loading = false
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_mini_app_list(v, "$") {
+      Ok(apps) => {
+        s.apps = apps
+        s.loaded = true
+        s.error = None
+      }
+      Err(_) => s.error = Some("bad_response")
+    }
+    Err(e) => s.error = Some(e.code)
+  }
+}
+
+fn Core::on_mini_detail(self : Core, ws : String, app : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  if ws != self.mini.workspace {
+    return
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_mini_app_detail(v, "$") {
+      Ok((a, versions)) => {
+        let link = match self.mini.details.get(app) {
+          Some(d) => d.link
+          None => None
+        }
+        self.mini.details.set(app, MiniAppDetail::{ status: "ready", app: Some(a), versions, link, error: None })
+        // (only the owner's Workspace sees the link)
+        if a.workspace_id == ws {
+          let _ = self.mini_json("GET", comma_protocol::mini_app_path(ws, app) + "/link", None, MiniReq::LinkRead(ws, app))
+        }
+      }
+      Err(e) => self.mini.details.set(app, MiniAppDetail::{ status: "failed", app: None, versions: [], link: None, error: Some(e.to_string()) })
+    }
+    Err(e) =>
+    self.mini.details.set(app, MiniAppDetail::{
+      status: if e.status == Some(404) { "missing" } else { "failed" },
+      app: None,
+      versions: [],
+      link: None,
+      error: Some(e.code),
+    })
+  }
+}
+
+fn Core::on_mini_link_read(self : Core, ws : String, app : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  if ws != self.mini.workspace {
+    return
+  }
+  // (any refusal here shows none)
+  let link = match r {
+    Ok(v) =>
+    match comma_protocol::decode_mini_app_link_read(v, "$") {
+      Ok(l) => l
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+  match self.mini.details.get(app) {
+    Some(d) => self.mini.details.set(app, MiniAppDetail::{ ..d, link })
+    None => ()
+  }
+}
+
+// The app as the server answered it: every list and settings page of the Workspace shows it (`#applyApp`).
+fn Core::apply_mini_app(self : Core, ws : String, app : comma_protocol::MiniApp) -> Unit {
+  let s = self.mini
+  if ws != s.workspace {
+    return
+  }
+  let mut found = false
+  for a in s.apps {
+    if a.id == app.id {
+      found = true
+    }
+  }
+  // (a new app comes first)
+  let next : Array[comma_protocol::MiniApp] = if found { [] } else { [app] }
+  for a in s.apps {
+    next.push(if a.id == app.id { app } else { a })
+  }
+  s.apps = next
+  match s.details.get(app.id) {
+    Some(d) => s.details.set(app.id, MiniAppDetail::{ ..d, status: "ready", app: Some(app) })
+    None => ()
+  }
+}
+
+// The app left the Workspace (deleted or removed): `#gone`.
+fn Core::mini_app_gone(self : Core, app : String) -> Unit {
+  let s = self.mini
+  let next : Array[comma_protocol::MiniApp] = []
+  for a in s.apps {
+    if a.id != app {
+      next.push(a)
+    }
+  }
+  s.apps = next
+  match s.details.get(app) {
+    Some(_) => s.details.set(app, MiniAppDetail::{ status: "missing", app: None, versions: [], link: None, error: None })
+    None => ()
+  }
+}
+
+fn Core::on_mini_change(self : Core, ws : String, app : String, kind : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let s = self.mini
+  let rest : Array[String] = []
+  for b in s.busy {
+    if b != app {
+      rest.push(b)
+    }
+  }
+  s.busy.clear()
+  for b in rest {
+    s.busy.push(b)
+  }
+  if ws != s.workspace {
+    return
+  }
+  let v = match r {
+    Ok(v) => v
+    Err(e) => {
+      s.action_error = Some(e.code)
+      return
+    }
+  }
+  if kind == "app" || kind == "versions" || kind == "grants" {
+    match comma_protocol::decode_mini_app(v, "$") {
+      Ok(a) => {
+        self.apply_mini_app(ws, a)
+        if kind == "versions" {
+          // (a publish or rollback moves the live Version: the Versions are read again)
+          self.request_mini_detail(a.id)
+        }
+        if kind == "grants" {
+          // (a revoke takes effect on what runs now)
+          for k in s.sessions.keys() {
+            match s.sessions.get(k) {
+              Some(x) =>
+              if x.app_id == a.id && x.via == comma_protocol::MiniAppVia::ViaWorkspace(ws) {
+                x.grants = only_asked(a.grants, a.capabilities)
+              }
+              None => ()
+            }
+          }
+        }
+      }
+      Err(_) => s.action_error = Some("bad_response")
+    }
+  } else if kind == "gone" {
+    self.mini_app_gone(app)
+  } else if kind == "link" {
+    match comma_protocol::decode_mini_app_link(v, "$") {
+      Ok(l) =>
+      match s.details.get(app) {
+        Some(d) => s.details.set(app, MiniAppDetail::{ ..d, link: Some(l) })
+        None => ()
+      }
+      Err(_) => s.action_error = Some("bad_response")
+    }
+  } else if kind == "unlinked" {
+    match s.details.get(app) {
+      Some(d) => s.details.set(app, MiniAppDetail::{ ..d, link: None })
+      None => ()
+    }
+  } else if kind == "secrets" {
+    match comma_protocol::decode_mini_app_secrets(v, "$") {
+      Ok(secrets) => {
+        let next : Array[comma_protocol::MiniApp] = []
+        for a in s.apps {
+          next.push(if a.id == app { comma_protocol::MiniApp::{ ..a, secrets } } else { a })
+        }
+        s.apps = next
+        match s.details.get(app) {
+          Some(d) =>
+          match d.app {
+            Some(a) => s.details.set(app, MiniAppDetail::{ ..d, app: Some(comma_protocol::MiniApp::{ ..a, secrets }) })
+            None => ()
+          }
+          None => ()
+        }
+      }
+      Err(_) => s.action_error = Some("bad_response")
+    }
+  } else if kind == "remix" {
+    match v.get("app") {
+      Some(av) =>
+      match comma_protocol::decode_mini_app(av, "$.app") {
+        Ok(a) => {
+          self.apply_mini_app(ws, a)
+          let task = v.get("task").unwrap_or(json::Json::Null)
+          s.remixed = Some((a.id, task.get_str("group_id").unwrap_or(""), task.get_str("conversation_id").unwrap_or("")))
+        }
+        Err(_) => s.action_error = Some("bad_response")
+      }
+      None => s.action_error = Some("bad_response")
+    }
+  }
+}
+
+fn only_asked(grants : Array[String], capabilities : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for g in grants {
+    if capabilities.contains(g) && !out.contains(g) {
+      out.push(g)
+    }
+  }
+  out
+}
+
+fn Core::on_mini_resolve(self : Core, token : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let status = match r {
+    Ok(v) =>
+    match comma_protocol::decode_mini_app_link_resolve(v, "$") {
+      Ok((a, version)) => MiniAppLinkStatus::LinkResolved(a, version)
+      Err(_) => MiniAppLinkStatus::LinkFailed("bad_response")
+    }
+    Err(e) => MiniAppLinkStatus::LinkFailed(comma_protocol::mini_app_error_code(e.code, e.status))
+  }
+  self.mini.links.set(token, status)
+}
+
+// --- Opened apps ---------------------------------------------------------------------------------------------------
+
+fn Core::open_mini_session(self : Core, key : String, client : String, app : String, via : comma_protocol::MiniAppVia, platform : String, version : Option[Int64]) -> Unit {
+  if key == "" || app == "" || app.length() > 256 {
+    return
+  }
+  if platform != "mac" && platform != "web" && platform != "ios" && platform != "android" {
+    return
+  }
+  match version {
+    Some(v) => if v <= 0L { return }
+    None => ()
+  }
+  // (an open of a key still in use reopens it)
+  self.close_mini_session(key)
+  let s = self.mini
+  let session = MiniSession::{
+    key,
+    client,
+    app_id: app,
+    via,
+    platform,
+    pinned: version,
+    account: self.account_key,
+    status: MiniAppSessionStatus::SessionOpening,
+    app: None,
+    version: 0L,
+    digest: "",
+    guest: false,
+    viewer_id: "",
+    viewer_name: "",
+    viewer_avatar: None,
+    grants: [],
+    storage: [],
+    paused: false,
+    bundle: MiniAppBundleStatus::BundleIdle,
+  }
+  // (the client's oldest, then anyone's oldest, go first: `#keep`)
+  let mut own = 0
+  let mut oldest_own = ""
+  for k in s.order {
+    match s.sessions.get(k) {
+      Some(x) =>
+      if x.client == client {
+        if own == 0 {
+          oldest_own = k
+        }
+        own = own + 1
+      }
+      None => ()
+    }
+  }
+  if own >= comma_protocol::MINI_APP_MAX_SESSIONS_PER_CLIENT {
+    self.close_mini_session(oldest_own)
+  }
+  if s.order.length() >= comma_protocol::MINI_APP_MAX_SESSIONS {
+    self.close_mini_session(s.order[0])
+  }
+  s.sessions.set(key, session)
+  s.order.push(key)
+  let sent = self.mini_json("POST", comma_protocol::mini_app_runtime_path(app) + "/open", Some(comma_protocol::jobj([])), MiniReq::Open(key), extra=comma_protocol::mini_app_runtime_headers(via, version))
+  if !sent {
+    session.status = MiniAppSessionStatus::SessionFailed("signed_out")
+  }
+}
+
+fn Core::close_mini_session(self : Core, key : String) -> Unit {
+  let s = self.mini
+  match s.sessions.get(key) {
+    Some(_) => {
+      s.sessions.remove(key)
+      let rest : Array[String] = []
+      for k in s.order {
+        if k != key {
+          rest.push(k)
+        }
+      }
+      s.order.clear()
+      for k in rest {
+        s.order.push(k)
+      }
+    }
+    None => ()
+  }
+}
+
+fn Core::on_mini_open(self : Core, key : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let session = match self.mini.sessions.get(key) {
+    Some(x) => x
+    None => return
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_mini_app_open(v, "$") {
+      Ok(o) =>
+      if o.app.id != session.app_id {
+        session.status = MiniAppSessionStatus::SessionFailed("not_found")
+      } else {
+        let grants = only_asked(o.app.grants, o.app.capabilities)
+        match session.via {
+          comma_protocol::MiniAppVia::ViaWorkspace(_) => ()
+          _ => {
+            for g in self.mini.link_grants.get(session.account + "\u{0}" + session.app_id).unwrap_or([]) {
+              if !grants.contains(g) {
+                grants.push(g)
+              }
+            }
+          }
+        }
+        let mobile = session.platform == "ios" || session.platform == "android"
+        let storage : Array[String] = []
+        for sc in o.app.storage {
+          if !mobile || sc != "device" {
+            storage.push(sc)
+          }
+        }
+        session.app = Some(o.app)
+        session.version = o.version
+        session.digest = o.digest
+        session.guest = o.guest
+        session.viewer_id = o.viewer_id
+        session.viewer_name = if o.guest { "Guest" } else { o.viewer_name }
+        session.viewer_avatar = o.viewer_avatar
+        session.grants = grants
+        session.storage = storage
+        session.status = MiniAppSessionStatus::SessionOpen
+      }
+      Err(_) => session.status = MiniAppSessionStatus::SessionFailed("bad_response")
+    }
+    Err(e) => session.status = MiniAppSessionStatus::SessionFailed(comma_protocol::mini_app_error_code(e.code, e.status))
+  }
+}
+
+fn Core::load_mini_bundle(self : Core, key : String) -> Unit {
+  let s = self.mini
+  let session = match s.sessions.get(key) {
+    Some(x) => x
+    None => return
+  }
+  if session.status != MiniAppSessionStatus::SessionOpen || session.bundle == MiniAppBundleStatus::BundleLoading {
+    return
+  }
+  match s.bundles.get(session.digest) {
+    Some(_) => {
+      self.touch_bundle(session.digest)
+      session.bundle = MiniAppBundleStatus::BundleReady
+      return
+    }
+    None => ()
+  }
+  let path = comma_protocol::mini_app_bundle_path(session.via, session.app_id, session.version)
+  if self.mini_request("GET", path, None, "", [], MiniReq::Bundle(key, session.digest), timeout=comma_protocol::MINI_APP_BUNDLE_TIMEOUT_MS, accept="application/x-tar") {
+    session.bundle = MiniAppBundleStatus::BundleLoading
+  } else {
+    session.bundle = MiniAppBundleStatus::BundleFailed("signed_out")
+  }
+}
+
+fn drop_first(xs : Array[String]) -> Unit {
+  let rest : Array[String] = []
+  for i, x in xs {
+    if i > 0 {
+      rest.push(x)
+    }
+  }
+  xs.clear()
+  for x in rest {
+    xs.push(x)
+  }
+}
+
+fn Core::touch_bundle(self : Core, digest : String) -> Unit {
+  let s = self.mini
+  let rest : Array[String] = []
+  for d in s.bundle_order {
+    if d != digest {
+      rest.push(d)
+    }
+  }
+  rest.push(digest)
+  s.bundle_order.clear()
+  for d in rest {
+    s.bundle_order.push(d)
+  }
+}
+
+// `#cacheBundle`: kept by digest, the least recently used going first past 8 or 64 MiB.
+fn Core::cache_bundle(self : Core, digest : String, files : Array[comma_protocol::MiniAppFile]) -> Unit {
+  let s = self.mini
+  if comma_protocol::mini_app_bundle_size(files) > comma_protocol::MINI_APP_BUNDLE_CACHE_BYTES {
+    return
+  }
+  s.bundles.set(digest, files)
+  self.touch_bundle(digest)
+  let mut total = 0
+  for d in s.bundle_order {
+    match s.bundles.get(d) {
+      Some(f) => total = total + comma_protocol::mini_app_bundle_size(f)
+      None => ()
+    }
+  }
+  while s.bundle_order.length() > comma_protocol::MINI_APP_BUNDLE_CACHE_ENTRIES || total > comma_protocol::MINI_APP_BUNDLE_CACHE_BYTES {
+    let oldest = s.bundle_order[0]
+    match s.bundles.get(oldest) {
+      Some(f) => total = total - comma_protocol::mini_app_bundle_size(f)
+      None => ()
+    }
+    s.bundles.remove(oldest)
+    drop_first(s.bundle_order)
+  }
+}
+
+fn Core::on_mini_bundle(self : Core, key : String, digest : String, r : Result[(Int, Array[(String, String)], Bytes), comma_protocol::ApiError]) -> Unit {
+  let status = match r {
+    Ok((_, _, body)) =>
+    match comma_protocol::mini_app_bundle(body) {
+      Ok(files) => {
+        self.cache_bundle(digest, files)
+        MiniAppBundleStatus::BundleReady
+      }
+      Err(why) => MiniAppBundleStatus::BundleFailed("invalid: " + why)
+    }
+    Err(e) => MiniAppBundleStatus::BundleFailed(comma_protocol::mini_app_error_code(e.code, e.status))
+  }
+  // (every session of the digest that waits for it)
+  let s = self.mini
+  for k in s.sessions.keys() {
+    match s.sessions.get(k) {
+      Some(x) =>
+      if x.digest == digest && (k == key || x.bundle == MiniAppBundleStatus::BundleLoading) {
+        x.bundle = match status {
+          MiniAppBundleStatus::BundleReady => if s.bundles.get(digest).is_some() { MiniAppBundleStatus::BundleReady } else { MiniAppBundleStatus::BundleFailed("too_large") }
+          other => other
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+// --- The broker ----------------------------------------------------------------------------------------------------
+
+fn Core::answer(self : Core, key : String, call : String, a : comma_protocol::MiniAppAnswer) -> Unit {
+  self.mini.answers.push((key, call, a))
+  self.bump_mini()
+}
+
+// Counts a call against the app's minute on this device: false past the bound (`#admit`).
+fn Core::admit(self : Core, bucket : Map[String, Array[Int64]], app : String, limit : Int) -> Bool {
+  let now = self.now
+  let recent : Array[Int64] = []
+  for t in bucket.get(app).unwrap_or([]) {
+    if now - t < 60000L {
+      recent.push(t)
+    }
+  }
+  if recent.length() >= limit {
+    bucket.set(app, recent)
+    return false
+  }
+  recent.push(now)
+  bucket.set(app, recent)
+  // (apps that went quiet leave the map)
+  if bucket.length() > 256 {
+    for k in bucket.keys() {
+      let mut live = false
+      for t in bucket.get(k).unwrap_or([]) {
+        if now - t < 60000L {
+          live = true
+        }
+      }
+      if !live {
+        bucket.remove(k)
+      }
+    }
+  }
+  true
+}
+
+fn refused(code : String, message : String) -> comma_protocol::MiniAppAnswer {
+  comma_protocol::MiniAppAnswer::Refused(code, message)
+}
+
+fn storage_op(op : String) -> Option[(String, String)] {
+  if !op.starts_with("storage.") {
+    return None
+  }
+  let parts = op.split(".")
+  let xs : Array[String] = []
+  for p in parts {
+    xs.push(p.to_string())
+  }
+  if xs.length() != 3 {
+    return None
+  }
+  let area = xs[1]
+  let action = xs[2]
+  if (area == "app" || area == "user" || area == "device") && (action == "get" || action == "put" || action == "delete" || action == "list") {
+    Some((area, action))
+  } else {
+    None
+  }
+}
+
+fn Core::invoke_mini(self : Core, key : String, call : String, op : String, args : json::Json, confirmed : Bool) -> Unit {
+  let session = match self.mini.sessions.get(key) {
+    Some(x) => if x.status == MiniAppSessionStatus::SessionOpen { x } else { return self.answer(key, call, refused("invalid", "The app is not open here.")) }
+    None => return self.answer(key, call, refused("invalid", "The app is not open here."))
+  }
+  if op == "" || op.length() > 64 {
+    return self.answer(key, call, refused("invalid", "op is required"))
+  }
+  if session.paused {
+    return self.answer(key, call, refused("app_paused", "This app is paused."))
+  }
+  if !self.admit(self.mini.calls, session.app_id, comma_protocol::MINI_APP_RATE_PER_MINUTE) {
+    return self.answer(key, call, refused("rate_limited", "Too many calls; wait a minute."))
+  }
+  match self.route_mini(session, call, op, args, confirmed) {
+    Some(a) => self.answer(key, call, a)
+    // (a request went out: its answer answers the call)
+    None => ()
+  }
+}
+
+// What the call answers now, or None when a request went out for it (`#route`, miniapps.ts:1480).
+fn Core::route_mini(self : Core, session : MiniSession, call : String, op : String, args : json::Json, confirmed : Bool) -> Option[comma_protocol::MiniAppAnswer] {
+  let app = match session.app {
+    Some(a) => a
+    None => return Some(refused("invalid", "The app is not open here."))
+  }
+  match storage_op(op) {
+    Some((area, action)) => {
+      if !session.storage.contains(area) {
+        return Some(refused("unsupported", "The app's manifest has no " + area + " storage."))
+      }
+      return self.mini_storage(session, call, op, area, action, args)
+    }
+    None => ()
+  }
+  if op == "backend.fetch" {
+    if !app.has_backend {
+      return Some(refused("unsupported", "The app has no backend."))
+    }
+    return self.mini_backend(session, call, args)
+  }
+  let capability = match comma_protocol::mini_app_capability_of(op) {
+    Some(c) => c
+    None => return Some(refused("unsupported", op + " is not an op."))
+  }
+  if !app.capabilities.contains(capability) {
+    return Some(refused("not_granted", "The app's manifest does not ask for " + capability + "."))
+  }
+  if !comma_protocol::mini_app_capability_supported(capability, session.platform, session.guest, link_only(session)) {
+    return Some(refused("unsupported", capability + " is not available here."))
+  }
+  if session.guest && capability == "ai.chat" {
+    return Some(refused("signup_required", "Sign up to use AI in apps."))
+  }
+  if session.guest && capability == "web.search" {
+    return Some(refused("signup_required", "Sign up to search the web in apps."))
+  }
+  let grant = comma_protocol::mini_app_capability_grant(capability).unwrap_or("none")
+  if grant == "once" && !session.grants.contains(capability) {
+    return Some(comma_protocol::MiniAppAnswer::NeedsGrant(capability))
+  }
+  match comma_protocol::mini_app_check_args(op, args) {
+    Some(why) => return Some(refused("invalid", why))
+    None => ()
+  }
+  if grant == "each" && !confirmed {
+    return Some(comma_protocol::MiniAppAnswer::NeedsConfirm(capability, op, args))
+  }
+  let headers = comma_protocol::mini_app_runtime_headers(session.via, session.pinned)
+  let runtime = comma_protocol::mini_app_runtime_path(app.id)
+  let req = MiniReq::Invoke(session.key, call, op)
+  let went = fn(sent : Bool) -> Option[comma_protocol::MiniAppAnswer] {
+    if sent { None } else { Some(refused("unavailable", "Signed out.")) }
+  }
+  if op == "viewer" {
+    Some(comma_protocol::MiniAppAnswer::Done(comma_protocol::jobj([
+      ("id", comma_protocol::jstr(session.viewer_id)),
+      ("name", comma_protocol::jstr(session.viewer_name)),
+      ("avatarUrl", match session.viewer_avatar { Some(u) => comma_protocol::jstr(u); None => json::Json::Null }),
+      ("guest", json::Json::Bool(session.guest)),
+    ])))
+  } else if op == "ai.decide" {
+    went(self.mini_json("POST", runtime + "/ai/decide", Some(args), req, extra=headers))
+  } else if op == "web.search" {
+    went(self.mini_json("POST", runtime + "/web/search", Some(comma_protocol::jobj([("query", comma_protocol::jstr(args.get_str("query").unwrap_or("").trim()))])), req, extra=headers))
+  } else if op == "ai.chat" {
+    went(self.mini_json("POST", runtime + "/ai/chat", Some(comma_protocol::jobj([("messages", args.get("messages").unwrap_or(json::Json::Array([])))])), req, extra=headers))
+  } else if op == "tasks.propose" {
+    // (through Home's Router chat, as `quickChat.send`)
+    self.send_home(args.get_str("text").unwrap_or(""))
+    Some(comma_protocol::MiniAppAnswer::Done(comma_protocol::jobj([("created", json::Json::Bool(true))])))
+  } else if op == "drive.list" || op == "drive.read" || op == "drive.write" || op == "drive.delete" {
+    self.mini_drive(session, call, op, args)
+  } else if op == "notify" {
+    if !self.admit(self.mini.notifies, app.id, comma_protocol::MINI_APP_NOTIFY_PER_MINUTE) {
+      Some(refused("rate_limited", "Too many notifications."))
+    } else {
+      Some(comma_protocol::MiniAppAnswer::ForHost(op, args))
+    }
+  } else {
+    // chat.draft, clipboard.write, files.pick, links.open, calendar.events and the device capabilities: the host's own
+    // effects.
+    Some(comma_protocol::MiniAppAnswer::ForHost(op, args))
+  }
+}
+
+fn query_of(pairs : Array[(String, String)]) -> String {
+  let sb = StringBuilder::new()
+  for i, p in pairs {
+    sb.write_string(if i == 0 { "?" } else { "&" })
+    sb.write_string(comma_protocol::enc(p.0))
+    sb.write_string("=")
+    sb.write_string(comma_protocol::enc(p.1))
+  }
+  sb.to_string()
+}
+
+// The app's own Drive folder (`Apps/<app name>/`), which the server confines it to (`#drive`).
+fn Core::mini_drive(self : Core, session : MiniSession, call : String, op : String, args : json::Json) -> Option[comma_protocol::MiniAppAnswer] {
+  let mut path = args.get_str("path").unwrap_or("")
+  while path.starts_with("/") {
+    path = path.slice(1, path.length())
+  }
+  let base = comma_protocol::mini_app_runtime_path(session.app_id) + "/drive"
+  let headers = comma_protocol::mini_app_runtime_headers(session.via, session.pinned)
+  let req = MiniReq::Invoke(session.key, call, op)
+  let q = query_of([("path", path)])
+  let sent = if op == "drive.list" {
+    self.mini_json("GET", base + q, None, req, extra=headers)
+  } else if op == "drive.delete" {
+    self.mini_json("DELETE", base + "/file" + q, None, req, extra=headers)
+  } else if op == "drive.read" {
+    self.mini_request("GET", base + "/file" + q, None, "", headers, req, timeout=comma_protocol::MINI_APP_DRIVE_TIMEOUT_MS, accept="*/*")
+  } else {
+    // (text: the host's web view hands the core text; bytes come as `{"$bytes": base64}` and go as their text)
+    let text = match args.get("data") {
+      Some(json::Json::Str(t)) => t
+      _ => return Some(refused("invalid", "Drive files written from this host are text."))
+    }
+    if text.to_bytes().length() > comma_protocol::MINI_APP_DRIVE_MAX_BYTES {
+      return Some(refused("quota_exceeded", "A Drive file is at most 20 MiB."))
+    }
+    self.mini_request("PUT", base + "/file" + q, Some(text), "text/plain; charset=utf-8", headers, req, timeout=comma_protocol::MINI_APP_DRIVE_TIMEOUT_MS)
+  }
+  if sent { None } else { Some(refused("unavailable", "Signed out.")) }
+}
+
+// `backend.fetch` (`#backend`): a request to the app's backend through Comma, which answers as the backend did.
+fn Core::mini_backend(self : Core, session : MiniSession, call : String, args : json::Json) -> Option[comma_protocol::MiniAppAnswer] {
+  let raw = match args.get("path") {
+    Some(json::Json::Str(p)) => p
+    _ => return Some(refused("invalid", "path is required"))
+  }
+  if raw.length() > 2048 || raw.contains("\\") || raw.contains("://") || raw.starts_with("//") {
+    return Some(refused("invalid", "path stays inside the backend"))
+  }
+  let mut p = raw
+  while p.starts_with("/") {
+    p = p.slice(1, p.length())
+  }
+  let mut cut = p.length()
+  for i in 0..<p.length() {
+    let c = p.code_unit_at(i)
+    if c == 63 || c == 35 {
+      cut = i
+      break
+    }
+  }
+  for seg in p.slice(0, cut).split("/") {
+    if seg.to_string() == ".." {
+      return Some(refused("invalid", "path stays inside the backend"))
+    }
+  }
+  // (a fragment never goes to the server)
+  let mut target = p
+  let hash = target.index_of("#")
+  if hash >= 0 {
+    target = target.slice(0, hash)
+  }
+  let method = comma_protocol::ascii_upper(args.get_str("method").unwrap_or("GET"))
+  if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(method) {
+    return Some(refused("invalid", "method is not one a backend takes"))
+  }
+  let body = match args.get("body") {
+    None | Some(json::Json::Null) => ""
+    Some(json::Json::Str(t)) => t
+    _ => return Some(refused("invalid", "body is text"))
+  }
+  if body.to_bytes().length() > comma_protocol::MINI_APP_BACKEND_MAX_BODY {
+    return Some(refused("invalid", "body is at most 1 MiB"))
+  }
+  let headers = comma_protocol::mini_app_runtime_headers(session.via, session.pinned)
+  headers.push(("x-comma-app-method", method))
+  let mut content_type = ""
+  match args.get("headers") {
+    Some(json::Json::Object(o)) => {
+      for e in o.entries() {
+        if comma_protocol::ascii_lower(e.0) == "content-type" {
+          match e.1 {
+            json::Json::Str(t) => if t.length() <= 256 { content_type = t }
+            _ => ()
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  let path = comma_protocol::mini_app_runtime_path(session.app_id) + "/backend/" + target
+  let sent = self.mini_request("POST", path, Some(body), if content_type == "" { "application/octet-stream" } else { content_type }, headers, MiniReq::Invoke(session.key, call, "backend.fetch"))
+  if sent { None } else { Some(refused("unavailable", "Signed out.")) }
+}
+
+fn header_of(headers : Array[(String, String)], name : String) -> Option[String] {
+  comma_protocol::header_value(headers, name)
+}
+
+// A runtime answer to a call.
+fn Core::on_mini_invoke(self : Core, key : String, call : String, op : String, r : Result[(Int, Array[(String, String)], Bytes), comma_protocol::ApiError]) -> Unit {
+  let answer = match r {
+    Err(e) => {
+      // (a storage read of a key not there is no value, not an error)
+      if op.starts_with("storage.") && op.ends_with(".get") && e.status == Some(404) && e.code == "not_found" {
+        comma_protocol::MiniAppAnswer::Done(json::Json::Null)
+      } else {
+        self.mini_failed(key, e.code, e.status, e.message)
+      }
+    }
+    Ok((status, headers, body)) =>
+    if op == "backend.fetch" {
+      self.backend_answer(key, status, headers, body)
+    } else if op == "drive.read" {
+      comma_protocol::MiniAppAnswer::Done(comma_protocol::jobj([
+        ("data", comma_protocol::mini_app_bytes_json(body)),
+        ("mime", comma_protocol::jstr(header_of(headers, "content-type").unwrap_or("application/octet-stream"))),
+      ]))
+    } else {
+      let v = match comma_protocol::parse_body(body) {
+        Some(v) => v
+        None => json::Json::Null
+      }
+      runtime_value(op, v)
+    }
+  }
+  self.answer(key, call, answer)
+}
+
+// A refusal as the app's error; a paused app's every session stops until it opens again.
+fn Core::mini_failed(self : Core, key : String, code : String, status : Option[Int], message : String) -> comma_protocol::MiniAppAnswer {
+  let c = comma_protocol::mini_app_error_code(code, status)
+  if c == "app_paused" {
+    match self.mini.sessions.get(key) {
+      Some(x) => {
+        for k in self.mini.sessions.keys() {
+          match self.mini.sessions.get(k) {
+            Some(y) => if y.app_id == x.app_id { y.paused = true }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  refused(c, message)
+}
+
+fn Core::backend_answer(self : Core, key : String, status : Int, headers : Array[(String, String)], body : Bytes) -> comma_protocol::MiniAppAnswer {
+  // (Comma's own refusals; any other answer is the backend's)
+  if status == 402 || status == 403 || status == 429 || status == 503 {
+    let code = match comma_protocol::parse_body(body) {
+      Some(v) => v.get_str("error").unwrap_or("")
+      None => ""
+    }
+    if (status == 402 && code == "app_paused") || (status == 403 && (code == "not_granted" || code == "signup_required")) || (status == 429 && code == "rate_limited") || (status == 503 && code == "temporarily_unavailable") {
+      return self.mini_failed(key, code, Some(status), "The backend answered " + status.to_string())
+    }
+  }
+  let hs : Array[(String, json::Json)] = []
+  match header_of(headers, "content-type") {
+    Some(t) => hs.push(("content-type", comma_protocol::jstr(t)))
+    None => ()
+  }
+  comma_protocol::MiniAppAnswer::Done(comma_protocol::jobj([
+    ("status", comma_protocol::jint(status.to_int64())),
+    ("headers", comma_protocol::jobj(hs)),
+    ("body", comma_protocol::mini_app_bytes_json(body)),
+  ]))
+}
+
+// A runtime route's answer as the app's value.
+fn runtime_value(op : String, v : json::Json) -> comma_protocol::MiniAppAnswer {
+  let done = fn(x : json::Json) { comma_protocol::MiniAppAnswer::Done(x) }
+  if op == "web.search" {
+    let out : Array[json::Json] = []
+    for r in v.get_array("results").unwrap_or([]) {
+      if out.length() < 5 {
+        out.push(comma_protocol::jobj([
+          ("title", comma_protocol::jstr(r.get_str("title").unwrap_or(""))),
+          ("url", comma_protocol::jstr(r.get_str("url").unwrap_or(""))),
+          ("text", comma_protocol::jstr(r.get_str("text").unwrap_or(""))),
+        ]))
+      }
+    }
+    done(json::Json::Array(out))
+  } else if op == "ai.chat" {
+    match v.get("message") {
+      Some(m) =>
+      match m.get_str("content") {
+        Some(c) => done(comma_protocol::jobj([("role", comma_protocol::jstr("assistant")), ("content", comma_protocol::jstr(c))]))
+        None => refused("failed", "The answer was not a message.")
+      }
+      None => refused("failed", "The answer was not a message.")
+    }
+  } else if op == "drive.list" {
+    let out : Array[json::Json] = []
+    for e in v.get_array("data").unwrap_or([]) {
+      out.push(comma_protocol::jobj([
+        ("name", comma_protocol::jstr(e.get_str("name").unwrap_or(""))),
+        ("kind", comma_protocol::jstr(if e.get_str("kind") == Some("dir") { "folder" } else { "file" })),
+        ("size", match e.get_i64("size") { Some(n) => comma_protocol::jint(n); None => json::Json::Null }),
+        ("updatedAt", match e.get_str("updated_at") { Some(t) => comma_protocol::jstr(t); None => json::Json::Null }),
+      ]))
+    }
+    done(json::Json::Array(out))
+  } else if op == "drive.write" || op == "drive.delete" || op.ends_with(".delete") {
+    done(json::Json::Null)
+  } else if op.ends_with(".get") {
+    done(comma_protocol::jobj([("value", v.get("value").unwrap_or(json::Json::Null)), ("version", comma_protocol::jint(v.get_i64("version").unwrap_or(0L)))]))
+  } else if op.ends_with(".put") {
+    done(comma_protocol::jobj([("version", comma_protocol::jint(v.get_i64("version").unwrap_or(0L)))]))
+  } else if op.ends_with(".list") {
+    let items : Array[json::Json] = []
+    for d in v.get_array("data").unwrap_or([]) {
+      items.push(comma_protocol::jobj([
+        ("key", comma_protocol::jstr(d.get_str("key").unwrap_or(""))),
+        ("value", d.get("value").unwrap_or(json::Json::Null)),
+        ("version", comma_protocol::jint(d.get_i64("version").unwrap_or(0L))),
+      ]))
+    }
+    done(comma_protocol::jobj([("items", json::Json::Array(items)), ("hasMore", json::Json::Bool(v.get_bool("has_more").unwrap_or(false)))]))
+  } else {
+    // (ai.decide: the decision as the server gave it)
+    done(v)
+  }
+}
+
+// --- Grants --------------------------------------------------------------------------------------------------------
+
+fn Core::grant_mini(self : Core, key : String, capability : String, call : String, op : String, args : String) -> Unit {
+  let session = match self.mini.sessions.get(key) {
+    Some(x) => if x.status == MiniAppSessionStatus::SessionOpen { x } else { return self.answer(key, call, refused("invalid", "The app is not open here.")) }
+    None => return self.answer(key, call, refused("invalid", "The app is not open here."))
+  }
+  let app = match session.app {
+    Some(a) => a
+    None => return self.answer(key, call, refused("invalid", "The app is not open here."))
+  }
+  if comma_protocol::mini_app_capability_grant(capability) != Some("once") || !app.capabilities.contains(capability) || !comma_protocol::mini_app_capability_supported(capability, session.platform, session.guest, link_only(session)) {
+    return self.answer(key, call, refused("invalid", "capability is not one the app asks for"))
+  }
+  let next = session.grants.copy()
+  if !next.contains(capability) {
+    next.push(capability)
+  }
+  match session.via {
+    comma_protocol::MiniAppVia::ViaWorkspace(ws) => {
+      let list : Array[json::Json] = []
+      for g in next {
+        list.push(comma_protocol::jstr(g))
+      }
+      let sent = self.mini_json("PUT", comma_protocol::mini_app_path(ws, app.id) + "/grants", Some(comma_protocol::jobj([("grants", json::Json::Array(list))])), MiniReq::Grant(key, capability, call, op, args))
+      if !sent {
+        self.answer(key, call, refused("unavailable", "Signed out."))
+      }
+    }
+    _ => {
+      // (a link or collaboration without an Install: the grant lasts while the core runs)
+      let k = session.account + "\u{0}" + app.id
+      let kept = self.mini.link_grants.get(k).unwrap_or([])
+      if !kept.contains(capability) {
+        kept.push(capability)
+      }
+      self.mini.link_grants.set(k, kept)
+      self.apply_grants(session, next)
+      self.invoke_mini(key, call, op, parse_args(args), false)
+    }
+  }
+}
+
+fn Core::apply_grants(self : Core, session : MiniSession, grants : Array[String]) -> Unit {
+  for k in self.mini.sessions.keys() {
+    match self.mini.sessions.get(k) {
+      Some(x) =>
+      if x.app_id == session.app_id && x.account == session.account {
+        match x.app {
+          Some(a) => x.grants = only_asked(grants, a.capabilities)
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+fn Core::on_mini_grant(self : Core, key : String, capability : String, call : String, op : String, args : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let session = match self.mini.sessions.get(key) {
+    Some(x) => x
+    None => return self.answer(key, call, refused("invalid", "The app is not open here."))
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_mini_app(v, "$") {
+      Ok(a) => {
+        match session.via {
+          comma_protocol::MiniAppVia::ViaWorkspace(ws) => self.apply_mini_app(ws, a)
+          _ => ()
+        }
+        self.apply_grants(session, a.grants)
+        if session.grants.contains(capability) {
+          self.invoke_mini(key, call, op, parse_args(args), false)
+        } else {
+          self.answer(key, call, refused("not_granted", capability + " was not granted."))
+        }
+      }
+      Err(_) => self.answer(key, call, refused("failed", "The grant's answer was not an app."))
+    }
+    Err(e) => self.answer(key, call, self.mini_failed(key, e.code, e.status, e.message))
+  }
+}
+
+// --- Storage -------------------------------------------------------------------------------------------------------
+
+fn Core::mini_storage(self : Core, session : MiniSession, call : String, op : String, area : String, action : String, args : json::Json) -> Option[comma_protocol::MiniAppAnswer] {
+  let key = args.get_str("key").unwrap_or("")
+  if action != "list" && !comma_protocol::mini_app_storage_key(key) {
+    return Some(refused("invalid", "key is 1–256 letters, digits and ._/-"))
+  }
+  let headers = comma_protocol::mini_app_runtime_headers(session.via, session.pinned)
+  let base = comma_protocol::mini_app_runtime_path(session.app_id) + "/storage/" + area
+  let req = MiniReq::Invoke(session.key, call, op)
+  let gone = Some(refused("unavailable", "Signed out."))
+  if action == "list" {
+    let prefix = args.get("prefix")
+    let after = args.get("after")
+    let limit = match args.get("limit") {
+      None => 100L
+      Some(json::Json::Int(n)) => n
+      _ => -1L
+    }
+    let bad_text = fn(x : Option[json::Json]) {
+      match x {
+        None => false
+        Some(json::Json::Str(t)) => t.length() > 256
+        _ => true
+      }
+    }
+    if bad_text(prefix) || bad_text(after) || limit < 1L || limit > 1000L {
+      return Some(refused("invalid", "list takes prefix, after and limit"))
+    }
+    let p = args.get_str("prefix").unwrap_or("")
+    let a = args.get_str("after").unwrap_or("")
+    if area == "device" {
+      return Some(self.device_list(session, p, a, limit.to_int()))
+    }
+    let q : Array[(String, String)] = []
+    if p != "" {
+      q.push(("prefix", p))
+    }
+    if a != "" {
+      q.push(("after", a))
+    }
+    q.push(("limit", limit.to_string()))
+    return if self.mini_json("GET", base + query_of(q), None, req, extra=headers) { None } else { gone }
+  }
+  if action == "put" {
+    let value = match args.get("value") {
+      Some(v) => v
+      None => return Some(refused("invalid", "value is JSON"))
+    }
+    let if_version = match args.get("ifVersion") {
+      None => None
+      Some(json::Json::Int(n)) => Some(n)
+      _ => return Some(refused("invalid", "ifVersion is a version"))
+    }
+    if area == "device" {
+      return Some(self.device_put(session, key, value, if_version))
+    }
+    let pairs : Array[(String, json::Json)] = [("value", value)]
+    match if_version {
+      Some(n) => pairs.push(("if_version", comma_protocol::jint(n)))
+      None => ()
+    }
+    return if self.mini_json("PUT", base + "/" + comma_protocol::enc(key), Some(comma_protocol::jobj(pairs)), req, extra=headers) { None } else { gone }
+  }
+  if action == "get" {
+    if area == "device" {
+      let store = self.device_store(session)
+      return Some(comma_protocol::MiniAppAnswer::Done(match store.get("entries") {
+        Some(es) => es.get(key).unwrap_or(json::Json::Null)
+        None => json::Json::Null
+      }))
+    }
+    return if self.mini_json("GET", base + "/" + comma_protocol::enc(key), None, req, extra=headers) { None } else { gone }
+  }
+  if area == "device" {
+    return Some(self.device_delete(session, key))
+  }
+  if self.mini_json("DELETE", base + "/" + comma_protocol::enc(key), None, req, extra=headers) { None } else { gone }
+}
+
+// The device store's name (`#deviceDoc`): by where the app is reached and the app.
+fn device_doc(session : MiniSession) -> String {
+  let at = match session.via {
+    comma_protocol::MiniAppVia::ViaWorkspace(ws) => ws
+    comma_protocol::MiniAppVia::ViaLink(_) => "link"
+    comma_protocol::MiniAppVia::ViaCollaboration(g, t) => "collaboration:" + g + ":" + t
+  }
+  "miniAppDevice:" + comma_protocol::encode(json::Json::Array([comma_protocol::jstr(at), comma_protocol::jstr(session.app_id)]))
+}
+
+let DEVICE_INDEX : String = "miniAppDevice"
+
+// `{entries: {key: {value, version}}, bytes}`.
+fn Core::device_store(self : Core, session : MiniSession) -> json::Json {
+  match self.kept_json(device_doc(session)) {
+    Some(v) => v
+    None => comma_protocol::jobj([("entries", comma_protocol::jobj([])), ("bytes", comma_protocol::jint(0L))])
+  }
+}
+
+fn utf8_len(s : String) -> Int {
+  s.to_bytes().length()
+}
+
+fn Core::device_save(self : Core, session : MiniSession, store : json::Json) -> Bool {
+  if self.account_key == "" || self.account_key != session.account {
+    return false
+  }
+  let name = device_doc(session)
+  self.put_kept(name, store)
+  // (the stores in the order they were last written: the first is the next to go)
+  let order : Array[String] = []
+  match self.kept_json(DEVICE_INDEX) {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(n) => if n != name { order.push(n) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  order.push(name)
+  while order.length() > comma_protocol::MINI_APP_DEVICE_MAX_APPS {
+    let gone = order[0]
+    drop_first(order)
+    let k = self.acct_key(gone)
+    self.kept.remove(k)
+    self.emit(Effect::StoreDelete(k))
+  }
+  let names : Array[json::Json] = []
+  for n in order {
+    names.push(comma_protocol::jstr(n))
+  }
+  self.put_kept(DEVICE_INDEX, json::Json::Array(names))
+  true
+}
+
+fn entries_of(store : json::Json) -> Array[(String, json::Json)] {
+  match store.get("entries") {
+    Some(json::Json::Object(o)) => o.entries()
+    _ => []
+  }
+}
+
+fn Core::device_put(self : Core, session : MiniSession, key : String, value : json::Json, if_version : Option[Int64]) -> comma_protocol::MiniAppAnswer {
+  let text = comma_protocol::encode(value)
+  let size = utf8_len(text)
+  if size > comma_protocol::MINI_APP_DEVICE_VALUE_MAX_BYTES {
+    return refused("quota_exceeded", "A device value is at most 32 KiB.")
+  }
+  let store = self.device_store(session)
+  let entries = entries_of(store)
+  let mut was : Option[json::Json] = None
+  for e in entries {
+    if e.0 == key {
+      was = Some(e.1)
+    }
+  }
+  let was_version = match was {
+    Some(w) => w.get_i64("version").unwrap_or(0L)
+    None => 0L
+  }
+  match if_version {
+    Some(v) => if v != was_version { return refused("conflict", "The value changed since it was read.") }
+    None => ()
+  }
+  let was_size = match was {
+    Some(w) => utf8_len(key) + utf8_len(comma_protocol::encode(w.get("value").unwrap_or(json::Json::Null)))
+    None => 0
+  }
+  let bytes = store.get_i64("bytes").unwrap_or(0L).to_int() - was_size + utf8_len(key) + size
+  if bytes > comma_protocol::MINI_APP_DEVICE_MAX_BYTES {
+    return refused("quota_exceeded", "Device storage is at most 1 MiB per app.")
+  }
+  let version = was_version + 1L
+  let next : Array[(String, json::Json)] = []
+  for e in entries {
+    if e.0 != key {
+      next.push(e)
+    }
+  }
+  next.push((key, comma_protocol::jobj([("value", value), ("version", comma_protocol::jint(version))])))
+  if !self.device_save(session, comma_protocol::jobj([("entries", comma_protocol::jobj(next)), ("bytes", comma_protocol::jint(bytes.to_int64()))])) {
+    return refused("unavailable", "Signed out.")
+  }
+  comma_protocol::MiniAppAnswer::Done(comma_protocol::jobj([("version", comma_protocol::jint(version))]))
+}
+
+fn Core::device_delete(self : Core, session : MiniSession, key : String) -> comma_protocol::MiniAppAnswer {
+  let store = self.device_store(session)
+  let entries = entries_of(store)
+  let next : Array[(String, json::Json)] = []
+  let mut gone = 0
+  let mut found = false
+  for e in entries {
+    if e.0 == key {
+      found = true
+      gone = utf8_len(key) + utf8_len(comma_protocol::encode(e.1.get("value").unwrap_or(json::Json::Null)))
+    } else {
+      next.push(e)
+    }
+  }
+  if !found {
+    return comma_protocol::MiniAppAnswer::Done(json::Json::Null)
+  }
+  let bytes = store.get_i64("bytes").unwrap_or(0L).to_int() - gone
+  if !self.device_save(session, comma_protocol::jobj([("entries", comma_protocol::jobj(next)), ("bytes", comma_protocol::jint(bytes.to_int64()))])) {
+    return refused("unavailable", "Signed out.")
+  }
+  comma_protocol::MiniAppAnswer::Done(json::Json::Null)
+}
+
+fn Core::device_list(self : Core, session : MiniSession, prefix : String, after : String, limit : Int) -> comma_protocol::MiniAppAnswer {
+  let entries = entries_of(self.device_store(session))
+  let keys : Array[String] = []
+  for e in entries {
+    if (prefix == "" || e.0.starts_with(prefix)) && (after == "" || e.0 > after) {
+      keys.push(e.0)
+    }
+  }
+  keys.sort()
+  let items : Array[json::Json] = []
+  for i, k in keys {
+    if i >= limit {
+      break
+    }
+    for e in entries {
+      if e.0 == k {
+        items.push(comma_protocol::jobj([
+          ("key", comma_protocol::jstr(k)),
+          ("value", e.1.get("value").unwrap_or(json::Json::Null)),
+          ("version", comma_protocol::jint(e.1.get_i64("version").unwrap_or(0L))),
+        ]))
+      }
+    }
+  }
+  comma_protocol::MiniAppAnswer::Done(comma_protocol::jobj([("items", json::Json::Array(items)), ("hasMore", json::Json::Bool(keys.length() > limit))]))
+}

@@ -1,0 +1,263 @@
+// Settings' 17 categories each draw their body (none is blank); the sidebar's search filters them; the language switches
+// the pages at once; the dropdowns, toggles and dialogs hand their commands to the host; Labels, Archived and Shared
+// tasks show the host's rows and act on them; People's menu and Request their Comma act on the person's grants.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn opened(tab : comma_app_state::SettingsTab, feed~ : comma_app_state::SettingsFeed = comma_app_state::settings_feed_empty) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  let m = comma_app_state::AppModel::new()
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  m.act(comma_app_state::AppAction::OpenSettings(tab))
+  let t = page(m)
+  // (a dialog or a menu fades in over the page's words, as the pictures allow)
+  ui::words_over_known([("", 8)])
+  t.run_shown(800.0)
+  (m, t, fx)
+}
+
+fn sent(fx : Array[comma_app_state::Effect], c : comma_app_state::SettingsCmd) -> Bool {
+  fx.contains(comma_app_state::Effect::Settings(c))
+}
+
+test "Settings: all 17 categories draw a body of their own (none is blank)" {
+  let expect : Array[(comma_app_state::SettingsTab, String)] = [
+    (comma_app_state::SettingsTab::General, msg("settings_reply_style")),
+    (comma_app_state::SettingsTab::Privacy, msg("settings_usage_analytics")),
+    (comma_app_state::SettingsTab::Profile, msg("settings_danger_zone")),
+    (comma_app_state::SettingsTab::Appearance, msg("settings_font_size")),
+    (comma_app_state::SettingsTab::Notifications, msg("settings_notification_sound")),
+    (comma_app_state::SettingsTab::KeyboardShortcuts, msg("settings_go_search")),
+    (comma_app_state::SettingsTab::UsageBilling, msg("settings_redeem_code")),
+    (comma_app_state::SettingsTab::Meeting, msg("settings_meeting_start")),
+    (comma_app_state::SettingsTab::Briefing, msg("settings_recommendations")),
+    (comma_app_state::SettingsTab::Channels, "Slack"),
+    (comma_app_state::SettingsTab::Browser, msg("settings_browser_storage_title")),
+    (comma_app_state::SettingsTab::Labels, msg("settings_labels_new")),
+    (comma_app_state::SettingsTab::Models, msg("settings_providers_worker")),
+    (comma_app_state::SettingsTab::Voice, msg("settings_voice_numbers")),
+    (comma_app_state::SettingsTab::Permissions, msg("settings_permission_microphone")),
+    (comma_app_state::SettingsTab::ArchivedTasks, msg("tasks_archive_loading")),
+    (comma_app_state::SettingsTab::SharedTasks, msg("task_share_list_loading")),
+  ]
+  debug_assert(expect.length() == 17, "every category")
+  for e in expect {
+    let (tab, word) = e
+    let (_, t, _) = opened(tab)
+    debug_assert(shows(t, word), tab.id() + " shows \"" + word + "\": \{joined(drawn_words(t))}")
+    t.dispose()
+  }
+  let (_, k, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  debug_assert(shows(k, "⌘") && shows(k, "K"), "the keycaps")
+  k.dispose()
+}
+
+test "Settings: the search filters the sidebar's categories as it is typed" {
+  let (m, t, _) = opened(comma_app_state::SettingsTab::General)
+  debug_assert(shows(t, msg("settings_labels")) && shows(t, msg("settings_usage_billing")), "all of them")
+  t.tap_text(msg("settings_search_placeholder"))
+  t.type_text("billing")
+  t.run_shown(400.0)
+  debug_assert(m.settings_query.get() == "billing", "the query: \{m.settings_query.get()}")
+  debug_assert(shows(t, msg("settings_usage_billing")) && !shows(t, msg("settings_labels")), "only Usage & billing: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("")))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("settings_labels")), "all again")
+  t.dispose()
+}
+
+test "Settings: Language lists English and Chinese; choosing Chinese speaks it at once and asks the host to keep it" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::General)
+  t.click(view::Role::Button, label=msg("settings_language") + ": " + msg("settings_language_english"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_language_simplified_chinese")) is Some(_), "the choices")
+  t.dispose()
+  // (the switch itself, as the menu's row does it: every word of the app re-reads the one locale signal, past the
+  // Tester's fan-out bound, so the pages in Chinese are checked built in it)
+  choose_language(m, "zh-CN")
+  let switched = locale() == comma_i18n::Locale::ZhCn
+  debug_assert(switched && sent(fx, comma_app_state::SettingsCmd::SetLanguage("zh-CN")), "the locale, and the host keeps it")
+  let said = msg("settings_reply_style")
+  let (_, z, _) = opened(comma_app_state::SettingsTab::General)
+  let zh = shows(z, said)
+  z.dispose()
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(zh && said != "Reply style", "Chinese words")
+}
+
+test "Settings: Appearance's font size, pointer cursors and Theme Studio's back button work" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Appearance)
+  t.click(view::Role::Button, label=msg("settings_font_size") + ": " + msg("settings_default"))
+  t.run_shown(400.0)
+  // (a pointer's tap where the row is drawn: the menu floats over the card, inside Settings' modal)
+  match t.query(view::Role::MenuItem, label=msg("settings_font_size_large")) {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+    }
+    None => debug_assert(false, "the menu is open")
+  }
+  t.run_shown(400.0)
+  debug_assert(m.pref("fontSize", "default") == "large" && sent(fx, comma_app_state::SettingsCmd::SetPref("fontSize", "large")), "font size")
+  t.click(view::Role::Switch, label=msg("settings_pointer_cursors"))
+  t.run_shown(400.0)
+  debug_assert(m.pref_on("pointerCursors", false), "pointer cursors on")
+  t.tap_text(msg("settings_theme_default"))
+  t.run_shown(600.0)
+  debug_assert(shows(t, msg("settings_theme_custom_hue")), "the studio")
+  t.click(view::Role::Button, label=msg("settings_theme_custom_back"))
+  t.run_shown(600.0)
+  debug_assert(!shows(t, msg("settings_theme_custom_hue")), "back closes it")
+  t.dispose()
+}
+
+test "Settings: Labels list the host's labels; New label sends what was typed; a label is deleted" {
+  let feed = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    labels: Some([comma_app_state::LabelRow::{ id: "lb1", name: "Bug", color: "#EF4444", description: "Broken", created_ms: 1719900000000L }]),
+    label_colors: ["#EF4444", "#3B82F6"],
+  }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
+  debug_assert(shows(t, "Bug") && shows(t, "Broken"), "the label: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("settings_labels_delete") + " Bug")
+  t.run_shown(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::DeleteLabel("lb1")), "deleted")
+  t.tap_text(msg("settings_labels_new"))
+  t.run_shown(600.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NewLabel, "its dialog")
+  t.tap_text(msg("settings_labels_name_placeholder"))
+  t.type_text("Ops")
+  t.tap_text(msg("settings_profile_save"))
+  t.run_shown(600.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::CreateLabel("Ops", "#3B82F6", "")), "created")
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "closed")
+  t.dispose()
+}
+
+test "Settings: Archived and Shared tasks show the host's rows; Unarchive and Stop sharing act on them" {
+  let feed = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    archived: Some([comma_app_state::ArchivedRow::{ id: "t-old", title: "Old report", from_status: "completed", archived_ms: 1719500000000L }]),
+    shared: Some([comma_app_state::SharedRow::{ id: "t-sh", title: "Shared deck", shared_ms: 1719990000000L, files: 2 }]),
+  }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::ArchivedTasks, feed~)
+  debug_assert(shows(t, "Old report"), "the archived Task")
+  t.tap_text(msg("tasks_unarchive"))
+  t.run_shown(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::Unarchive("t-old")), "unarchive")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::SharedTasks))
+  t.run_shown(600.0)
+  debug_assert(shows(t, "Shared deck"), "the shared Task")
+  t.tap_text(msg("task_share_stop"))
+  t.run_shown(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::StopSharing("t-sh")), "stop sharing")
+  t.dispose()
+}
+
+test "Settings: Privacy's sessions, Usage & billing's portal and Profile's dialogs act" {
+  let feed = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    sessions: Some([
+      comma_app_state::DeviceSession::{ id: "s1", label: "MacBook Pro", platform: "macOS", last_seen_ms: 0L, current: true },
+      comma_app_state::DeviceSession::{ id: "s2", label: "iPhone", platform: "iOS", last_seen_ms: 1719990000000L, current: false },
+    ]),
+    billing: Some(comma_app_state::BillingView::{ plan: "Pro", status: "active", subscribed: true, credits: 12840L, non_llm: 0L, org: "" }),
+  }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Privacy, feed~)
+  debug_assert(shows(t, "iPhone") && shows(t, "MacBook Pro"), "the sessions")
+  t.tap_text(msg("nav_sign_out"))
+  t.run_shown(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::RevokeSession("s2")), "the other one signed out")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+  t.run_shown(600.0)
+  debug_assert(shows(t, "Pro") && shows(t, "12,840"), "plan and balance: \{joined(drawn_words(t))}")
+  t.tap_text(msg("settings_manage"))
+  t.run_shown(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenBillingPortal), "the portal")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label=msg("settings_delete_account"))
+  t.run_shown(600.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::DeleteAccount && shows(t, msg("settings_delete_account_send_code")), "the deletion dialog")
+  t.click(view::Role::Button, label=msg("settings_delete_account_send_code"))
+  t.run_shown(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::RequestDeletionCode), "a code asked")
+  t.dispose()
+}
+
+test "People: the host's people; Request their Comma sends through their grant; the menu sets their mode" {
+  let m = comma_app_state::AppModel::new()
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    people: Some([comma_app_state::PersonRow::{ id: "u_kai", name: "Kai", email: "kai@example.com", sends: Some(("gr1", false)), receives: "gt1", blocked: false }]),
+  })))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  t.run_shown(800.0)
+  t.tap_text("Kai")
+  t.run_shown(600.0)
+  debug_assert(shows(t, "kai@example.com"), "the person")
+  t.tap_text(msg("people_send_request"))
+  t.run_shown(600.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::RequestTo("gt1", "Kai"), "the request dialog")
+  t.tap_text(msg("people_compose_placeholder"))
+  t.type_text("Review the deck")
+  t.tap_text(msg("common_send"))
+  t.run_shown(600.0)
+  let mut asked = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SendRequest("gt1", _, "Review the deck")) => asked = true
+      _ => ()
+    }
+  }
+  debug_assert(asked, "sent through their grant")
+  t.click(view::Role::Button, label=msg("people_actions", args=[("name", "Kai")]))
+  t.run_shown(400.0)
+  t.click(view::Role::MenuItem, label=msg("task_requests_mode_auto"))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetRequestMode("gr1", true))), "auto-accept")
+  t.dispose()
+}
+
+test "Appearance: Font size scales every word at once; Reduce motion puts motion at its end" {
+  let m = comma_app_state::AppModel::new()
+  let t = page(m)
+  t.run_shown(400.0)
+  let height_of = fn(w : String) -> Double {
+    for d in t.drawn() {
+      if d.words == w && d.alpha > 0.5 {
+        return d.h
+      }
+    }
+    -1.0
+  }
+  let label = msg("nav_inbox")
+  let before = height_of(label)
+  debug_assert(before > 0.0 && ui::font_scale() == 1.0, "the system's size first")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "large"))))
+  t.run_shown(400.0)
+  debug_assert(ui::font_scale() == 1.12, "large: \{ui::font_scale()}")
+  debug_assert(height_of(label) > before, "the rail's words grew: \{before} -> \{height_of(label)}")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "small"))))
+  t.run_shown(400.0)
+  debug_assert(ui::font_scale() == 0.9 && height_of(label) < before, "small")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "default"))))
+  t.run_shown(400.0)
+  debug_assert(ui::font_scale() == 1.0, "default: the system's again")
+  debug_assert(!ui::reduced_motion(), "motion as the system has it")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  t.run_shown(100.0)
+  debug_assert(ui::reduced_motion(), "reduced")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "false"))))
+  t.run_shown(100.0)
+  debug_assert(!ui::reduced_motion(), "the system's again")
+  t.dispose()
+}

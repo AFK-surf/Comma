@@ -87,6 +87,10 @@ object MarkdownTree {
                     flush()
                     out += Piece.Element(keyOf(node))
                 }
+                kindOf(node) == "table" -> {
+                    flush()
+                    out += Piece.Tree(JSONArray().put(node))
+                }
                 kindOf(node) == "p" && children(node).any { kindOf(it) == ELEMENT } -> {
                     var words = JSONArray()
                     fun paragraph() {

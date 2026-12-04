@@ -1,8 +1,10 @@
 import { useCall } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
+import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
 import { useRef, useState } from "react";
 import { DeviceInstallCommand } from "./AddComputerCommand";
+import { AddDeviceOption } from "./AddDeviceOption";
 
 /** Requests a command only after the member chooses Linux installation. */
 export function LinuxComputeCommand({ workspace }: { workspace: string }) {
@@ -31,7 +33,23 @@ export function LinuxComputeCommand({ workspace }: { workspace: string }) {
     );
   };
   return (
-    <div className="flex flex-col gap-sm">
+    <AddDeviceOption
+      title={m.settings_devices_option_linux_title()}
+      description={m.settings_devices_option_linux_hint()}
+      action={
+        issued ? undefined : (
+          <Button
+            className={settingsCompactButtonClassName}
+            hierarchy="secondary-gray"
+            size="sm"
+            isDisabled={busy}
+            onPress={generate}
+          >
+            {busy ? m.common_loading() : m.settings_devices_option_get_command()}
+          </Button>
+        )
+      }
+    >
       {issued ? (
         <DeviceInstallCommand
           enrollment={{
@@ -40,21 +58,12 @@ export function LinuxComputeCommand({ workspace }: { workspace: string }) {
           }}
           description={m.settings_devices_linux_description()}
         />
-      ) : (
-        <Button
-          hierarchy="secondary-gray"
-          size="sm"
-          isDisabled={busy}
-          onPress={generate}
-        >
-          {busy ? m.common_loading() : m.settings_devices_linux_install()}
-        </Button>
-      )}
+      ) : null}
       {failed ? (
-        <p className="m-0 text-sm text-error-primary" role="alert">
+        <p className="m-0 text-xs text-error-primary" role="alert">
           {m.settings_devices_install_failed()}
         </p>
       ) : null}
-    </div>
+    </AddDeviceOption>
   );
 }

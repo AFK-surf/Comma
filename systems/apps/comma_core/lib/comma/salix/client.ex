@@ -216,6 +216,18 @@ defmodule Comma.Salix.Client do
               name :: String.t(),
               body :: binary()
             ) :: {:ok, map()} | {:error, term()}
+  @doc """
+  A copy of a message attachment `attachment` (`Comma.ConversationAttachments.open_message/3`
+  under its reader's own authorization) in a Task together's own folder, by
+  reference to the same blob: stored under `key` and its file name, so a retry
+  with the same `key` names the same file.
+  """
+  @callback link_task_file(
+              workspace :: map(),
+              conversation_id :: String.t(),
+              attachment :: map(),
+              key :: String.t()
+            ) :: {:ok, map()} | {:error, term()}
   @callback read_task_file(workspace :: map(), conversation_id :: String.t(), path :: String.t()) ::
               {:ok, binary()} | {:error, term()}
   @callback open_task_file(workspace :: map(), conversation_id :: String.t(), path :: String.t()) ::
@@ -223,6 +235,7 @@ defmodule Comma.Salix.Client do
   @callback list_task_folder(workspace :: map(), conversation_id :: String.t()) ::
               {:ok, [map()]} | {:error, term()}
   @optional_callbacks write_task_file: 4,
+                      link_task_file: 4,
                       read_task_file: 3,
                       open_task_file: 3,
                       list_task_folder: 2
@@ -314,6 +327,16 @@ defmodule Comma.Salix.Client do
 
   @callback conversation_activity_context(workspace :: map(), conversation_id :: String.t()) ::
               {:ok, map()} | {:error, term()}
+  @doc """
+  Read-only follow-up suggestion target authority (`SalixIM.SuggestionTarget`):
+  `{:ok, %{status: :ready | :deferred, target_message_id: String.t() | nil}}`.
+  """
+  @callback suggestion_target(
+              workspace :: map(),
+              conversation_id :: String.t(),
+              opts :: keyword()
+            ) :: {:ok, map()} | {:error, term()}
+  @optional_callbacks suggestion_target: 3
   @callback list_agent_skills(workspace :: map()) :: {:ok, map()} | {:error, term()}
   @callback read_agent_skill_file(
               workspace :: map(),
@@ -674,6 +697,9 @@ defmodule Comma.Salix.Client do
 
   def get_group_conversation_message(workspace, conversation_id, message_id),
     do: call_optional(:get_group_conversation_message, [workspace, conversation_id, message_id])
+
+  def suggestion_target(workspace, conversation_id, opts \\ []),
+    do: call_optional(:suggestion_target, [workspace, conversation_id, opts])
 
   def presign_agent_blob(workspace, agent_id, ref, opts),
     do: call_optional(:presign_agent_blob, [workspace, agent_id, ref, opts])

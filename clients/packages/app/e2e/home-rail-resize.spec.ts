@@ -105,6 +105,9 @@ test("window resizing reflows a long Home transcript without invalidating the wh
   });
   try {
     await page.setViewportSize({ width: 1600, height: 960 });
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "home-window-reflow@comma.local",
@@ -184,6 +187,9 @@ test("Greeting previews fold and reveal Tasks before pointer release", async ({
   const stub = await startChatSmokeStub({ includeTaskInInbox: true });
   try {
     await page.setViewportSize({ width: 1440, height: 960 });
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "home-live-fold@comma.local",
@@ -307,6 +313,9 @@ test("Home rail seams resize, fold below 240 and expand from the indicator", asy
   const stub = await startChatSmokeStub({ includeTaskInInbox: true });
   try {
     await page.setViewportSize({ width: 1680, height: 960 });
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "home-resize@comma.local",
@@ -557,6 +566,9 @@ test("Home folds preserve content layout and scroll through expansion and revers
   });
   try {
     await page.setViewportSize({ width: 1680, height: 640 });
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "home-fold-layout@comma.local",
@@ -881,6 +893,9 @@ test("folding Greet reallocates constrained width to Tasks without remounting co
   try {
     // This leaves both rails open, while Tasks is below its preferred width.
     await page.setViewportSize({ width: 1107, height: 640 });
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "home-linked-rails@comma.local",
@@ -1003,6 +1018,9 @@ test("expanded Home indicators hint on region entry without renewing on content 
   const stub = await startChatSmokeStub({ includeTaskInInbox: true });
   try {
     await page.setViewportSize({ width: 1680, height: 960 });
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "home-region-hint@comma.local",
@@ -1081,6 +1099,9 @@ test("collapsed Home indicators follow window mouse activity and one-second idle
   const stub = await startChatSmokeStub();
   try {
     await page.setViewportSize({ width: 1680, height: 960 });
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "home-indicators@comma.local",

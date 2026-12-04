@@ -194,7 +194,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     # The marker cannot authorize a different current activation or group.
     for bad_context <- [
           Map.put(context, "source_message_ids", []),
-          put_in(context, ["trusted_origin", "triage_delegation", "group_id"], "foreign")
+          put_in(context, ["acting", "origin", "triage_delegation", "group_id"], "foreign")
         ] do
       assert {:error, "triage_delegation_origin_invalid:" <> _} =
                create_task(router_id, params, bad_context, "wrong-source")
@@ -249,7 +249,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
 
     rotated_context = handoff_context!(router_id, rotated_session_id, ref)
 
-    assert rotated_context["trusted_origin"] == context["trusted_origin"]
+    assert rotated_context["acting"] == context["acting"]
 
     assert {:ok, %{"conversation_id" => ^conversation_id, "message_id" => ^message_id}} =
              create_task(router_id, params, rotated_context, "rotated-session-create")
@@ -473,7 +473,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
       ref = "triage-delegation:#{original.obligation_id}:0"
       assert {:ok, prepared} = TriageDelegation.prepare(original, original.delegation, ref)
       assert {:ok, %{"disposition" => "routed"}} = TriageDelegation.commit(prepared)
-      handoff_context!(router_id, session_id, ref)["trusted_origin"]
+      handoff_context!(router_id, session_id, ref)["acting"]["origin"]
     end
 
     params = fn original ->
@@ -509,7 +509,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
              Tools.execute_with_async_window([call.("source-a", a)], ctx_a)
 
     assert_receive {:paused_provider, pid_a, args_a}
-    assert args_a["tool_context"]["trusted_origin"] == origin_a
+    assert args_a["tool_context"]["acting"]["origin"] == origin_a
 
     Fixture.put_thread([source_b])
     origin_b = admit.(b)
@@ -525,7 +525,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
              Tools.execute_with_async_window([call.("source-b", b)], ctx_ab)
 
     assert_receive {:paused_provider, pid_b, args_b}
-    assert args_b["tool_context"]["trusted_origin"] == origin_b
+    assert args_b["tool_context"]["acting"]["origin"] == origin_b
     SystemsRuntime.Proc.send(pid_b, :continue_provider)
     assert {:ok, result_b} = DependencyJob.yield(pending_b.dependency_job, wait_limit())
     refute result_b.error
@@ -600,7 +600,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
       retry_context = %{
         "session_id" => session_id,
         "source_message_ids" => [ref],
-        "trusted_origin" => origin,
+        "acting" => SalixStore.ActingPerson.encode({:source, origin, ref}),
         "trusted_origins" => [origin]
       }
 
@@ -645,7 +645,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     ref = "triage-delegation:#{original.obligation_id}:0"
     assert {:ok, prepared} = TriageDelegation.prepare(original, original.delegation, ref)
     assert {:ok, %{"disposition" => "routed"}} = TriageDelegation.commit(prepared)
-    triage_origin = handoff_context!(router_id, session_id, ref)["trusted_origin"]
+    triage_origin = handoff_context!(router_id, session_id, ref)["acting"]["origin"]
 
     human_id = "im_provider:slack:mixed-human-request"
 
@@ -743,7 +743,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     paused =
       for _ <- 1..2 do
         assert_receive {:paused_provider, pid, args}
-        {args["tool_context"]["source_message_id"], {pid, args}}
+        {args["tool_context"]["acting"]["source_message_id"], {pid, args}}
       end
       |> Map.new()
 
@@ -753,7 +753,7 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
             {ref, pending_triage, triage_origin}
           ] do
         {pid, args} = Map.fetch!(paused, source)
-        assert args["tool_context"]["trusted_origin"] == expected_origin
+        assert args["tool_context"]["acting"]["origin"] == expected_origin
         assert args["tool_context"]["trusted_origins"] == [expected_origin]
         assert args["tool_context"]["source_message_ids"] == [source]
         SystemsRuntime.Proc.send(pid, :continue_provider)
@@ -830,8 +830,8 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
     assert card["params"]["conversation_id"] == human_task
     assert card["params"]["channel"] == authority["approved_channel_id"]
     assert card["params"]["thread_ts"] == Fixture.ts(30)
-    assert card["tool_context"]["trusted_origin"] == human_origin
-    assert card["tool_context"]["source_message_id"] == human_id
+    assert card["tool_context"]["acting"]["origin"] == human_origin
+    assert card["tool_context"]["acting"]["source_message_id"] == human_id
     refute_received :unexpected_model_call
   end
 
@@ -874,9 +874,8 @@ defmodule BridgeForTeams.TriageDelegationProviderTest do
 
     %{
       "session_id" => session_id,
-      "source_message_id" => ref,
+      "acting" => SalixStore.ActingPerson.encode({:source, origin, ref}),
       "source_message_ids" => [ref],
-      "trusted_origin" => origin,
       "trusted_origins" => [origin]
     }
   end

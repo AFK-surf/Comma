@@ -32,7 +32,7 @@ defmodule SalixIM.TaskExecution do
         {:ok, %{}}
 
       requests when is_list(requests) and length(requests) in 1..@limit ->
-        origin = value(ctx, :trusted_origin) || %{}
+        origin = SalixStore.ActingPerson.origin(ctx) || %{}
         prepare_owner(scope, ctx, origin, params, requests, worker)
 
       _ ->
@@ -52,10 +52,13 @@ defmodule SalixIM.TaskExecution do
          {:ok, %{"role" => "worker"} = target} <- GroupDirectory.get_agent(worker),
          true <- target["group_id"] == scope.group_id,
          nil <- target["inspector_policy"],
-         true <- value(ctx, :source_message_id) in List.wrap(value(ctx, :source_message_ids)),
+         true <-
+           SalixStore.ActingPerson.source_message_id(ctx) in List.wrap(
+             value(ctx, :source_message_ids)
+           ),
          {:ok, identity} <-
            ConversationSourceIdentity.decode(
-             value(ctx, :source_message_id),
+             SalixStore.ActingPerson.source_message_id(ctx),
              origin["conversation_id"]
            ),
          true <-
@@ -92,7 +95,7 @@ defmodule SalixIM.TaskExecution do
   at the time it runs.
   """
   def task_requester(ctx) do
-    origin = value(ctx, :trusted_origin) || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     with {:ok, scope, task, _source} <- assigned_command(ctx),
          {:ok, command} <-
@@ -116,8 +119,8 @@ defmodule SalixIM.TaskExecution do
   # The consumed Message that started this Worker turn, when the assignment
   # itself sent it: a command from the Router that created the Task.
   defp assigned_command(ctx) do
-    origin = value(ctx, :trusted_origin) || %{}
-    source_id = value(ctx, :source_message_id)
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
+    source_id = SalixStore.ActingPerson.source_message_id(ctx)
 
     with {:ok, scope} <- GroupDirectory.scope_for_agent(value(ctx, :agent_id)),
          "worker" <- scope.agent["role"],
@@ -207,17 +210,20 @@ defmodule SalixIM.TaskExecution do
   end
 
   defp resolve(scope, ctx) do
-    origin = value(ctx, :trusted_origin) || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
     group_id = scope.group_id
 
     with "worker" <- scope.agent["role"],
          "internal" <- origin["provider"],
          "agent_task" <- origin["conversation_kind"],
          true <- origin["agent_group_id"] == group_id,
-         true <- value(ctx, :source_message_id) in List.wrap(value(ctx, :source_message_ids)),
+         true <-
+           SalixStore.ActingPerson.source_message_id(ctx) in List.wrap(
+             value(ctx, :source_message_ids)
+           ),
          {:ok, identity} <-
            ConversationSourceIdentity.decode(
-             value(ctx, :source_message_id),
+             SalixStore.ActingPerson.source_message_id(ctx),
              origin["conversation_id"]
            ),
          true <-

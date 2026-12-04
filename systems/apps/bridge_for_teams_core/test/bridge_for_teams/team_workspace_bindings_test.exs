@@ -3151,6 +3151,8 @@ defmodule BridgeForTeams.TeamWorkspaceBindingsTest do
       assert [delivery] = StubSalixClient.deliveries()
       assert delivery.payload["billing_context"]["billing_account_id"] == org.billing_account_id
       assert delivery.payload["billing_context"]["surface"] == "bridge"
+      # The turn's metered usage names the member who sent it.
+      assert delivery.payload["billing_context"]["bft_user_id"] == member.id
       assert delivery.payload["source_message_id"] == "msg_idem_1"
       assert Keyword.get(delivery.opts, :source_message_id) == "msg_idem_1"
     end

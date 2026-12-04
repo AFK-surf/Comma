@@ -2,14 +2,17 @@ defmodule SalixIM.LarkSuiteProgressCard do
   @moduledoc """
   Best-effort progress card for a Feishu or Lark message the Router works on.
 
-  When the Router has worked on a message addressed to the bot (a private
-  chat, a message that mentions the bot, or a message in a thread the
-  Router answers in) for a few seconds, one
-  interactive card answers that message. It shows how long the Router has
-  worked, the step it runs now, and the steps it finished. When the
-  Router's activation no longer holds the message, the card collapses to
-  one line with the total time. `SalixIM.LarkSuiteProgressCardActor` owns the
-  card; `SalixIM.LarkSuiteProgressCardView` owns its words.
+  As soon as the Router takes a message that ingress marked as for the bot
+  (`SalixIM.LarkMessageAck.marked?/1`: a person's message of a private chat,
+  one that mentions the bot, or a reply on a conversation the bot takes part
+  in), from a cloud Router or a CMFT machine alike, one interactive card
+  answers that message. It shows
+  how long the Router has worked, the step it runs now, and the steps it
+  finished. When the Router's activation no longer holds the message, the
+  card collapses to one line with the total time if the Router answered in
+  the chat, and is taken back if it stayed silent there.
+  `SalixIM.LarkSuiteProgressCardActor` owns the card;
+  `SalixIM.LarkSuiteProgressCardView` owns its words.
 
   The card is presentation only. It runs outside inbound delivery, adds no
   Message, Task or durable identity, and a failure never changes the
@@ -27,9 +30,9 @@ defmodule SalixIM.LarkSuiteProgressCard do
   def enabled?, do: SystemsRuntime.get_env(:salix_im, :lark_suite_progress_card, true) != false
 
   @doc """
-  Records one accepted Router input. Only a Feishu or Lark message of a
-  person addressed to the bot starts a card. A group message reaches the
-  Router without a mention only in a thread the Router answers in.
+  Records one accepted Router input. A Feishu or Lark message starts a card
+  when ingress marks it (`SalixIM.LarkMessageAck.marked?/1`): delivery to the
+  Router already decided that it is for the bot.
   """
   def record_inbound(group_id, metadata, source_id, agent_id, session_id, source_text) do
     if enabled?() and addressed?(metadata) and str(source_id) != "" and str(agent_id) != "" and
@@ -64,10 +67,8 @@ defmodule SalixIM.LarkSuiteProgressCard do
   end
 
   defp addressed?(%{"provider" => provider} = metadata) when provider in @providers do
-    metadata["app_authored"] != true and str(metadata["chat_id"]) != "" and
-      str(metadata["message_id"]) != "" and str(metadata["connect_id"]) != "" and
-      (str(metadata["chat_type"]) == "p2p" or metadata["bot_mentioned"] == true or
-         str(metadata["message_thread_id"]) != "")
+    SalixIM.LarkMessageAck.marked?(metadata["sender_type"]) and str(metadata["chat_id"]) != "" and
+      str(metadata["message_id"]) != "" and str(metadata["connect_id"]) != ""
   end
 
   defp addressed?(_metadata), do: false
@@ -91,6 +92,59 @@ defmodule SalixIM.LarkSuiteProgressCard do
     else
       _ -> :dropped
     end
+  end
+
+  @doc """
+  Records one message the Router sent through a Feishu or Lark connect
+  (`SalixIM.Provider`): the card of that chat's turn then ends as answered,
+  not taken back. Never fails the send.
+  """
+  def record_outbound(scope, %{"provider" => provider} = connect, api, params, sent)
+      when provider in @providers do
+    chat_id =
+      [params["chat_id"], sent_value(sent, "chat_id"), params["receive_id"]]
+      |> Enum.map(&str/1)
+      |> Enum.find("", &(&1 != ""))
+
+    if enabled?() and chat_id != "" and str(scope[:agent_id]) != "" and
+         SalixIM.Provider.OperationRegistry.home_send_kind(api) != nil do
+      target = %{
+        "group_id" => str(scope[:group_id]),
+        "connect_id" => str(connect["connect_id"]),
+        "provider" => provider,
+        "chat_id" => chat_id
+      }
+
+      LarkSuiteProgressCardPlacement.cast(str(scope[:agent_id]), target, :answered)
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  def record_outbound(_scope, _connect, _api, _params, _sent), do: :ok
+
+  defp sent_value(%{} = sent, key), do: sent[key] || get_in(sent, ["data", key])
+  defp sent_value(_sent, _key), do: nil
+
+  @doc false
+  def cast_local(target, message) do
+    case SystemsRuntime.Registry.lookup(
+           SalixIM.LarkSuiteProgressCardRegistry,
+           LarkSuiteProgressCardActor.key(target)
+         ) do
+      [{pid, _}] -> SystemsRuntime.Server.cast(pid, message)
+      [] -> :ok
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
   end
 
   def ensure_local(agent_id, target) do

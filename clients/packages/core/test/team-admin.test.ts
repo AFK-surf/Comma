@@ -131,6 +131,17 @@ function setup() {
   return { host, client, time: host.time!, api: host.api, watch };
 }
 
+/** A member row as the server sends it, with the avatar it names. */
+const memberRow = (id: string, isSelf: boolean, avatar: unknown) => ({
+  bft_user_id: id,
+  name: id,
+  email: null,
+  role: "member",
+  joined_at: null,
+  is_self: isSelf,
+  avatar,
+});
+
 describe("team workspace admin", () => {
   it("shows the overview as the server shaped it, and keeps it with the code of a failed read", async () => {
     const t = setup();
@@ -328,6 +339,39 @@ describe("team workspace admin", () => {
     await t.time.pass(100);
     await changed;
     expect(page().page?.members.map((m) => m.role)).toEqual(["owner", "admin"]);
+  });
+
+  it("reads each member's avatar where the row names it: the viewer's own, a colleague's through their workspace", async () => {
+    const t = setup();
+    t.api.on("GET", `${ADMIN}/members`, () =>
+      json(200, {
+        view: "directory",
+        members: [
+          memberRow("u_lin", true, { workspace_id: "ws_team", avatar_id: "avt_lin" }),
+          memberRow("u_ada", false, { workspace_id: "ws_ada", avatar_id: "avt_ada" }),
+          memberRow("u_new", false, null),
+        ],
+        total: 3,
+        limit: 20,
+        offset: 0,
+      })
+    );
+    const page = t.watch<TeamAdminMembersValue>({
+      topic: "teamAdminMembers",
+      workspace: "ws_team",
+      limit: "20",
+    });
+    await t.time.pass(100);
+    expect(page().page?.members.map((m) => m.avatar)).toEqual([
+      { source: "avatar", revision: "avt_lin" },
+      {
+        source: "colleague-avatar",
+        workspace: "ws_team",
+        colleague: "ws_ada",
+        revision: "avt_ada",
+      },
+      null,
+    ]);
   });
 
   it("keeps the last overview while the server cannot be reached", async () => {

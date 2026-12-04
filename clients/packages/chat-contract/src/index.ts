@@ -279,7 +279,19 @@ export const chatTaskRunChoiceSchema = lazySchema(() =>
         }),
         z.object({
           kind: z.literal("runtime"),
-          provider: z.enum(["codex", "claude", "agy"]),
+          provider: z.enum([
+            "codex",
+            "claude",
+            "agy",
+            "grok",
+            "devin",
+            "hermes",
+            "kiro",
+            "dsh",
+            "pi",
+            "cursor",
+            "copilot",
+          ]),
           model: z.string().min(1).optional(),
         }),
       ])
@@ -700,9 +712,9 @@ export const chatMessageSchema = lazySchema(() =>
       messageType: z.string().optional(),
       /** A `task_run_blocked` message: why the Task's model could not start, as its station said. */
       runBlockedError: z.string().optional(),
-      /** In a Task together, a line for its people: this member left it or was taken out. No Agent reads it. */
+      /** In a Task together, a line for its people: this member joined, left it or was taken out. No Agent reads it. */
       memberChange: z
-        .object({ status: z.enum(["left", "removed"]), userId: z.string() })
+        .object({ status: z.enum(["joined", "left", "removed"]), userId: z.string() })
         .optional(),
       /**
        * An agent's message as the core parsed it (`@comma/core/markdown`'s tree): text as itself, any other node

@@ -31,13 +31,10 @@ defmodule SalixAgent.SessionToolExecution do
   require InternalSession
 
   @doc """
-  Runs one tool in the Session. `requester` names whose person the tool acts
-  for (`ctx.trusted_origin`: credentials, sign-ins, personal services):
-  `:sources` (the default) takes the last of the effective
-  `source_message_ids`; `{:requester, ids}` takes the last of `ids` only, and
-  no person when `ids` is empty, while `source_message_ids` keep their other
-  uses (reply placement, trusted origins, grants). `resident` is the Session
-  owner's current state; without it the Session is read from the store.
+  Runs one tool in the Session. The tool acts for the person its effective
+  `source_message_ids` bind (`SalixStore.ActingPerson`: credentials, sign-ins,
+  personal services). `resident` is the Session owner's current state;
+  without it the Session is read from the store.
   """
   def execute(
         agent_id,
@@ -46,7 +43,6 @@ defmodule SalixAgent.SessionToolExecution do
         source_message_ids,
         tool_name,
         attrs,
-        requester \\ :sources,
         resident \\ nil
       ) do
     with {:ok, context} <- session_context(agent_id, session_id, runtime_kind, resident),
@@ -68,11 +64,7 @@ defmodule SalixAgent.SessionToolExecution do
             current
         end
 
-      trusted_origin =
-        case requester do
-          {:requester, ids} -> trusted_origin(context, normalize_source_ids(ids))
-          :sources -> trusted_origin(context, source_message_ids)
-        end
+      acting = activation_acting(context, source_message_ids)
 
       tool_call = %{id: "http-tool:" <> random_id(), name: tool_name, args: attrs || %{}}
 
@@ -82,11 +74,10 @@ defmodule SalixAgent.SessionToolExecution do
           session_id,
           runtime_kind,
           source_message_ids,
-          trusted_origin,
+          acting,
           config,
           context
         )
-        |> put_requester_sources(requester, trusted_origin)
 
       with {:ok, admission} <- admit_direct_capability(tool_call, ctx, runtime_kind) do
         {[result], pending_async} =
@@ -141,6 +132,34 @@ defmodule SalixAgent.SessionToolExecution do
   end
 
   defp admit_direct_capability(_call, _ctx, _runtime_kind), do: {:ok, nil}
+
+  @doc false
+  # A direct capability call run outside the Session
+  # (`SalixAgent.ExternalToolCall`) is admitted as `execute/8` admits it: its
+  # planned, direct-poll-owned events, which the caller commits on the
+  # Session owner before the tool runs. `{:ok, events, admission}`, or
+  # `:none` for any other tool.
+  def plan_direct_capability(%{name: name} = call, ctx) when name in @capability_tools do
+    case SessionToolDispatch.plan_async_intent([call], ctx) do
+      {:ok, [planned]} ->
+        {planned, []} = stamp_direct_poll_ownership(planned, [], :internal)
+        events = planned[:events] || planned["events"] || []
+        {:ok, events, Enum.find(events, &(&1["type"] == "async_tool_call_started"))}
+
+      :fallback ->
+        :none
+    end
+  end
+
+  def plan_direct_capability(_call, _ctx), do: :none
+
+  @doc false
+  # The settled result of an admitted direct capability call, as `execute/8`
+  # closes it: `{result, store_result?}`.
+  def close_direct_capability(result, admission) when is_map(admission) do
+    result = close_inline_admission(result, [], admission)
+    {result, not external_callback_handoff?(result)}
+  end
 
   defp close_inline_admission(result, [], admission) when is_map(admission) do
     if external_callback_handoff?(result) do
@@ -784,17 +803,21 @@ defmodule SalixAgent.SessionToolExecution do
          session_id,
          runtime_kind,
          source_message_ids,
-         trusted_origin,
+         acting,
          config,
          context
        ) do
+    context_only = context_only_source_ids(context, source_message_ids)
+
     %{
       agent_id: agent_id,
       session_id: session_id,
-      source_message_id: List.last(source_message_ids),
+      acting: acting,
       source_message_ids: source_message_ids,
       trusted_origins: trusted_origins(context, source_message_ids),
-      context_only_source_message_ids: context_only_source_ids(context, source_message_ids),
+      context_only_source_message_ids: context_only,
+      passive_source_message_ids:
+        InternalSession.passive_source_ids(source_message_ids, context_only),
       triage_scopes:
         SalixAgent.OrganizationScopes.of(
           context,
@@ -814,7 +837,6 @@ defmodule SalixAgent.SessionToolExecution do
       visible_reply_phase: visible_reply_phase(runtime_kind, context),
       visible_reply_guard: visible_reply_guard(runtime_kind, context)
     }
-    |> maybe_put_trusted_origin(trusted_origin)
   end
 
   defp stamp_direct_poll_ownership(result, pending, :internal) do
@@ -835,6 +857,18 @@ defmodule SalixAgent.SessionToolExecution do
     {result, pending}
   end
 
+  @doc false
+  # The Session events of a tool a direct caller ran outside the Session
+  # (`SalixAgent.ExternalToolCall`), owned by that caller's poll as
+  # `execute/8` owns its own: no auto wait, and a running call's terminal
+  # never wakes the loop.
+  def direct_poll_events(events) when is_list(events) do
+    %{events: events}
+    |> stamp_direct_poll_ownership([], :internal)
+    |> elem(0)
+    |> Map.fetch!(:events)
+  end
+
   defp auto_wait_set?(%{"type" => "wait_set", "wait" => %{"source" => "auto_wait"}}), do: true
   defp auto_wait_set?(_event), do: false
 
@@ -846,11 +880,14 @@ defmodule SalixAgent.SessionToolExecution do
     end
   end
 
-  defp trusted_origin(context, source_message_ids) do
-    context
-    |> trusted_origins(List.wrap(List.last(source_message_ids)))
-    |> List.first()
-  end
+  # Who a call over these sources acts for before it names anyone: their one
+  # person, `:unnamed` when several people wait, never the last one
+  # (`SalixAgent.ToolCallProvenance.activation_acting/1`).
+  defp activation_acting(context, source_message_ids),
+    do:
+      context
+      |> trusted_origins(source_message_ids)
+      |> SalixAgent.ToolCallProvenance.activation_acting()
 
   defp trusted_origins(context, source_message_ids)
        when InternalSession.is_session(context),
@@ -890,18 +927,6 @@ defmodule SalixAgent.SessionToolExecution do
 
   defp context_only_source_ids(_context, _source_message_ids), do: []
 
-  defp maybe_put_trusted_origin(context, origin) when is_map(origin),
-    do: Map.put(context, :trusted_origin, origin)
-
-  defp maybe_put_trusted_origin(context, _origin), do: context
-
-  # A model-named source may become the acting person only when it is one of
-  # these (`SalixAgent.ToolCallProvenance`).
-  defp put_requester_sources(ctx, {:requester, ids}, origin),
-    do: bind_requester(ctx, ids, origin)
-
-  defp put_requester_sources(ctx, :sources, _origin), do: ctx
-
   defp destination(context) when is_map(context) do
     thread = Enum.find_value(@thread_keys, &present_value(context[&1]))
     {Map.take(context, @destination_keys), thread}
@@ -934,25 +959,22 @@ defmodule SalixAgent.SessionToolExecution do
   end
 
   # The person a call acts for, bound apart from the sources that place its
-  # replies: `origin` is the trusted origin of the last of `ids` (or nil), and
-  # `source_message_id` names that same input, so every check that pairs the
-  # two (Task execution grants, a person's turn) sees one input.
-  # `source_message_ids` keep the call's own sources for replies, and
+  # replies: `acting` is the signed requester (`{:person, origin, source}`) or
+  # nobody. `source_message_ids` keep the call's own sources for replies, and
   # `reply_origin` their single destination.
   @doc false
-  def bind_requester(ctx, ids, origin) do
-    ids = normalize_source_ids(ids)
+  def bind_requester(ctx, ids, %{} = origin) do
+    source = List.last(normalize_source_ids(ids)) || origin["source_message_id"]
+    bind_requester(ctx, ids, SalixAgent.ToolCallProvenance.act_for(%{}, origin, source).acting)
+  end
 
-    ctx =
-      ctx
-      |> Map.put(:requester_source_message_ids, ids)
-      |> Map.put(:reply_origin, reply_origin(Map.get(ctx, :trusted_origins)))
-      |> Map.delete(:trusted_origin)
-      |> maybe_put_trusted_origin(origin)
+  def bind_requester(ctx, ids, nil), do: bind_requester(ctx, ids, :none)
 
-    if is_map(origin) and ids != [],
-      do: Map.put(ctx, :source_message_id, List.last(ids)),
-      else: ctx
+  def bind_requester(ctx, ids, acting) do
+    ctx
+    |> Map.put(:requester_source_message_ids, normalize_source_ids(ids))
+    |> Map.put(:reply_origin, reply_origin(Map.get(ctx, :trusted_origins)))
+    |> SalixAgent.ToolCallProvenance.put_acting(acting)
   end
 
   defp visible_reply_phase(:internal, context),
@@ -990,9 +1012,10 @@ defmodule SalixAgent.SessionToolExecution do
 
     session_id = value(pending, "session_id")
 
+    # A card is admitted while its person's entry is still open, so it goes first.
     events ++
-      ProviderReplyObligation.resolution_events(session_id, result, pending) ++
-      ProviderReplyObligation.card_obligation_events(session_id, result, pending)
+      ProviderReplyObligation.card_obligation_events(session_id, result, pending) ++
+      ProviderReplyObligation.resolution_events(session_id, result, pending)
   end
 
   defp maybe_append_provider_reply_resolution(events, _runtime, _pending, _result, _handoff),

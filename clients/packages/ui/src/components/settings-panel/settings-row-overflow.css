@@ -1,0 +1,32 @@
+/* A settings row's overflow menu (···) waits before its controls. It shows while the
+   row is hovered, holds focus or has its menu open, and always where nothing hovers.
+   Hidden, it takes no press; only its opacity changes, so the controls beside it stay put. */
+.comma-settings-row-overflow {
+  display: flex;
+  flex-shrink: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-duration-feedback-out) ease-out;
+}
+
+.comma-settings-row-overflow:focus-within,
+.comma-settings-row-overflow:has([aria-expanded="true"]) {
+  opacity: 1;
+  pointer-events: auto;
+  transition-duration: var(--motion-duration-state-change);
+}
+
+@media (hover: hover) {
+  [data-slot="settings-row"]:hover .comma-settings-row-overflow {
+    opacity: 1;
+    pointer-events: auto;
+    transition-duration: var(--motion-duration-state-change);
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .comma-settings-row-overflow {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}

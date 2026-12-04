@@ -1,7 +1,7 @@
 // Wave 1 ACP runtime drivers (grok, devin, hermes, kiro), their discovery, machine logins, profile checks,
 // transcript timelines, config validation, and snapshot/adopt handover against fake CLIs under the real runner.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -352,11 +352,12 @@ describe("Kiro CLI driver", () => {
   });
 
   test("parses kiroWhoami, kiroListedModels, kiroOptionCatalog", () => {
-    assert.deepEqual(kiroWhoami(JSON.stringify({ account: null })), { loggedIn: false, email: null, method: null });
+    assert.deepEqual(kiroWhoami(JSON.stringify({ account: null })), { loggedIn: false, email: null, method: null, recognized: true });
     assert.deepEqual(kiroWhoami(JSON.stringify({ accountType: "BuilderId", email: "b@example.com" })), {
       loggedIn: true,
       email: "b@example.com",
       method: "builder-id",
+      recognized: true,
     });
     assert.deepEqual(kiroListedModels({ default_model: "m1", models: [{ model_id: "m2" }] }), ["m2", "m1"]);
     const cat = kiroOptionCatalog([
@@ -484,5 +485,67 @@ describe("Discovery, machine logins, profile checks, config validation, tool nor
       assert.equal(out._tag, "Failure", `expected forbidden for ${target}`);
       assert.equal(out.failure.code, "forbidden", `expected forbidden code for ${target}`);
     }
+  });
+
+  test("classifies Devin login prompts, recognizes kiro-cli 3.8.1 signed-out JSON, and ignores Hermes default non-auth files", async () => {
+    assert.equal(failureOf("Please log in to use Devin. Use `/login` to authenticate again."), "auth");
+    assert.equal(failureOf("Log in required before continuing"), "auth");
+
+    const signedOut = kiroWhoami('{"account":null}\n');
+    assert.equal(signedOut.loggedIn, false);
+    assert.equal(signedOut.recognized, true);
+    assert.equal(kiroWhoami("error: db locked").recognized, false);
+    assert.equal(kiroWhoami('{"error":"db locked"}').recognized, false);
+
+    // Default fresh Hermes install (.env defaults + non-LLM keys + config.yaml defaults & auxiliary keys) must NOT appear signed in.
+    const freshHome = join(data, "fresh-hermes-home");
+    mkdirSync(join(freshHome, ".hermes"), { recursive: true });
+    const defaultEnvContent =
+      'TERMINAL_TIMEOUT=60\nBROWSERBASE_PROXIES=true\nWEB_TOOLS_DEBUG=false\nBROWSERBASE_API_KEY=bb-key\nHONCHO_API_KEY=h-key\nWANDB_API_KEY=w-key\nOPENROUTER_API_KEY="" # placeholder\n';
+    const defaultCfgContent =
+      'model:\n  provider: auto\n  api_key: "" # unset\n  base_url: "https://openrouter.ai/api/v1"\nauxiliary:\n  vision:\n    api_key: "aux-only"\nstt:\n  openai:\n    model: "whisper-1"\n';
+    writeFileSync(join(freshHome, ".hermes", ".env"), defaultEnvContent);
+    writeFileSync(join(freshHome, ".hermes", "config.yaml"), defaultCfgContent);
+    writeFileSync(join(freshHome, ".hermes", "auth.json"), JSON.stringify({ active_provider: null, providers: {} }));
+    const freshEnv = { PATH: `${fake}${delimiter}${origPath}`, HOME: freshHome, USERPROFILE: freshHome };
+    assert.equal(hermesSignedIn(freshEnv), null);
+    const freshCheck = await checkProfile({ runtime: "hermes", kind: "subscription", key: "", via: {}, home: freshHome, env: freshEnv, machine: true, lang: "en" });
+    assert.equal(freshCheck.state, "login");
+
+    // Upstream Hermes provider keys (ANTHROPIC_TOKEN, local OPENAI_BASE_URL, and Windows CRLF .env) count as configured.
+    writeFileSync(join(freshHome, ".hermes", ".env"), "ANTHROPIC_TOKEN=sk-ant-test\r\n");
+    assert.deepEqual(hermesSignedIn(freshEnv), { email: null });
+    writeFileSync(join(freshHome, ".hermes", ".env"), "OPENAI_BASE_URL=http://local-llm.test/v1\r\n");
+    assert.deepEqual(hermesSignedIn(freshEnv), { email: null });
+    writeFileSync(join(freshHome, ".hermes", ".env"), "TERMINAL_TIMEOUT=60\r\nOPENROUTER_API_KEY=sk-or-crlf\r\n");
+    assert.deepEqual(hermesSignedIn(freshEnv), { email: null });
+
+    // Custom local endpoint in config.yaml (with Windows CRLF) counts even without api_key or .env keys.
+    writeFileSync(join(freshHome, ".hermes", ".env"), defaultEnvContent);
+    writeFileSync(join(freshHome, ".hermes", "config.yaml"), "model:\r\n  provider: custom\r\n  base_url: http://ollama.test/v1\r\n");
+    assert.deepEqual(hermesSignedIn(freshEnv), { email: null });
+    writeFileSync(join(freshHome, ".hermes", "config.yaml"), "model:\r\n  provider: auto\r\n  base_url: https://custom-endpoint.test/v1\r\n");
+    assert.deepEqual(hermesSignedIn(freshEnv), { email: null });
+
+    // kiro-cli 3.8.1 exits 1 with {"account":null} when signed out -> unauthenticated/login, not unreadable/failed.
+    const kiroBinDir = join(data, "kiro-381-bin");
+    mkdirSync(kiroBinDir, { recursive: true });
+    const kiroScript = join(kiroBinDir, "kiro-cli");
+    writeFileSync(kiroScript, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "kiro-cli 3.8.1"; exit 0; fi\necho \'{"account":null}\'\nexit 1\n');
+    const kiroCmd = join(kiroBinDir, "kiro-cli.cmd");
+    writeFileSync(kiroCmd, '@echo off\r\nif "%1"=="--version" (echo kiro-cli 3.8.1 & exit /b 0)\r\necho {"account":null}\r\nexit /b 1\r\n');
+    chmodSync(kiroScript, 0o755);
+    const kiroEnv = { PATH: `${kiroBinDir}${delimiter}${origPath}`, HOME: freshHome, USERPROFILE: freshHome };
+    const kiroAuth = await Effect.runPromise(commandAuth("kiro", platform.os === "windows" ? kiroCmd : kiroScript, kiroEnv));
+    assert.equal(kiroAuth.status, "unauthenticated");
+    const kiroMl = new MachineLogins(kiroEnv, undefined, () => "en");
+    kiroMl.allow((rt) => rt === "kiro");
+    await kiroMl.refresh();
+    const kiroEntry = kiroMl.get().find((l) => l.runtime === "kiro")!;
+    assert.equal(kiroEntry.installed, true);
+    assert.equal(kiroEntry.loggedIn, false);
+    assert.equal(kiroEntry.text, "Kiro not signed in");
+    const kiroCheck = await checkProfile({ runtime: "kiro", kind: "subscription", key: "", via: {}, home: freshHome, env: kiroEnv, machine: true, lang: "en" });
+    assert.equal(kiroCheck.state, "login");
   });
 });

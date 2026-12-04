@@ -30,8 +30,8 @@ defmodule SalixAgent.InternalSession.State do
   # tool result (including failure or async start), newly materialized wakeable
   # input, or an advancing accepted ACK, never on a proposed tool call.
   # At the cap, the runtime fails the current activation and retires its replies.
-  # Queued input and accepted async work are not acknowledged or cancelled.
-  # The next activation is told which request ended (`RunawayRetirementNotice`).
+  # Each person of the activation gets the runtime failure notice. Queued input
+  # and accepted async work are not acknowledged or cancelled.
   @runaway_unsettled_round_cap 2
   # Consecutive identical tool results (same tool, same input, same outcome)
   # before the session parks. Polling tools repeat by design and are exempt.
@@ -71,7 +71,7 @@ defmodule SalixAgent.InternalSession.State do
             visible_reply_activation_scope: nil,
             visible_reply_intent: nil,
             visible_reply_egress_facts: %{},
-            provider_reply_obligations: %{},
+            activation_sources: %{},
             messages: [],
             events: [],
             wait: nil,

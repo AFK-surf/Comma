@@ -36,6 +36,7 @@ defmodule SalixAgent.AgentRoleActor do
     :source_ref,
     source_progress: %{},
     source_pending: [],
+    source_retry: %{},
     stage_tasks: %{}
   ]
 
@@ -301,6 +302,10 @@ defmodule SalixAgent.AgentRoleActor do
   @impl true
   def handle_info({:retry_conversation_source, source}, data) do
     {:noreply, SalixAgent.ConversationConsumer.notify(data, source)}
+  end
+
+  def handle_info({:retry_conversation_source, source, ref}, data) do
+    {:noreply, SalixAgent.ConversationConsumer.retry_due(data, source, ref)}
   end
 
   def handle_info({{:conversation_consumed, source}, result}, %{source_ref: source} = data) do

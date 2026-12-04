@@ -45,7 +45,10 @@ defmodule BillingCore.TeamsAccess do
 
   def check(_), do: {:error, :billing_account_not_found}
 
-  @doc "Read one account's current and upcoming paid Teams coverage in a single indexed query."
+  @doc """
+  Read one account's current and upcoming paid Teams coverage in a single
+  indexed query, with `self_serve` (`teams_self_serve`).
+  """
   def coverage(account_id, now \\ SystemsClock.utc_now())
 
   def coverage(account_id, %DateTime{} = now) when is_binary(account_id) do
@@ -63,6 +66,7 @@ defmodule BillingCore.TeamsAccess do
            SELECT
              a.teams_subscription_required,
              a.status,
+             a.teams_self_serve,
              EXISTS (
                SELECT 1
                FROM billing_subscriptions s
@@ -116,16 +120,23 @@ defmodule BillingCore.TeamsAccess do
            [account_id, now],
            timeout: 1_000
          ) do
-      {:ok, %{rows: [[managed, status, has_active_stripe, raw_allocations, latest_source_type]]}} ->
-        {:ok,
-         build_coverage(
-           managed == true,
-           status == "active",
-           has_active_stripe == true,
-           parse_allocations(raw_allocations),
-           latest_source_type,
-           now
-         )}
+      {:ok,
+       %{
+         rows: [
+           [managed, status, self_serve, has_active_stripe, raw_allocations, latest_source_type]
+         ]
+       }} ->
+        coverage =
+          build_coverage(
+            managed == true,
+            status == "active",
+            has_active_stripe == true,
+            parse_allocations(raw_allocations),
+            latest_source_type,
+            now
+          )
+
+        {:ok, Map.put(coverage, :self_serve, self_serve == true)}
 
       {:ok, %{rows: []}} ->
         {:error, :billing_account_not_found}
@@ -167,6 +178,7 @@ defmodule BillingCore.TeamsAccess do
                a.id,
                a.teams_subscription_required,
                a.status,
+               a.teams_self_serve,
                COALESCE((
                  SELECT jsonb_agg(
                    jsonb_build_object(
@@ -194,7 +206,7 @@ defmodule BillingCore.TeamsAccess do
            ) do
         {:ok, %{rows: rows}} ->
           summaries =
-            Map.new(rows, fn [account_id, managed, status, raw_allocations] ->
+            Map.new(rows, fn [account_id, managed, status, self_serve, raw_allocations] ->
               cov =
                 build_coverage(
                   managed == true,
@@ -208,6 +220,7 @@ defmodule BillingCore.TeamsAccess do
               {account_id,
                %{
                  managed: cov.managed,
+                 self_serve: self_serve == true,
                  active: cov.active,
                  licensed_seats: cov.licensed_seats,
                  expires_at: cov.expires_at

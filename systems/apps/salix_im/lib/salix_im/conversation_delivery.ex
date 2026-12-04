@@ -1482,6 +1482,9 @@ defmodule SalixIM.ConversationDelivery do
       "thread_root_message_id" =>
         if(rec["conversation_kind"] == "user_chat", do: rec["thread_root_message_id"]),
       "participant_id" => rec["participant_id"],
+      # Who wrote the source Message (`participant_id` is the receiving Agent):
+      # a reply narrowed by a delivery filter answers only the people it reached.
+      "source_participant_id" => rec["source_participant_id"],
       "source_actor_type" => rec["source_actor_type"],
       "owner_comma_interaction_v1" => if(rec["owner_comma_interaction_v1"] == true, do: true),
       # When the source Message entered its Conversation, sealed by the owner.

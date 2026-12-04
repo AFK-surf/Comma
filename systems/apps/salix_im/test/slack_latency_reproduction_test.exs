@@ -1,4 +1,8 @@
 defmodule SalixIM.SlackLatencyReproductionTest do
+  # The woken activation still holds the old replied source of another thread,
+  # so the new thread shows generic work (`SalixIM.SlackRouterStatusActor`).
+  @shown_status "is working on it..."
+
   require SystemsRuntime.Proc
 
   use SystemsClock.Case, async: false
@@ -188,6 +192,9 @@ defmodule SalixIM.SlackLatencyReproductionTest do
             %{"ok" => true, "channel" => %{"id" => params["channel"], "name" => "latency"}}
 
           "conversations.replies" ->
+            %{"ok" => true, "messages" => [], "has_more" => false}
+
+          "conversations.history" ->
             %{"ok" => true, "messages" => [], "has_more" => false}
 
           method ->
@@ -432,7 +439,7 @@ defmodule SalixIM.SlackLatencyReproductionTest do
              end
            end)
 
-    assert_wait_yielded(ctx)
+    assert_wait_woken(ctx)
     assert eventually(fn -> status_persisted?(ctx) end)
     refute_receive {:latency, :unexpected_slack_method, _, _}
 
@@ -516,7 +523,7 @@ defmodule SalixIM.SlackLatencyReproductionTest do
       marks
     else
       SystemsRuntime.Proc.receive do
-        {:latency, :status_request, at, %{"status" => "is thinking..."} = params} ->
+        {:latency, :status_request, at, %{"status" => @shown_status} = params} ->
           collect_marks(
             marks
             |> Map.put_new(:status_request, at)
@@ -608,26 +615,14 @@ defmodule SalixIM.SlackLatencyReproductionTest do
   defp assert_target(params) do
     assert params["channel_id"] == "C-LATENCY"
     assert params["thread_ts"] == "1700000000.000001"
-    assert params["status"] == "is thinking..."
+    assert params["status"] == @shown_status
   end
 
-  defp assert_wait_yielded(ctx) do
+  # The old activation's wait does not yield to the new person: the input
+  # joins that activation and wakes it.
+  defp assert_wait_woken(ctx) do
     assert {:ok, session} = InternalSessionStore.read(ctx.agent, ctx.session)
-    state = InternalSession.export(session)
-    assert state.wait == nil
-
-    assert {:ok, %{last_seq: through}} =
-             InternalSessionStore.PG.history_info(ctx.agent, ctx.session)
-
-    assert {:ok, records} =
-             InternalSessionStore.PG.history_page(
-               ctx.agent,
-               ctx.session,
-               max(through - 32, 0),
-               through
-             )
-
-    assert Enum.any?(records, &(&1.data["kind"] == "provider_wait_yielded"))
+    assert InternalSession.export(session).wait == nil
   end
 
   defp status_persisted?(ctx) do
@@ -635,7 +630,7 @@ defmodule SalixIM.SlackLatencyReproductionTest do
 
     case CasRecord.get(key) do
       {:ok, record} ->
-        Enum.any?(record["targets"] || [], &(&1["last_status"] == "is thinking..."))
+        Enum.any?(record["targets"] || [], &(&1["last_status"] == @shown_status))
 
       _ ->
         false

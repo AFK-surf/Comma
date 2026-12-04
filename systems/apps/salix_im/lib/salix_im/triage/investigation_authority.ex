@@ -110,7 +110,10 @@ defmodule SalixIM.Triage.InvestigationAuthority do
     name = call[:name] || call["name"]
 
     scopes =
-      [get_in(ctx, [:trusted_origin, "triage_investigation"]) | List.wrap(ctx[:triage_scopes])]
+      [
+        get_in(SalixStore.ActingPerson.origin(ctx) || %{}, ["triage_investigation"])
+        | List.wrap(ctx[:triage_scopes])
+      ]
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 

@@ -11,26 +11,115 @@ import { messages, type CommaLocale } from "@comma/i18n";
 
 const TASK_REQUEST_BODY_LIMIT = 160;
 const REQUEST_NOTIFICATION_SOUND = "request.wav";
+const CHAT_NOTIFICATION_GROUP_PREFIX = "comma:chat:";
+const TASK_REQUEST_NOTIFICATION_ID_PREFIX = "comma:task-request:";
+export const TASK_REQUEST_NOTIFICATION_GROUP_ID = "comma:task-requests";
+
+export function taskRequestNotificationRoute(requestId: string): string {
+  return `/inbox/request/${encodeURIComponent(requestId)}`;
+}
+
+export function encodeMessageNotificationGroupId(target: ChatTarget): string {
+  return `${CHAT_NOTIFICATION_GROUP_PREFIX}${encodeURIComponent(target.workspaceId)}:${encodeURIComponent(target.groupId)}:${encodeURIComponent(target.conversationId)}`;
+}
+
+export function encodeTaskRequestNotificationId(requestId: string): string {
+  return `${TASK_REQUEST_NOTIFICATION_ID_PREFIX}${encodeURIComponent(requestId)}`;
+}
+
+export function decodeRestoredNotificationClick({
+  groupId,
+  id,
+}: {
+  groupId?: string | undefined;
+  id?: string | undefined;
+}): MessageNotificationEmission | undefined {
+  if (id?.startsWith(TASK_REQUEST_NOTIFICATION_ID_PREFIX)) {
+    const encodedId = id.slice(TASK_REQUEST_NOTIFICATION_ID_PREFIX.length);
+    try {
+      const requestId = decodeURIComponent(encodedId);
+      if (requestId) return { requestId, type: "task-request-clicked" };
+    } catch {
+      return undefined;
+    }
+  }
+  if (groupId?.startsWith(CHAT_NOTIFICATION_GROUP_PREFIX)) {
+    const parts = groupId.slice(CHAT_NOTIFICATION_GROUP_PREFIX.length).split(":");
+    if (parts.length !== 3) return undefined;
+    try {
+      const [workspaceId, targetGroupId, conversationId] = parts.map((part) =>
+        decodeURIComponent(part)
+      );
+      if (workspaceId && targetGroupId && conversationId) {
+        return {
+          target: {
+            conversationId,
+            groupId: targetGroupId,
+            workspaceId,
+          },
+          type: "clicked",
+        };
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
 export interface MessageNotificationShowInput {
   body: string;
+  /** Groups related banners in Notification Center and carries routing metadata across restarts. */
+  groupId?: string | undefined;
+  /** Stable identifier for the banner in Notification Center. */
+  id?: string | undefined;
   onClick: () => void;
   onReply?: ((text: string) => void) | undefined;
   /** Whether the banner carries Comma's sound; the OS switch still applies. */
   playSound: boolean;
   replyPlaceholder?: string | undefined;
+  /** Route to boot the main window on if clicking the banner has to recreate it. */
+  route?: string | undefined;
   /** Sound filename inside the app bundle's Resources; defaults to notification.wav. */
   sound?: string | undefined;
   title: string;
 }
 
+export interface RestoredMessageNotification {
+  groupId: string;
+  id: string;
+}
+
+export interface RestoredMessageNotificationAction {
+  /** Forces navigation even when the main window is already open (legacy banners without an IPC target). */
+  navigateExisting?: boolean | undefined;
+  /** Invoked once the main window is open. */
+  onOpened?: (() => void) | undefined;
+  /** Sends an inline reply submitted from a restored Router banner. */
+  onReply?: ((text: string) => void) | undefined;
+  /** Route to load if the main window must be recreated or navigated directly. */
+  route: string;
+}
+
 export interface MessageNotificationsPlatform {
-  /** Removes every banner still delivered. */
+  /**
+   * Cancels banners still awaiting delivery immediately and schedules removal
+   * of already-delivered banners after the click grace window.
+   */
   dismissAll(): void;
   isAppFocused(): boolean;
   isSupported(): boolean;
   /** Fires whenever a Comma window comes to the foreground; returns the unsubscribe. */
   onAppFocused(listener: () => void): () => void;
+  /**
+   * Re-attaches click handlers to delivered banners left in Notification Center
+   * from a previous launch (after a crash, force-quit, or update).
+   */
+  restoreDelivered?(
+    onClick: (
+      notification: RestoredMessageNotification
+    ) => RestoredMessageNotificationAction
+  ): Promise<void>;
   /**
    * Shows the count on the app icon; zero clears it. The OS applies the
    * user's "Badge application icon" switch.
@@ -68,6 +157,7 @@ export class MessageNotificationsService {
   readonly #preferences: () => MessageNotificationsPreferences;
   readonly #emitEvent: (payload: MessageNotificationEmission) => void;
   readonly #onDeliveryRefused: () => void;
+  readonly #onSelectWorkspace: ((workspaceId: string) => Promise<void>) | undefined;
   readonly #sendReply: (target: ChatTarget, text: string) => Promise<void>;
   readonly #log: { warn: (message: string) => void };
   // Router messages delivered since the user was last in Comma.
@@ -85,6 +175,7 @@ export class MessageNotificationsService {
     onDeliveryRefused,
     platform,
     preferences,
+    selectWorkspace,
     sendReply,
   }: {
     emitEvent: (payload: MessageNotificationEmission) => void;
@@ -97,11 +188,14 @@ export class MessageNotificationsService {
     onDeliveryRefused: () => void;
     platform: MessageNotificationsPlatform;
     preferences: () => MessageNotificationsPreferences;
+    /** Selects the clicked banner's workspace in the core so a recreated window lands in it. */
+    selectWorkspace?: ((workspaceId: string) => Promise<void>) | undefined;
     sendReply: (target: ChatTarget, text: string) => Promise<void>;
   }) {
     this.#emitEvent = emitEvent;
     this.#log = log;
     this.#onDeliveryRefused = onDeliveryRefused;
+    this.#onSelectWorkspace = selectWorkspace;
     this.#platform = platform;
     this.#preferences = preferences;
     this.#sendReply = sendReply;
@@ -115,6 +209,67 @@ export class MessageNotificationsService {
       this.#unseenCount = 0;
       this.#badgeMayBeStale = false;
       platform.setBadgeCount(0);
+    });
+    if (platform.restoreDelivered) {
+      void platform
+        .restoreDelivered((restored) => {
+          const decoded = decodeRestoredNotificationClick(restored);
+          if (!decoded) {
+            return { navigateExisting: true, route: "/" };
+          }
+          if (decoded.type === "task-request-clicked") {
+            return {
+              onOpened: () => this.#handleTaskRequestClick(decoded.requestId),
+              route: taskRequestNotificationRoute(decoded.requestId),
+            };
+          }
+          return {
+            onOpened: () => this.#handleMessageClick(decoded.target),
+            onReply: (text) => this.#sendNotificationReply(decoded.target, text),
+            route: "/",
+          };
+        })
+        .catch((error: unknown) => {
+          this.#log.warn(
+            `Could not restore delivered notifications: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          );
+        });
+    }
+  }
+
+  #selectWorkspace(workspaceId: string): void {
+    if (!this.#onSelectWorkspace) return;
+    void this.#onSelectWorkspace(workspaceId).catch((error: unknown) => {
+      this.#log.warn(
+        `Notification workspace selection failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    });
+  }
+
+  #handleMessageClick(target: {
+    conversationId: string;
+    groupId: string;
+    workspaceId: string;
+  }): void {
+    this.#selectWorkspace(target.workspaceId);
+    this.#emitEvent({ target, type: "clicked" });
+  }
+
+  #handleTaskRequestClick(requestId: string): void {
+    this.#emitEvent({ requestId, type: "task-request-clicked" });
+  }
+
+  #sendNotificationReply(target: ChatTarget, text: string): void {
+    void this.#sendReply(target, text).catch((error: unknown) => {
+      this.#log.warn(
+        `Notification reply failed to send: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
     });
   }
 
@@ -146,21 +301,17 @@ export class MessageNotificationsService {
       if (focusGeneration !== this.#focusGeneration) return;
       const delivered = await this.#platform.show({
         body: notice.body,
+        groupId: encodeMessageNotificationGroupId(eventTarget),
         onClick: () => {
-          this.#emitEvent({ target: eventTarget, type: "clicked" });
+          this.#handleMessageClick(eventTarget);
         },
         onReply: (text) => {
-          void this.#sendReply(target, text).catch((error: unknown) => {
-            this.#log.warn(
-              `Notification reply failed to send: ${
-                error instanceof Error ? error.message : String(error)
-              }`
-            );
-          });
+          this.#sendNotificationReply(target, text);
         },
         // Keep the sound until the OS accepts a banner.
         playSound: preferences.notificationSound && deliveredCount === 0,
         replyPlaceholder: notice.replyPlaceholder,
+        route: "/",
         title: notice.title,
       });
       if (delivered) deliveredCount += 1;
@@ -192,13 +343,13 @@ export class MessageNotificationsService {
       if (focusGeneration !== this.#focusGeneration) return;
       const delivered = await this.#platform.show({
         body: request.body,
+        groupId: TASK_REQUEST_NOTIFICATION_GROUP_ID,
+        id: encodeTaskRequestNotificationId(request.requestId),
         onClick: () => {
-          this.#emitEvent({
-            requestId: request.requestId,
-            type: "task-request-clicked",
-          });
+          this.#handleTaskRequestClick(request.requestId);
         },
         playSound: playRequestSound && deliveredCount === 0,
+        route: taskRequestNotificationRoute(request.requestId),
         sound: REQUEST_NOTIFICATION_SOUND,
         title: request.title,
       });

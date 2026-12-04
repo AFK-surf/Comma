@@ -11,13 +11,9 @@ This module proves reducer facts that the budget proofs need.
 
 * `resident_prepared`: a resident event execution is one successful
   `prepareTrusted` call, then a change of the activity fields only.
-* The provider-wait yield: `provider_wait_yield_events` answers nothing or a
-  `session_event`, a `wait_clear` without a `tool_call_id`, and an `ack`
-  (`waitYieldEvents_shape`). After these events apply to a state of the same
-  session, the session has no wait (`yield_clears_wait_of`).
-  `activation_next` answers `yield` only for a session with a wait
-  (`activationNext_yield_wait`). Thus it does not answer `yield` again
-  (`yield_not_repeated`) until another write sets a wait.
+* `activation_next` never answers `yield` (`activationNext_no_yield`): a wait
+  never yields to queued input. The wait-clearing facts of a yield-shaped write
+  (`yield_clears_wait_of`) remain for the host model's write effect.
 -/
 
 namespace VerifiedKernel.Session.Loop.RoundFrames
@@ -161,18 +157,6 @@ theorem field_value {s v : Term} {name : String} {j j' : List Term} (h : field s
   simp only [field, fetch_ok_iff] at h
   exact h.2.2.1
 
-theorem waitYieldEvents_shape {s expected : Term} :
-    Sat (fun v => v = list [] ∨ ∃ events, v = list events ∧ YieldShape s events)
-      (StateQuery.waitYieldEvents s expected) := by
-  unfold StateQuery.waitYieldEvents
-  sat_walk
-  all_goals first
-    | exact Or.inl rfl
-    | (right
-       rename_i read _ _ _ _ _ _ _ _
-       rw [field_value read]
-       exact ⟨_, rfl, _, _, rfl, stringKeyed_binary_keys _, by simp +decide [StateQuery.stringKeyed, Term.get]⟩)
-
 theorem pruneResultRefs_wait {s t : Term} {j r : List Term}
     (h : pruneResultRefs s j = .ok (t, r)) : t.get (a "wait") = s.get (a "wait") := by
   unfold pruneResultRefs at h
@@ -254,54 +238,15 @@ theorem yield_clears_wait {s t : Term} {events : List Term} (shape : YieldShape 
     (land : ResidentBatch s events t) : t.get (a "wait") = nil :=
   yield_clears_wait_of shape rfl land
 
-/-- `yieldable_provider_wait?` holds only for a session with a wait map. -/
-theorem yieldable_wait {s : Term} {j j' : List Term}
-    (h : StateQuery.yieldableProviderWait s j = .ok (true, j')) : (s.get (a "wait")).isMap = true := by
-  unfold StateQuery.yieldableProviderWait at h
-  split at h
-  all_goals
-    obtain ⟨_, _, _, h⟩ := bind_ok h
-    split at h
-    · cases pure_ok h
-    obtain ⟨wait, _, read, h⟩ := bind_ok h
-    split at h
-    · cases pure_ok h
-    rename_i open_
-    rw [field_value read] at open_
-    simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at open_
-    exact open_.1
-
-theorem activationNext_yield_wait {state r : Term} :
-    Sat (fun out => out = a "yield" → (state.get (a "wait")).isMap = true)
-      (Budget.activationNextN state r) := by
+/-- `activation_next` never answers `yield`: a wait never yields to queued
+input, which joins the activation and wakes it. -/
+theorem activationNext_no_yield {state r : Term} :
+    Sat (fun out => out = a "yield" → False) (Budget.activationNextN state r) := by
   unfold Budget.activationNextN
   unfold_native "VerifiedKernel.Session.Command.activationNext"
   sat_walk
   all_goals first
-    | (intro _; subst_vars; exact yieldable_wait ‹_›)
     | (intro h; simp [a] at h)
     | (intro h; cases h)
-
-theorem queryAsk_yield_events (state x : Term) :
-    Loop.queryAsk state "provider_wait_yield_events" x = StateQuery.waitYieldEvents state x :=
-  LoopProof.QueryAnswers.yield_events state x
-
-/-- `yield_not_repeated`: the loop's yield branch writes the answer of
-`provider_wait_yield_events`. After those events apply to the state that the
-step read, `activation_next` does not answer `yield`, for any Router fact. -/
-theorem yield_not_repeated {s t expected r : Term} {events : List Term} {j j' : List Term}
-    (yield : Loop.queryAsk s "provider_wait_yield_events" expected j = .ok (list events, j'))
-    (nonempty : events ≠ []) (land : ResidentBatch s events t) :
-    ¬ LoopProof.Returns (Loop.queryAsk t "activation_next" r) (a "yield") := by
-  rw [queryAsk_yield_events] at yield
-  rcases Sat.use waitYieldEvents_shape yield with empty | ⟨events', same, shape⟩
-  · cases empty
-    exact absurd rfl nonempty
-  · cases same
-    intro ⟨k, k', answered⟩
-    rw [Budget.queryAsk_activation_next] at answered
-    have isMap := Sat.use activationNext_yield_wait answered rfl
-    rw [yield_clears_wait shape land] at isMap
-    cases isMap
 
 end VerifiedKernel.Session.Loop.RoundFrames

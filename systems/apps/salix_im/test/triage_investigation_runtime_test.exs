@@ -1850,14 +1850,17 @@ defmodule SalixIM.TriageInvestigationRuntimeTest do
       agent_id: f.worker,
       session_id: f.session,
       source_message_ids: [opts[:source_message_id]],
-      trusted_origin: command.trusted_origin
+      acting: {:source, command.trusted_origin, opts[:source_message_id]}
     }
 
   defp api(f, name, params) do
     SalixIM.Provider.call_api(f.worker, "internal", name, %{
       "connect_id" => "internal",
       "params" => params,
-      "tool_context" => %{"session_id" => f.session, "trusted_origin" => f.origin}
+      "tool_context" => %{
+        "acting" => SalixStore.ActingPerson.encode({:person, f.origin, nil}),
+        "session_id" => f.session
+      }
     })
   end
 

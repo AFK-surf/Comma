@@ -37,6 +37,9 @@ test("a page over Home keeps Home as it was and out of reach", async ({ page }) 
   });
   try {
     await page.setViewportSize({ width: 1600, height: 960 });
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await installBrowserTestSession(page, {
       apiBaseUrl: stub.baseUrl,
       email: "home-retention@comma.local",

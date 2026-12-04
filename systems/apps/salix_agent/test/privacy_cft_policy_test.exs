@@ -161,6 +161,145 @@ defmodule SalixAgent.PrivacyCftPolicyTest do
     refute PrivacyCftPolicy.allowed_tool?(%{privacy_cft_policy: "bogus"}, "web.search")
   end
 
+  test "only an internal privacy chat's Worker has the read-only sign-in, and nobody has oauth.*" do
+    for policy <- [:internal] do
+      ctx = privacy_round(policy)
+
+      assert :ok =
+               PrivacyCftPolicy.authorize_call(ctx, "privacy_im.sign_in", %{"action" => "start"})
+
+      names =
+        ToolDisclosure.materialize_static("worker", :internal, ctx)
+        |> Map.fetch!("tools")
+        |> Enum.map(& &1["name"])
+
+      assert "privacy_im.sign_in" in names
+      refute Enum.any?(names, &String.starts_with?(&1, "oauth."))
+
+      assert {:error, :blocked} =
+               PrivacyCftPolicy.authorize_call(ctx, "oauth.request_authorization", %{
+                 "provider" => "feishu",
+                 "shared" => true
+               })
+    end
+
+    # An external chat's Worker, any other privacy Agent, and every Agent of
+    # any other Group lack it.
+    for ctx <- [
+          privacy_round(:external),
+          privacy_round(:unbound),
+          %{},
+          %{privacy_cft_policy: :ordinary}
+        ] do
+      assert {:error, :blocked} =
+               PrivacyCftPolicy.authorize_call(ctx, "privacy_im.sign_in", %{"action" => "start"})
+
+      names =
+        ToolDisclosure.materialize_static("worker", :internal, ctx)
+        |> Map.fetch!("tools")
+        |> Enum.map(& &1["name"])
+
+      refute "privacy_im.sign_in" in names
+    end
+  end
+
+  defp private_round(provider, overrides \\ %{}) do
+    round = privacy_round(:internal, provider)
+
+    %{
+      round
+      | privacy_cft_scope:
+          Map.merge(
+            round.privacy_cft_scope,
+            Map.merge(%{"chat_type" => "p2p", "external" => false}, overrides)
+          )
+    }
+  end
+
+  defp doc_args(connect \\ @connect), do: %{"connect_id" => connect, "doc" => "DocxTok00001"}
+
+  test "an internal private chat's Worker reads the person's own documents read-only, and keeps the web" do
+    for provider <- ~w(feishu lark) do
+      ctx = private_round(provider)
+      reads = SalixStore.OAuth.LarkDevice.privacy_readonly_api_names(provider)
+      assert PrivacyCftPolicy.personal_docs?(ctx)
+
+      for api <- reads do
+        name = "im_api." <> api
+        assert PrivacyCftPolicy.allowed_disclosure?(ctx, %{"name" => name}), name
+        assert :ok = PrivacyCftPolicy.authorize_call(ctx, name, doc_args()), name
+
+        # Only through the Worker's own connect, named explicitly.
+        assert {:error, :blocked} =
+                 PrivacyCftPolicy.authorize_call(ctx, name, doc_args("con_other"))
+
+        assert {:error, :blocked} =
+                 PrivacyCftPolicy.authorize_call(ctx, name, Map.delete(doc_args(), "connect_id"))
+      end
+
+      # Writes, comments, access requests, media, chats, messages, the
+      # directory, calendars, accounts and the other provider stay out.
+      other = if provider == "feishu", do: "lark", else: "feishu"
+
+      for op <- ~w(update_doc create_doc delete_doc share_doc add_doc_comment reply_doc_comment
+                   resolve_doc_comment insert_doc_media request_doc_access fetch_doc_media
+                   fetch_minute_media list_doc_members send_message reply_text
+                   search_messages get_thread_replies get_message list_chats get_user
+                   list_departments search_meetings get_meeting get_note list_accounts
+                   list_calendar_events create_calendar_event) do
+        name = "im_api.#{provider}.#{op}"
+        refute PrivacyCftPolicy.allowed_disclosure?(ctx, %{"name" => name}), name
+        assert {:error, :blocked} = PrivacyCftPolicy.authorize_call(ctx, name, doc_args()), name
+      end
+
+      assert {:error, :blocked} =
+               PrivacyCftPolicy.authorize_call(ctx, "im_api.#{other}.fetch_doc", doc_args())
+
+      # The public web stays.
+      assert :ok = PrivacyCftPolicy.authorize_call(ctx, "web.search", %{"query" => "q"})
+
+      names =
+        ToolDisclosure.materialize_static("worker", :internal, ctx)
+        |> Map.fetch!("tools")
+        |> Enum.map(& &1["name"])
+
+      assert "web.search" in names
+      assert "web.read_pages" in names
+      assert "privacy_im.sign_in" in names
+    end
+  end
+
+  test "a group chat, an external chat, or a scope without a known chat type reads no person's documents" do
+    rounds = [
+      private_round("lark", %{"chat_type" => "group"}),
+      private_round("lark", %{"chat_type" => nil}),
+      private_round("lark", %{"chat_type" => "P2P"}),
+      private_round("lark", %{"external" => true}),
+      private_round("lark", %{"external" => nil}),
+      privacy_round(:internal),
+      %{private_round("lark") | privacy_cft_policy: :external},
+      %{private_round("lark") | privacy_cft_policy: :unbound},
+      %{privacy_cft_policy: :internal}
+    ]
+
+    for ctx <- rounds do
+      refute PrivacyCftPolicy.personal_docs?(ctx), inspect(ctx)
+
+      for api <- SalixStore.OAuth.LarkDevice.privacy_readonly_api_names("lark") do
+        name = "im_api." <> api
+        refute PrivacyCftPolicy.allowed_disclosure?(ctx, %{"name" => name})
+        assert {:error, :blocked} = PrivacyCftPolicy.authorize_call(ctx, name, doc_args())
+      end
+
+      # Every such round with the web keeps it.
+      if ctx[:privacy_cft_policy] in [:internal, :external, :unbound],
+        do: assert(:ok = PrivacyCftPolicy.authorize_call(ctx, "web.search", %{"query" => "q"}))
+    end
+
+    # An ordinary round reads with its own tools, unchanged.
+    refute PrivacyCftPolicy.personal_docs?(%{privacy_cft_policy: :ordinary})
+  end
+
   test "every Agent of a privacy Group runs under the policy; a Worker's scope decides its chat" do
     tenant_id = SalixAgent.TestSupport.new_tenant_id()
     group_id = Ids.new_group_id(tenant_id)
@@ -205,6 +344,23 @@ defmodule SalixAgent.PrivacyCftPolicyTest do
     {:ok, config} = RoundConfig.build_runtime_session_config(worker["agent_id"], "worker", %{})
     assert config.tool_disclosure["privacy_cft_policy"] == "internal"
     assert config.tool_disclosure["privacy_cft_scope"]["chat_id"] == @chat
+    # A scope without a chat type is not a private chat.
+    refute PrivacyCftPolicy.personal_docs?(%{tool_disclosure: config.tool_disclosure})
+
+    {:ok, _} =
+      PrivacyCftBindings.put_worker_scope(worker["agent_id"], %{
+        "agent_id" => worker["agent_id"],
+        "group_id" => group_id,
+        "provider" => "lark",
+        "connect_id" => @connect,
+        "chat_id" => @chat,
+        "chat_type" => "p2p",
+        "external" => false
+      })
+
+    {:ok, config} = RoundConfig.build_runtime_session_config(worker["agent_id"], "worker", %{})
+    assert config.tool_disclosure["privacy_cft_scope"]["chat_type"] == "p2p"
+    assert PrivacyCftPolicy.personal_docs?(%{tool_disclosure: config.tool_disclosure})
     names = Enum.map(config.tool_disclosure["tools"], & &1["name"])
     refute Enum.any?(names, &String.starts_with?(&1, "memory."))
     refute "group.search_conversations" in names

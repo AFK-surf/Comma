@@ -687,6 +687,44 @@ describe("installing a plugin", () => {
     ]);
   });
 
+  it("says why a Team member's sign-in was refused before it began, and asks no more", async () => {
+    const t = setup();
+    t.api.on("GET", catalogPath, { data: [plugin("feishu")] });
+    t.api.on("POST", `${catalogPath}/feishu/install`, () =>
+      json(200, {
+        plugin: plugin("feishu", { installed: true }),
+        authorization: null,
+        registration: {
+          state: "failed",
+          step: "member",
+          error: "member_not_in_directory",
+        },
+      })
+    );
+    t.core.observeSession(signedIn());
+    const shown = t.watch<PluginsValue>({ topic: "plugins", workspace: WS });
+    const notices = t.watch<{ notices: PluginNotice[] }>({ topic: "pluginNotices" });
+    await t.time.pass(100);
+
+    void t.client.call("plugin.install", { workspace: WS, plugin: "feishu" });
+    await t.time.pass(200);
+    expect(notices().notices).toMatchObject([
+      {
+        kind: "scan_failed",
+        plugin: "feishu",
+        scan: "failed",
+        scanStep: "member",
+        message: "member_not_in_directory",
+      },
+    ]);
+    expect(shown()).toMatchObject({
+      plugins: [{ id: "feishu", installed: true, activity: "idle" }],
+    });
+
+    await t.time.pass(20_000, 1_000);
+    expect(t.api.seen("POST", `${catalogPath}/feishu/install`).length).toBe(1);
+  });
+
   it("ends a scan the member declined with one notice, and asks no more", async () => {
     const t = setup();
     t.api.on("GET", catalogPath, { data: [plugin("lark")] });

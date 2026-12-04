@@ -1,3 +1,4 @@
+import { STATION_RUNTIME_NAMES, STATION_RUNTIME_VENDORS } from "@comma/core/chat";
 import type {
   CloudTaskModel,
   CodingRepo,
@@ -13,7 +14,7 @@ import { useCall, useTopic } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Dialog, DialogPanel, dialogComposeShell } from "@comma/ui/components/dialog";
 import { Button } from "@comma/ui/components/Button";
-import { Dropdown, type DropdownItem } from "@comma/ui/components/dropdown";
+import type { DropdownItem } from "@comma/ui/components/dropdown";
 import {
   BranchIcon,
   ChevronRightSmallIcon,
@@ -32,6 +33,7 @@ import {
   MenuPopover,
   MenuTrigger,
   SubmenuTrigger,
+  menuSectionHeaderClasses,
 } from "@comma/ui/components/menu";
 import { motionDuration, spacing } from "@comma/ui/tokens";
 import { ModelVendorIcon } from "@comma/ui/components/model-icons/ModelVendorIcon";
@@ -51,12 +53,15 @@ import {
 } from "react";
 import {
   Button as AriaButton,
+  Header,
+  MenuSection,
   Tooltip as AriaTooltip,
   TooltipTriggerStateContext,
 } from "react-aria-components";
 import type { AiInputAttachment } from "@comma/ui/components/ai-input";
 import { AiInputAttachmentRow } from "@comma/ui/components/ai-input/attachments/AiInputAttachmentRow";
 import { AiInputImagePreview } from "@comma/ui/components/ai-input/attachments/AiInputImagePreview";
+import { AiInputVideoPreview } from "@comma/ui/components/ai-input/attachments/AiInputVideoPreview";
 import { useAttachmentPreview } from "@comma/ui/components/ai-input/attachments/useAttachmentPreview";
 import { AiInputDropOverlay } from "@comma/ui/components/ai-input/files/AiInputDropOverlay";
 import { useFileDrop } from "@comma/ui/components/ai-input/files/useFileDrop";
@@ -78,6 +83,8 @@ import { useTaskAttachments } from "./useTaskAttachments";
 import { RequestPersonAvatar } from "../RequestPersonAvatar";
 import { useWorkspaceCapabilityInScope, usePeopleEnabled } from "../../activeWorkspace";
 import { startFailure } from "../../people/startFailure";
+import { deviceShortId } from "../../devices/deviceShortId";
+import { swarmRequestFailure } from "./swarmRequestFailure";
 import {
   taskCreateBillingFailure,
   taskRequestAcceptBillingFailure,
@@ -104,11 +111,8 @@ const SALIX = "salix";
  * runtime's own default model, or one the catalog says that subscription serves.
  */
 const SANDBOX = "sandbox";
-/**
- * The same sandbox with nothing checked out: a plain sandbox Task for work that needs a machine, offered where the
- * deployment has Task sandboxes (`task_place.sandboxes` of the models topic), where the Cloud VM is retired.
- */
-const PLAIN_SANDBOX = "plain_sandbox";
+/** A choice remembered from when the picker offered a plain sandbox: it comes back as Comma's cloud. */
+const RETIRED_PLAIN_SANDBOX = "plain_sandbox";
 const defaultSandboxRuns: SandboxTaskRun[] = SANDBOX_TASK_RUNTIMES.map((runtime) => ({
   runtime,
 }));
@@ -130,12 +134,7 @@ const sandboxRunKey = (run: SandboxTaskRun) =>
 const repoKey = (repo: CodingRepo) => `${repo.owner}/${repo.name}`;
 
 /** Whose models each runtime runs, for their mark. */
-const VENDORS: Record<string, string> = {
-  claude: "anthropic",
-  codex: "openai",
-  agy: "google",
-  dsh: "deepseek",
-};
+const VENDORS: Record<string, string> = STATION_RUNTIME_VENDORS;
 
 /** Prefix for a Monoid (`stillfail`) workspace in the machine picker, distinct from Comma station ids. */
 const STILLFAIL_PREFIX = "stillfail:";
@@ -160,13 +159,15 @@ function stillfailRunsOf(station: PluginStation | undefined): StillfailRun[] {
   return runs;
 }
 
+const STILLFAIL_RUNTIME_LABELS: Record<string, string> = STATION_RUNTIME_NAMES;
+
 function stillfailRuntimeLabel(
   provider: string,
   messages: ReturnType<typeof useCommaMessages>
 ): string {
   if (provider === "codex") return messages.coding_runtime_codex();
   if (provider === "claude") return messages.coding_runtime_claude();
-  return provider;
+  return STILLFAIL_RUNTIME_LABELS[provider] ?? provider;
 }
 
 const runKey = (run: Run) => `${run.profile.id}\t${run.model ?? ""}`;
@@ -189,9 +190,10 @@ function runsOf(profiles: readonly StationProfile[]): Run[] {
 const chipHeight = "max-h-[calc(var(--spacing-3xl)+var(--spacing-xs))]";
 
 function propertyChipClass(raised: boolean) {
+  // Its menu opens under it: the chip shows it holds the open menu.
   return raised
-    ? `${chipHeight} shrink-0 gap-xs rounded-full border-primary bg-fg-button px-md py-0 text-xs`
-    : `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] px-md py-0 text-xs shadow-none`;
+    ? `${chipHeight} shrink-0 gap-xs rounded-full border-primary bg-fg-button px-md py-0 text-xs aria-expanded:bg-tertiary aria-expanded:text-primary`
+    : `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] px-md py-0 text-xs shadow-none aria-expanded:bg-tertiary aria-expanded:text-primary`;
 }
 
 type PropertyChipItem = DropdownItem & {
@@ -281,9 +283,10 @@ function groupModelFamilyItems(
 }
 
 /**
- * One property of the new Task as a chip, as Linear's New issue sets its own: the chip shows the choice and opens the
- * menu's single-selection pop-up, its checked row over the chip. While the choices load, the chip spins in place of its
- * mark.
+ * One property of the new Task as a chip, as Linear's New issue sets its own: the chip shows the choice, marks itself
+ * while its menu is open, and opens that single-selection menu under it, so the menu never covers the window's title
+ * or the message. While the choices load, the chip spins in place of its mark. Choices with a `group` are listed under
+ * its heading, in the column of the rows.
  */
 function PropertyChip({
   disabled = false,
@@ -292,6 +295,7 @@ function PropertyChip({
   loading = false,
   onChange,
   raised = false,
+  truncate = false,
   value,
 }: {
   disabled?: boolean;
@@ -301,21 +305,19 @@ function PropertyChip({
   onChange: (id: string) => void;
   /** Raised as the Inbox toolbar's buttons are: a 1px stroke on the button fill, with shadow-xs. */
   raised?: boolean;
+  /** The chip gives way to its row: a long choice is cut short rather than pushing the row wider. */
+  truncate?: boolean;
   value: string | undefined;
 }) {
-  const triggerRef = useRef<HTMLSpanElement>(null);
   const shown =
     items.find((item) => !item.children && item.id === value) ??
     items.flatMap((item) => item.children ?? []).find((child) => child.id === value);
   const hasSubmenus = items.some((item) => (item.children?.length ?? 0) > 0);
-  const selectedIndex = Math.max(
-    items.findIndex(
-      (item) => item.id === value || item.children?.some((child) => child.id === value)
-    ),
-    0
-  );
   const leafSelected =
     value !== undefined && items.some((item) => !item.children && item.id === value);
+  const groups = items.some((item) => item.group !== undefined)
+    ? Array.from(new Set(items.map((item) => item.group)))
+    : null;
   // The row the pointer is over, when it explains itself: its tooltip opens beside the menu, outside the row.
   const [hinted, setHinted] = useState<PropertyChipItem | null>(null);
   const hintedRowRef = useRef<Element | null>(null);
@@ -337,8 +339,84 @@ function PropertyChip({
             setHinted((current) => (current?.id === item.id ? null : current)),
         }
       : {};
+  const renderItem = (item: PropertyChipItem) => {
+    if (item.children && item.children.length > 0) {
+      const selectedChild = item.children.find((child) => child.id === value);
+      return (
+        <SubmenuTrigger delay={motionDuration.submenuOpenDelay} key={item.id}>
+          <MenuItem
+            icon={item.leading}
+            id={item.id}
+            isDisabled={item.disabled ?? false}
+            note={item.subtitle}
+            selected={!!selectedChild}
+            selectionIndicator="check"
+            shortcut={
+              <span className="flex items-center gap-xs">
+                {selectedChild ? (
+                  <span className="text-xs text-quaternary">
+                    {shortSubmenuChoiceLabel(item.label, selectedChild.label)}
+                  </span>
+                ) : null}
+                <ChevronRightSmallIcon className="size-4" />
+              </span>
+            }
+            textValue={item.label}
+          >
+            <span className="text-primary">{item.label}</span>
+          </MenuItem>
+          <MenuPopover
+            crossOffset={-spacing.sm}
+            offset={spacing.xs}
+            placement="right top"
+          >
+            <Menu
+              aria-label={item.label}
+              className="w-max min-w-44 max-w-[calc(100vw-(var(--spacing-lg)*2))]"
+              disallowEmptySelection
+              onSelectionChange={(keys) => {
+                if (keys === "all") return;
+                const [key] = Array.from(keys);
+                if (key !== undefined) onChange(String(key));
+              }}
+              selectedKeys={selectedChild ? [selectedChild.id] : []}
+              selectionMode="single"
+            >
+              {item.children.map((child) => (
+                <MenuItem
+                  icon={child.leading}
+                  id={child.id}
+                  isDisabled={child.disabled ?? false}
+                  key={child.id}
+                  note={child.subtitle}
+                  selectionIndicator="check"
+                  textValue={child.label}
+                >
+                  <span className="text-primary">{child.label}</span>
+                </MenuItem>
+              ))}
+            </Menu>
+          </MenuPopover>
+        </SubmenuTrigger>
+      );
+    }
+    return (
+      <MenuItem
+        icon={item.leading}
+        id={item.id}
+        isDisabled={item.disabled ?? false}
+        key={item.id}
+        note={item.subtitle}
+        {...hintHandlers(item)}
+        selectionIndicator="check"
+        textValue={item.label}
+      >
+        <span className="text-primary">{item.label}</span>
+      </MenuItem>
+    );
+  };
   return (
-    <span className="inline-flex shrink-0" ref={triggerRef}>
+    <span className={cx("inline-flex", truncate ? "min-w-0" : "shrink-0")}>
       <MenuTrigger
         onOpenChange={(open) => {
           if (!open) setHinted(null);
@@ -346,7 +424,10 @@ function PropertyChip({
       >
         <Button
           aria-label={label}
-          className={propertyChipClass(raised)}
+          className={cx(
+            propertyChipClass(raised),
+            truncate && "max-w-full min-w-0 shrink"
+          )}
           hierarchy="secondary-gray"
           iconLeading={
             loading && !shown ? (
@@ -358,18 +439,16 @@ function PropertyChip({
           isDisabled={disabled}
           size="xs"
         >
-          {shown?.label ?? label}
+          {truncate ? (
+            <span className="block truncate">{shown?.label ?? label}</span>
+          ) : (
+            (shown?.label ?? label)
+          )}
         </Button>
-        <MenuPopover
-          closeSubmenusOnPointerLeave={hasSubmenus}
-          selectionAlign={{
-            items,
-            selectedIndex,
-            triggerRef,
-          }}
-        >
+        <MenuPopover closeSubmenusOnPointerLeave={hasSubmenus} placement="bottom start">
           <Menu
             aria-label={label}
+            className="w-max min-w-44 max-w-[calc(100vw-(var(--spacing-lg)*2))]"
             disallowEmptySelection
             onSelectionChange={(keys) => {
               if (keys === "all") return;
@@ -381,85 +460,22 @@ function PropertyChip({
             }}
             selectedKeys={leafSelected ? [value] : []}
             selectionMode="single"
-            variant="embedded"
           >
-            {items.map((item) => {
-              if (item.children && item.children.length > 0) {
-                const selectedChild = item.children.find((child) => child.id === value);
-                return (
-                  <SubmenuTrigger delay={motionDuration.submenuOpenDelay} key={item.id}>
-                    <MenuItem
-                      icon={item.leading}
-                      id={item.id}
-                      isDisabled={item.disabled ?? false}
-                      note={item.subtitle}
-                      selected={!!selectedChild}
-                      selectionIndicator="check"
-                      shortcut={
-                        <span className="flex items-center gap-xs">
-                          {selectedChild ? (
-                            <span className="text-xs text-quaternary">
-                              {shortSubmenuChoiceLabel(item.label, selectedChild.label)}
-                            </span>
-                          ) : null}
-                          <ChevronRightSmallIcon className="size-4" />
-                        </span>
-                      }
-                      textValue={item.label}
-                    >
-                      <span className="text-primary">{item.label}</span>
-                    </MenuItem>
-                    <MenuPopover
-                      crossOffset={-spacing.xs}
-                      offset={spacing.xs}
-                      placement="right top"
-                    >
-                      <Menu
-                        aria-label={item.label}
-                        className="w-max min-w-44 max-w-[calc(100vw-(var(--spacing-lg)*2))] py-xs"
-                        disallowEmptySelection
-                        onSelectionChange={(keys) => {
-                          if (keys === "all") return;
-                          const [key] = Array.from(keys);
-                          if (key !== undefined) onChange(String(key));
-                        }}
-                        selectedKeys={selectedChild ? [selectedChild.id] : []}
-                        selectionMode="single"
-                      >
-                        {item.children.map((child) => (
-                          <MenuItem
-                            icon={child.leading}
-                            id={child.id}
-                            isDisabled={child.disabled ?? false}
-                            key={child.id}
-                            note={child.subtitle}
-                            selectionIndicator="check"
-                            textValue={child.label}
-                          >
-                            <span className="text-primary">{child.label}</span>
-                          </MenuItem>
-                        ))}
-                      </Menu>
-                    </MenuPopover>
-                  </SubmenuTrigger>
-                );
-              }
-              return (
-                <MenuItem
-                  icon={item.leading}
-                  id={item.id}
-                  isDisabled={item.disabled ?? false}
-                  key={item.id}
-                  // A row keeps one line, so the checked one opens over the chip.
-                  note={item.subtitle}
-                  {...hintHandlers(item)}
-                  selectionIndicator="check"
-                  textValue={item.label}
-                >
-                  <span className="text-primary">{item.label}</span>
-                </MenuItem>
-              );
-            })}
+            {groups
+              ? groups.map((group) => {
+                  const rows = items
+                    .filter((item) => item.group === group)
+                    .map(renderItem);
+                  return group === undefined ? (
+                    rows
+                  ) : (
+                    <MenuSection id={`group:${group}`} key={group}>
+                      <Header className={menuSectionHeaderClasses}>{group}</Header>
+                      {rows}
+                    </MenuSection>
+                  );
+                })
+              : items.map(renderItem)}
           </Menu>
           {hinted?.description ? (
             <TooltipTriggerStateContext.Provider value={hintState}>
@@ -718,8 +734,6 @@ export function NewStationTaskDialog({
   const firstReached = reached[0]?.id ?? SALIX;
   const inCloud = chosen === SALIX;
   const inSandbox = chosen === SANDBOX;
-  const inPlainSandbox = chosen === PLAIN_SANDBOX;
-  const inAnySandbox = inSandbox || inPlainSandbox;
   const stillfailTopic = useTopic(
     asking || together || request || !localMachines
       ? null
@@ -735,7 +749,6 @@ export function NewStationTaskDialog({
       (stillfailTopic.value.stations !== null ||
         stillfailTopic.value.error !== null)) ||
     !!stillfailTopic.error;
-  const modelsKnown = shownModels !== undefined;
   const inStillfail =
     !asking &&
     !together &&
@@ -755,7 +768,6 @@ export function NewStationTaskDialog({
   const [stillfailRun, setStillfailRun] = useState<string>();
   const chosenStillfailRun =
     stillfailRuns.find((r) => stillfailRunKey(r) === stillfailRun) ?? stillfailRuns[0];
-  const sandboxes = shownModels?.agents?.task_place.sandboxes === true;
   // A coding session's repository (one page of the account's, recently pushed first), base branch and runtime.
   const [repos, setRepos] = useState<CodingRepo[] | null>(null);
   const [reposFailed, setReposFailed] = useState<string>();
@@ -767,8 +779,7 @@ export function NewStationTaskDialog({
   const chosenSandboxRun =
     sandboxRuns.find((r) => sandboxRunKey(r) === sandboxRun) ?? sandboxRuns[0];
   // Nothing the workspace lends a sandbox runs Codex or Claude Code: it can start nothing, and says why.
-  const noSandboxRun =
-    inAnySandbox && !!shownModels?.catalog && sandboxRuns.length === 0;
+  const noSandboxRun = inSandbox && !!shownModels?.catalog && sandboxRuns.length === 0;
   const sandboxProfileCount = new Set(
     sandboxRuns.flatMap((r) => (r.accountId ? [r.accountId] : []))
   ).size;
@@ -821,12 +832,10 @@ export function NewStationTaskDialog({
   const restoreSelections = useCallback((machine: string, saved: NewTaskChoice) => {
     if (machine === SALIX) {
       setCloudModel(saved.cloudModel);
-    } else if (machine === SANDBOX || machine === PLAIN_SANDBOX) {
+    } else if (machine === SANDBOX) {
       setSandboxRun(saved.sandboxRun);
-      if (machine === SANDBOX) {
-        setRepo(saved.repo);
-        setBase(saved.repo ? saved.base : undefined);
-      }
+      setRepo(saved.repo);
+      setBase(saved.repo ? saved.base : undefined);
     } else if (machine.startsWith(STILLFAIL_PREFIX)) {
       setStillfailRun(saved.stillfailRuns?.[machine.slice(STILLFAIL_PREFIX.length)]);
     } else {
@@ -842,9 +851,8 @@ export function NewStationTaskDialog({
       resolved = firstReached;
     } else if (preferred === SALIX || preferred === SANDBOX) {
       resolved = preferred;
-    } else if (preferred === PLAIN_SANDBOX) {
-      if (!modelsKnown) return;
-      resolved = sandboxes ? PLAIN_SANDBOX : firstReached;
+    } else if (preferred === RETIRED_PLAIN_SANDBOX) {
+      resolved = SALIX;
     } else if (preferred.startsWith(STILLFAIL_PREFIX)) {
       if (!stillfailKnown) return;
       const deviceId = preferred.slice(STILLFAIL_PREFIX.length);
@@ -863,11 +871,9 @@ export function NewStationTaskDialog({
     chosen,
     firstReached,
     known,
-    modelsKnown,
     reached,
     request,
     restoreSelections,
-    sandboxes,
     stillfailKnown,
     stillfailStations,
     together,
@@ -876,8 +882,7 @@ export function NewStationTaskDialog({
   useEffect(() => {
     setProfiles(null);
     setProfilesFailed(undefined);
-    if (chosen === undefined || inCloud || inAnySandbox || inStillfail)
-      return undefined;
+    if (chosen === undefined || inCloud || inSandbox || inStillfail) return undefined;
     let live = true;
     call("stations.profiles", { station: chosen, workspace }).then(
       (answer) => live && setProfiles(answer),
@@ -886,7 +891,7 @@ export function NewStationTaskDialog({
     return () => {
       live = false;
     };
-  }, [call, chosen, inCloud, inAnySandbox, inStillfail, workspace]);
+  }, [call, chosen, inCloud, inSandbox, inStillfail, workspace]);
 
   const selectMachine = useCallback(
     (next: string) => {
@@ -990,26 +995,27 @@ export function NewStationTaskDialog({
       description: messages.station_task_code_hint(),
       leading: <CodeIcon className="size-4" />,
     },
-    // A request's Task runs where its acceptance can name (`TaskRequestRun`): no plain sandbox.
-    ...(sandboxes && !request
-      ? [
-          {
-            id: PLAIN_SANDBOX,
-            label: messages.station_task_sandbox(),
-            description: messages.station_task_sandbox_hint(),
-            leading: <CodeIcon className="size-4" />,
-          },
-        ]
-      : []),
-    ...stations.map((s) => ({
-      id: s.id,
-      label: s.name || s.id,
-      leading: <MacbookIcon className="size-4" />,
-      disabled: s.link.state !== "online",
-      ...(s.link.state !== "online"
-        ? { subtitle: messages.station_task_offline() }
-        : {}),
-    })),
+    ...stations.map((s) => {
+      // Two computers of one name: each adds a short form of its id, so the person can tell them apart.
+      // The person's own computers stand under one heading, after Comma's own places.
+      const twin =
+        stations.filter((other) => (other.name || other.id) === (s.name || s.id))
+          .length > 1;
+      const subtitle = [
+        twin ? deviceShortId(s.id) : undefined,
+        s.link.state !== "online" ? messages.station_task_offline() : undefined,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        id: s.id,
+        label: s.name || s.id,
+        leading: <MacbookIcon className="size-4" />,
+        disabled: s.link.state !== "online",
+        group: messages.devices_section(),
+        ...(subtitle ? { subtitle } : {}),
+      };
+    }),
     ...(!asking && !together && !request
       ? stillfailStations.map((s) => {
           const waiting = !s.connectedAt;
@@ -1019,6 +1025,7 @@ export function NewStationTaskDialog({
             label: s.workspace || s.name || "Monoid",
             leading: <StillfailProviderLogo className="size-4" />,
             disabled: waiting || offline,
+            group: messages.devices_section(),
             subtitle: waiting
               ? messages.station_task_waiting()
               : offline
@@ -1048,7 +1055,7 @@ export function NewStationTaskDialog({
     label: messages.coding_from_branch({ branch: b }),
     leading: <BranchIcon className="size-4" />,
   }));
-  const runItems: PropertyChipItem[] = inAnySandbox
+  const runItems: PropertyChipItem[] = inSandbox
     ? groupModelFamilyItems(
         sandboxRuns.map((r) => {
           const accountSubtitle =
@@ -1139,7 +1146,7 @@ export function NewStationTaskDialog({
   // station fetches those its first message names.
   const files = useTaskAttachments({
     cloud: SALIX,
-    place: inAnySandbox || inStillfail ? SALIX : chosen,
+    place: inSandbox || inStillfail ? SALIX : chosen,
     workspace,
   });
   // While the Task is being made, its files are those it goes with: none is added or taken away.
@@ -1197,9 +1204,13 @@ export function NewStationTaskDialog({
               : attachment.status === "uploading"
                 ? "loading"
                 : "ready",
-          type: attachment.isImage ? "image" : "file",
+          type: attachment.kind,
           ...(meta ? { meta } : {}),
-          ...(attachment.thumbnail ? { thumbnailSrc: attachment.thumbnail } : {}),
+          ...(attachment.localUrl
+            ? attachment.kind === "video"
+              ? { mediaSrc: attachment.localUrl }
+              : { thumbnailSrc: attachment.localUrl }
+            : {}),
         };
       }),
     [files.attachments, locale, messages, removeFile, retryFile]
@@ -1214,13 +1225,11 @@ export function NewStationTaskDialog({
     chosen !== undefined &&
     (inSandbox
       ? !!chosenRepo && !!chosenSandboxRun
-      : inPlainSandbox
-        ? !!chosenSandboxRun
-        : inCloud
-          ? !!chosenCloudModel
-          : inStillfail
-            ? !!chosenStillfail && chosenStillfail.connected
-            : !!chosenRun);
+      : inCloud
+        ? !!chosenCloudModel
+        : inStillfail
+          ? !!chosenStillfail && chosenStillfail.connected
+          : !!chosenRun);
   // A file still uploading goes with the Task, which waits for it; a failed one holds it back.
   const hasContent = body !== "" || files.attachments.length > 0;
   const created = (task: { conversationId: string; groupId: string }) => {
@@ -1280,7 +1289,11 @@ export function NewStationTaskDialog({
         })
       );
     } catch (failure) {
-      setError((failure as Error).message || messages.task_requests_failed());
+      setError(
+        chosenSwarm
+          ? swarmRequestFailure(failure, messages)
+          : (failure as Error).message || messages.task_requests_failed()
+      );
     } finally {
       setPending(false);
     }
@@ -1348,8 +1361,8 @@ export function NewStationTaskDialog({
         return;
       }
       const uploads = await files.uploads();
-      if (inAnySandbox) {
-        if (!chosenSandboxRun || (inSandbox && !chosenRepo)) return;
+      if (inSandbox) {
+        if (!chosenSandboxRun || !chosenRepo) return;
         const made = await call("coding.start", {
           workspaceId: workspace,
           key,
@@ -1357,16 +1370,11 @@ export function NewStationTaskDialog({
           ...(uploads.length > 0
             ? { uploads: uploads.map(({ name, path }) => ({ name, path })) }
             : {}),
-          // A plain sandbox Task checks nothing out.
-          ...(inSandbox && chosenRepo
-            ? {
-                repo: {
-                  owner: chosenRepo.owner,
-                  name: chosenRepo.name,
-                  ...(chosenBase ? { baseRef: chosenBase } : {}),
-                },
-              }
-            : {}),
+          repo: {
+            owner: chosenRepo.owner,
+            name: chosenRepo.name,
+            ...(chosenBase ? { baseRef: chosenBase } : {}),
+          },
           model: {
             provider: chosenSandboxRun.runtime,
             ...(chosenSandboxRun.model ? { model: chosenSandboxRun.model } : {}),
@@ -1436,11 +1444,7 @@ export function NewStationTaskDialog({
       const code = (failure as { code?: string }).code;
       const billingError = request
         ? taskRequestAcceptBillingFailure(failure, messages)
-        : taskCreateBillingFailure(
-            failure,
-            messages,
-            inAnySandbox ? "sandbox" : "task"
-          );
+        : taskCreateBillingFailure(failure, messages, inSandbox ? "sandbox" : "task");
       // A Task refused is not made: another try is another Task. Any other failure may have made it, so another try
       // keeps the key and gets that Task.
       if (billingError || code === "refused" || code === "machine_offline")
@@ -1463,6 +1467,7 @@ export function NewStationTaskDialog({
   };
 
   // Where it runs leads the title, as the team leads Linear's New issue; a request's, whom it goes to.
+  // The place leads as a chip as the title does, and a long name is cut short rather than widening the window.
   const titleLeading = together ? (
     <PropertyChip
       disabled={pending || personItems.length === 0}
@@ -1470,26 +1475,18 @@ export function NewStationTaskDialog({
       label={messages.people_add_people()}
       loading={people === null}
       onChange={setPerson}
+      truncate
       value={person?.id}
     />
-  ) : asking && swarms.length > 0 ? (
-    <Dropdown
-      ariaLabel={messages.task_requests_recipient()}
-      disabled={pending}
-      items={targetItems}
-      onChange={setTarget}
-      placeholder={messages.task_requests_recipient()}
-      size="xs"
-      width="content"
-      value={target ?? ""}
-    />
   ) : asking ? (
+    // With company Swarms, the person's own recipients and each organization's Swarms are listed under their names.
     <PropertyChip
       disabled={pending || targetItems.length === 0}
       items={targetItems}
       label={messages.task_requests_recipient()}
       loading={targets === null}
       onChange={setTarget}
+      truncate
       value={target}
     />
   ) : (
@@ -1499,6 +1496,7 @@ export function NewStationTaskDialog({
       label={messages.station_task_machine()}
       loading={!known || chosen === undefined}
       onChange={selectMachine}
+      truncate
       value={chosen}
     />
   );
@@ -1588,13 +1586,18 @@ export function NewStationTaskDialog({
           />
         )}
         {error ? (
-          // What went wrong, in words, until the person closes it or edits (as People says it).
+          // What went wrong, in words, until the person closes it or edits (as People says it). The icon and the
+          // close button sit on the first line when the words wrap: each starts in a box as tall as the button.
           <div
-            className="flex w-full items-center gap-xs rounded-lg bg-utility-error-50 py-xs ps-md pe-xs text-left text-xs text-error-primary"
+            className="flex w-full items-start gap-xs rounded-lg bg-utility-error-50 py-xs ps-md pe-xs text-left text-xs text-error-primary"
             role="alert"
           >
-            <ExclamationTriangleIcon aria-hidden className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1">{error}</span>
+            <span aria-hidden className="flex h-4xl shrink-0 items-center">
+              <ExclamationTriangleIcon className="size-3.5" />
+            </span>
+            <span className="min-w-0 flex-1 py-[calc((var(--spacing-4xl)-1lh)/2)]">
+              {error}
+            </span>
             <Button
               aria-label={messages.people_close()}
               className="text-error-primary"
@@ -1671,8 +1674,8 @@ export function NewStationTaskDialog({
                   <PaperclipIcon />
                 </AriaButton>
               )}
-              {/* A coding session picks its repository; a plain sandbox Task has none to pick. */}
-              {inPlainSandbox ? null : inSandbox ? (
+              {/* A coding session picks its repository. */}
+              {inSandbox ? (
                 <>
                   <PropertyChip
                     disabled={pending || repoItems.length === 0}
@@ -1705,12 +1708,12 @@ export function NewStationTaskDialog({
                 loading={
                   chosen === undefined || inStillfail
                     ? false
-                    : inAnySandbox || inCloud
+                    : inSandbox || inCloud
                       ? !shownModels?.catalog && !shownModels?.error
                       : profiles === null && !profilesFailed
                 }
                 onChange={
-                  inAnySandbox
+                  inSandbox
                     ? selectSandboxRun
                     : inCloud
                       ? selectCloudModel
@@ -1720,7 +1723,7 @@ export function NewStationTaskDialog({
                 }
                 raised
                 value={
-                  inAnySandbox
+                  inSandbox
                     ? chosenSandboxRun
                       ? sandboxRunKey(chosenSandboxRun)
                       : undefined
@@ -1773,6 +1776,7 @@ export function NewStationTaskDialog({
           title={messages.ui_ai_drop_anything_here()}
         />
         <AiInputImagePreview {...preview.dialogProps} />
+        <AiInputVideoPreview {...preview.videoDialogProps} />
       </div>
     </>
   );

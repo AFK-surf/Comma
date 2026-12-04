@@ -200,7 +200,7 @@ The reconciler starts it and reports failures.
 ## Compute Node settings and initialization
 
 **Devices** shows local Compute and Workspace Workloads. Old Compute links open it. It lists agents, access and sandbox before Shell.
-Codex and Claude Code each select Mac login, local model server, Workspace account, or none. Read Mac logins only after selection. Local server addresses stay on the station and must be reachable from this Mac. Their Tasks run here.
+Agents show installed status and version only (no login warnings). **Model & API** shows the Router's model and the Workspace profiles, which connected devices use automatically. It sets no default Task model or place in the client.
 One short-lived ticket authorizes a Registration. The Host saves credentials before claim. Lost replies repeat the claim. No enrollment token, material handoff or installation ACK exists. Salix creates one Shell with a stable key on first connection. Reads and deletion never recreate it.
 
 The card shows one status and action. Continue keeps its target after restart. Pending enable permits removal. Failed removal never enables.

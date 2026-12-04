@@ -61,13 +61,11 @@ defmodule SalixAgent.WorkerTaskFailureReport do
 
     ctx =
       session
-      |> GuardFailureReply.context(config, runtime_context)
-      |> Map.merge(%{
-        source_message_id: source_id,
-        source_message_ids: source_ids,
-        trusted_origin: origin,
-        trusted_origins: [origin]
+      |> GuardFailureReply.context(config, runtime_context, %{
+        "source_message_ids" => source_ids,
+        "trusted_origin" => origin
       })
+      |> SalixAgent.ToolCallProvenance.act_for(origin, source_id)
 
     call = %{
       id: "worker-task-failure:#{session_id}:#{SystemsRuntime.Proc.unique_integer([:positive])}",
@@ -117,6 +115,7 @@ defmodule SalixAgent.WorkerTaskFailureReport do
   defp task_origin(_session, _source_ids), do: nil
 
   @billing_stops ~w(model_unavailable quota_exhausted provider_quota_exhausted
+                    subscription_authentication_required
                     insufficient_credits account_inactive missing_account)
 
   @idle " Nothing more will happen on this Task until it receives a new message."
@@ -175,9 +174,9 @@ defmodule SalixAgent.WorkerTaskFailureReport do
     "Only this workspace's own pay-per-use API keys serve this model, and this Task's model choice " <>
       "does not allow pay-per-use, so every retry with it fails. " <>
       @verify_goal <>
-      "Ask the requester whether their API key may pay for this Task. Only after they agree, create a " <>
-      "replacement Task with the same model and allow_paid true, or create one with a model agent.models " <>
-      "lists as served by a subscription. " <>
+      "Ask the requester whether their API key may pay for this Task. Only after they agree, switch this Task in place " <>
+      "with im_api.internal.task.update using the same model and allow_paid true (or a model agent.models " <>
+      "lists as served by a subscription); create a replacement Task only if switching in place is not supported for this Task. " <>
       replace_warning <>
       tail
   end
@@ -199,8 +198,8 @@ defmodule SalixAgent.WorkerTaskFailureReport do
 
     "No enabled account of this workspace serves this model, so every retry with it fails. " <>
       @verify_goal <>
-      "Call agent.models and create a replacement Task with a model it lists or with its platform model " <>
-      "({\"kind\":\"platform\",\"tier\":\"worker\"}) only after confirming this Task's goal and that it can be recreated. " <>
+      "Call agent.models and switch this Task in place with im_api.internal.task.update using a model it lists or its platform model " <>
+      "({\"kind\":\"platform\",\"tier\":\"worker\"}) only after confirming this Task's goal (create a replacement Task only if switching in place is not supported and it can be recreated). " <>
       "Leaving out the model may run the default Task model, " <>
       "which can be the same unserved model. " <>
       replace_warning <>
@@ -225,7 +224,7 @@ defmodule SalixAgent.WorkerTaskFailureReport do
       reset <>
       " " <>
       @verify_goal <>
-      "Create a replacement Task with another model that agent.models lists only after confirming this Task's goal, or send this Task a message after the reset." <>
+      "Switch this Task in place with im_api.internal.task.update to another model that agent.models lists only after confirming this Task's goal (create a replacement Task only if switching in place is not supported), or send this Task a message after the reset." <>
       replace_warning <>
       tail
   end
@@ -243,9 +242,29 @@ defmodule SalixAgent.WorkerTaskFailureReport do
     "The provider account behind the workspace's own API key or subscription has run out, " <>
       "and Comma credits do not cover it; it does not refill by itself. " <>
       @verify_goal <>
-      "Create a replacement Task with another model that agent.models lists only after confirming this Task's goal, " <>
+      "Switch this Task in place with im_api.internal.task.update to another model that agent.models lists only after confirming this Task's goal (create a replacement Task only if switching in place is not supported), " <>
       replace_warning <>
       tail
+  end
+
+  defp remedy("subscription_authentication_required", _detail, nil) do
+    "The workspace's own subscription for this model needs reauthorization before it can run again, " <>
+      "so every retry with it fails until it is reauthorized. " <>
+      @verify_goal <>
+      "Switch this Task in place with im_api.internal.task.update to another model that agent.models lists only after confirming this Task's goal (create a replacement Task only if switching in place is not supported), " <>
+      "or mark this Task failed and tell the requester to reauthorize this subscription in Settings > Model & API." <>
+      @idle
+  end
+
+  defp remedy("subscription_authentication_required", _detail, loop_state) do
+    "The workspace's own subscription for this model needs reauthorization before it can run again, " <>
+      "so every retry with it fails until it is reauthorized. " <>
+      @verify_goal <>
+      "Switch this Task in place with im_api.internal.task.update to another model that agent.models lists only after confirming this Task's goal (create a replacement Task only if switching in place is not supported), " <>
+      "or tell the requester to reauthorize this subscription in Settings > Model & API. " <>
+      @replace_loop_warning <>
+      " " <>
+      loop_tail(loop_state)
   end
 
   # Comma credits or the billing account (`SalixAgent.BillingAvailability`):

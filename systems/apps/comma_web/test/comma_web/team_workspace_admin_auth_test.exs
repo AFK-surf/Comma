@@ -80,7 +80,7 @@ defmodule CommaWeb.TeamWorkspaceAdminAuthTest do
   defp agent_ctx(user, ws) do
     %{
       group_id: ws["default_group_id"],
-      trusted_origin: %{"principal_ref" => %{"subject_id" => user["id"]}}
+      acting: {:person, %{"principal_ref" => %{"subject_id" => user["id"]}}, nil}
     }
   end
 
@@ -127,7 +127,7 @@ defmodule CommaWeb.TeamWorkspaceAdminAuthTest do
 
     unsealed = %{
       group_id: ws["default_group_id"],
-      trusted_origin: %{"provider" => "slack", "participant_id" => user["id"]}
+      acting: {:person, %{"provider" => "slack", "participant_id" => user["id"]}, nil}
     }
 
     assert {:error, :forbidden} = TeamWorkspaceAdminAuth.authorize_agent(unsealed, :read_org)

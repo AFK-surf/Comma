@@ -71,6 +71,28 @@ theorem ack_event_ordinary (session hwm : Term) : OrdinaryBatch
   · rfl
   · simp +decide [OrdinaryKind, Term.get, b, Term.text]
 
+theorem declined_events_ordinary (session : Term) (named open_ : List Term) :
+    OrdinaryBatch (Presentation.declinedEvents session named open_) := by
+  intro event member
+  simp only [Presentation.declinedEvents, Presentation.declinedAs, List.mem_append, List.mem_map] at member
+  rcases member with ⟨_, _, rfl⟩ | member
+  · constructor
+    · simp [BinaryKeys, b, Term.text, Term.isBinary]
+    · simp +decide [OrdinaryKind, Term.get, b, Term.text]
+  · split at member
+    · simp at member
+    · simp only [List.mem_singleton] at member
+      subst event
+      constructor
+      · simp [BinaryKeys, b, Term.text, Term.isBinary]
+      · simp +decide [OrdinaryKind, Term.get, b, Term.text]
+
+theorem blocked_fact_ordinary (session hwm : Term) : OrdinaryBatch [Presentation.blockedFact session hwm] := by
+  simp only [OrdinaryBatch, List.mem_singleton, forall_eq, Presentation.blockedFact]
+  constructor
+  · simp [BinaryKeys, b, Term.text, Term.isBinary]
+  · simp +decide [OrdinaryKind, Term.get, b, Term.text]
+
 theorem finish_output_ordinary {state leading assistant hwm phase terminal unsettled output plan : Term}
     {events journal rest : List Term}
     (leadingSafe : ∀ xs, leading = list xs → RawOrdinaryBatch xs)
@@ -90,6 +112,8 @@ theorem finish_output_ordinary {state leading assistant hwm phase terminal unset
          | assumption
          | exact (status_event_ordinary _).raw
          | exact (ack_event_ordinary _ _).raw
+         | exact (declined_events_ordinary _ _ _).raw
+         | exact (blocked_fact_ordinary _ _).raw
          | exact ordinary_nil.raw
          | apply And.intro
          | split)
@@ -99,6 +123,7 @@ theorem finish_output_ordinary {state leading assistant hwm phase terminal unset
          | have inputSafe := leadingSafe _ (asList_ok_iff.mp prior).1
          | skip)
     | split at call
+    | dsimp only at call
 
 def finishToolBatchCall : Op :=
   (Presentation.table.lookup "finish_tool_batch").getD (fun _ _ => fail "function_clause")

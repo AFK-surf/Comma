@@ -230,7 +230,7 @@ export function commandAuth(provider: string, command: string, env: Env): Effect
       if (provider === "kiro") {
         const parsed = kiroWhoami(said);
         if (parsed.loggedIn) return { status: "authenticated" };
-        if (run.exit.code === 0 || /not logged in|not authenticated|sign in/i.test(said)) return { status: "unauthenticated" };
+        if (parsed.recognized || run.exit.code === 0 || /not logged in|not authenticated|sign in/i.test(said)) return { status: "unauthenticated" };
         return { status: "unknown" };
       }
       const lower = said.toLowerCase();

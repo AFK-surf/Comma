@@ -372,6 +372,23 @@ defmodule Comma.Ports.CftBridge do
               {:ok, String.t() | nil} | {:error, :not_found | term()}
 
   @doc """
+  Records in the org's audit log that a member blocked or unblocked a
+  colleague from sending Task requests to their Team Workspace
+  (`Comma.TaskRequests.block_colleague/4`). `action` is `"blocked"` or
+  `"unblocked"`.
+  """
+  @callback record_colleague_block(%{
+              org_id: String.t(),
+              actor_bft_user_id: String.t() | nil,
+              colleague_bft_user_id: String.t() | nil,
+              action: String.t(),
+              comma_user_id: String.t(),
+              workspace_id: String.t()
+            }) :: :ok | {:error, term()}
+
+  @optional_callbacks record_colleague_block: 1
+
+  @doc """
   A member's personal Comma link (`BridgeForTeams.PersonalBridge`). Comma
   passes the Comma account of the signed-in, registered session, never a
   request body's. Step 1 seals a request for `comma_user_id`, `comma_email`
@@ -448,6 +465,28 @@ defmodule Comma.Ports.CftBridge do
   @callback list_personal_dispatch_targets(comma_user_id :: String.t()) ::
               {:ok, [map()]} | {:error, term()}
 
+  @doc """
+  Comma Admin operations: one page of Organizations, newest first.
+  `params`: `q` (an exact Organization id, billing account id, Salix Tenant
+  id, or slug, or a case-insensitive prefix of the slug or name), `cursor`,
+  `limit` (default 25, at most 50), and `include_counts` (default true).
+  Each Organization carries `id`, `slug`, `name`, `status`,
+  `salix_tenant_id`, `billing_account_id`, `inserted_at`, `updated_at`, and,
+  unless `include_counts: false`, `counts` (`members`, `active_bindings`,
+  `pending_bindings`). Read-only; the caller authorizes the operator.
+  """
+  @callback list_orgs_for_admin(params :: map()) ::
+              {:ok, %{orgs: [map()], next_cursor: String.t() | nil}}
+              | {:error, :invalid_cursor | :invalid_filter | term()}
+
+  @doc """
+  Comma Admin operations: one Organization as in `list_orgs_for_admin/1`,
+  with `counts.swarms` (active Agent Swarms) and `cft_console_url` (nil when
+  unconfigured).
+  """
+  @callback get_org_for_admin(org_id :: String.t()) ::
+              {:ok, map()} | {:error, :not_found | term()}
+
   # Newer than the adapters some tests and older peers implement; `dispatch/2`
   # fails closed when one is missing.
   @optional_callbacks authorize_org_action: 4,
@@ -479,7 +518,9 @@ defmodule Comma.Ports.CftBridge do
                       list_org_personal_link_members: 2,
                       personal_project_role: 3,
                       personal_conversation_audience: 2,
-                      list_personal_dispatch_targets: 1
+                      list_personal_dispatch_targets: 1,
+                      list_orgs_for_admin: 1,
+                      get_org_for_admin: 1
 
   @doc "Returns the configured adapter module, or `nil` when unconfigured."
   @spec impl() :: module() | nil
@@ -596,6 +637,8 @@ defmodule Comma.Ports.CftBridge do
   def get_org_icon(org_id),
     do: dispatch(:get_org_icon, [org_id])
 
+  def record_colleague_block(params), do: dispatch(:record_colleague_block, [params])
+
   def start_personal_link(params), do: dispatch(:start_personal_link, [params])
 
   def complete_personal_link(params), do: dispatch(:complete_personal_link, [params])
@@ -624,6 +667,10 @@ defmodule Comma.Ports.CftBridge do
 
   def list_personal_dispatch_targets(comma_user_id),
     do: dispatch(:list_personal_dispatch_targets, [comma_user_id])
+
+  def list_orgs_for_admin(params), do: dispatch(:list_orgs_for_admin, [params])
+
+  def get_org_for_admin(org_id), do: dispatch(:get_org_for_admin, [org_id])
 
   @callback verify_swarm_task_request(map(), :dispatch | :report) ::
               {:ok, map()} | {:error, term()}

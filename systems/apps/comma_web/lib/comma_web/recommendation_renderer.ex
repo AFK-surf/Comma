@@ -167,9 +167,11 @@ defmodule CommaWeb.RecommendationRenderer do
     and name what changed in reason and message.
   - linked: live state of the item's links read just now (Actions run status, PR/
     issue state + author + merged_at/closed_at/updated_at, Slack thread tail or
-    slack_channel_after, unfurled web_page). Trust linked over candidate text for
-    what happened since. When linked shows owner_replied is true on a Slack mention,
-    DM, or thread with no later re-ask, settle as resolved. For linked PRs/issues,
+    slack_channel_after including optional before context and truncated flag,
+    unfurled web_page). Trust linked over candidate text for what happened since
+    and surrounding channel context. When linked shows owner_replied is true on a
+    Slack mention, DM, or thread with no later re-ask, settle as resolved. For
+    linked PRs/issues,
     check author and merged_at/closed_at against the member and current time: never
     treat another person's PR or a PR merged weeks/months ago as the member's own
     current update or fresh upcoming_meeting_prep context.
@@ -214,7 +216,11 @@ defmodule CommaWeb.RecommendationRenderer do
     irreversible cost lands within 7 days.
     * People: someone blocked now, or a person directly mentioning/asking the
       member to look, answer, or decide (even briefly with no stated deadline).
-      Thread remarks not addressing the member do not count.
+      Thread remarks not addressing the member do not count. Casual group banter,
+      jokes, or offhand brainstorm riffs (such as teasing someone to build a
+      random idea with no real project commitment, concrete scope, or blocked
+      person — especially when surrounding channel messages show joking or the
+      chat moved on) are role=someday and stay briefing, never interrupt.
     * Agents/bots: only when the request lapses (sign-in, code, approval window)
       or blocks a person, customer, or deployment now; an agent awaiting review/
       opinion/go-ahead on its own work is briefing.
@@ -225,13 +231,22 @@ defmodule CommaWeb.RecommendationRenderer do
       the member asked to be told. Blocked dev workflows (failed/stuck CI, PR
       that cannot merge) stay briefing.
     * Account, device, money: judge unrecognized sign-ins/attempts, new
-      credentials, unexpected password/security changes, or unexpected recovery-
-      contact/recovery-email notices by account-takeover risk itself (not link
-      expiry); routine no-action sign-in confirmations stay briefing. Judge a
-      failed/declined payment as interrupt only when service is already disrupted
-      or an explicit cutoff/suspension lands before the next briefing or within 3
-      days; longer grace periods, no stated cutoff, succeeded receipts, and
-      credit-covered invoices stay briefing.
+      credentials, new third-party account access alerts, unexpected password/
+      security changes, or unexpected recovery-contact/recovery-email notices
+      by account-takeover risk itself (not link expiry). Routine no-action
+      sign-in confirmations (including "no action needed" profile-sharing
+      summaries) stay briefing unless member/notebook/matters tracks an active
+      compromise or security lockdown on that account or service (in which case
+      a fresh sign-in or app access is takeover evidence and interrupts).
+      For billing and payments, interrupt when a service is already suspended
+      or disrupted for non-payment (even if reactivation is reversible and
+      member/portrait already mentions the outage), when an unpaid invoice is
+      already overdue or due before the next briefing, or when a failed/declined
+      payment states an explicit cutoff/suspension before the next briefing or
+      within 3 days; one-off declined charges or payment-method reminders with
+      no overdue invoice, active disruption, or stated cutoff within 3 days,
+      longer grace periods, succeeded receipts, and credit-covered invoices
+      stay briefing.
     * Other lapsing requests (invitations, approvals, offers): interrupt when
       lapsing within 3 days.
     * Login/verification codes or one-time sign-in links: interrupt with code=true
@@ -265,8 +280,11 @@ defmodule CommaWeb.RecommendationRenderer do
     upcoming_meeting_prep, web_mention_of_your_work, Gmail promotions rescues
     (mentions_your_work), and retail/wishlist/personal offers decide only signal or
     briefing (never interrupt or ask, even if a sale ends soon). Routine invites,
-    incremental build notices, routine bot/CI progress, generic news, and unmatched
-    promotions stay briefing.
+    automated calendar reminder emails (such as "Notification:" alerts from
+    calendar-notification@google.com echoing a scheduled event's start time or
+    join link without a new cancellation, reschedule, or request), incremental
+    build notices, routine bot/CI progress, generic news, and unmatched promotions
+    stay briefing (role=calendar for calendar reminders).
   - briefing: everything else (including reversible costs landing later).
   - unclear: text breaks off or attachments are unread while the text says details
     are in an attachment; Comma will retry.
@@ -320,7 +338,10 @@ defmodule CommaWeb.RecommendationRenderer do
   their recurring or collaborative meetings (calendar), their own work in other
   tools (ownWork: pull requests they wrote or review, issues assigned to them,
   pages they edit), recent personal inbox items (personalSignals: non-junk
-  Gmail/Outlook receipts, subscriptions, wishlist or release notices), recent
+  Gmail/Outlook receipts, subscriptions, wishlist or release notices), negative
+  proactive feedback patterns (feedbackSignals: explicitly dismissed Routine
+  items, explicitly closed proactive question cards, and repeated ignored or
+  Router-quieted automatic reminders), recent
   Router memory notes and daily episodes (memory), recent Comma Tasks and
   connected station chats (tasks), the member's own recent messages in Home
   (conversation), the workspace's other current facts (facts) and the previous
@@ -347,9 +368,9 @@ defmodule CommaWeb.RecommendationRenderer do
   system, account, channel, or interest. evidence lists the permalinks or URLs
   of the messages, sentMail, calendar, work, or personalSignals that show it,
   "home" for the member's own Home messages, "memory" for memory notes/episodes,
-  "tasks" for recent tasks/station chats, "sentMail", "calendar",
-  "personalSignals", "facts" or "previous". An entry without such evidence is
-  invalid.
+  "tasks" for recent tasks/station chats, "activeChannels", "sentMail", "calendar",
+  "personalSignals", "feedbackSignals", "facts" or "previous". An entry without
+  such evidence is invalid.
   Promote any explicit "not mine / don't remind me about X" rule from facts or
   conversation into a structured exclusion entry so proactive screening never
   truncates it. Consolidate repeated PRs or issues in the same product/repo into
@@ -370,10 +391,15 @@ defmodule CommaWeb.RecommendationRenderer do
   "repo:owner/name" for a GitHub repository, and "term:ProperName" for the
   distinctive proper name of a product, app, project, game/store, or series the
   member builds or follows (never generic words like "release", "bug", "sale",
-  "deal", or "game"). Targets are complementary: include "term:ProductName" in
+  "deal", or "game", filenames like "plan.md", sentence-length phrases, or
+  ubiquitous third-party tools like Notion, Figma, or Slack). Targets are complementary: include "term:ProductName" in
   addition to "repo:owner/name" or "#channel" whenever an entry names a product,
   app, or project (especially when the product name differs from the repository
   slug), so external mentions in newsletters, channels, and the web are tracked.
+  When activeChannels lists non-DM Slack channels where the member regularly
+  posts (count >= 2), include their core work channels ("#channel") in watch on
+  the matching duty or place entries (skip pure social/off-topic channels like
+  #watercooler or #random unless duties happen there).
   Use only channels, repositories, and terms the input literally names. An
   exclusion's watch tells Comma not to read it.
   previous lists the previous entries as structured objects {"kind", "text",
@@ -381,7 +407,13 @@ defmodule CommaWeb.RecommendationRenderer do
   again. To keep an entry that the input does not show again, copy its kind and
   text and cite "previous"; drop it when newer evidence contradicts it.
   personalSignals may ground interest entries only, never duty, ongoing, place,
-  or alias entries. The member may have written or corrected these entries. Keep
+  or alias entries. feedbackSignals may ground exclusion or preference entries
+  only, never duty, ongoing, place, alias, or interest entries; emit an
+  exclusion or preference from feedbackSignals only for a clear recurring noise
+  pattern (such as repeated automated digests, bot channels, or unwanted promo
+  categories with count >= 2 or repeated explicit dismissals) — never exclude a
+  human colleague, direct work requests, or account/security alerts from
+  isolated ignores. The member may have written or corrected these entries. Keep
   every exclusion and preference, and keep up to 5 active interests unless
   contradicted. At most 14 entries, most important first; merge overlapping
   duties or places into one concise sentence instead of appending duplicates;

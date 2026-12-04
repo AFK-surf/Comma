@@ -59,6 +59,31 @@ defmodule Comma.Ports.CmftControl.Cache do
     end
   end
 
+  @doc """
+  The workspace mode (`cmft_workspace_mode`) this node last resolved for a
+  CMFT group: `{:ok, mode}` (`nil` without a bound workspace), or `:miss`.
+  """
+  def workspace_mode(group_id) when is_binary(group_id) do
+    if table_ready?() do
+      case :ets.lookup(@table, {:workspace_mode, group_id}) do
+        [{_key, mode}] -> {:ok, mode}
+        [] -> :miss
+      end
+    else
+      :miss
+    end
+  end
+
+  @doc """
+  Records the workspace mode a resolution of the group returned. One entry
+  per CMFT group; written only when it changes.
+  """
+  def note_workspace_mode(group_id, mode) when is_binary(group_id) do
+    if workspace_mode(group_id) != {:ok, mode},
+      do: call_server({:note_workspace_mode, group_id, mode}, 5_000, :ok),
+      else: :ok
+  end
+
   def get_peer(now_ms) do
     if table_ready?() do
       case :ets.lookup(@table, :bft_peer) do
@@ -199,6 +224,11 @@ defmodule Comma.Ports.CmftControl.Cache do
 
   def handle_call({:put_peer, expires_at, peer}, _from, state) do
     if table_ready?(), do: :ets.insert(@table, {:bft_peer, expires_at, peer})
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:note_workspace_mode, group_id, mode}, _from, state) do
+    if table_ready?(), do: :ets.insert(@table, {{:workspace_mode, group_id}, mode})
     {:reply, :ok, state}
   end
 

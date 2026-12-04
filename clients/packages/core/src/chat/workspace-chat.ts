@@ -81,6 +81,11 @@ export class WorkspaceChats {
   /** Invalidates and restarts unscoped `workspaceChat` topics when the active workspace switches. */
   activeWorkspaceChanged(): void {
     const unscopedKey = topicKey({ topic: "workspaceChat" });
+    // What a read of the new workspace's chat found (a switch reads it first) shows at once while it is confirmed.
+    const active = this.#activeWorkspaceId?.();
+    const found = active
+      ? this.#values.get(topicKey({ topic: "workspaceChat", workspace: active }))
+      : undefined;
     this.#values.delete(unscopedKey);
     for (const topic of this.#shown()) {
       if (String(topic.workspace ?? "") !== "") continue;
@@ -88,6 +93,7 @@ export class WorkspaceChats {
       this.#live.stop(topic);
       this.#running.delete(key);
       this.#values.delete(key);
+      if (found) this.#values.set(key, found);
       this.#ctx.kernel.store.invalidate(topic);
       this.#start(topic);
     }

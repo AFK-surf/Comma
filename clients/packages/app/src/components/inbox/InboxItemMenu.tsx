@@ -1,6 +1,7 @@
 /* oxlint-disable jsx-a11y/no-autofocus -- A newly opened context menu must receive keyboard focus. */
 import { useCommaMessages } from "@comma/i18n/react";
 import {
+  ArchiveIcon,
   CircleXIcon,
   InboxDeleteIcon,
   InboxMarkUnreadIcon,
@@ -23,12 +24,13 @@ import {
 } from "react";
 
 /**
- * What a row's menu offers. A Task's notification: toggle its unread state or hide it. A request the person sent:
- * withdraw it while it waits, or hide it once decided. A request waiting for the owner: decline it.
+ * What a row's menu offers. A Task's notification: toggle its unread state, archive the Task when allowed, or hide it.
+ * A request the person sent: withdraw it while it waits, or hide it once decided. A request waiting for the owner: decline it.
  */
 export type InboxItemMenuAction =
   | "mark-unread"
   | "mark-read"
+  | "archive"
   | "delete"
   | "withdraw"
   | "decline";
@@ -97,6 +99,7 @@ export function InboxItemMenuPopover({
       icon: <InboxMarkUnreadIcon />,
       label: messages.inbox_mark_as_unread(),
     },
+    archive: { icon: <ArchiveIcon />, label: messages.tasks_archive() },
     delete: { icon: <InboxDeleteIcon />, label: messages.inbox_delete_notification() },
     withdraw: { icon: <ResetIcon />, label: messages.task_requests_withdraw() },
     decline: { icon: <CircleXIcon />, label: messages.task_requests_decline() },

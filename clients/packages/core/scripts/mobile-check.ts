@@ -33,8 +33,16 @@ const here = dirname(fileURLToPath(import.meta.url));
  * (`session.resume`), `client.metrics`, and the call's state, delegations and captions, which the core owns.
  * Raised to 1_930_000 for local recording pending-sync projection and discard calls on `meetingRecorder`
  * (`pendingSyncs`, `meetingRecorder.discardPendingSync`, and personal cloud bot failure-state tracking).
+ * Raised to 1_940_000 for `ChatSuggestions` live conversation snapshot observation, busy hiding,
+ * `deferred` in-place retry, and conditional `known_target_message_id` revalidation (`chat-suggestions.ts`,
+ * `api-schemas.ts`), which added ~5 KB on top of `main`'s 4.5 KB remaining headroom.
+ * Raised to 1_950_000 for Team Task repository snapshots (`repo-snapshots.ts`), team collaboration message
+ * forwarding (`collaboration-forwards.ts`, `forwardMessage.ts`), and colleague reachability/blocking
+ * (`task-requests.ts`).
+ * Raised to 1_960_000 for recommendation snapshot `origins` sidecar schema and expansion in
+ * `@comma/recommendation-contract` (`recommendationOriginSchema`), which pushed the bundle to 1,950,546 bytes.
  */
-const MAX_BUNDLE_BYTES = 1_930_000;
+const MAX_BUNDLE_BYTES = 1_960_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

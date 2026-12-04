@@ -253,6 +253,12 @@ defmodule SalixIM.TestSupport.ProviderFixture do
                    model -> Map.put(attrs, "session_model", model)
                  end
                end)
+               |> then(fn attrs ->
+                 case Keyword.get(opts, :source_refs) do
+                   nil -> attrs
+                   refs -> Map.put(attrs, "source_refs", refs)
+                 end
+               end)
                |> Map.put("initial_message_attrs", %{
                  "kind" => "message",
                  "actor_type" => "agent",

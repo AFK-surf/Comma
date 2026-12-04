@@ -864,6 +864,48 @@ defmodule CommaWeb.ProactiveCheckTest do
                [],
                member_identity: identity
              )
+
+    # Mentioning only a bot user (known via facts.botUserIds) does not classify as other_users.
+    bot_only_matter = %{
+      "id" => "i-bot-only",
+      "toolkit" => "slack",
+      "url" => url,
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "U09KNU8QD1V",
+      "title" => "<@U0BOT0001> iMessage 接入后为什么没有头像和名字？",
+      "excerpt" => "<@U0BOT0001> iMessage 接入后为什么没有头像和名字？",
+      "facts" => %{
+        "channelName" => "comma-app",
+        "userNames" => %{"U0BOT0001" => "Claude-Monoid"},
+        "botUserIds" => ["U0BOT0001"]
+      }
+    }
+
+    %{"candidates" => [bot_projected]} =
+      ProactiveCheck.attention_input([bot_only_matter], [], [], @now, [], nil, identity)
+
+    assert bot_projected["slackAudience"] == "unaddressed_group"
+    refute Map.has_key?(bot_projected, "mentionedOthers")
+    refute Map.has_key?(bot_projected["facts"], "botUserIds")
+
+    # Mentioning both a bot and another human still classifies as other_users and lists only the human.
+    bot_and_human_matter = %{
+      bot_only_matter
+      | "id" => "i-bot-and-human",
+        "title" => "<@U0BOT0001> <@U09L4CPK3BL> 看下这个报错",
+        "excerpt" => "<@U0BOT0001> <@U09L4CPK3BL> 看下这个报错",
+        "facts" => %{
+          "channelName" => "comma-app",
+          "userNames" => %{"U0BOT0001" => "Claude-Monoid", "U09L4CPK3BL" => "zanwei.guo"},
+          "botUserIds" => ["U0BOT0001"]
+        }
+    }
+
+    %{"candidates" => [mixed_projected]} =
+      ProactiveCheck.attention_input([bot_and_human_matter], [], [], @now, [], nil, identity)
+
+    assert mixed_projected["slackAudience"] == "other_users"
+    assert mixed_projected["mentionedOthers"] == ["@zanwei.guo (U09L4CPK3BL)"]
   end
 
   test "ProactiveCheck preserves portrait urgent duty, subteam broadcasts, unknown-identity, and ProactiveMatters-grouped matters" do
@@ -1543,6 +1585,93 @@ defmodule CommaWeb.ProactiveCheckTest do
            )
   end
 
+  test "routine Google Calendar Notification reminder emails settle as calendar briefing while cancellations and human mail remain unrestricted" do
+    now = ~U[2026-12-04 01:51:00Z]
+
+    reminder_via_context = %{
+      "id" => "gmail-cal-1",
+      "toolkit" => "gmail",
+      "app" => "Gmail",
+      "relationship" => "awaiting_your_reply",
+      "title" => "Notification: Morning tea Meeting @ Fri Dec 4, 2026 10:00 - 10:30 (GMT+8)",
+      "url" => "https://mail.google.com/mail/#inbox/gmail-cal-1",
+      "context" => %{
+        "scope" => "record_excerpt",
+        "text" =>
+          "sender: Google Calendar <calendar-notification@google.com>\nmessageText: Join Zoom Meeting"
+      }
+    }
+
+    reminder_via_facts = %{
+      "id" => "gmail-cal-2",
+      "toolkit" => "gmail",
+      "app" => "Gmail",
+      "relationship" => "awaiting_your_reply",
+      "title" => "通知：早茶会 @ 2026年12月4日 10:00",
+      "url" => "https://mail.google.com/mail/#inbox/gmail-cal-2",
+      "facts" => %{"sender" => "calendar-notification@google.com"}
+    }
+
+    canceled_event = %{
+      "id" => "gmail-cal-cancel",
+      "toolkit" => "gmail",
+      "app" => "Gmail",
+      "relationship" => "awaiting_your_reply",
+      "title" => "Canceled event: Customer Demo @ Fri Dec 4, 2026 10:00 - 10:30 (GMT+8)",
+      "url" => "https://mail.google.com/mail/#inbox/gmail-cal-cancel",
+      "context" => %{
+        "scope" => "record_excerpt",
+        "text" =>
+          "sender: Google Calendar <calendar-notification@google.com>\nmessageText: This event has been canceled."
+      }
+    }
+
+    human_notification = %{
+      "id" => "gmail-human-notif",
+      "toolkit" => "gmail",
+      "app" => "Gmail",
+      "relationship" => "awaiting_your_reply",
+      "title" => "Notification: please approve today's release before 11:00",
+      "url" => "https://mail.google.com/mail/#inbox/gmail-human-notif",
+      "context" => %{
+        "scope" => "record_excerpt",
+        "text" => "sender: Alice <alice@example.com>\nmessageText: Waiting on your sign-off."
+      }
+    }
+
+    interrupt_for = fn id ->
+      %{
+        "id" => id,
+        "role" => "act",
+        "link" => "account",
+        "cost" => "Meeting starts in 9 minutes.",
+        "due" => "2026-12-04T02:00:00Z",
+        "reversible" => true,
+        "decision" => "interrupt",
+        "reason" => "Meeting starts soon.",
+        "message" => "Your meeting starts in 9 minutes."
+      }
+    end
+
+    assert {:ok, {:settle, "briefing", settled1}} =
+             ProactiveCheck.decide(interrupt_for.("gmail-cal-1"), reminder_via_context, now)
+
+    assert settled1["role"] == "calendar"
+    assert settled1["veto"] == "routine_calendar_reminder_mail"
+
+    assert {:ok, {:settle, "briefing", settled2}} =
+             ProactiveCheck.decide(interrupt_for.("gmail-cal-2"), reminder_via_facts, now)
+
+    assert settled2["role"] == "calendar"
+    assert settled2["veto"] == "routine_calendar_reminder_mail"
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_for.("gmail-cal-cancel"), canceled_event, now)
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(interrupt_for.("gmail-human-notif"), human_notification, now)
+  end
+
   test "select_evidence_ids prioritizes human messages and PR reviews over CI failures and file edits" do
     now = ~U[2026-12-02 10:00:00Z]
 
@@ -1736,6 +1865,19 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert kept_fresh["id"] == "ical-2"
     assert kept_prep["id"] == "mp:cal-1:1"
     assert covered["id"] == "ical-1"
+  end
+
+  test "RecommendationRenderer.attention_messages clarifies billing suspension/overdue and active-lockdown sign-in rules" do
+    [%{role: "system", content: system}, _user] =
+      CommaWeb.RecommendationRenderer.attention_messages(%{"candidates" => []}, "en", "UTC", @now)
+
+    normalized = Regex.replace(~r/\s+/, system, " ")
+
+    assert normalized =~ "new third-party account access alerts"
+    assert normalized =~ "active compromise or security lockdown"
+    assert normalized =~ "already suspended or disrupted for non-payment"
+    assert normalized =~ "unpaid invoice is already overdue or due before the next briefing"
+    assert normalized =~ "one-off declined charges or payment-method reminders"
   end
 
   defp candidate(toolkit, facts) do

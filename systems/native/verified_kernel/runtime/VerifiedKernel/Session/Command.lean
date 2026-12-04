@@ -167,16 +167,15 @@ def activationFast (state : Term) : KernelM Term := do
     return a "fallback"
   return .tuple [a "activate", events, hwm]
 
-private def activationNext (state router : Term) : KernelM Term := do
+private def activationNext (state _router : Term) : KernelM Term := do
   if (← field state "status") == a "active" then
     return .tuple [a "error", .tuple [a "unrepaired_active_round",
       ← field state "agent_id", ← field state "session_id"]]
-  if ← StateQuery.yieldableProviderWait state then
-    if router == nil then return a "check_router"
-    if router.truthy then return a "yield"
   if (← RoundQuery.waitExpired state).truthy then return a "expire"
   if ← StateQuery.hasUnackedWakeable state then return a "materialize"
-  if ← repairExhausted state then return a "idle"
+  -- An exhausted repair parks the session unless a person of its stopped
+  -- activation is still owed a runtime notice: that notice is stable work.
+  if (← repairExhausted state) && !(← StateQuery.hasUnprocessedStableWork state) then return a "idle"
   if ← StateQuery.waiting state then return a "wait"
   let retryAt ← StateQuery.retryAt state
   if retryAt.isInteger then
@@ -194,9 +193,11 @@ input is admitted. Otherwise the advanced queue ACK asks for one more
 processing pass. Fresh input resets the guard before this check. -/
 private def materializationOutcome (state next mode wake : Term) : KernelM Term := do
   if mode == a "run" then return a "run"
+  -- A pending runtime notice goes out before an exhausted repair parks the
+  -- session, whatever woke it (`no_wake` context, a runtime message).
+  if wake.truthy && (← RoundQuery.guardDispositionPending next) then return a "run"
   if wake.truthy && (← repairExhausted next) then return a "idle"
   if wake.truthy && !(← StateQuery.modelGuardExhausted next) then return a "run"
-  if wake.truthy && (← RoundQuery.guardDispositionPending next) then return a "run"
   if (← field next "queue_ack_id") != (← field state "queue_ack_id") then return a "continue"
   if ← StateQuery.waiting next then return a "wait"
   if ← StateQuery.hasUnprocessedStableWork next then return a "run"
@@ -235,7 +236,7 @@ private def directReady (state : Term) : KernelM Term := do
 
 def roundPresentation (state : Term) : KernelM Term := do
   let error := fun reason => Term.tuple [a "error", .tuple [a "visible_reply_authorization_retry", a reason]]
-  let candidate ← ReplyQuery.derive state (← ReplyQuery.currentSourceMessageIds state)
+  let candidate ← ReplyQuery.derive state (← ReplyQuery.commaSources state)
   let scope ← field state "visible_reply_activation_scope"
   let phase ← ReplyQuery.phase state
   let guard ← ReplyQuery.guard state
@@ -307,7 +308,7 @@ def authorizedActivation (state session args candidate : Term) : KernelM Term :=
 
 def activate (state args checkpoint : Term) : KernelM Term := do
   let session ← projected state args
-  match ← ReplyQuery.derive session (← ReplyQuery.currentSourceMessageIds session) with
+  match ← ReplyQuery.derive session (← ReplyQuery.commaSources session) with
   | .tuple [.atom "ok", candidate] =>
     if checkpoint.isMap && (← ReplyQuery.scopesEquivalent (.tuple [checkpoint, candidate])).truthy then
       authorizedActivation state session args checkpoint

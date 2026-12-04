@@ -1852,6 +1852,13 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
 
   defp oauth_error({:precondition_failed, _detail}), do: oauth_error(:provider_not_configured)
 
+  # Under strict Swarm governance Salix uses only the lead's Feishu or Lark
+  # account (`BridgeForTeams.SwarmGovernance.ensure_account_connector/3`).
+  defp oauth_error(:swarm_lead_required),
+    do:
+      {:error, 403, "swarm_lead_required",
+       gettext("Only the lead of this Agent Swarm can connect a Feishu or Lark account."), %{}}
+
   defp oauth_error(:alias_required),
     do: {:error, 422, "alias_required", gettext("Give the key a name."), %{}}
 

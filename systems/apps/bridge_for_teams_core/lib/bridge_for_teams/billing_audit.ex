@@ -5,13 +5,16 @@ defmodule BridgeForTeams.BillingAudit do
   Billing and Bridge can use separate databases. The ledger scopes, filters,
   and aggregates charges. Bridge supplies display fields for the resulting IDs.
 
-  Totals count every charge of the organization. Only Swarms of a kind the
+  Totals count every charge of the organization, and the member breakdown adds
+  up to them: charges that name no member (group chats, Swarm Tasks) form one
+  row with no `member_user_id`. Only Swarms of a kind the
   viewer's org role sees (`Memberships.visible_kinds/1`) get a name or may be
   a filter: another one's rows keep their amounts without a Swarm.
   """
 
   import Ecto.Query
 
+  alias BillingCore.TeamWorkspacePools
   alias BridgeForTeams.{Memberships, Projects, Repo}
   alias BridgeForTeams.Schema.{Project, User}
 
@@ -107,7 +110,7 @@ defmodule BridgeForTeams.BillingAudit do
     kinds = Memberships.visible_kinds(org_role)
 
     with {:ok, cursor} <- parse_cursor(params["cursor"]),
-         {:ok, from, to} <- time_window(params, cursor),
+         {:ok, from, to, period_kind} <- time_window(org, params, cursor),
          {:ok, limit} <- parse_limit(params["limit"]),
          {:ok, source} <- parse_source(params["source"]),
          {:ok, member_id} <- parse_uuid(params["member_user_id"], "member_user_id"),
@@ -134,6 +137,7 @@ defmodule BridgeForTeams.BillingAudit do
          kinds: kinds,
          args: args,
          filters: filters,
+         period_kind: period_kind,
          cursor: cursor && cursor.position
        }}
     end
@@ -147,7 +151,10 @@ defmodule BridgeForTeams.BillingAudit do
       next_cursor: next && encode_cursor(next, query.filters),
       has_more: next != nil,
       summary: summary(query),
-      filters: query.filters
+      filters: query.filters,
+      period_kind: query.period_kind,
+      period_start: query.filters["from"],
+      period_end: query.filters["to"]
     }
   end
 
@@ -197,8 +204,7 @@ defmodule BridgeForTeams.BillingAudit do
                    COALESCE(SUM(usd_amount), 0) AS usd_amount
             FROM buckets
             GROUP BY GROUPING SETS ((), (member_user_id), (group_id), (provider, model))
-            HAVING (GROUPING(member_user_id) = 1 OR member_user_id IS NOT NULL)
-               AND (GROUPING(group_id) = 1 OR group_id IS NOT NULL)
+            HAVING GROUPING(group_id) = 1 OR group_id IS NOT NULL
           ),
           ranked AS (
             SELECT *, ROW_NUMBER() OVER (
@@ -323,6 +329,23 @@ defmodule BridgeForTeams.BillingAudit do
 
       _ ->
         {:error, :not_found}
+    end
+  end
+
+  # With no cursor and no `from` or `to` (absent or nil), the window is the
+  # organization's current service month, the one member caps and the pool
+  # count in. An organization without one gets the last 30 days.
+  defp time_window(org, params, cursor) do
+    if is_nil(cursor) and is_nil(params["from"]) and is_nil(params["to"]) do
+      case TeamWorkspacePools.current_window(org.id, SystemsClock.utc_now()) do
+        {:ok, from, to} ->
+          {:ok, from, to, "billing_period"}
+
+        :none ->
+          with {:ok, from, to} <- time_window(params, nil), do: {:ok, from, to, "rolling_30d"}
+      end
+    else
+      with {:ok, from, to} <- time_window(params, cursor), do: {:ok, from, to, "custom"}
     end
   end
 

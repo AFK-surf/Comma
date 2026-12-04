@@ -1,0 +1,268 @@
+// Tasks (packages/ui task-workspace/TaskWorkspace.tsx, task-board: TaskBoardToolbar.tsx, TaskBoard.tsx, TaskCard.tsx,
+// styles.ts): the toolbar (`p-lg`: "All tasks" in its pill, the status filter and view badges, New task), the board
+// (columns 345 wide on `todo-kanban-bg-column-primary`, `rounded-md`, `gap-md px-md pb-md`; each its glyph, name and
+// count over its cards `gap-lg`), or the list (TaskListItem rows); and a task's page: its header (title, link) over
+// its conversation and the composer.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "view"
+
+///|
+/// task-board styles.ts TASK_BOARD_COLUMN_WIDTH.
+pub let task_board_column_width : Double = 345.0
+
+// (TaskBoardToolbar icon badge: `size-6 rounded-full border border-secondary text-quaternary`, a 12 glyph)
+fn toolbar_badge(parent : view::View, icon : String, label : String, press : () -> Unit) -> view::View {
+  plain_button(parent, fn() { label }, press, fn(b : view::View) {
+    let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { comma_ui::colors().text_quaternary })
+  })
+}
+
+// (the task-row type: `text-sm leading-5 tracking-[-0.14px]`)
+fn row_role() -> comma_tokens::TypeRole {
+  comma_ui::with_tracking(comma_ui::with_line(comma_tokens::type_small, comma_ui::tw(5.0)), -0.14 / comma_tokens::type_small.size)
+}
+
+///|
+/// A board card (TaskCard.tsx: `rounded-xl bg-todo-kanban-bg-card-primary`, a 0.5px border-primary stroke, shadow-xs,
+/// `px-lg py-md gap-md`; its 18 glyph and title `font-medium`, its progress under them, its footer `text-quaternary`).
+pub fn board_card(parent : view::View, t : comma_app_state::TaskItem, open : () -> Unit, width? : Double) -> view::View {
+  plain_button(parent, fn() { t.title }, open, fn(card : view::View) {
+    match width {
+      Some(w) => { let _ = card.width(view::Live::Is(Some(w))) }
+      None => ()
+    }
+    let _ = card.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md))
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().todo_kanban_bg_card_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let _ = card.box(fn(body : view::View) -> Unit {
+      let _ = body.gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = body.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = r.box(fn(slot : view::View) -> Unit {
+          let _ = slot.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+          let _ = status_glyph_node(slot, t.state, 18.0)
+        })
+        let _ = r.box(fn(ti : view::View) -> Unit {
+          let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(ti, fn() { t.title }, row_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+        })
+      })
+      if t.state == comma_app_state::TaskState::InProgress {
+        let _ = body.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = gap_node(r, w=18.0)
+          let _ = r.box(fn(meta : view::View) -> Unit {
+            let _ = meta.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs)))
+            let _ = words_node(meta, fn() { msg("tasks_in_progress") }, row_role(), fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+          })
+        })
+      }
+    })
+    let _ = words_node(card, fn() { msg("tasks_updated_date", args=[("date", comma_app_state::short_date(t.updated_ms))]) }, row_role(), fn() { comma_ui::colors().text_quaternary })
+  })
+}
+
+///|
+/// The Tasks page in `parent`.
+pub fn tasks_page(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let _ = parent.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    // (toolbar: `flex justify-between gap-md p-lg`)
+    let _ = page.box(fn(bar : view::View) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).shrink(view::Live::Is(0.0))
+      // (the label: `h-6 rounded-full border border-secondary bg-tertiary px-md py-xxs text-sm`)
+      let _ = bar.box(fn(label : view::View) -> Unit {
+        let _ = label.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs)))
+        comma_ui::face(label, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+        let _ = words_node(label, fn() { match m.route.get() { comma_app_state::Route::Tasks(_, Some(_), _) => msg("tasks_filtered"); _ => msg("tasks_all") } }, row_role(), fn() { comma_ui::colors().text_primary })
+      })
+      let _ = spring_node(bar)
+      // (the status filter: All, then each status; the one on checked, the badge lit while one is)
+      let filter_open = signals::signal(false)
+      let fb = toolbar_badge(bar, "Filter2Icon", msg("tasks_filter_by_status"), fn() { filter_open.set(!signals::untracked(fn() { filter_open.get() })) })
+      let _ = fb.ground(view::Live::By(fn() { match m.route.get() { comma_app_state::Route::Tasks(_, Some(_), _) => comma_ui::colors().bg_tertiary; _ => 0L } })).radius(view::Live::Is(comma_tokens::radius_full))
+      comma_ui::menu_node(f.layer, fb, filter_open, fn() { status_filter_items(m) }, label=msg("tasks_filter_by_status"), width=comma_ui::tw(52.0), side=view::Side::Bottom)
+      let _ = toolbar_badge(bar, "SettingsSliderHorizontalIcon", msg("tasks_view"), fn() {
+        let next = match signals_view(m) { comma_app_state::TasksView::Board => comma_app_state::TasksView::List; _ => comma_app_state::TasksView::Board }
+        m.act(comma_app_state::AppAction::SetTasksView(next))
+      })
+      // (New task: a secondary-gray sm button `h-auto gap-xs py-xs pr-lg pl-sm text-xs`, PlusSmall 16 in quaternary)
+      let _ = plain_button(bar, fn() { msg("tasks_create_new") }, fn() { m.act(comma_app_state::AppAction::OpenNewTask) }, fn(b : view::View) {
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_sm + comma_ui::tw(0.5), comma_tokens::space_xs, comma_tokens::space_lg + comma_ui::tw(0.5), comma_tokens::space_xs)))
+        comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().button_secondary_bg }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, insets=fn() { comma_ui::surface_insets(comma_ui::Surface::Flat, false, comma_ui::is_dark()) })
+        let _ = comma_ui::icon_node(b, ic("PlusIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
+        let _ = words_node(b, fn() { msg("tasks_create_new") }, comma_ui::with_line(comma_tokens::type_mini, comma_tokens::type_small.line), fn() { comma_ui::colors().button_secondary_fg }, weight=comma_tokens::weight_medium)
+      })
+    })
+    page.show(fn() { signals_view(m) == comma_app_state::TasksView::Board }, fn(board : view::View) -> Unit {
+      let _ = board.fill().row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
+      let filter = match m.route.get() { comma_app_state::Route::Tasks(_, f2, _) => f2; _ => None }
+      for col in comma_app_state::board_columns(comma_app_state::filter_tasks(m.tasks.get(), filter)) {
+        let (state, tasks) = col
+        let _ = board.box(fn(c : view::View) -> Unit {
+          let _ = c.width(view::Live::Is(Some(task_board_column_width))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_md)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().todo_kanban_bg_column_primary }))
+          // (header: `gap-md px-lg pt-lg pb-2xl`, its 18 glyph, `font-medium` name, `font-mono` quaternary count)
+          let _ = c.box(fn(h : view::View) -> Unit {
+            let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_2xl)))
+            let _ = status_glyph_node(h, state, 18.0)
+            let _ = words_node(h, fn() { status_of(state).label(locale()) }, row_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+            let _ = h.box(fn(n : view::View) -> Unit {
+              let r = text_mono("\{tasks.length()}")
+              let _ = n.words_runs(view::Live::Is([r]), look=comma_ui::words_in(row_role())).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+            })
+          })
+          // (body: `gap-lg px-lg pb-lg`)
+          let _ = c.box(fn(body : view::View) -> Unit {
+            let _ = body.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, comma_tokens::space_lg)))
+            for t in tasks {
+              let id = t.id
+              let _ = board_card(body, t, fn() { m.act(comma_app_state::AppAction::SelectTask(Some(id))) })
+            }
+          })
+        })
+      }
+    })
+    page.show(fn() { signals_view(m) != comma_app_state::TasksView::Board }, fn(list : view::View) -> Unit {
+      let _ = list.fill().padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let filter = match m.route.get() { comma_app_state::Route::Tasks(_, f2, _) => f2; _ => None }
+      for t in comma_app_state::filter_tasks(m.tasks.get(), filter) {
+        let id = t.id
+        let _ = comma_ui::task_list_item_node(list, fn() { t.title }, status_of(t.state), fn() { comma_app_state::short_date(t.updated_ms) }, fn() { m.act(comma_app_state::AppAction::SelectTask(Some(id))) })
+      }
+    })
+  })
+}
+
+fn signals_view(m : comma_app_state::AppModel) -> comma_app_state::TasksView {
+  match m.route.get() {
+    comma_app_state::Route::Tasks(v, _, _) => v
+    _ => m.tasks_view.get()
+  }
+}
+
+fn text_mono(s : String) -> text::Run {
+  let r = text::plain(s)
+  text::Run::{ ..r, mono: true }
+}
+
+///|
+/// A task's page in `parent`: its header (`h-11` with a 0.5px border-primary foot: the title text-sm medium and the
+/// copy-link button, the outline button at its end) over its conversation (the senders named over their bubbles) and
+/// the composer.
+/// The conversation is `chat` when given, else the model's for the task (`ChatLoaded`).
+pub fn task_detail_page(parent : view::View, f : Frame, chat? : Array[comma_app_state::Message]) -> Unit {
+  let m = f.model
+  let id = match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(i)) => i; _ => "" }
+  // (the model's conversation streams in: only the thread is made again, the composer and what is typed in it stay)
+  let thread = fn() { match chat { Some(c) => c; None => m.thread_messages(id) } }
+  let t = comma_app_state::find_task(m.tasks.get(), id)
+  let _ = parent.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    let _ = page.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
+      let _ = words_node(head, fn() { match t { Some(x) => x.title; None => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      let _ = comma_ui::icon_button_node(head, ic("ChainLinkIcon"), fn() { msg("chat_copy_link") }, fn() { copy_task_link(m, id) }, size=comma_ui::Size::Xs)
+      let _ = spring_node(head)
+      let ob = comma_ui::icon_button_node(head, ic("ListBulletsIcon"), fn() { msg("file_preview_document_outline") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleOutline)) }, size=comma_ui::Size::Xs)
+      let _ = ob.ground(view::Live::By(fn() { if m.ui.outline.get() { comma_ui::colors().bg_tertiary } else { 0L } })).radius(view::Live::Is(comma_tokens::radius_sm))
+      let _ = head.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    })
+    let _ = page.box(fn(th : view::View) -> Unit {
+      let _ = th.fill().row(view::Live::Is(true))
+      let _ = th.box(fn(conv : view::View) -> Unit {
+        let _ = conv.fill()
+        conv.switch_by(thread, fn(tv : view::View, msgs : Array[comma_app_state::Message]) -> Unit {
+          let _ = tv.fill()
+          let _ = thread_node(tv, msgs, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m)
+        })
+      })
+      outline_rail(th, m, thread)
+    })
+    let _ = composer_zone(page, fn(s : String) { m.act(comma_app_state::AppAction::Send(s)) }, model=m, thread=id)
+  })
+}
+
+///|
+/// The status filter's rows: All tasks, then each status, the one on checked.
+pub fn status_filter_items(m : comma_app_state::AppModel) -> Array[comma_ui::MenuRow] {
+  let now = match m.route.get() { comma_app_state::Route::Tasks(_, f2, _) => f2; _ => None }
+  let rows : Array[comma_ui::MenuRow] = [comma_ui::menu_item(msg("tasks_all"), fn() { m.act(comma_app_state::AppAction::SetTaskFilter(None)) }, checked=now == None, icon=ic("ListChecksIcon"))]
+  for st in [comma_app_state::TaskState::InProgress, comma_app_state::TaskState::NeedsReview, comma_app_state::TaskState::Done, comma_app_state::TaskState::Cancelled, comma_app_state::TaskState::Loops] {
+    let s2 = st
+    rows.push(comma_ui::menu_item(status_of(s2).label(locale()), fn() { m.act(comma_app_state::AppAction::SetTaskFilter(Some(s2))) }, checked=now == Some(s2)))
+  }
+  rows
+}
+
+///|
+/// A task's link copied (the host makes it), said in a notice.
+pub fn copy_task_link(m : comma_app_state::AppModel, id : String) -> Unit {
+  if id == "" {
+    return
+  }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CopyLink(id)))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("common_copied"), msg("chat_copy_link"), comma_app_state::NoticeTone::NoticeDone)))
+}
+
+///|
+/// The conversation's outline beside it while on (the document outline's rail: `w-[240px] border-l-0.5 border-primary
+/// p-md`, a row per message: who and its first words; a row opens nothing, it shows where the thread is).
+pub fn outline_rail(parent : view::View, m : comma_app_state::AppModel, thread : () -> Array[comma_app_state::Message]) -> Unit {
+  parent.show(fn() { m.ui.outline.get() }, fn(rail : view::View) -> Unit {
+    let _ = rail.width(view::Live::Is(Some(comma_ui::tw(60.0)))).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_outline")))))
+    let _ = rail.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+    let _ = comma_ui::scroll_area_node(rail, fn(s : view::View) {
+      s.switch_by(thread, fn(list : view::View, msgs : Array[comma_app_state::Message]) -> Unit {
+        let _ = list.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = words_node(list, fn() { msg("file_preview_document_outline") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+        for msg_ in msgs {
+          let first = outline_words(msg_)
+          if first == "" {
+            continue
+          }
+          let _ = list.box(fn(r : view::View) -> Unit {
+            let _ = r.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
+            let who = if msg_.from != "" { msg_.from } else { en_zh("You", "你") }
+            let _ = words_node(r, fn() { who }, comma_tokens::type_micro, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, max_lines=1)
+            let _ = words_node(r, fn() { first }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=2)
+          })
+        }
+      })
+    }, label=msg("file_preview_document_outline"))
+  })
+}
+
+// (a message's first words for the outline: its first heading or line)
+fn outline_words(msg_ : comma_app_state::Message) -> String {
+  for p in msg_.parts {
+    let t = match p {
+      comma_app_state::Part::Said(w) => w
+      comma_app_state::Part::Markdown(src) => src
+      comma_app_state::Part::TaskMention(b, _, a) => b + a
+      _ => ""
+    }
+    for line in t.split("\n") {
+      let l = line.to_string().trim(" ").to_string()
+      let mut i = 0
+      while i < l.length() && (l.code_unit_at(i) == 0x23 || l.code_unit_at(i) == 0x2D || l.code_unit_at(i) == 0x2A || l.code_unit_at(i) == 0x20) {
+        i += 1
+      }
+      let w = l.slice(i, l.length())
+      if w != "" {
+        return w
+      }
+    }
+  }
+  ""
+}

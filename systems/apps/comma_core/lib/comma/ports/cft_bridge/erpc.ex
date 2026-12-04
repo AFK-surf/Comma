@@ -158,6 +158,9 @@ defmodule Comma.Ports.CftBridge.Erpc do
     do: rpc(:get_org_icon, [org_id])
 
   @impl true
+  def record_colleague_block(params), do: rpc(:record_colleague_block, [params])
+
+  @impl true
   def start_personal_link(params), do: rpc(@personal_mod, :start_personal_link, [params])
 
   @impl true
@@ -201,6 +204,12 @@ defmodule Comma.Ports.CftBridge.Erpc do
   @impl true
   def list_personal_dispatch_targets(comma_user_id),
     do: rpc(@personal_mod, :list_personal_dispatch_targets, [comma_user_id])
+
+  @impl true
+  def list_orgs_for_admin(params), do: rpc(:list_orgs_for_admin, [params])
+
+  @impl true
+  def get_org_for_admin(org_id), do: rpc(:get_org_for_admin, [org_id])
 
   @impl true
   def verify_swarm_task_request(request, purpose),

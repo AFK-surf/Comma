@@ -18,10 +18,13 @@ const nameOf = (face: Face) => face.name || face.email || "";
 export function TaskTogetherChip({
   conversationId,
   people,
+  total,
 }: {
   conversationId: string;
   /** The User ids of the people it was started with, from the Task's summary. */
   people: readonly string[];
+  /** How many people it has, where `people` names only the first (`togetherCount`). */
+  total?: number | undefined;
 }) {
   const m = useCommaMessages();
   const faces = usePeopleFaces(people);
@@ -38,7 +41,7 @@ export function TaskTogetherChip({
         data-chip="together"
         data-testid="task-card-together"
       >
-        <AvatarStack max={3} people={faces} size="2xs" surface="card" />
+        <AvatarStack max={3} people={faces} size="2xs" surface="card" total={total} />
       </span>
     </HoverCard>
   );

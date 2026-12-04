@@ -1,0 +1,329 @@
+// Main's credential book (utility-protocol.ts:38-110), as plain state: the bearers a device holds, by opaque
+// reference, and how each `VaultChange` moves them. One copy of these rules for every host: the native vault
+// (comma_net's `CredentialVault`, which also writes the book to the platform's secret store) and the test host
+// (`FakeHost`). The core never sees this book; it reads `read()` (no bearer in it) and names credentials by `ref_`.
+
+import "comma_protocol"
+import "json"
+
+pub struct BookCred {
+  pub ref_ : String
+  pub bearer : String
+  pub mut session_id : String
+  pub mut user_id : String
+  pub mut email : String
+  pub mut expires_at : Int64
+  pub audience : String
+}
+
+pub struct VaultBook {
+  pub mut active : Option[BookCred]
+  // Issued to a sign-in, not yet committed or queued.
+  issued : Map[String, BookCred]
+  // Queued for revocation at the server.
+  pub mut pending : Array[BookCred]
+  pub mut next_ref : Int64
+}
+
+pub fn VaultBook::new() -> VaultBook {
+  VaultBook::{ active: None, issued: Map::new(), pending: [], next_ref: 1L }
+}
+
+pub fn VaultBook::new_ref(self : VaultBook) -> String {
+  let r = "cred_" + self.next_ref.to_string()
+  self.next_ref = self.next_ref + 1L
+  r
+}
+
+// `vault` as the core may know it: no bearer.
+pub fn VaultBook::read(self : VaultBook) -> BearerVault {
+  let active = match self.active {
+    Some(a) =>
+    Some(BearerCredential::{
+      ref_: a.ref_,
+      audience: a.audience,
+      session_id: a.session_id,
+      user_id: a.user_id,
+      email: a.email,
+      expires_at: a.expires_at,
+    })
+    None => None
+  }
+  let pending : Array[PendingRevocation] = []
+  for p in self.pending {
+    pending.push(PendingRevocation::{ ref_: p.ref_, audience: p.audience })
+  }
+  BearerVault::Readable(active, pending)
+}
+
+fn VaultBook::queue(self : VaultBook, c : BookCred) -> Unit {
+  for p in self.pending {
+    if p.ref_ == c.ref_ {
+      return
+    }
+  }
+  self.pending.push(c)
+}
+
+// What a change did to the book.
+pub enum BookMove {
+  // The book changed: write it, then answer the core with `read()`.
+  Wrote
+  // Nothing to change (the store moved under the core): `VaultAnswer::Unchanged`.
+  Unchanged
+  // `quarantine`: written, then answered `Queued`.
+  Queued
+}
+
+// `change` (BearerVaultChange). The caller writes the book when it moved, then answers.
+pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
+  match c {
+    VaultChange::Commit(ref_) =>
+    match self.issued.get(ref_) {
+      None => BookMove::Unchanged
+      Some(cred) => {
+        match self.active {
+          Some(old) => self.queue(old)
+          None => ()
+        }
+        self.issued.remove(ref_)
+        self.active = Some(cred)
+        BookMove::Wrote
+      }
+    }
+    VaultChange::Adopt(ref_, session_id, user_id, email, expires_at) =>
+    match self.active {
+      Some(a) =>
+      if a.ref_ == ref_ {
+        a.session_id = session_id
+        a.user_id = user_id
+        a.email = email
+        a.expires_at = expires_at
+        BookMove::Wrote
+      } else {
+        BookMove::Unchanged
+      }
+      None => BookMove::Unchanged
+    }
+    VaultChange::Invalidate(ref_) => {
+      match self.active {
+        Some(a) => if a.ref_ == ref_ { self.active = None }
+        None => ()
+      }
+      BookMove::Wrote
+    }
+    VaultChange::SignOut => {
+      match self.active {
+        Some(a) => self.queue(a)
+        None => ()
+      }
+      self.active = None
+      BookMove::Wrote
+    }
+    VaultChange::Quarantine(ref_) => {
+      match self.issued.get(ref_) {
+        Some(cred) => {
+          self.issued.remove(ref_)
+          self.queue(cred)
+        }
+        None =>
+        // Committed under a sign-in that was retired meanwhile: no one's session, so it goes too.
+        match self.active {
+          Some(a) =>
+          if a.ref_ == ref_ {
+            self.active = None
+            self.queue(a)
+          }
+          None => ()
+        }
+      }
+      BookMove::Queued
+    }
+    VaultChange::Release(ref_) => {
+      self.issued.remove(ref_)
+      BookMove::Wrote
+    }
+    VaultChange::Revoked(ref_) => {
+      let keep : Array[BookCred] = []
+      for p in self.pending {
+        if p.ref_ != ref_ {
+          keep.push(p)
+        }
+      }
+      self.pending = keep
+      self.issued.remove(ref_)
+      BookMove::Wrote
+    }
+    VaultChange::RetainAudience(origin) => {
+      match self.active {
+        Some(a) => if a.audience != origin { self.active = None }
+        None => ()
+      }
+      let keep : Array[BookCred] = []
+      for p in self.pending {
+        if p.audience == origin {
+          keep.push(p)
+        }
+      }
+      self.pending = keep
+      BookMove::Wrote
+    }
+  }
+}
+
+pub fn VaultBook::bearer_of(self : VaultBook, ref_ : String) -> Option[String] {
+  match self.active {
+    Some(a) => if a.ref_ == ref_ { return Some(a.bearer) }
+    None => ()
+  }
+  match self.issued.get(ref_) {
+    Some(c) => return Some(c.bearer)
+    None => ()
+  }
+  for p in self.pending {
+    if p.ref_ == ref_ {
+      return Some(p.bearer)
+    }
+  }
+  None
+}
+
+// The `authorization` a request goes out with: an auth request's named credential, or a product request's active
+// bearer when its lease is the gate's. `Err` when the gate refuses it (the core's lease is gone): never sent.
+pub fn VaultBook::authorization(
+  self : VaultBook,
+  gate : Option[comma_protocol::SessionLease],
+  req : HttpRequest,
+) -> Result[Option[String], String] {
+  match req.lease {
+    Some(l) => {
+      let open = match gate {
+        Some(g) => comma_protocol::lease_eq(g, l)
+        None => false
+      }
+      if !open {
+        return Err("Session lease changed")
+      }
+      match self.active {
+        Some(a) => Ok(Some("Bearer " + a.bearer))
+        None => Err("Session lease changed")
+      }
+    }
+    None =>
+    match req.credential {
+      Some(r) =>
+      match self.bearer_of(r) {
+        Some(b) => Ok(Some("Bearer " + b))
+        None => Err("unknown credential reference")
+      }
+      None => Ok(None)
+    }
+  }
+}
+
+// An auth answer as the core gets it: a bearer (`token`) is kept here under a new reference, and the core gets the
+// reference (`credential`) instead. Any other body passes unchanged.
+pub fn VaultBook::strip_issued(self : VaultBook, audience : String, body : String) -> String {
+  let v = match json::parse(body) {
+    Ok(v) => v
+    Err(_) => return body
+  }
+  let bearer = match v.get_str("token") {
+    Some(b) => b
+    None => return body
+  }
+  let ref_ = self.new_ref()
+  let user = v.get("user").unwrap_or(json::Json::Null)
+  self.issued.set(ref_, BookCred::{
+    ref_,
+    bearer,
+    session_id: v.get_str("session_id").unwrap_or(""),
+    user_id: user.get_str("id").unwrap_or(""),
+    email: user.get_str("email").unwrap_or(""),
+    expires_at: v.get_i64("expires_at").unwrap_or(0L),
+    audience,
+  })
+  let pairs : Array[(String, json::Json)] = []
+  match v.as_obj() {
+    Some(o) => {
+      for kv in o.entries() {
+        if kv.0 != "token" && kv.0 != "credential" {
+          pairs.push(kv)
+        }
+      }
+    }
+    None => ()
+  }
+  pairs.push(("credential", json::Json::Str(ref_)))
+  comma_protocol::encode(json::Json::obj(pairs))
+}
+
+// --- The book as one JSON document (what a native host keeps in its secret store) -------------------------------
+
+fn cred_json(c : BookCred) -> json::Json {
+  json::Json::obj([
+    ("ref", json::Json::Str(c.ref_)),
+    ("bearer", json::Json::Str(c.bearer)),
+    ("session_id", json::Json::Str(c.session_id)),
+    ("user_id", json::Json::Str(c.user_id)),
+    ("email", json::Json::Str(c.email)),
+    ("expires_at", json::Json::Int(c.expires_at)),
+    ("audience", json::Json::Str(c.audience)),
+  ])
+}
+
+fn cred_of(j : json::Json) -> Option[BookCred] {
+  Some(BookCred::{
+    ref_: j.get_str("ref")?,
+    bearer: j.get_str("bearer")?,
+    session_id: j.get_str("session_id").unwrap_or(""),
+    user_id: j.get_str("user_id").unwrap_or(""),
+    email: j.get_str("email").unwrap_or(""),
+    expires_at: j.get_i64("expires_at").unwrap_or(0L),
+    audience: j.get_str("audience")?,
+  })
+}
+
+// Issued credentials are not kept: a sign-in does not outlive the process.
+pub fn VaultBook::to_document(self : VaultBook) -> String {
+  let pending : Array[json::Json] = []
+  for p in self.pending {
+    pending.push(cred_json(p))
+  }
+  let active = match self.active {
+    Some(c) => cred_json(c)
+    None => json::Json::Null
+  }
+  comma_protocol::encode(json::Json::obj([
+    ("version", json::Json::Int(1L)),
+    ("next_ref", json::Json::Int(self.next_ref)),
+    ("active", active),
+    ("pending", json::Json::Array(pending)),
+  ]))
+}
+
+// None when the document cannot be read (the vault is then indeterminate, never silently empty).
+pub fn VaultBook::from_document(text : String) -> Option[VaultBook] {
+  let doc = match json::parse(text) {
+    Ok(d) => d
+    Err(_) => return None
+  }
+  let b = VaultBook::new()
+  b.next_ref = doc.get_i64("next_ref").unwrap_or(1L)
+  match doc.get("active") {
+    Some(a) => b.active = cred_of(a)
+    None => ()
+  }
+  match doc.get_array("pending") {
+    Some(ps) => {
+      for p in ps {
+        match cred_of(p) {
+          Some(c) => b.pending.push(c)
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  Some(b)
+}

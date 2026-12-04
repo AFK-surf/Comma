@@ -1,4 +1,6 @@
 node_modules/
+# Comma in Pion: its own workspace and tools (pion/AGENTS.md).
+pion/
 dist/
 out/
 .vite/

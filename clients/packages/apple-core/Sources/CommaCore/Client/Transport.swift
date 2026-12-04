@@ -5,6 +5,8 @@ public enum CommaError: Error, Equatable, Sendable, LocalizedError {
     case invalidInput(String), invalidResponse, responseTooLarge, transport
     case credentialStorage(Int32)
     case http(status: Int, code: String, retryAfter: Double?)
+    /// The server's ASR gave no words for a recording: the reason it said, or why the app gave up.
+    case transcriptionFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -17,6 +19,7 @@ public enum CommaError: Error, Equatable, Sendable, LocalizedError {
         case .responseTooLarge: "The response exceeds the supported size."
         case .transport: "Cannot reach the server. Try again."
         case .credentialStorage: "Secure session storage is unavailable."
+        case .transcriptionFailed(let detail): detail
         case .http(let status, let code, _):
             switch (status, code) {
             case (_, "push_unavailable"): "Notifications are unavailable on this server. Try again later."
@@ -59,6 +62,17 @@ public struct HTTPStreamResponse: Sendable {
 public protocol CommaTransport: Sendable {
     func data(for request: URLRequest) async throws -> HTTPResponse
     func stream(for request: URLRequest) async throws -> HTTPStreamResponse
+    /// `request` with the body read from `file` as it goes, not held in memory.
+    func upload(for request: URLRequest, fromFile file: URL) async throws -> HTTPResponse
+}
+
+extension CommaTransport {
+    /// A transport that has no streamed upload sends the file as an ordinary body.
+    public func upload(for request: URLRequest, fromFile file: URL) async throws -> HTTPResponse {
+        var request = request
+        request.httpBody = try Data(contentsOf: file, options: .mappedIfSafe)
+        return try await data(for: request)
+    }
 }
 
 /// A finite SSE connection owns its cancellation. Closing an old handle never cancels a newer connection.
@@ -102,6 +116,13 @@ public final class URLSessionTransport: CommaTransport, Sendable {
             if data.count >= 12_000_000 { throw CommaError.responseTooLarge }
             data.append(byte)
         }
+        return HTTPResponse(data: data, status: http.statusCode, url: http.url, headers: Self.headers(http))
+    }
+
+    public func upload(for request: URLRequest, fromFile file: URL) async throws -> HTTPResponse {
+        let (data, response) = try await session.upload(for: request, fromFile: file)
+        guard let http = response as? HTTPURLResponse else { throw CommaError.invalidResponse }
+        guard data.count <= 12_000_000 else { throw CommaError.responseTooLarge }
         return HTTPResponse(data: data, status: http.statusCode, url: http.url, headers: Self.headers(http))
     }
 

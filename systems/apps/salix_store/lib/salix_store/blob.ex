@@ -204,7 +204,13 @@ defmodule SalixStore.Blob do
     }
   end
 
-  defp put_stream_init_prepared(agent_id) do
+  @doc """
+  `put_stream_init/1` for an uncommitted workspace preparation with durable
+  cleanup ownership: a body that `SalixAgent.Workspace.write_prepared/4`
+  commits, and the prepared-blob sweeper removes when nothing does.
+  """
+  @spec put_stream_init_prepared(String.t()) :: {:ok, stream_state()} | {:error, term()}
+  def put_stream_init_prepared(agent_id) do
     key = Keys.blob(uuid())
     cleanup_key = Keys.prepared_blob_cleanup(key_uuid(key))
     now = SystemsClock.system_time(:second)

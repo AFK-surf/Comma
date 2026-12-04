@@ -1,0 +1,124 @@
+// A verified TLS client connection (system trust store, SNI, hostname check: `std/tls`), as bytes in and out, and the
+// `Interrupt` that ends a connection's blocked read at once from another thread.
+//
+// The TCP socket is opened here (native/comma_sock.c: the system resolver, IPv6 and IPv4) and handed to the platform
+// TLS stack (`tls_wrap_fd`), so this package holds its descriptor: firing the `Interrupt` shuts the socket down
+// (`shutdown(SHUT_RDWR)`), and the read under way returns at once (OpenSSL reads the socket itself; on macOS the
+// stack's relay sees the socket end and ends its Network.framework connection), instead of waiting for the server to
+// end the stream or a timeout.
+
+import "tls"
+
+extern "C" fn comma_sock_shutdown(fd : Int) -> Int
+extern "C" fn comma_sock_connect(host : Ptr, port : Int) -> Int
+
+// A cancel that reaches a socket blocked in a read. One per connection; fired at most once matters.
+pub struct Interrupt {
+  // [the open socket (-1: none), fired (0/1)]: the socket is shut down only while it is registered here, under this
+  // lock, so a descriptor already closed (and perhaps reused by another connection) is never touched.
+  state : Mutex[Array[Int]]
+}
+
+pub fn Interrupt::new() -> Interrupt {
+  let s : Array[Int] = [-1, 0]
+  Interrupt::{ state: Mutex::new(s) }
+}
+
+// Ends the connection's read or write under way now; a connection opened after this is closed at once.
+pub fn Interrupt::fire(self : Interrupt) -> Unit {
+  self.state.with_lock(fn(s : Array[Int]) -> Unit {
+    s[1] = 1
+    if s[0] >= 0 {
+      let _ = comma_sock_shutdown(s[0])
+    }
+  })
+}
+
+pub fn Interrupt::fired(self : Interrupt) -> Bool {
+  let mut f = false
+  self.state.with_lock(fn(s : Array[Int]) -> Unit { f = s[1] == 1 })
+  f
+}
+
+// Registers the connection's socket; false when the interrupt already fired (the caller closes it).
+pub fn Interrupt::attach(self : Interrupt, fd : Int) -> Bool {
+  let mut ok = false
+  self.state.with_lock(fn(s : Array[Int]) -> Unit {
+    if s[1] == 0 {
+      s[0] = fd
+      ok = true
+    }
+  })
+  ok
+}
+
+// Before the socket is closed.
+pub fn Interrupt::detach(self : Interrupt) -> Unit {
+  self.state.with_lock(fn(s : Array[Int]) -> Unit { s[0] = -1 })
+}
+
+pub struct SecureConn {
+  conn : tls::TlsConn
+  intr : Interrupt
+}
+
+// A TCP connection to host:port (a name the system resolves, or an address), registered with `intr`.
+pub fn plain_connect(w : World, host : String, port : Int, intr : Interrupt) -> Result[Int, String] {
+  let _ = w
+  let fd = comma_sock_connect(host.as_cstr(), port)
+  let _ = host.length()
+  if fd == -2 {
+    return Err("cannot resolve " + host)
+  }
+  if fd < 0 {
+    return Err("cannot connect to " + host + ":" + port.to_string())
+  }
+  if !intr.attach(fd) {
+    tcp_close(w, fd)
+    return Err("cancelled")
+  }
+  Ok(fd)
+}
+
+pub fn plain_close(w : World, fd : Int, intr : Interrupt) -> Unit {
+  intr.detach()
+  tcp_close(w, fd)
+}
+
+pub fn secure_connect(w : World, host : String, port : Int, intr : Interrupt) -> Result[SecureConn, String] {
+  let fd = plain_connect(w, host, port, intr)?
+  match tls::tls_wrap_fd(w, fd, host, true) {
+    Ok(c) => Ok(SecureConn::{ conn: c, intr })
+    Err(e) => {
+      // Not taken by the TLS stack: still ours to close.
+      plain_close(w, fd, intr)
+      Err(if intr.fired() { "cancelled" } else { e })
+    }
+  }
+}
+
+pub fn secure_write(w : World, c : SecureConn, data : String) -> Result[Unit, String] {
+  match tls::tls_write(w, c.conn, data) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+// Up to 64 KiB; empty at the end of the stream (or once the interrupt fired).
+pub fn secure_read(w : World, c : SecureConn) -> Bytes {
+  tls::tls_read_bytes(w, c.conn, 65536)
+}
+
+pub fn secure_close(w : World, c : SecureConn) -> Unit {
+  c.intr.detach()
+  tls::tls_close(w, c.conn)
+}
+
+// The platform TLS backend (e.g. `Network.framework`, `OpenSSL 3.x`, `Windows Schannel`).
+pub fn secure_backend() -> String {
+  tls::tls_version()
+}
+
+pub fn secure_protocol(c : SecureConn) -> String {
+  tls::tls_protocol(c.conn)
+}

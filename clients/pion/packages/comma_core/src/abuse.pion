@@ -1,0 +1,232 @@
+// A protected auth request (`protectedAuthRequest`, lifecycle.ts:921): the email-code request and the Google
+// sign-in's completion. A 428 `captcha_required` / `native_proof_required` names a one-time challenge; the request is
+// sent again with evidence for it: at most one native attempt followed by one CAPTCHA, three sends in all. The desktop
+// has no platform proof, so a native challenge (or one not enforced) is answered `provider: unavailable`; an enforced
+// CAPTCHA waits for the person (`Core::auth().captcha`, answered by `CoreCmd::AnswerCaptcha`), at most until the
+// challenge expires or 5 minutes. The server owns each successor challenge.
+
+import "comma_protocol"
+import "json"
+
+struct AbuseGuard {
+  epoch : Int
+  // The Google completion (else the email-code request): which answer handler it is for.
+  google : Bool
+  mut route : String
+  mut body : json::Json
+  mut native_tried : Bool
+  mut captcha_tried : Bool
+  mut sends : Int
+}
+
+struct CaptchaWait {
+  epoch : Int
+  required : comma_protocol::AbuseRequired
+  url : String
+  timer : Int
+}
+
+// A CAPTCHA the person is asked to solve: the page (this API's own) and the challenge it answers.
+pub struct CaptchaView {
+  pub challenge_id : String
+  pub url : String
+}
+
+enum GuardStep {
+  // Not a challenge: the answer goes to its handler.
+  Pass(HttpResult)
+  // Sent again, or waiting for the person.
+  Held
+  // The request fails with this error (`AbuseError`).
+  Fail(comma_protocol::OpError)
+}
+
+fn Core::native_intent(self : Core) -> Bool {
+  match self.info.client_kind {
+    comma_protocol::ClientKind::Ios => true
+    comma_protocol::ClientKind::Android => true
+    comma_protocol::ClientKind::Electron => false
+  }
+}
+
+fn Core::guarded_pending(self : Core, g : AbuseGuard) -> Pending {
+  ignore(self)
+  if g.google { Pending::GoogleComplete(g.epoch) } else { Pending::EmailLogin(g.epoch) }
+}
+
+// Sends a protected auth request for the attempt of `epoch`.
+fn Core::protected_request(self : Core, path : String, body : json::Json, google : Bool, epoch : Int) -> Unit {
+  let b = if self.native_intent() {
+    let pairs : Array[(String, json::Json)] = []
+    match body.as_obj() {
+      Some(o) => {
+        for kv in o.entries() {
+          pairs.push(kv)
+        }
+      }
+      None => ()
+    }
+    pairs.push(("native_proof", json::Json::Bool(true)))
+    comma_protocol::jobj(pairs)
+  } else {
+    body
+  }
+  let g = AbuseGuard::{ epoch, google, route: path, body: b, native_tried: false, captcha_tried: false, sends: 1 }
+  self.shield = Some(g)
+  let _ = self.auth_request("POST", path, Some(b), None, self.guarded_pending(g))
+}
+
+fn Core::current_guard(self : Core, epoch : Int) -> Option[AbuseGuard] {
+  match self.shield {
+    Some(g) => if g.epoch == epoch && epoch == self.epoch { Some(g) } else { None }
+    None => None
+  }
+}
+
+fn Core::resend(self : Core, g : AbuseGuard, required : comma_protocol::AbuseRequired, e : comma_protocol::AbuseEvidence) -> Unit {
+  let evidence = comma_protocol::abuse_evidence_json(required.challenge, e)
+  let (route, body) = comma_protocol::abuse_retry(g.route, g.body, required, evidence, self.native_intent())
+  g.route = route
+  g.body = body
+  g.sends = g.sends + 1
+  let _ = self.auth_request("POST", route, Some(body), None, self.guarded_pending(g))
+}
+
+// A protected request's answer, before its handler sees it.
+fn Core::guard_answer(self : Core, epoch : Int, r : HttpResult) -> GuardStep {
+  let g = match self.current_guard(epoch) {
+    Some(g) => g
+    None => return GuardStep::Pass(r)
+  }
+  let (status, parsed) = match r {
+    HttpResult::Answered(status, _, body) => (status, comma_protocol::parse_body(body))
+    HttpResult::Failed(_) => {
+      self.shield = None
+      return GuardStep::Pass(r)
+    }
+  }
+  if !comma_protocol::is_abuse_refusal(status, parsed) {
+    self.shield = None
+    return GuardStep::Pass(r)
+  }
+  let required = match parsed {
+    Some(v) =>
+    match comma_protocol::decode_abuse_required(v, "$") {
+      Ok(x) => x
+      Err(_) => {
+        self.shield = None
+        return GuardStep::Fail(comma_protocol::OpError::ProtocolMismatchErr)
+      }
+    }
+    None => {
+      self.shield = None
+      return GuardStep::Fail(comma_protocol::OpError::ProtocolMismatchErr)
+    }
+  }
+  let c = required.challenge
+  let native = c.method == "native"
+  if (native && g.native_tried) || g.captcha_tried || g.sends >= 3 {
+    self.shield = None
+    return GuardStep::Fail(comma_protocol::OpError::ProviderUnavailable)
+  }
+  if native {
+    g.native_tried = true
+  } else {
+    g.captcha_tried = true
+  }
+  let expired = c.expires_at * 1000L <= self.now
+  if expired || native || !c.enforce {
+    // No platform proof on this device: said as such (an enforced challenge that expired fails instead).
+    if expired && c.enforce {
+      self.shield = None
+      return GuardStep::Fail(comma_protocol::OpError::ProviderUnavailable)
+    }
+    self.resend(g, required, comma_protocol::AbuseEvidence::Unavailable)
+    return GuardStep::Held
+  }
+  match comma_protocol::captcha_page(c, self.config.api_base_url) {
+    None => {
+      self.shield = None
+      GuardStep::Fail(comma_protocol::OpError::ProtocolMismatchErr)
+    }
+    Some(url) => {
+      let left = c.expires_at * 1000L - self.now
+      let wait = if left < 1L { 1L } else if left > comma_protocol::MAX_CAPTCHA_WAIT_MS { comma_protocol::MAX_CAPTCHA_WAIT_MS } else { left }
+      let timer = self.set_timer(Timer::CaptchaTimeout(epoch), wait)
+      self.captcha = Some(CaptchaWait::{ epoch, required, url, timer })
+      self.ver_session = self.ver_session + 1
+      GuardStep::Held
+    }
+  }
+}
+
+fn Core::drop_captcha(self : Core) -> Unit {
+  match self.captcha {
+    Some(w) => {
+      self.cancel_timer(w.timer)
+      self.captcha = None
+      self.ver_session = self.ver_session + 1
+    }
+    None => ()
+  }
+}
+
+// `answerCaptcha`: only the current challenge of the current attempt is answered; no token (closed, failed) cancels.
+fn Core::answer_captcha(self : Core, challenge_id : String, token : Option[String]) -> Unit {
+  let w = match self.captcha {
+    Some(w) => if w.required.challenge.id == challenge_id && w.epoch == self.epoch { w } else { return }
+    None => return
+  }
+  self.drop_captcha()
+  let g = match self.current_guard(w.epoch) {
+    Some(g) => g
+    None => return
+  }
+  match token {
+    Some(t) =>
+    if t.length() >= 1 && t.length() <= comma_protocol::MAX_CAPTCHA_TOKEN {
+      self.resend(g, w.required, comma_protocol::AbuseEvidence::Turnstile(t))
+      return
+    }
+    None => ()
+  }
+  self.guard_failed(g, comma_protocol::OpError::Cancelled)
+}
+
+fn Core::on_captcha_timeout(self : Core, epoch : Int) -> Unit {
+  match self.captcha {
+    Some(w) =>
+    if w.epoch == epoch {
+      self.captcha = None
+      self.ver_session = self.ver_session + 1
+      match self.current_guard(epoch) {
+        Some(g) => self.guard_failed(g, comma_protocol::OpError::Cancelled)
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+fn Core::guard_failed(self : Core, g : AbuseGuard, e : comma_protocol::OpError) -> Unit {
+  self.shield = None
+  let err : Result[json::Json, comma_protocol::RemoteError] = Err(comma_protocol::remote_of(e))
+  if g.google {
+    self.on_google_complete(g.epoch, err)
+  } else {
+    self.on_email_login(g.epoch, err)
+  }
+}
+
+// The sign-in's abuse state ends with its attempt.
+fn Core::retire_guard(self : Core) -> Unit {
+  self.shield = None
+  self.drop_captcha()
+}
+
+pub fn Core::captcha(self : Core) -> Option[CaptchaView] {
+  match self.captcha {
+    Some(w) => Some(CaptchaView::{ challenge_id: w.required.challenge.id, url: w.url })
+    None => None
+  }
+}

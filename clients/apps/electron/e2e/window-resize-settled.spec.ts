@@ -194,6 +194,13 @@ test(
 
     try {
       const appWindow = await findElectronWindowByNativeRole(app, "main-window");
+      // This test exercises the classic Greet and Tasks rails.
+      await appWindow.evaluate(() => {
+        window.localStorage.setItem("comma.home.desk.v1", "0");
+        window.dispatchEvent(
+          new StorageEvent("storage", { key: "comma.home.desk.v1", newValue: "0" })
+        );
+      });
       const content = appWindow.getByRole("region", { name: "Content" });
       const composer = content.locator(".comma-chat-composer");
       await composer

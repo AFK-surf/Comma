@@ -1,0 +1,147 @@
+import "comma_protocol"
+import "url"
+
+// The desktop's Google sign-in return: a listener on 127.0.0.1 at a port the system picks, open while the sign-in
+// is (`Loopback` / `LoopbackVisit` of host.ts:245-264). Only a GET of its path from `127.0.0.1:<port>` or
+// `localhost:<port>` is the browser coming back; anything else is answered not found and waited past.
+
+pub enum LoopbackPage {
+  Received
+  Denied
+  Invalid
+}
+
+pub struct LoopbackRequest {
+  pub method : String
+  // The request target: path and query.
+  pub target : String
+  pub host : String
+}
+
+// The request line and Host header of what the browser sent (None until the head is whole, or when malformed).
+pub fn parse_loopback_request(head : String) -> Option[LoopbackRequest] {
+  let end = head.index_of("\r\n\r\n")
+  if end < 0 {
+    return None
+  }
+  let lines = head.slice(0, end).split("\r\n")
+  if lines.length() == 0 {
+    return None
+  }
+  let parts = lines[0].split(" ")
+  if parts.length() != 3 || !parts[2].starts_with("HTTP/1.") {
+    return None
+  }
+  let mut host = ""
+  let mut i = 1
+  while i < lines.length() {
+    let l = lines[i]
+    let colon = l.index_of(":")
+    if colon > 0 && comma_protocol::ascii_lower(l.slice(0, colon).trim()) == "host" {
+      host = l.slice(colon + 1, l.length()).trim()
+    }
+    i = i + 1
+  }
+  Some(LoopbackRequest::{ method: parts[0], target: parts[1], host })
+}
+
+// Whether a request is the browser's return to this listener.
+pub fn is_return(req : LoopbackRequest, port : Int, path : String) -> Bool {
+  let p = port.to_string()
+  let host_ok = req.host == "127.0.0.1:" + p || req.host == "localhost:" + p
+  let q = req.target.index_of("?")
+  let target_path = if q >= 0 { req.target.slice(0, q) } else { req.target }
+  req.method == "GET" && host_ok && target_path == path
+}
+
+// A query parameter of the return (`code`, `state`, `error`), percent-decoded.
+pub fn query_param(target : String, name : String) -> Option[String] {
+  let q = target.index_of("?")
+  if q < 0 {
+    return None
+  }
+  for pair in target.slice(q + 1, target.length()).split("&") {
+    let eq = pair.index_of("=")
+    let k = if eq >= 0 { pair.slice(0, eq) } else { pair }
+    if k == name {
+      let v = if eq >= 0 { pair.slice(eq + 1, pair.length()) } else { "" }
+      return Some(url::percent_decode_str(v.replace("+", " ")))
+    }
+  }
+  None
+}
+
+pub fn page_response(page : LoopbackPage) -> String {
+  let (status, title) = match page {
+    LoopbackPage::Received => ("200 OK", "Signed in. You can return to Comma.")
+    LoopbackPage::Denied => ("400 Bad Request", "Sign-in was cancelled. You can close this window.")
+    LoopbackPage::Invalid => ("400 Bad Request", "This sign-in link is not valid.")
+  }
+  let body = "<!doctype html><meta charset=utf-8><title>Comma</title><p>" + title + "</p>"
+  "HTTP/1.1 " + status + "\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\nconnection: close\r\ncontent-length: " +
+  body.length().to_string() + "\r\n\r\n" + body
+}
+
+let NOT_FOUND : String = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+
+pub struct Loopback {
+  pub fd : Int
+  pub port : Int
+  pub path : String
+}
+
+// Listens on 127.0.0.1 (never another address) at a port the system picks.
+pub fn loopback_listen(w : World, path : String) -> Result[Loopback, String] {
+  let fd = tcp_listen(w, "127.0.0.1", 0)
+  if fd < 0 {
+    return Err("cannot listen on 127.0.0.1")
+  }
+  Ok(Loopback::{ fd, port: tcp_local_port(w, fd), path })
+}
+
+// Waits for the browser's return: the visit's target and its socket (answer it with `loopback_reply`).
+// `cancelled` set (and the listener woken by a connection) ends the wait with `Err("cancelled")`.
+pub fn loopback_next(w : World, l : Loopback, cancelled : AtomicInt) -> Result[(String, Int), String] {
+  while true {
+    let c = tcp_accept(w, l.fd)
+    if c < 0 {
+      return Err("the listener closed")
+    }
+    if cancelled.load() != 0 {
+      tcp_close(w, c)
+      return Err("cancelled")
+    }
+    let sb = StringBuilder::new()
+    let mut req : Option[LoopbackRequest] = None
+    while sb.to_string().length() < 16384 {
+      let chunk = tcp_read(w, c, 4096)
+      if chunk.length() == 0 {
+        break
+      }
+      sb.write_string(chunk)
+      req = parse_loopback_request(sb.to_string())
+      if req.is_some() {
+        break
+      }
+    }
+    match req {
+      Some(r) =>
+      if is_return(r, l.port, l.path) {
+        return Ok((r.target, c))
+      }
+      None => ()
+    }
+    let _ = tcp_write(w, c, NOT_FOUND)
+    tcp_close(w, c)
+  }
+  Err("unreachable")
+}
+
+pub fn loopback_reply(w : World, conn : Int, page : LoopbackPage) -> Unit {
+  let _ = tcp_write(w, conn, page_response(page))
+  tcp_close(w, conn)
+}
+
+pub fn loopback_close(w : World, l : Loopback) -> Unit {
+  tcp_close(w, l.fd)
+}

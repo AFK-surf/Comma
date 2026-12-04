@@ -293,6 +293,64 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     refute text =~ "stays scheduled"
   end
 
+  test "a Worker whose subscription needs reauthorization stops retries and names Model & API",
+       %{agent: agent} do
+    {:error, meta} =
+      SalixAgent.LLM.Error.http("claude", 401, "subscription authorization required")
+
+    text =
+      report_for(
+        agent,
+        meta
+        |> Map.merge(billing_stop("subscription_authentication_required"))
+        |> Map.put("funding", %{"source" => "claude", "profile_id" => "prof_1"})
+      )
+
+    assert text =~ "(subscription_authentication_required: subscription authorization required)"
+    assert text =~ "This is not a temporary provider failure."
+    assert text =~ "reauthorize this subscription in Settings > Model & API"
+    assert text =~ "im_api.internal.read_conversation"
+    assert text =~ "agent.models"
+    assert text =~ "mark this Task failed"
+    refute text =~ "HTTP 401"
+  end
+
+  test "an active Loop Task Worker whose subscription needs reauthorization keeps the Loop scheduled",
+       %{agent: agent} do
+    {:ok, loop} =
+      SalixAgent.Loops.request_task_loop(%{
+        "tenant_id" => "ten1_0000000000000000977",
+        "group_id" => @group_id,
+        "agent_id" => agent,
+        "task_conversation_id" => @task,
+        "trigger" => %{"every_minutes" => 60}
+      })
+
+    {:ok, _active} =
+      SalixStore.Loops.update(loop["loop_id"], fn row ->
+        {:ok, Map.put(row, "status", "active")}
+      end)
+
+    on_exit(fn ->
+      SalixAgent.Loops.delete_task_loops(@group_id, @task)
+    end)
+
+    {:error, meta} =
+      SalixAgent.LLM.Error.http("claude", 401, "subscription authorization required")
+
+    text =
+      report_for(
+        agent,
+        Map.merge(meta, billing_stop("subscription_authentication_required"))
+      )
+
+    assert text =~ "(subscription_authentication_required: subscription authorization required)"
+    assert text =~ "reauthorize this subscription in Settings > Model & API"
+    assert text =~ "stays scheduled"
+    refute text =~ "mark this Task failed"
+    refute text =~ "Nothing more will happen"
+  end
+
   defp billing_stop(reason),
     do: %{"error_class" => "billing_unavailable", "reason" => reason, "retryable" => false}
 

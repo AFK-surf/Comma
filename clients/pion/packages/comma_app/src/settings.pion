@@ -1,0 +1,596 @@
+// Settings, a modal over the shell (packages/ui settings/SettingsDialog.tsx, SettingsPage.tsx, settings-sidebar,
+// settings-panel/SettingsPanel.tsx; packages/app AppSettingsRoute.tsx): the scrim over the window, the 1180 × 750 card
+// (`rounded-2xl border-[0.5px] border-primary bg-popup-primary shadow-lg`) with its close button; the sidebar
+// (286 wide, `p-lg`: the search field, each group's heading and its `h-7` rows with their 18 glyphs); and the category
+// (`w-[640px] mx-auto px-xl py-3xl`: its title, its sections, each a label over a `rounded-2xl` card of rows).
+// General, Appearance (with Theme Studio driving comma_tokens::colors_for live) and Model & API here; the other 14
+// categories and the dialogs over Settings in settings_pages.pion. The sidebar's search filters the categories.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (SettingsCategoryIconView.tsx: each category's glyph)
+fn tab_icon(t : comma_app_state::SettingsTab) -> comma_icons::Icon {
+  match t {
+    comma_app_state::SettingsTab::General => ic("SettingsIcon")
+    comma_app_state::SettingsTab::Privacy => ic("LockIcon")
+    comma_app_state::SettingsTab::Profile => ic("PeopleCircleIcon")
+    comma_app_state::SettingsTab::Appearance => ic("PaintBrushIcon")
+    comma_app_state::SettingsTab::Notifications => ic("BellIcon")
+    comma_app_state::SettingsTab::KeyboardShortcuts => ic("CmdIcon")
+    comma_app_state::SettingsTab::UsageBilling => ic("CreditCard2Icon")
+    comma_app_state::SettingsTab::Meeting => ic("VideoIcon")
+    comma_app_state::SettingsTab::Briefing => ic("ShapesPlusXSquareCircleIcon")
+    comma_app_state::SettingsTab::Channels => ic("ChainLink3Icon")
+    comma_app_state::SettingsTab::Browser => ic("GlobeIcon")
+    comma_app_state::SettingsTab::Labels => ic("TagLabelIcon")
+    comma_app_state::SettingsTab::Models => ic("ApiConnectionIcon")
+    comma_app_state::SettingsTab::Voice => ic("CallIcon")
+    comma_app_state::SettingsTab::Permissions => ic("ShieldCheckIcon")
+    comma_app_state::SettingsTab::ArchivedTasks => ic("ArchiveIcon")
+    comma_app_state::SettingsTab::SharedTasks => ic("GlobeIcon")
+  }
+}
+
+fn tab_label(t : comma_app_state::SettingsTab) -> String {
+  match t {
+    comma_app_state::SettingsTab::General => msg("settings_general")
+    comma_app_state::SettingsTab::Privacy => msg("settings_privacy")
+    comma_app_state::SettingsTab::Profile => msg("settings_profile")
+    comma_app_state::SettingsTab::Appearance => msg("settings_appearance")
+    comma_app_state::SettingsTab::Notifications => msg("settings_notifications")
+    comma_app_state::SettingsTab::KeyboardShortcuts => msg("settings_keyboard_shortcuts")
+    comma_app_state::SettingsTab::UsageBilling => msg("settings_usage_billing")
+    comma_app_state::SettingsTab::Meeting => msg("settings_meeting")
+    comma_app_state::SettingsTab::Briefing => msg("settings_recommendations")
+    comma_app_state::SettingsTab::Channels => msg("settings_channels")
+    comma_app_state::SettingsTab::Browser => msg("settings_browser")
+    comma_app_state::SettingsTab::Labels => msg("settings_labels")
+    comma_app_state::SettingsTab::Models => msg("settings_models_title")
+    comma_app_state::SettingsTab::Voice => msg("settings_voice")
+    comma_app_state::SettingsTab::Permissions => msg("settings_permissions")
+    comma_app_state::SettingsTab::ArchivedTasks => msg("settings_archived_tasks")
+    comma_app_state::SettingsTab::SharedTasks => msg("settings_shared_tasks")
+  }
+}
+
+fn group_label(key : String) -> String {
+  match key {
+    "settings_group_archived" => msg("settings_archived")
+    "settings_group_shared" => msg("settings_shared")
+    k => msg(k)
+  }
+}
+
+// (a sidebar row: `h-7 w-full max-w-[270px] gap-sm rounded-lg px-md text-sm leading-5 tracking-[-0.14px]`, selected
+// `bg-sidebar-bg-item text-sidebar-text-highlight`, else `text-sidebar-text-secondary`; its 18 glyph in
+// `text-sidebar-icon-primary`)
+fn sidebar_row(parent : view::View, m : comma_app_state::AppModel, t : comma_app_state::SettingsTab) -> view::View {
+  plain_button(parent, fn() { tab_label(t) }, fn() { m.act(comma_app_state::AppAction::OpenSettings(t)) }, fn(r : view::View) {
+    let on = fn() { m.settings.get() == Some(t) }
+    let _ = r
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+    .max_width(view::Live::Is(Some(270.0)))
+    .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_lg))
+    .ground(view::Live::By(fn() { if on() { comma_ui::colors().sidebar_bg_item } else { 0L } }))
+    let _ = comma_ui::icon_node(r, tab_icon(t), comma_ui::tw(4.5), fn() { comma_ui::colors().sidebar_icon_primary })
+    let _ = words_node(r, fn() { tab_label(t) }, comma_ui::with_tracking(comma_tokens::type_small, -0.14 / 13.0), fn() { let c = comma_ui::colors(); if on() { c.sidebar_text_highlight } else { c.sidebar_text_secondary } })
+  })
+}
+
+// (a section: `flex-col gap-md`; its label `min-h-6 px-xl text-sm font-medium text-quaternary`; its card `rounded-2xl
+// border-[0.5px] border-primary bg-main-panel-item-bg`, its note `px-xl text-xs text-tertiary`)
+fn section(parent : view::View, label : String, rows : (view::View) -> Unit, note~ : String = "") -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.gap(view::Live::Is(comma_tokens::space_md))
+    if label != "" {
+      let _ = s.box(fn(l : view::View) -> Unit {
+        let _ = l.min_height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = words_node(l, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+      })
+    }
+    let _ = s.box(fn(card : view::View) -> Unit {
+      let _ = card.clips(view::Live::Is(true))
+      comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+      rows(card)
+    })
+    if note != "" {
+      let _ = s.box(fn(n : view::View) -> Unit {
+        let _ = n.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+        let _ = words_node(n, fn() { note }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
+    }
+  })
+}
+
+// (a row: `min-h-[calc(7xl+lg)] items-center gap-xl px-xl py-xl`, a 0.5px border-primary rule under all but the last;
+// its title text-primary and description `line-clamp-2 text-quaternary` on the text-sm line; its control at its end)
+fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false) -> Unit {
+  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~)
+}
+
+// (a row whose description changes: shown while it says something)
+fn row_by(card : view::View, title : String, description : () -> String, control : (view::View) -> Unit, last~ : Bool = false) -> Unit {
+  row_with(card, title, Some(description), control, last~, dim=false, live=true)
+}
+
+fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false) -> Unit {
+  let _ = card.box(fn(r : view::View) -> Unit {
+    let _ = r
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xl))
+    .min_height(view::Live::Is(Some(comma_tokens::space_7xl + comma_tokens::space_lg)))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    .alpha(view::Live::Is(if dim { comma_tokens::opacity_disabled } else { 1.0 }))
+    let _ = r.box(fn(copy : view::View) -> Unit {
+      let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+      match description {
+        Some(d) =>
+        if live {
+          copy.show(fn() { d() != "" }, fn(w : view::View) -> Unit {
+            let _ = words_node(w, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
+          })
+        } else {
+          let _ = words_node(copy, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
+        }
+        None => ()
+      }
+    })
+    let _ = r.box(fn(c : view::View) -> Unit {
+      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+      control(c)
+    })
+    if !last {
+      let _ = r.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    }
+  })
+}
+
+// (the theme picker's swatch: `h-5 gap-xs rounded-md bg-primary px-xs`, a 1px border-primary ring, a `size-1.5` dot
+// and "Aa" at 11px medium in the theme's own colour, `oklch(0.67 c·4l(1−l) h)`)
+fn theme_swatch(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_2xl))).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+    comma_ui::face(s, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+    let ink = fn() {
+      let st = m.studio.get()
+      let l = 0.67
+      (comma_tokens::oklch_rgb(l, st.chroma * 4.0 * l * (1.0 - l), st.hue) & 0xFFFFFF00L) | 0xFFL
+    }
+    let _ = s.box(fn(d : view::View) -> Unit {
+      let _ = d.width(view::Live::Is(Some(comma_ui::tw(1.5)))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_ui::tw(0.75))).ground(view::Live::By(ink))
+    })
+    let _ = words_node(s, fn() { "Aa" }, role_of(11.0, 11.0), ink, weight=comma_tokens::weight_medium)
+  })
+}
+
+fn general_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  // (Reply style: the Router's, read with Model & API's agents; empty until it is read)
+  section(c, msg("settings_tone"), fn(card : view::View) {
+    row_by(card, msg("settings_reply_style"), fn() { if m.settings_failed("model:style") { msg("settings_reply_style_failed") } else { msg("settings_reply_style_description") } }, fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("settings_reply_style"), fn() { [("default", msg("settings_reply_style_default")), ("concise", msg("settings_reply_style_concise"))] }, fn() { match m.settings_feed.get().models { Some(v) => v.reply_style; None => "" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetReplyStyle(id)) }, placeholder=msg("settings_reply_style_default"))
+    }, last=true)
+  })
+  // (System prompt: the Router's instructions, edited in their dialog)
+  section(c, msg("settings_system_prompt"), fn(card : view::View) {
+    row_by(card, msg("settings_system_prompt_custom"), fn() { match m.settings_feed.get().instructions { Some(t) => if t == "" { msg("settings_system_prompt_description") } else { msg("settings_system_prompt_set") }; None => msg("settings_system_prompt_description") } }, fn(x : view::View) {
+      row_button(x, fn() { msg("settings_system_prompt_edit") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::SystemPrompt) }, busy=fn() { m.settings_feed.get().instructions == None })
+    }, last=true)
+  })
+  section(c, msg("settings_general"), fn(card : view::View) {
+    row(card, msg("settings_default_home_view"), msg("settings_default_home_view_description"), fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("settings_default_home_view"), fn() { [("home", msg("settings_default_home_view_home")), ("inbox", msg("nav_inbox")), ("people", msg("nav_people")), ("tasks", msg("nav_tasks")), ("drive", msg("nav_drive")), ("apps", msg("nav_apps")), ("plugins", msg("nav_plugins"))] }, fn() { m.pref("defaultHomeView", "home") }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("defaultHomeView", id)) })
+    })
+    // (the language: the pages speak it at once; the core keeps it and the profile is told)
+    row(card, msg("settings_language"), msg("settings_language_description"), fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("settings_language"), fn() { [("en", msg("settings_language_english")), ("zh-CN", msg("settings_language_simplified_chinese"))] }, fn() { locale_id(locale()) }, fn(id : String) { choose_language(m, id) }, placeholder=msg("settings_language_select"))
+    })
+    row(card, msg("settings_launch_at_login"), msg("settings_launch_at_login_description"), fn(x : view::View) {
+      model_toggle(x, fn() { m.desktop.get().launch_at_login }, fn(on : Bool) { m.act(comma_app_state::AppAction::SetLaunchAtLogin(on)) }, msg("settings_launch_at_login"))
+    })
+    // (the macOS menu bar's icon; the system tray's on Windows and Linux)
+    let mac = m.platform == comma_app_state::Platform::MacOS
+    let icon_title = msg(if mac { "settings_show_in_menu_bar" } else { "settings_show_in_system_tray" })
+    row(card, icon_title, msg(if mac { "settings_show_in_menu_bar_description" } else { "settings_show_in_system_tray_description" }), fn(x : view::View) {
+      model_toggle(x, fn() { m.desktop.get().in_menu_bar }, fn(on : Bool) { m.act(comma_app_state::AppAction::SetMenuBarIcon(on)) }, icon_title)
+    }, last=!mac)
+    // (the Dock's icon: macOS only)
+    if mac {
+      row(card, msg("settings_show_in_dock"), msg("settings_show_in_dock_description"), fn(x : view::View) { pref_toggle(x, m, "showInDock", true, msg("settings_show_in_dock")) }, last=true)
+    }
+  })
+  // (About: the version and Check for Updates, the updater's state under it)
+  section(c, msg("settings_about"), fn(card : view::View) {
+    row_by(card, msg("settings_about_version") + " " + m.version, fn() { update_words(m.update.get()) }, fn(x : view::View) {
+      let _ = comma_ui::button_node(x, fn() {
+        match m.update.get() {
+          comma_app_state::UpdateView::ReadyOnRestart(_) => msg("update_restart_now")
+          _ => msg("settings_about_check_updates")
+        }
+      }, fn() {
+        match signals::untracked(fn() { m.update.get() }) {
+          comma_app_state::UpdateView::ReadyOnRestart(_) => m.act(comma_app_state::AppAction::RestartToUpdate)
+          _ => m.act(comma_app_state::AppAction::CheckUpdates)
+        }
+      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() {
+        match m.update.get() {
+          comma_app_state::UpdateView::NoFeed | comma_app_state::UpdateView::Checking | comma_app_state::UpdateView::Downloading(_, _) => true
+          _ => false
+        }
+      })
+    }, last=true)
+  })
+}
+
+///|
+/// The language chosen in Settings › General (`en` or `zh-CN`): the pages speak it at once, and the host keeps it (the
+/// core's setting and the profile's language).
+pub fn choose_language(m : comma_app_state::AppModel, id : String) -> Unit {
+  set_locale(if id == "zh-CN" { comma_i18n::Locale::ZhCn } else { comma_i18n::Locale::En })
+  act_do(m, comma_app_state::SettingsCmd::SetLanguage(id))
+}
+
+// (what the updater is doing, under Check for Updates)
+fn update_words(u : comma_app_state::UpdateView) -> String {
+  match u {
+    comma_app_state::UpdateView::NoFeed => en_zh("No release feed for this build", "此版本没有配置更新源")
+    comma_app_state::UpdateView::UpdateIdle => ""
+    comma_app_state::UpdateView::Checking => en_zh("Checking…", "正在检查…")
+    comma_app_state::UpdateView::UpToDate => en_zh("Comma is up to date", "Comma 已是最新版本")
+    comma_app_state::UpdateView::Downloading(v, p) => en_zh("Downloading \{v}", "正在下载 \{v}") + (if p >= 0 { " · \{p}%" } else { "" })
+    comma_app_state::UpdateView::ReadyOnRestart(v) => msg("update_ready_description", args=[("productName", "Comma"), ("version", v)])
+    comma_app_state::UpdateView::UpdateFailed(why) => en_zh("Couldn't update: ", "无法更新：") + why
+  }
+}
+
+// (a toggle that shows the model's value and changes it through an action)
+fn model_toggle(parent : view::View, on : () -> Bool, turn : (Bool) -> Unit, label : String) -> Unit {
+  let _ = comma_ui::toggle_node(parent, on, turn, fn() { label }, size=comma_ui::ControlSize::ControlMd, under=fn() { comma_ui::colors().main_panel_item_bg })
+}
+
+fn appearance_category(c : view::View, f : Frame, studio_open : signals::Signal[Bool]) -> Unit {
+  let m = f.model
+  section(c, msg("settings_appearance"), fn(card : view::View) {
+    row(card, msg("settings_theme"), msg("settings_theme_description"), fn(x : view::View) {
+      let _ = plain_button(x, fn() { msg("settings_theme_select") }, fn() { studio_open.set(!signals::untracked(fn() { studio_open.get() })) }, fn(b : view::View) {
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_height(view::Live::Is(Some(comma_ui::tw(9.0)))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_md, 0.0)))
+        comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        theme_swatch(b, m)
+        let _ = words_node(b, fn() { match m.theme.get() { comma_app_state::ThemeChoice::Custom => msg("settings_theme_custom"); comma_app_state::ThemeChoice::Dark => msg("settings_appearance_dark"); comma_app_state::ThemeChoice::Light => msg("settings_appearance_light"); _ => msg("settings_theme_default") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+        let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
+      })
+    })
+    // (the family: the default face or one the app carries; the size: small, default, large)
+    row(card, msg("settings_font_family"), msg("settings_font_family_description"), fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("settings_font_family"), fn() { [("default", msg("settings_default")), ("family:Inter", "Inter"), ("family:Geist Mono", "Geist Mono"), ("family:system-ui", "System UI")] }, fn() { m.pref("fontFamily", "default") }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("fontFamily", id)) }, width=comma_ui::tw(64.0), placeholder=msg("settings_font_family_select"))
+    })
+    row(card, msg("settings_font_size"), msg("settings_font_size_description"), fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("settings_font_size"), fn() { [("small", msg("settings_font_size_small")), ("default", msg("settings_default")), ("large", msg("settings_font_size_large"))] }, fn() { m.pref("fontSize", "default") }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("fontSize", id)) }, placeholder=msg("settings_font_size_select"))
+    })
+    row(card, msg("settings_pointer_cursors"), msg("settings_pointer_cursors_description"), fn(x : view::View) { pref_toggle(x, m, "pointerCursors", false, msg("settings_pointer_cursors")) })
+    row(card, msg("settings_reduce_motion"), msg("settings_reduce_motion_description"), fn(x : view::View) { pref_toggle(x, m, "reducedMotion", false, msg("settings_reduce_motion")) }, last=true)
+  })
+}
+
+// (a model dropdown's items: Comma's built-in, then each profile's models, `model|profile`)
+fn model_items(v : Option[comma_app_state::ModelsView]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = [("", msg("settings_providers_builtin"))]
+  match v {
+    Some(mv) => {
+      for p in mv.profiles {
+        for model in p.models {
+          out.push((model + "|" + p.id, model + " · " + p.name))
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn model_key(c : (String, String)) -> String {
+  if c.0 == "" { "" } else { c.0 + "|" + c.1 }
+}
+
+fn pick_model(m : comma_app_state::AppModel, which : String, id : String) -> Unit {
+  let bar = id.index_of("|")
+  if bar < 0 {
+    act_do(m, comma_app_state::SettingsCmd::SetModel(which, "", ""))
+  } else {
+    act_do(m, comma_app_state::SettingsCmd::SetModel(which, id.slice(0, bar), id.slice(bar + 1, id.length())))
+  }
+}
+
+fn models_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let builtin_mark = fn(b : view::View) { let _ = comma_ui::product_mark_node(b, side=comma_ui::tw(4.0)) }
+  let _ = builtin_mark
+  section(c, msg("settings_providers_agents"), fn(card : view::View) {
+    row(card, "Comma", msg("settings_providers_router_role"), fn(x : view::View) {
+      let _ = choice(x, f.layer, "Comma", fn() { model_items(m.settings_feed.get().models) }, fn() { match m.settings_feed.get().models { Some(v) => model_key(v.router); None => "" } }, fn(id : String) { pick_model(m, "router", id) })
+    })
+    row(card, msg("settings_providers_worker"), msg("settings_providers_worker_role"), fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("settings_providers_worker"), fn() { model_items(m.settings_feed.get().models) }, fn() { match m.settings_feed.get().models { Some(v) => model_key(v.task); None => "" } }, fn(id : String) { pick_model(m, "task", id) })
+    })
+    row(card, en_zh("Task place", "任务运行位置"), en_zh("Where a Task runs when the Router names no place", "Router 未指定位置时任务的运行位置"), fn(x : view::View) {
+      let _ = choice(x, f.layer, en_zh("Task place", "任务运行位置"), fn() {
+        let out = [("salix", msg("task_panel_run_place_comma"))]
+        match m.settings_feed.get().models {
+          Some(v) => if v.sandboxes { out.push(("sandbox", msg("task_panel_run_place_sandbox_plain"))) }
+          None => ()
+        }
+        out.push(("cloud_vm", msg("task_panel_run_place_cloud_vm")))
+        out
+      }, fn() { match m.settings_feed.get().models { Some(v) => v.place; None => "salix" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetTaskPlace(id)) })
+    }, last=true)
+  })
+  // (the provider profiles: each its name, source and models; Add provider profile opens its dialog)
+  let _ = c.box(fn(sec : view::View) -> Unit {
+    sec.switch_by(fn() { match m.settings_feed.get().models { Some(v) => v.profiles; None => [] } }, fn(s : view::View, profiles : Array[comma_app_state::ProfileRow]) -> Unit {
+      section(s, msg("settings_providers_profiles"), fn(card : view::View) {
+        if profiles.length() == 0 {
+          row(card, msg("settings_providers_empty_title"), msg("settings_providers_empty_hint"), fn(x : view::View) {
+            row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::AddProvider) })
+          }, last=true)
+        } else {
+          for p in profiles {
+            row(card, p.name, p.source + (if p.models.length() > 0 { " · " + p.models.length().to_string() + " models" } else { "" }), fn(_x : view::View) { () })
+          }
+          row(card, msg("settings_providers_add_profile"), "", fn(x : view::View) {
+            row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::AddProvider) })
+          }, last=true)
+        }
+      })
+    })
+  })
+}
+
+///|
+/// Theme Studio (commaCustomThemeStudio.tsx, its .css): the scheme switch (System, the sun, the moon), the canvas
+/// (`height 10xl × 2`, rounded-md on bg-secondary dotted every 12px) with its lightness / chroma / hue readout and the
+/// three channel indicators (`(2xl + xxs) × 1.728` across, each its glyph on the sample's colour), and the preset
+/// swatches; every change goes to the model, whose sample comma_tokens::colors_for draws the whole app in.
+pub fn theme_studio(parent : view::View, m : comma_app_state::AppModel, back~ : () -> Unit) -> view::View {
+  parent.box(fn(panel : view::View) -> Unit {
+    let _ = panel.width(view::Live::Is(Some(comma_tokens::width_xxs))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+    comma_ui::face(panel, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+    // (header: the back button and the description)
+    let _ = panel.box(fn(h : view::View) -> Unit {
+      let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = comma_ui::icon_button_node(h, ic("ChevronLeftSmallIcon"), fn() { msg("settings_theme_custom_back") }, back, size=comma_ui::Size::Md)
+      let _ = h.box(fn(d : view::View) -> Unit {
+        let _ = d.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(d, fn() { msg("settings_theme_custom_studio_description") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
+    })
+    // (scheme: `align-self center; padding xxs; 0.5px border-primary; rounded-lg; bg-secondary`; the chosen one
+    // bg-primary with its border and shadow-xs)
+    let _ = panel.box(fn(row_box : view::View) -> Unit {
+      let _ = row_box.lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = row_box.box(fn(sc : view::View) -> Unit {
+        let _ = sc.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
+        comma_ui::face(sc, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+        for opt in [(comma_app_state::Scheme::System, msg("settings_appearance_system"), ""), (comma_app_state::Scheme::Light, msg("settings_appearance_light"), "SunIcon"), (comma_app_state::Scheme::Dark, msg("settings_appearance_dark"), "MoonIcon")] {
+          let (scheme, label, icon) = opt
+          let _ = plain_button(sc, fn() { label }, fn() { let st = signals::untracked(fn() { m.studio.get() }); m.act(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ ..st, scheme })) }, fn(b : view::View) {
+            let on = fn() { m.studio.get().scheme == scheme }
+            let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).height(view::Live::Is(Some(comma_tokens::space_4xl))).padding(view::Live::Is((if icon == "" { comma_tokens::space_md } else { comma_tokens::space_sm }, 0.0, if icon == "" { comma_tokens::space_md } else { comma_tokens::space_sm }, 0.0)))
+            comma_ui::face(b, fn() { comma_tokens::radius_sm }, fn() { if on() { comma_ui::colors().bg_primary } else { 0L } }, edge=fn() { (comma_tokens::border_width_0_5, if on() { comma_ui::colors().border_primary } else { 0L }) }, shadow=fn() { if on() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
+            if icon == "" {
+              let _ = words_node(b, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+            } else {
+              let _ = comma_ui::icon_node(b, ic(icon), comma_ui::tw(4.0), fn() { comma_ui::colors().text_secondary })
+            }
+          })
+        }
+      })
+    })
+    // (canvas: hue across, chroma down; the readout in its corner; the three indicators)
+    let _ = panel.box(fn(cv : view::View) -> Unit {
+      let _ = cv.height(view::Live::Is(Some(comma_tokens::space_10xl * 2.0))).radius(view::Live::Is(comma_tokens::radius_md)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      let _ = cv.box(fn(ro : view::View) -> Unit {
+        let _ = ro.over(view::Live::Is(true), edges=(Some(comma_tokens::space_md), Some(comma_tokens::space_md), None, None)).row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).points(view::Live::Is(false))
+        let readout = fn(name : String, value : () -> String) {
+          let _ = ro.box(fn(r : view::View) -> Unit {
+            let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = words_node(r, fn() { name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+            let _ = words_node(r, value, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+          })
+        }
+        readout(msg("settings_theme_custom_lightness"), fn() { "\{(m.studio.get().lightness * 100.0).round().to_int()}" })
+        readout(msg("settings_theme_custom_chroma"), fn() { "\{(m.studio.get().chroma / comma_tokens::theme_chroma_gain_max * 100.0).round().to_int()}" })
+        readout(msg("settings_theme_custom_hue"), fn() { "\{m.studio.get().hue.round().to_int()}°" })
+      })
+      let side = (comma_tokens::space_2xl + comma_tokens::space_xxs) * 1.728
+      let place = fn(which : Int) -> (Double, Double) {
+        let st = m.studio.get()
+        let w = comma_tokens::width_xxs - comma_tokens::space_md * 2.0
+        let h = comma_tokens::space_10xl * 2.0
+        // (each indicator on its own plane: lightness, chroma and hue across, a quarter, a half and three quarters
+        // down)
+        let x = match which {
+          0 => (st.lightness - comma_tokens::theme_lightness_min) / (comma_tokens::theme_lightness_max - comma_tokens::theme_lightness_min) * w
+          1 => st.chroma / comma_tokens::theme_chroma_gain_max * w
+          _ => st.hue / 360.0 * w
+        }
+        let y = h * (which.to_double() + 1.0) / 4.0
+        let cx = if x < side / 2.0 { side / 2.0 } else if x > w - side / 2.0 { w - side / 2.0 } else { x }
+        let cy = if y < side / 2.0 { side / 2.0 } else if y > h - side / 2.0 { h - side / 2.0 } else { y }
+        (cx - side / 2.0, cy - side / 2.0)
+      }
+      for which in [0, 1, 2] {
+        let at = which
+        let _ = cv.box(fn(ind : view::View) -> Unit {
+          let _ = ind
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .width(view::Live::Is(Some(side)))
+          .height(view::Live::Is(Some(side)))
+          .offset(view::Live::By(fn() { place(at) }))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = ind.box(fn(fill : view::View) -> Unit {
+            let _ = fill.width(view::Live::Is(Some(comma_tokens::space_2xl + comma_tokens::space_xxs))).height(view::Live::Is(Some(comma_tokens::space_2xl + comma_tokens::space_xxs))).radius(view::Live::Is((comma_tokens::space_2xl + comma_tokens::space_xxs) / 2.0)).ring(view::Live::By(fn() { (2.0, 0.0, comma_ui::colors().text_white) })).shadow(view::Live::By(fn() { (4.0, 1.0, 0x0000003DL) })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            .ground(view::Live::By(fn() {
+              let st = m.studio.get()
+              (comma_tokens::oklch_rgb(st.lightness, st.chroma * 0.25 * 4.0, st.hue) & 0xFFFFFF00L) | 0xFFL
+            }))
+            let glyph = match at { 0 => "L"; 1 => "C"; _ => "H" }
+            let _ = words_node(fill, fn() { glyph }, role_of(10.0, 10.0), fn() { comma_ui::colors().text_white }, weight=comma_tokens::weight_semibold)
+          })
+        })
+      }
+    })
+    // (swatches: the presets, `oklch(0.74 0.12 hue)` chips)
+    let _ = panel.box(fn(sw : view::View) -> Unit {
+      let _ = sw.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lies_along(view::Live::Is(view::Lies::Middle))
+      for hue in [255.0, 25.0, 60.0, 145.0, 200.0, 300.0] {
+        let h = hue
+        let _ = plain_button(sw, fn() { msg("settings_theme_custom_swatch", args=[("hue", "\{h.to_int()}")]) }, fn() {
+          let st = signals::untracked(fn() { m.studio.get() })
+          m.act(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ ..st, hue: h, chroma: comma_tokens::theme_chroma_gain_max * 0.5 }))
+        }, fn(b : view::View) {
+          let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is((comma_tokens::oklch_rgb(0.74, 0.12, h) & 0xFFFFFF00L) | 0xFFL))
+        })
+      }
+    })
+  })
+}
+
+///|
+/// Settings over the frame, in the root's layer (`f.layer`, as every dialog is), while the model says it is open
+/// (`m.settings`): the scrim, the card, the sidebar and the category; Escape and the close button close it.
+pub fn settings_modal(f : Frame) -> Unit {
+  let m = f.model
+  let studio_open = signals::signal(m.theme.get() == comma_app_state::ThemeChoice::Custom)
+  // (its own menus float in the same layer, made after it, so over it)
+  let _ = f.layer.node().box(fn(host : view::View) -> Unit {
+    let _ = host.over(view::Live::Is(true))
+    host.show(fn() { m.settings.get() != None }, fn(o : view::View) -> Unit {
+      // (dialogOverlay: `fixed inset-0 items-center justify-center comma-dialog-scrim p-xl`)
+      let _ = o.over(view::Live::Is(true)).modal(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      // (Settings' own menus (its dropdowns) float in a layer of its own inside the modal, made after the card so over
+      // it; a dropdown makes its menu there as it first opens)
+      let menus = comma_ui::Layer::new()
+      let sf = Frame::{ layer: menus, model: m }
+      // (the scrim, `comma-dialog-scrim`: alpha-black-10, dark alpha-black-30; a press on it closes Settings)
+      let _ = plain_button(o, fn() { msg("settings_close") }, fn() { m.act(comma_app_state::AppAction::CloseSettings) }, fn(sc : view::View) {
+        let _ = sc.over(view::Live::Is(true)).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
+      })
+      let _ = o.box(fn(card : view::View) -> Unit {
+        let _ = card.row(view::Live::Is(true)).width(view::Live::Is(Some(1180.0))).height(view::Live::Is(Some(750.0))).max_width(view::Live::Is(Some(1180.0))).shrink(view::Live::Is(1.0)).clips(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("nav_settings")))))
+        comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+        comma_ui::escape_closes(card, fn() { m.settings.get() != None }, fn() { m.act(comma_app_state::AppAction::CloseSettings) })
+        // (sidebar: `w-[286px] pl-lg pr-lg pt-lg`; the search `mb-xl`, sm; groups `gap-xl`, rows `gap-xxs`)
+        let _ = card.box(fn(side : view::View) -> Unit {
+          let _ = side.width(view::Live::Is(Some(286.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, 0.0))).gap(view::Live::Is(comma_tokens::space_xl))
+          // (the search filters the categories as it is typed: their labels and keywords)
+          let search = ui::Field::new(text=signals::untracked(fn() { m.settings_query.get() }))
+          let _ = comma_ui::input_node(side, search, placeholder=msg("settings_search_placeholder"), label=msg("settings_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"))
+          side.reacts(fn() { search.text() }, fn(q : String) -> Unit {
+            if q != signals::untracked(fn() { m.settings_query.get() }) {
+              m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search(q)))
+            }
+          }, at_start=false)
+          let _ = side.box(fn(sc : view::View) -> Unit {
+            let _ = sc.fill()
+            let _ = comma_ui::scroll_area_node(sc, fn(s : view::View) {
+              s.switch_by(fn() { (m.settings_query.get(), locale()) }, fn(g : view::View, k : (String, comma_i18n::Locale)) -> Unit {
+                let _ = g.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xl)))
+                let groups = comma_app_state::settings_groups_for(k.0, tab_label)
+                if groups.length() == 0 {
+                  let _ = g.box(fn(e : view::View) -> Unit {
+                    let _ = e.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, 0.0)))
+                    let _ = words_node(e, fn() { en_zh("No settings match", "没有匹配的设置") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+                  })
+                }
+                for grp in groups {
+                  let (key, tabs) = grp
+                  let _ = g.box(fn(gb : view::View) -> Unit {
+                    let _ = gb.gap(view::Live::Is(comma_tokens::space_xxs))
+                    let _ = gb.box(fn(h : view::View) -> Unit {
+                      let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+                      let _ = words_node(h, fn() { group_label(key) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+                    })
+                    for t in tabs {
+                      let _ = sidebar_row(gb, m, t)
+                    }
+                  })
+                }
+              })
+            }, label=msg("settings_search"))
+          })
+        })
+        // (category: `mx-auto w-[640px] px-xl py-3xl`, title `px-xl text-xl font-medium`, sections `gap-3xl`)
+        let _ = card.box(fn(content : view::View) -> Unit {
+          let _ = content.fill()
+          let _ = comma_ui::scroll_area_node(content, fn(s : view::View) {
+            let _ = s.lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = s.box(fn(col : view::View) -> Unit {
+              let _ = col.width(view::Live::Is(Some(640.0))).max_width(view::Live::Is(Some(640.0))).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_3xl))
+              let _ = col.box(fn(h : view::View) -> Unit {
+                let _ = h.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+                let _ = words_node(h, fn() { match m.settings.get() { Some(t) => tab_label(t); None => "" } }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+              })
+              let _ = col.box(fn(body : view::View) -> Unit {
+                // (every category has its body: settings_pages.pion `category_body`)
+                body.switch_by(fn() { (m.settings.get(), locale()) }, fn(c : view::View, k : (Option[comma_app_state::SettingsTab], comma_i18n::Locale)) -> Unit {
+                  match k.0 {
+                    Some(tab) => category_body(c, sf, tab, studio_open)
+                    None => ()
+                  }
+                })
+              })
+            })
+          }, label=msg("nav_settings"))
+          content.show(fn() { studio_open.get() && m.settings.get() == Some(comma_app_state::SettingsTab::Appearance) }, fn(p : view::View) -> Unit {
+            let _ = p.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_9xl + comma_tokens::space_xl), Some(comma_tokens::space_6xl + comma_tokens::space_xl), None))
+            let _ = theme_studio(p, m, back=fn() { studio_open.set(false) })
+          })
+        })
+        // (close: `absolute right-lg top-lg`, a tertiary-gray md icon button with the 24 X)
+        let _ = card.box(fn(x : view::View) -> Unit {
+          let _ = x.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), None))
+          let _ = comma_ui::icon_button_node(x, ic("XIcon"), fn() { msg("settings_close") }, fn() { m.act(comma_app_state::AppAction::CloseSettings) }, size=comma_ui::Size::Md)
+        })
+      })
+      comma_ui::layer_node(o, menus)
+    })
+  })
+  // (the dialogs over Settings: made after it, so over it)
+  settings_dialogs(f)
+}
+
+///|
+/// A Settings category's name (the sidebar's), for another app's own chrome (the phone's pushed page).
+pub fn settings_tab_label(t : comma_app_state::SettingsTab) -> String {
+  tab_label(t)
+}
+
+///|
+/// A Settings category's body in `c` for `m` (`category_body`, its dropdowns and dialogs floating in `layer`), for an
+/// app that draws its own chrome round it (the phone's pushed page); Appearance's Theme Studio opens in its place.
+pub fn settings_category(c : view::View, m : comma_app_state::AppModel, t : comma_app_state::SettingsTab, layer : comma_ui::Layer) -> Unit {
+  let studio_open = signals::signal(false)
+  c.switch_by(fn() { studio_open.get() }, fn(v : view::View, studio : Bool) -> Unit {
+    if studio {
+      let _ = theme_studio(v, m, back=fn() { studio_open.set(false) })
+    } else {
+      category_body(v, Frame::{ layer, model: m }, t, studio_open)
+    }
+  })
+}

@@ -167,10 +167,10 @@ struct MarkdownCodeView: View {
 struct MarkdownTableView: View {
     let table: Markdown.Table
     let style: MarkdownStyle
-    /// Concentric with what holds it: a bubble's radius less the 4pt between them, or 12pt inside prose.
-    var cornerRadius: CGFloat = 16
+    /// Standalone surface radius, matching desktop `--radius-xl`.
+    var cornerRadius: CGFloat = 12
 
-    /// As wide as its columns: a scroll view of its own only when they are wider than the bubble. The outline is on
+    /// Sizes naturally to its columns when they fit, and scrolls horizontally when wider. The outline is on
     /// what shows, so a scrolled table keeps its corners.
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)

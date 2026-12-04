@@ -276,7 +276,7 @@ defmodule SalixAgent.Tools.OAuthTest do
       "alias" => "ann",
       "connection_id" => conn,
       "status" => "active",
-      "owner" => SalixAgent.OAuthCredentials.acting_for(%{trusted_origin: @ann})
+      "owner" => SalixAgent.OAuthCredentials.acting_for(%{acting: {:person, @ann, nil}})
     }
   end
 
@@ -301,14 +301,14 @@ defmodule SalixAgent.Tools.OAuthTest do
 
     assert {:ok, %{"T" => "tok-ann-secret"}} =
              Credentials.resolve_for_call(
-               Map.put(ctx, :trusted_origin, @ann),
+               Map.put(ctx, :acting, {:person, @ann, nil}),
                ctx.agent_id,
                [credential_ref()]
              )
 
     assert {:error, refusal} =
              Credentials.resolve_for_call(
-               Map.put(ctx, :trusted_origin, @bob),
+               Map.put(ctx, :acting, {:person, @bob, nil}),
                ctx.agent_id,
                [credential_ref()]
              )
@@ -379,24 +379,28 @@ defmodule SalixAgent.Tools.OAuthTest do
     put_stub(%{context: %{tenant: "t1", group_id: "g1"}, bindings: [owned_binding()]})
 
     %{"credentials" => [as_bob]} =
-      Jason.decode!(OAuthTools.list_oauth_credentials(%{}, Map.put(ctx, :trusted_origin, @bob)))
+      Jason.decode!(
+        OAuthTools.list_oauth_credentials(%{}, Map.put(ctx, :acting, {:person, @bob, nil}))
+      )
 
     assert as_bob["personal"] == true
     assert as_bob["usable"] == false
 
     %{"credentials" => [as_ann]} =
-      Jason.decode!(OAuthTools.list_oauth_credentials(%{}, Map.put(ctx, :trusted_origin, @ann)))
+      Jason.decode!(
+        OAuthTools.list_oauth_credentials(%{}, Map.put(ctx, :acting, {:person, @ann, nil}))
+      )
 
     assert as_ann["usable"] == true
 
     args = %{"provider" => "github", "alias" => "ann"}
 
     assert_raise RuntimeError, ~r/another person/, fn ->
-      OAuthTools.delete_oauth_credential(args, Map.put(ctx, :trusted_origin, @bob))
+      OAuthTools.delete_oauth_credential(args, Map.put(ctx, :acting, {:person, @bob, nil}))
     end
 
     assert Jason.decode!(
-             OAuthTools.delete_oauth_credential(args, Map.put(ctx, :trusted_origin, @ann))
+             OAuthTools.delete_oauth_credential(args, Map.put(ctx, :acting, {:person, @ann, nil}))
            )["status"] == "deleted"
   end
 
@@ -414,7 +418,7 @@ defmodule SalixAgent.Tools.OAuthTest do
     assert_raise RuntimeError, ~r/another person's credential/, fn ->
       OAuthTools.request_oauth_authorization(
         %{"provider" => "github", "alias" => "ann", "reason" => "r"},
-        Map.put(ctx, :trusted_origin, @bob)
+        Map.put(ctx, :acting, {:person, @bob, nil})
       )
     end
   end
@@ -452,7 +456,9 @@ defmodule SalixAgent.Tools.OAuthTest do
       {:ok,
        %{
          "strict_governance" => true,
-         "lead_principals" => [SalixAgent.OAuthCredentials.acting_for(%{trusted_origin: @ann})]
+         "lead_principals" => [
+           SalixAgent.OAuthCredentials.acting_for(%{acting: {:person, @ann, nil}})
+         ]
        }}
     )
 
@@ -460,7 +466,10 @@ defmodule SalixAgent.Tools.OAuthTest do
 
     for {args, origin} <- [{args, @bob}, {Map.put(args, "shared", true), @bob}] do
       assert_raise RuntimeError, ~r/only its lead may connect an account/, fn ->
-        OAuthTools.request_oauth_authorization(args, Map.put(ctx, :trusted_origin, origin))
+        OAuthTools.request_oauth_authorization(
+          args,
+          Map.put(ctx, :acting, {:person, origin, nil})
+        )
       end
     end
 
@@ -469,13 +478,16 @@ defmodule SalixAgent.Tools.OAuthTest do
     end
 
     assert {_content, _events} =
-             OAuthTools.request_oauth_authorization(args, Map.put(ctx, :trusted_origin, @ann))
+             OAuthTools.request_oauth_authorization(
+               args,
+               Map.put(ctx, :acting, {:person, @ann, nil})
+             )
 
     # A Group that cannot be read refuses; one without governance is as before.
     SystemsRuntime.put_env(:salix_agent, :governed_group_test, {:error, :timeout})
 
     assert_raise RuntimeError, ~r/could not be read/, fn ->
-      OAuthTools.request_oauth_authorization(args, Map.put(ctx, :trusted_origin, @ann))
+      OAuthTools.request_oauth_authorization(args, Map.put(ctx, :acting, {:person, @ann, nil}))
     end
 
     SystemsRuntime.put_env(:salix_agent, :governed_group_test, {:ok, %{}})
@@ -483,7 +495,7 @@ defmodule SalixAgent.Tools.OAuthTest do
     assert {_content, _events} =
              OAuthTools.request_oauth_authorization(
                Map.put(args, "alias", "bob"),
-               Map.put(ctx, :trusted_origin, @bob)
+               Map.put(ctx, :acting, {:person, @bob, nil})
              )
   end
 
@@ -497,7 +509,7 @@ defmodule SalixAgent.Tools.OAuthTest do
     {content, _events} =
       OAuthTools.request_oauth_authorization(
         %{"provider" => "secret", "alias" => "stripe-key", "reason" => "r"},
-        Map.put(ctx, :trusted_origin, @ann)
+        Map.put(ctx, :acting, {:person, @ann, nil})
       )
 
     decoded = Jason.decode!(content)
@@ -606,11 +618,16 @@ defmodule SalixAgent.Tools.OAuthTest do
     put_stub(configured_stub())
 
     ctx =
-      Map.put(ctx, :trusted_origin, %{
-        "provider" => "internal",
-        "conversation_id" => "cnv1_fields",
-        "message_id" => "msg_1"
-      })
+      Map.put(
+        ctx,
+        :acting,
+        {:person,
+         %{
+           "provider" => "internal",
+           "conversation_id" => "cnv1_fields",
+           "message_id" => "msg_1"
+         }, nil}
+      )
 
     request = fn args ->
       OAuthTools.request_oauth_authorization(
@@ -705,7 +722,7 @@ defmodule SalixAgent.Tools.OAuthTest do
           "reason" => "r",
           "flow" => "device"
         },
-        Map.put(ctx, :trusted_origin, @ann)
+        Map.put(ctx, :acting, {:person, @ann, nil})
       )
       |> Jason.decode!()
 
@@ -823,8 +840,8 @@ defmodule SalixAgent.Tools.OAuthTest do
 
     args = %{"provider" => "github", "alias" => "work", "reason" => "r"}
 
-    assert owner_of.(args, Map.put(ctx, :trusted_origin, @ann)) ==
-             SalixAgent.OAuthCredentials.acting_for(%{trusted_origin: @ann})
+    assert owner_of.(args, Map.put(ctx, :acting, {:person, @ann, nil})) ==
+             SalixAgent.OAuthCredentials.acting_for(%{acting: {:person, @ann, nil}})
 
     assert owner_of.(Map.put(args, "shared", true), ctx) == nil
   end

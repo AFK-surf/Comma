@@ -96,6 +96,8 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         COMMA_API_BASE_URL: $(COMMA_API_BASE_URL)
         COMMA_PUSH_ENVIRONMENT: $(COMMA_PUSH_ENVIRONMENT)
+        # Where the share extension reads the Workspace, recent Tasks and backend the app last showed.
+        COMMA_APP_GROUP: group.$(COMMA_PHONE_BUNDLE_ID)
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UILaunchScreen: {}
@@ -132,6 +134,12 @@ targets:
         com.apple.developer.associated-domains:
           - applinks:app.comma.surf
           - applinks:app-staging.comma.surf
+        # Shared with the share extension (CommaShareExtension): the App Group holds no credential; the Keychain
+        # group is the app's own default one, so the session item stays where earlier versions wrote it.
+        com.apple.security.application-groups:
+          - group.$(COMMA_PHONE_BUNDLE_ID)
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(COMMA_PHONE_BUNDLE_ID)
     dependencies:
       - package: CommaCore
       - package: AppAuth
@@ -140,8 +148,68 @@ targets:
         embed: true
       - target: CommaLiveActivity
         embed: true
+      - target: CommaShareExtension
+        embed: true
       - target: CommaWatch
         embed: true
+  # The system share sheet's Comma: what was shared, a target (the Router or a recent Task), and a message typed or
+  # dictated, sent from where it was shared. It runs no client core: it reads the app's session (read only) and the
+  # app's last Workspace snapshot, and talks to the API through CommaCore's client.
+  CommaShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExtension
+        excludes: ["*.plist", "*.entitlements", "*.js"]
+      # Safari runs it on the page before the sheet opens (NSExtensionJavaScriptPreprocessingFile).
+      - path: ShareExtension/SharePageExtractor.js
+        buildPhase: resources
+      - path: Shared/ShareExtension
+      - path: Shared/Dictation
+      - path: Shared/AppConfiguration.swift
+      - path: Shared/Design/CommaTheme.swift
+      - path: Shared/Design/CommaGlass.swift
+      - path: Shared/Design/CentralIcon.swift
+      - path: Resources/Assets.xcassets
+      - path: Resources/Localizable.xcstrings
+      # The App Group's defaults (1C8F.1), as the app reads and writes them.
+      - path: Resources/PrivacyInfo.xcprivacy
+    dependencies:
+      - package: CommaCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(COMMA_PHONE_BUNDLE_ID).share
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: $(COMMA_APP_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        COMMA_API_BASE_URL: $(COMMA_API_BASE_URL)
+        COMMA_APP_GROUP: group.$(COMMA_PHONE_BUNDLE_ID)
+        NSMicrophoneUsageDescription: Dictate a message to Comma.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionJavaScriptPreprocessingFile: SharePageExtractor
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsImageWithMaxCount: 4
+              NSExtensionActivationSupportsFileWithMaxCount: 4
+    entitlements:
+      path: ShareExtension/CommaShareExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.$(COMMA_PHONE_BUNDLE_ID)
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(COMMA_PHONE_BUNDLE_ID)
   CommaLiveActivity:
     type: app-extension
     platform: iOS
@@ -187,6 +255,8 @@ targets:
             Design/LiveStatusViews.swift,
             CallActivity.swift,
             "Bluetooth/**",
+            "Dictation/**",
+            "ShareExtension/**",
           ]
       - path: Resources
         # The phone's 3D device models.

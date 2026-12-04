@@ -6,7 +6,10 @@ defmodule SalixIM.Provider.Lark.MeetingActivationAuthorization do
   Such a turn calls a Lark operation only with a grant (`MeetingActivationRef`)
   for the connect, and only the `lark.send_message` reply the grant names. A
   meeting source without a valid grant calls nothing. A turn with no meeting
-  source is not restricted here.
+  source is not restricted here. A passive source (staged `no_wake` context,
+  such as `meeting.completed`, that rode in with a later input that woke the
+  turn) is not a source of the turn here: it neither grants nor restricts
+  (`SalixIM.Provider.passive_source_ids/1`).
 
   The grant is read from `lark_meeting_activation_ref` of the sealed origin of
   the meeting message. Lark has no grant that passes on to a derived
@@ -47,9 +50,11 @@ defmodule SalixIM.Provider.Lark.MeetingActivationAuthorization do
   end
 
   defp source_message_ids(context) do
+    passive = SalixIM.Provider.passive_source_ids(context)
+
     (List.wrap(context["source_message_ids"] || context[:source_message_ids]) ++
-       [context["source_message_id"] || context[:source_message_id]])
-    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+       [SalixStore.ActingPerson.source_message_id(context)])
+    |> Enum.filter(&(is_binary(&1) and &1 != "" and &1 not in passive))
     |> Enum.uniq()
   end
 
@@ -118,7 +123,7 @@ defmodule SalixIM.Provider.Lark.MeetingActivationAuthorization do
 
   defp trusted_origins(context) when is_map(context) do
     (List.wrap(context["trusted_origins"] || context[:trusted_origins]) ++
-       [context["trusted_origin"] || context[:trusted_origin]])
+       [SalixStore.ActingPerson.origin(context)])
     |> Enum.filter(&is_map/1)
     |> Enum.map(&stringify/1)
     |> Enum.uniq()

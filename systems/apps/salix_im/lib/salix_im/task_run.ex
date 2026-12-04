@@ -1,10 +1,13 @@
 defmodule SalixIM.TaskRun do
   @moduledoc """
-  A member of the Group runs a Task that exists on another model, and so
-  perhaps in another place: inside Salix, on the Group's Cloud VM, or on a
-  station (`runs_on`). Its products offer it where the Task's model cannot
-  start (a station's `task_run_blocked` Message, `SalixWeb.StationTasks`) and
-  on the Task's panel.
+  A member of the Group (via Comma's `PUT …/conversations/:id/run`) or the
+  Task's Router (via `im_api.internal.task.update`) runs a Task that exists
+  on another model, and so perhaps in another place: inside Salix, on the
+  Group's Cloud VM, or on a station (`runs_on`). Its products offer it where
+  the Task's model cannot start (a station's `task_run_blocked` Message,
+  `SalixWeb.StationTasks`) and on the Task's panel; Routers also use it when
+  asked to switch models or recovering from a model failure without creating
+  a replacement Task.
 
   The new place and model are checked as a new Task's are
   (`SalixIM.TaskPlacement.resolve/4`): the place is named, never the Group's
@@ -36,13 +39,14 @@ defmodule SalixIM.TaskRun do
 
   A sandbox Task (`runs_on {kind: sandbox}`) stays on the sandbox made for
   it: it is switched to another runtime model there (`runs_on {kind:
-  sandbox}`, `model {kind: runtime, provider, model?}`, or nil for the
-  sandbox's default), and its station starts a new Session in place of the
-  old one (`replace`, step 1 above). Nothing is placed again: no sandbox is
-  started, authorized or counted. A sandbox that is not running takes no
-  Session (`{:station, :sandbox_not_running}`): a Message to the Task
-  starts it. A coding Task (one with `repo`) is not switched: its Session
-  holds the checkout.
+  sandbox}`, `model {kind: runtime, provider, model?, reasoning_effort?}`, or
+  nil for the sandbox's default), and its station starts a new Session in
+  place of the old one (`replace`, step 1 above). Nothing is placed again: no
+  sandbox is started, authorized or counted. A sandbox that is not running
+  takes no Session (`{:station, :sandbox_not_running}`): a Message to the
+  Task starts it. Archived, coding (with `repo`), collaborative, and multi-session
+  Tasks are not switched; Router switches also refuse completed and cancelled
+  Tasks.
   """
 
   alias SalixIM.{ConversationParticipantActivity, ConversationServer, ConversationSource}
@@ -59,24 +63,36 @@ defmodule SalixIM.TaskRun do
   Run Task `conversation_id` of Group `group_id` where `params` says
   (`"runs_on"`: `{kind: salix}`, `{kind: cloud_vm}` or `{kind: station,
   device_id}`; `{kind: sandbox}` for a sandbox Task, which stays there) with
-  its `"model"` (a Model Choice, or nil for the default), as `user_id` asks.
+  its `"model"` (a Model Choice, or nil for the default), as `actor` asks (a
+  person's `user_id` or `{:router, router_agent_id}`).
   Answers the Task record, or why not: a refusal of `SalixIM.TaskPlacement`
   (`{:placement, refusal}`), `{:station, reason}` when the station did not
   take it, or an error of the reads.
   """
-  @spec switch(String.t(), String.t(), map(), String.t()) :: {:ok, map()} | {:error, term()}
-  def switch(group_id, conversation_id, params, user_id) when is_map(params) do
-    with {:ok, conversation} <- task(group_id, conversation_id),
+  @spec switch(String.t(), String.t(), map(), String.t() | {:router, String.t()}, keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def switch(group_id, conversation_id, params, actor, opts \\ [])
+
+  def switch(group_id, conversation_id, params, actor, opts)
+      when is_map(params) and is_list(opts) and
+             (is_binary(actor) or
+                (tuple_size(actor) == 2 and elem(actor, 0) == :router and
+                   is_binary(elem(actor, 1)))) do
+    with {:ok, conversation} <- task(group_id, conversation_id, actor),
          {:ok, switch_token} <-
            ConversationServer.acquire_task_run_switch(group_id, conversation_id) do
       try do
         with {:ok, runs_on} <- requested_place(conversation, params["runs_on"]),
              {:ok, group} <- GroupDirectory.get_group(group_id),
-             scope = %{tenant_id: group["tenant_id"], group_id: group_id},
+             scope =
+               opts
+               |> Keyword.get(:placement_scope, %{})
+               |> Map.merge(%{tenant_id: group["tenant_id"], group_id: group_id}),
              worker_agent_id = conversation["task_worker_agent_id"],
              {:ok, worker} <- worker(group_id, conversation_id, worker_agent_id),
              {:ok, placement} <-
                placement(scope, conversation, worker_agent_id, runs_on, params),
+             :ok <- validate_router_model_policy(actor, group, placement),
              :ok <- not_mid_turn(group_id, conversation_id, worker),
              {:ok, stations} <- TaskStations.sessions(group_id, conversation_id),
              {:ok, to} <- invite(scope, conversation_id, worker_agent_id, placement, stations),
@@ -84,7 +100,8 @@ defmodule SalixIM.TaskRun do
           case ConversationServer.switch_task_run(group_id, conversation_id, %{
                  "runs_on" => placement.runs_on,
                  "worker" => desired_worker(worker, placement, group),
-                 "notice" => notice(placement, user_id)
+                 "notice" => notice(placement, actor),
+                 "refuse_ended" => match?({:router, _}, actor)
                }) do
             {:ok, updated} ->
               {:ok, updated}
@@ -103,8 +120,41 @@ defmodule SalixIM.TaskRun do
     end
   end
 
-  def switch(_group_id, _conversation_id, _params, _user_id),
+  def switch(_group_id, _conversation_id, _params, _actor, _opts),
     do: {:error, {:bad_request, "runs_on and model are required"}}
+
+  @doc "Readable explanation for a refusal returned by `switch/5`, or nil for unrelated errors."
+  @spec refusal_message(term()) :: String.t() | nil
+  def refusal_message({:placement, refusal}), do: TaskPlacement.message(refusal)
+
+  def refusal_message({:station, :station_outdated}),
+    do: SalixStore.StationReadiness.instructions(:station_outdated)
+
+  def refusal_message({:station, :device_offline}), do: "that station is not connected now"
+
+  def refusal_message({:station, :sandbox_not_running}),
+    do: "the Task's sandbox is not running now; send the Task a message to start it, then switch"
+
+  def refusal_message({:station, :task_running}),
+    do: "the Task's model is in the middle of a turn; switch once it ends"
+
+  def refusal_message({:station, {:station_refused, why}}) when is_binary(why), do: why
+
+  def refusal_message({:station, reason}),
+    do: "the station did not take the Task: #{inspect(reason)}"
+
+  def refusal_message({:bad_request, message}) when is_binary(message), do: message
+  def refusal_message({:conflict, message}) when is_binary(message), do: message
+  def refusal_message(_other), do: nil
+
+  defp validate_router_model_policy({:router, _agent_id}, group, %{runs_on: nil} = placement) do
+    SalixIM.TaskModelSelection.validate_explicit(group, %{
+      "runs_on" => nil,
+      "session_model" => placement.session_model
+    })
+  end
+
+  defp validate_router_model_policy(_actor, _group, _placement), do: :ok
 
   defp log_orphan_station_move(conversation_id, %{device_id: device_id}, err)
        when is_binary(device_id) and device_id != "" do
@@ -120,7 +170,9 @@ defmodule SalixIM.TaskRun do
 
   defp log_orphan_station_move(_conversation_id, _to, _err), do: :ok
 
-  defp task(group_id, conversation_id) do
+  defp task(group_id, conversation_id, actor) do
+    refuse_ended? = match?({:router, _}, actor)
+
     case Conversations.get_group_conversation(group_id, conversation_id) do
       # A coding Task's Session holds the checkout on its sandbox: no other
       # Session takes its place.
@@ -133,6 +185,17 @@ defmodule SalixIM.TaskRun do
       # (`SalixIM.TaskPlacement.create_collaborative_task_conversation/4`).
       {:ok, %{"kind" => "agent_task", "metadata" => %{"collaboration" => %{}}}} ->
         {:error, {:bad_request, "a Task together runs on Comma's own model; it is not switched"}}
+
+      {:ok, %{"kind" => "agent_task", "archived_at" => archived_at}}
+      when is_integer(archived_at) ->
+        {:error,
+         {:bad_request, "cannot switch model or place on an archived Task; unarchive it first"}}
+
+      {:ok, %{"kind" => "agent_task", "status" => status}}
+      when refuse_ended? and status in ~w(completed cancelled) ->
+        {:error,
+         {:bad_request,
+          "cannot switch model or place on a #{status} Task; reopen it or create a new Task"}}
 
       {:ok, %{"kind" => "agent_task", "task_worker_agent_id" => worker} = conversation}
       when is_binary(worker) and worker != "" ->
@@ -258,23 +321,35 @@ defmodule SalixIM.TaskRun do
   defp sandbox_model(_scope, nil), do: {:ok, nil}
 
   defp sandbox_model(scope, %{"kind" => "runtime", "provider" => provider} = choice)
-       when map_size(choice) == 2 and provider in ~w(codex claude),
-       do: station_model(scope, choice)
+       when provider in ~w(codex claude) do
+    if valid_sandbox_model_choice?(choice) do
+      station_model(scope, choice)
+    else
+      invalid_sandbox_model()
+    end
+  end
 
-  defp sandbox_model(
-         scope,
-         %{"kind" => "runtime", "provider" => provider, "model" => model} = choice
-       )
-       when map_size(choice) == 3 and provider in ~w(codex claude) and is_binary(model) and
-              model != "",
-       do: station_model(scope, choice)
+  defp sandbox_model(_scope, _choice), do: invalid_sandbox_model()
 
-  defp sandbox_model(_scope, _choice),
-    do:
-      {:error,
-       {:bad_request,
-        "a sandbox Task's model is {kind: runtime, provider: codex | claude, model?}, " <>
-          "or null for the sandbox's default"}}
+  defp valid_sandbox_model_choice?(choice) do
+    Map.keys(choice) -- ~w(kind provider model reasoning_effort) == [] and
+      optional_non_empty_string?(choice, "model") and
+      optional_non_empty_string?(choice, "reasoning_effort")
+  end
+
+  defp optional_non_empty_string?(map, key) do
+    case Map.fetch(map, key) do
+      :error -> true
+      {:ok, value} -> is_binary(value) and value != ""
+    end
+  end
+
+  defp invalid_sandbox_model do
+    {:error,
+     {:bad_request,
+      "a sandbox Task's model is {kind: runtime, provider: codex | claude, model?, reasoning_effort?}, " <>
+        "or null for the sandbox's default"}}
+  end
 
   # The sandbox's station must run the runtime, and the model when one is
   # named, as it last said: a Session that cannot start would be the only
@@ -378,6 +453,22 @@ defmodule SalixIM.TaskRun do
 
   # What the Worker is told, and people see in the Task: who switched it, and
   # that the earlier Messages are the Task so far.
+  defp notice(placement, {:router, agent_id}) do
+    %{
+      "idempotency_key" => "task-run:" <> SalixStore.Ids.new_message_id(),
+      "role_label" => "runtime",
+      "content" =>
+        "The Router switched this Task to run on #{place_words(placement.runs_on)} with " <>
+          "#{model_words(placement)}. You take the Task over from here: read its earlier " <>
+          "Messages first (they are the Task so far, including what was said before the switch), " <>
+          "then go on with what was asked and not yet answered.",
+      "metadata" => %{
+        "message_type" => @message_type,
+        @message_type => %{"runs_on" => placement.runs_on, "by_agent_id" => agent_id}
+      }
+    }
+  end
+
   defp notice(placement, user_id) do
     %{
       "idempotency_key" => "task-run:" <> SalixStore.Ids.new_message_id(),

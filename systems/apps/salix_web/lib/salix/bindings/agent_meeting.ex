@@ -137,7 +137,14 @@ defmodule Salix.Bindings.AgentMeeting do
 
   defp current_human_source(group_id, tool_context, opts \\ [])
 
-  defp current_human_source(group_id, %{"trusted_origin" => %{} = origin} = tool_context, opts) do
+  defp current_human_source(group_id, tool_context, opts) do
+    case SalixStore.ActingPerson.origin(tool_context) do
+      %{} = origin -> human_source(group_id, tool_context, origin, opts)
+      _nobody -> {:error, :router_current_human_request_required}
+    end
+  end
+
+  defp human_source(group_id, tool_context, origin, opts) do
     case origin["provider"] do
       provider when provider in ["slack", "feishu", "lark"] ->
         direct_provider_source(group_id, tool_context, origin, provider)
@@ -153,9 +160,6 @@ defmodule Salix.Bindings.AgentMeeting do
     end
   end
 
-  defp current_human_source(_group_id, _tool_context, _opts),
-    do: {:error, :router_current_human_request_required}
-
   defp personal_channel_source(group_id, tool_context, origin, provider) do
     context = stringify(origin["provider_context"] || %{})
 
@@ -163,7 +167,7 @@ defmodule Salix.Bindings.AgentMeeting do
          true <- origin["source_actor_type"] == "provider_user",
          source_message_id when is_binary(source_message_id) and source_message_id != "" <-
            origin["source_message_id"],
-         true <- source_message_id == tool_context["source_message_id"],
+         true <- source_message_id == SalixStore.ActingPerson.source_message_id(tool_context),
          connect_id when is_binary(connect_id) and connect_id != "" <- context["connect_id"],
          true <- human_provider_source?(provider, context),
          :ok <- validate_direct_provider_target(provider, context),
@@ -203,7 +207,7 @@ defmodule Salix.Bindings.AgentMeeting do
          true <- origin["source_actor_type"] == "provider_user",
          source_message_id when is_binary(source_message_id) and source_message_id != "" <-
            origin["source_message_id"],
-         true <- source_message_id == tool_context["source_message_id"],
+         true <- source_message_id == SalixStore.ActingPerson.source_message_id(tool_context),
          connect_id when is_binary(connect_id) and connect_id != "" <- context["connect_id"],
          true <- human_provider_source?(provider, context),
          :ok <- validate_direct_provider_target(provider, context) do

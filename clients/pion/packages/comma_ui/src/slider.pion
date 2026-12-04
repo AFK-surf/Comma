@@ -1,0 +1,80 @@
+// Comma's Slider (components/slider: Slider.tsx, styles.ts, slider-geometry.ts): `w-80 py-2`, a 20 high track with a
+// `h-1.5 rounded-full bg-secondary` rail and a `bg-brand-solid` fill to `THUMB_RADIUS + (100% − THUMB_SIZE) · p`, its
+// thumb there (`size-5 rounded-full border-2 border-slider-handle-border bg-slider-handle-bg shadow-md`, the brand
+// focus ring); `opacity-60` and the disabled handle while disabled. Dragged or stepped by the keys (headless slider).
+
+import "comma_tokens"
+import "headless"
+import "signals"
+import "view"
+
+///|
+/// slider-geometry.ts THUMB_SIZE.
+pub let thumb_size : Double = 20.0
+
+///|
+/// Comma's slider in `parent`, at `value` in `least`…`most` by `step`, `width` wide (`w-80`). Read out a slider
+/// named `label`. The node.
+pub fn slider_node(
+  parent : view::View,
+  value : signals::Signal[Double],
+  label : () -> String,
+  least~ : Double = 0.0,
+  most~ : Double = 100.0,
+  step~ : Double = 1.0,
+  width~ : Double = tw(80.0),
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
+  parent.box(fn(root : view::View) -> Unit {
+    let _ = root
+    .width(view::Live::Is(Some(width)))
+    .padding(view::Live::Is((0.0, tw(2.0), 0.0, tw(2.0))))
+    .alpha(view::Live::By(fn() { if disabled() { 0.6 } else { 1.0 } }))
+    let _ = headless::slider(root, label, fn() { value.get() }, min=least, max=most, step=step, fn(v : Double) { value.set(v) }, thumb_room=thumb_size, disabled=disabled, fn(s : view::View, sl : headless::Slider) -> Unit {
+      let _ = s
+      .height(view::Live::Is(Some(tw(5.0))))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let rail_inset = (tw(5.0) - tw(1.5)) / 2.0
+      let _ = s.box(fn(r : view::View) -> Unit {
+        let _ = r
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(rail_inset), Some(0.0), Some(rail_inset)))
+        .points(view::Live::Is(false))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::By(fn() { colors().bg_secondary }))
+      })
+      // (the fill, then the thumb centred at its end: the fill's own width is `thumb/2 + (W - thumb) · p`)
+      let _ = s.box(fn(span : view::View) -> Unit {
+        let _ = span
+        .over(view::Live::Is(true), edges=(Some(thumb_size / 2.0), Some(0.0), Some(thumb_size / 2.0), Some(0.0)))
+        .points(view::Live::Is(false))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = span.box(fn(f : view::View) -> Unit {
+          let _ = f
+          .width_share(view::Live::By(fn() { sl.part() }))
+          .height(view::Live::Is(Some(tw(1.5))))
+          .margin(view::Live::Is((-thumb_size / 2.0, 0.0, 0.0, 0.0)))
+          .padding(view::Live::Is((thumb_size / 2.0, 0.0, 0.0, 0.0)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .ground(view::Live::By(fn() { colors().bg_brand_solid }))
+        })
+        let _ = span.box(fn(h : view::View) -> Unit {
+          let _ = h
+          .width(view::Live::Is(Some(thumb_size)))
+          .height(view::Live::Is(Some(thumb_size)))
+          .shrink(view::Live::Is(0.0))
+          .margin(view::Live::Is((-thumb_size / 2.0, 0.0, -thumb_size / 2.0, 0.0)))
+          face(
+            h,
+            fn() { thumb_size / 2.0 },
+            fn() { let c = colors(); if disabled() { c.bg_disabled } else { c.slider_handle_bg } },
+            edge=fn() { let c = colors(); (2.0, if disabled() { c.border_secondary } else { c.slider_handle_border }) },
+            shadow=fn() { elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) },
+          )
+          let _ = h.ring(view::Live::By(fn() { if sl.focus_shown() { (focus_ring_width(), 0.0, focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
+        })
+      })
+    })
+  })
+}

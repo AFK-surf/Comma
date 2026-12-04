@@ -1,5 +1,6 @@
-import { COALESCE_MS } from "@comma/core-kernel";
+import { COALESCE_MS, type HostError } from "@comma/core-kernel";
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
+import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import type { DriveFileVersion, DriveValue } from "../src/contract.ts";
 import { DRIVE_POLL_MS, DRIVE_REFRESH_MS, HOSTED_SPACE } from "../src/drive/index.ts";
@@ -422,6 +423,86 @@ describe("Drive on a device with a node", () => {
     await t.client.call("drive.setView", { originDeviceId: "there" });
     await t.settle();
     expect(t.value().originDeviceId).toBe("there");
+  });
+
+  it("shows spaces, files, localSyncRoot, and System Files while auto-adopt runs in the background, and cancels on workspace switch", async () => {
+    const t = setup();
+    t.host.api.on("GET", WORKSPACES, {
+      data: [
+        { id: "w1", group_id: "grp_w1", name: "Personal", kind: "standard" },
+        { id: "w2", group_id: "grp_w2", name: "Team", kind: "team" },
+      ],
+    });
+    t.drive.put(
+      "drive",
+      [file("a.txt", 1, { origin: "there" }), file("b.txt", 2, { origin: "there" })],
+      "",
+      { autoAdopt: true, sourcePath: t.drive.localRoot, sourcePaused: false }
+    );
+    const heldAdopts: (() => void)[] = [];
+    const runOrig = t.drive.run.bind(t.drive);
+    t.drive.run = ((op, input) => {
+      if (op !== "adopt") return runOrig(op, input);
+      return Effect.callback<unknown, HostError>((resume) => {
+        heldAdopts.push(() => {
+          resume(runOrig(op, input));
+        });
+      });
+    }) as typeof t.drive.run;
+
+    t.watch();
+    await t.settle();
+
+    // Auto-adopt for the first remote file is still blocked, yet Drive is already ready and populated.
+    expect(heldAdopts).toHaveLength(1);
+    expect(t.value().node).toEqual({ status: "ready" });
+    expect(t.value().localSyncRoot).toBe(t.drive.localRoot);
+    expect(t.value().localSyncEnabled).toBe(true);
+    expect(t.value().spaces.map((s) => s.id)).toEqual(["drive", SYSTEM_SPACE]);
+    expect(t.paths("drive")).toEqual(["a.txt", "b.txt"]);
+    expect(t.paths(SYSTEM_SPACE)).toContain("Instructions.md");
+
+    // Switching to a Team Workspace cancels background adoption so remaining files are never adopted.
+    await t.client.call("workspace.select", { workspace: "w2" });
+    await t.settle();
+    for (const release of heldAdopts.splice(0)) release();
+    await t.settle();
+    expect(t.value().node).toEqual({ status: "off" });
+    expect(
+      t.drive.ran.filter(
+        ([op, input]) => op === "adopt" && (input as { path?: string }).path === "b.txt"
+      )
+    ).toHaveLength(0);
+  });
+
+  it("resets node status from off back to starting when switching from team to personal workspace", async () => {
+    const t = setup();
+    t.host.api.on("GET", WORKSPACES, {
+      data: [
+        { id: "w1", group_id: "grp_w1", name: "Personal", kind: "standard" },
+        { id: "w2", group_id: "grp_w2", name: "Team", kind: "team" },
+      ],
+    });
+    t.drive.put("drive", [file("a.txt", 1)]);
+    t.watch();
+    await t.settle();
+    expect(t.value().node).toEqual({ status: "ready" });
+
+    await t.client.call("workspace.select", { workspace: "w2" });
+    await t.settle();
+    expect(t.value().node).toEqual({ status: "off" });
+
+    // Hold local node reads so we observe the transitional state before node.state resolves.
+    t.drive.hold();
+    await t.client.call("workspace.select", { workspace: "w1" });
+    await t.settle();
+    expect(t.value().node).toEqual({ status: "starting" });
+
+    t.drive.release();
+    await t.settle();
+    expect(t.value().node).toEqual({ status: "ready" });
+    expect(t.value().localSyncRoot).toBe(t.drive.localRoot);
+    expect(t.paths("drive")).toEqual(["a.txt"]);
   });
 });
 

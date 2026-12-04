@@ -712,12 +712,9 @@ theorem guardNotice_sourced {state machine event out : Term} {j j' : List Term}
     | (refine ⟨_, _, rfl, ?_⟩; solve_sourced)
   all_goals refine elem_commit ?_
   · obtain ⟨rfl, _⟩ := asList_ok_iff.mp (hyp% asList _ _ = _)
-    exact CommitSource.guardRetire _ entry ⟨_, _, ‹_›⟩
-  · obtain ⟨rfl, _⟩ := asList_ok_iff.mp (hyp% asList _ _ = _)
-    exact CommitSource.guardLocal _ _ entry ⟨_, _, ‹_›⟩ (not_true_false ‹_›) ⟨_, _, ‹_›⟩
-  · exact CommitSource.notice _ _ _ _ _ _ _ _ entry ⟨_, _, ‹_›⟩ (not_true_false ‹_›) ⟨_, _, ‹_›⟩
-      (not_true_false ‹_›) ⟨_, _, ‹_›⟩ (not_true_false ‹_›) (not_not_true ‹_›) ⟨_, _, ‹_›⟩ ⟨_, _, ‹_›⟩
-      ⟨_, _, ‹_›⟩ (not_not_true ‹_›) ⟨_, _, ‹_›⟩ (not_not_true ‹_›)
+    exact CommitSource.guardLocal _ entry ⟨_, _, ‹_›⟩
+  · exact CommitSource.notice _ _ _ _ _ entry ⟨_, _, ‹_›⟩ (not_true_false ‹_›) ⟨_, _, ‹_›⟩
+      (not_true_false ‹_›) (not_not_true ‹_›) ⟨_, _, ‹_›⟩ ⟨_, _, ‹_›⟩ ⟨_, _, ‹_›⟩ (not_not_true ‹_›)
 
 theorem modelFailure_sourced {state machine event m info out : Term} {recover : Bool} {j j' : List Term}
     (entry : FailureEntry machine event)
@@ -892,15 +889,6 @@ theorem activation_sourced {state machine event m out : Term} {j j' : List Term}
   all_goals first
     | close_sourced
     | exact expireEntry_sourced (Or.inl entry) (by put_norm; exact round) (by put_norm; exact timeout) h
-    | (refine ⟨_, _, rfl, ?_⟩
-       solve_sourced
-       refine elem_write ?_
-       obtain ⟨rfl, _⟩ := asList_ok_iff.mp (hyp% asList _ _ = _)
-       exact WriteSource.yield _ _ _ _ _ entry ⟨_, _, (hyp% Loop.queryAsk _ "activation_next" _ _ = _)⟩
-         ⟨_, _, (hyp% Loop.queryAsk _ "wait_identity" _ _ = _)⟩ ⟨_, _, (hyp% field state "next_message_id" _ = _)⟩
-         ⟨_, _, (hyp% field state "last_ack_message_id" _ = _)⟩
-         ⟨_, _, (hyp% Loop.queryAsk _ "active_human_source_ids" _ _ = _)⟩
-         ⟨_, _, (hyp% Loop.queryAsk _ "provider_wait_yield_events" _ _ = _)⟩ (ne_nil_of_not_isEmpty ‹_›))
 
 theorem timeoutEntry_sourced {state machine event m out : Term} {j j' : List Term}
     (entry : (∃ facts, event = .tuple [a "wait_timeout", mkey m "wait_id", mkey m "source", facts]) ∨

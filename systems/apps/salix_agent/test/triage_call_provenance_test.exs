@@ -136,7 +136,7 @@ defmodule SalixAgent.TriageCallProvenanceTest do
 
   test "explicit A selects A despite latest B and distinguishes two ordinals", %{ctx: ctx, a: a} do
     assert {:ok, selected} = ToolCallProvenance.select(task_call("a", a), ctx)
-    assert selected.trusted_origin == a
+    assert SalixStore.ActingPerson.origin(selected) == a
     assert selected.trusted_origins == [a]
     assert selected.source_message_ids == [ref(a)]
 
@@ -145,7 +145,7 @@ defmodule SalixAgent.TriageCallProvenanceTest do
 
     for origin <- [a, second] do
       assert {:ok, selected} = ToolCallProvenance.select(task_call("ordinal", origin), both)
-      assert selected.trusted_origin == origin
+      assert SalixStore.ActingPerson.origin(selected) == origin
     end
   end
 
@@ -206,9 +206,9 @@ defmodule SalixAgent.TriageCallProvenanceTest do
     call = %{id: "human", name: @task_create, args: params}
 
     assert {:ok, selected} = ToolCallProvenance.select(call, mixed)
-    assert selected.trusted_origin == human
+    assert SalixStore.ActingPerson.origin(selected) == human
     assert selected.trusted_origins == [human]
-    assert selected.source_message_id == "human-input"
+    assert SalixStore.ActingPerson.source_message_id(selected) == "human-input"
     assert selected.source_message_ids == ["human-input"]
 
     for {context, args, reason} <- [
@@ -262,7 +262,7 @@ defmodule SalixAgent.TriageCallProvenanceTest do
 
     for {origin, early, pending} <- [{a, early_a, pending_a}, {b, early_b, pending_b}] do
       {pid, args} = Map.fetch!(received, ref(origin))
-      assert args["tool_context"]["trusted_origin"] == origin
+      assert args["tool_context"]["acting"]["origin"] == origin
       assert args["tool_context"]["trusted_origins"] == [origin]
       assert args["tool_context"]["source_message_ids"] == [ref(origin)]
       assert_source(pending, [origin])

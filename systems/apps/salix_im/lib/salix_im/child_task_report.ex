@@ -64,8 +64,10 @@ defmodule SalixIM.ChildTaskReport do
       Conversation's latest status version only: when the origin Task cannot
       be reached while the child Task moves through several statuses, the
       report is of the latest, and the statuses in between are not reported.
-      A child Task in `ready_for_review` stays there, for a person or the
-      Router to look at and end; its report does not end it.
+      A child Task in `ready_for_review` stays there, for its parent Task's
+      Worker (whose follow-up via `im_api.internal.send_message` is authored as
+      the child's silent delegator and reopens it to `active`), a person, or the
+      Router to continue or end; its report does not end it.
   """
 
   require Logger

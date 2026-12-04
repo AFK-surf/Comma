@@ -12,6 +12,10 @@ import {
 import type { ProductInboxListResult } from "@comma/core-client";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { act, render, screen, waitFor } from "@comma/test-utils/render";
+import {
+  createScriptedCore,
+  delegateScriptedCore,
+} from "@comma/test-utils/scripted-core";
 import { Toaster, toast } from "@comma/ui/components/toast";
 import userEvent from "@testing-library/user-event";
 import { useEffect } from "react";
@@ -203,55 +207,29 @@ describe("InboxRoute (product inbox tracer bullet)", () => {
     expect(projection.refresh).toHaveBeenCalledTimes(refreshCount);
   });
 
-  it("lists the selected web workspace chosen from the filter menu", async () => {
+  it("omits workspace switching from the Inbox filter menu when the account has multiple workspaces", async () => {
     const initial = {
       ...webInboxResult(),
       workspaces: [
-        { group_id: "grp-web", id: "ws-web", name: "Web Workspace" },
-        { group_id: "grp-other", id: "ws-other", name: "Other Workspace" },
+        { group_id: "grp-web", id: "ws-web", name: "Default workspace" },
+        { group_id: "grp-team", id: "ws-team", name: "Acme Team" },
       ],
     } satisfies ProductInboxListResult;
-    const projection = createProductInboxProjectionHarness({
-      initial,
-      refresh: (input) =>
-        input.workspaceId === "ws-other"
-          ? {
-              activeWorkspaceId: "ws-other",
-              items: [
-                {
-                  ...productInboxItem("conv-other-1", "Other kickoff"),
-                  groupId: "grp-other",
-                  id: "ws-other:conv-other-1",
-                  workspaceId: "ws-other",
-                  workspaceName: "Other Workspace",
-                },
-              ],
-              source: "live-sync",
-            }
-          : initial,
-    });
+    const projection = createProductInboxProjectionHarness({ initial });
     installNativeBridgeMock({ platform: "web" });
 
     renderInboxRoute(projection.controller);
 
     expect(await screen.findByText("Web kickoff")).toBeInTheDocument();
-    // userEvent, not fireEvent: React Aria's submenu trigger opens on the full
-    // pointer sequence, and a bare click event leaves it closed under load.
     await userEvent.click(await screen.findByTestId("inbox-filter-trigger"));
-    await userEvent.click(await screen.findByRole("menuitem", { name: /Workspace/ }));
-    await userEvent.click(
-      await screen.findByRole("menuitemradio", { name: "Other Workspace" })
-    );
-
     expect(
-      await screen.findByText("Other kickoff", undefined, { timeout: 5_000 })
+      await screen.findByRole("menuitem", { name: /Task status/ })
     ).toBeInTheDocument();
-    expect(projection.refresh).toHaveBeenCalledWith(
-      expect.objectContaining({ workspaceId: "ws-other" })
-    );
+    expect(screen.getByRole("menuitem", { name: /Platform/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /Workspace/ })).toBeNull();
   }, 20_000);
 
-  it("drops the trigger rule of the old workspace when the reader switches workspace", async () => {
+  it("follows active workspace changes and drops the trigger rule of the old workspace", async () => {
     const loopItem = (workspaceId: string, name: string, events: string) => ({
       ...productInboxItem(`${workspaceId}-loop`, name),
       groupId: `grp-${workspaceId}`,
@@ -266,8 +244,8 @@ describe("InboxRoute (product inbox tracer bullet)", () => {
       workspaceId,
     });
     const workspaces = [
-      { group_id: "grp-ws-web", id: "ws-web", name: "Web Workspace" },
-      { group_id: "grp-ws-other", id: "ws-other", name: "Other Workspace" },
+      { group_id: "grp-ws-web", id: "ws-web", name: "Default workspace" },
+      { group_id: "grp-ws-other", id: "ws-other", name: "Acme Team" },
     ];
     const initial = {
       activeWorkspaceId: "ws-web",
@@ -287,6 +265,18 @@ describe("InboxRoute (product inbox tracer bullet)", () => {
             }
           : initial,
     });
+    let activeWorkspace = {
+      id: "ws-web",
+      groupId: "grp-ws-web",
+      name: "Default workspace",
+    };
+    const workspaceCore = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "workspace"
+          ? { status: "ready", workspace: activeWorkspace, selected: true }
+          : undefined,
+    });
+    delegateScriptedCore(projection.controller, workspaceCore.client);
     installNativeBridgeMock({ platform: "web" });
 
     renderInboxRoute(projection.controller);
@@ -303,16 +293,20 @@ describe("InboxRoute (product inbox tracer bullet)", () => {
       "true"
     );
 
-    // The menu is still open; go back to the top level.
-    await userEvent.keyboard("{ArrowLeft}");
-    await userEvent.click(await screen.findByRole("menuitem", { name: /Workspace/ }));
-    await userEvent.click(
-      await screen.findByRole("menuitemradio", { name: "Other Workspace" })
-    );
+    activeWorkspace = {
+      id: "ws-other",
+      groupId: "grp-ws-other",
+      name: "Acme Team",
+    };
+    act(() => workspaceCore.changed("workspace"));
 
     expect(
       await screen.findByText("Other watch", undefined, { timeout: 5_000 })
     ).toBeInTheDocument();
+    expect(projection.refresh).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: "ws-other" })
+    );
+    expect(workspaceCore.sentTo("workspace.select")).toEqual([]);
     expect(screen.getByTestId("inbox-filter-trigger")).toHaveAttribute(
       "data-filtered",
       "false"

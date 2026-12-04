@@ -160,6 +160,32 @@ defmodule SalixWeb.StationTaskStatusE2ETest do
     assert status(ctx, conversation_id) == "active"
   end
 
+  test "SalixIM.SuggestionTarget authorizes a real SalixWeb.StationTasks.post Worker reply",
+       ctx do
+    conversation_id = start_task(ctx, "suggestion-station-post")
+    Mock.script([{:final, "收到"}])
+
+    assert {:ok, %{"seq" => posted_seq}} =
+             SalixWeb.StationTasks.post(ctx.view, %{
+               "task" => conversation_id,
+               "session" => "ember:c-1",
+               "text" => "已修好编译问题并跑通测试。",
+               "key" => "post-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+             })
+
+    router_turn_ended!(ctx)
+
+    {:ok, messages} =
+      Conversations.list_group_conversation_messages(ctx.group_id, conversation_id, limit: 50)
+
+    posted = Enum.find(messages, &(&1["seq"] == posted_seq))
+    assert get_in(posted, ["metadata", "kind"]) == "station_task"
+    posted_id = posted["message_id"]
+
+    assert {:ok, %{status: :ready, target_message_id: ^posted_id}} =
+             SalixIM.SuggestionTarget.resolve(ctx.group_id, conversation_id)
+  end
+
   # What the chain did, printed when a wait runs out.
   defp settle_until(condition, ctx, conversation_id) do
     settle_until(condition)

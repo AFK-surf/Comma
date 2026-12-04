@@ -119,7 +119,7 @@ defmodule SalixAgent.InternalSessionStore.PGCodec do
       state =
         %State{}
         |> Map.merge(atom_fields(decode(context)))
-        |> Map.merge(atom_fields(control))
+        |> Map.merge(control_fields(control))
         |> Map.merge(atom_fields(Map.take(row, @column_fields)))
         |> Map.merge(collections)
         |> Map.merge(%{
@@ -250,6 +250,25 @@ defmodule SalixAgent.InternalSessionStore.PGCodec do
 
   defp atom_fields(map),
     do: Map.new(map, fn {key, value} -> {String.to_existing_atom(key), value} end)
+
+  # A row written before the activation source ledger keeps the retired reply
+  # obligation map under its old key. The kernel converts it once on restore
+  # (`Lifecycle.legacyLedger`), so it travels under its string key: no atom of
+  # that name exists any more. Once the row holds the ledger, the old key is
+  # stale and is ignored.
+  @retired_ledger "provider_reply_obligations"
+
+  @doc false
+  def retired_ledger, do: @retired_ledger
+
+  defp control_fields(control) do
+    {retired, control} = Map.pop(control, @retired_ledger)
+    fields = atom_fields(control)
+
+    if is_nil(retired) or Map.has_key?(control, "activation_sources"),
+      do: fields,
+      else: Map.put(fields, @retired_ledger, retired)
+  end
 
   defp unix(nil), do: nil
   defp unix(value), do: DateTime.to_unix(value, :second)

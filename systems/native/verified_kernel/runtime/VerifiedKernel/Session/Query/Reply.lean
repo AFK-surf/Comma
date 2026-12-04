@@ -274,7 +274,18 @@ def derive (state sources : Term) : KernelM Term := do
   let reversed ← enumFold (sv state "messages" (list [])) [] (fun acc message => do
     let id := (sv message "id").default (i 0)
     if id.isInteger && (← greater id lastAck) then return message :: acc else return acc)
-  let current := reversed.reverse
+  -- An activation can hold several people: the scope is the Comma person's,
+  -- so other people's inputs and their work's completions are not its own.
+  let ids := wrap sources
+  let current := reversed.reverse.filter (fun message =>
+    let role := sv message "role"
+    if role == b "user" then
+      ids.contains (sv message "source_message_id") ||
+        (sv message "no_wake" == a "true" && !presentBinary (sv message "source_message_id"))
+    else if role == b "runtime" then
+      let inherited := wrap (sv message "trusted_origin_source_message_ids" (list []))
+      inherited.isEmpty || inherited.any (ids.contains ·)
+    else true)
   let userMessages := current.filter (fun message =>
     sv message "role" == b "user" &&
       (sv message "no_wake" != a "true" || presentBinary (sv message "source_message_id")))
@@ -300,6 +311,33 @@ def currentSourceMessageIds (state : Term) : KernelM Term := do
   if (← greater (sv state "compacted_through" (i 0)) lastAck) && validScope scope then
     return list (uniq ((← asList (sv scope "source_message_ids")) ++ ids))
   return list ids
+
+/-- The sources a visible-reply scope is derived over: the activation's
+Comma `user_chat` person when it shares the activation with people of other
+providers (each answered through their own provider), else every current
+source. -/
+def commaSources (state : Term) : KernelM Term := do
+  let all ← currentSourceMessageIds state
+  let lastAck := sv state "last_ack_message_id" (i 0)
+  let comma ← enumFold (sv state "messages" (list [])) [] (fun acc message => do
+    let origin := sv message "trusted_origin"
+    -- The Comma person's own context-only messages stay theirs.
+    if sv message "role" == b "user" &&
+        (← greater (sv message "id" (i 0)) lastAck) &&
+        sv origin "provider" == b "internal" && sv origin "conversation_kind" == b "user_chat" &&
+        sv origin "source_actor_type" == b "user" then
+      return acc ++ [message]
+    return acc)
+  let others ← enumFold (sv state "messages" (list [])) false (fun found message => do
+    let origin := sv message "trusted_origin"
+    let actor := sv origin "source_actor_type"
+    return found || (sv message "role" == b "user" && sv message "no_wake" != a "true" &&
+      (← greater (sv message "id" (i 0)) lastAck) &&
+      (actor == b "provider_user" || actor == b "user") && sv origin "provider" != b "internal"))
+  let conversations := uniq (comma.map (fun message => sv (sv message "trusted_origin") "conversation_id"))
+  let ids := sourceIds comma
+  if others && conversations.length == 1 && !ids.isEmpty then return list ids
+  return all
 
 /-- `VisibleReplyScope.equivalent?/2` on args `{left, right}`. Elixir `==` on
 maps is structural and order-independent, and compares numbers by value. -/
@@ -382,11 +420,9 @@ def pendingObligations (state : Term) : KernelM Term := do
 def pendingObligationCount (state : Term) : KernelM Term := do
   return i (Int.ofNat (← entries (obligationMap state)).length)
 
-/-- `ProviderReplyObligation.blocking_count/1`. `target["kind"]` is `Access`,
-so only the string key counts here. -/
+/-- `ProviderReplyObligation.blocking_count/1`: every open ledger entry fences the ACK. -/
 def blockingObligationCount (state : Term) : KernelM Term := do
-  let xs ← entries (obligationMap state)
-  return i (Int.ofNat (xs.filter (fun pair => pair.2.get (b "kind") == b "task_card")).length)
+  return i (Int.ofNat (← entries (obligationMap state)).length)
 
 /-- `ProviderReplyObligation.admission_full?/3` on args `{payload, limit}`. -/
 def admissionFull (state args : Term) : KernelM Term := do
@@ -398,6 +434,42 @@ def admissionFull (state args : Term) : KernelM Term := do
   if !(target.isMap && target.has (b "key")) then return a "false"
   let key := target.get (b "key")
   return Term.bool (!accepted.any (· == key) && Int.ofNat accepted.length ≥ integerValue limit)
+
+/-- `InternalSessionActor.ack_external_input_in_owner`: an external runtime's
+turn took every input at or below `hwm`, and that runtime answers its people
+itself. Before the ACK, each request it took is resolved `external_runtime`;
+the entry stays open for any later request. -/
+def externalAckEvents (state hwm : Term) : KernelM Term := do
+  if !hwm.isInteger then return list []
+  let sid ← field state "session_id"
+  let messages := wrap ((obligationValue state "messages").default (list []))
+  let taken := fun (source : Term) => messages.any (fun message =>
+    obligationValue message "role" == b "user" && obligationValue message "source_message_id" == source &&
+      (match obligationValue message "id" with | .integer id => id ≤ integerValue hwm | _ => false))
+  let open_ := ((← entries (obligationMap state)).map Prod.snd).filter
+    (fun entry => obligationValue entry "kind" != b "task_card")
+  return list (open_.filterMap (fun entry =>
+    let ids := (wrap (obligationValue entry "source_message_ids")).filter taken
+    if ids.isEmpty then none else some (Term.map [(b "type", b "provider_reply_obligation_resolved"),
+      (b "session_id", sid), (b "obligation_key", entry.get (b "key")),
+      (b "outcome", b "external_runtime"), (b "source_message_ids", list ids)])))
+
+/-- `FollowupReplyGuard`: the ledger entry key a send of `{operation, params}`
+would answer once confirmed, by the matcher its egress fact meets, else `nil`. -/
+def sendResolves (state args : Term) : KernelM Term := do
+  let .tuple [operation, params] := args | return nil
+  if !state.isMap || !operation.isBinary then return nil
+  let event ← egressEvent nil operation params nil nil
+  if !event.isMap then return nil
+  resolvedKey state event
+
+/-- `ImRouter`: the egress fact of a send the provider confirmed, or `nil`. -/
+def providerEgressEvent (_state args : Term) : KernelM Term := do
+  match args with
+  | .tuple [sessionId, operation, params, result, callId] => egressEvent sessionId operation params result callId
+  | .tuple [sessionId, operation, params, result, callId, round] =>
+    egressEvent sessionId operation params result callId round
+  | _ => return nil
 
 /-! ## `SalixAgent.Round` and `SalixAgent.ContextProviders` -/
 
@@ -427,6 +499,9 @@ def table : OpTable :=
    ("pending_obligation_count", fun state _ => pendingObligationCount state),
    ("blocking_obligation_count", fun state _ => blockingObligationCount state),
    ("obligation_admission_full?", admissionFull),
+   ("send_resolves", sendResolves),
+   ("provider_egress_event", providerEgressEvent),
+   ("external_ack_events", externalAckEvents),
    ("normalize_obligation", fun _ args => normalizeObligation args),
    ("obligation_key", fun _ args => obligationKeyOf args),
    ("prepare_prompt_snapshot", promptSnapshot),

@@ -10,10 +10,13 @@ import { CoreError, Priority, share, type Topic, type Value } from "@comma/core-
 import { Effect, Option, Result } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
-import type {
-  Collaboration,
-  CollaborationMember,
-  CollaborationsValue,
+import {
+  COLLABORATION_MAX_ADDED_PEOPLE,
+  type Collaboration,
+  type CollaborationMember,
+  type CollaborationMembership,
+  type CollaborationsValue,
+  type TaskDocImportAccess,
 } from "./contract.ts";
 import { type Ctx, Live } from "./ctx.ts";
 import type { TaskRef } from "./task-ref.ts";
@@ -47,9 +50,26 @@ const memberSchema = lazySchema(() =>
     .strip()
 );
 
+const membershipSchema = lazySchema(() =>
+  z
+    .object({
+      open: z.boolean(),
+      limit: z.number().int().nonnegative(),
+      count: z.number().int().nonnegative(),
+    })
+    .strip()
+);
+
+/** A hosted Task's people as `GET` and `POST …/members` answer them. */
+const rosterSchema = lazySchema(() =>
+  z
+    .object({ data: z.array(memberSchema), membership: membershipSchema.optional() })
+    .strip()
+);
+
 const membersKey = (topic: Topic) => `${String(topic.workspace)}/${String(topic.task)}`;
 
-const collaborationSchema = lazySchema(() =>
+export const collaborationSchema = lazySchema(() =>
   z
     .object({
       id: z.string(),
@@ -60,6 +80,7 @@ const collaborationSchema = lazySchema(() =>
         .strip(),
       host: personSchema.nullable(),
       members: z.array(memberSchema),
+      member_count: z.number().int().nonnegative().optional(),
       invited_at: z.number().nullable(),
     })
     .strip()
@@ -75,17 +96,20 @@ const memberTasks = new WeakMap<Ctx, ReadonlySet<string>>();
 /** The host Groups of those Tasks: the account's own Groups are never among them. */
 const memberGroups = new WeakMap<Ctx, ReadonlySet<string>>();
 
-/** The Tasks together the account hosts, as its Task lists name them (`together`). */
-const hostedTogether = new WeakMap<Ctx, Set<string>>();
+/**
+ * The Tasks together the account hosts, as its Task lists name them (`together`), each with the Workspace whose list
+ * named it: the Task lives in a collaboration Group of its own, not that Workspace's Group.
+ */
+const hostedTogether = new WeakMap<Ctx, Map<string, string>>();
 
 const taskKey = ({ groupId, conversationId }: TaskRef) =>
   JSON.stringify([groupId, conversationId]);
 
-/** The Task list says the account hosts this Task together. */
-export function noteHostedTogether(ctx: Ctx, task: TaskRef) {
+/** Workspace `workspace`'s Task list says the account hosts this Task together. */
+export function noteHostedTogether(ctx: Ctx, task: TaskRef, workspace: string) {
   let hosted = hostedTogether.get(ctx);
-  if (!hosted) hostedTogether.set(ctx, (hosted = new Set()));
-  hosted.add(taskKey(task));
+  if (!hosted) hostedTogether.set(ctx, (hosted = new Map()));
+  hosted.set(taskKey(task), workspace);
 }
 
 /** A Task together that the account hosts or joined keeps its files in its own folder. */
@@ -151,6 +175,7 @@ export class Collaborations {
    */
   #unscoped: readonly Collaboration[] = [];
   readonly #members = new Map<string, CollaborationMember[]>();
+  readonly #membership = new Map<string, CollaborationMembership>();
   #accountKey: string | null = null;
 
   constructor(ctx: Ctx, workspaces: Workspaces) {
@@ -208,9 +233,13 @@ export class Collaborations {
       stop: (topic) => {
         this.#live.stop(topic);
         this.#members.delete(membersKey(topic));
+        this.#membership.delete(membersKey(topic));
       },
       compute: (topic): Value => ({
-        ok: { members: this.#members.get(membersKey(topic)) ?? null },
+        ok: {
+          members: this.#members.get(membersKey(topic)) ?? null,
+          membership: this.#membership.get(membersKey(topic)) ?? null,
+        },
       }),
     });
     kernel.calls({
@@ -262,6 +291,54 @@ export class Collaborations {
           );
         },
       },
+      // The host adds people after the Task started; the answer is its people as they are now, shown at once.
+      "collaborations.add": {
+        doing: true,
+        run: (p) => {
+          const given = (p ?? {}) as Record<string, unknown>;
+          const [workspace, task] = (["workspace", "task"] as const).map((key) => {
+            const value = given[key];
+            if (typeof value !== "string" || value === "")
+              throw CoreError.invalid(`${key} is required`);
+            return value;
+          }) as [string, string];
+          const people = given.people;
+          if (
+            !Array.isArray(people) ||
+            people.length === 0 ||
+            people.length > COLLABORATION_MAX_ADDED_PEOPLE ||
+            people.some((id) => typeof id !== "string" || id === "")
+          )
+            throw CoreError.invalid(
+              `people is 1 to ${COLLABORATION_MAX_ADDED_PEOPLE} user ids`
+            );
+          return ctx.session.account().pipe(
+            Effect.flatMap((account) =>
+              ctx.api.request(
+                account,
+                "POST",
+                route`/v1/comma/workspaces/${workspace}/collaborations/${task}/members`,
+                rosterSchema,
+                { people }
+              )
+            ),
+            Effect.tap((roster) =>
+              Effect.sync(() => {
+                for (const live of ctx.kernel.store
+                  .liveTopics()
+                  .filter(
+                    (topic) =>
+                      topic.topic === "taskMembers" &&
+                      topic.task === task &&
+                      topic.workspace === workspace
+                  ))
+                  this.#keepRoster(live, roster);
+              })
+            ),
+            Effect.as(null)
+          );
+        },
+      },
       // The host sends a seat given by email a fresh link (the last one may have expired): it counts toward the
       // host's invite emails of the day, as starting a Task does.
       "collaborations.resend": {
@@ -300,6 +377,23 @@ export class Collaborations {
         },
       },
       "collaborations.refresh": { run: () => this.#load().pipe(Effect.as(null)) },
+      // Only a Team Workspace's Task together takes document snapshots: a personal one never offers it.
+      "collaborations.docImportAccess": {
+        run: (p) => {
+          const given = (p ?? {}) as { group?: unknown; task?: unknown };
+          if (typeof given.group !== "string" || given.group === "")
+            throw CoreError.invalid("group is required");
+          if (typeof given.task !== "string" || given.task === "")
+            throw CoreError.invalid("task is required");
+          const task = { groupId: given.group, conversationId: given.task };
+          return membershipsKnown(ctx).pipe(
+            Effect.map((): TaskDocImportAccess | null => {
+              const scope = this.teamImportScope(task);
+              return scope ? { host: scope.host } : null;
+            })
+          );
+        },
+      },
       "collaborations.answer": {
         doing: true,
         run: (p) => {
@@ -339,6 +433,33 @@ export class Collaborations {
     return this.#unscoped.find(known);
   }
 
+  /**
+   * Where the person imports read-only snapshots (repositories, Feishu or Lark documents) into Task `task` from: a Task
+   * together of a Team Workspace, the one the person hosts (named by that Workspace's Task list) or joined in their Team
+   * Workspace's list. Their own Team Workspace and whether they host it; null for any other Task (a personal
+   * Workspace's Task together has none).
+   */
+  teamImportScope(task: TaskRef): { workspace: string; host: boolean } | null {
+    const account = this.#ctx.session.current();
+    const list = account ? this.#workspaces.list(account) : null;
+    if (!list || !isTaskTogether(this.#ctx, task)) return null;
+    const hosting = hostedTogether.get(this.#ctx)?.get(taskKey(task));
+    if (hosting !== undefined) {
+      const own = list.find((workspace) => workspace.id === hosting);
+      return own?.kind === "team" ? { workspace: own.id, host: true } : null;
+    }
+    const joined = (item: Collaboration) =>
+      item.status === "active" &&
+      item.task.group_id === task.groupId &&
+      item.task.id === task.conversationId;
+    for (const [workspace, shown] of this.#shown) {
+      if (!shown.items?.some(joined)) continue;
+      const mine = list.find((candidate) => candidate.id === workspace);
+      return mine?.kind === "team" ? { workspace, host: false } : null;
+    }
+    return null;
+  }
+
   /** The workspace the app works in now; null before the list was read. */
   #activeWorkspace(): string | null {
     const account = this.#ctx.session.current();
@@ -363,20 +484,28 @@ export class Collaborations {
           account.value,
           "GET",
           route`/v1/comma/workspaces/${String(topic.workspace)}/collaborations/${String(topic.task)}/members`,
-          z.object({ data: z.array(memberSchema) }).strip()
+          rosterSchema
         )
         .pipe(Effect.result);
-      if (Result.isSuccess(read)) {
-        this.#members.set(
-          membersKey(topic),
-          read.success.data as CollaborationMember[]
-        );
-        ctx.kernel.store.invalidate(topic);
-      } else if (read.failure.status === 403 || read.failure.status === 404) {
+      if (Result.isSuccess(read)) this.#keepRoster(topic, read.success);
+      else if (read.failure.status === 403 || read.failure.status === 404) {
         this.#members.set(membersKey(topic), []);
+        this.#membership.delete(membersKey(topic));
         ctx.kernel.store.invalidate(topic);
       }
     });
+  }
+
+  /** A hosted Task's people as the server answered them, kept for its topic. */
+  #keepRoster(
+    topic: Topic,
+    roster: { data: unknown[]; membership?: CollaborationMembership | undefined }
+  ): void {
+    const key = membersKey(topic);
+    this.#members.set(key, roster.data as CollaborationMember[]);
+    if (roster.membership) this.#membership.set(key, roster.membership);
+    else this.#membership.delete(key);
+    this.#ctx.kernel.store.invalidate(topic);
   }
 
   #invalidate(): void {

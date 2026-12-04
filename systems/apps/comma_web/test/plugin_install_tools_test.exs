@@ -105,7 +105,11 @@ defmodule CommaWeb.PluginInstallToolsTest do
     assert [_one] = pending_cards(c)
 
     # Another chat gets its own card.
-    other_chat = put_in(ctx, [:trusted_origin, "conversation_id"], Ids.new_conversation_id())
+    other_chat =
+      update_in(ctx, [:acting], fn {kind, origin, source} ->
+        {kind, put_in(origin, ["conversation_id"], Ids.new_conversation_id()), source}
+      end)
+
     assert {_running, _events} = PluginInstall.request_install(args, other_chat)
 
     # A declined card ends; asking again shows a new one.
@@ -234,11 +238,13 @@ defmodule CommaWeb.PluginInstallToolsTest do
       tool_call_id: tool_call_id,
       group_id: group(c),
       tenant_id: tenant(c),
-      trusted_origin: %{
-        "provider" => "internal",
-        "conversation_id" => c.conversation_id,
-        "principal_ref" => %{"namespace" => "comma_user", "subject_id" => c.user["id"]}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "conversation_id" => c.conversation_id,
+           "principal_ref" => %{"namespace" => "comma_user", "subject_id" => c.user["id"]}
+         }, nil}
     }
   end
 

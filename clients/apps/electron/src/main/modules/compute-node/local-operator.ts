@@ -8,6 +8,7 @@ import type {
 } from "@comma/native-bridge";
 import { z } from "zod";
 import { ComputeNodeCommandError, runCommand } from "./command";
+import { syncDirectory } from "../../sync-directory";
 
 const decimal = z
   .string()
@@ -344,12 +345,7 @@ export class LocalComputeOperator {
           resetRequestId: existing.resetRequestId,
         });
       }
-      const ownerDirectory = await open(directory, "r");
-      try {
-        await ownerDirectory.sync();
-      } finally {
-        await ownerDirectory.close();
-      }
+      await syncDirectory(directory);
     } finally {
       await rm(temporary, { force: true });
     }

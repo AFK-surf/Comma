@@ -250,8 +250,9 @@ defmodule CommaWeb.RecommendationLinkPreview do
             {:error, {:unavailable, _}} = error ->
               error
 
-            {:error, :member_identity_unavailable} ->
-              {:error, {:unavailable, :member_identity_unavailable}}
+            {:error, reason}
+            when reason in [:member_identity_unavailable, :reauthorization_required] ->
+              {:error, {:unavailable, reason}}
 
             _ ->
               {:error, :not_found}

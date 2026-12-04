@@ -2265,6 +2265,533 @@ defmodule BillingCommerce.TeamWorkspacePoolTest do
     end
   end
 
+  test "monthly manual grants: legacy bridge-ba alignment, exact calendar months, due issuance, replay, funding guards, void, and window list" do
+    SystemsClock.manual(epoch: ~U[2027-01-15 10:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+    repo = BillingCore.Repo
+    sql = Ecto.Adapters.SQL
+
+    # A legacy org owns `bridge-ba-*`, and an older issuer recorded its pool on
+    # the derived `ba_teams_<org>` placeholder.
+    org_id = "org_monthly_legacy"
+    legacy_ba = "bridge-ba-monthly-legacy"
+    pool_id = TeamWorkspacePools.pool_billing_account_id(org_id)
+
+    assert :ok =
+             Accounts.ensure_account(%{
+               repo: repo,
+               billing_account_id: legacy_ba,
+               surface: "bridge",
+               product_owner_type: "organization",
+               product_owner_id: org_id
+             })
+
+    {:ok, _} = TeamWorkspacePools.ensure_pool(org_id, legacy_ba, repo: repo)
+
+    sql.query!(
+      repo,
+      "UPDATE team_workspace_pools SET org_billing_account_id = $2 WHERE org_id = $1",
+      [org_id, TeamWorkspacePools.org_billing_account_id(org_id)]
+    )
+
+    assert :not_shared = TeamWorkspacePools.find_shared_org_pool(repo, sql, legacy_ba)
+
+    attrs = %{
+      org_id: org_id,
+      seats: 100,
+      start_month: "2027-01",
+      months: 12,
+      manual_ref_prefix: "comma_admin:cmd_1"
+    }
+
+    assert {:ok, granted} = TeamWorkspacePool.grant_monthly_manual_pool(attrs)
+    assert %{idempotent: false, org_billing_account_id: ^legacy_ba} = granted
+    assert granted.credits_per_month == 8_000_000_000
+
+    assert {:ok, %{org_id: ^org_id, pool_billing_account_id: ^pool_id}} =
+             TeamWorkspacePools.find_shared_org_pool(repo, sql, legacy_ba)
+
+    # Every calendar month gets the full amount, 28-day February included.
+    assert Enum.map(granted.allocations, &{&1.month, &1.credits, &1.status}) ==
+             [{"2027-01", 8_000_000_000, "active"}] ++
+               for(
+                 m <- 2..12,
+                 do: {"2027-#{String.pad_leading("#{m}", 2, "0")}", 8_000_000_000, "planned"}
+               )
+
+    [jan, feb | _] = granted.allocations
+    assert jan.period_start == ~U[2027-01-01 00:00:00Z]
+    assert feb.period_start == ~U[2027-02-01 00:00:00Z]
+    assert feb.period_end == ~U[2027-03-01 00:00:00Z]
+    assert List.last(granted.allocations).period_end == ~U[2028-01-01 00:00:00Z]
+    assert is_binary(jan.grant_id)
+    assert Enum.all?(tl(granted.allocations), &is_nil(&1.grant_id))
+
+    assert TeamWorkspacePools.pool_balance_at(repo, sql, pool_id, SystemsClock.utc_now()) ==
+             8_000_000_000
+
+    # Replays: same arguments return the original; other seats conflict.
+    assert {:ok, %{idempotent: true, allocations: replayed}} =
+             TeamWorkspacePool.grant_monthly_manual_pool(attrs)
+
+    assert Enum.map(replayed, & &1.allocation_id) ==
+             Enum.map(granted.allocations, & &1.allocation_id)
+
+    snapshot = fn ->
+      sql.query!(
+        repo,
+        """
+        SELECT (SELECT COUNT(*) FROM team_workspace_pool_windows WHERE org_id = $1),
+               (SELECT COUNT(*) FROM team_workspace_pool_allocations WHERE org_id = $1),
+               (SELECT COUNT(*) FROM credit_grants WHERE billing_account_id = $2)
+        """,
+        [org_id, pool_id]
+      ).rows
+    end
+
+    before = snapshot.()
+
+    assert {:error, :idempotency_conflict} =
+             TeamWorkspacePool.grant_monthly_manual_pool(%{attrs | seats: 101})
+
+    assert {:error, :idempotency_conflict} =
+             TeamWorkspacePool.grant_monthly_manual_pool(%{attrs | months: 11})
+
+    # Another prefix for a funded month, or a month in the past, changes nothing.
+    assert {:error, :month_already_funded} =
+             TeamWorkspacePool.grant_monthly_manual_pool(%{
+               attrs
+               | manual_ref_prefix: "comma_admin:cmd_2",
+                 start_month: "2027-12",
+                 months: 2
+             })
+
+    assert {:error, :start_month_in_past} =
+             TeamWorkspacePool.grant_monthly_manual_pool(%{
+               attrs
+               | manual_ref_prefix: "comma_admin:cmd_3",
+                 start_month: "2026-12",
+                 months: 1
+             })
+
+    assert snapshot.() == before
+
+    # February is issued exactly when it is due.
+    assert {:ok, %{issued: 0}} = TeamWorkspacePool.run_due_team_pool_allocations(%{})
+
+    SystemsClock.advance(
+      DateTime.diff(~U[2027-02-01 00:00:00Z], SystemsClock.utc_now(), :millisecond)
+    )
+
+    assert {:ok, %{issued: 1, failed: 0}} = TeamWorkspacePool.run_due_team_pool_allocations(%{})
+
+    assert %{rows: [[8_000_000_000, valid_from, expires_at]]} =
+             sql.query!(
+               repo,
+               """
+               SELECT g.original_credits, g.valid_from, g.expires_at
+               FROM team_workspace_pool_allocations a JOIN credit_grants g ON g.id = a.grant_id
+               WHERE a.id = $1
+               """,
+               [feb.allocation_id]
+             )
+
+    assert DateTime.compare(valid_from, ~U[2027-02-01 00:00:00Z]) == :eq
+    assert DateTime.compare(expires_at, ~U[2027-03-01 00:00:00Z]) == :eq
+
+    # Voiding keeps the issued months and is replayable.
+    void = %{org_id: org_id, manual_ref_prefix: "comma_admin:cmd_1"}
+    assert {:ok, voided} = TeamWorkspacePool.void_planned_manual_allocations(void)
+    assert voided.newly_voided == 10
+    assert Enum.map(voided.preserved_active, & &1.month) == ["2027-01", "2027-02"]
+
+    assert Enum.map(voided.voided, & &1.month) ==
+             for(m <- 3..12, do: "2027-#{String.pad_leading("#{m}", 2, "0")}")
+
+    assert {:ok, %{newly_voided: 0} = replay} =
+             TeamWorkspacePool.void_planned_manual_allocations(void)
+
+    assert {replay.voided, replay.preserved_active} == {voided.voided, voided.preserved_active}
+
+    assert {:ok, %{unknown_allocation_ids: ["tpa_other"], voided: [], preserved_active: [_]}} =
+             TeamWorkspacePool.void_planned_manual_allocations(%{
+               org_id: org_id,
+               allocation_ids: [jan.allocation_id, "tpa_other"]
+             })
+
+    # January expired at the month boundary; February stays whole.
+    assert TeamWorkspacePools.pool_balance_at(repo, sql, pool_id, SystemsClock.utc_now()) ==
+             8_000_000_000
+
+    # A voided month can be funded again under a new prefix.
+    assert {:ok, %{allocations: [%{month: "2027-03", status: "planned"}]}} =
+             TeamWorkspacePool.grant_monthly_manual_pool(%{
+               attrs
+               | manual_ref_prefix: "comma_admin:cmd_4",
+                 start_month: "2027-03",
+                 months: 1
+             })
+
+    assert {:ok, %{org_billing_account_id: ^legacy_ba, windows: windows}} =
+             TeamWorkspacePools.list_org_pool_windows(org_id, repo: repo)
+
+    assert length(windows) == 12
+    assert windows == Enum.sort_by(windows, &DateTime.to_unix(&1.period_start))
+
+    assert [
+             %{payment_key: "comma_admin:cmd_1:2027-03", status: "revoked", grant_id: nil},
+             %{payment_key: "comma_admin:cmd_4:2027-03", status: "planned", target_seats: 100}
+           ] = Enum.at(windows, 2).allocations
+
+    assert [
+             %{
+               payment_key: "comma_admin:cmd_1:2027-01",
+               target_seats: 100,
+               metadata: %{"pool_provider" => "manual"},
+               delta_credits: 8_000_000_000
+             }
+           ] = hd(windows).allocations
+  end
+
+  test "monthly manual grants reject orgs with paid Teams seats and a foreign org account; manual_ref replays must match" do
+    SystemsClock.manual(epoch: ~U[2027-01-15 10:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+    now = SystemsClock.utc_now()
+
+    org_id = "org_monthly_paid"
+    org_ba = "ba_teams_" <> org_id
+    {sub, _} = seed_teams_subscription!(org_id, org_ba, now, DateTime.shift(now, month: 3))
+
+    assert {:ok, _} =
+             PaidCycles.record_invoice(
+               sub,
+               %{package_code: "teams_seat_qtr", version: "v1", grant_credits: 0},
+               "in_monthly_paid",
+               %{
+                 provider: "stripe",
+                 payment_intent_id: "pi_monthly_paid",
+                 valid_from: now,
+                 expires_at: DateTime.shift(now, month: 3),
+                 fully_refunded: false,
+                 disputes: %{},
+                 teams_seats: 5
+               },
+               now
+             )
+
+    attrs = %{org_id: org_id, seats: 5, start_month: "2027-02", months: 1, manual_ref_prefix: "p"}
+
+    assert {:error, :org_has_paid_coverage} = TeamWorkspacePool.grant_monthly_manual_pool(attrs)
+
+    assert {:error, :org_billing_account_mismatch} =
+             TeamWorkspacePool.grant_monthly_manual_pool(
+               Map.merge(attrs, %{org_id: "org_other", org_billing_account_id: org_ba})
+             )
+
+    manual = %{
+      org_id: "org_manual_replay",
+      credits: 1_000,
+      valid_from: ~U[2027-02-01 00:00:00Z],
+      expires_at: ~U[2027-03-01 00:00:00Z],
+      manual_ref: "manual_replay"
+    }
+
+    assert {:ok, %{idempotent: false, allocation_id: alloc_id}} =
+             TeamWorkspacePool.grant_manual_pool(manual)
+
+    assert {:ok, %{idempotent: true, allocation_id: ^alloc_id}} =
+             TeamWorkspacePool.grant_manual_pool(manual)
+
+    assert {:error, :idempotency_conflict} =
+             TeamWorkspacePool.grant_manual_pool(%{manual | credits: 2_000})
+  end
+
+  test "monthly and single manual grants never stack on one month, prefix voids touch only monthly grants, and due months stay" do
+    SystemsClock.manual(epoch: ~U[2027-01-15 10:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+    repo = BillingCore.Repo
+    march = %{valid_from: ~U[2027-03-01 00:00:00Z], expires_at: ~U[2027-04-01 00:00:00Z]}
+    monthly = %{seats: 1, start_month: "2027-02", months: 3, manual_ref_prefix: "contract"}
+
+    # Single grant first, then monthly; and monthly first, then single.
+    single_first = "org_stack_single_first"
+
+    assert {:ok, _} =
+             TeamWorkspacePool.grant_manual_pool(
+               Map.merge(march, %{org_id: single_first, credits: 1_000, manual_ref: "deal"})
+             )
+
+    assert {:error, :month_already_funded} =
+             TeamWorkspacePool.grant_monthly_manual_pool(Map.put(monthly, :org_id, single_first))
+
+    monthly_first = "org_stack_monthly_first"
+
+    assert {:ok, _} =
+             TeamWorkspacePool.grant_monthly_manual_pool(Map.put(monthly, :org_id, monthly_first))
+
+    assert {:error, :month_already_funded} =
+             TeamWorkspacePool.grant_manual_pool(
+               Map.merge(march, %{org_id: monthly_first, credits: 1_000, manual_ref: "deal"})
+             )
+
+    assert window_totals(single_first) == [1_000]
+    assert window_totals(monthly_first) == [80_000_000, 80_000_000, 80_000_000]
+
+    # Single grants whose keys look like the monthly keys of prefix "contract".
+    for {ref, from} <- [
+          {"contract:renewal", ~U[2028-01-01 00:00:00Z]},
+          {"contract:2028-02", ~U[2028-02-01 00:00:00Z]}
+        ] do
+      assert {:ok, %{status: "planned"}} =
+               TeamWorkspacePool.grant_manual_pool(%{
+                 org_id: monthly_first,
+                 credits: 500,
+                 valid_from: from,
+                 expires_at: DateTime.shift(from, month: 1),
+                 manual_ref: ref
+               })
+    end
+
+    # February is due but not yet swept at its first second: it stays.
+    SystemsClock.advance(
+      DateTime.diff(~U[2027-02-01 00:00:00Z], SystemsClock.utc_now(), :millisecond)
+    )
+
+    assert {:ok, voided} =
+             TeamWorkspacePool.void_planned_manual_allocations(%{
+               org_id: monthly_first,
+               manual_ref_prefix: "contract"
+             })
+
+    assert Enum.map(voided.voided, & &1.month) == ["2027-03", "2027-04"]
+    assert [%{month: "2027-02", status: "planned"}] = voided.preserved_active
+
+    assert [
+             %{payment_key: "contract:2027-02", status: "planned"},
+             %{payment_key: "contract:2027-03", status: "revoked"},
+             %{payment_key: "contract:2027-04", status: "revoked"},
+             %{payment_key: "contract:renewal", status: "planned"},
+             %{payment_key: "contract:2028-02", status: "planned"}
+           ] = list_allocations(monthly_first)
+
+    assert {:ok, %{issued: 1}} = TeamWorkspacePool.run_due_team_pool_allocations(%{})
+
+    # A due slice with nothing to issue is settled, not left `planned`.
+    assert {:ok, %{allocations: [%{status: "active", grant_id: nil, credits: 0}, _]}} =
+             TeamWorkspacePool.grant_manual_pool(%{
+               org_id: "org_zero_slice",
+               credits: 1,
+               valid_from: ~U[2027-01-01 00:00:00Z],
+               expires_at: ~U[2027-03-01 00:00:00Z],
+               manual_ref: "tiny"
+             })
+  end
+
+  test "monthly grants create an unknown legacy org account, heal placeholder pools, and refuse bad inputs" do
+    SystemsClock.manual(epoch: ~U[2027-01-15 10:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+    repo = BillingCore.Repo
+    sql = Ecto.Adapters.SQL
+    attrs = %{seats: 2, start_month: "2027-01", months: 1, manual_ref_prefix: "fresh"}
+
+    # Billing does not know the legacy account yet.
+    fresh = "org_fresh_legacy"
+
+    assert {:ok, %{org_billing_account_id: "bridge-ba-fresh", allocations: [%{status: "active"}]}} =
+             TeamWorkspacePool.grant_monthly_manual_pool(
+               Map.merge(attrs, %{org_id: fresh, org_billing_account_id: "bridge-ba-fresh"})
+             )
+
+    assert {:ok, %{org_id: ^fresh}} =
+             TeamWorkspacePools.find_shared_org_pool(repo, sql, "bridge-ba-fresh")
+
+    assert {:error, :org_billing_account_mismatch} =
+             TeamWorkspacePool.grant_monthly_manual_pool(
+               Map.merge(attrs, %{org_id: "org_thief", org_billing_account_id: "bridge-ba-fresh"})
+             )
+
+    # A pool that an older issuer recorded on the placeholder heals on the
+    # next member binding.
+    healed = "org_heal_placeholder"
+    placeholder = TeamWorkspacePools.org_billing_account_id(healed)
+    {:ok, _} = TeamWorkspacePools.ensure_pool(healed, placeholder, repo: repo)
+
+    assert :ok =
+             Accounts.ensure_account(%{
+               repo: repo,
+               billing_account_id: "bridge-ba-heal",
+               surface: "bridge",
+               product_owner_type: "organization",
+               product_owner_id: healed
+             })
+
+    assert TeamWorkspacePools.pool_org_billing_account_id(repo, healed) == placeholder
+
+    assert {:ok, _} =
+             TeamWorkspacePools.upsert_member_cap(%{
+               repo: repo,
+               member_billing_account_id: "ba_team_ws_wsp_heal",
+               pool_billing_account_id: TeamWorkspacePools.pool_billing_account_id(healed),
+               org_id: healed,
+               bft_user_id: "bft_heal",
+               comma_user_id: "usr_heal",
+               workspace_id: "wsp_heal",
+               binding_id: "bnd_heal",
+               binding_version: 1
+             })
+
+    assert TeamWorkspacePools.pool_org_billing_account_id(repo, healed) == "bridge-ba-heal"
+
+    # Managed org with a Stripe subscription but no paid cycle yet.
+    stripe_org = "org_stripe_unpaid"
+
+    seed_teams_subscription!(
+      stripe_org,
+      "ba_teams_" <> stripe_org,
+      ~U[2027-01-01 00:00:00Z],
+      ~U[2027-04-01 00:00:00Z]
+    )
+
+    assert {:error, :org_has_paid_coverage} =
+             TeamWorkspacePool.grant_monthly_manual_pool(Map.put(attrs, :org_id, stripe_org))
+
+    assert {:error, :start_month_too_far} =
+             TeamWorkspacePool.grant_monthly_manual_pool(
+               Map.merge(attrs, %{org_id: "org_far", start_month: "2029-02"})
+             )
+
+    assert {:ok, _} =
+             TeamWorkspacePool.grant_monthly_manual_pool(
+               Map.merge(attrs, %{org_id: "org_far", start_month: "2029-01"})
+             )
+
+    sql.query!(repo, "UPDATE team_workspace_pools SET credits_per_seat = 0 WHERE org_id = $1", [
+      "org_far"
+    ])
+
+    assert {:error, :invalid_credits_per_seat} =
+             TeamWorkspacePool.grant_monthly_manual_pool(
+               Map.merge(attrs, %{org_id: "org_far", manual_ref_prefix: "zero"})
+             )
+  end
+
+  test "a legacy bridge-ba org's paid Teams cycle funds its pool and a full refund revokes it" do
+    SystemsClock.manual(epoch: ~U[2027-01-15 10:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+    now = SystemsClock.utc_now()
+    org_id = "org_legacy_paid"
+    legacy_ba = "bridge-ba-legacy-paid"
+    pool_ba = TeamWorkspacePools.pool_billing_account_id(org_id)
+    q_end = DateTime.shift(now, month: 3)
+    {sub, _} = seed_teams_subscription!(org_id, legacy_ba, now, q_end)
+
+    assert {:ok, _} =
+             PaidCycles.record_invoice(
+               sub,
+               %{package_code: "teams_seat_qtr", version: "v1", grant_credits: 0},
+               "in_legacy_paid",
+               %{
+                 provider: "stripe",
+                 payment_intent_id: "pi_legacy_paid",
+                 valid_from: now,
+                 expires_at: q_end,
+                 fully_refunded: false,
+                 disputes: %{},
+                 teams_seats: 3
+               },
+               now
+             )
+
+    assert TeamWorkspacePools.pool_org_billing_account_id(BillingCore.Repo, org_id) == legacy_ba
+    assert window_totals(org_id) == [240_000_000, 240_000_000, 240_000_000]
+
+    assert TeamWorkspacePools.pool_balance_at(BillingCore.Repo, Ecto.Adapters.SQL, pool_ba, now) ==
+             240_000_000
+
+    assert {:ok, _} =
+             PaymentRights.apply("pi_legacy_paid", "evt_legacy_refund", fn ->
+               {:ok, %{type: :refund, full: true, amount: 24_000}}
+             end)
+
+    assert window_totals(org_id) == [0, 0, 0]
+
+    assert TeamWorkspacePools.pool_balance_at(BillingCore.Repo, Ecto.Adapters.SQL, pool_ba, now) ==
+             0
+  end
+
+  test "an explicit placeholder org account takes no owner slot, and monthly replay keeps its stored credits" do
+    SystemsClock.manual(epoch: ~U[2027-01-15 10:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+    repo = BillingCore.Repo
+    sql = Ecto.Adapters.SQL
+    org_id = "org_placeholder_first"
+    placeholder = TeamWorkspacePools.org_billing_account_id(org_id)
+    legacy_ba = "bridge-ba-" <> org_id
+
+    first = %{
+      org_id: org_id,
+      org_billing_account_id: placeholder,
+      credits: 1_000,
+      valid_from: ~U[2027-01-01 00:00:00Z],
+      expires_at: ~U[2027-02-01 00:00:00Z],
+      manual_ref: "first"
+    }
+
+    assert {:ok, %{org_billing_account_id: ^placeholder, allocation_id: first_alloc}} =
+             TeamWorkspacePool.grant_manual_pool(first)
+
+    assert TeamWorkspacePools.owned_org_billing_account_ids(repo, org_id) == []
+
+    assert {:ok, %{org_billing_account_id: ^legacy_ba}} =
+             TeamWorkspacePool.grant_monthly_manual_pool(%{
+               org_id: org_id,
+               org_billing_account_id: legacy_ba,
+               seats: 1,
+               start_month: "2027-02",
+               months: 1,
+               manual_ref_prefix: "monthly"
+             })
+
+    assert TeamWorkspacePools.owned_org_billing_account_ids(repo, org_id) == [legacy_ba]
+    assert TeamWorkspacePools.pool_org_billing_account_id(repo, org_id) == legacy_ba
+
+    # A later `credits_per_seat` change does not alter what a replay matches.
+    sql.query!(
+      repo,
+      "UPDATE team_workspace_pools SET credits_per_seat = 40000000 WHERE org_id = $1",
+      [org_id]
+    )
+
+    replay = %{
+      org_id: org_id,
+      seats: 1,
+      start_month: "2027-02",
+      months: 1,
+      manual_ref_prefix: "monthly"
+    }
+
+    assert {:ok, %{idempotent: true, credits_per_month: 80_000_000}} =
+             TeamWorkspacePool.grant_monthly_manual_pool(replay)
+
+    assert {:error, :idempotency_conflict} =
+             TeamWorkspacePool.grant_monthly_manual_pool(%{replay | seats: 2})
+
+    # The first grant, replayed with its explicit placeholder after alignment.
+    assert {:ok, %{idempotent: true, allocation_id: ^first_alloc}} =
+             TeamWorkspacePool.grant_manual_pool(first)
+
+    # A rate of 0 refuses new monthly grants but not a replay.
+    sql.query!(repo, "UPDATE team_workspace_pools SET credits_per_seat = 0 WHERE org_id = $1", [
+      org_id
+    ])
+
+    assert {:ok, %{idempotent: true, credits_per_month: 80_000_000}} =
+             TeamWorkspacePool.grant_monthly_manual_pool(replay)
+
+    assert {:error, :invalid_credits_per_seat} =
+             TeamWorkspacePool.grant_monthly_manual_pool(%{replay | manual_ref_prefix: "other"})
+  end
+
   defp seed_teams_package! do
     {:ok, _} =
       PackageCatalog.create_package(%{

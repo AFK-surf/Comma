@@ -1,0 +1,208 @@
+// Mini Apps through `FakeHost`: the Apps list, an opened app's session and bundle, and the broker: what the manifest
+// asks for, grants (once, each), guests, device storage within its bounds, the runtime routes through the access path,
+// the rate limit, a paused app, and nothing of the bearer in what reaches the frame.
+
+import "comma_protocol"
+import "json"
+
+let MA_APP : String = "{\"id\":\"a_board\",\"slug\":\"board\",\"workspace_id\":\"ws_1\",\"name\":\"Standup Board\",\"description\":\"Notes\",\"visibility\":\"workspace\",\"status\":\"active\",\"live_version\":2,\"latest_version\":2,\"capabilities\":[\"identity.basic\",\"web.search\",\"tasks.create\",\"links.open\",\"notifications\"],\"grants\":[\"identity.basic\"],\"storage\":[\"app\",\"device\"],\"has_backend\":true}"
+
+fn ma_open_json(guest : Bool) -> String {
+  "{\"app\":" + MA_APP + ",\"version\":2,\"digest\":\"sha256:board2\",\"viewer\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"guest\":" + (if guest { "true" } else { "false" }) + "}"
+}
+
+fn ma_cmd(h : FakeHost, c : MiniAppCmd) -> Unit {
+  h.cmd(CoreCmd::MiniApp(c))
+}
+
+// An open session `k` of the board (its bundle read).
+fn ma_opened(guest~ : Bool = false) -> FakeHost {
+  let h = signed_in_host()
+  ma_cmd(h, MiniAppCmd::OpenSession("k", "main", "a_board", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "mac", None))
+  debug_assert(h.respond("POST", "/v1/comma/apps/a_board/open", 200, ma_open_json(guest)), "opened")
+  h
+}
+
+fn ma_invoke(h : FakeHost, call : String, op : String, args : String, confirmed~ : Bool = false) -> json::Json {
+  ma_cmd(h, MiniAppCmd::Invoke("k", call, op, args, confirmed))
+  ma_take(h, call)
+}
+
+fn ma_take(h : FakeHost, call : String) -> json::Json {
+  for a in h.core.take_mini_app_answers("k") {
+    if a.0 == call {
+      return comma_protocol::mini_app_answer_json(a.1)
+    }
+  }
+  json::Json::Null
+}
+
+fn ma_status(v : json::Json) -> String {
+  v.get_str("status").unwrap_or("") + ":" + v.get_str("code").unwrap_or(v.get_str("capability").unwrap_or(""))
+}
+
+fn ma_sent_header(h : FakeHost, path : String, name : String) -> String {
+  let mut out = ""
+  for r in h.sent {
+    if r.req.path.starts_with(path) {
+      match comma_protocol::header_value(r.req.headers, name) {
+        Some(v) => out = v
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+test "mini apps: the Workspace's list, an app's settings and its link" {
+  let h = signed_in_host()
+  ma_cmd(h, MiniAppCmd::OpenApps)
+  debug_assert(h.core.mini_apps().loading, "the list is read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/apps", 200, "{\"data\":[" + MA_APP + "]}"), "list asked")
+  let v = h.core.mini_apps()
+  debug_assert(!v.loading && v.apps.length() == 1 && v.apps[0].name == "Standup Board", "listed")
+  ma_cmd(h, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/apps/a_board", 200, "{" + MA_APP.slice(1, MA_APP.length() - 1) + ",\"versions\":[{\"number\":2,\"state\":\"ready\",\"live\":true}]}"), "detail asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/apps/a_board/link", 200, "{\"token\":\"tok_1\",\"url\":\"https://comma.example/a/tok_1\"}"), "the owner's link asked")
+  match h.core.mini_app_detail("a_board") {
+    Some(d) => debug_assert(d.status == "ready" && d.versions.length() == 1 && (match d.link { Some(l) => l.token == "tok_1"; None => false }), "detail")
+    None => debug_assert(false, "no detail")
+  }
+  // A change answered with the app shows in the list; a revoked link shows none.
+  ma_cmd(h, MiniAppCmd::Disable("a_board"))
+  debug_assert(h.core.mini_apps().busy == ["a_board"], "busy while it changes")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/apps/a_board/disable", 200, MA_APP.replace("\"active\"", "\"disabled\"")), "disable asked")
+  debug_assert(h.core.mini_apps().apps[0].status == "disabled" && h.core.mini_apps().busy.length() == 0, "disabled")
+  ma_cmd(h, MiniAppCmd::LinkRevoke("a_board"))
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/apps/a_board/link", 200, "null"), "revoke asked")
+  match h.core.mini_app_detail("a_board") {
+    Some(d) => debug_assert(d.link.is_none(), "no link")
+    None => debug_assert(false, "no detail")
+  }
+  // A link's token resolves to its app.
+  ma_cmd(h, MiniAppCmd::ResolveLink("tok_9"))
+  debug_assert(h.respond("GET", "/v1/comma/apps/links/tok_9", 200, "{\"app\":" + MA_APP + ",\"version\":2}"), "resolve asked")
+  match h.core.mini_app_link("tok_9") {
+    Some(MiniAppLinkStatus::LinkResolved(a, v)) => debug_assert(a.id == "a_board" && v == 2L, "resolved")
+    _ => debug_assert(false, "not resolved")
+  }
+}
+
+test "mini apps: a session opens through its access path and reads its bundle, kept by digest" {
+  let h = ma_opened()
+  debug_assert(ma_sent_header(h, "/v1/comma/apps/a_board/open", "x-comma-app-via") == "workspace/ws_1", "the access path")
+  match h.core.mini_app_session("k") {
+    Some(s) => debug_assert(s.status == MiniAppSessionStatus::SessionOpen && s.capabilities.contains("identity.basic") && s.grants == ["identity.basic"] && s.backend, "open")
+    None => debug_assert(false, "no session")
+  }
+  ma_cmd(h, MiniAppCmd::LoadBundle("k"))
+  let tar_bytes = comma_protocol::mini_app_pack([("index.html", "<h1>Board</h1>"), ("app.js", "comma.viewer()")])
+  debug_assert(ma_sent_header(h, "/v1/comma/workspaces/ws_1/apps/a_board/versions/2/bundle", "accept") == "application/x-tar", "the bundle as a tar")
+  debug_assert(h.respond_bytes("GET", "/v1/comma/workspaces/ws_1/apps/a_board/versions/2/bundle", 200, tar_bytes), "bundle asked")
+  match h.core.mini_app_files("k") {
+    Some(files) => debug_assert(files.length() == 2 && files[0].path == "index.html", "files")
+    None => debug_assert(false, "no files")
+  }
+  // A second session of the same digest reads nothing again.
+  ma_cmd(h, MiniAppCmd::OpenSession("k2", "main", "a_board", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "mac", None))
+  debug_assert(h.respond("POST", "/v1/comma/apps/a_board/open", 200, ma_open_json(false)), "opened again")
+  ma_cmd(h, MiniAppCmd::LoadBundle("k2"))
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_1/apps/a_board/versions/2/bundle"), "kept")
+  debug_assert(h.core.mini_app_files("k2").is_some(), "from the cache")
+  // A bundle without index.html fails.
+  let h2 = ma_opened()
+  ma_cmd(h2, MiniAppCmd::LoadBundle("k"))
+  debug_assert(h2.respond_bytes("GET", "/v1/comma/workspaces/ws_1/apps/a_board/versions/2/bundle", 200, comma_protocol::mini_app_pack([("app.js", "x")])), "bad bundle asked")
+  match h2.core.mini_app_session("k") {
+    Some(s) => debug_assert(s.bundle != MiniAppBundleStatus::BundleReady && h2.core.mini_app_files("k").is_none(), "refused")
+    None => debug_assert(false, "no session")
+  }
+}
+
+test "mini apps: the broker allows what the manifest asks and the viewer granted, and refuses the rest" {
+  let h = ma_opened()
+  let viewer = ma_invoke(h, "c1", "viewer", "{}")
+  debug_assert(ma_status(viewer) == "done:" && viewer.get("value").unwrap_or(json::Json::Null).get_str("name") == Some("Lin"), "viewer granted once")
+  debug_assert(ma_status(ma_invoke(h, "c2", "ai.chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")) == "error:not_granted", "not in the manifest")
+  debug_assert(ma_status(ma_invoke(h, "c3", "made.up", "{}")) == "error:unsupported", "no such op")
+  debug_assert(ma_status(ma_invoke(h, "c4", "storage.user.get", "{\"key\":\"a\"}")) == "error:unsupported", "no user storage in the manifest")
+  debug_assert(ma_status(ma_invoke(h, "c5", "web.search", "{\"query\":\"q\"}")) == "grant:web.search", "a Once grant asked first")
+  debug_assert(ma_status(ma_invoke(h, "c6", "links.open", "{\"url\":\"http://example.com\"}")) == "error:invalid", "args checked before the confirm")
+  debug_assert(ma_status(ma_invoke(h, "c7", "links.open", "{\"url\":\"https://example.com\"}")) == "confirm:links.open", "an Each confirm")
+  debug_assert(ma_status(ma_invoke(h, "c8", "links.open", "{\"url\":\"https://example.com\"}", confirmed=true)) == "host:", "the host opens it")
+  // The grant is the Workspace's (the server keeps it), then the call goes again.
+  ma_cmd(h, MiniAppCmd::GrantAndInvoke("k", "web.search", "c9", "web.search", "{\"query\":\" pion \"}"))
+  debug_assert(h.respond("PUT", "/v1/comma/workspaces/ws_1/apps/a_board/grants", 200, MA_APP.replace("\"grants\":[\"identity.basic\"]", "\"grants\":[\"identity.basic\",\"web.search\"]")), "grant asked")
+  debug_assert(ma_sent_header(h, "/v1/comma/apps/a_board/web/search", "x-comma-app-via") == "workspace/ws_1", "the search through the access path")
+  for r in h.sent {
+    if r.req.path == "/v1/comma/apps/a_board/web/search" {
+      debug_assert(r.req.body == Some("{\"query\":\"pion\"}"), "the query trimmed")
+    }
+  }
+  debug_assert(h.respond("POST", "/v1/comma/apps/a_board/web/search", 200, "{\"results\":[{\"title\":\"Pion\",\"url\":\"https://example.com\",\"text\":\"t\",\"extra\":1}]}"), "search asked")
+  let found = ma_take(h, "c9")
+  debug_assert(ma_status(found) == "done:" && found.get("value").unwrap_or(json::Json::Null).at(0).unwrap_or(json::Json::Null).get_str("title") == Some("Pion"), "results")
+  // A guest may not use AI or search.
+  let g = ma_opened(guest=true)
+  debug_assert(ma_status(ma_invoke(g, "g1", "web.search", "{\"query\":\"q\"}")) == "error:signup_required", "guest search")
+  debug_assert(ma_status(ma_invoke(g, "g2", "tasks.propose", "{\"text\":\"x\"}")) == "error:unsupported", "guest tasks")
+  // No session, no call: the frame cannot name another.
+  ma_cmd(h, MiniAppCmd::Invoke("other", "x1", "viewer", "{}", false))
+  debug_assert(h.core.take_mini_app_answers("other").length() == 1, "refused, not run")
+}
+
+test "mini apps: device storage keeps values per app within its bounds, the server's through the access path" {
+  let h = ma_opened()
+  let put = ma_invoke(h, "d1", "storage.device.put", "{\"key\":\"notes/1\",\"value\":{\"text\":\"ship it\"}}")
+  debug_assert(ma_status(put) == "done:" && put.get("value").unwrap_or(json::Json::Null).get_i64("version") == Some(1L), "put")
+  debug_assert(ma_status(ma_invoke(h, "d2", "storage.device.put", "{\"key\":\"notes/1\",\"value\":1,\"ifVersion\":7}")) == "error:conflict", "ifVersion")
+  let got = ma_invoke(h, "d3", "storage.device.get", "{\"key\":\"notes/1\"}")
+  debug_assert(got.get("value").unwrap_or(json::Json::Null).get("value").unwrap_or(json::Json::Null).get_str("text") == Some("ship it"), "get")
+  let sb = StringBuilder::new()
+  for _i in 0..<33000 {
+    sb.write_string("x")
+  }
+  let big = sb.to_string()
+  debug_assert(ma_status(ma_invoke(h, "d4", "storage.device.put", "{\"key\":\"big\",\"value\":\"" + big + "\"}")) == "error:quota_exceeded", "32 KiB a value")
+  let listed = ma_invoke(h, "d5", "storage.device.list", "{\"prefix\":\"notes/\"}")
+  debug_assert(listed.get("value").unwrap_or(json::Json::Null).get_array("items").unwrap_or([]).length() == 1, "list")
+  debug_assert(ma_status(ma_invoke(h, "d6", "storage.device.delete", "{\"key\":\"notes/1\"}")) == "done:", "delete")
+  debug_assert(ma_status(ma_invoke(h, "d7", "storage.device.get", "{\"key\":\"notes/1\"}")) == "done:", "gone")
+  debug_assert(ma_status(ma_invoke(h, "d8", "storage.app.put", "{\"key\":\"/bad\",\"value\":1}")) == "error:invalid", "key checked")
+  ma_cmd(h, MiniAppCmd::Invoke("k", "d9", "storage.app.get", "{\"key\":\"board\"}", false))
+  debug_assert(ma_sent_header(h, "/v1/comma/apps/a_board/storage/app/board", "x-comma-app-via") == "workspace/ws_1", "app storage through the access path")
+  debug_assert(h.respond("GET", "/v1/comma/apps/a_board/storage/app/board", 404, "{\"error\":\"not_found\"}"), "get asked")
+  debug_assert(ma_status(ma_take(h, "d9")) == "done:", "a key not there is no value")
+}
+
+test "mini apps: the backend answers as itself, Comma's pause stops the app, the rate limit holds" {
+  let h = ma_opened()
+  ma_cmd(h, MiniAppCmd::Invoke("k", "b1", "backend.fetch", "{\"path\":\"/api/items?x=1\",\"method\":\"post\",\"body\":\"{}\",\"headers\":{\"Content-Type\":\"application/json\"}}", false))
+  debug_assert(ma_sent_header(h, "/v1/comma/apps/a_board/backend/api/items?x=1", "x-comma-app-method") == "POST", "the backend's method")
+  debug_assert(h.respond("POST", "/v1/comma/apps/a_board/backend/api/items", 418, "teapot"), "backend asked")
+  let b = ma_take(h, "b1")
+  debug_assert(ma_status(b) == "done:" && b.get("value").unwrap_or(json::Json::Null).get_i64("status") == Some(418L), "the backend's own answer")
+  debug_assert(ma_status(ma_invoke(h, "b2", "backend.fetch", "{\"path\":\"../x\"}")) == "error:invalid", "inside the backend")
+  ma_cmd(h, MiniAppCmd::Invoke("k", "b3", "backend.fetch", "{\"path\":\"/x\"}", false))
+  debug_assert(h.respond("POST", "/v1/comma/apps/a_board/backend/x", 402, "{\"error\":\"app_paused\"}"), "paused")
+  debug_assert(ma_status(ma_take(h, "b3")) == "error:app_paused", "paused")
+  debug_assert(ma_status(ma_invoke(h, "b4", "viewer", "{}")) == "error:app_paused", "every call stops")
+  let r = ma_opened()
+  let mut limited = 0
+  for i in 0..<61 {
+    if ma_status(ma_invoke(r, "r" + i.to_string(), "viewer", "{}")) == "error:rate_limited" {
+      limited = limited + 1
+    }
+  }
+  debug_assert(limited == 1, "60 a minute")
+  r.advance(60001L)
+  debug_assert(ma_status(ma_invoke(r, "r61", "viewer", "{}")) == "done:", "the next minute")
+}
+
+test "mini apps: answers carry no bearer, and another account starts from nothing" {
+  let h = ma_opened()
+  let _ = ma_invoke(h, "v", "viewer", "{}")
+  debug_assert(!comma_protocol::encode(h.core.mini_app_init("k").unwrap_or(json::Json::Null)).contains("bearer-1"), "no bearer in the init")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.mini_app_session("k").is_none(), "nothing runs on")
+}

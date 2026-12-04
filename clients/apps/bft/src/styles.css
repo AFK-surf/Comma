@@ -1956,6 +1956,12 @@ p.bft-health-reasons {
   font-size: 12.5px;
 }
 
+.bft-step-bullets {
+  margin: 2px 0 0;
+  padding: 0 0 0 16px;
+  list-style: disc;
+}
+
 .bft-step-kv {
   font-size: 12.5px;
 }
@@ -4954,4 +4960,105 @@ p.bft-health-reasons {
     justify-items: start;
     text-align: start;
   }
+}
+
+/* Agent Swarm requests under strict governance: an owner's queue or the
+   caller's own, above the Agent Swarms. Natural height up to about half the
+   column, then the rows scroll inside. */
+.bft-requests-panel {
+  flex: 0 1 auto;
+  max-height: 46%;
+}
+
+.bft-requests-scroll {
+  overflow: auto;
+}
+
+.bft-requests-filter {
+  margin-left: auto;
+}
+
+.bft-requests-notice {
+  flex: none;
+  border-bottom: 1px solid var(--bft-line);
+}
+
+/* Two-line cells: everything sits on the first line of text. */
+.bft-requests td {
+  vertical-align: top;
+}
+
+.bft-table .bft-col-person {
+  width: 18%;
+}
+
+.bft-table .bft-col-request-status {
+  width: 132px;
+}
+
+.bft-table .bft-col-request-status-wide {
+  width: 32%;
+}
+
+.bft-table .bft-col-request-actions {
+  width: 184px;
+  text-align: right;
+}
+
+/* An owner's note on a decision is read whole, not cut at the column's edge. */
+.bft-requests .bft-request-note {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* 28px buttons centered on the row's 13px first line. */
+.bft-row-actions {
+  display: inline-flex;
+  gap: 8px;
+  margin-block: -4px;
+  vertical-align: top;
+}
+
+@container (max-width: 860px) {
+  .bft-requests .bft-col-lead {
+    display: none;
+  }
+}
+
+@container (max-width: 560px) {
+  .bft-requests .bft-col-person {
+    display: none;
+  }
+}
+
+/* A Swarm's name, then the tag of a restricted kind. */
+.bft-swarm-name {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.bft-swarm-name .bft-link {
+  min-width: 0;
+}
+
+.bft-governance-effects {
+  color: var(--bft-text-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.bft-governance-effects p {
+  margin: 0;
+}
+
+.bft-governance-effects ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  list-style: disc;
+}
+
+.bft-governance-effects li + li {
+  margin-top: 2px;
 }

@@ -21,6 +21,7 @@ defmodule SalixStore.Stations.Events do
   def group_topic(group_id), do: "comma_station_ws:" <> group_id
   def presence_topic(group_id), do: "comma_station_presence:" <> group_id
   def keys_topic, do: "comma_station_keys"
+  def profiles_topic(tenant_id), do: "comma_station_profiles:" <> tenant_id
   def cmft_mode_topic, do: "cmft:mode_changed"
 
   def subscribe(topic), do: Phoenix.PubSub.subscribe(pubsub(), topic)
@@ -54,6 +55,13 @@ defmodule SalixStore.Stations.Events do
   end
 
   def keys_changed, do: broadcast(keys_topic(), {:comma_station_keys, :changed})
+
+  @doc "A tenant's workspace accounts changed: connected stations re-read their lent profiles."
+  def profiles_changed(tenant_id) when is_binary(tenant_id) do
+    if SystemsRuntime.Proc.whereis(@pubsub),
+      do: broadcast(profiles_topic(tenant_id), {:comma_station_profiles, :changed}),
+      else: :ok
+  end
 
   @doc "Cluster-wide CMFT execution mode change for a Salix Group."
   def cmft_mode_changed(group_id, mode) when is_binary(group_id) and mode in ["cloud", "cmft"],

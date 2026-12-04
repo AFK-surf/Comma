@@ -545,12 +545,15 @@ class MessageLayoutPrecomputer(
         val isCard = !message.cardKind.isNullOrBlank() && !isPhotoContent && !isTransientStatus
         val isBrief = message.cardKind == TimelineBlockKinds.TASK_BRIEF
         val contents = MessageContentParser.parse(message, statusLabels, jsonParser)
-        // An agent message in the chat is a grey bubble, mirroring the user's; images alone are not. Another person's
+        // An agent message in the chat is a grey bubble, mirroring the user's; images and standalone tables are not
+        // (tables span the full conversation width with their own border and no bubble tail). Another person's
         // message in a Task together (`otherWriterId != null`) is a speaker's, so it keeps its bubble on the task page
         // too. Multi-session worker rows carry `otherWriterName` for their session label with `otherWriterId == null`
         // and must stay flat text when `bubbles == false`.
+        val standaloneTable = role == ChatRole.AGENT && message.cardKind == null && message.otherWriterId == null &&
+            contents.size == 1 && contents[0] is MessageContent.Table
         val agentBubble = (bubbles || message.otherWriterId != null) && role == ChatRole.AGENT && message.cardKind == null &&
-            contents.any { it !is MessageContent.Image }
+            contents.any { it !is MessageContent.Image } && !standaloneTable
         val speakerBubble = role == ChatRole.USER || agentBubble
         val horizontalPadding = when {
             isCard -> dp(16f)

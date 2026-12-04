@@ -34,7 +34,7 @@ defmodule SalixAgent.Tools.Calendar do
     do: run(&Calendar.update_context/2, args, ctx, "calendar.update_context")
 
   def create_event(args, ctx) do
-    principal_ref = ctx |> Map.get(:trusted_origin, %{}) |> Map.get("principal_ref")
+    principal_ref = (SalixStore.ActingPerson.person!(ctx) || %{}) |> Map.get("principal_ref")
     creation_request_id = creation_request_id(ctx)
 
     case Calendar.create_event(
@@ -55,7 +55,7 @@ defmodule SalixAgent.Tools.Calendar do
   end
 
   def issue_feed_link(_args, ctx) do
-    principal_ref = ctx |> Map.get(:trusted_origin, %{}) |> Map.get("principal_ref")
+    principal_ref = (SalixStore.ActingPerson.person!(ctx) || %{}) |> Map.get("principal_ref")
 
     case Calendar.issue_feed_link(ctx.agent_id, principal_ref) do
       {:ok, result} ->
@@ -76,7 +76,7 @@ defmodule SalixAgent.Tools.Calendar do
   # create_event calls. Key idempotency by the trusted source message plus the
   # exact tool call so each is its own Event; fail closed if either is missing.
   defp creation_request_id(ctx) do
-    source = Map.get(ctx, :source_message_id)
+    source = SalixStore.ActingPerson.source_message_id(ctx)
     tool_call = Map.get(ctx, :tool_call_id)
 
     if is_binary(source) and source != "" and is_binary(tool_call) and tool_call != "",
@@ -92,7 +92,7 @@ defmodule SalixAgent.Tools.Calendar do
   end
 
   defp read(fun, args, ctx, name) do
-    principal_ref = ctx |> Map.get(:trusted_origin, %{}) |> Map.get("principal_ref")
+    principal_ref = (SalixStore.ActingPerson.person!(ctx) || %{}) |> Map.get("principal_ref")
 
     case fun.(ctx.agent_id, JSON.stringify(args), principal_ref) do
       {:ok, result} -> Jason.encode!(result)

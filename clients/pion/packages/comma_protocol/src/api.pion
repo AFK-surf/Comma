@@ -1,0 +1,256 @@
+// Requests to the Comma API as `clients/packages/core/src/api.ts` and `chat/http.ts` make them: the headers every
+// request carries, how a refusal is read (and which refusals are the session's), the routes, and the bodies.
+
+import "json"
+import "url"
+
+// `REQUEST_TIMEOUT_MS` (api.ts:21) and the auth endpoints' 5 s (electron-lifecycle.ts:62).
+pub let REQUEST_TIMEOUT_MS : Int64 = 30000L
+pub let AUTH_REQUEST_TIMEOUT_MS : Int64 = 5000L
+
+// `CLIENT_CAPABILITIES` (api.ts:36).
+pub let CLIENT_CAPABILITIES : String = "device-plugins,blender-plugin"
+
+// `ClientIdentity` (host.ts:718).
+pub struct ClientIdentity {
+  // electron | android | ios | web
+  pub kind : String
+  // macos | windows | linux | ios | android | unknown
+  pub platform : String
+  pub version : Option[String]
+}
+
+// `clientHeaders` (api.ts:39): capabilities first, then `x-comma-client: kind/platform[/version]`.
+pub fn client_headers(client : Option[ClientIdentity]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = [("x-comma-client-capabilities", CLIENT_CAPABILITIES)]
+  match client {
+    Some(c) => {
+      let v = match c.version {
+        Some(ver) => c.kind + "/" + c.platform + "/" + ver
+        None => c.kind + "/" + c.platform
+      }
+      out.push(("x-comma-client", v))
+    }
+    None => ()
+  }
+  out
+}
+
+pub fn header_value(headers : Array[(String, String)], name : String) -> Option[String] {
+  let lower = ascii_lower(name)
+  for h in headers {
+    if ascii_lower(h.0) == lower {
+      return Some(h.1)
+    }
+  }
+  None
+}
+
+// `errorCode` (api.ts:56): `{error: "code"}` or `{error: {code}}`.
+pub fn error_code(body : Option[json::Json]) -> Option[String] {
+  match body {
+    Some(b) =>
+    match b.get("error") {
+      Some(json::Json::Str(s)) => Some(s)
+      Some(e) => e.get_str("code")
+      None => None
+    }
+    None => None
+  }
+}
+
+// What a refusal says of the session (`#refusal`, api.ts:404): a 401 always; a 409 only with `session_changed` or
+// `session_product_lease_unavailable`.
+pub enum SessionRefusal {
+  NotSession
+  Unauthorized
+  SessionChanged
+}
+
+pub fn session_refusal(status : Int, body : Option[json::Json]) -> SessionRefusal {
+  if status == 401 {
+    return SessionRefusal::Unauthorized
+  }
+  if status == 409 {
+    match error_code(body) {
+      Some(c) =>
+      if c == "session_changed" || c == "session_product_lease_unavailable" {
+        return SessionRefusal::SessionChanged
+      }
+      None => ()
+    }
+  }
+  SessionRefusal::NotSession
+}
+
+// The core's error for a failed request (`CoreError`): its code, message and status.
+pub struct ApiError {
+  pub code : String
+  pub message : String
+  pub status : Option[Int]
+}
+
+pub fn api_network_error(message : String) -> ApiError {
+  ApiError::{ code: "network", message, status: None }
+}
+
+pub fn api_timeout(method : String, path : String) -> ApiError {
+  ApiError::{ code: "timeout", message: method + " " + path_shape(path) + " took too long", status: None }
+}
+
+pub fn api_signed_out() -> ApiError {
+  ApiError::{ code: "signed_out", message: "The session ended before the answer came.", status: None }
+}
+
+// `#refusal`'s error: the server's code, else `http_<status>`.
+pub fn api_refusal(method : String, path : String, status : Int, body : Option[json::Json]) -> ApiError {
+  match error_code(body) {
+    Some(c) => ApiError::{ code: c, message: c, status: Some(status) }
+    None =>
+    ApiError::{
+      code: "http_" + status.to_string(),
+      message: method + " " + path_shape(path) + " answered " + status.to_string(),
+      status: Some(status),
+    }
+  }
+}
+
+pub fn api_bad_response(method : String, path : String, detail : String, status : Int) -> ApiError {
+  ApiError::{ code: "bad_response", message: method + " " + path_shape(path) + ": " + detail, status: Some(status) }
+}
+
+fn is_word_segment(seg : String) -> Bool {
+  // /^(v1|[a-z]+(-[a-z]+)*)$/
+  if seg == "v1" {
+    return true
+  }
+  if seg.length() == 0 {
+    return false
+  }
+  let mut prev_dash = true
+  for i in 0..<seg.length() {
+    let c = seg.code_unit_at(i)
+    if c == 45 {
+      if prev_dash {
+        return false
+      }
+      prev_dash = true
+    } else if c >= 97 && c <= 122 {
+      prev_dash = false
+    } else {
+      return false
+    }
+  }
+  !prev_dash
+}
+
+// `pathShape` (api.ts:441): the route without identifiers, for messages.
+pub fn path_shape(path : String) -> String {
+  let q = path.index_of("?")
+  let p = if q >= 0 { path.slice(0, q) } else { path }
+  let parts = p.split("/")
+  let sb = StringBuilder::new()
+  for i, seg in parts {
+    if i > 0 {
+      sb.write_string("/")
+    }
+    if seg == "" || is_word_segment(seg) {
+      sb.write_string(seg)
+    } else {
+      sb.write_string(":id")
+    }
+  }
+  sb.to_string()
+}
+
+// `encodeURIComponent` of one id in a route (`route` template, api.ts:452).
+pub fn enc(id : String) -> String {
+  url::percent_encode(id, url::EncodeSet::Component)
+}
+
+// --- Routes ------------------------------------------------------------------------------------------------------
+
+pub let WORKSPACES_PATH : String = "/v1/comma/workspaces"
+pub let BOOTSTRAP_PATH : String = "/v1/comma/me/bootstrap"
+pub let PROFILE_PATH : String = "/v1/comma/me/profile"
+
+// `STREAM_MESSAGE_LIMIT` (chat/http.ts:54) and `mutationQuery`.
+pub let STREAM_MESSAGE_LIMIT : Int = 24
+
+pub fn conversation_path(group : String, conversation : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/conversations/" + enc(conversation)
+}
+
+// `listMessages` (chat/http.ts:316).
+pub fn messages_path(group : String, conversation : String, limit : Int, before : Option[Int64], after : Option[Int64]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(conversation_path(group, conversation))
+  sb.write_string("/messages?limit=")
+  sb.write_string(limit.to_string())
+  match before {
+    Some(b) => sb.write_string("&before=" + b.to_string())
+    None => ()
+  }
+  match after {
+    Some(a) => sb.write_string("&after=" + a.to_string())
+    None => ()
+  }
+  sb.to_string()
+}
+
+// `sendMessage` (chat/http.ts:466).
+pub fn send_message_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/messages?message_limit=" + STREAM_MESSAGE_LIMIT.to_string()
+}
+
+// `streamConversationEvents` (chat/http.ts:505).
+pub fn conversation_events_path(group : String, conversation : String, after_seq : Option[Int64]) -> String {
+  let base = conversation_path(group, conversation) + "/events?message_limit=" + STREAM_MESSAGE_LIMIT.to_string()
+  match after_seq {
+    Some(s) => base + "&after_seq=" + s.to_string()
+    None => base
+  }
+}
+
+// `streamConversationListEvents` (chat/http.ts:517).
+pub fn conversation_list_events_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/conversations/events"
+}
+
+// The Task list (tasks.ts:569), `LIMIT` 50, archived included.
+pub let TASK_LIST_LIMIT : Int = 50
+
+pub fn task_list_path(group : String, cursor : Option[String]) -> String {
+  let base = "/v1/comma/groups/" + enc(group) + "/conversations?archive=include&limit=" + TASK_LIST_LIMIT.to_string()
+  match cursor {
+    Some(c) => base + "&cursor=" + enc(c)
+    None => base
+  }
+}
+
+// `ensureGroupChat` (chat/http.ts:254): the workspace's assistant chat.
+pub fn assistant_chat_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/assistant-chat"
+}
+
+// `sendMessage`'s body for a text message (chat/http.ts:466): `{message:{type,text}, client_request_id, ...}`.
+pub fn send_text_body(
+  text : String,
+  client_request_id : String,
+  reply_to_message_id : Option[String],
+  client_timezone : Option[String],
+) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [
+    ("message", jobj([("type", jstr("text")), ("text", jstr(text))])),
+    ("client_request_id", jstr(client_request_id)),
+  ]
+  match reply_to_message_id {
+    Some(r) => pairs.push(("reply_to_message_id", jstr(r)))
+    None => ()
+  }
+  match client_timezone {
+    Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
+    None => ()
+  }
+  jobj(pairs)
+}

@@ -634,7 +634,7 @@ defmodule SalixAgent.Tools.Migration do
   # provider channel member, a schedule, a Loop or another agent. In Comma
   # that person is the Workspace owner.
   defp requested_by_person?(ctx) do
-    origin = Map.get(ctx, :trusted_origin) || Map.get(ctx, "trusted_origin")
+    origin = SalixStore.ActingPerson.origin(ctx)
 
     match?({:comma_user, _}, SalixAgent.Principal.from_origin(origin)) and
       SalixAgent.Principal.human_authored?(origin)

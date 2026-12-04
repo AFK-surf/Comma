@@ -452,23 +452,21 @@ defmodule SalixAgent.Round do
 
       %{
         "source_ids" => source_message_ids,
-        "source_message_id" => source_message_id,
-        "trusted_origin" => trusted_origin,
         "scope" => visible_reply_scope,
         "phase" => visible_reply_phase,
         "guard" => visible_reply_guard,
         "repair" => repair_request?
       } = view
 
+      activation_origins = current_turn_trusted_origins(session, source_message_ids)
+
       session_config =
         SalixAgent.PlatformCapabilities.scope_config(session_config, %{
           agent_id: context.agent_id,
           session_id: session_id,
           role: session_config.role,
-          source_message_id: source_message_id,
           source_message_ids: source_message_ids,
-          reply_source_scope: SalixAgent.TerminalReply.source_scope(session),
-          trusted_origin: trusted_origin
+          trusted_origins: activation_origins
         })
 
       activation_delta =
@@ -476,7 +474,7 @@ defmodule SalixAgent.Round do
           activation_delta,
           session,
           session_config.tool_disclosure,
-          trusted_origin
+          activation_origins
         )
 
       context =
@@ -1724,12 +1722,11 @@ defmodule SalixAgent.Round do
           })
 
         # A refused `end_turn` or premature send (`FollowupReplyGuard`,
-        # `UnansweredPersonGuard`, `ProactiveHandoffGuard`) is recorded as the
+        # `ProactiveHandoffGuard`) is recorded as the
         # model made it; only dispatch runs its guidance.
         spec =
           case spec["record_calls"] ||
                  SalixAgent.FollowupReplyGuard.model_calls(calls) ||
-                 SalixAgent.UnansweredPersonGuard.model_calls(calls) ||
                  SalixAgent.ProactiveHandoffGuard.model_calls(calls) do
             nil -> spec
             recorded -> Map.put(spec, "record_calls", recorded)
@@ -1797,28 +1794,30 @@ defmodule SalixAgent.Round do
   defp tool_context(host, session, terminal_decision_outcome) do
     config = host.guard_tool_config
     source_message_ids = host.source_message_ids
-    {source_message_id, trusted_origin} = current_turn_source(session, source_message_ids)
+    activation_origins = current_turn_trusted_origins(session, source_message_ids)
+    context_only = context_only_source_ids(session, source_message_ids)
 
     %{
       model_supports_images: llm_opt(host.llm_opts, :supports_images) == true,
       agent_id: host.context.agent_id,
       session_id: host.session_id,
-      # Keep the singular current wakeable authority for provider calls while
-      # carrying the full activation provenance set.
-      source_message_id: source_message_id,
+      # Who the activation acts for before a call names anyone
+      # (`SalixStore.ActingPerson`); `ToolCallProvenance.bind_person` binds
+      # each call from the full provenance set below.
+      acting: SalixAgent.ToolCallProvenance.activation_acting(activation_origins),
       source_message_ids: source_message_ids,
-      reply_source_scope: SalixAgent.TerminalReply.source_scope(session),
-      trusted_origin: trusted_origin,
-      trusted_origins: current_turn_trusted_origins(session, source_message_ids),
+      trusted_origins: activation_origins,
       # Staged `no_wake` context that rode in with this activation: it asks
       # nothing, so it names no requester (`SalixAgent.Tools.GroupSearch`).
-      context_only_source_message_ids: context_only_source_ids(session, source_message_ids),
+      context_only_source_message_ids: context_only,
+      # The same context next to the input that woke this activation: it
+      # neither grants nor restricts what the activation may do
+      # (`SalixIM.Provider.passive_source_ids/1`).
+      passive_source_message_ids:
+        InternalSession.passive_source_ids(source_message_ids, context_only),
       # Whether the current person still waits for a reply decides whether a
       # Task created now is theirs (`SalixAgent.Tools.TaskCard`).
       pending_reply_targets: SalixAgent.ProviderReplyObligation.pending(session),
-      # People queued behind an activation whose own people all had their
-      # reply: only answering, delegating or ending runs (`QueueYieldGuard`).
-      queued_people_after_answer: SalixAgent.QueueYieldGuard.check(session, config[:role]),
       triage_scopes:
         SalixAgent.OrganizationScopes.of(
           session,
@@ -1876,25 +1875,28 @@ defmodule SalixAgent.Round do
 
   defp run_tools(host, calls, %{"mode" => "runtime_failure_notice", "aid" => aid}) do
     current = loop_state(host.context)
+    # The kernel builds the scope `guardNotice` reserved the notices under.
+    scope = InternalSession.query(current, :notice_reply_scope, {aid, nil, nil})
 
-    ctx =
-      current
-      |> SalixAgent.GuardFailureReply.context(host.guard_tool_config, host.context)
-      |> Map.merge(%{runtime_failure_delivery: true, trace_ctx: host.trace_ctx})
-      |> Map.put(:assistant_message_id, aid)
+    # Each notice goes to one person, under that person's own context.
+    {results, pending, billing} =
+      Enum.reduce(calls, {[], [], host.billing_context}, fn call, {results, pending, _billing} ->
+        ctx =
+          current
+          |> SalixAgent.GuardFailureReply.context(
+            host.guard_tool_config,
+            host.context,
+            SalixAgent.GuardFailureReply.entry(current, call)
+          )
+          |> Map.merge(%{runtime_failure_delivery: true, trace_ctx: host.trace_ctx})
+          |> Map.put(:assistant_message_id, aid)
+          |> Map.put(:terminal_reply_context, scope)
 
-    # The kernel builds the scope `guardNotice` authorized the notice under.
-    router = ctx[:role] == "router" and SalixAgent.TerminalReply.canonical_router?(current)
+        {call_results, call_pending} = SessionToolDispatch.execute_with_async_window([call], ctx)
+        {results ++ call_results, pending ++ call_pending, ctx.billing_context}
+      end)
 
-    ctx =
-      Map.put(
-        ctx,
-        :terminal_reply_context,
-        InternalSession.query(current, :notice_reply_scope, {aid, ctx[:role], router})
-      )
-
-    {results, pending} = SessionToolDispatch.execute_with_async_window(calls, ctx)
-    {%{host | async_pending: pending, billing_context: ctx.billing_context}, results}
+    {%{host | async_pending: pending, billing_context: billing}, results}
   end
 
   # The Condensed Workspace check runs while this response's tools run.
@@ -3141,12 +3143,6 @@ defmodule SalixAgent.Round do
   # Group context may contain identified no-wake user-role carriers. Preserve
   # them in the activation-wide provenance set, but never let one replace the
   # last wakeable source used for provider provenance and status.
-  defp current_turn_source(session, source_message_ids)
-       when is_list(source_message_ids) and source_message_ids != [],
-       do: InternalSession.query(session, :current_turn_source, source_message_ids)
-
-  defp current_turn_source(_session, _source_message_ids), do: {nil, nil}
-
   # ScheduledTaskFailure.tla models the activation-wide provenance set: a
   # later ordinary Task message must not erase an earlier due window, and two
   # overdue windows in one catch-up activation remain independently settleable.

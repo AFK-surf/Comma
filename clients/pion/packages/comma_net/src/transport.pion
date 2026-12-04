@@ -1,0 +1,118 @@
+// One HTTP exchange on its own connection, off the render thread. HTTPS goes through Pion's `std/tls`, the
+// platform's TLS stack (macOS Network.framework + Security.framework, Windows Schannel, Linux OpenSSL): the system
+// trust store and hostname verification, always on. Plain HTTP is allowed only to a loopback host (the dev channel's
+// local API); a bearer never crosses a network unencrypted.
+
+import "comma_tls"
+
+pub fn is_loopback_host(host : String) -> Bool {
+  host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+}
+
+enum Conn {
+  Plain(Int, comma_tls::Interrupt)
+  Secure(comma_tls::SecureConn)
+}
+
+fn conn_open(w : World, o : Origin, intr : comma_tls::Interrupt) -> Result[Conn, String] {
+  if o.scheme == "https" {
+    match comma_tls::secure_connect(w, o.host, o.port, intr) {
+      Ok(c) => Ok(Conn::Secure(c))
+      Err(e) => Err(e)
+    }
+  } else {
+    if !is_loopback_host(o.host) {
+      return Err("plain http is only for a loopback API, not " + o.host)
+    }
+    match comma_tls::plain_connect(w, o.host, o.port, intr) {
+      Ok(fd) => Ok(Conn::Plain(fd, intr))
+      Err(e) => Err(e)
+    }
+  }
+}
+
+fn conn_write(w : World, c : Conn, data : String) -> Result[Unit, String] {
+  match c {
+    Conn::Plain(fd, _) => if tcp_write(w, fd, data) < 0 { Err("write failed") } else { Ok(()) }
+    Conn::Secure(t) => comma_tls::secure_write(w, t, data)
+  }
+}
+
+fn conn_read(w : World, c : Conn) -> Bytes {
+  match c {
+    Conn::Plain(fd, _) => tcp_read(w, fd, 65536).to_bytes()
+    Conn::Secure(t) => comma_tls::secure_read(w, t)
+  }
+}
+
+fn conn_close(w : World, c : Conn) -> Unit {
+  match c {
+    Conn::Plain(fd, intr) => comma_tls::plain_close(w, fd, intr)
+    Conn::Secure(t) => comma_tls::secure_close(w, t)
+  }
+}
+
+// Sends `request` (its encoded bytes) and reads the answer, telling `on_event` each part as it arrives; `on_event`
+// answers false to stop (the core closed the stream or gave the request up). Firing `intr` from another thread ends a
+// connect, write or read under way at once (the socket is shut down), so a cancelled stream stops now rather than at
+// the server's next byte.
+pub fn exchange(
+  w : World,
+  o : Origin,
+  request : String,
+  intr : comma_tls::Interrupt,
+  on_event : (ResponseEvent) -> Bool,
+) -> Result[Unit, String] {
+  let c = conn_open(w, o, intr)?
+  match conn_write(w, c, request) {
+    Ok(_) => ()
+    Err(e) => {
+      conn_close(w, c)
+      return Err(e)
+    }
+  }
+  let reader = ResponseReader::new()
+  while !intr.fired() {
+    let data = conn_read(w, c)
+    let events = if data.length() == 0 {
+      match reader.close() {
+        Ok(evs) => evs
+        Err(e) => {
+          conn_close(w, c)
+          return Err(e)
+        }
+      }
+    } else {
+      match reader.feed(data) {
+        Ok(evs) => evs
+        Err(e) => {
+          conn_close(w, c)
+          return Err(e)
+        }
+      }
+    }
+    for e in events {
+      if !on_event(e) {
+        conn_close(w, c)
+        return Ok(())
+      }
+      match e {
+        ResponseEvent::End => {
+          conn_close(w, c)
+          return Ok(())
+        }
+        _ => ()
+      }
+    }
+    if data.length() == 0 {
+      break
+    }
+  }
+  conn_close(w, c)
+  Ok(())
+}
+
+// The platform TLS stack this build links (for diagnostics).
+pub fn tls_backend() -> String {
+  comma_tls::secure_backend()
+}

@@ -10,8 +10,6 @@ final class TranscriptEditor: NSObject, NSTextViewDelegate {
     enum Command {
         case send
         case cancel
-        /// Tab: the next workspace to send to.
-        case nextTarget
     }
 
     var onCommand: ((Command) -> Void)?
@@ -130,9 +128,8 @@ final class TranscriptEditor: NSObject, NSTextViewDelegate {
             onCommand?(.send)
         case #selector(NSResponder.cancelOperation(_:)):
             onCommand?(.cancel)
-        case #selector(NSResponder.insertTab(_:)):
-            onCommand?(.nextTarget)
-        case #selector(NSResponder.insertBacktab(_:)):
+        case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)):
+            // Tab types nothing here.
             break
         default:
             return false

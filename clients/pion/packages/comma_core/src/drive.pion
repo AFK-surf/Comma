@@ -1,0 +1,256 @@
+// Drive as Comma serves it to a client without a Drive node of its own (`clients/packages/core/src/drive/index.ts`
+// `#loadHosted` :1095 and the Task Files space, `drive/task-files.ts`): the workspace's hosted Drive (read-only) and
+// the files Agents attached to its Tasks, one folder per Task. A read takes the file's bytes: the hosted Drive's
+// (`/drive/file?path=`, at most 10 MB) or the Task file's message attachment.
+//
+// Bounds: one load at a time (a newer one makes an older one's answers stale); the Task files in at most 5 pages of
+// 200; one read in flight per file.
+
+import "comma_protocol"
+import "json"
+
+pub struct DriveView {
+  pub workspace_id : Option[String]
+  pub spaces : Array[DriveSpace]
+  pub files : Array[DriveFile]
+  // The hosted listing was cut short by the server.
+  pub truncated : Bool
+  pub loading : Bool
+  pub error : Option[String]
+}
+
+pub fn Core::drive(self : Core) -> DriveView {
+  let d = self.live.drive
+  let files : Array[DriveFile] = []
+  for f in d.hosted {
+    files.push(f)
+  }
+  for f in d.tasks {
+    files.push(f)
+  }
+  DriveView::{
+    workspace_id: self.current_workspace,
+    // The hosted space as the web reads it (drive/index.ts:1106) and the Task Files space (:127).
+    spaces: [
+      DriveSpace::{ id: comma_protocol::DRIVE_HOSTED_SPACE, name: "Drive", remote: true, writable: false },
+      DriveSpace::{ id: comma_protocol::DRIVE_TASK_FILES_SPACE, name: "", remote: true, writable: false },
+    ],
+    files,
+    truncated: d.truncated,
+    loading: d.loading_tree || d.loading_tasks,
+    error: d.error,
+  }
+}
+
+pub fn Core::drive_read(self : Core, file_id : String) -> Option[DriveRead] {
+  self.live.drive.reads.get(file_id)
+}
+
+pub fn Core::version_drive(self : Core) -> Int {
+  self.live.ver_drive
+}
+
+fn Core::bump_drive(self : Core) -> Unit {
+  self.live.ver_drive = self.live.ver_drive + 1
+}
+
+fn Core::refresh_drive(self : Core) -> Unit {
+  let w = match self.current_ws() {
+    Some(w) => w
+    None => return
+  }
+  let d = self.live.drive
+  if d.group != w.group_id {
+    // Another workspace: nothing of the one before shows.
+    d.hosted = []
+    d.tasks = []
+    d.task_rows = []
+    d.truncated = false
+    d.reads.clear()
+    d.group = w.group_id
+  }
+  d.epoch = d.epoch + 1
+  d.error = None
+  d.loading_tree = self.live_request("GET", comma_protocol::drive_tree_path(w.group_id), None, LiveReq::DriveTree(d.epoch))
+  d.task_rows = []
+  d.loading_tasks = self.live_request("GET", comma_protocol::task_files_path(w.group_id, None), None, LiveReq::TaskFiles(d.epoch, 0))
+  self.bump_drive()
+}
+
+fn folder_of(path : String) -> Option[String] {
+  let mut i = path.length() - 1
+  while i >= 0 {
+    if path.code_unit_at(i) == 47 {
+      return Some(path.slice(0, i))
+    }
+    i = i - 1
+  }
+  None
+}
+
+fn Core::on_drive_tree(self : Core, epoch : Int, r : Result[json::Json, String]) -> Unit {
+  let d = self.live.drive
+  if epoch != d.epoch {
+    return
+  }
+  d.loading_tree = false
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_drive_tree(v, "$") {
+      Ok(tree) => {
+        let files : Array[DriveFile] = []
+        for e in tree.entries {
+          if e.kind != "file" {
+            continue
+          }
+          files.push(DriveFile::{
+            // `driveFileIdFor` (drive/node-files.ts:29).
+            id: "synch:" + comma_protocol::DRIVE_HOSTED_SPACE + ":" + e.path,
+            space_id: comma_protocol::DRIVE_HOSTED_SPACE,
+            name: e.name,
+            folder_path: folder_of(e.path),
+            size: e.size.unwrap_or(0.0).to_int64(),
+            modified_at: (e.modified_at.unwrap_or(0.0) * 1000.0).to_int64(),
+            writable: false,
+            media_type: comma_protocol::drive_media_type(e.name),
+            source: DriveSource::Hosted(e.path),
+          })
+        }
+        d.hosted = files
+        d.truncated = tree.truncated
+      }
+      Err(e) => {
+        d.hosted = []
+        d.error = Some("bad_response: " + e.to_string())
+      }
+    }
+    Err(code) => {
+      // A failed listing shows nothing of the hosted Drive (drive/index.ts:1131).
+      d.hosted = []
+      d.error = Some(code)
+    }
+  }
+  self.bump_drive()
+}
+
+fn Core::on_task_files(self : Core, epoch : Int, page : Int, r : Result[json::Json, String]) -> Unit {
+  let d = self.live.drive
+  if epoch != d.epoch {
+    return
+  }
+  let fail = fn(code : String) {
+    // A failed read keeps what this Group showed (drive/index.ts:1169).
+    d.loading_tasks = false
+    d.error = Some(code)
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_task_files_page(v, "$") {
+      Ok(p) => {
+        for f in p.files {
+          d.task_rows.push(f)
+        }
+        match p.next_cursor {
+          Some(c) =>
+          if page + 1 < comma_protocol::TASK_FILES_MAX_PAGES {
+            d.loading_tasks = self.live_request("GET", comma_protocol::task_files_path(d.group, Some(c)), None, LiveReq::TaskFiles(epoch, page + 1))
+            if d.loading_tasks {
+              self.bump_drive()
+              return
+            }
+          }
+          None => ()
+        }
+        d.loading_tasks = false
+        d.tasks = task_drive_files(d.task_rows)
+      }
+      Err(e) => fail("bad_response: " + e.to_string())
+    }
+    Err(code) => fail(code)
+  }
+  self.bump_drive()
+}
+
+// `taskFileFor` (drive/task-files.ts:65).
+fn task_drive_files(rows : Array[comma_protocol::TaskFile]) -> Array[DriveFile] {
+  let folders = comma_protocol::task_folders(rows)
+  let out : Array[DriveFile] = []
+  for f in rows {
+    let name = comma_protocol::dashes(f.file_name)
+    out.push(DriveFile::{
+      id: "task:" + f.conversation_id + ":" + f.message_id + ":" + f.index.to_string(),
+      space_id: comma_protocol::DRIVE_TASK_FILES_SPACE,
+      name,
+      folder_path: folders.get(f.conversation_id),
+      size: f.size,
+      modified_at: f.created_at,
+      writable: false,
+      media_type: comma_protocol::drive_media_type(name),
+      source: DriveSource::TaskFile(f.conversation_id, f.message_id, f.index),
+    })
+  }
+  out
+}
+
+fn Core::drive_file(self : Core, id : String) -> Option[DriveFile] {
+  for f in self.live.drive.hosted {
+    if f.id == id {
+      return Some(f)
+    }
+  }
+  for f in self.live.drive.tasks {
+    if f.id == id {
+      return Some(f)
+    }
+  }
+  None
+}
+
+fn Core::read_drive_file(self : Core, id : String) -> Unit {
+  let d = self.live.drive
+  match d.reads.get(id) {
+    Some(DriveRead::Reading) => return
+    _ => ()
+  }
+  let f = match self.drive_file(id) {
+    Some(f) => f
+    None => return
+  }
+  if f.size > comma_protocol::DRIVE_HOSTED_READ_MAX.to_int64() {
+    d.reads.set(id, DriveRead::ReadFailed("too_large"))
+    self.bump_drive()
+    return
+  }
+  let path = match f.source {
+    DriveSource::Hosted(p) => comma_protocol::drive_file_path(d.group, p)
+    DriveSource::TaskFile(conv, msg, index) => comma_protocol::message_attachment_path(d.group, conv, msg, index.to_int())
+  }
+  if self.live_request("GET", path, None, LiveReq::DriveRead(id)) {
+    d.reads.set(id, DriveRead::Reading)
+  } else {
+    d.reads.set(id, DriveRead::ReadFailed("signed_out"))
+  }
+  self.bump_drive()
+}
+
+fn Core::on_drive_read(self : Core, id : String, r : Result[Bytes, String]) -> Unit {
+  let d = self.live.drive
+  match d.reads.get(id) {
+    Some(DriveRead::Reading) => ()
+    _ => return
+  }
+  match r {
+    Ok(b) =>
+    if b.length() > comma_protocol::DRIVE_HOSTED_READ_MAX {
+      d.reads.set(id, DriveRead::ReadFailed("too_large"))
+    } else {
+      let media = match self.drive_file(id) {
+        Some(f) => f.media_type
+        None => "application/octet-stream"
+      }
+      d.reads.set(id, DriveRead::Read(b, media))
+    }
+    Err(code) => d.reads.set(id, DriveRead::ReadFailed(code))
+  }
+  self.bump_drive()
+}

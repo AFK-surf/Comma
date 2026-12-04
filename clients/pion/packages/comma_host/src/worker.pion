@@ -1,0 +1,58 @@
+// The net worker: comma_net's host on its own thread (HTTPS/SSE, timers, the credential vault, the SQLite cache).
+// Everything it is given crosses as `Send` values (its inbox, the sink, where to keep things); its stores are opened
+// on its own thread and never leave it.
+
+import "comma_net"
+import "comma_store"
+import "ui"
+
+// Where the worker's results go: the window's event queue (it wakes the frame loop), or a plain channel (no window).
+pub enum Sink {
+  Frames(ui::EventQueue[comma_net::NetEvent])
+  Plain(Channel[comma_net::NetEvent])
+}
+
+pub fn Sink::put(self : Sink, ev : comma_net::NetEvent) -> Unit {
+  match self {
+    Sink::Frames(q) => q.emit(ev)
+    Sink::Plain(c) => c.send(ev)
+  }
+}
+
+// Where the device keeps the session and the cache: none (`memory`: a smoke test leaves nothing behind), or the
+// platform's (the login Keychain on macOS, a 0600 file elsewhere; the SQLite cache in `dir`).
+pub struct Place {
+  pub memory : Bool
+  pub dir : String
+  pub keychain_service : String
+}
+
+// Runs the host until the render thread sends `Quit`.
+pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place) -> Unit {
+  let (secrets, store) = open_stores(w, place)
+  let host = comma_net::NetHost::new(calls, secrets, store)
+  host.run(w, fn(ev : comma_net::NetEvent) -> Bool {
+    sink.put(ev)
+    true
+  })
+}
+
+fn open_stores(w : World, place : Place) -> (dyn comma_net::SecretStore, dyn comma_store::KvStore) {
+  if place.memory {
+    let s : dyn comma_net::SecretStore = comma_net::MemorySecretStore::new()
+    let k : dyn comma_store::KvStore = comma_store::MemoryStore::new()
+    return (s, k)
+  }
+  let _ = fs_mkdir_p(w, place.dir)
+  let secrets : dyn comma_net::SecretStore = if comma_net::keychain_available() {
+    comma_net::KeychainSecretStore::new(place.keychain_service)
+  } else {
+    comma_net::FileSecretStore::new(place.dir)
+  }
+  let store : dyn comma_store::KvStore = match comma_store::SqliteStore::open(place.dir + "/cache.sqlite") {
+    Ok(s) => s
+    // (an unreadable cache only costs the cold start: the app reads everything from the server again)
+    Err(_) => comma_store::MemoryStore::new()
+  }
+  (secrets, store)
+}

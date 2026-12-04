@@ -49,6 +49,20 @@ defmodule Comma.Workers.CollaborationPush do
 
   def enqueue_collaboration_invites(_), do: :ok
 
+  @doc """
+  Queues APNs pushes for seats a host's add invited at `invite` (its time): a
+  person invited again is pushed again.
+  """
+  def enqueue_collaboration_invites(ids, invite) when is_list(ids) and is_binary(invite) do
+    if APNs.configured?() do
+      for id <- ids, is_binary(id) and id != "" do
+        insert(%{"kind" => "collaboration_invite", "id" => id, "invite" => invite})
+      end
+    end
+
+    :ok
+  end
+
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"kind" => "task_request", "id" => id}}) do
     if APNs.configured?() do

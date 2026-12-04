@@ -1,0 +1,127 @@
+// `--shots <dir>`: the app drawn offscreen by Invar's renderer (`film::picture`: Metal on macOS, EGL/GLES3 on Linux),
+// light and dark, at 2x, with the faces the package carries (main.pion `use_fonts`).
+//
+// - `live-*`: comma_app's pages over the demo core (comma_bridge's demo), reached as a person reaches them, through the bridge:
+//   the email and the code typed (the core signs in), Home, Tasks' board, a task's conversation after a message sent
+//   (the reply streamed in), Settings.
+// - `fixture-*`: comma_app's own pictures on its fixture model, drawn as comma_ui_shots draws them (the same names), so
+//   the binary's pictures can be compared pixel for pixel with the package's.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "comma_ui"
+import "film"
+import "hostapi"
+import "view"
+
+// A signed-in demo app at `route` (Settings open on `tab`), its theme `dark`.
+fn live_app(dark : Bool, signed_in : Bool, route : comma_app_state::Route, tab : Option[comma_app_state::SettingsTab], send : String) -> comma_bridge::Bridge {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, platform_now(), comma_net::keychain_available()), w=1440.0, h=900.0)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  app.dispatch(comma_core::CoreCmd::SetTheme(if dark { comma_core::Theme::Dark } else { comma_core::Theme::Light }))
+  if signed_in {
+    b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+    b.act(comma_app_state::AppAction::SubmitEmail)
+    b.act(comma_app_state::AppAction::TypeCode("424242"))
+  }
+  match route {
+    comma_app_state::Route::Tasks(_, _, Some(id)) => {
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+      b.act(comma_app_state::AppAction::SelectTask(Some(id)))
+    }
+    comma_app_state::Route::Login | comma_app_state::Route::Home => ()
+    r => b.act(comma_app_state::AppAction::Navigate(r))
+  }
+  if send != "" {
+    b.act(comma_app_state::AppAction::Send(send))
+  }
+  match tab {
+    Some(t) => b.act(comma_app_state::AppAction::OpenSettings(t))
+    None => ()
+  }
+  b
+}
+
+pub fn shots(dir : String, faces : String) -> Int {
+  film::say("shots: faces " + faces)
+  let failed : Array[String] = []
+  let take = fn(path : String, w : Double, h : Double, dark : Bool, draw : (view::View) -> Unit) {
+    let ok = film::picture(draw, path=path, w=w, h=h, scale=2.0, dark=dark, at=1500.0, theme=comma_ui::ui_theme)
+    film::say("shots: " + path + " " + (if ok { "ok" } else { "failed" }))
+    if !ok {
+      failed.push(path)
+    }
+  }
+  let board = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
+  let live : Array[(String, Bool, comma_app_state::Route, Option[comma_app_state::SettingsTab], String)] = [
+    ("live-01-login", false, comma_app_state::Route::Login, None, ""),
+    ("live-02-home", true, comma_app_state::Route::Home, None, ""),
+    ("live-03-task-chat", true, comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), None, "把结论同步给 Kai"),
+    ("live-04-tasks", true, board, None, ""),
+    ("live-06-settings-appearance", true, comma_app_state::Route::Home, Some(comma_app_state::SettingsTab::Appearance), ""),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    for p in live {
+      let (name, signed_in, route, tab, send) = p
+      let b = live_app(dark, signed_in, route, tab, send)
+      take(dir + "/" + name + "-" + mode + ".png", 1440.0, 900.0, dark, fn(root : view::View) { comma_bridge::render_app(root, b) })
+    }
+  }
+  // (comma_ui_shots' app pages: the same models, the same names)
+  // Apps on the demo core: the Workspace's apps, and the Standup Board run (its session open, its bundle read; the
+  // system's web view is not drawn offscreen: its slot's place).
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    let apps = live_app(dark, true, comma_app_state::Route::Place(comma_app_state::Nav::Apps), None, "")
+    take(dir + "/live-07-apps-" + mode + ".png", 1440.0, 900.0, dark, fn(root : view::View) { comma_bridge::render_app(root, apps) })
+    let run = live_app(dark, true, comma_app_state::Route::Place(comma_app_state::Nav::Apps), None, "")
+    run.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+    take(dir + "/live-08-app-running-" + mode + ".png", 1440.0, 900.0, dark, fn(root : view::View) { comma_bridge::render_app(root, run) })
+  }
+  let fixture : Array[(String, Int)] = [
+    ("01-login-desktop", 0),
+    ("02-home-1440x900", 1),
+    ("03-chat-1440x900", 2),
+    ("04-tasks-list", 3),
+    ("04-tasks-detail", 4),
+    ("06-settings-appearance", 6),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    for p in fixture {
+      let (name, which) = p
+      comma_ui::set_dark(Some(dark))
+      take(dir + "/fixture-" + name + "-" + mode + ".png", 1440.0, 900.0, dark, fn(root : view::View) { fixture_page(root, which) })
+    }
+  }
+  let _ = hostapi::now()
+  if failed.length() > 0 { 1 } else { 0 }
+}
+
+// (comma_ui_shots main.pion app_page: page `which` on the fixture model)
+fn fixture_page(root : view::View, which : Int) -> Unit {
+  let route = match which {
+    0 => comma_app_state::Route::Login
+    3 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
+    4 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
+    _ => comma_app_state::Route::Home
+  }
+  let chat = if which == 2 { comma_app_state::fixture_home_chat() } else { [] }
+  let m = comma_app_state::AppModel::new(route=route, w=1440.0, h=900.0, chat=chat, platform=comma_app_state::Platform::Linux)
+  match which {
+    6 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance)) }
+    _ => ()
+  }
+  if comma_ui::is_dark() {
+    let _ = m.dispatch(comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Dark))
+  }
+  comma_ui::set_theme(None)
+  comma_app::app_root(root, m)
+}

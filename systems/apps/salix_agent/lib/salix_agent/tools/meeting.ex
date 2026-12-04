@@ -51,7 +51,7 @@ defmodule SalixAgent.Tools.Meeting do
     %{
       "role" => ctx[:role],
       "group_id" => ctx[:group_id],
-      "trusted_origin" => ctx[:trusted_origin],
+      "trusted_origin" => SalixStore.ActingPerson.origin(ctx),
       "trusted_origins" => ctx[:trusted_origins]
     }
   end
@@ -61,8 +61,8 @@ defmodule SalixAgent.Tools.Meeting do
       "agent_id" => ctx.agent_id,
       "group_id" => ctx[:group_id],
       "role" => ctx[:role],
-      "source_message_id" => ctx[:source_message_id],
-      "trusted_origin" => ctx[:trusted_origin]
+      # Who the call acts for, as a provider context carries it.
+      "acting" => SalixStore.ActingPerson.encode(SalixStore.ActingPerson.get(ctx))
     }
 
     run(&Meetings.join/3, [ctx.agent_id, JSON.stringify(args), tool_context], "meeting.join")
@@ -73,8 +73,8 @@ defmodule SalixAgent.Tools.Meeting do
       "agent_id" => ctx.agent_id,
       "group_id" => ctx[:group_id],
       "role" => ctx[:role],
-      "source_message_id" => ctx[:source_message_id],
-      "trusted_origin" => ctx[:trusted_origin]
+      # Who the call acts for, as a provider context carries it.
+      "acting" => SalixStore.ActingPerson.encode(SalixStore.ActingPerson.get(ctx))
     }
 
     run(&Meetings.leave/3, [ctx.agent_id, JSON.stringify(args), tool_context], "meeting.leave")

@@ -583,6 +583,19 @@ defmodule BillingCore.RepoCharges do
     end
   end
 
+  @doc """
+  Whether organization `org_id`'s pool window at `at` has a planned
+  allocation due by then and not yet granted: a charge at `at` waits for it
+  (`pool_window_grant_pending`), and the fee control does not decide an
+  empty pool then (`BillingCore.FeeControl`).
+  """
+  def pool_window_grant_pending?(repo, sql, org_id, at) do
+    case find_pool_window(repo, sql, org_id, at) do
+      %{id: window_id} -> has_pending_planned_allocation?(repo, sql, window_id, at)
+      nil -> false
+    end
+  end
+
   defp has_pending_planned_allocation?(repo, sql, window_id, metered_at) do
     sql.query!(
       repo,

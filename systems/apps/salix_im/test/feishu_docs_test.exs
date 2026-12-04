@@ -1263,7 +1263,10 @@ defmodule SalixIM.FeishuDocsTest do
           "connect_id" => @connect_id,
           "params" => %{},
           "tool_context" => %{
-            "trusted_origin" => principal_ref && %{"principal_ref" => principal_ref}
+            "acting" =>
+              SalixStore.ActingPerson.encode(
+                {:person, principal_ref && %{"principal_ref" => principal_ref}, nil}
+              )
           }
         })
       end

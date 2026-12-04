@@ -292,10 +292,8 @@ defmodule SalixAgent.InternalSession do
       when is_integer(limit) and limit > 0,
       do: query(session, :materialize_pending_input_events, limit)
 
-  def yieldable_provider_wait?(session), do: query(session, :yieldable_provider_wait?)
   def wait_identity(session), do: query(session, :wait_identity)
   def active_human_source_ids(session), do: query(session, :active_human_source_ids)
-  def active_unanswered_thread(session), do: query(session, :active_unanswered_thread)
 
   def needs_transcript_continuation?(session), do: query(session, :needs_transcript_continuation?)
   def visible_reply_repair_required?(session), do: query(session, :visible_reply_repair_required?)
@@ -388,8 +386,20 @@ defmodule SalixAgent.InternalSession do
   def current_turn_trusted_origins(session, source_ids) when is_list(source_ids),
     do: query(session, :current_turn_trusted_origins, source_ids)
 
-  def current_turn_source(session, source_ids) when is_list(source_ids),
-    do: query(session, :current_turn_source, source_ids)
+  @doc """
+  The sources that rode in as passive context: the `context_only` ids
+  (staged `no_wake` inputs) of an activation that another input woke. With
+  no waking input there is no passive context, so authorization keeps every
+  source. A CMFT Session stages every input `no_wake` only because the cloud
+  loop never runs it: there the inputs a call names are the ones it answers.
+  """
+  @spec passive_source_ids([String.t()], [String.t()]) :: [String.t()]
+  def passive_source_ids(source_ids, context_only)
+      when is_list(source_ids) and is_list(context_only) do
+    if Enum.any?(source_ids, &(&1 not in context_only)), do: context_only, else: []
+  end
+
+  def passive_source_ids(_source_ids, _context_only), do: []
 
   def async_result_by_seq(session, seq), do: query(session, :async_result_by_seq, seq)
 
@@ -405,8 +415,6 @@ defmodule SalixAgent.InternalSession do
 
   def completion_target(session, tool_call_id),
     do: query(session, :completion_target, tool_call_id)
-
-  def terminal_reply_source_scope(session), do: query(session, :terminal_reply_source_scope)
 
   def terminal_reply_matches?(session, binding),
     do: query(session, :terminal_reply_matches?, binding)
@@ -463,6 +471,19 @@ defmodule SalixAgent.InternalSession do
   def valid_activation_scope?(scope), do: stateless(:valid_activation_scope?, scope)
   def scopes_equivalent?(left, right), do: stateless(:scopes_equivalent?, {left, right})
   def normalize_obligation(raw), do: stateless(:normalize_obligation, raw)
+
+  @doc """
+  The egress fact of a send the provider confirmed (kernel
+  `provider_egress_event`): where it went and the call that sent it, or nil
+  for an operation that sends nothing.
+  """
+  def provider_egress_event(session_id, operation, params, result, tool_call_id, round \\ nil),
+    do:
+      stateless(
+        :provider_egress_event,
+        {session_id, operation, params, result, tool_call_id, round}
+      )
+
   def obligation_key(target), do: stateless(:obligation_key, target)
   def recovery_policy(args), do: stateless(:recovery_policy, args)
   def presentation_policy(operation, args), do: stateless(:presentation_policy, {operation, args})

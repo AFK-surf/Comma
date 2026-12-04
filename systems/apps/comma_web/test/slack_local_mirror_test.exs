@@ -819,7 +819,7 @@ defmodule CommaWeb.SlackLocalMirrorTest do
 
     assert :miss == SlackLocalMirror.cached_user_profile("T123", "U0SCOPE1")
 
-    assert %{"name" => "zanwei.guo"} =
+    assert %{"name" => "zanwei.guo", "is_bot" => false} =
              SlackLocalMirror.user_profile("T123", "U0SCOPE1", fn ->
                SlackLocalMirror.classify_user_info(
                  {:ok,
@@ -830,8 +830,17 @@ defmodule CommaWeb.SlackLocalMirrorTest do
                )
              end)
 
-    assert {:ok, %{"name" => "zanwei.guo"}} =
+    assert {:ok, %{"name" => "zanwei.guo", "is_bot" => false}} =
              SlackLocalMirror.cached_user_profile("T123", "U0SCOPE1")
+
+    assert {:ok, %{"name" => "Claude-Monoid", "is_bot" => true}} =
+             SlackLocalMirror.classify_user_info(
+               {:ok,
+                %{
+                  "ok" => true,
+                  "user" => %{"is_bot" => true, "profile" => %{"display_name" => "Claude-Monoid"}}
+                }}
+             )
 
     # Genuine permanent misses (`user_not_found`) still negative-cache.
     assert nil ==
@@ -842,5 +851,144 @@ defmodule CommaWeb.SlackLocalMirrorTest do
              end)
 
     assert :not_found == SlackLocalMirror.cached_user_profile("T123", "U0GONE1")
+  end
+
+  test "collects unanswered group DMs (is_mpim) and records botUserIds from users.info" do
+    # Pre-cache bot profile so targeted watched-channel ask mentioning only the bot passes through.
+    SlackLocalMirror.user_profile("T123", "U0BOT0001", fn ->
+      {:ok, %{"name" => "Claude-Monoid", "avatar_url" => nil, "is_bot" => true}}
+    end)
+
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      method = Path.basename(uri.path)
+      params = URI.decode_query(uri.query || "")
+
+      case method do
+        "auth.test" ->
+          {:ok, %{"ok" => true, "user_id" => "UOWNER", "team_id" => "T123"}}
+
+        "search.messages" ->
+          query = params["query"] || ""
+
+          cond do
+            String.starts_with?(query, "<@UOWNER>") ->
+              {:ok,
+               %{
+                 "ok" => true,
+                 "messages" => %{
+                   "matches" => [
+                     %{
+                       "text" => "<@UOWNER> 赶紧开整",
+                       "ts" => "1795020150.000100",
+                       "user" => "UCATS",
+                       "username" => "catsjuice",
+                       "permalink" => "https://afk-ai.slack.com/archives/G1/p1795020150000100",
+                       "channel" => %{"id" => "G1", "is_mpim" => true}
+                     }
+                   ]
+                 }
+               }}
+
+            String.starts_with?(query, "to:me") ->
+              {:ok,
+               %{
+                 "ok" => true,
+                 "messages" => %{
+                   "matches" => [
+                     %{
+                       "text" => "1:1 ping",
+                       "ts" => "1795020100.000100",
+                       "user" => "UCATS",
+                       "username" => "catsjuice",
+                       "permalink" => "https://afk-ai.slack.com/archives/D1/p1795020100000100",
+                       "channel" => %{"id" => "D1", "is_im" => true}
+                     },
+                     %{
+                       "text" => "wireless mic stuck on stop",
+                       "ts" => "1795020200.000100",
+                       "user" => "UCATS",
+                       "username" => "catsjuice",
+                       "permalink" => "https://afk-ai.slack.com/archives/G1/p1795020200000100",
+                       "channel" => %{"id" => "G1", "is_mpim" => true}
+                     },
+                     %{
+                       "text" => "Already replied",
+                       "ts" => "1795020300.000100",
+                       "user" => "UOWNER",
+                       "username" => "peng",
+                       "permalink" => "https://afk-ai.slack.com/archives/G2/p1795020300000100",
+                       "channel" => %{"id" => "G2", "is_mpim" => true}
+                     },
+                     %{
+                       "text" => "Earlier unanswered msg in G2",
+                       "ts" => "1795020250.000100",
+                       "user" => "UCATS",
+                       "username" => "catsjuice",
+                       "permalink" => "https://afk-ai.slack.com/archives/G2/p1795020250000100",
+                       "channel" => %{"id" => "G2", "is_mpim" => true}
+                     }
+                   ]
+                 }
+               }}
+
+            String.starts_with?(query, "in:#comma-app") ->
+              {:ok,
+               %{
+                 "ok" => true,
+                 "messages" => %{
+                   "matches" => [
+                     %{
+                       "text" => "<@U0BOT0001> why does iMessage have no avatar?",
+                       "ts" => "1795020400.000100",
+                       "user" => "UOTHER1",
+                       "username" => "teammate",
+                       "permalink" => "https://afk-ai.slack.com/archives/C1/p1795020400000100",
+                       "channel" => %{"id" => "C1", "name" => "comma-app", "is_channel" => true}
+                     }
+                   ]
+                 }
+               }}
+
+            true ->
+              {:ok, %{"ok" => true, "messages" => %{"matches" => []}}}
+          end
+
+        "users.info" ->
+          {:ok, %{"ok" => true, "user" => %{"name" => "teammate", "is_bot" => false}}}
+      end
+    end
+
+    assert {:ok, %{"messages" => %{"matches" => matches}}, _subject} =
+             RecommendationSlackMemberSource.read(request, ~U[2026-11-28 13:00:00Z], nil,
+               targets: %{"channels" => ["comma-app"], "terms" => []}
+             )
+
+    by_url = Map.new(matches, &{&1["permalink"], &1})
+
+    assert by_url["https://afk-ai.slack.com/archives/D1/p1795020100000100"]["memberRelation"] ==
+             "direct_message_to_you"
+
+    refute Map.has_key?(
+             by_url["https://afk-ai.slack.com/archives/D1/p1795020100000100"],
+             "groupDm"
+           )
+
+    mpim = by_url["https://afk-ai.slack.com/archives/G1/p1795020200000100"]
+    assert mpim["memberRelation"] == "direct_message_to_you"
+    assert mpim["groupDm"] == true
+
+    mpim_mention = by_url["https://afk-ai.slack.com/archives/G1/p1795020150000100"]
+    assert mpim_mention["memberRelation"] == "mentioned_you"
+    refute Map.has_key?(mpim_mention, "groupDm")
+
+    # G2 where UOWNER spoke last is excluded.
+    refute Map.has_key?(by_url, "https://afk-ai.slack.com/archives/G2/p1795020250000100")
+    refute Map.has_key?(by_url, "https://afk-ai.slack.com/archives/G2/p1795020300000100")
+
+    bot_post = by_url["https://afk-ai.slack.com/archives/C1/p1795020400000100"]
+    assert bot_post["memberRelation"] == "posted_where_your_work_is"
+    assert bot_post["botUserIds"] == ["U0BOT0001"]
+    assert bot_post["userNames"] == %{"U0BOT0001" => "Claude-Monoid"}
   end
 end

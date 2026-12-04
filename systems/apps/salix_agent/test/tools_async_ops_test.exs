@@ -455,7 +455,10 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
               "tool_call_id" => "dto-read",
               "tool_name" => "env.copy",
               "status" => "running",
-              "tool_context" => %{"trusted_origin" => %{"channel" => "C_OTHER"}}
+              "tool_context" => %{
+                "acting" =>
+                  SalixStore.ActingPerson.encode({:person, %{"channel" => "C_OTHER"}, nil})
+              }
             },
             %{
               "type" => "async_tool_call_completed",
@@ -647,7 +650,7 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
 
       AsyncOps.request_location(
         %{"reason" => "find nearby cafes"},
-        Map.put(@ctx, :trusted_origin, origin)
+        Map.put(@ctx, :acting, {:person, origin, nil})
       )
 
       settle_receive({:created_capability_request, request})
@@ -665,7 +668,7 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
 
       AsyncOps.request_location(
         %{"reason" => "directions"},
-        Map.put(@ctx, :trusted_origin, origin)
+        Map.put(@ctx, :acting, {:person, origin, nil})
       )
 
       settle_receive({:created_capability_request, by_person})
@@ -674,7 +677,7 @@ defmodule SalixAgent.Tools.AsyncOpsTest do
       # An Agent's message is not the person's: their card asks.
       AsyncOps.request_location(
         %{"reason" => "directions"},
-        Map.put(@ctx, :trusted_origin, %{origin | "source_actor_type" => "agent"})
+        Map.put(@ctx, :acting, {:person, %{origin | "source_actor_type" => "agent"}, nil})
       )
 
       settle_receive({:created_capability_request, by_schedule})

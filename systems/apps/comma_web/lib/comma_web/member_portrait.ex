@@ -54,11 +54,14 @@ defmodule CommaWeb.MemberPortrait do
   }
 
   alias CommaWeb.RecommendationRuntime
-  alias SalixIM.Conversations
+  alias SalixIM.{Conversations, MailInteraction}
   alias SalixAgent.{AgentActor, AgentWorkspace, StorageAuthorization}
 
   @own_limit 60
   @own_bytes 24_000
+  @active_channels_limit 8
+  @max_dm_messages_per_channel 16
+  @slack_channel_name_re ~r/^[a-z0-9][a-z0-9._-]{0,79}$/
   @own_work_limit 30
   @own_work_relations ~w(authored_by_you assigned_to_you review_requested_from_you assigned_or_mentioned_you edited_by_you involves_or_edited_by_you)
   @memory_episode_limit 7
@@ -72,6 +75,11 @@ defmodule CommaWeb.MemberPortrait do
   @sent_mail_bytes 4_000
   @calendar_signal_limit 15
   @calendar_signal_bytes 2_400
+  @feedback_signal_limit 12
+  @feedback_signal_bytes 2_400
+  @ignored_automatic_ms 48 * 60 * 60 * 1000
+  @feedback_repeat_min 2
+  @agent_feedback_accounts ~w(task station_task)
   @home_history_limit 24
   @home_history_bytes 2_400
   @home_owner_types [nil, "text", "quick_chat"]
@@ -148,10 +156,15 @@ defmodule CommaWeb.MemberPortrait do
 
   defp refresh(workspace, ctx, home, profile) do
     agent = workspace["router_agent_id"]
+    has_external_sources? = Comma.MemberSourceItems.enabled_source_ids(profile) != []
 
     with {:ok, note} <- read_note(agent),
          {:ok, billing} <- billing(workspace),
-         :ok <- authorize_storage_write(agent, @path, billing),
+         :ok <-
+           if(has_external_sources?,
+             do: authorize_storage_write(agent, @path, billing),
+             else: :ok
+           ),
          {:ok, own, handle} <- own_messages(workspace, profile),
          {:ok, history} <-
            Conversations.list_group_conversation_messages(ctx.group_id, home,
@@ -162,12 +175,21 @@ defmodule CommaWeb.MemberPortrait do
            profile.id
            |> Comma.MemberSourceItems.current()
            |> Enum.flat_map(&(&1.items || [])),
+         mail_interactions = home_mail_interactions(ctx.group_id, home),
          extra = %{
            "memory" => memory_notes(agent),
            "tasks" => recent_tasks(ctx.group_id, profile.user_id, workspace),
            "personalSignals" => personal_signals_from_items(pool_items),
            "calendar" => calendar_signals_from_items(pool_items),
-           "sentMail" => sent_mail(workspace, profile)
+           "sentMail" => sent_mail(workspace, profile),
+           "feedbackSignals" =>
+             feedback_signals(
+               profile,
+               pool_items,
+               mail_interactions,
+               history,
+               SystemsClock.system_time(:millisecond)
+             )
          },
          input =
            input(
@@ -177,25 +199,59 @@ defmodule CommaWeb.MemberPortrait do
              handle,
              own_work_from_items(pool_items),
              extra
-           ),
-         {:ok, model} <- RecommendationRuntime.model(agent),
-         {:ok, answer} <-
-           RecommendationRenderer.portrait(workspace, model, profile, input, @timeout_ms),
-         {:ok, entries} <- build(answer, input),
-         content = render_note(note, entries, Comma.Accounts.locale(profile.user_id)),
-         {:ok, event} <- AgentWorkspace.prepare_write(agent, @path, content),
-         {:ok, _} <-
-           AgentActor.commit_workspace_operation(
-             agent,
-             "comma:portrait:" <> Date.to_iso8601(SystemsClock.utc_now() |> DateTime.to_date()),
-             %{"entries" => length(entries)},
-             [event],
-             billing_context: billing,
-             actor_type: "system"
            ) do
-      {:ok, length(entries)}
+      if not has_evidence?(input) do
+        {:ok, 0}
+      else
+        with :ok <-
+               if(has_external_sources?,
+                 do: :ok,
+                 else: authorize_storage_write(agent, @path, billing)
+               ),
+             {:ok, model} <- RecommendationRuntime.model(agent),
+             {:ok, answer} <-
+               RecommendationRenderer.portrait(workspace, model, profile, input, @timeout_ms),
+             {:ok, entries} <- build(answer, input) do
+          content = render_note(note, entries, Comma.Accounts.locale(profile.user_id))
+
+          if content == note do
+            {:ok, length(entries)}
+          else
+            with {:ok, event} <- AgentWorkspace.prepare_write(agent, @path, content),
+                 {:ok, _} <-
+                   AgentActor.commit_workspace_operation(
+                     agent,
+                     "comma:portrait:" <>
+                       Date.to_iso8601(SystemsClock.utc_now() |> DateTime.to_date()),
+                     %{"entries" => length(entries)},
+                     [event],
+                     billing_context: billing,
+                     actor_type: "system"
+                   ) do
+              {:ok, length(entries)}
+            end
+          end
+        end
+      end
     end
   end
+
+  @portrait_evidence_keys ~w(
+    ownMessages activeChannels sentMail calendar ownWork personalSignals feedbackSignals
+    memory tasks conversation facts previous
+  )
+
+  @doc false
+  def has_evidence?(input) when is_map(input) do
+    Enum.any?(@portrait_evidence_keys, fn key ->
+      case Map.get(input, key) do
+        [_ | _] -> true
+        _ -> false
+      end
+    end)
+  end
+
+  def has_evidence?(_input), do: false
 
   defp authorize_storage_write(agent, path, billing) do
     StorageAuthorization.authorize_write(%{
@@ -229,6 +285,13 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   defp read_note(_agent), do: {:error, :router_unavailable}
+
+  defp home_mail_interactions(group_id, home) do
+    case Conversations.get_group_conversation_record(group_id, home) do
+      {:ok, conversation} -> MailInteraction.entries(conversation)
+      _ -> %{}
+    end
+  end
 
   @doc """
   The owner's own work among the current pool items of their other sources:
@@ -743,6 +806,78 @@ defmodule CommaWeb.MemberPortrait do
 
   defp slice_utf8(text, max_bytes), do: Comma.ProactiveText.slice_utf8(text, max_bytes)
 
+  defp active_channels(own_messages) when is_list(own_messages) do
+    own_messages
+    |> Enum.reduce(%{}, fn
+      %{"channel" => ch} = msg, acc when is_binary(ch) ->
+        source = msg["source"]
+        name = ch |> String.trim() |> String.trim_leading("#")
+
+        if source in [nil, "slack"] and not direct_own_message?(msg) and
+             Regex.match?(@slack_channel_name_re, name) do
+          ts = own_message_ts(msg)
+
+          Map.update(acc, name, {1, ts}, fn {count, max_ts} ->
+            {count + 1, max(max_ts, ts)}
+          end)
+        else
+          acc
+        end
+
+      _msg, acc ->
+        acc
+    end)
+    |> Enum.sort_by(fn {name, {count, max_ts}} -> {-count, -max_ts, name} end)
+    |> Enum.take(@active_channels_limit)
+    |> Enum.map(fn {name, {count, _max_ts}} -> %{"channel" => "#" <> name, "count" => count} end)
+  end
+
+  defp active_channels(_own_messages), do: []
+
+  defp direct_own_message?(%{"direct" => true}), do: true
+
+  defp direct_own_message?(%{"channel" => ch}) when is_binary(ch) do
+    ch |> String.trim() |> String.trim_leading("#") |> String.starts_with?("mpdm-")
+  end
+
+  defp direct_own_message?(_msg), do: false
+
+  defp select_own_messages(own_messages, limit) when is_list(own_messages) and limit > 0 do
+    indexed = Enum.with_index(own_messages)
+
+    {kept_rev, overflow_rev, _dm_counts} =
+      Enum.reduce(indexed, {[], [], %{}}, fn {msg, idx}, {kept, overflow, dm_counts} ->
+        if direct_own_message?(msg) do
+          ch_key = msg["channel"] || :direct
+          seen_in_ch = Map.get(dm_counts, ch_key, 0)
+
+          if seen_in_ch < @max_dm_messages_per_channel do
+            {[{msg, idx} | kept], overflow, Map.put(dm_counts, ch_key, seen_in_ch + 1)}
+          else
+            {kept, [{msg, idx} | overflow], dm_counts}
+          end
+        else
+          {[{msg, idx} | kept], overflow, dm_counts}
+        end
+      end)
+
+    primary = kept_rev |> Enum.reverse() |> Enum.take(limit)
+    remaining = limit - length(primary)
+
+    backfill =
+      if remaining > 0 do
+        overflow_rev |> Enum.reverse() |> Enum.take(remaining)
+      else
+        []
+      end
+
+    (primary ++ backfill)
+    |> Enum.sort_by(&elem(&1, 1))
+    |> Enum.map(&elem(&1, 0))
+  end
+
+  defp select_own_messages(_own_messages, _limit), do: []
+
   @doc """
   The portrait input: the owner's own messages across Slack/Feishu/Lark (newest
   first, bounded), their own sent Gmail/Outlook mail (`sentMail`), pooled
@@ -755,9 +890,11 @@ defmodule CommaWeb.MemberPortrait do
   handle.
   """
   def input(own_messages, home_messages, statements, handle, own_work \\ [], extra \\ %{}) do
+    active_channels = active_channels(own_messages)
+
     own =
       own_messages
-      |> Enum.take(@own_limit)
+      |> select_own_messages(@own_limit)
       |> Enum.reduce_while({[], @own_bytes}, fn message, {kept, budget} ->
         size = byte_size(Jason.encode!(message))
 
@@ -809,13 +946,23 @@ defmodule CommaWeb.MemberPortrait do
       |> Enum.take(@calendar_signal_limit)
       |> bound_entries(@calendar_signal_bytes)
 
+    feedback =
+      extra
+      |> Map.get("feedbackSignals", [])
+      |> List.wrap()
+      |> Enum.filter(&is_map/1)
+      |> Enum.take(@feedback_signal_limit)
+      |> bound_entries(@feedback_signal_bytes)
+
     %{
       "member" => handle,
       "ownMessages" => own,
+      "activeChannels" => active_channels,
       "sentMail" => sent,
       "calendar" => calendar,
       "ownWork" => Enum.take(own_work, @own_work_limit),
       "personalSignals" => personal,
+      "feedbackSignals" => feedback,
       "memory" => memory,
       "tasks" => tasks,
       "conversation" => member_home_conversation(home_messages),
@@ -827,6 +974,236 @@ defmodule CommaWeb.MemberPortrait do
     }
     |> Map.reject(fn {_key, value} -> value in [nil, []] end)
   end
+
+  @doc """
+  Bounded negative feedback patterns derived from local state (zero provider
+  reads): explicit Routine dismissals matching current pool items, explicitly
+  dismissed Home proactive question cards, and recurring (`>= 2`) Router
+  `quiet` overrides or long-ignored (`>= 48h`) automatic reminders. May ground
+  `exclusion` or `preference` portrait entries only.
+  """
+  def feedback_signals(profile, pool_items, mail_interactions, home_messages, now_ms)
+      when is_list(pool_items) and is_map(mail_interactions) and is_list(home_messages) and
+             is_integer(now_ms) do
+    dismissed = dismissed_pool_signals(profile, pool_items)
+    dismissed_cards = dismissed_card_signals(mail_interactions, home_messages)
+    recurring = recurring_interaction_signals(mail_interactions, now_ms)
+
+    (dismissed ++ dismissed_cards ++ recurring)
+    |> Enum.uniq()
+    |> Enum.take(@feedback_signal_limit)
+    |> bound_entries(@feedback_signal_bytes)
+  end
+
+  def feedback_signals(_profile, _pool_items, _mail_interactions, _home_messages, _now_ms), do: []
+
+  defp dismissed_pool_signals(%RecommendationProfile{} = profile, pool_items) do
+    for item <- pool_items,
+        is_binary(item.source_id) and is_binary(item.url),
+        Comma.Recommendations.dismissed?(profile, item.source_id, item.url),
+        raw_title = item.title || "",
+        title = clean_text(raw_title, 120),
+        title != "",
+        not Regex.match?(@personal_signal_noise_re, raw_title) do
+      app =
+        if is_binary(item.app) and String.trim(item.app) != "",
+          do: item.app,
+          else: item.toolkit
+
+      channel =
+        item.facts
+        |> then(&if(is_map(&1), do: &1["channelName"], else: nil))
+        |> format_feedback_channel()
+
+      %{
+        "signal" => "dismissed",
+        "app" => app,
+        "title" => title,
+        "channel" => channel,
+        "relationship" => item.relationship,
+        "url" => item.url
+      }
+      |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+    end
+    |> Enum.take(6)
+  end
+
+  defp dismissed_pool_signals(_profile, _pool_items), do: []
+
+  defp dismissed_card_signals(mail_interactions, home_messages) do
+    by_home_id =
+      for entry <- Map.values(mail_interactions),
+          feedback_eligible_interaction?(entry),
+          is_binary(entry["home_message_id"]) and entry["home_message_id"] != "",
+          into: %{},
+          do: {entry["home_message_id"], entry}
+
+    if map_size(by_home_id) == 0 do
+      []
+    else
+      home_messages
+      |> Enum.chunk_every(2, 1)
+      |> Enum.flat_map(fn chunk ->
+        {prev, msg} =
+          case chunk do
+            [p, m] -> {p, m}
+            [m] -> {nil, m}
+          end
+
+        if substantive_member_home_message?(msg) and dismissed_card_reply?(msg) do
+          target_id =
+            msg["reply_to_message_id"] ||
+              get_in(msg, ["metadata", "reply_to_message_id"]) ||
+              if(is_map(prev) and prev["actor_type"] == "agent", do: prev["id"])
+
+          case by_home_id[target_id] do
+            %{} = entry ->
+              subject = clean_text(entry["subject"], 120)
+
+              if subject != "" and not Regex.match?(@personal_signal_noise_re, subject) do
+                [
+                  %{
+                    "signal" => "dismissed_card",
+                    "subject" => subject,
+                    "channel" => format_feedback_channel(entry["channel"]),
+                    "url" => entry["source_url"]
+                  }
+                  |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+                ]
+              else
+                []
+              end
+
+            _ ->
+              []
+          end
+        else
+          []
+        end
+      end)
+      |> Enum.uniq_by(&{&1["url"], &1["subject"]})
+      |> Enum.take(4)
+    end
+  end
+
+  defp recurring_interaction_signals(mail_interactions, now_ms) do
+    mail_interactions
+    |> Map.values()
+    |> Enum.flat_map(fn entry ->
+      with true <- feedback_eligible_interaction?(entry),
+           signal when is_binary(signal) <- classify_negative_interaction(entry, now_ms),
+           subject = clean_text(entry["subject"], 100),
+           true <- subject != "" and not Regex.match?(@personal_signal_noise_re, subject),
+           bucket when is_binary(bucket) and bucket != "" <- feedback_bucket(entry) do
+        [
+          {signal, bucket, format_feedback_channel(entry["channel"]), subject,
+           entry["changed_at"] || 0}
+        ]
+      else
+        _ -> []
+      end
+    end)
+    |> Enum.group_by(fn {signal, bucket, _channel, _subject, _at} -> {signal, bucket} end)
+    |> Enum.filter(fn {_key, rows} -> length(rows) >= @feedback_repeat_min end)
+    |> Enum.sort_by(
+      fn {_key, rows} ->
+        newest = rows |> Enum.map(&elem(&1, 4)) |> Enum.max(fn -> 0 end)
+        {length(rows), newest}
+      end,
+      :desc
+    )
+    |> Enum.map(fn {{signal, bucket}, rows} ->
+      channel = Enum.find_value(rows, &elem(&1, 2))
+
+      samples =
+        rows
+        |> Enum.sort_by(&elem(&1, 4), :desc)
+        |> Enum.map(&elem(&1, 3))
+        |> Enum.uniq()
+        |> Enum.take(3)
+
+      %{
+        "signal" => signal,
+        "bucket" => bucket,
+        "channel" => channel,
+        "count" => length(rows),
+        "samples" => samples
+      }
+      |> Map.reject(fn {_k, v} -> v in [nil, "", []] end)
+    end)
+  end
+
+  defp feedback_eligible_interaction?(entry) when is_map(entry) do
+    entry["automatic"] == true and
+      entry["account_id"] not in @agent_feedback_accounts and
+      get_in(entry, ["assessment", "code"]) != true
+  end
+
+  defp feedback_eligible_interaction?(_entry), do: false
+
+  defp classify_negative_interaction(%{"state" => "quiet"}, _now_ms), do: "router_quiet"
+
+  defp classify_negative_interaction(
+         %{
+           "state" => "active",
+           "decision" => %{"decision" => "notify"},
+           "task_id" => nil,
+           "schedule_id" => nil,
+           "changed_at" => changed_at
+         },
+         now_ms
+       )
+       when is_integer(changed_at) and now_ms - changed_at >= @ignored_automatic_ms,
+       do: "ignored_automatic"
+
+  defp classify_negative_interaction(
+         %{
+           "state" => "active",
+           "decision" => %{"decision" => "notify"},
+           "changed_at" => changed_at
+         } = entry,
+         now_ms
+       )
+       when is_integer(changed_at) and now_ms - changed_at >= @ignored_automatic_ms do
+    if is_nil(entry["task_id"]) and is_nil(entry["schedule_id"]), do: "ignored_automatic"
+  end
+
+  defp classify_negative_interaction(_entry, _now_ms), do: nil
+
+  defp feedback_bucket(entry) do
+    case format_feedback_channel(entry["channel"]) do
+      ch when is_binary(ch) and ch != "" ->
+        ch
+
+      _ ->
+        case URI.parse(entry["source_url"] || "") do
+          %URI{host: "github.com", path: path} when is_binary(path) ->
+            case String.split(path, "/", trim: true) do
+              [owner, repo | _] -> "repo:#{owner}/#{repo}"
+              _ -> "github.com"
+            end
+
+          %URI{host: host} when is_binary(host) and host != "" ->
+            String.downcase(host)
+
+          _ ->
+            nil
+        end
+    end
+  end
+
+  defp format_feedback_channel(channel) when is_binary(channel) do
+    trimmed = String.trim(channel)
+
+    cond do
+      trimmed == "" -> nil
+      String.starts_with?(trimmed, "#") -> trimmed
+      Regex.match?(~r/^[a-z0-9][a-z0-9._-]{0,79}$/, trimmed) -> "#" <> trimmed
+      true -> String.slice(trimmed, 0, 80)
+    end
+  end
+
+  defp format_feedback_channel(_channel), do: nil
 
   # Only the member's own substantive Home messages may ground portrait entries.
   # Proactive notifications and agent replies (`actor_type: "agent"`) are
@@ -895,12 +1272,14 @@ defmodule CommaWeb.MemberPortrait do
     active_allowed =
       MapSet.new(
         Enum.map(input["ownMessages"] || [], & &1["permalink"]) ++
+          Enum.map(input["activeChannels"] || [], & &1["channel"]) ++
           Enum.map(input["sentMail"] || [], & &1["url"]) ++
           Enum.map(input["calendar"] || [], & &1["url"]) ++
           Enum.map(input["ownWork"] || [], & &1["url"]) ++
           Enum.map(input["memory"] || [], & &1["path"]) ++
           for(
             {key, evidence} <- [
+              {"activeChannels", "activeChannels"},
               {"conversation", "home"},
               {"facts", "facts"},
               {"memory", "memory"},
@@ -912,14 +1291,26 @@ defmodule CommaWeb.MemberPortrait do
             do: evidence
           )
       )
+      |> MapSet.delete(nil)
+      |> MapSet.delete("")
 
     passive_allowed =
       MapSet.new(
         Enum.map(input["personalSignals"] || [], & &1["url"]) ++
           if(input["personalSignals"] not in [nil, []], do: ["personalSignals"], else: [])
       )
+      |> MapSet.delete(nil)
+
+    feedback_allowed =
+      MapSet.new(
+        Enum.map(input["feedbackSignals"] || [], & &1["url"]) ++
+          if(input["feedbackSignals"] not in [nil, []], do: ["feedbackSignals"], else: [])
+      )
+      |> MapSet.delete(nil)
 
     interest_allowed = MapSet.union(active_allowed, passive_allowed)
+    guard_allowed = MapSet.union(active_allowed, feedback_allowed)
+    exclusion_corpus = corpus <> "\n" <> feedback_corpus(input)
 
     {:ok,
      Enum.flat_map(entries, fn
@@ -932,7 +1323,14 @@ defmodule CommaWeb.MemberPortrait do
            |> String.slice(0, 240)
            |> String.trim()
 
-         allowed = if kind == "interest", do: interest_allowed, else: active_allowed
+         allowed =
+           case kind do
+             "interest" -> interest_allowed
+             kind when kind in ~w(exclusion preference) -> guard_allowed
+             _ -> active_allowed
+           end
+
+         watch_corpus = if kind == "exclusion", do: exclusion_corpus, else: corpus
          date = entry_date(evidence, allowed, Map.get(seen, {kind, text}), today)
          raw_watch = if is_list(entry["watch"]), do: entry["watch"], else: []
 
@@ -940,7 +1338,7 @@ defmodule CommaWeb.MemberPortrait do
               (kind in ~w(exclusion preference interest) or Date.diff(today, date) <= @expire_days),
             do: [
               %{"kind" => kind, "text" => text, "seen" => date}
-              |> Map.put("watch", watch(raw_watch, corpus, kind))
+              |> Map.put("watch", watch(raw_watch, watch_corpus, kind))
               |> Map.reject(fn {_key, value} -> value == [] end)
             ],
             else: []
@@ -1079,6 +1477,7 @@ defmodule CommaWeb.MemberPortrait do
           [msg["text"], msg["thread"], channel]
         end
       ),
+      Enum.map(input["activeChannels"] || [], & &1["channel"]),
       Enum.flat_map(input["sentMail"] || [], &[&1["subject"], &1["snippet"], &1["to"]]),
       Enum.flat_map(input["calendar"] || [], &[&1["title"], &1["attendees"]]),
       Enum.flat_map(input["ownWork"] || [], &[&1["title"], &1["url"]]),
@@ -1090,6 +1489,17 @@ defmodule CommaWeb.MemberPortrait do
       Enum.flat_map(input["previous"] || [], &(&1["watch"] || []))
     ]
     |> List.flatten()
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join("\n")
+    |> String.downcase()
+  end
+
+  defp feedback_corpus(input) do
+    (input["feedbackSignals"] || [])
+    |> Enum.flat_map(fn entry ->
+      [entry["bucket"], entry["channel"], entry["title"], entry["subject"]] ++
+        List.wrap(entry["samples"])
+    end)
     |> Enum.filter(&is_binary/1)
     |> Enum.join("\n")
     |> String.downcase()
@@ -1144,12 +1554,23 @@ defmodule CommaWeb.MemberPortrait do
     |> Enum.take(@max_watch_targets)
   end
 
+  @file_extension_term_re ~r/\.(?:md|markdown|txt|json|jsonl|ya?ml|toml|xml|csv|tsv|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|svg|exs?|tsx?|jsx?|mjs|cjs|py|rs|go|rb|java|kt|swift|c|h|cpp|hpp|cs|sh|sql|html?|css|scss|log|lock|zip|tar|gz)$/i
+  @numeric_only_term_re ~r/^[\d._\-\s]+$/
+  @web_radar_excluded_terms MapSet.new(~w(
+    notion codex claude cursor figma linear jira confluence stripe vercel docker
+    zoom google openai anthropic discord telegram wechat feishu lark gmail outlook
+    chrome safari xcode vscode kubernetes postgres postgresql redis elixir phoenix
+    react electron typescript python rust swift
+  ))
+
   defp valid_term?(name, down) do
     len = String.length(name)
     has_han? = Regex.match?(~r/\p{Han}/u, name)
 
     (len >= 3 or (has_han? and len >= 2)) and len <= 48 and
       Regex.match?(~r/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}$/u, name) and
+      not Regex.match?(@file_extension_term_re, name) and
+      not Regex.match?(@numeric_only_term_re, name) and
       not MapSet.member?(@generic_terms, down)
   end
 
@@ -1267,16 +1688,7 @@ defmodule CommaWeb.MemberPortrait do
   def targets(statements) do
     parsed = entries(statements)
     excluded = excluded_targets(parsed)
-
-    work_watched =
-      for %{"kind" => kind} = e <- parsed,
-          kind not in ~w(exclusion interest),
-          t <- e["watch"] || [],
-          norm = normalize_watch_target(t),
-          norm != nil,
-          not MapSet.member?(excluded, String.downcase(norm)),
-          uniq: true,
-          do: norm
+    work_watched = work_watched_targets(parsed, excluded)
 
     work_terms =
       for("term:" <> name <- work_watched, do: name)
@@ -1311,11 +1723,43 @@ defmodule CommaWeb.MemberPortrait do
   @doc """
   Watched `term:<name>` targets for public web mention sweeps (`ProactiveWebRadar`).
   Excludes `exclusion:` and `interest:` entries so personal hobbies and retail
-  stores rescue matching inbox promotions without triggering open-web news sweeps.
+  stores rescue matching inbox promotions without triggering open-web news sweeps,
+  and filters out filenames, numeric tokens, sentence-length phrases, and
+  ubiquitous third-party tools that generate open-web noise.
   """
   def web_radar_terms(statements) do
-    statements |> targets() |> Map.get("work_terms", [])
+    parsed = entries(statements)
+    excluded = excluded_targets(parsed)
+
+    for("term:" <> name <- work_watched_targets(parsed, excluded), do: name)
+    |> Enum.uniq_by(&String.downcase/1)
+    |> Enum.filter(&web_radar_term?/1)
+    |> Enum.take(5)
   end
+
+  defp work_watched_targets(parsed, excluded) do
+    for %{"kind" => kind} = e <- parsed,
+        kind not in ~w(exclusion interest),
+        t <- e["watch"] || [],
+        norm = normalize_watch_target(t),
+        norm != nil,
+        not MapSet.member?(excluded, String.downcase(norm)),
+        uniq: true,
+        do: norm
+  end
+
+  defp web_radar_term?(term) when is_binary(term) do
+    trimmed = String.trim(term)
+    down = String.downcase(trimmed)
+    words = String.split(trimmed, ~r/\s+/u, trim: true)
+
+    valid_term?(trimmed, down) and
+      String.length(trimmed) <= 36 and
+      length(words) <= 4 and
+      not MapSet.member?(@web_radar_excluded_terms, down)
+  end
+
+  defp web_radar_term?(_term), do: false
 
   defp excluded_targets(parsed_entries) do
     for %{"kind" => "exclusion"} = e <- parsed_entries,

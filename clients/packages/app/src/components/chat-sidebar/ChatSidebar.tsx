@@ -1075,7 +1075,7 @@ export function ChatSidebarToggle() {
     <ShellIconButton
       className="comma-chat-sidebar-toggle"
       expanded={isOpen}
-      icon="column-wide-add"
+      icon={isOpen ? "sidebar-right-filled" : "layout-right"}
       label="New tab"
       onClick={toggleActive}
       {...(rightSidebarShortcut

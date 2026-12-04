@@ -1,0 +1,44 @@
+// `--probe [<url>]`: one unauthenticated HTTPS exchange with the API through the app's own transport (comma_net:
+// the platform TLS stack, the system trust store, hostname verification always on). No credential is sent: the
+// session endpoint answers 401 without one, which proves the handshake, the certificate chain and HTTP/1.1 framing.
+
+import "comma_net"
+import "comma_tls"
+
+fn probe_one(w : World, o : comma_net::Origin, path : String) -> String {
+  let t0 = clock_monotonic_us()
+  let mut status = 0
+  let mut bytes = 0
+  let req = match comma_net::encode_request(o, "GET", path, [("accept", "application/json")], None, None) {
+    Ok(b) => b.to_string()
+    Err(e) => return "{\"path\":\"" + path + "\",\"error\":\"" + e + "\"}"
+  }
+  let r = comma_net::exchange(w, o, req, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+    match ev {
+      comma_net::ResponseEvent::Head(st, _) => status = st
+      comma_net::ResponseEvent::Body(b) => bytes = bytes + b.length()
+      comma_net::ResponseEvent::End => ()
+    }
+    true
+  })
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  match r {
+    Ok(_) => "{\"path\":\"" + path + "\",\"status\":" + status.to_string() + ",\"body_bytes\":" + bytes.to_string() + ",\"ms\":" + ms.to_string() + "}"
+    Err(e) => "{\"path\":\"" + path + "\",\"error\":" + jstr(e) + ",\"ms\":" + ms.to_string() + "}"
+  }
+}
+
+pub fn probe(w : World, url : String) -> Int {
+  let o = match comma_net::parse_origin(url) {
+    Ok(o) => o
+    Err(e) => {
+      io_println("{\"ok\":false,\"error\":" + jstr(e) + "}")
+      return 2
+    }
+  }
+  let a = probe_one(w, o, "/v1/comma/auth/session")
+  let b = probe_one(w, o, "/healthz")
+  let ok = a.contains("\"status\":")
+  io_println("{\"ok\":" + (if ok { "true" } else { "false" }) + ",\"api\":" + jstr(url) + ",\"tls_backend\":" + jstr(comma_net::tls_backend()) + ",\"exchanges\":[" + a + "," + b + "]}")
+  if ok { 0 } else { 1 }
+}

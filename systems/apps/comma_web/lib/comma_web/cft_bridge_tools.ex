@@ -65,7 +65,7 @@ defmodule CommaWeb.CftBridgeTools do
   end
 
   defp authorize_team_caller(ctx) do
-    origin = ctx[:trusted_origin] || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     with {:comma_user, comma_user_id} <- CommaWeb.TrustedPrincipal.from_origin(origin),
          {:ok,

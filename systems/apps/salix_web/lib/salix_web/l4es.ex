@@ -17,7 +17,8 @@ defmodule SalixWeb.L4ES do
   A Comma admin may override `max_sandboxes` for one Workspace: the tenant
   config `coding_sandboxes` (`max_sandboxes`, `sandbox_limit/1`). The
   override, else the configured default, is the limit that new sandboxes
-  are checked against and that the assertions carry (`max_sandboxes/1`).
+  are checked against and that the assertions carry (`max_sandboxes/2`). A
+  Team Workspace or Agent Swarm reads it at its organization's quota tenant.
 
   Comma's lifecycle of the workspace is L4ES's too: a suspension or
   retirement (`halt_workspace/3`) fences the workspace in L4ES, which
@@ -95,7 +96,7 @@ defmodule SalixWeb.L4ES do
       signer.sign(%{
         audience: config.url,
         workspace_id: workspace_id,
-        max_sandboxes: max_sandboxes(Ids.tenant_id_from_group!(workspace_id))
+        max_sandboxes: max_sandboxes(Ids.tenant_id_from_group!(workspace_id), workspace_id)
       })
     end
   end
@@ -106,6 +107,26 @@ defmodule SalixWeb.L4ES do
   """
   def max_sandboxes(tenant_id) when is_binary(tenant_id) do
     override(tenant_id) || default_max_sandboxes()
+  end
+
+  @doc """
+  The most live sandboxes Group `group_id` of tenant `tenant_id` may have:
+  `max_sandboxes/1` of its organization's quota tenant
+  (`SalixStore.StationMembers.canonical_quota_tenant/2`), so a Team
+  Workspace in a tenant of its own takes its organization's override; any
+  other Group, or one whose product cannot answer now, its own tenant's.
+  """
+  def max_sandboxes(tenant_id, group_id) when is_binary(tenant_id) and is_binary(group_id) do
+    case SalixStore.StationMembers.canonical_quota_tenant(tenant_id, group_id) do
+      {:ok, quota_tenant} -> max_sandboxes(quota_tenant)
+      {:denied, _reason} -> max_sandboxes(tenant_id)
+    end
+  rescue
+    # A product store that does not answer now limits the Group by its own
+    # tenant: a sandbox's start, stop or check never waits on it.
+    error ->
+      Logger.warning("a sandbox limit's quota tenant was not read: #{Exception.message(error)}")
+      max_sandboxes(tenant_id)
   end
 
   @doc """

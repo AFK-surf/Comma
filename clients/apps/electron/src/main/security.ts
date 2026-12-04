@@ -1,4 +1,5 @@
 import type { BrowserWindowConstructorOptions, Session, WebContents } from "electron";
+import { htmlPreviewRuntimeUrl } from "@comma/chat-contract/html-preview-runtime";
 import { miniAppRuntimeUrl } from "@comma/chat-contract/mini-app-runtime";
 import { realMainClock, type MainClock } from "./clock";
 
@@ -14,9 +15,28 @@ type PermissionSessionTarget = Pick<
 
 const packagedRendererOrigin = "assets://.";
 
-/** A dynamic UI widget or Comma app frame: it never navigates or redirects. */
+/** A dynamic UI widget, Comma app, or HTML preview frame: it never navigates or redirects. */
 const isSandboxedFrameUrl = (url: string | undefined) =>
-  Boolean(url?.startsWith("comma-ui:") || url?.startsWith("comma-app:"));
+  Boolean(
+    url?.startsWith("comma-ui:") ||
+    url?.startsWith("comma-app:") ||
+    url?.startsWith("comma-preview:")
+  );
+
+/** True when any ancestor frame is one of Comma's sandboxed runtimes (e.g. the nested HTML preview `blob:` frame). */
+const hasSandboxedAncestor = (
+  frame:
+    | { url?: string; parent?: { url?: string; parent?: unknown } | null }
+    | null
+    | undefined
+) => {
+  let current = frame?.parent as { url?: string; parent?: unknown } | null | undefined;
+  while (current) {
+    if (isSandboxedFrameUrl(current.url)) return true;
+    current = current.parent as { url?: string; parent?: unknown } | null | undefined;
+  }
+  return false;
+};
 
 export function installWindowSecurity({
   allowedNavigationOrigins = [],
@@ -73,15 +93,33 @@ export function installWindowSecurity({
     logger?.warn("Blocked renderer navigation request.", { url });
   });
   webContents.on("will-frame-navigate", (event) => {
+    const frameUrl = event.frame?.url;
+    const initiatorUrl = event.initiator?.url;
+    // The HTML preview runtime shell mounts user HTML in one child `blob:` iframe.
+    // Allow that initial `blob:` load while blocking self-navigation and every remote/non-blob navigation.
     if (
-      isSandboxedFrameUrl(event.frame?.url) ||
-      isSandboxedFrameUrl(event.initiator?.url)
+      initiatorUrl === htmlPreviewRuntimeUrl &&
+      event.frame !== event.initiator &&
+      typeof event.url === "string" &&
+      event.url.startsWith("blob:") &&
+      (!frameUrl || frameUrl === "about:blank")
+    ) {
+      return;
+    }
+    if (
+      isSandboxedFrameUrl(frameUrl) ||
+      isSandboxedFrameUrl(initiatorUrl) ||
+      hasSandboxedAncestor(event.frame)
     ) {
       event.preventDefault();
     }
   });
   webContents.on("will-redirect", (event) => {
-    if (isSandboxedFrameUrl(event.frame?.url) || isSandboxedFrameUrl(event.url))
+    if (
+      isSandboxedFrameUrl(event.frame?.url) ||
+      isSandboxedFrameUrl(event.url) ||
+      hasSandboxedAncestor(event.frame)
+    )
       event.preventDefault();
   });
 }
@@ -110,10 +148,23 @@ export function installDynamicUiNetworkSecurity(
       callback({ cancel: details.url !== miniAppRuntimeUrl });
       return;
     }
-    let app = details.referrer?.startsWith("comma-app:") ?? false;
-    for (let ancestor = details.frame; ancestor && !app; ancestor = ancestor.parent)
-      app = ancestor.url.startsWith("comma-app:");
-    if (app) {
+    if (details.url.startsWith("comma-preview:")) {
+      callback({ cancel: details.url !== htmlPreviewRuntimeUrl });
+      return;
+    }
+    let offlineFrame =
+      (details.referrer?.startsWith("comma-app:") ?? false) ||
+      (details.referrer?.startsWith("comma-preview:") ?? false);
+    for (
+      let ancestor = details.frame;
+      ancestor && !offlineFrame;
+      ancestor = ancestor.parent
+    ) {
+      offlineFrame =
+        ancestor.url.startsWith("comma-app:") ||
+        ancestor.url.startsWith("comma-preview:");
+    }
+    if (offlineFrame) {
       callback({
         cancel: !details.url.startsWith("blob:") && !details.url.startsWith("data:"),
       });

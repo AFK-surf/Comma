@@ -14,6 +14,15 @@ import { ApiContext } from "./resource";
 import { navigate } from "./router";
 import { SettingsGeneralPage } from "./SettingsGeneralPage";
 
+/** The real client; the page's governance section reads the switch as off. */
+function createTestApi() {
+  const api = createBftApi();
+  vi.spyOn(api, "swarmGovernance").mockResolvedValue({
+    strict_swarm_governance: false,
+  });
+  return api;
+}
+
 function makeOrgContext(slug: string) {
   return orgContextSchema.parse({
     user: { id: "user-1", name: "Ada", email: null },
@@ -121,7 +130,7 @@ const quoteExpired =
 const renewalButton = () => screen.getByRole("button", { name: "Renew subscription" });
 
 function renderBilling(billing: BftSettingsGeneral["billing"]) {
-  const api = createBftApi();
+  const api = createTestApi();
   // Hold the checkout response so the test can inspect the request before the redirect.
   const renew = vi
     .spyOn(api, "teamsBillingRenew")
@@ -475,7 +484,7 @@ describe("Teams billing in General settings", () => {
       },
       projects: [],
     });
-    const api = createBftApi();
+    const api = createTestApi();
     vi.spyOn(api, "orgContext").mockResolvedValue(context);
     vi.spyOn(api, "settingsModels").mockImplementation(() => new Promise(() => {}));
     const fresh = Promise.withResolvers<BftSettingsGeneral>();
@@ -546,7 +555,7 @@ describe("Teams billing in General settings", () => {
       { ...expired, quote_token: null, quote_ttl_seconds: 3600 },
       { ...expired, quote_token: "zero-ttl", quote_ttl_seconds: 0 },
     ]) {
-      const api = createBftApi();
+      const api = createTestApi();
       const renew = vi
         .spyOn(api, "teamsBillingRenew")
         .mockImplementation(() => new Promise(() => {}));
@@ -607,7 +616,7 @@ describe("Teams billing in General settings", () => {
   it("preserves original quote_token and expired lock across organization slug renames in App", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      const api = createBftApi();
+      const api = createTestApi();
       vi.spyOn(api, "orgContext").mockImplementation(async (slug) =>
         makeOrgContext(slug)
       );
@@ -684,7 +693,7 @@ describe("Teams billing in General settings", () => {
   it("carries quote A across a slug rename started while cached settings wait for the route GET", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      const api = createBftApi();
+      const api = createTestApi();
       vi.spyOn(api, "orgContext").mockImplementation(async (slug) =>
         makeOrgContext(slug)
       );
@@ -787,7 +796,7 @@ describe("Teams billing in General settings", () => {
   });
 
   it("carries server-reported quote_expired across a slug rename started before renewal failed", async () => {
-    const api = createBftApi();
+    const api = createTestApi();
     vi.spyOn(api, "orgContext").mockImplementation(async (slug) =>
       makeOrgContext(slug)
     );
@@ -923,7 +932,7 @@ describe("Teams billing API", () => {
       billing: null,
       billing_policy: { mode: "unmanaged", member_count: 14 },
     });
-    const api = createBftApi();
+    const api = createTestApi();
     render(
       <ApiContext value={api}>
         <SettingsGeneralPage data={parsed} onSaved={vi.fn()} org="acme" />
@@ -969,7 +978,7 @@ describe("Teams billing API", () => {
       .mockImplementation(() => {});
     window.history.replaceState(null, "", "/orgs/acme/settings#teams-billing");
     try {
-      const api = createBftApi();
+      const api = createTestApi();
       const { unmount } = render(
         <ApiContext value={api}>
           <SettingsGeneralPage

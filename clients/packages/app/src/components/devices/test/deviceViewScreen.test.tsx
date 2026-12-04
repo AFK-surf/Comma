@@ -12,7 +12,7 @@ import { WebSettings } from "../../../test/settingsHarness";
 import { requestScreenOnHome } from "../../remote-screen/pendingScreen";
 import { rememberScreenModel } from "../../remote-screen/screenModels";
 
-// Settings › Devices with Debug's mesh setting on: another computer's ⋯ offers its screen; this device's does not, as it
+// Settings › Devices with Debug's mesh setting on: another computer's page offers its screen; this device's does not, as it
 // would show itself inside itself. This device's offers its simulators instead, where its station has any.
 
 vi.mock("../../commaClientSettings", async (original) => {
@@ -116,14 +116,17 @@ async function devicesPage() {
   await flush();
 }
 
-/** The ⋯ menu of the card named `name`: its rows. It stays open. */
+/** The page of the computer named `name`: its buttons' names. It stays open. */
 async function actions(name: string) {
-  fireEvent.click(screen.getByLabelText(`More actions for ${name}`));
+  fireEvent.click(screen.getByRole("button", { name: `Open ${name}` }));
   await flush();
-  return screen.getAllByRole("menuitem").map((item) => item.textContent);
+  return screen.getAllByRole("button").map((button) => button.textContent);
 }
+/** Back to the list. */
 const close = async () => {
-  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  fireEvent.click(
+    document.querySelector<HTMLElement>('[data-slot="settings-detail-back"] button')!
+  );
   await flush();
 };
 
@@ -144,7 +147,7 @@ it("views this device's simulator chosen last, of those running", async () => {
   rememberScreenModel(workspaceId, "dev_here", "ios", "iPhone Air");
   await devicesPage();
   await actions("pengx17");
-  fireEvent.click(screen.getByRole("menuitem", { name: "View simulators" }));
+  fireEvent.click(screen.getByRole("button", { name: "View simulators" }));
   await flush();
   expect(requestScreenOnHome).toHaveBeenCalledExactlyOnceWith({
     workspaceId,
@@ -158,7 +161,7 @@ it("opens the models to start where none of this device's runs", async () => {
   listing.simulators = [{ udid: "C", title: "iPhone 17 · iOS 27.2" }];
   await devicesPage();
   await actions("pengx17");
-  fireEvent.click(screen.getByRole("menuitem", { name: "View simulators" }));
+  fireEvent.click(screen.getByRole("button", { name: "View simulators" }));
   await flush();
   expect(requestScreenOnHome).toHaveBeenCalledExactlyOnceWith({
     workspaceId,

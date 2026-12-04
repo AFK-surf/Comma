@@ -117,7 +117,7 @@ defmodule CommaWeb.SlackLocalMirror do
   Classifies a Slack Web API `users.info` response for `user_profile/3`.
   """
   @spec classify_user_info(term()) ::
-          {:ok, %{required(String.t()) => String.t() | nil}} | :not_found | :error
+          {:ok, %{required(String.t()) => String.t() | boolean() | nil}} | :not_found | :error
   def classify_user_info({:ok, %{"ok" => true, "user" => %{} = user}}) do
     profile = if is_map(user["profile"]), do: user["profile"], else: %{}
 
@@ -143,8 +143,10 @@ defmodule CommaWeb.SlackLocalMirror do
           nil
       end)
 
+    is_bot = user["is_bot"] == true or user["is_app_user"] == true
+
     if is_binary(name),
-      do: {:ok, %{"name" => name, "avatar_url" => avatar_url}},
+      do: {:ok, %{"name" => name, "avatar_url" => avatar_url, "is_bot" => is_bot}},
       else: :not_found
   end
 

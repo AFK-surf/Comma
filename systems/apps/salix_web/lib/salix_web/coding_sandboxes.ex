@@ -94,7 +94,8 @@ defmodule SalixWeb.CodingSandboxes do
   from `ready` to its end is metered as VM time (provider `l4es`, sku
   `sandbox-<size>`), through `config :salix_web, :vm_metering_mod`, in
   15-minute segments that each ask the fee control again; a Task on a member
-  sandbox can hold a runtime keepalive lease (`SalixWeb.CodingSandboxes.Keepalive`).
+  or isolated sandbox can hold a runtime keepalive lease, within its
+  organization's always-on seats (`SalixWeb.CodingSandboxes.Keepalive`).
   """
 
   use GenServer
@@ -2704,26 +2705,36 @@ defmodule SalixWeb.CodingSandboxes do
   makes the Task active again, and that status wakes the sandbox from its
   disk (`task_status/3`, `check/1`). A Task that ends after the wake read its
   status is caught by the next generation's own check (`start_next/3`).
+
+  A Task whose status or last Message cannot be read is woken: a new Message
+  is work that nothing else asks for again. With `unread: :defer`, a
+  station's giving (`SalixWeb.StationTasks`), on any giving, asks again
+  instead: it answers `{:error, {:unread, reason}}` and starts nothing. A
+  Salix start gives every Task at once, and the store turns some of those
+  reads away.
   """
-  def wake(group, device, conversation \\ nil)
+  def wake(group, device, conversation \\ nil, opts \\ [])
 
-  def wake(group, "dev-sbx-member-" <> _ = device, conversation) when is_binary(conversation) do
-    shared_activity(group, conversation, device)
-    :ok
-  end
+  def wake(group, "dev-sbx-member-" <> _ = device, conversation, opts)
+      when is_binary(conversation),
+      do: shared_activity(group, conversation, device, opts[:unread] == :defer)
 
-  def wake(_group, "dev-sbx-member-" <> _, _conversation), do: :ok
+  def wake(_group, "dev-sbx-member-" <> _, _conversation, _opts), do: :ok
 
-  def wake(group, device, _conversation) do
+  def wake(group, device, _conversation, opts) do
+    defer? = opts[:unread] == :defer
+
     with {:ok, tenant} <- tenant_of(group),
          {:ok, workload} <- Store.get_by_device(tenant, device),
          true <- workload.spec["state"] in @wakeable,
-         false <- task_ended?(group, workload.spec["conversation_id"]),
-         true <- work?(group, workload.spec["conversation_id"]) do
+         {:ok, false} <- task_ended(group, workload.spec["conversation_id"], defer?),
+         {:ok, true} <- work(group, workload.spec["conversation_id"], defer?) do
       start_next(tenant, group, workload)
+      :ok
+    else
+      {:unread, reason} -> {:error, {:unread, reason}}
+      _ -> :ok
     end
-
-    :ok
   end
 
   # The next generation of a Workload whose Task has work for it, once its
@@ -2778,25 +2789,31 @@ defmodule SalixWeb.CodingSandboxes do
 
   # Whether the Task's last Message is work for its sandbox: any but Salix's
   # own sandbox notice or an event, such as the Task's status published to its
-  # provider. A Task with no Message, or one whose Messages cannot be read now,
-  # is woken as before.
-  defp work?(group, conversation) do
+  # provider. A Task with no Message is woken as before; one whose Messages
+  # cannot be read now is too, unless the caller defers (`wake/4`).
+  defp work(group, conversation, defer?) do
     case StationTasks.last_message(group, conversation) do
-      {:ok, %{"metadata" => %{"kind" => "sandbox_notice"}}} -> false
-      {:ok, %{"kind" => "app_event"}} -> false
-      _ -> true
+      {:ok, %{"metadata" => %{"kind" => "sandbox_notice"}}} -> {:ok, false}
+      {:ok, %{"kind" => "app_event"}} -> {:ok, false}
+      {:ok, _message} -> {:ok, true}
+      {:error, :not_found} -> {:ok, true}
+      {:error, reason} -> unread(reason, defer?, true)
     end
   end
 
   # Whether the Task ended. A status that cannot be read now holds no wake
-  # back: the next generation's first check reads it again before its sandbox
-  # is made (`start_next/3`).
-  defp task_ended?(group, conversation) do
-    match?(
-      {:ok, status} when status in @ended,
-      StationTasks.current_status(group, conversation)
-    )
+  # back, unless the caller defers (`wake/4`): the next generation's first
+  # check reads it again before its sandbox is made (`start_next/3`).
+  defp task_ended(group, conversation, defer?) do
+    case StationTasks.current_status(group, conversation) do
+      {:ok, status} -> {:ok, status in @ended}
+      {:error, :not_found} -> {:ok, false}
+      {:error, reason} -> unread(reason, defer?, false)
+    end
   end
+
+  defp unread(reason, true = _defer?, _as_before), do: {:unread, reason}
+  defp unread(_reason, false, as_before), do: {:ok, as_before}
 
   @doc """
   Authorizes a sandbox start for Group `group` against the Workspace's
@@ -2839,7 +2856,17 @@ defmodule SalixWeb.CodingSandboxes do
     authorize_owner(owner, tenant, group, entrypoint, actor_type, size)
   end
 
-  defp authorize_owner(owner, tenant, group, entrypoint, actor_type, size) do
+  @doc """
+  The fee control of a keepalive (`SalixWeb.CodingSandboxes.Keepalive`) for
+  billing owner `owner`: as `authorize/5`, but the time must be charged to
+  credits (`require_metered`): an owner without a billing account, or whose
+  usage is recorded at no charge, is refused
+  (`keepalive_requires_metered_billing`).
+  """
+  def authorize_keepalive(owner, tenant, group, entrypoint, actor_type, size),
+    do: authorize_owner(owner, tenant, group, entrypoint, actor_type, size, true)
+
+  defp authorize_owner(owner, tenant, group, entrypoint, actor_type, size, metered? \\ false) do
     case owner["billing_account_id"] do
       account when is_binary(account) and account != "" ->
         vm_authorizer().authorize_vm(%{
@@ -2851,11 +2878,12 @@ defmodule SalixWeb.CodingSandboxes do
           actor_type: actor_type,
           provider: "l4es",
           sku: "sandbox-" <> (size || L4ES.config()[:size] || "default"),
-          source_key: "vm:l4es:#{account}:#{entrypoint}"
+          source_key: "vm:l4es:#{account}:#{entrypoint}",
+          require_metered: metered?
         })
 
       _none ->
-        :ok
+        if metered?, do: SalixWeb.VMAuthorization.metered_refusal(), else: :ok
     end
   end
 
@@ -3118,7 +3146,7 @@ defmodule SalixWeb.CodingSandboxes do
       "meter_owner" => nil,
       "auth_checked_at" => nil
     })
-    |> Map.drop(["keepalive_until", "keepalive_reminded_for"])
+    |> Map.drop(["keepalive_until", "keepalive_reminded_for", "keepalive_authorized_by"])
     |> then(fn s ->
       if s["pending_meters"] in [nil, []],
         do: s,
@@ -3224,22 +3252,31 @@ defmodule SalixWeb.CodingSandboxes do
           {status, _} -> status
         end
 
-      Map.merge(spec, %{
+      changes = %{
         "attachment_status" => attachment_status,
         "next_check_at" => iso_in(0),
         "activity" => (spec["activity"] || 0) + 1
-      })
+      }
+
+      changes =
+        if attachment_status != "active",
+          do: Map.put(changes, "github_wait_at", nil),
+          else: changes
+
+      Map.merge(spec, changes)
     end)
 
     poke()
   end
 
-  defp shared_activity(group, conversation, device) do
+  # `:ok`, or `{:error, {:unread, reason}}` when `defer?` and the Task's last
+  # Message cannot be read (`wake/4`).
+  defp shared_activity(group, conversation, device, defer? \\ false) do
     with {:ok, tenant} <- tenant_of(group),
          {:ok, %{spec: %{"group_id" => ^group, "device_id" => ^device}} = workload} <-
            Store.get_by_conversation(tenant, conversation),
          true <- admitted?(tenant, group),
-         true <- work?(group, conversation) do
+         {:ok, true} <- work(group, conversation, defer?) do
       missing? = shared_binding_missing?(group, conversation, device)
 
       Store.update(Store.task_ref(workload), fn w ->
@@ -3259,7 +3296,7 @@ defmodule SalixWeb.CodingSandboxes do
              "activity_at" => now_ms(),
              "given_run" => if(delivering?, do: s["given_run"], else: nil),
              "github_wait_at" =>
-               if(s["attachment_status"] == "failed", do: nil, else: s["github_wait_at"]),
+               if(s["attachment_status"] == "active", do: s["github_wait_at"], else: nil),
              "lost_generation" => max(Store.recovery_generation(s), s["lost_generation"]),
              "next_check_at" => if(delivering?, do: s["next_check_at"], else: iso_in(0))
            })
@@ -3273,6 +3310,10 @@ defmodule SalixWeb.CodingSandboxes do
       end)
 
       poke()
+      :ok
+    else
+      {:unread, reason} -> {:error, {:unread, reason}}
+      _ -> :ok
     end
   end
 
@@ -3452,6 +3493,11 @@ defmodule SalixWeb.CodingSandboxes do
 
   def check(%{spec: %{"state" => "starting"}} = workload), do: check_starting(workload)
 
+  # An idle stop claimed this run (`Store.claim_idle_stop/3`) and did not
+  # write its end: the stop goes on, and no lease is granted meanwhile.
+  def check(%{spec: %{"state" => "ready", "stopping_for_idle" => true}} = workload),
+    do: stop(workload, "stopped", nil)
+
   def check(%{spec: %{"state" => "ready", "invite_outcome" => "unknown"}} = workload),
     do: invite(workload)
 
@@ -3467,6 +3513,7 @@ defmodule SalixWeb.CodingSandboxes do
         case settle(workload) do
           {:ok, workload} -> workload |> rotate_github() |> station_check()
           {:refused, written, reason} -> stop(written, "failed", reason)
+          {:stale, _workload} -> :ok
         end
     end
   end
@@ -3474,8 +3521,10 @@ defmodule SalixWeb.CodingSandboxes do
   # The state is written first, so a Message from now on wakes the sandbox.
   # The notice stays due on the Workload until it is written.
   def check(%{spec: %{"state" => "lost", "lost_notice" => true} = spec} = workload) do
+    more = if spec["lost_keepalive"] == true, do: @keepalive_released, else: ""
+
     with {:ok, "active"} <- StationTasks.current_status(spec["group_id"], spec["conversation_id"]),
-         {:ok, _message} <- notice_lost(workload) do
+         {:ok, _message} <- notice_lost(workload, workload.generation, more) do
       told_lost(workload)
     else
       # Nobody waits in a Task in review or ended, and there is none to tell
@@ -3678,8 +3727,21 @@ defmodule SalixWeb.CodingSandboxes do
            live.spec["activity"] == task.spec["activity"] and
            not (status == "idle" and task.spec["attachment_status"] == "active" and
                   Keepalive.held?(live.spec)) do
+        cleared =
+          if status != "active" or live.spec["attachment_status"] != "active",
+            do: %{"github_wait_at" => nil},
+            else: %{}
+
+        # An idle or failed Task holds no lease: a reply that makes it
+        # active again does not bring an old one back.
+        cleared =
+          if status in ["idle", "failed"],
+            do: Map.merge(cleared, Keepalive.released()),
+            else: cleared
+
         {:ok,
          live.spec
+         |> Map.merge(cleared)
          |> Map.merge(changes)
          |> Map.merge(%{"attachment_status" => status, "next_check_at" => at})}
       else
@@ -3708,7 +3770,8 @@ defmodule SalixWeb.CodingSandboxes do
           "quiet_at" => nil,
           "invite_outcome" => nil,
           "keepalive_until" => nil,
-          "keepalive_reminded_for" => nil
+          "keepalive_reminded_for" => nil,
+          "keepalive_authorized_by" => nil
         })
 
       transition_shared_task(ending, "ended", nil, changes)
@@ -3786,11 +3849,14 @@ defmodule SalixWeb.CodingSandboxes do
     case settle(workload) do
       {:ok, workload} -> {:ok, workload}
       {:refused, written, reason} -> {:stopped, stop_shared(written, "failed", reason)}
+      {:stale, _workload} -> {:stopped, :ok}
     end
   end
 
   # Queues the run's full metering segments and asks the fee control again
   # every 15 minutes (`Keepalive.settle/3`); `run_check/1` meters the queue.
+  # A sandbox that holds an always-on seat must still be charged to credits
+  # (`require_metered`), else the refusal stops it and releases its leases.
   defp settle(%{spec: spec} = workload) do
     Keepalive.settle(
       workload,
@@ -3802,7 +3868,8 @@ defmodule SalixWeb.CodingSandboxes do
           live["group_id"],
           "sandbox_keepalive",
           "system",
-          live["size"]
+          live["size"],
+          Keepalive.seat_held?(%{workload | spec: live})
         )
       end
     )
@@ -3959,6 +4026,11 @@ defmodule SalixWeb.CodingSandboxes do
   defp await_shared_github(task, {:error, {:refused, status, _}})
        when status in 400..499 and status not in [408, 409, 429] do
     stop(task, "failed", "L4ES refused its GitHub permissions (HTTP #{status})")
+  end
+
+  defp await_shared_github(task, {:error, reason})
+       when reason in [:github_not_connected, :github_reauthorization_required] do
+    stop(task, "failed", describe(reason))
   end
 
   defp await_shared_github(%{spec: spec} = task, _grant) do
@@ -4177,9 +4249,7 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  defp notice_lost(workload), do: notice_lost(workload, workload.generation)
-
-  defp notice_lost(%{spec: spec}, generation, more \\ "") do
+  defp notice_lost(%{spec: spec}, generation, more) do
     StationTasks.notice(
       spec["group_id"],
       spec["conversation_id"],
@@ -4192,7 +4262,7 @@ defmodule SalixWeb.CodingSandboxes do
   end
 
   defp told_lost(workload) do
-    update(workload, &Map.delete(&1, "lost_notice"))
+    update(workload, &Map.drop(&1, ["lost_notice", "lost_keepalive"]))
     clear(workload)
   end
 
@@ -5112,6 +5182,9 @@ defmodule SalixWeb.CodingSandboxes do
       else: stop_idle(workload, status)
   end
 
+  # An isolated sandbox is claimed for the stop under its row lock first: a
+  # lease granted since its idle check read it keeps it, and none is granted
+  # after the claim (`Store.claim_idle_stop/3`).
   defp stop_idle(workload, status) do
     if is_binary(workload.task_id) do
       with {:ok, _} <- stop(workload, "stopped", nil) do
@@ -5119,9 +5192,23 @@ defmodule SalixWeb.CodingSandboxes do
         :stopped
       end
     else
-      notice_unsaved(workload, status)
-      stop(workload, "stopped", nil)
-      :stopped
+      case Store.claim_idle_stop(workload.id, workload.generation, &Keepalive.held?/1) do
+        {:ok, claimed} ->
+          notice_unsaved(claimed, status)
+          stop(claimed, "stopped", nil)
+          :stopped
+
+        {:error, :lease_held} ->
+          {:ok, live} = Store.get(workload.id)
+          idle_check(live)
+
+        {:error, reason} ->
+          Logger.warning(
+            "a coding sandbox's idle stop was not claimed: workload=#{workload.id} #{inspect(reason)}"
+          )
+
+          :error
+      end
     end
   end
 
@@ -5267,7 +5354,7 @@ defmodule SalixWeb.CodingSandboxes do
             task.spec["group_id"],
             task_id,
             task.spec["agent_id"],
-            "failed:#{task.generation}",
+            "failed:#{task.generation}:#{task.spec["activity"] || 0}",
             "The sandbox could not take this Task: #{reason}. Reply to try again."
           )
         end
@@ -5290,6 +5377,7 @@ defmodule SalixWeb.CodingSandboxes do
 
     now = now_ms()
     owner_now = Keepalive.billing_owner_or_nil(spec["group_id"])
+    leased? = Keepalive.held?(spec)
 
     if state == "failed" and is_binary(reason) do
       StationTasks.notice(
@@ -5297,7 +5385,8 @@ defmodule SalixWeb.CodingSandboxes do
         spec["conversation_id"],
         spec["agent_id"],
         "failed:#{workload.generation}",
-        "The sandbox could not run: #{reason}. Reply to try again."
+        "The sandbox could not run: #{reason}. Reply to try again." <>
+          if(leased?, do: @keepalive_released, else: "")
       )
     end
 
@@ -5332,6 +5421,10 @@ defmodule SalixWeb.CodingSandboxes do
         "meter_cursor_ms" => nil,
         "meter_owner" => nil,
         "auth_checked_at" => nil,
+        "keepalive_until" => nil,
+        "keepalive_reminded_for" => nil,
+        "keepalive_authorized_by" => nil,
+        "stopping_for_idle" => nil,
         "leftover" => leftover,
         "next_check_at" =>
           cond do
@@ -5343,8 +5436,8 @@ defmodule SalixWeb.CodingSandboxes do
       |> then(fn s -> if state == "ended", do: s, else: Map.delete(s, "end") end)
       |> then(fn s ->
         if state == "lost",
-          do: Map.put(s, "lost_notice", true),
-          else: Map.delete(s, "lost_notice")
+          do: Map.merge(s, %{"lost_notice" => true, "lost_keepalive" => leased?}),
+          else: Map.drop(s, ["lost_notice", "lost_keepalive"])
       end)
       |> then(fn s ->
         if s["pending_meters"] in [nil, []],
@@ -5549,8 +5642,8 @@ defmodule SalixWeb.CodingSandboxes do
     seconds = max(div(to - from, 1_000), 0)
 
     with true <- seconds > 0,
-         mod when not is_nil(mod) <- SystemsRuntime.get_env(:salix_web, :vm_metering_mod),
-         {:ok, owner} <- committed_owner(interval) do
+         {:ok, owner} <- committed_owner(interval),
+         {:ok, mod} <- metering_mod(owner) do
       mod.meter_vm_interval(%{
         source: "salix_web.coding_sandbox",
         source_key: "vm:l4es:#{id}:#{interval["generation"]}:#{from}:#{to}",
@@ -5579,6 +5672,21 @@ defmodule SalixWeb.CodingSandboxes do
     error ->
       Logger.warning("coding sandbox time not metered: #{Exception.message(error)}")
       {:error, :meter_raised}
+  end
+
+  # A segment of a billing account stays queued while no meter is configured.
+  # One with no billing account is charged to no one.
+  defp metering_mod(owner) do
+    case SystemsRuntime.get_env(:salix_web, :vm_metering_mod) do
+      nil ->
+        case owner["billing_account_id"] do
+          account when is_binary(account) and account != "" -> {:error, :metering_unconfigured}
+          _none -> :no_account
+        end
+
+      mod ->
+        {:ok, mod}
+    end
   end
 
   # Only an owner written into the queue is charged (`resolve_pending_owners/1`).
@@ -6155,6 +6263,9 @@ defmodule SalixWeb.CodingSandboxes do
 
   defp describe(:github_reauthorization_required),
     do: "the Workspace's GitHub connection needs signing in again"
+
+  defp describe(:github_unavailable),
+    do: "GitHub credentials are temporarily unavailable"
 
   defp describe(:sandbox_unavailable), do: "coding sandboxes are not set up"
 

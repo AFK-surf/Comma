@@ -1,21 +1,34 @@
 defmodule SalixAgent.TelegramInteraction do
   @moduledoc """
-  Source-bound native Telegram prompts. Delivery completes the tool, not the
-  human decision. A later response enters the Router as a new provider input.
+  Native Telegram prompts, each bound to one Telegram person of the activation
+  (`TerminalReply.authorize/2`). Delivery leaves that person's ledger entry
+  awaiting the answer; the answer enters the Router as a new provider input and
+  reopens the entry, linked to the prompt. Other people of the activation are
+  not held by the prompt.
   """
   @callback request(map(), String.t(), map(), String.t()) :: {:ok, map()} | {:error, term()}
   @callback capabilities(map()) :: map()
 
-  def source?(ctx),
-    do: get_in(ctx, [:trusted_origin, "provider"]) == "telegram"
+  @doc "Whether the call was bound to a Telegram person of the activation."
+  def source?(ctx), do: is_map(prompt_scope(ctx))
+
+  # The Telegram person the call was bound to, with the session it runs in.
+  defp prompt_scope(ctx) do
+    case ctx[:terminal_reply_binding] do
+      %{"kind" => "telegram", "telegram" => %{} = entry} ->
+        Map.merge(entry, %{"agent_id" => ctx[:agent_id], "session_id" => ctx[:session_id]})
+
+      _ ->
+        nil
+    end
+  end
 
   def request(type, args, ctx) do
-    scope = ctx[:terminal_reply_context]
+    scope = prompt_scope(ctx)
     mod = SystemsRuntime.get_env(:salix_agent, :telegram_interaction_mod)
 
-    unless is_map(scope) and scope["eligible"] == true and ctx[:llm_tool_envelope] == true,
-      do:
-        raise("Telegram questions must be standalone current-source calls with no running work.")
+    unless is_map(scope) and ctx[:llm_tool_envelope] == true,
+      do: raise("Telegram questions must be bound to one Telegram person of this activation.")
 
     unless is_atom(mod) and not is_nil(mod),
       do: raise("Native Telegram interactions are not configured.")

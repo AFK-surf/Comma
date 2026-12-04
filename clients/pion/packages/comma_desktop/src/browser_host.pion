@@ -1,0 +1,70 @@
+// The desktop's side of the surfaces (comma_app_state desk.pion), through Invar's host only:
+//
+// - The system's file picker (comma_host's, the phone's too: `hostapi::pick`, the open panel, IFileOpenDialog, the GTK
+//   chooser), its answer read each frame until the system gives it; the files and their bytes go to the bridge
+//   (`Bridge::picked`).
+// - Saving a Drive file where the system keeps downloads (`hostapi::save_file`: ~/Downloads).
+// - Voice: this build takes no microphone (Invar's host has no audio capture), said at once in a notice.
+// - The Chat Sidebar's browser: a web view of the app's own (`ui::NativeView::page`) framing the address in a
+//   sandboxed iframe (no access to the app, its scripts its own); a link that leaves it goes to the system's browser.
+//   A page that refuses to be framed shows the web view's own refusal, and the address bar's Open hands it to the
+//   system's browser.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_tokens"
+import "hostapi"
+import "ui"
+import "view"
+
+///|
+/// The page framing `url` (its `"` and `<` escaped; the frame sandboxed with scripts, forms and popups to new windows).
+pub fn framed_page(url : String) -> String {
+  let esc = StringBuilder()
+  for i in 0..<url.length() {
+    let c = url.code_unit_at(i)
+    if c == 0x22 {
+      esc.write_string("&quot;")
+    } else if c == 0x3C {
+      esc.write_string("&lt;")
+    } else if c == 0x26 {
+      esc.write_string("&amp;")
+    } else {
+      esc.write_string(url.slice(i, i + 1))
+    }
+  }
+  "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">" +
+  "<style>html,body{margin:0;height:100%;background:#fff}iframe{border:0;width:100%;height:100%}</style></head>" +
+  "<body><iframe src=\"" + esc.to_string() + "\" sandbox=\"allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox\" referrerpolicy=\"no-referrer\"></iframe></body></html>"
+}
+
+///|
+/// The surfaces' host on the desktop, for `bridge`: the picker's answers each frame, saving, and the browser's web
+/// view. `waits` the picks under way.
+pub fn install_surfaces(bridge : comma_bridge::Bridge, waits : Array[comma_host::PickWait]) -> Unit {
+  bridge.on_save(fn(name : String, data : Bytes) -> Result[String, String] {
+    if hostapi::save_file(name, data) {
+      Ok(comma_app::en_zh("Saved to Downloads", "已保存到“下载”"))
+    } else {
+      Err(comma_app::en_zh("The system did not save it", "系统未能保存该文件"))
+    }
+  })
+  comma_host::follow_picks(bridge, waits)
+  comma_app::set_browser_view(Some(fn(slot : view::View, url : String) -> Bool {
+    let page = ui::NativeView::page(framed_page(url))
+    if !page.here() {
+      page.close()
+      return false
+    }
+    let _ = ui::native(slot, page, corners=fn() { (0.0, 0.0, comma_tokens::radius_md, comma_tokens::radius_md) }).fill()
+    true
+  }))
+}
+
+///|
+/// A surface's effect the bridge hands the desktop: the picker asked, voice (comma_host's, said for this build).
+pub fn surface_effect(bridge : comma_bridge::Bridge, waits : Array[comma_host::PickWait], fx : comma_app_state::SurfaceFx) -> Unit {
+  comma_host::pick_effect(bridge, waits, fx, voice_why=comma_app::en_zh("This desktop build takes no microphone input; type the message instead.", "此桌面版本不使用麦克风输入，请直接输入文字。"))
+}

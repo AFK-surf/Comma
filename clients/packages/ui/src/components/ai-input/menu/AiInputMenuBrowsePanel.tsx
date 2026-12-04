@@ -23,6 +23,7 @@ import {
 } from "../../menu/submenuSafeArea";
 import { ScrollArea, ScrollAreaLoadMore } from "../../scroll-area";
 import { isImeKeyEvent } from "../../utils";
+import { AiInputMenuItemTooltip } from "./AiInputMenuItemTooltip";
 import { useAiInputMenuNavigation } from "./useAiInputMenuNavigation";
 import {
   AiInputMenuSearchingRow,
@@ -489,105 +490,107 @@ export const AiInputMenuBrowsePanel = ({
                 {visible.map((item, index) => {
                   const itemIndex = startIndex + index;
                   return (
-                    <button
-                      aria-selected={itemIndex === activeIndex}
-                      className={aiInputMenuItem}
-                      data-no-press-feedback=""
-                      id={optionId(item.id)}
-                      key={item.id}
-                      onMouseDown={(event) => {
-                        event.preventDefault();
-                        pickItem(item);
-                      }}
-                      onPointerLeave={cancelSafeAreaIdle}
-                      onPointerMove={(event) => {
-                        const point = { x: event.clientX, y: event.clientY };
-                        const isMouseLike =
-                          event.pointerType !== "touch" && event.pointerType !== "pen";
-                        const panel = submenuRef.current;
-                        const openSubmenuRow =
-                          isMouseLike && submenu && !submenu.overlay
-                            ? document.getElementById(optionId(submenu.item.id) ?? "")
-                            : null;
+                    <AiInputMenuItemTooltip key={item.id} tooltip={item.tooltip}>
+                      <button
+                        aria-selected={itemIndex === activeIndex}
+                        className={aiInputMenuItem}
+                        data-no-press-feedback=""
+                        id={optionId(item.id)}
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                          pickItem(item);
+                        }}
+                        onPointerLeave={cancelSafeAreaIdle}
+                        onPointerMove={(event) => {
+                          const point = { x: event.clientX, y: event.clientY };
+                          const isMouseLike =
+                            event.pointerType !== "touch" &&
+                            event.pointerType !== "pen";
+                          const panel = submenuRef.current;
+                          const openSubmenuRow =
+                            isMouseLike && submenu && !submenu.overlay
+                              ? document.getElementById(optionId(submenu.item.id) ?? "")
+                              : null;
 
-                        if (submenu?.item.id === item.id) {
-                          cancelSafeAreaIdle();
-                          if (panel && openSubmenuRow) {
-                            const side = resolveSubmenuSide(
+                          if (submenu?.item.id === item.id) {
+                            cancelSafeAreaIdle();
+                            if (panel && openSubmenuRow) {
+                              const side = resolveSubmenuSide(
+                                panel.getBoundingClientRect(),
+                                openSubmenuRow.getBoundingClientRect()
+                              );
+                              safeAreaTracker.recordTriggerPoint(point, side);
+                            }
+                            handlePointerMove(event, itemIndex);
+                            return;
+                          }
+
+                          if (
+                            panel &&
+                            openSubmenuRow &&
+                            safeAreaTracker.evaluate(
+                              point,
                               panel.getBoundingClientRect(),
                               openSubmenuRow.getBoundingClientRect()
+                            )
+                          ) {
+                            cancelSafeAreaIdle();
+                            safeAreaIdleRef.current = uiClock.after(
+                              motionDuration.submenuSafeAreaIdle,
+                              () => {
+                                safeAreaIdleRef.current = null;
+                                safeAreaTracker.disarm();
+                                setActiveIndex(itemIndex);
+                                openSubmenu(item, false, point);
+                              }
                             );
-                            safeAreaTracker.recordTriggerPoint(point, side);
+                            return;
                           }
-                          handlePointerMove(event, itemIndex);
-                          return;
-                        }
 
-                        if (
-                          panel &&
-                          openSubmenuRow &&
-                          safeAreaTracker.evaluate(
-                            point,
-                            panel.getBoundingClientRect(),
-                            openSubmenuRow.getBoundingClientRect()
-                          )
-                        ) {
                           cancelSafeAreaIdle();
-                          safeAreaIdleRef.current = uiClock.after(
-                            motionDuration.submenuSafeAreaIdle,
-                            () => {
-                              safeAreaIdleRef.current = null;
-                              safeAreaTracker.disarm();
-                              setActiveIndex(itemIndex);
-                              openSubmenu(item, false, point);
-                            }
-                          );
-                          return;
-                        }
-
-                        cancelSafeAreaIdle();
-                        if (handlePointerMove(event, itemIndex)) {
-                          openSubmenu(item, false, isMouseLike ? point : undefined);
-                        }
-                      }}
-                      role="option"
-                      type="button"
-                    >
-                      {item.icon ? (
-                        <span
-                          aria-hidden
-                          className={aiInputMenuItemIcon}
-                          data-slot="ai-input-menu-item-icon"
-                        >
-                          {item.icon}
-                        </span>
-                      ) : null}
-                      <span
-                        className={
-                          item.descriptionPlacement === "inline"
-                            ? aiInputMenuItemInlineLabel
-                            : aiInputMenuItemLabel
-                        }
+                          if (handlePointerMove(event, itemIndex)) {
+                            openSubmenu(item, false, isMouseLike ? point : undefined);
+                          }
+                        }}
+                        role="option"
+                        type="button"
                       >
-                        {item.label}
-                      </span>
-                      {item.browse ? (
-                        <span aria-hidden className={aiInputMenuItemChevron}>
-                          <ChevronRightSmallIcon />
-                        </span>
-                      ) : null}
-                      {item.description ? (
+                        {item.icon ? (
+                          <span
+                            aria-hidden
+                            className={aiInputMenuItemIcon}
+                            data-slot="ai-input-menu-item-icon"
+                          >
+                            {item.icon}
+                          </span>
+                        ) : null}
                         <span
                           className={
                             item.descriptionPlacement === "inline"
-                              ? aiInputMenuItemInlineDescription
-                              : aiInputMenuItemDescription
+                              ? aiInputMenuItemInlineLabel
+                              : aiInputMenuItemLabel
                           }
                         >
-                          {item.description}
+                          {item.label}
                         </span>
-                      ) : null}
-                    </button>
+                        {item.browse ? (
+                          <span aria-hidden className={aiInputMenuItemChevron}>
+                            <ChevronRightSmallIcon />
+                          </span>
+                        ) : null}
+                        {item.description ? (
+                          <span
+                            className={
+                              item.descriptionPlacement === "inline"
+                                ? aiInputMenuItemInlineDescription
+                                : aiInputMenuItemDescription
+                            }
+                          >
+                            {item.description}
+                          </span>
+                        ) : null}
+                      </button>
+                    </AiInputMenuItemTooltip>
                   );
                 })}
               </div>

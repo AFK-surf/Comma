@@ -1,0 +1,35 @@
+// Central Icons as Comma draws them (icons_made.pion, made by scripts/gen-icons.mjs): each glyph's layers in its own
+// view box (24 for Central, 20 for Comma's product mark). comma_ui's `icon_node` draws them: a stroke at Comma's one
+// on-screen stroke (comma_tokens `icon_stroke_width` for a glyph's 2, its finer strokes in proportion), whatever the
+// icon's size, as Comma's `vector-effect: non-scaling-stroke` does; a fill scaled with the icon.
+
+///|
+/// One drawn layer of a glyph: SVG path data in the glyph's view box, filled (even-odd or nonzero) or stroked
+/// (`width` in the view box; `square` caps, else round), at `opacity`.
+pub struct IconLayer {
+  d : String
+  fill : Bool
+  width : Double
+  square : Bool
+  even_odd : Bool
+  opacity : Double
+}
+
+///|
+/// A glyph: its view box's side and its layers, drawn in order.
+pub struct Icon {
+  view : Double
+  layers : Array[IconLayer]
+}
+
+///|
+/// The glyph iconRegistry.ts names `export_name` (e.g. "CloudIcon"), if it has one.
+pub fn icon_named(export_name : String) -> Option[Icon] {
+  for e in registry() {
+    let (n, i) = e
+    if n == export_name {
+      return Some(i)
+    }
+  }
+  None
+}

@@ -306,11 +306,12 @@ defmodule SalixIM.SlackRouterStatusTest do
      session_id: session_id}
   end
 
-  test "uses Session Activity text, clears on stop, and reactivates the window", context do
+  test "shows plain phrases, clears on stop, and reactivates the window", context do
     actor = start_actor(context)
     activate(actor, context, 1)
 
     assert eventually(fn -> length(status_requests()) == 1 end)
+    assert last_status() == "is thinking..."
 
     assert eventually(fn ->
              SessionDelivery.subscribed?(context.agent_id, context.session_id, actor)
@@ -320,11 +321,17 @@ defmodule SalixIM.SlackRouterStatusTest do
     put_router_activity(context, "idle", "paused")
     assert eventually(fn -> last_status() == "" end)
 
-    put_router_activity(context, "active", "waiting", %{"wait" => %{"reason" => "user"}})
-    assert eventually(fn -> last_status() == "is waiting: user" end)
+    put_router_activity(context, "active", "waiting", %{
+      "wait" => %{"reason" => "async tool call still running: ssh.exec"}
+    })
 
-    put_router_activity(context, "idle", "failed")
-    assert eventually(fn -> last_status() == "error: runtime failed" end)
+    assert eventually(fn -> last_status() == "is still working on it..." end)
+
+    put_router_activity(context, "active", "execution")
+    assert eventually(fn -> last_status() == "is working on it..." end)
+
+    put_router_activity(context, "active", "messaging")
+    assert eventually(fn -> last_status() == "is writing a reply..." end)
 
     put_router_activity(context, "idle", "paused")
 
@@ -346,9 +353,130 @@ defmodule SalixIM.SlackRouterStatusTest do
 
     assert eventually(fn -> target_status(window(context)["targets"], 1) == "is thinking..." end)
 
+    statuses = Enum.map(status_requests(), & &1.params["status"])
+    refute Enum.any?(statuses, &String.contains?(&1, ["ssh.exec", "waiting:", "error"]))
+
     assert Enum.uniq(Enum.map(SlackMock.requests(), & &1.method)) == [
              "api/assistant.threads.setStatus"
            ]
+  end
+
+  test "shows only generic work while the activation holds another thread's source",
+       context do
+    SessionDelivery.put(
+      context.agent_id,
+      context.session_id,
+      working_session(["source-1-1", "source-from-another-thread"])
+    )
+
+    actor = start_actor(context)
+    activate(actor, context, 1)
+
+    assert eventually(fn -> last_status() == "is working on it..." end)
+
+    put_router_activity(context, "active", "waiting", %{
+      "wait" => %{"reason" => "async tool call still running: im_api.slack.reply_message"},
+      "_active_source_message_ids" => ["source-1-1", "source-from-another-thread"]
+    })
+
+    SystemsClock.sleep(100)
+    statuses = status_requests() |> Enum.map(& &1.params["status"]) |> Enum.uniq()
+    assert statuses == ["is working on it..."]
+
+    # The thread's own earlier and newer sources are not another thread.
+    put_router_activity(context, "active", "thinking", %{
+      "_active_source_message_ids" => ["source-1-1"]
+    })
+
+    activate(actor, context, 1, 2)
+
+    put_router_activity(context, "active", "messaging", %{
+      "_active_source_message_ids" => ["source-1-1", "source-1-2"]
+    })
+
+    assert eventually(fn -> last_status() == "is writing a reply..." end)
+  end
+
+  test "an error clears the status and adds one warning reaction", context do
+    actor = start_actor(context)
+    activate(actor, context, 1)
+
+    assert eventually(fn -> last_status() == "is thinking..." end)
+
+    put_router_activity(context, "idle", "failed")
+
+    assert eventually(fn ->
+             last_status() == "" and length(reaction_requests()) == 1
+           end)
+
+    assert [%{params: reaction}] = reaction_requests()
+
+    assert reaction == %{
+             "channel" => "CSTATUS",
+             "timestamp" => timestamp(1),
+             "name" => "warning"
+           }
+
+    # Later activity updates of the same failed turn do not react again.
+    put_router_activity(context, "idle", "failed")
+    SessionDelivery.notify(context.agent_id, context.session_id)
+    SystemsClock.sleep(100)
+
+    assert length(reaction_requests()) == 1
+    refute Enum.any?(status_requests(), &String.starts_with?(&1.params["status"], "error"))
+  end
+
+  test "clears a status that has not changed for the stale bound", context do
+    SystemsRuntime.put_env(:salix_im, :slack_router_status_stale_ms, 60_000)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_im, :slack_router_status_stale_ms) end)
+
+    actor = start_actor(context)
+    activate(actor, context, 1)
+
+    assert eventually(fn -> last_status() == "is thinking..." end)
+
+    assert eventually(fn ->
+             last_status() == "" and
+               Enum.any?(window(context)["targets"], &(&1["stale_status"] == "is thinking..."))
+           end)
+
+    # The same activity does not bring the stuck status back.
+    cleared_count = length(status_requests())
+    SessionDelivery.notify(context.agent_id, context.session_id)
+    SystemsClock.sleep(100)
+    assert length(status_requests()) == cleared_count
+
+    # A changed step shows again.
+    put_router_activity(context, "active", "messaging")
+    assert eventually(fn -> last_status() == "is writing a reply..." end)
+  end
+
+  test "keeps status for up to 20 threads and evicts the oldest", context do
+    threads = 1..21
+
+    SessionDelivery.put(
+      context.agent_id,
+      context.session_id,
+      working_session(Enum.map(threads, &"source-#{&1}-#{&1}"))
+    )
+
+    actor = start_actor(context)
+
+    Enum.each(threads, fn index ->
+      activate(actor, context, index)
+
+      assert eventually(fn ->
+               target_status(window(context)["targets"], index) == "is working on it..."
+             end)
+    end)
+
+    targets = window(context)["targets"]
+    assert length(targets) == 20
+    assert target_status(targets, 1) == nil
+    assert Enum.all?(2..21, &(target_status(targets, &1) == "is working on it..."))
+
+    evicted = Enum.filter(status_requests(), &(&1.params["thread_ts"] == timestamp(1)))
+    assert List.last(evicted).params["status"] == ""
   end
 
   defp start_actor(context, owner_agent_id \\ nil) do
@@ -387,6 +515,10 @@ defmodule SalixIM.SlackRouterStatusTest do
 
   defp status_requests do
     Enum.filter(SlackMock.requests(), &(&1.method == "api/assistant.threads.setStatus"))
+  end
+
+  defp reaction_requests do
+    Enum.filter(SlackMock.requests(), &(&1.method == "api/reactions.add"))
   end
 
   defp window(context) do
@@ -429,7 +561,8 @@ defmodule SalixIM.SlackRouterStatusTest do
     end
   end
 
-  defp timestamp(index), do: "180000000#{index}.000001"
+  defp timestamp(index),
+    do: "1800000#{String.pad_leading(Integer.to_string(index), 3, "0")}.000001"
 
   # Settles until the condition holds; it fails on clock time if it never does.
   defp eventually(fun, _retries \\ nil), do: settle_until(fun)

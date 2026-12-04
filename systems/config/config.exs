@@ -214,7 +214,13 @@ config :comma_core,
   # The same to a colleague's personal Comma through their grant: its own
   # switch (`comma.cft_to_personal_colleague_handoff_enabled` in prod), turned
   # on only once every Comma node runs the release that knows such requests.
-  cft_to_personal_colleague_handoff_enabled: false
+  cft_to_personal_colleague_handoff_enabled: false,
+  # Team Workspaces (`Comma.TeamWorkspaces.Availability`): off unless
+  # runtime.exs turns them on (every node outside prod; in prod
+  # `comma.team_workspaces_enabled`, or per Organization
+  # `comma.team_workspaces_org_ids`).
+  team_workspaces_enabled: false,
+  team_workspaces_org_ids: []
 
 config :comma_core, Comma.Repo,
   username: "postgres",

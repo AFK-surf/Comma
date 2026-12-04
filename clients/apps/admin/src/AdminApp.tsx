@@ -13,10 +13,12 @@ import {
   HistoryIcon,
   PanelLeftIcon,
   PeopleCircleIcon,
+  PeopleGroupIcon,
   SparklesIcon,
   TagLabelIcon,
 } from "@comma/ui/components/icons";
 import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/menu";
+import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { type ReactNode } from "react";
 import type { AdminSection } from "./adminNavigation";
 import { useAdminCommand, useAdminService, useAdminState } from "./adminRuntime";
@@ -32,6 +34,7 @@ import { FreeRouterModelsView } from "./FreeRouterModelsView";
 import { OverviewView } from "./OverviewView";
 import { AdminSearchPalette } from "./AdminSearchPalette";
 import { OAuthClientsView } from "./OAuthClientsView";
+import { OrganizationsView } from "./OrganizationsView";
 import { UsersView } from "./UsersView";
 import { messages, type CommaLocale } from "@comma/i18n";
 import { AdminBrowser } from "./adminBrowser";
@@ -44,6 +47,7 @@ const sectionLabels: Record<AdminSection, () => string> = {
   "free-models": messages.admin_section_free_models,
   guest: messages.admin_section_guest,
   oauth: messages.admin_section_oauth,
+  organizations: messages.admin_section_organizations,
   overview: messages.admin_section_overview,
   users: messages.admin_section_users,
 };
@@ -56,6 +60,7 @@ const sectionGroups: Record<AdminSection, (() => string) | undefined> = {
   "free-models": messages.admin_group_billing,
   guest: messages.admin_group_platform,
   oauth: messages.admin_group_platform,
+  organizations: messages.admin_group_people,
   overview: undefined,
   users: messages.admin_group_people,
 };
@@ -71,6 +76,7 @@ const navigation: ReadonlyArray<{
     items: [
       { icon: <HomeIcon />, section: "overview" },
       { icon: <PeopleCircleIcon />, section: "users" },
+      { icon: <PeopleGroupIcon />, section: "organizations" },
     ],
   },
   {
@@ -184,6 +190,7 @@ function AdminSurface({
 
         <button
           aria-keyshortcuts="Meta+K Control+K"
+          aria-label={messages.admin_search_label()}
           className="admin-search-trigger"
           onClick={() => run(shell.search.setOpen(true))}
           type="button"
@@ -193,30 +200,38 @@ function AdminSurface({
           <kbd>⌘K</kbd>
         </button>
 
-        <nav className="admin-nav">
-          {navigation.map((group, index) => (
-            <div className="admin-nav-group" key={index}>
-              {group.group ? <p>{group.group()}</p> : null}
-              {group.items.map((item) => (
-                <AdminNavButton
-                  active={section === item.section}
-                  icon={item.icon}
-                  key={item.section}
-                  label={sectionLabels[item.section]()}
-                  onPress={() => selectSection(item.section)}
-                />
-              ))}
-            </div>
-          ))}
-          {observabilityLinks.length ? (
-            <div className="admin-nav-group">
-              <p>{messages.admin_grafana_group()}</p>
-              {observabilityLinks.map((link) => (
-                <AdminExternalNavLink key={link.href} {...link} />
-              ))}
-            </div>
-          ) : null}
-        </nav>
+        {/* A short window scrolls the sections; the account stays at the bottom. */}
+        <ScrollArea
+          className="admin-nav-scroll"
+          edgeEffect="none"
+          orientation="vertical"
+          scrollbarVisibility="hover"
+        >
+          <nav className="admin-nav">
+            {navigation.map((group, index) => (
+              <div className="admin-nav-group" key={index}>
+                {group.group ? <p>{group.group()}</p> : null}
+                {group.items.map((item) => (
+                  <AdminNavButton
+                    active={section === item.section}
+                    icon={item.icon}
+                    key={item.section}
+                    label={sectionLabels[item.section]()}
+                    onPress={() => selectSection(item.section)}
+                  />
+                ))}
+              </div>
+            ))}
+            {observabilityLinks.length ? (
+              <div className="admin-nav-group">
+                <p>{messages.admin_grafana_group()}</p>
+                {observabilityLinks.map((link) => (
+                  <AdminExternalNavLink key={link.href} {...link} />
+                ))}
+              </div>
+            ) : null}
+          </nav>
+        </ScrollArea>
 
         <div className="admin-sidebar-account">
           <MenuTrigger>
@@ -291,6 +306,7 @@ function AdminSurface({
 
         <AdminSearchPalette
           model={shell.search}
+          onOpenOrganization={(orgId) => run(shell.openOrganization(orgId))}
           onOpenSection={selectSection}
           onOpenUser={(userId) => run(shell.openUser(userId))}
           sections={navigation.flatMap((group) =>
@@ -315,6 +331,8 @@ function AdminSectionView({ view }: { view: SectionView }) {
   switch (view.section) {
     case "users":
       return <UsersView model={view.model} />;
+    case "organizations":
+      return <OrganizationsView model={view.model} />;
     case "oauth":
       return <OAuthClientsView model={view.model} />;
     case "compute":

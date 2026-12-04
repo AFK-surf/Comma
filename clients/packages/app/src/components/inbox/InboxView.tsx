@@ -21,6 +21,7 @@ import { toast } from "@comma/ui/components/toast";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useTaskReviewSeenMarks } from "../tasks/taskReviewAttention";
+import { useTaskArchive } from "../tasks/useTaskArchive";
 import { InboxActionsMenu } from "./InboxActionsMenu";
 import { RailResizeHandle, useRailWidth } from "../railResize";
 import { commaInboxConversationRailWidth } from "../shellGeometry";
@@ -39,7 +40,6 @@ import {
 } from "./TaskRequestInbox";
 import { InboxFilterMenu } from "./filters/InboxFilterMenu";
 import { useInboxFilters } from "./filters/InboxFiltersState";
-import type { InboxWorkspaceSelector } from "./filters/InboxFilterPanels";
 import {
   applyInboxFilters,
   applyInboxRequestFilters,
@@ -75,7 +75,6 @@ export interface InboxViewProps {
   /** The request open in the detail pane, if one is. */
   selectedRequestId?: string | undefined;
   selectedInvitationId?: string | undefined;
-  workspaceSelector?: InboxWorkspaceSelector | undefined;
 }
 
 /**
@@ -92,7 +91,6 @@ export function InboxView({
   selectedConversationId,
   selectedRequestId,
   selectedInvitationId,
-  workspaceSelector,
 }: InboxViewProps) {
   const locale = useCommaLocale();
   const messages = useCommaMessages();
@@ -236,6 +234,28 @@ export function InboxView({
     unavailable: messages.inbox_source_unavailable(),
   };
 
+  const archiveTask = useTaskArchive();
+  const archiveItem = useCallback(
+    (item: ProductInboxItem) => {
+      if (!item.archiveVersion) return;
+      void archiveTask(
+        {
+          id: item.conversationId,
+          group_id: item.groupId,
+          updated_at: item.archiveVersion,
+        },
+        "archive"
+      )
+        .then(() => {
+          if (item.conversationId === selectedConversationId) {
+            void navigate({ replace: true, to: "/inbox" });
+          }
+        })
+        .catch(() => undefined);
+    },
+    [archiveTask, navigate, selectedConversationId]
+  );
+
   // Deleting acts on what the rail lists right now, filters included: its Tasks and the sent requests already decided
   // (one still waiting is withdrawn, not hidden; none carries the attention dot). Deleting the open one closes it too.
   const decidedSentRows = requestRows.filter(
@@ -302,7 +322,6 @@ export function InboxView({
             scheduleCounts={scheduleCounts}
             ruleSection={ruleSection}
             statusCounts={statusCounts}
-            workspaceSelector={workspaceSelector}
           />
         </div>
       </ContentHeader>
@@ -345,6 +364,7 @@ export function InboxView({
               />
             )
           }
+          onArchiveItem={archiveItem}
           onDeleteItem={(item) => deleteItems([item])}
           onMarkReadItem={(item) => markActions.markRead([item])}
           onMarkUnreadItem={(item) => markActions.markUnread([item])}
@@ -450,7 +470,7 @@ export function InboxState({
       className={
         overlay
           ? "pointer-events-none absolute inset-0 flex items-center justify-center text-center"
-          : "flex min-h-48 flex-1 items-center justify-center text-center"
+          : "flex min-h-48 flex-1 flex-col items-center justify-center gap-md px-xl text-center"
       }
       data-testid={testId}
     >

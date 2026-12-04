@@ -52,6 +52,24 @@ defmodule SalixIM.Provider.Slack.ThreadHistory do
     %{messages: Enum.take(candidates, limit), has_more: length(candidates) > limit}
   end
 
+  @spec recent_context([map()], String.t(), pos_integer()) :: %{
+          messages: [map()],
+          has_more: boolean()
+        }
+  def recent_context(messages, before_ts, limit)
+      when is_list(messages) and is_binary(before_ts) and is_integer(limit) and limit > 0 do
+    candidates =
+      messages
+      |> Enum.map(&message_summary/1)
+      |> Enum.filter(&ts_before?(&1["ts"], before_ts))
+      |> Enum.sort_by(&ts_sort_key(&1["ts"]), :desc)
+
+    %{
+      messages: candidates |> Enum.take(limit) |> Enum.reverse(),
+      has_more: length(candidates) > limit
+    }
+  end
+
   @spec valid_timestamp?(term()) :: boolean()
   def valid_timestamp?(value), do: match?({_seconds, _micros}, ts_sort_key(value))
 

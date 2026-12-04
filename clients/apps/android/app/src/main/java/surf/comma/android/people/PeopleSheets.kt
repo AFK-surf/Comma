@@ -125,8 +125,8 @@ private fun ComponentActivity.recipientChip(avatar: PersonAvatarView, name: Char
 
 /**
  * A Collaborative Task being written, as a new message is: who it is with on the To line (more from People, or someone
- * not on Comma by their email), what to do together, and Start. The member pays and no one joins once it starts.
- * Started, its Task opens.
+ * not on Comma by their email), what to do together, and Start. The member pays. In a personal Workspace no one joins
+ * once it starts; a Team Workspace's host may add colleagues later. Started, its Task opens.
  */
 internal class CollaborateSheet(private val tab: PeopleTab, private val model: PeopleModel, initial: List<String>) :
     CommaSheet(tab.activity, tab.activity.getString(R.string.people_collaborate), Detent.LARGE) {
@@ -175,7 +175,10 @@ internal class CollaborateSheet(private val tab: PeopleTab, private val model: P
     }
 
     private fun renderState() {
-        body.note.text = listOfNotNull(activity.getString(R.string.people_together_note),
+        // A Team Workspace's Task takes colleagues after it starts; a personal one keeps who it started with.
+        val team = (surf.comma.android.auth.AuthGraph.get(activity).state.value as? surf.comma.android.auth.AuthState.Connected)
+            ?.selection?.workspace?.kind == "team"
+        body.note.text = listOfNotNull(activity.getString(if (team) R.string.people_together_note_team else R.string.people_together_note),
             activity.getString(R.string.people_invite_email_note).takeIf { emails.isNotEmpty() }).joinToString("\n")
         val ready = !pending && message.text.isNotBlank() && (chosen.isNotEmpty() || emails.isNotEmpty()) && model.scope.current
         start.isEnabled = ready

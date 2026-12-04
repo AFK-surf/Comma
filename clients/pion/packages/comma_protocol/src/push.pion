@@ -1,0 +1,85 @@
+// A phone's push token registered with Comma, 1:1 with `clients/packages/core/src/notifications.ts`
+// (`notifications.registerDevice` :138, `notifications.unregisterDevice` :152, `target` :110, `registrationSchema`
+// :25, `active` :385). The server takes APNs device tokens only: it has no FCM registration (`contract.ts:6084`).
+
+import "json"
+
+// POST registers; DELETE ends this session's registration (notifications.ts:146, :158).
+pub let NOTIFICATION_DEVICES_PATH : String = "/v1/comma/notifications/devices"
+
+pub enum PushService {
+  Apns
+  Fcm
+}
+
+pub fn PushService::name(self : PushService) -> String {
+  match self {
+    PushService::Apns => "apns"
+    PushService::Fcm => "fcm"
+  }
+}
+
+// What a registration says of the device (`target`, notifications.ts:110).
+pub struct PushTarget {
+  pub token : String
+  // sandbox | production
+  pub environment : String
+  pub workspace_id : String
+  pub group_id : String
+  pub bundle_id : String
+  pub locale : String
+}
+
+// What the app knows of the device: the core adds the workspace it works in.
+pub struct PushDevice {
+  pub token : String
+  pub environment : String
+  pub bundle_id : String
+  pub locale : String
+}
+
+fn field_ok(v : String, max : Int) -> Bool {
+  v != "" && v.length() <= max
+}
+
+// `target` (notifications.ts:110): the body, or why the core refuses it (`invalid`, as `CoreError.invalid`).
+pub fn push_device_body(t : PushTarget) -> Result[json::Json, String] {
+  if t.environment != "sandbox" && t.environment != "production" {
+    return Err("environment is sandbox or production")
+  }
+  if !field_ok(t.token, 4096) {
+    return Err("token is required")
+  }
+  if !field_ok(t.workspace_id, 256) {
+    return Err("workspace is required")
+  }
+  if !field_ok(t.group_id, 256) {
+    return Err("group is required")
+  }
+  if !field_ok(t.bundle_id, 256) {
+    return Err("bundleId is required")
+  }
+  if !field_ok(t.locale, 64) {
+    return Err("locale is required")
+  }
+  Ok(jobj([
+    ("token", jstr(t.token)),
+    ("environment", jstr(t.environment)),
+    ("workspace_id", jstr(t.workspace_id)),
+    ("group_id", jstr(t.group_id)),
+    ("bundle_id", jstr(t.bundle_id)),
+    ("locale", jstr(t.locale)),
+  ]))
+}
+
+// `registrationSchema` + `active` (notifications.ts:25, :385): the registration's id when it is active; any other
+// status fails `bad_response`.
+pub fn decode_push_registration(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let _ = obj_of(v, path)?
+  let id = req_str_bounded(v, "id", path, 1, 256)?
+  let status = req_str(v, "status", path)?
+  if status != "active" {
+    return Err(DecodeError::new(path + ".status", "the registration is " + status))
+  }
+  Ok(id)
+}

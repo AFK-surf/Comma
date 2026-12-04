@@ -234,6 +234,18 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
                 "user" => %{"name" => "member", "profile" => %{"display_name" => "Zanwei"}}
               })
 
+            "UOTHER" ->
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "user" => %{
+                  "name" => "other",
+                  "profile" => %{
+                    "display_name" => "Other",
+                    "image_72" => "https://avatars.slack-edge.com/2026-12-01/uother_72.png"
+                  }
+                }
+              })
+
             "UGONE" ->
               Req.Test.json(conn, %{"ok" => false, "error" => "user_not_found"})
           end
@@ -259,6 +271,7 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     assert item["userNames"] == %{"UMEMBER" => "Zanwei"}
     # The quote names a mentioned person; one Slack cannot name stays an ID.
     assert item["quote"]["lines"] == ["<@UMEMBER|Zanwei> please review with <@UGONE>"]
+    assert is_binary(item["quote"]["authorAvatarRef"])
     assert identity["provider_workspace_id"] == "TWORKSPACE"
 
     Req.Test.stub(__MODULE__, fn conn ->
@@ -526,6 +539,136 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     assert length(first) == 5
     assert Enum.at(first, 2)["text"] == "[shared image]"
     assert Enum.at(first, 4)["text"] == "[shared attachment]"
+  end
+
+  test "slack_channel_after narrows latest when has_more truncates immediate replies and reads before context when search_neighbors lacks previous",
+       ctx do
+    source = Map.put(slack_source(ctx), "enabled", true)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      case conn.request_path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/conversations.history" ->
+          case {conn.query_params["oldest"], conn.query_params["latest"]} do
+            {"1796269694.238739", "1796273294"} ->
+              # 1h window overflowed (>100 messages): Slack returns newest 100 starting 7m later.
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => true,
+                "messages" => [
+                  %{"ts" => "1796270500.000000", "user" => "UOTHER", "text" => "unrelated later"},
+                  %{"ts" => "1796270106.000000", "user" => "UOTHER", "text" => "做慈善了"}
+                ]
+              })
+
+            {"1796269694.238739", "1796270294"} ->
+              # Narrowed 10m window recovers the immediate replies and overlaps the 1h tail.
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => false,
+                "messages" => [
+                  %{"ts" => "1796270106.000000", "user" => "UOTHER", "text" => "做慈善了"},
+                  %{"ts" => "1796269732.000000", "user" => "UMEMBER", "text" => "是一条路，不懂集美爱好"},
+                  %{
+                    "ts" => "1796269715.000000",
+                    "user" => "UASKER",
+                    "text" => "3个老男人搞化妆模拟器有点抽象"
+                  }
+                ]
+              })
+
+            {nil, "1796269694.238739"} ->
+              assert conn.query_params["inclusive"] == "false"
+
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "messages" => [
+                  %{"ts" => "1796269690.000000", "user" => "UOTHER", "text" => "哈哈哈小红书这个笑死"},
+                  %{"ts" => "1796269680.000000", "user" => "UASKER", "text" => "刷到一个化妆模拟器帖子"}
+                ]
+              })
+          end
+      end
+    end)
+
+    matter = %{
+      "url" => "https://acme.slack.com/archives/C1/p1796269694238739",
+      "recipient" => "UMEMBER",
+      "excerpt" => "<@UMEMBER> 赶紧开整",
+      "context" => %{"kind" => "search_neighbors", "text" => "sender: catsjuice"}
+    }
+
+    assert [
+             %{
+               "kind" => "slack_channel_after",
+               "messages" => 4,
+               "owner_replied" => true,
+               "before" => [
+                 %{"from" => "UASKER", "text" => "刷到一个化妆模拟器帖子"},
+                 %{"from" => "UOTHER", "text" => "哈哈哈小红书这个笑死"}
+               ],
+               "first" => [
+                 %{"from" => "UASKER", "text" => "3个老男人搞化妆模拟器有点抽象"},
+                 %{"from" => "UMEMBER", "text" => "是一条路，不懂集美爱好"},
+                 %{"from" => "UOTHER", "text" => "做慈善了"}
+               ]
+             } = entry
+           ] = CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], matter)
+
+    refute Map.has_key?(entry, "truncated")
+  end
+
+  test "slack_channel_after marks truncated when a gap remains between narrowed immediate messages and 1h tail",
+       ctx do
+    source = Map.put(slack_source(ctx), "enabled", true)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      case conn.request_path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/conversations.history" ->
+          case {conn.query_params["oldest"], conn.query_params["latest"]} do
+            {"1796269694.238739", "1796273294"} ->
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => true,
+                "messages" => [
+                  %{"ts" => "1796272000.000000", "user" => "UOTHER", "text" => "much later chat"}
+                ]
+              })
+
+            {"1796269694.238739", "1796270294"} ->
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => false,
+                "messages" => [
+                  %{"ts" => "1796269710.000000", "user" => "UOTHER", "text" => "immediate reply"}
+                ]
+              })
+          end
+      end
+    end)
+
+    matter = %{
+      "url" => "https://acme.slack.com/archives/C1/p1796269694238739",
+      "recipient" => "UMEMBER",
+      "excerpt" => "<@UMEMBER> check this",
+      "context" => %{"kind" => "search_neighbors", "text" => "sender: alice\nprevious: earlier"}
+    }
+
+    assert [
+             %{
+               "kind" => "slack_channel_after",
+               "owner_replied" => false,
+               "truncated" => true,
+               "first" => [%{"from" => "UOTHER", "text" => "immediate reply"}]
+             } = entry
+           ] = CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], matter)
+
+    refute Map.has_key?(entry, "before")
   end
 
   test "a reply the owner wrote before the thread message does not answer it", ctx do
@@ -832,6 +975,39 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source])
 
     assert {:ok, %{"status" => "reauthorization_required"}} = SalixStore.OAuth.get("conn-1")
+
+    # Subsequent polls (both workspace and member mode) keep reporting
+    # class="reconnect" rather than flipping to "identity" or "read".
+    assert {:ok, %{failures: [%{"class" => "reconnect"}]}} =
+             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source])
+
+    assert {:ok, %{failures: [%{"class" => "reconnect"}]}} =
+             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source],
+               member_user_id: "user"
+             )
+  end
+
+  test "Gmail thread reads returning 401 propagate reconnect-class unauthorized error" do
+    now = ~U[2026-12-04 04:05:00Z]
+
+    request = fn "GET", url, _opts ->
+      cond do
+        String.ends_with?(url, "/profile") ->
+          {:ok, %{"emailAddress" => "owner@example.com"}}
+
+        String.contains?(url, "/threads?") ->
+          {:ok, %{"threads" => [%{"id" => "t1"}]}}
+
+        String.contains?(url, "/threads/t1") ->
+          {:error, {:member_provider_http, 401}}
+
+        true ->
+          {:ok, %{}}
+      end
+    end
+
+    assert {:error, {:member_provider_http, 401}} =
+             CommaWeb.RecommendationGoogleMemberSource.read("gmail", request, now)
   end
 
   test "queries the authenticated member and excludes unrelated or completed work", ctx do

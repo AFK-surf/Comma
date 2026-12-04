@@ -40,6 +40,7 @@ type commonOptions struct {
 }
 
 type runtime struct {
+	stdin            io.Reader
 	stdout           io.Writer
 	stderr           io.Writer
 	env              envFunc
@@ -48,7 +49,12 @@ type runtime struct {
 }
 
 func Run(args []string, stdout, stderr io.Writer, env envFunc) int {
+	return runWithInput(args, os.Stdin, stdout, stderr, env)
+}
+
+func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, env envFunc) int {
 	rt := runtime{
+		stdin:            stdin,
 		stdout:           stdout,
 		stderr:           stderr,
 		env:              env,
@@ -118,7 +124,12 @@ func Run(args []string, stdout, stderr io.Writer, env envFunc) int {
 		return rt.computeNode(args[1:])
 	case "onboarding":
 		return rt.onboarding(args[1:])
+	case "api":
+		return rt.api(args[1:])
 	default:
+		if _, ok := consoleGroups()[args[0]]; ok {
+			return rt.console(args[0], args[1:])
+		}
 		return output.RenderError(stderr, rt.fallbackOutputOptions(args), output.Usage(
 			"unknown_command",
 			"Unknown BFT CLI command: "+strings.Join(args, " ")+".",

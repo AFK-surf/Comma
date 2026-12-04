@@ -1,0 +1,362 @@
+// The phone's chrome, as the iOS app has it: the safe area the system says (the status bar or Dynamic Island over the
+// top, the home indicator under the foot), the inline navigation bar of a page (`pageTitle`: its title at `.title3`
+// semibold in the middle, toolbar buttons at its ends), the floating bottom tab bar with the router's circle beside it
+// (GlassTabBar, ShellTabBarController), its menu, and the floating controls' surface. No desktop window bar and no
+// rail: the bar along the foot is the app's only navigation.
+
+import "comma_app"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "lg"
+import "paint"
+import "ui"
+import "view"
+
+///|
+/// The status bar's (or Dynamic Island's) room over the view's top, as the system says it now.
+pub fn safe_top() -> Double {
+  ui::system_bars().top
+}
+
+///|
+/// The home indicator's room under the view's foot, as the system says it now.
+pub fn safe_bottom() -> Double {
+  ui::system_bars().bottom
+}
+
+///|
+/// The glass of a control floating over the content (`.commaGlass`, CommaGlass.swift: `Glass.regular`, interactive on
+/// buttons): Invar's Liquid Glass for floating controls (`lg::liquid_floating_glass`: the content under it refracted
+/// at its rim, lit where it is pressed), in Comma's light or dark as comma_ui says it; drawn solid it is
+/// `glassOverPage` (CommaGlass's pre-glass path).
+pub fn floating_glass(spot : Option[(Double, Double)]) -> paint::Glass {
+  let dark = comma_ui::is_dark()
+  lg::liquid_floating_glass(tint=if dark { 0x20202067L } else { 0xFDFCFD67L }, solid=(glass() & 0xFFFFFF00L) | 0xFFL, spot?=spot, sharing=true)
+}
+
+///|
+/// The surface of a control floating over the content (the tab bar, the router's circle, the status switcher, the
+/// composer, toolbar buttons): one layer of Liquid Glass (`floating_glass`) with the system's outside shadow, `corner`
+/// its radius; drawn solid, CommaGlass's hairline (borderPrimary at 70%, 0.5) rims it. No glass while `shown` says no
+/// (another glass over it: the bar's menu).
+pub fn floating_face(v : view::View, corner : () -> Double, shown~ : () -> Bool = fn() { true }) -> Unit {
+  let _ = lg::liquid_capsule_decorate(
+    v,
+    radius=Some(corner()),
+    interactive=true,
+    active=shown,
+    glass=floating_glass,
+    shadow=fn() { if comma_ui::is_dark() { (6.0, 2.0, 0x00000038L) } else { (10.0, 3.0, 0x0000000FL) } },
+    solid_edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(border(), 0.7)) },
+  )
+}
+
+///|
+/// A round toolbar button in `parent` (a bar item on iOS 26: a 44 circle of glass, its Central glyph 24 in
+/// textPrimary), read out as `label`; `press` as it is pressed. The node.
+pub fn bar_button(parent : view::View, icon : comma_icons::Icon, label : String, press : () -> Unit) -> view::View {
+  comma_app::plain_button(parent, fn() { label }, press, fn(b : view::View) {
+    let _ = b
+    .width(view::Live::Is(Some(touch)))
+    .height(view::Live::Is(Some(touch)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    floating_face(b, fn() { touch / 2.0 })
+    comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+    let _ = comma_ui::icon_node(b, icon, tab_glyph, ink_primary)
+  })
+}
+
+///|
+/// Toolbar buttons sharing one glass capsule (a ToolbarItemGroup), each 44 square: `buttons` its glyphs, labels and
+/// presses. The capsule's node.
+pub fn bar_group(parent : view::View, buttons : Array[(comma_icons::Icon, String, () -> Unit)]) -> view::View {
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(touch))).shrink(view::Live::Is(0.0))
+    floating_face(g, fn() { touch / 2.0 })
+    for e in buttons {
+      let (icon, label, press) = e
+      let _ = comma_app::plain_button(g, fn() { label }, press, fn(b : view::View) {
+        let _ = b.width(view::Live::Is(Some(touch))).height(view::Live::Is(Some(touch))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+        let _ = comma_ui::icon_node(b, icon, tab_glyph, ink_primary)
+      })
+    }
+  })
+}
+
+///|
+/// The inline navigation bar in `parent` under the status bar: 44 high, `leading` and `trailing` its toolbar items
+/// 16 in from the sides, `title` in the middle at `.title3` semibold (PageTitleText; "" none). The bar's node.
+pub fn nav_bar(parent : view::View, title : () -> String, leading~ : (view::View) -> Unit = fn(_v : view::View) { () }, trailing~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> view::View {
+  parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(nav_bar_height)))
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((grouped_margin, 0.0, grouped_margin, 0.0)))
+    // (the title centred on the whole bar, under its items)
+    let _ = bar.box(fn(t : view::View) -> Unit {
+      let _ = t.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((touch * 2.0, 0.0, touch * 2.0, 0.0)))
+      let _ = t.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        .words(view::Live::By(title), look=look(type_title3, weight=weight_semibold, max_lines=1))
+        .ink(view::Live::By(ink_primary))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Heading, label=title())) }))
+      })
+    })
+    let _ = bar.box(fn(l : view::View) -> Unit {
+      let _ = l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+      leading(l)
+    })
+    let _ = comma_app::spring_node(bar)
+    let _ = bar.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+      trailing(r)
+    })
+  })
+}
+
+///|
+/// The back button a pushed page's bar leads with (iOS 26: the chevron in its glass circle), `press` going back.
+pub fn back_button(parent : view::View, press : () -> Unit) -> view::View {
+  bar_button(parent, comma_icons::outlined_chevron_left_small, comma_app::en_zh("Back", "返回"), press)
+}
+
+///|
+/// A page under the tabs in `parent`: the status bar's room, its navigation bar (`title`, `leading`, `trailing`), then
+/// `body` in one scroller filling the rest, its last rows kept clear of the floating bar by `foot` (the bar's room
+/// and what floats over it) and the home indicator. The scroller's node.
+pub fn page_shell(
+  parent : view::View,
+  title : () -> String,
+  body : (view::View) -> Unit,
+  leading~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  trailing~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  foot~ : () -> Double = tab_bar_room,
+  label~ : String = "",
+) -> view::View {
+  parent.box(fn(p : view::View) -> Unit {
+    let _ = p.fill().ground(view::Live::By(page))
+    let _ = p.box(fn(s : view::View) -> Unit { let _ = s.height(view::Live::By(fn() { Some(safe_top()) })).shrink(view::Live::Is(0.0)) })
+    let _ = nav_bar(p, title, leading~, trailing~)
+    let _ = scroller(p, body, foot~, label~)
+  })
+}
+
+///|
+/// A scroller in `parent` filling the room left, `body` in it padded `foot()` at its end, its top edge fading under
+/// the bar over it (`progressiveTopEdge`). The scroller's node.
+pub fn scroller(parent : view::View, body : (view::View) -> Unit, foot~ : () -> Double = tab_bar_room, label~ : String = "") -> view::View {
+  parent.box(fn(a : view::View) -> Unit {
+    let _ = a.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=label))))
+    let scroll = view::Scroll::new()
+    let _ = a.fades(view::Live::By(fn() {
+      let at = scroll.drawn(a.tree)
+      let top = if at < 0.0 { 0.0 } else if at > comma_tokens::space_lg { comma_tokens::space_lg } else { at }
+      (0.0, top, 0.0, 0.0)
+    }))
+    let _ = a.scrolls(scroll, fn(s : view::View) {
+      let _ = s.padding(view::Live::By(fn() { (0.0, 0.0, 0.0, foot()) }))
+      body(s)
+    }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+  })
+}
+
+///|
+/// The member's photo, or their initials on a disc, `side` across (UserAvatar: 48 in Settings, the bar's glyph size in
+/// its menu).
+pub fn avatar(parent : view::View, name : () -> String, side : Double) -> view::View {
+  parent.box(fn(a : view::View) -> Unit {
+    let _ = a
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(side / 2.0))
+    .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=name())) }))
+    let role = comma_tokens::TypeRole::{ size: side * 0.42, line: side * 0.5, tracking: 0.0 }
+    let _ = a.box(fn(w : view::View) -> Unit {
+      let _ = w.points(view::Live::Is(false)).words(view::Live::By(fn() { comma_ui::initials(name()) }), look=look(role, weight=weight_semibold)).ink(view::Live::Is(0xFFFFFFFFL))
+    })
+  })
+}
+
+// ---- The bottom tab bar (GlassTabBar along the foot of an iPhone held upright)
+
+fn tab_icon(t : Tab, selected : Bool) -> comma_icons::Icon {
+  // (ShellTabArt.glyph: the tab's Central glyph, its `-fill` asset while selected where one exists)
+  match t {
+    Tab::Home => if selected { comma_icons::filled_home_roof } else { comma_icons::outlined_home_roof }
+    Tab::Inbox => if selected { comma_icons::filled_box_2 } else { comma_icons::outlined_box_2 }
+    Tab::People => if selected { comma_icons::filled_people_group_2 } else { comma_icons::outlined_people_group_2 }
+    Tab::Apps => comma_icons::outlined_layout_grid_2
+    Tab::Drive => comma_icons::outlined_file_bend
+    Tab::Plugins => if selected { comma_icons::filled_puzzle } else { comma_icons::outlined_puzzle }
+    Tab::Settings => comma_icons::outlined_people_circle
+  }
+}
+
+///|
+/// A tab's name (AppTab.title): VoiceOver's, and the menu row's.
+pub fn tab_title(t : Tab) -> String {
+  match t {
+    Tab::Home => comma_app::msg("nav_home")
+    Tab::Inbox => comma_app::msg("nav_inbox")
+    Tab::People => comma_app::msg("nav_people")
+    Tab::Apps => comma_app::en_zh("Apps", "应用")
+    Tab::Drive => comma_app::msg("nav_drive")
+    Tab::Plugins => comma_app::msg("nav_plugins")
+    Tab::Settings => comma_app::msg("nav_settings")
+  }
+}
+
+///|
+/// The bar's slots' centres along a bar `w` wide holding `n` slots (GlassTabBar `slotStride`: the slots overlap as the
+/// system's do, 76 wide, their centres spread evenly between the bar's insets, no further apart than maxStride).
+pub fn slot_centres(w : Double, n : Int) -> Array[Double] {
+  let inner = w - tab_bar_inset * 2.0
+  let item = if tab_item_width < inner { tab_item_width } else { inner }
+  let stride0 = if n > 1 { (inner - item) / (n - 1).to_double() } else { 0.0 }
+  let stride = if stride0 > tab_max_stride { tab_max_stride } else { stride0 }
+  let span = item + stride * (n - 1).to_double()
+  let start = tab_bar_inset + (inner - span) / 2.0 + item / 2.0
+  let out : Array[Double] = []
+  for i in 0..<n {
+    out.push(start + stride * i.to_double())
+  }
+  out
+}
+
+///|
+/// The bar's floating row in `parent` (over the page, from the foot): the bar of Home, Inbox, People and the menu's
+/// slot (its stacked chevrons; the chosen menu tab's glyph while one is chosen), then the router's circle holding the
+/// Comma mark, `tab_bar_margin` from the sides and the foot, the circle `tab_accessory_gap` after the bar. `name` the
+/// member's name (Settings' avatar in the menu). The row's node.
+pub fn tab_bar(parent : view::View, nav : MobileNav, name : () -> String, inbox_unread : () -> Bool) -> view::View {
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+    .alpha(view::Live::By(fn() { if nav.router_open.get() || (match nav.task.get() { Some(_) => true; None => false }) { 0.0 } else { 1.0 } }))
+    .padding(view::Live::Is((tab_bar_margin, 0.0, tab_bar_margin, tab_bar_margin)))
+    let slots : Array[Tab] = primary_tabs()
+    // (made by the room across the screen, less its margins: the bar takes what the circle and its gap leave, up to
+    // the length its slots need at most (GlassTabBar `maxBarLength`), the two centred together)
+    let _ = row.by_room(fn(line : view::View, room : view::Room) -> Unit {
+      let n = slots.length() + 1
+      let most = tab_bar_inset * 2.0 + tab_max_stride * (n - 1).to_double() + tab_item_width
+      let left = room.width() - tab_bar_height - tab_accessory_gap
+      let w = if left < most { left } else { most }
+      let centres = slot_centres(w, n)
+      let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(tab_accessory_gap))
+      let _ = line.box(fn(bar : view::View) -> Unit {
+      let _ = bar.width(view::Live::Is(Some(w))).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(tab_bar_height))).says(view::Live::Is(Some(view::said(view::Role::TabList, label=comma_app::en_zh("Tab bar", "标签栏")))))
+      // (the menu open: the bar's glass has grown into the menu and its resting row is gone, GlassTabBar's morph)
+      .alpha(view::Live::By(fn() { if nav.menu_open.get() { 0.0 } else { 1.0 } }))
+      floating_face(bar, fn() { tab_bar_height / 2.0 }, shown=fn() { !nav.menu_open.get() })
+      for i in 0..<n {
+        let c = centres[i]
+        let tab = if i < slots.length() { Some(slots[i]) } else { None }
+        let _ = bar.box(fn(slot : view::View) -> Unit {
+          let left = c - tab_item_width / 2.0
+          let _ = slot.over(view::Live::Is(true), edges=(Some(left), Some(tab_bar_inset), None, Some(tab_bar_inset))).width(view::Live::Is(Some(tab_item_width)))
+          match tab {
+            Some(t) => {
+              let _ = comma_app::plain_button(slot, fn() { tab_title(t) }, fn() { nav.select(t) }, fn(b : view::View) {
+                let _ = b.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(tab_lens_height / 2.0))
+                .ground(view::Live::By(fn() { if nav.tab.get() == t { tab_pill() } else { 0L } }))
+                let _ = b.switch_by(fn() { nav.tab.get() == t }, fn(g : view::View, on : Bool) -> Unit {
+                  let _ = comma_ui::icon_node(g, tab_icon(t, on), tab_glyph, ink_primary)
+                })
+                // (the Inbox tab's dot while a row it shows is unread: ShellTabBar.inboxUnread)
+                if t == Tab::Inbox {
+                  b.show(fn() { inbox_unread() }, fn(d : view::View) -> Unit {
+                    let _ = d.over(view::Live::Is(true), edges=(Some(tab_item_width / 2.0 + tab_glyph / 2.0 - dot / 2.0), Some(comma_tokens::space_lg), None, None)).width(view::Live::Is(Some(dot))).height(view::Live::Is(Some(dot))).radius(view::Live::Is(dot / 2.0)).ground(view::Live::By(brand)).points(view::Live::Is(false))
+                  })
+                }
+              })
+            }
+            None => {
+              // (the menu's slot: `chevron.up.chevron.down` at rest; the chosen menu tab's glyph on its pill while one is)
+              let _ = comma_app::plain_button(slot, fn() { comma_app::en_zh("More", "更多") }, fn() { nav.toggle_menu() }, fn(b : view::View) {
+                let _ = b.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(tab_lens_height / 2.0))
+                .ground(view::Live::By(fn() { if nav.tab.get().in_menu() { tab_pill() } else { 0L } }))
+                let _ = b.switch_by(fn() { if nav.tab.get().in_menu() { Some(nav.tab.get()) } else { None } }, fn(g : view::View, chosen : Option[Tab]) -> Unit {
+                  match chosen {
+                    Some(Tab::Settings) => { let _ = avatar(g, name, tab_glyph) }
+                    Some(t) => { let _ = comma_ui::icon_node(g, tab_icon(t, true), tab_glyph, ink_primary) }
+                    None => { let _ = comma_ui::icon_node(g, comma_icons::outlined_chevron_grabber_vertical, tab_glyph, ink_primary) }
+                  }
+                })
+              })
+            }
+          }
+        })
+      }
+      })
+    // (the router's circle: a UISearchTab beside the bar, the Comma mark 26 in it)
+    let _ = comma_app::plain_button(line, fn() { "Comma" }, fn() { nav.open_router() }, fn(b : view::View) {
+      let _ = b
+      .width(view::Live::Is(Some(tab_bar_height)))
+      .height(view::Live::Is(Some(tab_bar_height)))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      floating_face(b, fn() { tab_bar_height / 2.0 })
+      comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+      let _ = comma_ui::icon_node(b, comma_icons::brand_comma_mark, router_mark, ink_primary)
+    })
+    })
+  })
+}
+
+///|
+/// What lies behind the bar's menu while `nav` has it open: a press anywhere outside the menu shuts it. Made under the
+/// bar, so the bar's slots still answer.
+pub fn tab_menu_backdrop(parent : view::View, nav : MobileNav) -> Unit {
+  parent.show(fn() { nav.menu_open.get() }, fn(layer : view::View) -> Unit {
+    let _ = layer.over(view::Live::Is(true))
+    let _ = comma_app::plain_button(layer, fn() { comma_app::en_zh("Close menu", "关闭菜单") }, fn() { nav.menu_open.set(false) }, fn(s : view::View) {
+      let _ = s.fill()
+    })
+  })
+}
+
+///|
+/// The bar's menu in `parent` while `nav` has it open (TabOverflowMenuView: the bar's glass grown up into a panel of
+/// 48 rows, 8 padding, over the bar's own row): Apps, Drive, Plugins and Settings, each its glyph 24 and name; a press
+/// outside shuts it. `name` the member's (Settings' row shows their avatar). The panel's node.
+pub fn tab_menu(parent : view::View, nav : MobileNav, name : () -> String) -> Unit {
+  parent.show(fn() { nav.menu_open.get() }, fn(layer : view::View) -> Unit {
+    let _ = layer.over(view::Live::Is(true), edges=(None, None, Some(0.0), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::End))).lies_along(view::Live::Is(view::Lies::End))
+    let _ = layer.box(fn(panel : view::View) -> Unit {
+      let _ = panel
+      .width(view::Live::Is(Some(menu_width)))
+      .padding(view::Live::Is((menu_padding, menu_padding, menu_padding, menu_padding)))
+      .margin(view::Live::By(fn() { (0.0, 0.0, tab_bar_margin + tab_bar_height + tab_accessory_gap, tab_bar_margin) }))
+      floating_face(panel, fn() { tab_bar_height / 2.0 })
+      for t in menu_tabs() {
+        let tab = t
+        let _ = comma_app::plain_button(panel, fn() { tab_title(tab) }, fn() { nav.select(tab) }, fn(r : view::View) {
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).height(view::Live::Is(Some(menu_row))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).radius(view::Live::Is(menu_row / 2.0))
+          .ground(view::Live::By(fn() { if nav.tab.get() == tab { tab_pill() } else { 0L } }))
+          if tab == Tab::Settings {
+            let _ = avatar(r, name, tab_glyph)
+          } else {
+            let _ = comma_ui::icon_node(r, tab_icon(tab, false), tab_glyph, ink_primary)
+          }
+          let _ = comma_app::words_node(r, fn() { tab_title(tab) }, type_body, ink_primary)
+        })
+      }
+    })
+  })
+}
+
+// (TabOverflowMenuView.Metrics.sideMenuWidth: the panel's width)
+let menu_width : Double = 224.0
+

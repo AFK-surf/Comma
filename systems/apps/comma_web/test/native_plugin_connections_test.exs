@@ -1155,6 +1155,22 @@ defmodule CommaWeb.NativePluginConnectionsTest do
       :ok = SalixStore.OAuth.put(binding["connection_id"], %{grant | "expires_at" => 1})
       assert {:ok, "member-token-2"} = accounts.access_token(agent_id, member_alias, mine)
 
+      # Without a bot, the sign-in gives the Group's Router and Workers the
+      # member connect, with only the member's operations.
+      assert accounts.member_connect?(group)
+      {:ok, %{"router_agent_id" => router_id}} = Salix.Control.Groups.get(group)
+      member_apis = Enum.sort(SalixIM.Provider.OperationRegistry.member_api_names(provider))
+
+      for id <- [router_id, agent_id] do
+        assert {:ok, connects} = SalixIM.Provider.list_connects(id)
+
+        assert %{"provider" => ^provider, "member_only" => true} =
+                 Enum.find(connects, &(&1["connect_id"] == member_alias))
+
+        assert {:ok, %{"apis" => apis}} = SalixIM.Provider.provider_manual(provider, id)
+        assert apis |> Enum.map(& &1["name"]) |> Enum.sort() == member_apis
+      end
+
       # For another member, and for nobody, the sign-in does not exist.
       {:ok, other} =
         Comma.Accounts.create_user(%{
@@ -1208,6 +1224,7 @@ defmodule CommaWeb.NativePluginConnectionsTest do
       refute removed["installed"]
 
       assert [] = group |> OAuthBindings.list() |> Enum.filter(&(&1["provider"] == provider))
+      refute accounts.member_connect?(group)
 
       assert {:ok, %{"client_id" => "cli_org"}} =
                OAuthApps.get_own(w["salix_tenant_id"], provider)
@@ -1372,6 +1389,23 @@ defmodule CommaWeb.NativePluginConnectionsTest do
       assert binding["provider_account_id"] == "ou_member"
       {:ok, grant} = SalixStore.OAuth.get(binding["connection_id"])
       assert %{"kind" => "lark_im_connect"} = grant["app_source"]
+
+      # A sign-in with the member's own bot is no member connect: the bot is
+      # the Group's connect.
+      accounts =
+        if provider == "lark",
+          do: Salix.Bindings.IMLarkUserAccounts,
+          else: Salix.Bindings.IMFeishuUserAccounts
+
+      refute accounts.member_connect?(w["default_group_id"])
+
+      assert {:ok, %{"router_agent_id" => router_id}} =
+               Salix.Control.Groups.get(w["default_group_id"])
+
+      assert {:ok, connects} = SalixIM.Provider.list_connects(router_id)
+      refute Enum.any?(connects, &(&1["member_only"] == true))
+      assert Enum.any?(connects, &(&1["provider"] == provider))
+
       assert {:ok, _removed} = PluginConnections.uninstall(user, %{}, w["id"], provider)
     end
 

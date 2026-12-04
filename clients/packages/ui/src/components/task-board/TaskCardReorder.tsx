@@ -152,6 +152,8 @@ export function TaskCardReorderList({
   const autoScrollRef = useRef<CancelUiTimer | null>(null);
   /** Where every card was drawn at drop time, replayed as the settle motion. */
   const settleRef = useRef<Map<string, { x: number; y: number }> | null>(null);
+  /** Counts settles, so only the latest one clears `data-settling`. */
+  const settleCountRef = useRef(0);
   /** True from the moment a lift happens until the click it produces is eaten. */
   const suppressClickRef = useRef(false);
   const idsRef = useRef(ids);
@@ -377,6 +379,7 @@ export function TaskCardReorderList({
     const drawn = settleRef.current;
     settleRef.current = null;
     if (!drawn || document.hidden || isReducedMotionEnabled()) return;
+    const motions: Promise<Animation>[] = [];
     for (const [id, before] of drawn) {
       const carrier = carrierOf(id);
       if (!carrier) continue;
@@ -384,7 +387,7 @@ export function TaskCardReorderList({
       const deltaX = before.x - rect.left;
       const deltaY = before.y - rect.top;
       if (Math.abs(deltaX) < 1 && Math.abs(deltaY) < 1) continue;
-      carrier.animate(
+      const motion = carrier.animate(
         [
           { transform: `translate(${deltaX}px, ${deltaY}px)` },
           { transform: "translate(0, 0)" },
@@ -394,7 +397,18 @@ export function TaskCardReorderList({
           easing: motionEasing.surfaceSmoothOut,
         }
       );
+      motions.push(motion.finished);
     }
+    // While the cards glide, the list says so on the node, as the held card's
+    // transform is: cards in motion hold their progress shine still
+    // (task-board.css). Set before paint, so no settle frame shows the shine.
+    const list = listRef.current;
+    if (!list || motions.length === 0) return;
+    const settle = ++settleCountRef.current;
+    list.dataset.settling = "true";
+    void Promise.allSettled(motions).then(() => {
+      if (settleCountRef.current === settle) delete list.dataset.settling;
+    });
   });
 
   const context = useMemo<ReorderContextValue>(

@@ -143,4 +143,45 @@ defmodule CommaWeb.RecommendationSourceQuoteTest do
              "lines"
            ] == ["Summary"]
   end
+
+  test "signs Slack avatar URLs and Gravatar email hashes into authorAvatarRef" do
+    slack_avatar = "https://avatars.slack-edge.com/2026-12-01/123456_abc_72.png"
+
+    slack_quote =
+      Quote.new(
+        author: "lin",
+        author_avatar_url: slack_avatar,
+        body: {:plain, "Please confirm"}
+      )
+
+    assert is_binary(slack_quote["authorAvatarRef"])
+    assert {:ok, ^slack_avatar} = CommaWeb.LinkPreviewAvatar.url(slack_quote["authorAvatarRef"])
+
+    mail_quote =
+      Quote.new(
+        author: "Alex",
+        author_email: "Alex@Example.com",
+        body: {:plain, "Status update"}
+      )
+
+    expected_hash =
+      :crypto.hash(:sha256, "alex@example.com") |> Base.encode16(case: :lower)
+
+    expected_gravatar = "https://secure.gravatar.com/avatar/#{expected_hash}?d=404&s=96"
+
+    assert is_binary(mail_quote["authorAvatarRef"])
+
+    assert {:ok, ^expected_gravatar} =
+             CommaWeb.LinkPreviewAvatar.url(mail_quote["authorAvatarRef"])
+
+    # Untrusted avatar hosts are dropped rather than signed.
+    untrusted =
+      Quote.new(
+        author: "Mallory",
+        author_avatar_url: "https://evil.example/avatar.png",
+        body: {:plain, "Hello"}
+      )
+
+    refute Map.has_key?(untrusted, "authorAvatarRef")
+  end
 end

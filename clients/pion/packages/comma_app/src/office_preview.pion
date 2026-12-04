@@ -1,0 +1,630 @@
+// An Office document read and drawn natively in Drive's preview (FilePreviewPanel's Office preview): the OOXML package
+// opened with pion-packages' `zip` and its parts read with `xml`. A Word document (`word/document.xml`) as its
+// headings, paragraphs, list items and tables; a workbook (`xl/workbook.xml`, `xl/_rels/workbook.xml.rels`,
+// `xl/sharedStrings.xml`, `xl/worksheets/*.xml`) as its sheets' grids; a presentation (`ppt/presentation.xml` and its
+// rels, `ppt/slides/slide*.xml`) as one card per slide, its title over its text. The old binary formats (.doc, .xls,
+// .ppt) are not read.
+//
+// Bounds: the package at most 10 MB (Drive's preview read), each part inflated to at most 16 MB; a sheet's first
+// `sheet_rows_max` rows and `sheet_cols_max` columns; at most `slides_max` slides.
+
+import "comma_tokens"
+import "comma_ui"
+import "ooxml_zip"
+import "ui"
+import "view"
+import "xml"
+
+///|
+/// A block of a Word document.
+#derive(Eq, Debug)
+pub enum WordBlock {
+  // A heading: its level (1..6; a title is 1) and words.
+  WordHeading(Int, String)
+  WordPara(String)
+  WordItem(String)
+  // A table: its rows of cells' words.
+  WordTable(Array[Array[String]])
+}
+
+///|
+/// A sheet of a workbook: its name, its rows of cells' words (as shown, cut at the bounds), and whether it was cut.
+#derive(Eq, Debug)
+pub struct SheetGrid {
+  name : String
+  rows : Array[Array[String]]
+  cut : Bool
+}
+
+///|
+/// A slide: its title ("" none) and the rest of its text, a paragraph each.
+#derive(Eq, Debug)
+pub struct SlideText {
+  title : String
+  lines : Array[String]
+}
+
+///|
+/// An Office document as read.
+#derive(Eq, Debug)
+pub enum OfficeDoc {
+  WordDoc(Array[WordBlock])
+  SheetDoc(Array[SheetGrid])
+  SlideDoc(Array[SlideText])
+  // Not read: why (the words to show).
+  OfficeUnread(String)
+}
+
+///|
+/// A sheet's rows drawn at most.
+pub let sheet_rows_max : Int = 200
+
+///|
+/// A sheet's columns drawn at most.
+pub let sheet_cols_max : Int = 26
+
+///|
+/// Slides drawn at most.
+pub let slides_max : Int = 200
+
+let part_max : Int = 16000000
+
+// (a part of the package as text; None when it is not there or cannot be read)
+fn part(z : ooxml_zip::ZipReader, name : String) -> Option[String] {
+  match z.find_index(name) {
+    None => None
+    Some(i) =>
+      match z.entry_at(i) {
+        Some(e) => if e.uncompressed_size > part_max.to_int64() { None } else {
+          match z.read_entry(i) {
+            Ok(b) => Some(b.to_string())
+            Err(_) => None
+          }
+        }
+        None => None
+      }
+  }
+}
+
+fn parse(src : String) -> Option[xml::Document] {
+  match xml::Document::parse(src) {
+    Ok(d) => Some(d)
+    Err(_) => None
+  }
+}
+
+fn local(n : xml::Node) -> String {
+  n.tag_name().local
+}
+
+// (a part's relationship id: `r:id`, beside an element's own `id` (a slide's `sldId` has both))
+fn rel_id(n : xml::Node) -> String {
+  for a in n.attributes() {
+    if a.local == "id" && a.prefix == Some("r") {
+      return a.value
+    }
+  }
+  attr(n, "id")
+}
+
+// (an attribute by its local name, whatever its prefix: `w:val`, `r:id`)
+fn attr(n : xml::Node, name : String) -> String {
+  for a in n.attributes() {
+    if a.local == name {
+      return a.value
+    }
+  }
+  ""
+}
+
+fn child(n : xml::Node, name : String) -> Option[xml::Node] {
+  for c in n.children() {
+    if c.is_element() && local(c) == name {
+      return Some(c)
+    }
+  }
+  None
+}
+
+fn children_named(n : xml::Node, name : String) -> Array[xml::Node] {
+  let out : Array[xml::Node] = []
+  for c in n.children() {
+    if c.is_element() && local(c) == name {
+      out.push(c)
+    }
+  }
+  out
+}
+
+// (the words of a paragraph-like node: its `t` runs, a tab and a break as they read)
+fn words_in(n : xml::Node) -> String {
+  let sb = StringBuilder()
+  for d in n.descendants() {
+    if !d.is_element() {
+      continue
+    }
+    let l = local(d)
+    if l == "t" {
+      match d.text() {
+        Some(t) => sb.write_string(t)
+        None => ()
+      }
+    } else if l == "tab" {
+      sb.write_string("\t")
+    } else if l == "br" || l == "cr" {
+      sb.write_string("\n")
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// The document `data` (the file named `name`) read.
+pub fn read_office(name : String, data : Bytes) -> OfficeDoc {
+  let l = lower_ascii(name)
+  if l.ends_with(".doc") || l.ends_with(".xls") || l.ends_with(".ppt") {
+    return OfficeDoc::OfficeUnread(msg("file_preview_unavailable"))
+  }
+  let z = match ooxml_zip::ZipReader::open(data) {
+    Ok(z) => z
+    Err(_) => return OfficeDoc::OfficeUnread(msg("file_preview_failed"))
+  }
+  let doc = if z.find_index("word/document.xml") != None {
+    read_word(z)
+  } else if z.find_index("xl/workbook.xml") != None {
+    read_workbook(z)
+  } else if z.find_index("ppt/presentation.xml") != None {
+    read_slides(z)
+  } else {
+    None
+  }
+  match doc {
+    Some(d) => d
+    None => OfficeDoc::OfficeUnread(msg("file_preview_failed"))
+  }
+}
+
+let upper_letters : String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+let lower_letters : String = "abcdefghijklmnopqrstuvwxyz"
+
+fn lower_ascii(s : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      sb.write_string(lower_letters.slice(c - 0x41, c - 0x40))
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// A decimal number's value (digits only); None else.
+pub fn int_of(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 9 {
+    return None
+  }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return None
+    }
+    v = v * 10 + (c - 0x30)
+  }
+  Some(v)
+}
+
+// ---- Word
+
+// (a paragraph's style as a heading level: Title 1, HeadingN N; 0 none)
+fn heading_level(p : xml::Node) -> Int {
+  let style = match child(p, "pPr") {
+    Some(pr) =>
+      match child(pr, "pStyle") {
+        Some(s) => attr(s, "val")
+        None => ""
+      }
+    None => ""
+  }
+  let s = lower_ascii(style)
+  if s == "title" {
+    return 1
+  }
+  if s.starts_with("heading") && s.length() == 8 {
+    let c = s.code_unit_at(7)
+    if c >= 0x31 && c <= 0x36 {
+      return c - 0x30
+    }
+  }
+  0
+}
+
+fn is_list_item(p : xml::Node) -> Bool {
+  match child(p, "pPr") {
+    Some(pr) => child(pr, "numPr").is_some() || lower_ascii(match child(pr, "pStyle") { Some(s) => attr(s, "val"); None => "" }).starts_with("list")
+    None => false
+  }
+}
+
+fn word_table(tbl : xml::Node) -> Array[Array[String]] {
+  let rows : Array[Array[String]] = []
+  for tr in children_named(tbl, "tr") {
+    let cells : Array[String] = []
+    for tc in children_named(tr, "tc") {
+      let paras : Array[String] = []
+      for p in children_named(tc, "p") {
+        paras.push(words_in(p))
+      }
+      cells.push(paras.join("\n"))
+    }
+    rows.push(cells)
+  }
+  rows
+}
+
+fn read_word(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
+  let d = parse(part(z, "word/document.xml")?)?
+  let body = child(d.root_element(), "body")?
+  let blocks : Array[WordBlock] = []
+  for n in body.children() {
+    if !n.is_element() {
+      continue
+    }
+    let l = local(n)
+    if l == "p" {
+      let w = words_in(n)
+      let h = heading_level(n)
+      if h > 0 {
+        if w != "" {
+          blocks.push(WordBlock::WordHeading(h, w))
+        }
+      } else if is_list_item(n) {
+        blocks.push(WordBlock::WordItem(w))
+      } else if w != "" {
+        blocks.push(WordBlock::WordPara(w))
+      }
+    } else if l == "tbl" {
+      blocks.push(WordBlock::WordTable(word_table(n)))
+    }
+  }
+  Some(OfficeDoc::WordDoc(blocks))
+}
+
+// ---- Excel
+
+// (a package's relationships: id to target, the target made a path from `base`)
+fn rels(z : ooxml_zip::ZipReader, path : String, base : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let d = match part(z, path) { Some(s) => match parse(s) { Some(d) => d; None => return out }; None => return out }
+  for r in children_named(d.root_element(), "Relationship") {
+    let t = attr(r, "Target")
+    let full = if t.starts_with("/") { t.slice(1, t.length()) } else { base + t }
+    out.push((attr(r, "Id"), full))
+  }
+  out
+}
+
+fn shared_strings(z : ooxml_zip::ZipReader) -> Array[String] {
+  let out : Array[String] = []
+  let d = match part(z, "xl/sharedStrings.xml") { Some(s) => match parse(s) { Some(d) => d; None => return out }; None => return out }
+  for si in children_named(d.root_element(), "si") {
+    // (rich runs' `t` too, not their phonetic `rPh`)
+    let sb = StringBuilder()
+    for c in si.children() {
+      if !c.is_element() {
+        continue
+      }
+      if local(c) == "t" {
+        match c.text() { Some(t) => sb.write_string(t); None => () }
+      } else if local(c) == "r" {
+        match child(c, "t") { Some(t) => match t.text() { Some(x) => sb.write_string(x); None => () }; None => () }
+      }
+    }
+    out.push(sb.to_string())
+  }
+  out
+}
+
+///|
+/// A cell reference's column (`"C12"`: 2), counted from 0; -1 none.
+pub fn column_of(r : String) -> Int {
+  let mut col = 0
+  let mut any = false
+  for i in 0..<r.length() {
+    let c = r.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      col = col * 26 + (c - 0x40)
+      any = true
+    } else {
+      break
+    }
+  }
+  if any { col - 1 } else { -1 }
+}
+
+///|
+/// A column's name (2: "C").
+pub fn column_name(i : Int) -> String {
+  let mut n = i + 1
+  let mut s = ""
+  while n > 0 {
+    let d = (n - 1) % 26
+    s = upper_letters.slice(d, d + 1) + s
+    n = (n - 1) / 26
+  }
+  s
+}
+
+fn sheet_grid(z : ooxml_zip::ZipReader, name : String, path : String, strings : Array[String]) -> SheetGrid {
+  let rows : Array[Array[String]] = []
+  let mut cut = false
+  let d = match part(z, path) { Some(s) => parse(s); None => None }
+  match d {
+    None => ()
+    Some(d) =>
+      match child(d.root_element(), "sheetData") {
+        None => ()
+        Some(data) => {
+          for row in children_named(data, "row") {
+            if rows.length() >= sheet_rows_max {
+              cut = true
+              break
+            }
+            // (a row's number: rows skipped show empty)
+            let at = match int_of(attr(row, "r")) { Some(v) => v; None => rows.length() + 1 }
+            while rows.length() + 1 < at && rows.length() < sheet_rows_max {
+              rows.push([])
+            }
+            let cells : Array[String] = []
+            for c in children_named(row, "c") {
+              let col = { let k = column_of(attr(c, "r")); if k < 0 { cells.length() } else { k } }
+              if col >= sheet_cols_max {
+                cut = true
+                continue
+              }
+              let t = attr(c, "t")
+              let v = match child(c, "v") { Some(v) => match v.text() { Some(x) => x; None => "" }; None => "" }
+              let shown = if t == "s" {
+                match int_of(v) { Some(i) => if i >= 0 && i < strings.length() { strings[i] } else { "" }; None => "" }
+              } else if t == "inlineStr" {
+                match child(c, "is") { Some(inl) => words_in(inl); None => "" }
+              } else if t == "b" {
+                if v == "1" { "TRUE" } else { "FALSE" }
+              } else {
+                v
+              }
+              while cells.length() < col {
+                cells.push("")
+              }
+              cells.push(shown)
+            }
+            rows.push(cells)
+          }
+        }
+      }
+  }
+  SheetGrid::{ name, rows, cut }
+}
+
+fn read_workbook(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
+  let d = parse(part(z, "xl/workbook.xml")?)?
+  let links = rels(z, "xl/_rels/workbook.xml.rels", "xl/")
+  let strings = shared_strings(z)
+  let sheets : Array[SheetGrid] = []
+  match child(d.root_element(), "sheets") {
+    Some(ss) => {
+      for s in children_named(ss, "sheet") {
+        let id = rel_id(s)
+        let mut path = ""
+        for l in links {
+          if l.0 == id {
+            path = l.1
+          }
+        }
+        if path != "" {
+          sheets.push(sheet_grid(z, attr(s, "name"), path, strings))
+        }
+      }
+    }
+    None => ()
+  }
+  Some(OfficeDoc::SheetDoc(sheets))
+}
+
+// ---- PowerPoint
+
+fn slide_text(z : ooxml_zip::ZipReader, path : String) -> SlideText {
+  let mut title = ""
+  let lines : Array[String] = []
+  let d = match part(z, path) { Some(s) => parse(s); None => None }
+  match d {
+    None => ()
+    Some(d) => {
+      for sp in d.root_element().descendants() {
+        if !sp.is_element() || local(sp) != "sp" {
+          continue
+        }
+        // (the shape a title placeholder: `p:nvSpPr/p:nvPr/p:ph type="title" | "ctrTitle"`)
+        let ph = match child(sp, "nvSpPr") { Some(nv) => match child(nv, "nvPr") { Some(pr) => match child(pr, "ph") { Some(p) => attr(p, "type"); None => "-" }; None => "-" }; None => "-" }
+        let is_title = ph == "title" || ph == "ctrTitle"
+        match child(sp, "txBody") {
+          None => ()
+          Some(tx) => {
+            for p in children_named(tx, "p") {
+              let w = words_in(p)
+              if w == "" {
+                continue
+              }
+              if is_title && title == "" {
+                title = w
+              } else {
+                lines.push(w)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  SlideText::{ title, lines }
+}
+
+fn read_slides(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
+  let d = parse(part(z, "ppt/presentation.xml")?)?
+  let links = rels(z, "ppt/_rels/presentation.xml.rels", "ppt/")
+  let slides : Array[SlideText] = []
+  match child(d.root_element(), "sldIdLst") {
+    Some(ids) => {
+      for s in children_named(ids, "sldId") {
+        if slides.length() >= slides_max {
+          break
+        }
+        let id = rel_id(s)
+        for l in links {
+          if l.0 == id {
+            slides.push(slide_text(z, l.1))
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  Some(OfficeDoc::SlideDoc(slides))
+}
+
+// ---- Drawn
+
+// (a table of words: the header row bold on bg-secondary, cells `px-md py-sm` text-sm, 0.5px border-secondary rules)
+fn grid_node(parent : view::View, rows : Array[Array[String]], heads~ : Bool = false) -> Unit {
+  let mut cols = 0
+  for r in rows {
+    if r.length() > cols {
+      cols = r.length()
+    }
+  }
+  if cols == 0 {
+    return
+  }
+  let cell_w = 120.0
+  let _ = parent.box(fn(frame : view::View) -> Unit {
+    let _ = frame.clips(view::Live::Is(true))
+    comma_ui::face(frame, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+    let _ = frame.box(fn(across : view::View) -> Unit {
+      let _ = across.scrolls(view::Scroll::across(), fn(g : view::View) {
+        let _ = g.box(fn(col : view::View) -> Unit {
+          let line = fn(r : view::View, words : Array[String], head : Bool, label : String) {
+            let _ = r.row(view::Live::Is(true))
+            if heads {
+              let _ = r.box(fn(c : view::View) -> Unit {
+                let _ = c.width(view::Live::Is(Some(comma_tokens::space_4xl))).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+                let _ = words_node(c, fn() { label }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+              })
+            }
+            for i in 0..<cols {
+              let w = if i < words.length() { words[i] } else { "" }
+              let _ = r.box(fn(c : view::View) -> Unit {
+                let _ = c.width(view::Live::Is(Some(cell_w))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).ground(view::Live::By(fn() { if head { comma_ui::colors().bg_secondary } else { 0L } }))
+                let _ = words_node(c, fn() { w }, comma_tokens::type_mini, fn() { if head { comma_ui::colors().text_quaternary } else { comma_ui::colors().text_primary } }, weight=if head { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=3, wrap=true)
+              })
+            }
+          }
+          if heads {
+            let names : Array[String] = []
+            for i in 0..<cols {
+              names.push(column_name(i))
+            }
+            let _ = col.box(fn(r : view::View) -> Unit { line(r, names, true, "") })
+          }
+          for ri, r in rows {
+            let _ = col.box(fn(rule : view::View) -> Unit {
+              let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+            })
+            let _ = col.box(fn(rv : view::View) -> Unit { line(rv, r, !heads && ri == 0, "\{ri + 1}") })
+          }
+        })
+      }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+    })
+  })
+}
+
+///|
+/// `doc` drawn in `parent` (the preview's body).
+pub fn office_node(parent : view::View, doc : OfficeDoc) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label="office-preview"))))
+    match doc {
+      OfficeDoc::OfficeUnread(why) => {
+        let _ = b.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = comma_ui::icon_node(b, ic("FileIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
+        let _ = words_node(b, fn() { why }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      }
+      OfficeDoc::WordDoc(blocks) => {
+        // (a page: bg-primary, 0.5px border-secondary, `p-xl`)
+        let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+        comma_ui::face(b, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+        for blk in blocks {
+          match blk {
+            WordBlock::WordHeading(level, w) => {
+              let role = if level <= 1 { comma_tokens::type_large } else if level == 2 { comma_tokens::type_regular } else { comma_tokens::type_small }
+              let _ = words_node(b, fn() { w }, role, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+            }
+            WordBlock::WordPara(w) => { let _ = words_node(b, fn() { w }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true) }
+            WordBlock::WordItem(w) => {
+              let _ = b.box(fn(li : view::View) -> Unit {
+                let _ = li.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+                let _ = words_node(li, fn() { "•" }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+                let _ = li.box(fn(t : view::View) -> Unit {
+                  let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                  let _ = words_node(t, fn() { w }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+                })
+              })
+            }
+            WordBlock::WordTable(rows) => grid_node(b, rows)
+          }
+        }
+      }
+      OfficeDoc::SheetDoc(sheets) => {
+        if sheets.length() == 0 {
+          let _ = words_node(b, fn() { msg("file_preview_sheet_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        }
+        for s in sheets {
+          // (the sheet's name as its tab, then its grid with the column letters and row numbers)
+          let _ = b.box(fn(tab : view::View) -> Unit {
+            let _ = tab.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = comma_ui::icon_node(tab, ic("LayoutGridIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_quaternary })
+            let _ = words_node(tab, fn() { s.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+          })
+          if s.rows.length() == 0 {
+            let _ = words_node(b, fn() { msg("file_preview_sheet_empty") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          } else {
+            grid_node(b, s.rows, heads=true)
+          }
+          if s.cut {
+            let _ = words_node(b, fn() { msg("file_preview_sheet_cut", args=[("rows", "\{sheet_rows_max}"), ("columns", "\{sheet_cols_max}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          }
+        }
+      }
+      OfficeDoc::SlideDoc(slides) => {
+        for i, s in slides {
+          // (a slide's card: 16:9, bg-primary, shadow-xs, its number at its foot)
+          let _ = b.box(fn(card : view::View) -> Unit {
+            let _ = card.aspect(view::Live::Is(16.0 / 9.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_sm)).clips(view::Live::Is(true))
+            comma_ui::face(card, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+            if s.title != "" {
+              let _ = words_node(card, fn() { s.title }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true, max_lines=2)
+            }
+            for l in s.lines {
+              let _ = words_node(card, fn() { l }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=3)
+            }
+            let _ = spring_node(card)
+            let _ = words_node(card, fn() { msg("file_preview_page_count", args=[("page", "\{i + 1}"), ("total", "\{slides.length()}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+          })
+        }
+      }
+    }
+  })
+}

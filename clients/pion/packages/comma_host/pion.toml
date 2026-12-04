@@ -1,0 +1,26 @@
+# What the native apps share around the headless core (comma_core): the render thread's side (`NetApp`: the core and
+# its signals, stepped as the net worker's results arrive, its ports for comma_bridge) and the net worker (comma_net's
+# host on its own thread, with the device's vault and cache: `run_net`). The desktop app (comma_desktop) and the
+# phone app (comma_mobile/app) run it; the browser app has its own network host (comma_web net.pion). Outside the
+# workspace: it links comma_net's and comma_store's native code. Its behaviour is tested through comma_desktop's
+# `--smoke-test` and comma_net's loopback e2e.
+[package]
+name = "comma_host"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_protocol = { path = "../comma_protocol" }
+comma_core = { path = "../comma_core" }
+comma_store = { path = "../comma_store" }
+comma_net = { path = "../comma_net" }
+comma_app_state = { path = "../comma_app_state" }
+comma_bridge = { path = "../comma_bridge" }
+comma_app = { path = "../comma_app" }
+comma_ui = { path = "../comma_ui" }
+comma_tokens = { path = "../comma_tokens" }
+json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+# AFK-surf/invar at the workspace's pin (clients/pion/pion.toml).
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/view" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/hostapi" }

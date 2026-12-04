@@ -200,38 +200,42 @@ defmodule SalixAgent.SessionKernelQueuedInputTest do
     end
   end
 
-  test "reply obligations compute the complete canonical JSON digest" do
-    target =
-      provider(%{
-        "connect_id" => " \tconn\"\\/\ninside \t",
-        "channel" => "频道",
-        "thread_ts" => "\u0001thread\u007F"
-      })
+  test "a person's ledger entry is keyed by the canonical JSON digest of their destination" do
+    destination = %{
+      "connect_id" => " \tconn\"\\/\ninside \t",
+      "channel_id" => "频道",
+      "thread_ts" => "\u0001thread\u007F"
+    }
+
+    origin = %{
+      "provider" => "slack",
+      "source_actor_type" => "provider_user",
+      "source_message_id" => "source",
+      "provider_context" => destination
+    }
 
     assert {:returned, next} =
-             check(
-               %State{},
-               delivery(%{"no_wake" => true, "provider_reply_obligation" => target})
-             )
+             check(%State{}, delivery(%{"role" => "user", "trusted_origin" => origin}))
 
-    [stored] = Map.values(next.provider_reply_obligations)
+    [stored] = Map.values(next.activation_sources)
 
     canonical =
       Jason.encode!([
         "slack",
-        String.trim(target["connect_id"]),
-        String.trim(target["channel"]),
-        String.trim(target["thread_ts"])
+        String.trim(destination["connect_id"]),
+        String.trim(destination["channel_id"]),
+        String.trim(destination["thread_ts"])
       ])
 
     expected_key = :crypto.hash(:sha256, canonical) |> Base.encode16(case: :lower)
     assert stored["key"] === expected_key
-    assert Map.keys(next.provider_reply_obligations) === [expected_key]
+    assert stored["source_message_ids"] === ["source"]
+    assert Map.keys(next.activation_sources) === [expected_key]
   end
 
   test "invalid obligation avoids malformed existing obligations and scope" do
     state = %State{
-      provider_reply_obligations: :opaque,
+      activation_sources: :opaque,
       visible_reply_activation_scope: :opaque,
       compacted_through: :opaque
     }
@@ -243,26 +247,7 @@ defmodule SalixAgent.SessionKernelQueuedInputTest do
                  delivery(%{"no_wake" => true, "provider_reply_obligation" => raw})
                )
 
-      assert next.provider_reply_obligations === :opaque
-    end
-  end
-
-  test "recursive obligation key conversion rejects an invalid nested key" do
-    assert_raise ArgumentError, ~r/^invalid Session data:/, fn ->
-      Driver.step(
-        %State{},
-        delivery(%{
-          "provider_reply_obligation" => Map.put(provider(), "opaque", %{{} => 1})
-        })
-      )
-    end
-  end
-
-  test "provider stringify failure precedes invalid HWM and fresh scope" do
-    state = %State{next_message_id: :invalid, compacted_through: :invalid}
-
-    assert_raise ArgumentError, ~r/^invalid Session data:/, fn ->
-      Driver.step(state, delivery(%{"provider_reply_obligation" => %{[] => %{{} => 1}}}))
+      assert next.activation_sources === :opaque
     end
   end
 end

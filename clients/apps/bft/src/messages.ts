@@ -103,6 +103,7 @@ const en = {
     dateRange: "Date range",
     last7: "Last 7 days",
     last30: "Last 30 days",
+    currentPeriod: "Current billing period",
     last90: "Last 90 days",
     custom: "Custom range",
     from: "From (UTC)",
@@ -126,6 +127,8 @@ const en = {
     bySwarm: "By Agent Swarm",
     byModel: "By model",
     unattributed: "Unattributed",
+    unassignedMember: "Organization / Swarm (unassigned)",
+    otherMembers: "Other members",
     noUsage: "No usage matches these filters.",
     previousPage: "Previous page",
     nextPage: "Next page",
@@ -486,6 +489,7 @@ const en = {
       `${total} (${perSeat} × ${seats} seats)`,
     poolSeatsSummary: (seats: number, perSeat: string) =>
       `${seats} purchased seats (${perSeat} / seat)`,
+    poolTotal: (total: string) => `${total} active`,
     poolUsedRemaining: (used: string, remaining: string) =>
       `${used} used · ${remaining} remaining`,
     poolResets: (date: string) => `Resets ${date}`,
@@ -646,6 +650,30 @@ const en = {
     general: {
       title: "General",
       description: (orgName: string) => `Profile and CLI access for ${orgName}.`,
+      governanceTitle: "Agent Swarm governance",
+      governanceToggle: "Strict Agent Swarm governance",
+      governanceIntro: "When it is on:",
+      governanceEffects: [
+        "Each department Agent Swarm has one lead.",
+        "Organization admins who are not owners no longer manage Agent Swarms through their role.",
+        "Only an Agent Swarm's lead adds it to group chats and connects OAuth accounts.",
+        "Members and admins request new department Agent Swarms, and an owner approves each one.",
+      ],
+      governanceOwnerOnly: "Only organization owners can change this.",
+      governanceUnavailable: "Could not load the Agent Swarm governance setting.",
+      governanceOnTitle: "Turn on strict governance",
+      governanceOnBody:
+        "Admins who are not owners lose access to Agent Swarms they do not lead, and new Agent Swarms need an owner's approval.",
+      governanceOnConfirm: "Turn on",
+      governanceOffTitle: "Turn off strict governance",
+      governanceOffBody:
+        "Admins manage Agent Swarms through their role again, members create Agent Swarms directly, and waiting requests can no longer be approved.",
+      governanceOffConfirm: "Turn off",
+      governanceMultipleLeads: (names: string) =>
+        `These Agent Swarms have more than one lead: ${names}. Keep one lead on each, then try again.`,
+      governanceErrors: {
+        forbidden: "Only organization owners can change this.",
+      } as Record<string, string>,
       orgTitle: "Organization",
       billingTitle: "Teams subscription",
       billingDescription:
@@ -1052,6 +1080,14 @@ const en = {
           "Use your organization's Feishu app. In the Feishu Developer Console, add the redirect URL below under Security Settings, import the \"SSO + group bot\" permissions from Integrations → Feishu, and publish a version. Then paste the app's App ID and App Secret.",
         feishuAuthorizationNote:
           "After saving, each person signs in with their Feishu account from an Agent Swarm's Connections page (Accounts). The bot then reads the meetings, meeting notes, Minutes and documents that person may see.",
+        memberSignInTitle: (name: string) =>
+          `Team Workspace members also sign in to ${name} with this app, in place of a bot of their own. Before you publish the version, make sure the app has:`,
+        memberSignInDevice: (name: string) =>
+          `Device code sign-in (Device Authorization) turned on. Members confirm a link in ${name}; it does not use the redirect URL.`,
+        memberSignInContact:
+          "The app permission contact:user.id:readonly. Comma uses it to match each member to their account by email.",
+        memberSignInUserScopes:
+          "The user permissions you import. Members grant them when they sign in.",
         xAuthorizationNote:
           "After saving, connect an X account from your Agent Swarm’s Connections page to grant read and write access. Reconnect older read-only grants to enable writes. App credentials alone do not authorize an account.",
         removeTitle: "Remove OAuth app",
@@ -1234,6 +1270,90 @@ const en = {
     wholeDepartment: "Entire department",
     selectedCount: (selected: number, total: number) => `${selected} / ${total}`,
     extraPrefix: (summary: string) => `+ ${summary}`,
+    kindLabel: "Type",
+    kinds: {
+      standard: {
+        label: "Department Agent Swarm",
+        description:
+          "Agents, tasks and integrations for one team. It can belong to a department.",
+      },
+      privacy: {
+        label: "Company privacy bot",
+        description:
+          "Keeps no group chat mirror and no memory. Its conversations cannot be searched and are not visible to CXOs.",
+      },
+      cxo: {
+        label: "CXO Agent Swarm",
+        description:
+          "Only organization owners can see and use it. Its allowlist starts locked and admits only owners.",
+      },
+    },
+    kindTags: { privacy: "Privacy", cxo: "CXO" },
+    kindTaken: "Already created",
+    request: "Request Agent Swarm",
+    requestTitle: "Request an Agent Swarm",
+    requestBody:
+      "An organization owner reviews your request. Once it is approved, you lead the new Agent Swarm.",
+    requestReasonLabel: "Reason (optional)",
+    requestReasonHint:
+      "What the Agent Swarm is for. Only you and the owners can read it.",
+    requestConfirm: "Send request",
+    myRequestsTitle: "My requests",
+    requestsTitle: "Agent Swarm requests",
+    requestsFilter: "Filter requests by status",
+    requestsAll: "All statuses",
+    requestsEmpty: "No requests.",
+    requestsPendingEmpty: "No requests waiting for a decision.",
+    requestsLoadFailed: "Could not load the requests.",
+    requestsMore: "Show more",
+    requestStatuses: {
+      pending: "Pending",
+      approved: "Approved",
+      rejected: "Rejected",
+      cancelled: "Cancelled",
+    },
+    columnRequest: "Agent Swarm",
+    columnRequester: "Requested by",
+    columnLead: "Lead",
+    columnRequested: "Requested",
+    columnDecision: "Decision",
+    unknownPerson: "Former member",
+    decisionNote: (note: string) => `Note: ${note}`,
+    cancelRequest: "Cancel request",
+    cancelRequestFor: (name: string) => `Cancel the request for ${name}`,
+    cancelRequestTitle: "Cancel request",
+    cancelRequestBody: (name: string) =>
+      `Withdraw the request for ${name}? You can send a new request later.`,
+    approve: "Approve",
+    approveFor: (name: string) => `Approve the request for ${name}`,
+    approveTitle: "Approve request",
+    approveBody: (name: string, lead: string) =>
+      `Create ${name} with ${lead} as its only lead?`,
+    reject: "Reject",
+    rejectFor: (name: string) => `Reject the request for ${name}`,
+    rejectTitle: "Reject request",
+    rejectBody: (name: string) =>
+      `The requester sees that the request for ${name} was rejected, with your note.`,
+    rejectNoteLabel: "Note (optional)",
+    approved: (name: string) => `${name} was created.`,
+    openSwarm: "Open Agent Swarm",
+    requestErrors: {
+      swarm_creation_approval_required:
+        "Strict Agent Swarm governance is on. Send a request to an owner instead.",
+      swarm_governance_off:
+        "Strict Agent Swarm governance is off, so Agent Swarm requests are not used.",
+      too_many_pending_requests:
+        "You already have 5 requests waiting. Wait for a decision, or cancel one.",
+      org_pending_requests_full:
+        "This organization has too many requests waiting. Try again later.",
+      request_not_pending: "This request was already decided or cancelled.",
+      lead_not_member:
+        "The requested lead is no longer an organization member. Reject this request instead.",
+      not_found: "This request no longer exists.",
+      forbidden: "Only organization owners can approve or reject requests.",
+      swarm_kind_taken: "This organization already has an Agent Swarm of this type.",
+      invalid_request: "Check the name and reason.",
+    } as Record<string, string>,
     targetListSeparator: ", ",
   },
   swarmAgents: {
@@ -1773,7 +1893,11 @@ const en = {
     person: "Person",
     calls: "Calls",
     tokens: "Tokens",
-    cost: "Cost",
+    cost: "Est. cost",
+    costNote:
+      "Estimated at public API list prices. Subscription accounts are not charged by the platform.",
+    unpriced: "Unpriced",
+    unpricedNote: "Includes calls to unpriced models. The estimate leaves them out.",
     unknownPerson: "Unknown",
     actions: "Actions",
     disconnect: "Disconnect",
@@ -3827,6 +3951,7 @@ const zhHans: Messages = {
     dateRange: "时间范围",
     last7: "最近 7 天",
     last30: "最近 30 天",
+    currentPeriod: "当前计费周期",
     last90: "最近 90 天",
     custom: "自定义范围",
     from: "开始日期（UTC）",
@@ -3850,6 +3975,8 @@ const zhHans: Messages = {
     bySwarm: "按 Agent Swarm",
     byModel: "按模型",
     unattributed: "未归属",
+    unassignedMember: "公共 / Swarm 自动任务（未归属个人）",
+    otherMembers: "其他成员",
     noUsage: "没有符合条件的用量。",
     previousPage: "上一页",
     nextPage: "下一页",
@@ -4206,6 +4333,7 @@ const zhHans: Messages = {
       `${total}（${perSeat} × ${seats} 席位）`,
     poolSeatsSummary: (seats: number, perSeat: string) =>
       `已购 ${seats} 席位（每席 ${perSeat}）`,
+    poolTotal: (total: string) => `有效额度 ${total}`,
     poolUsedRemaining: (used: string, remaining: string) =>
       `已用 ${used} · 剩余 ${remaining}`,
     poolResets: (date: string) => `${date} 重置`,
@@ -4363,6 +4491,30 @@ const zhHans: Messages = {
     general: {
       title: "常规",
       description: (orgName: string) => `${orgName} 的资料和 CLI 访问。`,
+      governanceTitle: "Agent Swarm 治理",
+      governanceToggle: "严格 Agent Swarm 治理",
+      governanceIntro: "开启后：",
+      governanceEffects: [
+        "每个部门 Agent Swarm 只有一位负责人。",
+        "非所有者的组织管理员不再凭角色管理 Agent Swarm。",
+        "只有 Agent Swarm 的负责人可以把它拉进群聊、连接 OAuth 账号。",
+        "成员和管理员需提交申请才能新建部门 Agent Swarm，由所有者逐个审批。",
+      ],
+      governanceOwnerOnly: "只有组织所有者可以更改此设置。",
+      governanceUnavailable: "无法加载 Agent Swarm 治理设置。",
+      governanceOnTitle: "开启严格治理",
+      governanceOnBody:
+        "非所有者的管理员将失去对非本人负责的 Agent Swarm 的访问权限，新建 Agent Swarm 需经所有者批准。",
+      governanceOnConfirm: "开启",
+      governanceOffTitle: "关闭严格治理",
+      governanceOffBody:
+        "管理员恢复凭角色管理 Agent Swarm，成员可直接新建 Agent Swarm，待审批的申请将无法再被批准。",
+      governanceOffConfirm: "关闭",
+      governanceMultipleLeads: (names: string) =>
+        `以下 Agent Swarm 有多位负责人：${names}。请为每个 Agent Swarm 只保留一位负责人后重试。`,
+      governanceErrors: {
+        forbidden: "只有组织所有者可以更改此设置。",
+      } as Record<string, string>,
       orgTitle: "组织",
       billingTitle: "Teams 订阅",
       billingDescription:
@@ -4745,6 +4897,13 @@ const zhHans: Messages = {
           "使用组织的飞书应用。在飞书开发者后台的“安全设置”里添加下方重定向 URL，从“集成 → 飞书”导入“SSO + 群机器人”权限并发布版本，然后填入该应用的 App ID 和 App Secret。",
         feishuAuthorizationNote:
           "保存后，每个人在 Agent Swarm 的“连接”页面（账号）用自己的飞书账号登录一次。机器人就能读到这个人能看到的会议、会议纪要、妙记和文档。",
+        memberSignInTitle: () =>
+          "Team 空间成员也统一用这个应用登录，不再各自扫码建机器人。发布版本前，确认应用已：",
+        memberSignInDevice: () =>
+          "开启设备码登录（Device Authorization）：成员在客户端里确认链接即可登录，不经过重定向 URL。",
+        memberSignInContact:
+          "开通应用权限 contact:user.id:readonly：Comma 用它按邮箱核实成员本人。",
+        memberSignInUserScopes: "开通导入的用户权限：成员登录时授予。",
         xAuthorizationNote:
           "保存后，请在 Agent Swarm 的 Connections 页面授权 X 账号读写权限。旧只读授权需重新连接才能写入。仅保存应用凭据不会授权账号访问。",
         removeTitle: "移除 OAuth 应用",
@@ -4912,6 +5071,80 @@ const zhHans: Messages = {
     wholeDepartment: "全部门",
     selectedCount: (selected: number, total: number) => `${selected} / ${total}`,
     extraPrefix: (summary: string) => `+ ${summary}`,
+    kindLabel: "类型",
+    kinds: {
+      standard: {
+        label: "部门 Agent Swarm",
+        description: "为一个团队提供智能体、任务和集成，可归属部门。",
+      },
+      privacy: {
+        label: "公司隐私机器人",
+        description: "不记录群聊镜像与记忆，会话不可检索，对 CXO 不可见。",
+      },
+      cxo: {
+        label: "CXO 专属 Agent Swarm",
+        description: "仅组织所有者可见与访问，白名单默认锁定，仅放行所有者。",
+      },
+    },
+    kindTags: { privacy: "隐私", cxo: "CXO" },
+    kindTaken: "已创建",
+    request: "申请创建 Agent Swarm",
+    requestTitle: "申请创建 Agent Swarm",
+    requestBody: "组织所有者审批你的申请。批准后，你将成为新 Agent Swarm 的负责人。",
+    requestReasonLabel: "申请说明（可选）",
+    requestReasonHint: "说明这个 Agent Swarm 的用途。仅你和组织所有者可见。",
+    requestConfirm: "提交申请",
+    myRequestsTitle: "我的申请",
+    requestsTitle: "Agent Swarm 创建申请",
+    requestsFilter: "按状态筛选申请",
+    requestsAll: "全部状态",
+    requestsEmpty: "暂无申请。",
+    requestsPendingEmpty: "没有待审批的申请。",
+    requestsLoadFailed: "无法加载申请。",
+    requestsMore: "显示更多",
+    requestStatuses: {
+      pending: "待审批",
+      approved: "已批准",
+      rejected: "已驳回",
+      cancelled: "已取消",
+    },
+    columnRequest: "Agent Swarm",
+    columnRequester: "申请人",
+    columnLead: "负责人",
+    columnRequested: "申请时间",
+    columnDecision: "审批",
+    unknownPerson: "已离开的成员",
+    decisionNote: (note: string) => `备注：${note}`,
+    cancelRequest: "取消申请",
+    cancelRequestFor: (name: string) => `取消「${name}」的申请`,
+    cancelRequestTitle: "取消申请",
+    cancelRequestBody: (name: string) => `撤回「${name}」的申请？之后可以重新提交。`,
+    approve: "批准",
+    approveFor: (name: string) => `批准「${name}」的申请`,
+    approveTitle: "批准申请",
+    approveBody: (name: string, lead: string) =>
+      `创建「${name}」，并由 ${lead} 担任唯一负责人？`,
+    reject: "驳回",
+    rejectFor: (name: string) => `驳回「${name}」的申请`,
+    rejectTitle: "驳回申请",
+    rejectBody: (name: string) =>
+      `申请人会看到「${name}」的申请已被驳回，以及你的备注。`,
+    rejectNoteLabel: "驳回备注（可选）",
+    approved: (name: string) => `已创建「${name}」。`,
+    openSwarm: "打开 Agent Swarm",
+    requestErrors: {
+      swarm_creation_approval_required: "组织已开启严格治理，请向所有者提交创建申请。",
+      swarm_governance_off: "组织未开启严格治理，无需提交创建申请。",
+      too_many_pending_requests:
+        "你已有 5 个待审批的申请。请等待审批结果，或取消其中一个。",
+      org_pending_requests_full: "本组织待审批的申请过多，请稍后再试。",
+      request_not_pending: "该申请已被处理或已取消。",
+      lead_not_member: "指定的负责人已不是组织成员，请驳回该申请。",
+      not_found: "该申请已不存在。",
+      forbidden: "只有组织所有者可以批准或驳回申请。",
+      swarm_kind_taken: "本组织已有此类型的 Agent Swarm。",
+      invalid_request: "请检查名称和申请说明。",
+    } as Record<string, string>,
     targetListSeparator: "、",
   },
   swarmAgents: {
@@ -5425,7 +5658,10 @@ const zhHans: Messages = {
     person: "人",
     calls: "调用",
     tokens: "Token",
-    cost: "金额",
+    cost: "估算金额",
+    costNote: "按 API 公开标价估算；订阅账号不产生平台扣费。",
+    unpriced: "未定价",
+    unpricedNote: "含未定价模型调用，估算值不含此类调用。",
     unknownPerson: "未知",
     actions: "操作",
     disconnect: "断开连接",

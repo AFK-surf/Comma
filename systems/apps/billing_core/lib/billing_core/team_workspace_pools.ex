@@ -63,6 +63,210 @@ defmodule BillingCore.TeamWorkspacePools do
   def org_id_from_teams_account(_), do: :error
 
   @doc """
+  The organization that owns an org billing account: `ba_teams_<org_id>`
+  without a query, or the `product_owner_id` of a legacy `bridge-ba-*`
+  account whose surface is `bridge` and owner type is `organization`.
+  """
+  @spec resolve_org_id_for_billing_account(Ecto.Repo.t(), term(), module()) ::
+          {:ok, String.t()} | :error
+  def resolve_org_id_for_billing_account(repo, account_id, sql \\ Ecto.Adapters.SQL)
+
+  def resolve_org_id_for_billing_account(_repo, "ba_teams_" <> org_id, _sql) when org_id != "",
+    do: {:ok, org_id}
+
+  def resolve_org_id_for_billing_account(repo, "bridge-ba-" <> rest = account_id, sql)
+      when rest != "" do
+    case sql.query!(
+           repo,
+           """
+           SELECT product_owner_id FROM billing_accounts
+           WHERE id = $1 AND surface = 'bridge' AND product_owner_type = 'organization'
+           """,
+           [account_id]
+         ).rows do
+      [[org_id]] when is_binary(org_id) and org_id != "" -> {:ok, org_id}
+      _ -> :error
+    end
+  end
+
+  def resolve_org_id_for_billing_account(_repo, _account_id, _sql), do: :error
+
+  @doc """
+  Resolves the organization billing account of `org_id`: the `bridge`
+  account owned by the organization (`ba_teams_<org_id>` or legacy
+  `bridge-ba-*`). When the organization owns several, the pool's recorded
+  account must be one of them. Without an owned account, it is the pool's
+  recorded account or `ba_teams_<org_id>`.
+
+  `:timeout` bounds each of its two queries.
+  """
+  @spec resolve_org_billing_account_id(String.t(), keyword()) ::
+          {:ok, String.t()} | {:error, :ambiguous_org_billing_account}
+  def resolve_org_billing_account_id(org_id, opts \\ []) when is_binary(org_id) do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+    query_opts = Keyword.take(opts, [:timeout])
+    owned = owned_org_billing_account_ids(repo, org_id, sql, query_opts)
+    mapped = pool_org_billing_account_id(repo, org_id, sql, query_opts)
+    owned_account_choice(owned, mapped, org_billing_account_id(org_id))
+  end
+
+  defp owned_account_choice([], mapped, placeholder), do: {:ok, mapped || placeholder}
+  defp owned_account_choice([account_id], _mapped, _placeholder), do: {:ok, account_id}
+
+  defp owned_account_choice(many, mapped, _placeholder) do
+    if mapped in many, do: {:ok, mapped}, else: {:error, :ambiguous_org_billing_account}
+  end
+
+  @typedoc """
+  What billing records for an account id: absent, a `bridge` organization
+  account of `owner_org_id`, or any other account.
+  """
+  @type account_owner :: :missing | {:bridge_org, String.t()} | :other
+
+  @doc """
+  The one decision of which billing account funds an organization's Team
+  Workspace pool, for the grant writes (`TeamWorkspacePool`) and the Comma
+  Admin reads alike. Pure: the caller reads its inputs.
+
+    * `cft_account` - the account the caller names (CFT's
+      `org.billing_account_id`); nil, `""`, or the `ba_teams_<org>`
+      placeholder name none.
+    * `owned` - the `bridge` accounts that `org_id` owns.
+    * `owners` - what billing records (`billing_account_owners/3`) for the
+      candidate accounts: `cft_account`, `mapped`, and the placeholder
+      (`decision_candidates/3`). An id it lacks counts as `:missing`.
+    * `mapped` - the account the org's pool records, or nil without a pool.
+
+  Step 1 picks the target. With no account named: as
+  `resolve_org_billing_account_id/2`. With one named: it when the org owns
+  it (`:existing`); a legacy `bridge-ba-*` that billing does not know while
+  the org owns nothing (`:create_legacy_bridge`); otherwise
+  `:org_billing_account_mismatch`. Step 2 checks the target, whichever way
+  it was picked: a pool recorded on another account than the target or the
+  placeholder is a mismatch, as a pool moves only off the placeholder
+  (`ensure_pool/3`); and a target that billing records for anything but a
+  `bridge` account of this org (another org, another surface) is a
+  mismatch. A target billing does not know yet is allowed.
+  """
+  @spec decide_org_billing_account(
+          String.t(),
+          String.t() | nil,
+          [String.t()],
+          %{optional(String.t()) => account_owner()},
+          String.t() | nil
+        ) ::
+          {:ok, String.t(), :existing | :create_legacy_bridge}
+          | {:error, :org_billing_account_mismatch | :ambiguous_org_billing_account}
+  def decide_org_billing_account(org_id, cft_account, owned, owners, mapped) do
+    placeholder = org_billing_account_id(org_id)
+    cft_owner = Map.get(owners, cft_account, :missing)
+
+    target =
+      cond do
+        cft_account in [nil, "", placeholder] ->
+          with {:ok, account_id} <- owned_account_choice(owned, mapped, placeholder),
+               do: {:ok, account_id, :existing}
+
+        cft_owner == {:bridge_org, org_id} ->
+          {:ok, cft_account, :existing}
+
+        cft_owner == :missing and owned == [] and String.starts_with?(cft_account, "bridge-ba-") and
+            cft_account != "bridge-ba-" ->
+          {:ok, cft_account, :create_legacy_bridge}
+
+        true ->
+          {:error, :org_billing_account_mismatch}
+      end
+
+    with {:ok, account_id, _kind} <- target,
+         true <- mapped in [nil, placeholder, account_id],
+         owner when owner in [:missing, {:bridge_org, org_id}] <-
+           Map.get(owners, account_id, :missing) do
+      target
+    else
+      {:error, _reason} = error -> error
+      _ -> {:error, :org_billing_account_mismatch}
+    end
+  end
+
+  @doc "The accounts whose owners `decide_org_billing_account/5` reads."
+  @spec decision_candidates(String.t(), String.t() | nil, String.t() | nil) :: [String.t()]
+  def decision_candidates(org_id, cft_account, mapped),
+    do: Enum.filter([cft_account, mapped, org_billing_account_id(org_id)], &is_binary/1)
+
+  @doc "What billing records for each of `account_ids` (`t:account_owner/0`)."
+  @spec billing_account_owners(Ecto.Repo.t(), [String.t()], module()) ::
+          %{optional(String.t()) => account_owner()}
+  def billing_account_owners(repo, account_ids, sql \\ Ecto.Adapters.SQL) do
+    ids = account_ids |> Enum.filter(&(is_binary(&1) and &1 != "")) |> Enum.uniq()
+
+    found =
+      case ids do
+        [] ->
+          %{}
+
+        ids ->
+          sql.query!(
+            repo,
+            """
+            SELECT id, surface, product_owner_type, product_owner_id
+            FROM billing_accounts WHERE id = ANY($1::text[])
+            """,
+            [ids]
+          ).rows
+          |> Map.new(fn
+            [id, "bridge", "organization", owner_id] -> {id, {:bridge_org, owner_id}}
+            [id | _] -> {id, :other}
+          end)
+      end
+
+    Map.new(ids, &{&1, Map.get(found, &1, :missing)})
+  end
+
+  @doc "The `bridge` organization accounts owned by `org_id` (at most 3, sorted)."
+  @spec owned_org_billing_account_ids(Ecto.Repo.t(), String.t(), module(), keyword()) ::
+          [String.t()]
+  def owned_org_billing_account_ids(repo, org_id, sql \\ Ecto.Adapters.SQL, query_opts \\ []) do
+    run_sql!(
+      sql,
+      repo,
+      """
+      SELECT id FROM billing_accounts
+      WHERE surface = 'bridge' AND product_owner_type = 'organization'
+        AND product_owner_id = $1
+      ORDER BY id
+      LIMIT 3
+      """,
+      [org_id],
+      query_opts
+    ).rows
+    |> List.flatten()
+  end
+
+  @doc "The organization account recorded on the org's pool, or `nil` without a pool."
+  @spec pool_org_billing_account_id(Ecto.Repo.t(), String.t(), module(), keyword()) ::
+          String.t() | nil
+  def pool_org_billing_account_id(repo, org_id, sql \\ Ecto.Adapters.SQL, query_opts \\ []) do
+    case run_sql!(
+           sql,
+           repo,
+           "SELECT org_billing_account_id FROM team_workspace_pools WHERE org_id = $1",
+           [org_id],
+           query_opts
+         ).rows do
+      [[account_id]] -> account_id
+      [] -> nil
+    end
+  end
+
+  # A `sql_runner` may implement only `query!/3`; options go to `query!/4`.
+  defp run_sql!(sql, repo, statement, params, []), do: sql.query!(repo, statement, params)
+
+  defp run_sql!(sql, repo, statement, params, query_opts),
+    do: sql.query!(repo, statement, params, query_opts)
+
+  @doc """
   Resolves the shared team workspace pool for a CFT organization billing account
   (`ba_teams_<org_id>` or legacy `bridge-ba-*`) with a provisioned
   `team_workspace_pools` row.
@@ -209,6 +413,31 @@ defmodule BillingCore.TeamWorkspacePools do
     sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
     pool_id = pool_billing_account_id(org_id)
 
+    # A derived `ba_teams_<org>` is only a placeholder: a new pool records the
+    # account the organization really owns (legacy orgs own `bridge-ba-*`).
+    org_billing_account_id =
+      with true <- org_billing_account_id == org_billing_account_id(org_id),
+           {:ok, resolved} <- resolve_org_billing_account_id(org_id, repo: repo, sql_runner: sql) do
+        resolved
+      else
+        _ -> org_billing_account_id
+      end
+
+    placeholder = org_billing_account_id(org_id)
+
+    # A pool that older issuers recorded on the placeholder moves to the
+    # legacy `bridge-ba-*` account the organization owns.
+    {conflict_sql, conflict_params} =
+      if String.starts_with?(org_billing_account_id, "bridge-ba-") and
+           org_billing_account_id in owned_org_billing_account_ids(repo, org_id, sql) do
+        {"""
+         DO UPDATE SET org_billing_account_id = EXCLUDED.org_billing_account_id, updated_at = now()
+         WHERE team_workspace_pools.org_billing_account_id = $6
+         """, [placeholder]}
+      else
+        {"DO NOTHING", []}
+      end
+
     with :ok <-
            Accounts.ensure_account(%{
              repo: repo,
@@ -227,7 +456,7 @@ defmodule BillingCore.TeamWorkspacePools do
           org_id, pool_billing_account_id, org_billing_account_id,
           default_member_cap_credits, credits_per_seat, inserted_at, updated_at
         ) VALUES ($1, $2, $3, $4, $5, now(), now())
-        ON CONFLICT (org_id) DO NOTHING
+        ON CONFLICT (org_id) #{conflict_sql}
         """,
         [
           org_id,
@@ -235,7 +464,7 @@ defmodule BillingCore.TeamWorkspacePools do
           org_billing_account_id,
           @default_member_cap_credits,
           @default_credits_per_seat
-        ]
+        ] ++ conflict_params
       )
 
       [[r_org_id, r_pool_id, r_org_ba_id, default_cap, credits_per_seat, inserted_at, updated_at]] =
@@ -328,6 +557,7 @@ defmodule BillingCore.TeamWorkspacePools do
              product_owner_id: workspace_id,
              enforce_product_owner_identity: true
            }),
+         # `ensure_pool/3` resolves the placeholder to the owned org account.
          {:ok, pool} <-
            ensure_pool(org_id, org_billing_account_id(org_id), repo: repo, sql_runner: sql) do
       if pool.pool_billing_account_id != pool_id do
@@ -698,6 +928,498 @@ defmodule BillingCore.TeamWorkspacePools do
 
     {"(#{month_start} AT TIME ZONE 'UTC')",
      "((#{month_start} + interval '1 month') AT TIME ZONE 'UTC')"}
+  end
+
+  @doc """
+  The org's service window that contains `at`: `{:ok, period_start, period_end}`,
+  or `:none` when the org has no window there. It is the window that member caps
+  and the pool usage of `get_org_usage_snapshot/3` count in.
+  """
+  @spec current_window(String.t(), DateTime.t(), keyword()) ::
+          {:ok, DateTime.t(), DateTime.t()} | :none
+  def current_window(org_id, %DateTime{} = at, opts \\ []) when is_binary(org_id) do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+
+    case sql.query!(
+           repo,
+           """
+           SELECT period_start, period_end
+           FROM team_workspace_pool_windows
+           WHERE org_id = $1 AND period_start <= $2 AND period_end > $2
+           ORDER BY period_start DESC
+           LIMIT 1
+           """,
+           [org_id, at]
+         ).rows do
+      [[period_start, period_end]] -> {:ok, parse_dt(period_start), parse_dt(period_end)}
+      [] -> :none
+    end
+  end
+
+  @max_listed_windows 36
+
+  @doc """
+  Lists the org's pool windows around `at` in ascending `period_start` order:
+  at most `:past` (default 12) ended windows and at most `:upcoming`
+  (default 36) current and future windows, each capped at #{@max_listed_windows}.
+  Each window carries its allocations and, for issued allocations, the grant's
+  metadata.
+  """
+  @spec list_org_pool_windows(String.t(), keyword()) :: {:ok, map()}
+  def list_org_pool_windows(org_id, opts \\ []) when is_binary(org_id) and org_id != "" do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+    at = Keyword.get(opts, :at) || SystemsClock.utc_now()
+    past = clamp_window_count(Keyword.get(opts, :past, 12))
+    upcoming = clamp_window_count(Keyword.get(opts, :upcoming, @max_listed_windows))
+
+    windows =
+      sql.query!(
+        repo,
+        """
+        (SELECT id, cycle_id, window_index, period_start, period_end
+         FROM team_workspace_pool_windows
+         WHERE org_id = $1 AND period_end <= $2
+         ORDER BY period_start DESC
+         LIMIT $3)
+        UNION ALL
+        (SELECT id, cycle_id, window_index, period_start, period_end
+         FROM team_workspace_pool_windows
+         WHERE org_id = $1 AND period_end > $2
+         ORDER BY period_start ASC
+         LIMIT $4)
+        ORDER BY period_start ASC
+        """,
+        [org_id, at, past, upcoming]
+      ).rows
+      |> Enum.map(fn [id, cycle_id, idx, p_start, p_end] ->
+        %{
+          id: id,
+          cycle_id: cycle_id,
+          window_index: idx,
+          period_start: parse_dt(p_start),
+          period_end: parse_dt(p_end)
+        }
+      end)
+
+    allocations_by_window =
+      case Enum.map(windows, & &1.id) do
+        [] ->
+          %{}
+
+        window_ids ->
+          sql.query!(
+            repo,
+            """
+            SELECT a.window_id, a.id, a.provider, a.payment_key, a.invoice_id, a.cycle_id,
+                   a.delta_credits, a.target_seats, a.status, a.grant_id, g.metadata,
+                   a.inserted_at, a.updated_at
+            FROM team_workspace_pool_allocations a
+            LEFT JOIN credit_grants g ON g.id = a.grant_id
+            WHERE a.org_id = $1 AND a.window_id = ANY($2::text[])
+            ORDER BY a.inserted_at ASC, a.id ASC
+            """,
+            [org_id, window_ids]
+          ).rows
+          |> Enum.group_by(&hd/1, fn [
+                                       _window_id,
+                                       id,
+                                       provider,
+                                       payment_key,
+                                       invoice_id,
+                                       cycle_id,
+                                       delta,
+                                       seats,
+                                       status,
+                                       grant_id,
+                                       metadata,
+                                       inserted_at,
+                                       updated_at
+                                     ] ->
+            %{
+              id: id,
+              provider: provider,
+              payment_key: payment_key,
+              invoice_id: invoice_id,
+              cycle_id: cycle_id,
+              delta_credits: to_int(delta),
+              target_seats: seats,
+              status: status,
+              grant_id: grant_id,
+              metadata: decode_json(metadata) || %{},
+              inserted_at: parse_dt(inserted_at),
+              updated_at: parse_dt(updated_at)
+            }
+          end)
+      end
+
+    {:ok,
+     %{
+       org_id: org_id,
+       pool_billing_account_id: pool_billing_account_id(org_id),
+       org_billing_account_id: pool_org_billing_account_id(repo, org_id, sql),
+       windows:
+         Enum.map(windows, &Map.put(&1, :allocations, Map.get(allocations_by_window, &1.id, [])))
+     }}
+  end
+
+  defp clamp_window_count(n) when is_integer(n) and n >= 0, do: min(n, @max_listed_windows)
+  defp clamp_window_count(_), do: @max_listed_windows
+
+  @max_admin_summary_orgs 50
+  @max_admin_grant_batches 200
+
+  @doc """
+  Billing summaries of a page of organizations (at most #{@max_admin_summary_orgs})
+  for Comma Admin. `orgs` are `%{id: org_id, billing_account_id: cft_account}`
+  with the account that CFT records for the org. Six indexed `ANY` reads with
+  no per-org query:
+
+    * `org_billing_account_id` - `decide_org_billing_account/5`, or nil with
+      `account_error` (`:org_billing_account_mismatch` or
+      `:ambiguous_org_billing_account`).
+    * `legacy_unlimited` - that account has a valid `unlimited_metered` grant.
+    * `coverage` - `TeamsAccess.batch_admin_summary/2` of that account, or nil
+      when billing has no such account.
+    * `pool` - `exists`, `pool_billing_account_id`, `credits_per_seat`,
+      `default_member_cap_credits`, the current window `period_start` and
+      `period_end` (nil without one), and the currently valid pool grants'
+      `granted_credits`, `remaining_credits`, and `used_credits` (granted
+      minus remaining).
+
+  `{:ok, %{org_id => summary}}` or `{:error, :billing_unavailable}`.
+  """
+  @spec admin_org_billing_summaries([map()], keyword()) ::
+          {:ok, %{optional(String.t()) => map()}} | {:error, :billing_unavailable}
+  def admin_org_billing_summaries(orgs, opts \\ []) when is_list(orgs) do
+    cft_accounts =
+      orgs
+      |> Enum.filter(&(is_binary(&1[:id]) and &1[:id] != ""))
+      |> Map.new(&{&1.id, &1[:billing_account_id]})
+
+    cond do
+      cft_accounts == %{} ->
+        {:ok, %{}}
+
+      map_size(cft_accounts) > @max_admin_summary_orgs ->
+        {:error, :billing_unavailable}
+
+      true ->
+        repo = Keyword.get(opts, :repo) || default_repo()
+        at = Keyword.get(opts, :at) || SystemsClock.utc_now()
+        admin_org_billing_summaries(repo, cft_accounts, at)
+    end
+  rescue
+    _ -> {:error, :billing_unavailable}
+  catch
+    :exit, _ -> {:error, :billing_unavailable}
+  end
+
+  defp admin_org_billing_summaries(repo, cft_accounts, at) do
+    ids = Map.keys(cft_accounts)
+    q = fn sql, params -> Ecto.Adapters.SQL.query(repo, sql, params, timeout: 2_000) end
+
+    with {:ok, %{rows: pool_rows}} <-
+           q.(
+             """
+             SELECT org_id, pool_billing_account_id, org_billing_account_id,
+                    credits_per_seat, default_member_cap_credits
+             FROM team_workspace_pools
+             WHERE org_id = ANY($1::text[])
+             """,
+             [ids]
+           ),
+         {:ok, %{rows: owned_rows}} <-
+           q.(
+             """
+             SELECT product_owner_id, id FROM billing_accounts
+             WHERE surface = 'bridge' AND product_owner_type = 'organization'
+               AND product_owner_id = ANY($1::text[])
+             ORDER BY product_owner_id, id
+             """,
+             [ids]
+           ),
+         pools = Map.new(pool_rows, fn [org_id | rest] -> {org_id, rest} end),
+         owned = Enum.group_by(owned_rows, &hd/1, &List.last/1),
+         mapped_by_org =
+           Map.new(ids, fn org_id ->
+             case Map.get(pools, org_id) do
+               [_pool_account, org_account | _] -> {org_id, org_account}
+               nil -> {org_id, nil}
+             end
+           end),
+         {:ok, owners} <-
+           account_owners(
+             repo,
+             Enum.flat_map(ids, fn org_id ->
+               decision_candidates(
+                 org_id,
+                 Map.fetch!(cft_accounts, org_id),
+                 Map.fetch!(mapped_by_org, org_id)
+               )
+             end)
+           ),
+         accounts =
+           Map.new(ids, fn org_id ->
+             mapped = Map.fetch!(mapped_by_org, org_id)
+             cft_account = Map.fetch!(cft_accounts, org_id)
+
+             {org_id,
+              org_id
+              |> decide_org_billing_account(
+                cft_account,
+                Map.get(owned, org_id, []),
+                owners,
+                mapped
+              )
+              |> drop_account_kind()}
+           end),
+         account_ids = for({_org, {:ok, id}} <- accounts, uniq: true, do: id),
+         pool_account_ids = Enum.map(pool_rows, &Enum.at(&1, 1)),
+         {:ok, %{rows: unlimited_rows}} <-
+           q.(
+             """
+             SELECT DISTINCT billing_account_id FROM credit_grants
+             WHERE billing_account_id = ANY($1::text[])
+               AND status = 'active'
+               AND valid_from <= $2
+               AND (expires_at IS NULL OR expires_at > $2)
+               AND policy_snapshot->'usage_credits'->>'mode' = 'unlimited_metered'
+             """,
+             [account_ids, at]
+           ),
+         {:ok, %{rows: balance_rows}} <-
+           q.(
+             """
+             SELECT billing_account_id,
+                    COALESCE(SUM(original_credits), 0)::bigint,
+                    COALESCE(SUM(GREATEST(remaining_credits, 0)), 0)::bigint
+             FROM credit_grants
+             WHERE billing_account_id = ANY($1::text[])
+               AND status = 'active'
+               AND valid_from <= $2
+               AND (expires_at IS NULL OR expires_at > $2)
+             GROUP BY billing_account_id
+             """,
+             [pool_account_ids, at]
+           ),
+         {:ok, %{rows: window_rows}} <-
+           q.(
+             """
+             SELECT DISTINCT ON (org_id) org_id, period_start, period_end
+             FROM team_workspace_pool_windows
+             WHERE org_id = ANY($1::text[]) AND period_start <= $2 AND period_end > $2
+             ORDER BY org_id, period_start DESC
+             """,
+             [ids, at]
+           ),
+         {:ok, coverage} <- BillingCore.TeamsAccess.batch_admin_summary(account_ids, at) do
+      unlimited = MapSet.new(unlimited_rows, &hd/1)
+      balances = Map.new(balance_rows, fn [id, granted, rem] -> {id, {granted, rem}} end)
+
+      windows =
+        Map.new(window_rows, fn [org_id, p_start, p_end] -> {org_id, {p_start, p_end}} end)
+
+      {:ok,
+       Map.new(ids, fn org_id ->
+         {account_id, account_error} =
+           case Map.fetch!(accounts, org_id) do
+             {:ok, account_id} -> {account_id, nil}
+             {:error, reason} -> {nil, reason}
+           end
+
+         {org_id,
+          %{
+            org_billing_account_id: account_id,
+            account_error: account_error,
+            legacy_unlimited: MapSet.member?(unlimited, account_id),
+            coverage: account_id && Map.get(coverage, account_id),
+            pool: admin_pool_summary(org_id, Map.get(pools, org_id), balances, windows)
+          }}
+       end)}
+    else
+      _ -> {:error, :billing_unavailable}
+    end
+  end
+
+  @doc """
+  The organization billing account of `org_id` for Comma Admin, as the grant
+  would fund it (`decide_org_billing_account/5` over what billing records),
+  given the account CFT records (`cft_account`). A legacy `bridge-ba-*`
+  that billing does not know yet reads as that account.
+  """
+  @spec resolve_admin_org_billing_account(String.t(), String.t() | nil, keyword()) ::
+          {:ok, String.t()}
+          | {:error, :org_billing_account_mismatch | :ambiguous_org_billing_account}
+  def resolve_admin_org_billing_account(org_id, cft_account, opts \\ []) when is_binary(org_id) do
+    org_id
+    |> read_org_billing_account_decision(cft_account, opts)
+    |> drop_account_kind()
+  end
+
+  @doc """
+  `decide_org_billing_account/5` over what `opts[:repo]` records now for
+  `org_id`: the accounts it owns, the pool's recorded account, and the owners
+  of the candidates. Grant writes call it inside their transaction.
+  """
+  @spec read_org_billing_account_decision(String.t(), String.t() | nil, keyword()) ::
+          {:ok, String.t(), :existing | :create_legacy_bridge}
+          | {:error, :org_billing_account_mismatch | :ambiguous_org_billing_account}
+  def read_org_billing_account_decision(org_id, cft_account, opts \\ [])
+      when is_binary(org_id) do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+
+    mapped = pool_org_billing_account_id(repo, org_id, sql)
+
+    decide_org_billing_account(
+      org_id,
+      cft_account,
+      owned_org_billing_account_ids(repo, org_id, sql),
+      billing_account_owners(repo, decision_candidates(org_id, cft_account, mapped), sql),
+      mapped
+    )
+  end
+
+  defp drop_account_kind({:ok, account_id, _kind}), do: {:ok, account_id}
+  defp drop_account_kind({:error, _reason} = error), do: error
+
+  @doc "Whether `account_id` holds a valid `unlimited_metered` grant at `at`."
+  @spec unlimited_metered_account?(String.t(), DateTime.t(), keyword()) :: boolean()
+  def unlimited_metered_account?(account_id, %DateTime{} = at, opts \\ []) do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+
+    sql.query!(
+      repo,
+      """
+      SELECT 1 FROM credit_grants
+      WHERE billing_account_id = $1
+        AND status = 'active'
+        AND valid_from <= $2
+        AND (expires_at IS NULL OR expires_at > $2)
+        AND policy_snapshot->'usage_credits'->>'mode' = 'unlimited_metered'
+      LIMIT 1
+      """,
+      [account_id, at]
+    ).rows != []
+  end
+
+  @doc """
+  The monthly manual grants of `org_id` that Comma Admin issued (allocation
+  key `comma_admin:<command_id>:YYYY-MM`), one row per command over all of
+  its months, newest first, at most #{@max_admin_grant_batches} commands. It
+  reads the org's manual allocations through
+  `team_workspace_pool_allocations_org_payment_idx`.
+
+  Each row: `command_id`, `seats`, `months_count`, `first_period_start`,
+  `last_period_start`, `status_counts`, `voidable_months_count` (`planned`,
+  no grant, starting after `at`), and `first_inserted_at`.
+  """
+  @spec admin_manual_grant_batches(String.t(), keyword()) :: [map()]
+  def admin_manual_grant_batches(org_id, opts \\ []) when is_binary(org_id) do
+    repo = Keyword.get(opts, :repo) || default_repo()
+    sql = Keyword.get(opts, :sql_runner) || Ecto.Adapters.SQL
+    at = Keyword.get(opts, :at) || SystemsClock.utc_now()
+
+    sql.query!(
+      repo,
+      """
+      SELECT split_part(a.payment_key, ':', 2) AS command_id,
+             max(a.target_seats),
+             count(*),
+             min(w.period_start),
+             max(w.period_start),
+             count(*) FILTER (WHERE a.status = 'planned'),
+             count(*) FILTER (WHERE a.status = 'active'),
+             count(*) FILTER (WHERE a.status = 'suspended'),
+             count(*) FILTER (WHERE a.status = 'revoked'),
+             count(*) FILTER (WHERE a.status = 'planned' AND a.grant_id IS NULL
+                                AND w.period_start > $2),
+             min(a.inserted_at)
+      FROM team_workspace_pool_allocations a
+      JOIN team_workspace_pool_windows w ON w.id = a.window_id
+      WHERE a.org_id = $1 AND a.provider = 'manual' AND a.target_seats > 0
+        AND left(a.payment_key, 12) = 'comma_admin:'
+      GROUP BY 1
+      ORDER BY min(a.inserted_at) DESC, 1 DESC
+      LIMIT $3
+      """,
+      [org_id, at, @max_admin_grant_batches]
+    ).rows
+    |> Enum.map(fn [
+                     command_id,
+                     seats,
+                     count,
+                     first,
+                     last,
+                     planned,
+                     active,
+                     suspended,
+                     revoked,
+                     voidable,
+                     inserted_at
+                   ] ->
+      %{
+        command_id: command_id,
+        seats: seats,
+        months_count: count,
+        first_period_start: parse_dt(first),
+        last_period_start: parse_dt(last),
+        status_counts:
+          %{
+            "planned" => planned,
+            "active" => active,
+            "suspended" => suspended,
+            "revoked" => revoked
+          }
+          |> Map.reject(fn {_status, n} -> n == 0 end),
+        voidable_months_count: voidable,
+        first_inserted_at: parse_dt(inserted_at)
+      }
+    end)
+  end
+
+  defp account_owners(repo, account_ids) do
+    {:ok, billing_account_owners(repo, account_ids)}
+  rescue
+    _ -> {:error, :billing_unavailable}
+  end
+
+  defp admin_pool_summary(org_id, nil, _balances, windows) do
+    {period_start, period_end} = Map.get(windows, org_id, {nil, nil})
+
+    %{
+      exists: false,
+      pool_billing_account_id: pool_billing_account_id(org_id),
+      credits_per_seat: @default_credits_per_seat,
+      default_member_cap_credits: @default_member_cap_credits,
+      granted_credits: 0,
+      used_credits: 0,
+      remaining_credits: 0,
+      period_start: parse_dt(period_start),
+      period_end: parse_dt(period_end)
+    }
+  end
+
+  defp admin_pool_summary(org_id, [pool_account, _org_account, cps, cap], balances, windows) do
+    {granted, remaining} = Map.get(balances, pool_account, {0, 0})
+    {period_start, period_end} = Map.get(windows, org_id, {nil, nil})
+    granted = to_int(granted)
+    remaining = to_int(remaining)
+
+    %{
+      exists: true,
+      pool_billing_account_id: pool_account,
+      credits_per_seat: to_int(cps),
+      default_member_cap_credits: to_int(cap),
+      granted_credits: granted,
+      used_credits: max(granted - remaining, 0),
+      remaining_credits: remaining,
+      period_start: parse_dt(period_start),
+      period_end: parse_dt(period_end)
+    }
   end
 
   @spec get_member_summary(String.t(), DateTime.t(), keyword()) ::

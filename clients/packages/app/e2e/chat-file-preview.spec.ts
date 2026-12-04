@@ -144,12 +144,12 @@ async function startPreview(page: Page, files: PreviewFixture[]) {
 }
 
 for (const format of ["document", "fragment"] as const) {
-  test(`HTML attachment ${format} preserves styles and blocks scripts, navigation and resource requests`, async ({
+  test(`HTML attachment ${format} renders styles and inline scripts in an offline opaque sandbox`, async ({
     page,
   }) => {
     const document =
-      '<!doctype html><html><head><style>body { background: #e8edf5; color: #16324f; } .chapter { background: #fff; border: 4px solid #167d9a; padding: 24px; } .chapter header { display: flex; justify-content: space-between; } .chapter span { background-image: url("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'/>"); } </style><link rel="stylesheet" href="./chapter.css"></head><body class="report"><article class="chapter"><header><h1>Styled chapter</h1><span>01</span></header><p>Inline document styles survive preview.</p></article><img src="./chapter.png"><style>@import url("https://preview-invalid.example/style.css");</style><script>window.previewExecuted=true</script>' +
-      '<h1>Safe document</h1><script>parent.previewExecuted=true</script><meta http-equiv="refresh" content="0;url=https://preview-invalid.example/redirect"><img src="https://preview-invalid.example/image"><img src="/v1/private-file"><iframe src="https://preview-invalid.example/frame"></iframe></body></html>';
+      '<!doctype html><html><head><style>body { background: #e8edf5; color: #16324f; } .chapter { background: #fff; border: 4px solid #167d9a; padding: 24px; } .chapter header { display: flex; justify-content: space-between; } .chapter span { background-image: url("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'/>"); } </style><link rel="stylesheet" href="./chapter.css"></head><body class="report"><article class="chapter"><header><h1>Styled chapter</h1><span>01</span></header><p>Inline document styles survive preview.</p><p id="script-status">pending</p></article><img src="./chapter.png"><style>@import url("https://preview-invalid.example/style.css");</style><script src="https://preview-invalid.example/external.js"></script><script>window.previewExecuted=true;document.getElementById("script-status").textContent="script-ready";</script>' +
+      '<h1>Safe document</h1><script>parent.previewExecuted=true</script><img src="https://preview-invalid.example/image"><img src="/v1/private-file"><iframe src="https://preview-invalid.example/frame"></iframe></body></html>';
     const html =
       format === "document"
         ? document
@@ -174,8 +174,13 @@ for (const format of ["document", "fragment"] as const) {
       await page
         .getByRole("button", { name: "Open document.html", exact: true })
         .click();
-      const frame = page.frameLocator('[data-testid="file-preview-html"]');
+      const outerFrame = page.frameLocator('[data-testid="file-preview-html"]');
+      const frame = outerFrame.frameLocator(
+        '[data-testid="file-preview-html-document"]'
+      );
       await expect(frame.getByRole("heading", { name: "Safe document" })).toBeVisible();
+      await expect(frame.locator("#script-status")).toHaveText("script-ready");
+      await expect(page.getByTestId("file-preview-html-offline-notice")).toBeVisible();
       await page.screenshot({ path: test.info().outputPath("html-preview.png") });
       await test.info().attach("HTML preview", {
         path: test.info().outputPath("html-preview.png"),
@@ -194,21 +199,59 @@ for (const format of ["document", "fragment"] as const) {
         await frame
           .locator("body")
           .evaluate(() => Reflect.get(window, "previewExecuted"))
-      ).toBeUndefined();
+      ).toBe(true);
       await expect(page.getByTestId("file-preview-html")).toHaveAttribute(
         "sandbox",
-        ""
+        "allow-scripts"
       );
+      const isolation = await frame.locator("body").evaluate(() => {
+        let parentBlocked = false;
+        try {
+          void parent.document.body;
+        } catch {
+          parentBlocked = true;
+        }
+        let localStorageBlocked = false;
+        try {
+          void window.localStorage.length;
+        } catch {
+          localStorageBlocked = true;
+        }
+        let cookieBlocked = false;
+        try {
+          void window.document.cookie;
+        } catch {
+          cookieBlocked = true;
+        }
+        return {
+          origin: window.origin,
+          parentBlocked,
+          localStorageBlocked,
+          cookieBlocked,
+        };
+      });
+      expect(isolation).toEqual({
+        origin: "null",
+        parentBlocked: true,
+        localStorageBlocked: true,
+        cookieBlocked: true,
+      });
+      // Script-initiated self-navigation must be blocked by the outer runtime's `frame-src blob:`
+      // CSP with zero network egress; Chromium replaces the inner frame with chrome-error://
+      // instead of reaching the external URL.
+      const blockedHref = page.waitForEvent("framenavigated", (candidate) =>
+        candidate.url().startsWith("chrome-error://")
+      );
+      await frame.locator("body").evaluate(() => {
+        window.location.href = "https://preview-invalid.example/nav-leak?secret=42";
+      });
+      await blockedHref;
       expect(
-        await frame.locator("body").evaluate(() => {
-          try {
-            void parent.document.body;
-            return false;
-          } catch {
-            return true;
-          }
-        })
-      ).toBe(true);
+        page
+          .frames()
+          .map((candidate) => candidate.url())
+          .filter((url) => url.includes("preview-invalid.example"))
+      ).toEqual([]);
       expect(
         await page.evaluate(() => Reflect.get(window, "previewExecuted"))
       ).toBeUndefined();
@@ -218,6 +261,120 @@ for (const format of ["document", "fragment"] as const) {
     }
   });
 }
+
+test("HTML attachment blocks meta refresh, location.replace, and window.open with zero egress", async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  await page.route("**/preview-invalid.example/**", (route) => {
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  let popupOpened = false;
+  page.on("popup", () => {
+    popupOpened = true;
+  });
+
+  const metaRefreshHtml =
+    '<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://preview-invalid.example/meta-redirect"></head><body><h1>Redirecting</h1></body></html>';
+  const replaceHtml =
+    '<!doctype html><html><body><h1>Replace test</h1><script>window.open("https://preview-invalid.example/popup");window.location.replace("https://preview-invalid.example/replace-leak");</script></body></html>';
+
+  const stub = await startPreview(page, [
+    { name: "meta-redirect.html", mime: "text/html", body: metaRefreshHtml },
+    { name: "replace-redirect.html", mime: "text/html", body: replaceHtml },
+  ]);
+  try {
+    const blockedMeta = page.waitForEvent("framenavigated", (candidate) =>
+      candidate.url().startsWith("chrome-error://")
+    );
+    await page
+      .getByRole("button", { name: "Open meta-redirect.html", exact: true })
+      .click();
+    await expect(page.getByTestId("file-preview-html")).toBeVisible();
+    await blockedMeta;
+    expect(
+      page
+        .frames()
+        .filter((candidate) => candidate.url().includes("preview-invalid.example"))
+    ).toEqual([]);
+
+    const blockedReplace = page.waitForEvent("framenavigated", (candidate) =>
+      candidate.url().startsWith("chrome-error://")
+    );
+    await page
+      .getByRole("button", { name: "Open replace-redirect.html", exact: true })
+      .click();
+    await expect(page.getByTestId("file-preview-html")).toBeVisible();
+    await blockedReplace;
+    expect(
+      page
+        .frames()
+        .filter((candidate) => candidate.url().includes("preview-invalid.example"))
+    ).toEqual([]);
+    expect(popupOpened).toBe(false);
+    expect(requests).toEqual([]);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("large (>256 KB) interactive HTML with SVG renders completely without truncation", async ({
+  page,
+}) => {
+  const padding = "<!-- " + "x".repeat(270 * 1024) + " -->\n";
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: #191919; color: #f4f4f5; font-family: sans-serif; }
+  .wrap { padding: 24px; }
+</style>
+${padding}
+</head>
+<body>
+  <div class="wrap">
+    <h1>Full 300 KB Interactive Report</h1>
+    <svg id="chart" width="120" height="40" xmlns="http://www.w3.org/2000/svg">
+      <rect width="120" height="40" fill="#2563eb"/>
+    </svg>
+    <button id="toggle" type="button">Toggle view</button>
+    <p id="status">waiting</p>
+  </div>
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      const status = document.getElementById("status");
+      status.textContent = "ready-after-256kb";
+      document.getElementById("toggle").addEventListener("click", () => {
+        status.textContent = "toggled";
+      });
+    });
+  </script>
+</body>
+</html>`;
+  const stub = await startPreview(page, [
+    { name: "index.html", mime: "text/html", body: html },
+  ]);
+  try {
+    await page.getByRole("button", { name: "Open index.html", exact: true }).click();
+    const panel = page.getByTestId("file-preview-panel");
+    const frame = panel
+      .frameLocator('[data-testid="file-preview-html"]')
+      .frameLocator('[data-testid="file-preview-html-document"]');
+    await expect(
+      frame.getByRole("heading", { name: "Full 300 KB Interactive Report" })
+    ).toBeVisible();
+    await expect(frame.locator("#chart rect")).toBeVisible();
+    await expect(frame.locator("#status")).toHaveText("ready-after-256kb");
+    await frame.getByRole("button", { name: "Toggle view" }).click();
+    await expect(frame.locator("#status")).toHaveText("toggled");
+    await expect(panel.getByText("Showing the first 256 KB.")).toHaveCount(0);
+    await expect(panel.getByTestId("file-preview-html-offline-notice")).toHaveCount(0);
+  } finally {
+    await stub.close();
+  }
+});
 
 test("the file sidebar renders a bounded PDF page and changes pages", async ({
   page,

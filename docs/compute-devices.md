@@ -29,22 +29,9 @@ Runners use BFT device-code auth. Group Connectors use Salix credentials, withou
 Reconnect updates routes and fences stale runs. Manager loss or upgrade cannot stop independent workloads. Reject unsupported operations locally.
 Station cutover: [Station](architecture/DOMAIN_CONCEPTS.md#station).
 
-## Comma desktop machine accounts
+## Comma desktop accounts
 
-Desktop stations never auto-import CLI logins. Settings > Devices lists this computer's Codex and Claude Code CLIs:
-a usable login shows a switch, an unsigned or keychain-only one shows sign-in.
-
-The switch controls its `machine-<runtime>` station profile. Only the computer owner can change it or sign in; without an owner, Workspace owners and admins can.
-`POST /machine-logins` runs `claude auth login` or `codex login` in the person's home; the CLI gets approval on its local callback, and credentials stay in a profile-readable file.
-Success refreshes inventory and enables the profile; `machineSignIns` reports results and why a login went unused.
-
-Remotely only the owner sets a source, only to `local`, via a question card ([account source](architecture/DOMAIN_CONCEPTS.md#station)).
-
-Profile removal blocks later turns, warm ones too. Sent turns can finish.
-Other profiles, credentials and history remain. Restart or refresh enables no removed account.
-Upgrades keep enabled profiles. Cloud VM controls differ.
-
-The page reads this station on entry/focus, one request per edit; an uncertain reply causes one local read, never other-device polls.
+Desktop stations do not scan local CLI logins at startup. Workspace Cloud profiles lent via `station_profiles` work immediately on every connected device without a per-device account picker. Settings › Model & API manages Workspace profiles in a compact list with detail pages; Settings › Devices lists devices and unified workloads compactly and puts access, installed coding agents (installation/version only), screens, and local sandbox controls inside each device's detail page. Managed Workloads never read local logins.
 
 ## Compute and VMM
 

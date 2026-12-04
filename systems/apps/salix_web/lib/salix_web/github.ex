@@ -18,7 +18,8 @@ defmodule SalixWeb.GitHub do
   @doc """
   The Group's GitHub token: `{:ok, %{token, expires_at}}` (`expires_at` in
   milliseconds, nil for a token that does not expire), or
-  `:github_not_connected` / `:github_reauthorization_required`.
+  `:github_not_connected` / `:github_reauthorization_required` /
+  `:github_unavailable`.
   """
   def token(tenant, group) do
     oauth_group = SalixWeb.CodingSandboxes.github_group_id(group)
@@ -39,17 +40,35 @@ defmodule SalixWeb.GitHub do
       remember_connection(token, binding["connection_id"])
       {:ok, %{token: token, expires_at: expires_at(binding)}}
     else
-      {:error, :github_not_connected} = error ->
-        error
+      {:error, reason} when reason in [:github_not_connected, :github_unavailable] ->
+        {:error, reason}
 
       {:error, {:missing_oauth, reason}} ->
-        if reason |> to_string() |> String.contains?("authoriz"),
-          do: {:error, :github_reauthorization_required},
-          else: {:error, :github_not_connected}
+        classify_missing_oauth(to_string(reason))
 
       _ ->
+        {:error, :github_unavailable}
+    end
+  end
+
+  defp classify_missing_oauth(reason) do
+    cond do
+      String.contains?(reason, "authoriz") ->
+        {:error, :github_reauthorization_required}
+
+      transient_oauth_error?(reason) ->
+        {:error, :github_unavailable}
+
+      true ->
         {:error, :github_not_connected}
     end
+  end
+
+  defp transient_oauth_error?(reason) do
+    String.starts_with?(reason, "refresh OAuth connection:") or
+      (String.starts_with?(reason, "load OAuth connection:") and
+         reason != "load OAuth connection: :not_found") or
+      String.contains?(reason, "Retry the request.")
   end
 
   # The calls below take a bare token. The process that resolved it keeps
@@ -77,9 +96,18 @@ defmodule SalixWeb.GitHub do
 
   defp github_binding(group) do
     case Salix.Control.OAuthBindings.select_provider_record(group, "github", "github") do
-      {:ok, %{"enabled" => false}} -> {:error, :github_not_connected}
-      {:ok, binding} -> {:ok, binding}
-      _ -> {:error, :github_not_connected}
+      {:ok, %{"enabled" => false}} ->
+        {:error, :github_not_connected}
+
+      {:ok, binding} ->
+        {:ok, binding}
+
+      {:error, reason}
+      when reason in [:not_found, :ambiguous_oauth_accounts, :oauth_binding_lookup_incomplete] ->
+        {:error, :github_not_connected}
+
+      _ ->
+        {:error, :github_unavailable}
     end
   end
 
@@ -532,6 +560,116 @@ defmodule SalixWeb.GitHub do
     end
   end
 
+  @doc """
+  Commits `changes` onto commit `base_sha` of repository `owner/name` as one new
+  commit on the new branch `branch`, for a pull request into branch `base_ref`,
+  through the Git Data API. It reads `base_sha`, then checks that `base_ref` is
+  a branch (`{:error, :base_ref_not_branch}`: no branch is made for a pull
+  request that cannot open). Then it makes a blob for each
+  written file, a tree on `base_sha`'s tree with those files and a `sha: nil`
+  entry for each deleted path, the commit (its author is the token's account),
+  then the ref. An existing branch is never moved: `{:error, :branch_exists}`.
+
+  `changes` is `%{write: [{path, content, mode}], delete: [{path, mode}]}`.
+  Answers `{:ok, commit_sha}`, `{:error, :not_found}` when the token does
+  not reach the repository or `base_sha`, or `{:error, :write_forbidden}` when
+  the token's account may read it but not write to it.
+  """
+  def create_branch_commit(token, owner, name, base_ref, base_sha, branch, changes, message) do
+    git = "/repos/#{seg(owner)}/#{seg(name)}/git"
+    %{write: write, delete: delete} = changes
+
+    deletions =
+      Enum.map(delete, fn {path, mode} ->
+        %{"path" => path, "mode" => mode, "type" => "blob", "sha" => nil}
+      end)
+
+    # Both reads come before any write. The commit first: a repository the
+    # token does not reach answers 404 to both, and is `:not_found`.
+    with {:ok, %{"tree" => %{"sha" => base_tree}}} <-
+           get(token, "#{git}/commits/#{seg(base_sha)}", []),
+         :ok <- branch_ref(token, git, base_ref),
+         {:ok, blobs} <- push_blobs(token, git, write),
+         {:ok, %{"sha" => tree}} <-
+           send_json(:post, token, "#{git}/trees", %{
+             "base_tree" => base_tree,
+             "tree" => blobs ++ deletions
+           }),
+         {:ok, %{"sha" => commit}} <-
+           send_json(:post, token, "#{git}/commits", %{
+             "message" => message,
+             "tree" => tree,
+             "parents" => [base_sha]
+           }),
+         {:ok, _ref} <- new_branch(token, git, branch, commit) do
+      {:ok, commit}
+    else
+      {:ok, _} -> {:error, :github_unexpected}
+      {:error, {:github, 404}} -> {:error, :not_found}
+      {:error, {:github, status}} when status in [409, 422] -> {:error, :not_found}
+      {:error, {:github, 404, _message}} -> {:error, :not_found}
+      {:error, {:github, 403}} -> {:error, :write_forbidden}
+      {:error, {:github, 403, _message}} -> {:error, :write_forbidden}
+      error -> error
+    end
+  end
+
+  # `GET /git/ref/heads/<name>` answers only an exact branch.
+  defp branch_ref(token, git, ref) when is_binary(ref) and ref != "" do
+    case get(
+           token,
+           "#{git}/ref/heads/#{path_segs(String.replace_prefix(ref, "refs/heads/", ""))}",
+           []
+         ) do
+      {:ok, %{"ref" => "refs/heads/" <> _}} -> :ok
+      {:ok, _other} -> {:error, :base_ref_not_branch}
+      {:error, {:github, 404}} -> {:error, :base_ref_not_branch}
+      error -> error
+    end
+  end
+
+  defp branch_ref(_token, _git, _ref), do: {:error, :base_ref_not_branch}
+
+  defp push_blobs(token, git, files) do
+    Enum.reduce_while(files, {:ok, []}, fn {path, content, mode}, {:ok, entries} ->
+      case send_json(:post, token, "#{git}/blobs", %{
+             "content" => Base.encode64(content),
+             "encoding" => "base64"
+           }) do
+        {:ok, %{"sha" => sha}} ->
+          {:cont,
+           {:ok, [%{"path" => path, "mode" => mode, "type" => "blob", "sha" => sha} | entries]}}
+
+        {:ok, _} ->
+          {:halt, {:error, :github_unexpected}}
+
+        error ->
+          {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, entries} -> {:ok, Enum.reverse(entries)}
+      error -> error
+    end
+  end
+
+  # `POST /git/refs` makes a ref and never moves one: GitHub answers 422
+  # `Reference already exists` for a taken name.
+  defp new_branch(token, git, branch, commit) do
+    case send_json(:post, token, "#{git}/refs", %{
+           "ref" => "refs/heads/" <> branch,
+           "sha" => commit
+         }) do
+      {:error, {:github, 422, message}} = error ->
+        if String.contains?(String.downcase(message), "already exists"),
+          do: {:error, :branch_exists},
+          else: error
+
+      result ->
+        result
+    end
+  end
+
   @doc "Changes pull request `number`'s `title` and `body`, those given."
   def update_pull_request(token, owner, name, number, %{} = changes) do
     case send_json(
@@ -659,6 +797,203 @@ defmodule SalixWeb.GitHub do
       error -> error
     end
   end
+
+  @doc """
+  The commit `ref` (a branch, a tag or a commit sha) of repository
+  `owner/name` names now: `{:ok, sha}` with its full 40-character sha, or
+  `{:error, :not_found}` when the repository or the ref is not one the token
+  reaches.
+  """
+  def resolve_ref_sha(token, owner, name, ref) when is_binary(ref) and ref != "" do
+    [
+      method: :get,
+      url: @api <> "/repos/#{seg(owner)}/#{seg(name)}/commits/#{seg(ref)}",
+      auth: {:bearer, token},
+      headers: [
+        {"user-agent", "Comma"},
+        {"accept", "application/vnd.github.sha"},
+        {"x-github-api-version", "2022-11-28"}
+      ],
+      decode_body: false,
+      retry: false,
+      redirect: false,
+      receive_timeout: @timeout_ms,
+      pool_timeout: @timeout_ms,
+      connect_options: [timeout: @timeout_ms]
+    ]
+    |> Keyword.merge(SystemsRuntime.get_env(:salix_web, :github_http_options, []))
+    |> Req.request()
+    |> case do
+      {:ok, %Req.Response{status: 200, body: body}} when is_binary(body) ->
+        sha = body |> String.trim() |> String.downcase()
+
+        if Regex.match?(~r/\A[0-9a-f]{40}\z/, sha),
+          do: {:ok, sha},
+          else: {:error, :github_unexpected}
+
+      {:ok, %Req.Response{status: 401}} ->
+        refused(token)
+
+      {:ok, %Req.Response{status: status}} when status in [404, 409, 422] ->
+        {:error, :not_found}
+
+      {:ok, %Req.Response{status: status}} ->
+        {:error, {:github, status}}
+
+      {:error, reason} ->
+        Logger.warning("github: ref resolve failed: #{Exception.message(reason)}")
+        {:error, :github_unavailable}
+    end
+  end
+
+  def resolve_ref_sha(_token, _owner, _name, _ref), do: {:error, :not_found}
+
+  @tarball_max_bytes 50 * 1024 * 1024
+  @tarball_receive_ms 60_000
+  @tarball_hosts ["codeload.github.com"]
+
+  @doc """
+  Streams the gzipped tarball of repository `owner/name` at commit `sha` into
+  `sink`, a chunk at a time, without holding the archive: `sink` is
+  `{acc, fun}`, and `fun.(chunk, acc)` answers `{:ok, acc}` to go on or
+  `{:error, reason}` (or `{:error, reason, acc}`) to stop. GitHub answers the API request with a
+  short-lived download link on `codeload.github.com`, which is read without
+  the token.
+
+  Answers `{:ok, acc, bytes}`, or `{:error, reason, acc}` with the last
+  accumulator so the caller can discard what `fun` stored: `:too_large`
+  once the archive passes `max_bytes` (default #{div(@tarball_max_bytes, 1024 * 1024)} MiB), and the
+  download stops there.
+  """
+  def download_tarball(token, owner, name, sha, {acc, fun}, opts \\ [])
+      when is_function(fun, 2) do
+    max_bytes = Keyword.get(opts, :max_bytes, @tarball_max_bytes)
+
+    if Regex.match?(~r/\A[0-9a-f]{40}\z/, sha || "") do
+      case tarball_link(token, owner, name, sha) do
+        {:ok, url} -> stream_tarball(url, acc, fun, max_bytes)
+        {:error, reason} -> {:error, reason, acc}
+      end
+    else
+      {:error, :not_found, acc}
+    end
+  end
+
+  defp tarball_link(token, owner, name, sha) do
+    [
+      method: :get,
+      url: @api <> "/repos/#{seg(owner)}/#{seg(name)}/tarball/#{sha}",
+      auth: {:bearer, token},
+      headers: [
+        {"user-agent", "Comma"},
+        {"accept", "application/vnd.github+json"},
+        {"x-github-api-version", "2022-11-28"}
+      ],
+      decode_body: false,
+      retry: false,
+      redirect: false,
+      receive_timeout: @timeout_ms,
+      pool_timeout: @timeout_ms,
+      connect_options: [timeout: @timeout_ms]
+    ]
+    |> Keyword.merge(SystemsRuntime.get_env(:salix_web, :github_http_options, []))
+    |> Req.request()
+    |> case do
+      {:ok, %Req.Response{status: status} = response} when status in [301, 302, 303, 307] ->
+        case Req.Response.get_header(response, "location") do
+          [location | _] -> tarball_location(location)
+          [] -> {:error, :github_unexpected}
+        end
+
+      {:ok, %Req.Response{status: 401}} ->
+        refused(token)
+
+      {:ok, %Req.Response{status: status}} when status in [404, 409, 422] ->
+        {:error, :not_found}
+
+      {:ok, %Req.Response{status: status}} ->
+        {:error, {:github, status}}
+
+      {:error, reason} ->
+        Logger.warning("github: tarball link failed: #{Exception.message(reason)}")
+        {:error, :github_unavailable}
+    end
+  end
+
+  # Only GitHub's own download host is followed: the link carries its own
+  # short-lived grant, so no token goes with it.
+  defp tarball_location(location) do
+    case URI.parse(location) do
+      %URI{scheme: "https", host: host} when host in @tarball_hosts -> {:ok, location}
+      _other -> {:error, :github_unexpected}
+    end
+  end
+
+  defp stream_tarball(url, acc, fun, max_bytes) do
+    into = fn {:data, chunk}, {req, resp} ->
+      state = Req.Response.get_private(resp, :tarball, {:ok, acc, 0})
+
+      case tarball_chunk(state, resp.status, chunk, fun, max_bytes) do
+        {:ok, _acc, _size} = state ->
+          {:cont, {req, Req.Response.put_private(resp, :tarball, state)}}
+
+        {:error, _reason, _acc} = state ->
+          {:halt, {req, Req.Response.put_private(resp, :tarball, state)}}
+      end
+    end
+
+    [
+      method: :get,
+      url: url,
+      headers: [{"user-agent", "Comma"}],
+      into: into,
+      retry: false,
+      redirect: false,
+      compressed: false,
+      decode_body: false,
+      receive_timeout: @tarball_receive_ms,
+      pool_timeout: @timeout_ms,
+      connect_options: [timeout: @timeout_ms]
+    ]
+    |> Keyword.merge(SystemsRuntime.get_env(:salix_web, :github_http_options, []))
+    |> Req.request()
+    |> case do
+      {:ok, %Req.Response{status: 200} = response} ->
+        Req.Response.get_private(response, :tarball, {:ok, acc, 0})
+
+      {:ok, %Req.Response{status: status} = response} ->
+        case Req.Response.get_private(response, :tarball, {:ok, acc, 0}) do
+          {:error, _reason, _acc} = error -> error
+          {:ok, acc, _size} -> {:error, tarball_status(status), acc}
+        end
+
+      {:error, reason} ->
+        Logger.warning("github: tarball download failed: #{Exception.message(reason)}")
+        {:error, :github_unavailable, acc}
+    end
+  end
+
+  defp tarball_status(status) when status in [404, 410], do: :not_found
+  defp tarball_status(status), do: {:github, status}
+
+  # A refused download's body is not the archive: it is dropped.
+  defp tarball_chunk(state, status, _chunk, _fun, _max_bytes) when status != 200, do: state
+
+  defp tarball_chunk({:ok, acc, size}, 200, chunk, fun, max_bytes) do
+    size = size + byte_size(chunk)
+
+    if size > max_bytes do
+      {:error, :too_large, acc}
+    else
+      case fun.(chunk, acc) do
+        {:ok, acc} -> {:ok, acc, size}
+        {:error, reason, acc} -> {:error, reason, acc}
+        {:error, reason} -> {:error, reason, acc}
+      end
+    end
+  end
+
+  defp tarball_chunk(state, _status, _chunk, _fun, _max_bytes), do: state
 
   @max_push_files 500
   @max_push_bytes 20 * 1024 * 1024

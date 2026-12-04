@@ -1,8 +1,10 @@
 defmodule SalixAgent.MigrationNotice do
   @moduledoc false
 
-  @version 77
+  @version 78
   @superseded_versions [
+    71,
+    73,
     11,
     18,
     19,
@@ -183,6 +185,10 @@ defmodule SalixAgent.MigrationNotice do
   defp summary(47), do: "Router delivery requires separate completion"
 
   defp summary(_version), do: "migration notice changed"
+
+  defp content(78),
+    do:
+      "Routers: every queued message, from anyone, now joins the current activation, so one activation can hold several people. It ends only when each person has an outcome: a reply to them, a Task carrying their request, or a deliberate silence. A reply answers only its own person; end_turn done is refused while others still wait, and its result lists them. To leave a person deliberately unanswered, end with no_reply=true and name their source_message_id in declined_source_message_ids; a bare no_reply declines only a single waiting person. When a call uses a person's identity, credentials or ownership (a Task, an OAuth sign-in) and several people wait, name that person with source_message_id on the call envelope. outcome=blocked sends each waiting person a runtime notice. This supersedes earlier no_reply guidance. Continue silently; this notice requests no new work."
 
   defp content(77),
     do:

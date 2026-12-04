@@ -802,6 +802,7 @@ test("Drive opens PDF, Markdown, HTML and media through the same file reader as 
   await expect(
     panel
       .frameLocator('[data-testid="file-preview-html"]')
+      .frameLocator('[data-testid="file-preview-html-document"]')
       .getByRole("heading", { name: "Shared HTML reader" })
   ).toBeVisible();
   expect(

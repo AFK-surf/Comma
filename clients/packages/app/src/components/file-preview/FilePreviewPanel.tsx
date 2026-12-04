@@ -79,6 +79,7 @@ import { pdfRegionEditMessage } from "./pdfRegionEdit";
 import { ArchiveFilePreview } from "./ArchiveFilePreview";
 import { CsvFilePreview } from "./CsvFilePreview";
 import { DocxFilePreview } from "./DocxFilePreview";
+import { HtmlFilePreview } from "./HtmlFilePreview";
 import { JsonFilePreview } from "./JsonFilePreview";
 import { NotebookFilePreview } from "./NotebookFilePreview";
 import { SheetFilePreview } from "./SheetFilePreview";
@@ -988,7 +989,7 @@ export function FilePreviewPanel({
 }) {
   const imageMenu = useMediaContextMenu(onAttachFiles, onAttachConversationFiles);
   const kind = filePreviewKind(fileName, mimeType || blob?.type);
-  const document = kind === "text" || kind === "markdown" || kind === "html";
+  const document = kind === "text" || kind === "markdown";
   // A PDF reader scrolls its own pages, with the panel's content after the last one.
   const pdf = kind === "pdf" && !error && (blob || ranged);
   // A deck's slides, a Word document's pages and a workbook's sheet scroll in a column of their own, as a PDF's
@@ -1001,6 +1002,7 @@ export function FilePreviewPanel({
   const notebook = kind === "notebook" && office;
   const json = (kind === "json" || kind === "jsonl") && office;
   const archive = kind === "archive" && office;
+  const html = kind === "html" && office;
   // A TIFF is decoded to a PNG and shown in the image column below, as any other image is.
   const tiff = kind === "tiff" && office;
   // A Markdown file is read as a page in a reading column of its own: `paged` from the moment it opens, `page` once
@@ -1151,6 +1153,10 @@ export function FilePreviewPanel({
         >
           {children}
         </ArchiveFilePreview>
+      ) : html ? (
+        <HtmlFilePreview blob={ranged ? undefined : blob} ranged={ranged}>
+          {children}
+        </HtmlFilePreview>
       ) : page ? (
         <DocumentFilePreview
           blob={page}

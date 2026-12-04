@@ -61,7 +61,10 @@ export class StatsIndex {
     const given = new Map<string, { kind: string; json: string }>();
     for (const u of rows.usage ?? []) {
       if (u.day < fromDay) continue;
-      given.set([source, "usage", ...at(u.station), u.day, u.session, u.person ?? "", u.account ?? "", u.runtime, u.model ?? ""].join(SEP), { kind: "usage", json: JSON.stringify(u) });
+      // Every field a source groups its usage by is in the key: two rows of one day that differ only in chat or
+      // speed are two rows, not one written over the other.
+      const key = [source, "usage", ...at(u.station), u.day, u.session, String(u.thread ?? ""), u.person ?? "", u.account ?? "", u.runtime, u.model ?? "", u.fast ? "1" : "0"];
+      given.set(key.join(SEP), { kind: "usage", json: JSON.stringify(u) });
     }
     for (const t of rows.tasks ?? []) given.set([source, "task", ...at(t.station), String(t.thread)].join(SEP), { kind: "task", json: JSON.stringify(t) });
     if (rows.status !== undefined) given.set([source, "source"].join(SEP), { kind: "source", json: JSON.stringify({ source, ...rows.status }) });
@@ -102,10 +105,11 @@ export class StatsIndex {
     return changed;
   }
 
-  /// Every source's rows of the last BUILD_DAYS before `now`, each written as it changed; a source that fails or has
-  /// nothing to give (no grant) keeps what it gave before.
+  /// Every source's rows of the last BUILD_DAYS before `now`, from the start of the first (UTC) day, each written as
+  /// it changed; a source that fails or has nothing to give (no grant) keeps what it gave before. Only whole days are
+  /// read, so the first day's row is never replaced by the part of it after `now - BUILD_DAYS` days.
   async build(sources: StatsSource[], now: number, failed: (source: string, error: Error) => void = () => {}): Promise<number> {
-    const from = now - BUILD_DAYS * DAY_MS;
+    const from = Math.floor((now - BUILD_DAYS * DAY_MS) / DAY_MS) * DAY_MS;
     let changed = 0;
     for (const s of sources) {
       try {

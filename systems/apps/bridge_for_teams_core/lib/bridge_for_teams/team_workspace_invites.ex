@@ -12,8 +12,11 @@ defmodule BridgeForTeams.TeamWorkspaceInvites do
 
   The email names the organization and the admin who invited the member, says
   that the team workspace is separate from the member's personal workspace,
-  and tells them how to accept in Comma. It is in the member's preferred
-  locale, else the org default (`en` or `zh_Hans`).
+  and has one Join button (text and HTML, `TeamWorkspaceInvites.Email`) to
+  Comma on the web (`open_url/0`), with where the invitation is: the account
+  menu at the bottom left, Switch workspace › Invitations. The member accepts
+  there, signed in as the invited email. It is in
+  the member's preferred locale, else the org default (`en` or `zh_Hans`).
 
   Abuse limits (Redis token buckets, `BridgeForTeams.RateLimit`), set by
   `:team_workspace_invite_limits`:
@@ -115,9 +118,9 @@ defmodule BridgeForTeams.TeamWorkspaceInvites do
       impl = delivery()
 
       if impl.configured?() do
-        {subject, body} = render(binding, org, inviter(binding), member(binding))
+        message = render(binding, org, inviter(binding), member(binding))
 
-        case impl.deliver_invite(binding.comma_email, subject, body) do
+        case impl.deliver_invite(binding.comma_email, message) do
           {:ok, _ref} -> {:ok, :sent}
           {:error, reason} -> classify_error(reason)
         end
@@ -133,12 +136,24 @@ defmodule BridgeForTeams.TeamWorkspaceInvites do
   end
 
   @doc """
-  The invitation email: `{subject, body}`. `inviter` and `member` may be nil.
+  The invitation email (`BridgeForTeams.TeamWorkspaceInvites.Email`):
+  subject, text and HTML. `inviter` and `member` may be nil.
   """
   @spec render(OrgMemberCommaBinding.t(), Organization.t(), User.t() | nil, User.t() | nil) ::
-          {String.t(), String.t()}
+          %{subject: String.t(), text: String.t(), html: String.t()}
   def render(%OrgMemberCommaBinding{} = binding, %Organization{} = org, inviter, member) do
-    template(locale(org, member), org.name, inviter_label(inviter), binding.comma_email)
+    %{"invited_by_name" => name, "invited_by_email" => email} = inviter_fields(inviter)
+
+    __MODULE__.Email.render(locale(org, member), %{
+      org_name: org.name,
+      inviter_name: name,
+      inviter_email: email,
+      comma_email: binding.comma_email,
+      url: open_url(),
+      logo_url: web_origin() && web_origin() <> "/brand/comma/icon.png",
+      icon: email_icon(org.icon),
+      year: SystemsClock.utc_now().year
+    })
   end
 
   @doc "Inviter name and email for a binding's `bound_by_user` (either may be nil)."
@@ -148,51 +163,36 @@ defmodule BridgeForTeams.TeamWorkspaceInvites do
 
   def inviter_fields(_user), do: %{"invited_by_name" => nil, "invited_by_email" => nil}
 
-  defp template(:zh, org_name, inviter, comma_email) do
-    {"#{inviter || org_name} 邀请你加入「#{org_name}」的 Comma 公司工作空间",
-     """
-     #{inviter || "「#{org_name}」的管理员"}邀请你用 #{comma_email} 加入「#{org_name}」在 Comma 上的公司工作空间。
+  @doc "The email's button: Comma on the web, or nil when the deployment has no web origin."
+  @spec open_url() :: String.t() | nil
+  def open_url, do: web_origin() && web_origin() <> "/"
 
-     公司工作空间和你的个人工作空间相互隔离：组织只能看到和管理公司工作空间，看不到你个人工作空间里的任何内容。
-
-     接受邀请：#{open_line(:zh)}用 #{comma_email} 登录，在左上角的邀请提示里点「接受」。如果不想加入，也可以在那里拒绝。
-
-     如果你不认识这个组织或邀请人，忽略这封邮件即可；不接受就不会创建任何工作空间。
-     """}
+  # The org's icon (an inline data URL, `Organization`) as mail clients show it: PNG, JPEG or GIF. WebP, which
+  # several clients do not show, and anything unreadable fall back to the initial.
+  defp email_icon("data:" <> rest) do
+    with [type, content] <- String.split(rest, ";base64,", parts: 2),
+         {:ok, type} <- email_icon_type(type),
+         {:ok, _bytes} <- Base.decode64(content) do
+      %{content_type: type, base64: content}
+    else
+      _unusable -> nil
+    end
   end
 
-  defp template(:en, org_name, inviter, comma_email) do
-    {"#{inviter || org_name} invited you to the #{org_name} team workspace on Comma",
-     """
-     #{inviter || "An admin of #{org_name}"} invited you to join the #{org_name} team workspace on Comma as #{comma_email}.
+  defp email_icon(_icon), do: nil
 
-     The team workspace is separate from your personal workspace: the organization can see and manage only the team workspace, never anything in your personal workspace.
+  defp email_icon_type(type) when type in ["image/png", "image/jpeg", "image/gif"],
+    do: {:ok, type}
 
-     To accept: #{open_line(:en)}sign in as #{comma_email}, and choose Accept in the invitation notice at the top left. You can also decline it there.
+  defp email_icon_type("image/jpg"), do: {:ok, "image/jpeg"}
+  defp email_icon_type(_type), do: :error
 
-     If you do not know this organization or the person who invited you, ignore this email. Nothing is created unless you accept.
-     """}
-  end
-
-  defp open_line(locale) do
+  defp web_origin do
     case SystemsRuntime.get_env(:comma_web, :web_cookie_origin) do
-      origin when is_binary(origin) and origin != "" and locale == :zh -> "打开 Comma（#{origin}），"
-      origin when is_binary(origin) and origin != "" -> "open Comma (#{origin}), "
-      _ when locale == :zh -> "打开 Comma，"
-      _ -> "open Comma, "
+      origin when is_binary(origin) and origin != "" -> String.trim_trailing(origin, "/")
+      _no_origin -> nil
     end
   end
-
-  defp inviter_label(%User{} = user) do
-    case {trimmed(user.name), trimmed(user.email)} do
-      {nil, nil} -> nil
-      {nil, email} -> email
-      {name, nil} -> name
-      {name, email} -> "#{name} (#{email})"
-    end
-  end
-
-  defp inviter_label(_user), do: nil
 
   defp locale(_org, %User{preferred_locale: "zh_Hans"}), do: :zh
   defp locale(_org, %User{preferred_locale: "en"}), do: :en

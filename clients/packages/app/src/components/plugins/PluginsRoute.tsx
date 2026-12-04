@@ -89,9 +89,11 @@ export function PluginsRoute() {
   const [confirmUninstallColab, setConfirmUninstallColab] = useState(false);
 
   const workspaceId = state.status === "ready" ? state.workspace : undefined;
+  // Only an account with no workspace selected yet works in the one the catalog picked: a selected one (a team
+  // workspace still being set up, whose catalog falls back to another) stays the person's choice.
   useEffect(() => {
-    if (workspaceId) selectWorkspace(workspaceId);
-  }, [workspaceId, selectWorkspace]);
+    if (workspaceId && !preferredWorkspaceId) selectWorkspace(workspaceId);
+  }, [preferredWorkspaceId, workspaceId, selectWorkspace]);
   const retry = useCallback(
     () =>
       void call("plugins.refresh", {

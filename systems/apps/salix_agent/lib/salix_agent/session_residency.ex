@@ -146,7 +146,12 @@ defmodule SalixAgent.SessionResidency do
       pressure: false,
       previous: nil,
       attempted: false,
-      stalled: false
+      stalled: false,
+      # Over the high mark, where memory is goes to the log at most this often
+      # (`SalixAgent.MemoryReport`): one process scan per node per interval.
+      report: Keyword.get(opts, :report, &SalixAgent.MemoryReport.start/1),
+      report_interval: Keyword.get(opts, :report_interval, 300_000),
+      reported_at: nil
     }
 
     state =
@@ -220,7 +225,9 @@ defmodule SalixAgent.SessionResidency do
             {:admission, if(over, do: :closed, else: :open)}
           ])
 
-          next = %{state | pressure: pressure, previous: used, stalled: stalled}
+          next =
+            %{state | pressure: pressure, previous: used, stalled: stalled}
+            |> report_over(over, sample)
 
           if pressure and not stalled,
             do: sweep(next),
@@ -234,6 +241,31 @@ defmodule SalixAgent.SessionResidency do
     observe(state)
     SystemsClock.send_after(SystemsRuntime.Proc.self(), :tick, state.interval)
     state
+  end
+
+  defp report_over(state, false, _sample), do: state
+
+  defp report_over(state, true, sample) do
+    now = SystemsClock.monotonic_time(:millisecond)
+    interval = Map.get(state, :report_interval, 300_000)
+
+    case Map.get(state, :reported_at) do
+      at when is_integer(at) and now - at < interval ->
+        state
+
+      _ ->
+        report = Map.get(state, :report, &SalixAgent.MemoryReport.start/1)
+
+        try do
+          report.(sample)
+        rescue
+          _ -> :ok
+        catch
+          _, _ -> :ok
+        end
+
+        Map.put(state, :reported_at, now)
+    end
   end
 
   defp observe(state) do

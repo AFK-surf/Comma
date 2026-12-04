@@ -100,12 +100,16 @@ defmodule SalixAgent.AgentActor do
   # stored row yet too (a new Worker Session), so the turn's activity and any
   # draft already on the surface are not lost to `:not_found`. Any other
   # activity reads the Session as before.
-  defp realtime_canonical(agent_id, session_id, %{"runtime_kind" => "external"}) do
+  defp realtime_canonical(agent_id, session_id, %{"runtime_kind" => "external"} = activity) do
     if SalixStore.Ids.valid_session_id?(session_id) do
-      case SalixAgent.InternalSessionActor.activity_snapshot(agent_id, session_id) do
-        :not_resident -> {:ok, external_turn_canonical(session_id)}
-        result -> result
-      end
+      canonical =
+        case SalixAgent.InternalSessionActor.activity_snapshot(agent_id, session_id) do
+          :not_resident -> {:ok, external_turn_canonical(session_id)}
+          result -> result
+        end
+
+      with {:ok, canonical} <- canonical,
+           do: {:ok, external_turn_sources(canonical, agent_id, session_id, activity)}
     else
       {:error, {:bad_request, "invalid session_id"}}
     end
@@ -113,6 +117,29 @@ defmodule SalixAgent.AgentActor do
 
   defp realtime_canonical(agent_id, session_id, _activity),
     do: SalixAgent.Runtime.get_session_activity(agent_id, session_id)
+
+  # While an external turn runs, the inputs the machine took for it are the
+  # Session's active sources, as a cloud activation's are
+  # (`SalixAgent.ExternalTurnSources`). Without such inputs the canonical
+  # activity stays as the owner or storage answers it.
+  defp external_turn_sources(canonical, agent_id, session_id, activity) do
+    case SalixAgent.ExternalTurnSources.list(agent_id, session_id) do
+      [] ->
+        canonical
+
+      sources ->
+        status =
+          if activity["phase"] == "messaging",
+            do: "is composing a message...",
+            else: "is thinking..."
+
+        Map.merge(canonical, %{
+          "state" => "active",
+          "status" => status,
+          "_active_source_message_ids" => sources
+        })
+    end
+  end
 
   # `SalixAgent.SessionActivity.project/1` of an idle Session: `stopped`, its
   # update time unknown (0).
@@ -162,41 +189,6 @@ defmodule SalixAgent.AgentActor do
     end)
   end
 
-  @doc """
-  `execute_session_tool/5` with the person the tool acts for bound apart:
-  `opts` must name `requester_source_message_ids` (the CMFT MCP gateway's
-  signed sources; none means no person), while `source_message_ids` still
-  place replies. It is its own owner RPC: an owner node of an older release,
-  which lacks it, answers `{:error, :session_owner_outdated}`. The call never
-  falls back to `execute_session_tool/5`, which would take the person from
-  `source_message_ids`.
-  """
-  @spec execute_bound_session_tool(String.t(), String.t(), String.t(), map(), keyword()) ::
-          {:ok, map()} | {:error, term()}
-  def execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
-      when is_binary(agent_id) and is_binary(session_id) and is_binary(tool_name) and
-             is_map(attrs) and is_list(opts) do
-    case Keyword.fetch(opts, :requester_source_message_ids) do
-      {:ok, ids} when is_list(ids) ->
-        route_to_owner(
-          agent_id,
-          :execute_bound_session_tool_local,
-          [agent_id, session_id, tool_name, attrs, opts],
-          &call_bound_owner/4
-        )
-
-      _ ->
-        {:error, :requester_sources_required}
-    end
-  end
-
-  @doc false
-  def execute_bound_session_tool_local(agent_id, session_id, tool_name, attrs, opts) do
-    run_command(agent_id, opts, fn _agent ->
-      SessionCommand.execute_bound_session_tool(agent_id, session_id, tool_name, attrs, opts)
-    end)
-  end
-
   @doc false
   # The remote leg of a versioned owner RPC: an owner without `fun` (an older
   # release during a rolling update) is outdated; nothing else is tried.
@@ -205,6 +197,32 @@ defmodule SalixAgent.AgentActor do
   catch
     :error, {:exception, :undef, [{__MODULE__, ^fun, _args, _loc} | _]} ->
       {:error, :session_owner_outdated}
+  end
+
+  @doc """
+  Commits `events`, the Session state of a tool an external runtime ran
+  outside the Session (`SalixAgent.ExternalToolCall`: an external-callback
+  handoff and its wait), on the Session owner's revision. Its own owner RPC:
+  an owner node of an older release answers `{:error,
+  :session_owner_outdated}`.
+  """
+  @spec commit_external_tool_events(String.t(), String.t(), [map()], keyword()) ::
+          {:ok, :committed} | {:error, term()}
+  def commit_external_tool_events(agent_id, session_id, events, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_list(events) and is_list(opts) do
+    route_to_owner(
+      agent_id,
+      :commit_external_tool_events_local,
+      [agent_id, session_id, events, opts],
+      &call_bound_owner/4
+    )
+  end
+
+  @doc false
+  def commit_external_tool_events_local(agent_id, session_id, events, opts) do
+    run_command(agent_id, opts, fn _agent ->
+      SessionCommand.commit_external_tool_events(agent_id, session_id, events, opts)
+    end)
   end
 
   @doc "Archives an external runtime's turn usage report (`SessionCommand`)."
@@ -276,8 +294,18 @@ defmodule SalixAgent.AgentActor do
   end
 
   @doc false
-  def external_activity_local(agent_id, session_id, status, preview, _opts \\ []),
-    do: SessionCommand.external_activity(agent_id, session_id, status, preview)
+  def external_activity_local(agent_id, session_id, status, preview, opts \\ []),
+    do: SessionCommand.external_activity(agent_id, session_id, status, preview, opts)
+
+  @doc "A tool an external runtime calls through Comma is its turn's step (`SessionCommand`)."
+  def external_tool_step(agent_id, session_id, call, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_map(call) do
+    route_to_owner(agent_id, :external_tool_step_local, [agent_id, session_id, call, opts])
+  end
+
+  @doc false
+  def external_tool_step_local(agent_id, session_id, call, _opts \\ []),
+    do: SessionCommand.external_tool_step(agent_id, session_id, call)
 
   @spec complete_async_tool_call(String.t(), String.t(), String.t(), map(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}

@@ -67,6 +67,8 @@ struct MessageBubbles: View {
     var platform: String? = nil
     /// Another person's words in a Task together: on the left, in the incoming bubble.
     var incoming = false
+    /// Trailing inset for assistant bubbles; tables inside assistant replies ignore it and span full width.
+    var trailingBubbleInset: CGFloat = 0
     /// Set while this message's text is selected in (`MessageSelectionController`).
     @Environment(\.messageSelection) private var selection
 
@@ -104,9 +106,11 @@ struct MessageBubbles: View {
             .selectableMessageText()
         } else {
             if let tree = markdown?.array {
-                MarkdownBubbles(tree: tree, parts: parts, tail: tail, compact: compact)
+                MarkdownBubbles(tree: tree, parts: parts, tail: tail, compact: compact,
+                                trailingBubbleInset: trailingBubbleInset)
             } else {
-                MarkdownBubbles(text: text, tail: tail, compact: compact)
+                MarkdownBubbles(text: text, tail: tail, compact: compact,
+                                trailingBubbleInset: trailingBubbleInset)
             }
         }
     }

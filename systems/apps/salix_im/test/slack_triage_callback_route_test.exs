@@ -60,11 +60,15 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
           "/api/conversations.replies" ->
             %{"ok" => true, "messages" => [], "has_more" => false}
 
+          "/api/conversations.history" ->
+            %{"ok" => true, "messages" => [], "has_more" => false}
+
           "/api/users.info" ->
             %{"ok" => true, "user" => %{"profile" => %{"display_name" => "Test participant"}}}
 
-          # Ingress marks every delivered @-mention with :eyes:.
-          "/api/reactions.add" ->
+          # Ingress marks every delivered @-mention with :eyes:; an answered
+          # question card swaps :bell: for :white_check_mark:.
+          path when path in ["/api/reactions.add", "/api/reactions.remove"] ->
             %{"ok" => true}
 
           path when path in ["/api/chat.update", "/api/chat.postEphemeral"] ->

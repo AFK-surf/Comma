@@ -1,0 +1,552 @@
+// The session contract, 1:1 with `clients/packages/session-contract/src/contracts.ts` (snapshot phases, cleanup,
+// problems and their recovery policy, expectations, the product lease) and the auth endpoints' answers as
+// `clients/packages/core/src/session/web-auth.ts` and `electron-lifecycle.ts` read them.
+
+import "json"
+
+pub let SESSION_CONTRACT_VERSION : Int = 1
+
+// `sessionAuthorityKindSchema`.
+pub enum AuthorityKind {
+  WebCookie
+  ElectronMain
+  SwiftuiKeychain
+  AndroidKeystore
+}
+
+pub fn AuthorityKind::name(self : AuthorityKind) -> String {
+  match self {
+    AuthorityKind::WebCookie => "web_cookie"
+    AuthorityKind::ElectronMain => "electron_main"
+    AuthorityKind::SwiftuiKeychain => "swiftui_keychain"
+    AuthorityKind::AndroidKeystore => "android_keystore"
+  }
+}
+
+// `sessionCleanupSchema`.
+pub enum Cleanup {
+  Idle
+  Pending(Int)
+  Unknown
+}
+
+pub fn cleanup_eq(a : Cleanup, b : Cleanup) -> Bool {
+  match (a, b) {
+    (Cleanup::Idle, Cleanup::Idle) => true
+    (Cleanup::Unknown, Cleanup::Unknown) => true
+    (Cleanup::Pending(x), Cleanup::Pending(y)) => x == y
+    _ => false
+  }
+}
+
+// `sessionProblemCodeSchema`.
+pub enum ProblemCode {
+  SessionProbeUnavailable
+  CredentialStoreUnavailable
+  CredentialStoreUnreadable
+  CredentialMutationUncertain
+  ProtocolMismatch
+}
+
+pub fn ProblemCode::name(self : ProblemCode) -> String {
+  match self {
+    ProblemCode::SessionProbeUnavailable => "session_probe_unavailable"
+    ProblemCode::CredentialStoreUnavailable => "credential_store_unavailable"
+    ProblemCode::CredentialStoreUnreadable => "credential_store_unreadable"
+    ProblemCode::CredentialMutationUncertain => "credential_mutation_uncertain"
+    ProblemCode::ProtocolMismatch => "protocol_mismatch"
+  }
+}
+
+// `sessionProblemOperationSchema`.
+pub enum ProblemOperation {
+  Initialize
+  Authenticate
+  Reconcile
+  SignOut
+  Invalidate
+}
+
+// `sessionRecoveryActionSchema`.
+pub enum RecoveryAction {
+  NoRecovery
+  RetryOperation
+  ReconcileFirst
+  NewAuthAttempt
+  AfterHostChange
+}
+
+pub struct SessionProblem {
+  pub code : ProblemCode
+  pub operation : ProblemOperation
+  pub recovery : RecoveryAction
+  pub retryable : Bool
+}
+
+// `createSessionProblem` with `sessionProblemPolicy`.
+pub fn session_problem(code : ProblemCode, operation : ProblemOperation) -> SessionProblem {
+  let (recovery, retryable) = match code {
+    ProblemCode::CredentialMutationUncertain => (RecoveryAction::ReconcileFirst, false)
+    ProblemCode::CredentialStoreUnavailable => (RecoveryAction::AfterHostChange, false)
+    ProblemCode::CredentialStoreUnreadable => (RecoveryAction::AfterHostChange, false)
+    ProblemCode::ProtocolMismatch => (RecoveryAction::AfterHostChange, false)
+    ProblemCode::SessionProbeUnavailable => (RecoveryAction::RetryOperation, true)
+  }
+  SessionProblem::{ code, operation, recovery, retryable }
+}
+
+pub enum TransientPhase {
+  Initializing
+  Authenticating
+  SigningOut
+  Invalidating
+}
+
+// `signedOutSessionSnapshotSchema.reason`.
+pub enum SignedOutReason {
+  NoSession
+  UserSignedOut
+  Unauthorized
+  Expired
+  GuestHandoff
+}
+
+pub fn SignedOutReason::name(self : SignedOutReason) -> String {
+  match self {
+    SignedOutReason::NoSession => "no_session"
+    SignedOutReason::UserSignedOut => "user_signed_out"
+    SignedOutReason::Unauthorized => "unauthorized"
+    SignedOutReason::Expired => "expired"
+    SignedOutReason::GuestHandoff => "guest_handoff"
+  }
+}
+
+pub struct Principal {
+  pub display_name : Option[String]
+  pub email : String
+  pub guest : Bool
+  pub user_id : String
+}
+
+pub struct SessionDescriptor {
+  pub audience : String
+  pub expires_at_epoch_seconds : Int64
+  pub session_id : String
+}
+
+pub enum SessionPhase {
+  Transient(TransientPhase)
+  SignedOut(SignedOutReason)
+  SignedIn(Principal, SessionDescriptor)
+  Indeterminate(SessionProblem)
+}
+
+// `sessionLifecycleSnapshotSchema`.
+pub struct SessionSnapshot {
+  pub authority_instance_id : String
+  pub authority_kind : AuthorityKind
+  pub cleanup : Cleanup
+  pub generation : Int
+  pub revision : Int
+  pub phase : SessionPhase
+}
+
+pub fn SessionSnapshot::phase_name(self : SessionSnapshot) -> String {
+  match self.phase {
+    SessionPhase::Transient(TransientPhase::Initializing) => "initializing"
+    SessionPhase::Transient(TransientPhase::Authenticating) => "authenticating"
+    SessionPhase::Transient(TransientPhase::SigningOut) => "signing_out"
+    SessionPhase::Transient(TransientPhase::Invalidating) => "invalidating"
+    SessionPhase::SignedOut(_) => "signed_out"
+    SessionPhase::SignedIn(_, _) => "signed_in"
+    SessionPhase::Indeterminate(_) => "indeterminate"
+  }
+}
+
+pub fn SessionSnapshot::is_signed_in(self : SessionSnapshot) -> Bool {
+  match self.phase {
+    SessionPhase::SignedIn(_, _) => true
+    _ => false
+  }
+}
+
+// `SessionLease` / `sessionProductLeaseSchema`: the session a product request is made for; carries no credential.
+pub struct SessionLease {
+  pub audience : String
+  pub authority_instance_id : String
+  pub generation : Int
+  pub session_id : String
+}
+
+pub fn lease_eq(a : SessionLease, b : SessionLease) -> Bool {
+  a.audience == b.audience && a.authority_instance_id == b.authority_instance_id && a.generation == b.generation &&
+  a.session_id == b.session_id
+}
+
+// `sessionProductLease`.
+pub fn product_lease(s : SessionSnapshot) -> Option[SessionLease] {
+  match s.phase {
+    SessionPhase::SignedIn(_, d) =>
+    Some(SessionLease::{
+      audience: d.audience,
+      authority_instance_id: s.authority_instance_id,
+      generation: s.generation,
+      session_id: d.session_id,
+    })
+    _ => None
+  }
+}
+
+// `sessionLifecycleExpectationSchema`: absence (`expected_session_id == None`) or presence.
+pub struct SessionExpectation {
+  pub authority_instance_id : String
+  pub generation : Int
+  pub expected_session_id : Option[String]
+  pub expected_audience : Option[String]
+}
+
+pub fn expectation_eq(a : SessionExpectation, b : SessionExpectation) -> Bool {
+  if a.authority_instance_id != b.authority_instance_id || a.generation != b.generation {
+    return false
+  }
+  match (a.expected_session_id, b.expected_session_id) {
+    (None, None) => true
+    (Some(x), Some(y)) =>
+    x == y &&
+    (match (a.expected_audience, b.expected_audience) {
+      (Some(p), Some(q)) => p == q
+      _ => false
+    })
+    _ => false
+  }
+}
+
+// `sessionExpectation` for a terminal snapshot; None while it is being found out.
+pub fn expectation_of(s : SessionSnapshot) -> Option[SessionExpectation] {
+  match s.phase {
+    SessionPhase::SignedOut(_) =>
+    Some(SessionExpectation::{
+      authority_instance_id: s.authority_instance_id,
+      generation: s.generation,
+      expected_session_id: None,
+      expected_audience: None,
+    })
+    SessionPhase::SignedIn(_, d) =>
+    Some(SessionExpectation::{
+      authority_instance_id: s.authority_instance_id,
+      generation: s.generation,
+      expected_session_id: Some(d.session_id),
+      expected_audience: Some(d.audience),
+    })
+    _ => None
+  }
+}
+
+// `sessionOperationErrorCodeSchema`.
+pub enum OpError {
+  ProbeUnavailable
+  StoreUnavailable
+  StoreUnreadable
+  MutationUncertain
+  ProtocolMismatchErr
+  Cancelled
+  InvalidChallenge
+  ChallengeExpired
+  AccountDisabled
+  Conflict
+  RateLimited
+  NetworkUnavailable
+  ProviderUnavailable
+  Unsupported
+  UnknownErr
+}
+
+pub fn OpError::code(self : OpError) -> String {
+  match self {
+    OpError::ProbeUnavailable => "session_probe_unavailable"
+    OpError::StoreUnavailable => "credential_store_unavailable"
+    OpError::StoreUnreadable => "credential_store_unreadable"
+    OpError::MutationUncertain => "credential_mutation_uncertain"
+    OpError::ProtocolMismatchErr => "protocol_mismatch"
+    OpError::Cancelled => "cancelled"
+    OpError::InvalidChallenge => "invalid_challenge"
+    OpError::ChallengeExpired => "challenge_expired"
+    OpError::AccountDisabled => "account_disabled"
+    OpError::Conflict => "conflict"
+    OpError::RateLimited => "rate_limited"
+    OpError::NetworkUnavailable => "network_unavailable"
+    OpError::ProviderUnavailable => "provider_unavailable"
+    OpError::Unsupported => "unsupported"
+    OpError::UnknownErr => "unknown"
+  }
+}
+
+pub fn problem_op_error(code : ProblemCode) -> OpError {
+  match code {
+    ProblemCode::SessionProbeUnavailable => OpError::ProbeUnavailable
+    ProblemCode::CredentialStoreUnavailable => OpError::StoreUnavailable
+    ProblemCode::CredentialStoreUnreadable => OpError::StoreUnreadable
+    ProblemCode::CredentialMutationUncertain => OpError::MutationUncertain
+    ProblemCode::ProtocolMismatch => OpError::ProtocolMismatchErr
+  }
+}
+
+// Why an auth request did not give the answer wanted (`RemoteError` of electron-lifecycle.ts): an operation
+// error, or the server's 401.
+pub struct RemoteError {
+  pub error : OpError
+  pub unauthorized : Bool
+  pub retry_after_ms : Option[Int64]
+}
+
+fn remote(e : OpError, retry : Option[Int64]) -> RemoteError {
+  RemoteError::{ error: e, unauthorized: false, retry_after_ms: retry }
+}
+
+pub fn remote_unauthorized() -> RemoteError {
+  RemoteError::{ error: OpError::UnknownErr, unauthorized: true, retry_after_ms: None }
+}
+
+pub fn remote_of(e : OpError) -> RemoteError {
+  remote(e, None)
+}
+
+fn parse_retry_after(v : String) -> Option[Int64] {
+  match v.trim().to_double() {
+    Some(d) => {
+      let ms = (d * 1000.0).to_int64()
+      if ms < 1L { Some(1L) } else { Some(ms) }
+    }
+    None => None
+  }
+}
+
+// `remoteError` of electron-lifecycle.ts: an auth endpoint's refusal, by its `{error}` code, then its status.
+pub fn remote_error(status : Int, retry_after : Option[String], body : Option[json::Json]) -> RemoteError {
+  let retry = match retry_after {
+    Some(r) => parse_retry_after(r)
+    None => None
+  }
+  let code = match body {
+    Some(b) =>
+    match b.get_str("error") {
+      Some(c) => if c.length() <= 256 { c } else { "" }
+      None => ""
+    }
+    None => ""
+  }
+  if code == "invalid_verification_code" {
+    return remote(OpError::InvalidChallenge, None)
+  }
+  if code == "invalid_google_attempt" || code == "invalid_apple_attempt" {
+    return remote(OpError::ChallengeExpired, None)
+  }
+  if code == "disabled" {
+    return remote(OpError::AccountDisabled, None)
+  }
+  if code == "auth_unavailable" || code == "email_delivery_unavailable" || code == "google_not_configured" ||
+  code == "google_provider_unavailable" ||
+  code == "apple_not_configured" ||
+  code == "apple_provider_unavailable" {
+    return remote(OpError::ProviderUnavailable, retry)
+  }
+  if code == "google_link_changed" || code == "apple_link_changed" || code == "identity_conflict" ||
+  code == "provider_already_linked" {
+    return remote(OpError::Conflict, None)
+  }
+  if status == 401 {
+    return remote_unauthorized()
+  }
+  if status == 403 {
+    return remote(OpError::AccountDisabled, None)
+  }
+  if status == 409 {
+    return remote(OpError::Conflict, None)
+  }
+  if status == 429 {
+    return remote(OpError::RateLimited, retry)
+  }
+  if status == 503 {
+    return remote(OpError::ProviderUnavailable, retry)
+  }
+  remote(OpError::UnknownErr, None)
+}
+
+// --- Auth endpoint answers -------------------------------------------------------------------------------------
+
+// `sessionProjection` (web-auth.ts:33) with the bearer transport's `credential` reference (electron-lifecycle.ts:72
+// `issuedSession`); `token` must never be present (a bearer reflected to the core is a protocol mismatch).
+pub struct SessionProjection {
+  pub expires_at : Int64
+  pub session_id : String
+  pub user_id : String
+  pub email : String
+  pub name : Option[String]
+  pub guest : Bool
+  pub credential : Option[String]
+}
+
+pub fn decode_session_projection(v : json::Json, path : String) -> Result[SessionProjection, DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("token") {
+    Some(_) => return Err(DecodeError::new(path + ".token", "a bearer must never reach the core"))
+    None => ()
+  }
+  let expires_at = req_int(v, "expires_at", path)?
+  if expires_at <= 0L {
+    return Err(DecodeError::new(path + ".expires_at", "expected positive integer"))
+  }
+  let user = match v.get("user") {
+    Some(u) => obj_of(u, path + ".user")?
+    None => return Err(DecodeError::new(path + ".user", "expected object"))
+  }
+  let email = req_str(user, "email", path + ".user")?
+  if email.index_of("@") <= 0 {
+    return Err(DecodeError::new(path + ".user.email", "expected email"))
+  }
+  let kind = nullish_str(user, "kind", path + ".user")?
+  let credential = match v.get("credential") {
+    None => None
+    Some(_) => Some(req_str_bounded(v, "credential", path, 1, 256)?)
+  }
+  Ok(SessionProjection::{
+    expires_at,
+    session_id: req_str_bounded(v, "session_id", path, 1, 256)?,
+    user_id: req_str_bounded(user, "id", path + ".user", 1, 256)?,
+    email,
+    name: nullish_str(user, "name", path + ".user")?,
+    guest: kind == Some("guest"),
+    credential,
+  })
+}
+
+// `emailChallenge` (electron-lifecycle.ts:80).
+pub struct EmailChallenge {
+  pub challenge_id : String
+  pub expires_in : Option[Int64]
+  pub resend_after : Option[Int64]
+}
+
+pub fn decode_email_challenge(v : json::Json, path : String) -> Result[EmailChallenge, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(EmailChallenge::{
+    challenge_id: req_str_bounded(v, "challenge_id", path, 1, 256)?,
+    expires_in: opt_int(v, "expires_in", path)?,
+    resend_after: opt_int(v, "resend_after", path)?,
+  })
+}
+
+// `googleAttempt` (electron-lifecycle.ts:88).
+pub struct GoogleAttempt {
+  pub attempt_id : String
+  pub client_id : String
+  pub nonce : String
+  pub platform : String
+}
+
+pub fn decode_google_attempt(v : json::Json, path : String) -> Result[GoogleAttempt, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(GoogleAttempt::{
+    attempt_id: req_str_bounded(v, "attempt_id", path, 1, 256)?,
+    client_id: req_str_bounded(v, "client_id", path, 1, 2048)?,
+    nonce: req_str_bounded(v, "nonce", path, 1, 2048)?,
+    platform: req_enum(v, "platform", path, ["android", "electron", "ios"])?,
+  })
+}
+
+// `googleResult` (electron-lifecycle.ts:96): a session, or an emailed code that links the Google account.
+pub enum GoogleResult {
+  Issued(SessionProjection)
+  LinkChallenge(String, String)
+}
+
+pub fn decode_google_result(v : json::Json, path : String) -> Result[GoogleResult, DecodeError] {
+  match v.get_str("status") {
+    Some("otp_required") => {
+      let challenge = req_str_bounded(v, "challenge_id", path, 1, 256)?
+      let email = req_str(v, "email", path)?
+      Ok(GoogleResult::LinkChallenge(challenge, email))
+    }
+    _ => Ok(GoogleResult::Issued(decode_session_projection(v, path)?))
+  }
+}
+
+// `signedOutAnswer` (web-auth.ts:77).
+pub fn decode_signed_out(v : json::Json, path : String) -> Result[Unit, DecodeError] {
+  if req_bool(v, "signed_out", path)? {
+    Ok(())
+  } else {
+    Err(DecodeError::new(path + ".signed_out", "expected true"))
+  }
+}
+
+// The Google grant the desktop's loopback window gave (`GoogleGrant` of utility-protocol.ts).
+pub struct GoogleGrant {
+  pub authorization_code : String
+  pub code_verifier : String
+  pub redirect_uri : String
+  pub grant : String
+}
+
+// --- Auth request bodies ----------------------------------------------------------------------------------------
+
+pub enum ClientKind {
+  Electron
+  Android
+  Ios
+}
+
+pub fn ClientKind::name(self : ClientKind) -> String {
+  match self {
+    ClientKind::Electron => "electron"
+    ClientKind::Android => "android"
+    ClientKind::Ios => "ios"
+  }
+}
+
+// `#clientMetadata`.
+pub fn client_metadata(kind : ClientKind, platform : String) -> Array[(String, json::Json)] {
+  [("client_kind", jstr(kind.name())), ("client_platform", jstr(platform))]
+}
+
+// POST /v1/comma/auth/email/login.
+pub fn email_login_body(email : String, kind : ClientKind) -> json::Json {
+  jobj([("email", jstr(ascii_lower(email.trim()))), ("platform", jstr(kind.name()))])
+}
+
+// POST /v1/comma/auth/email/verify and /google/link/verify.
+pub fn verify_body(challenge_id : String, code : String, kind : ClientKind, platform : String) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("challenge_id", jstr(challenge_id)), ("code", jstr(code))]
+  for p in client_metadata(kind, platform) {
+    pairs.push(p)
+  }
+  jobj(pairs)
+}
+
+// POST /v1/comma/auth/google/attempt.
+pub fn google_attempt_body(kind : ClientKind) -> json::Json {
+  jobj([("platform", jstr(kind.name()))])
+}
+
+// POST /v1/comma/auth/google with the window's authorization code.
+pub fn google_complete_body(attempt : GoogleAttempt, grant : GoogleGrant, kind : ClientKind, platform : String) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [
+    ("attempt_id", jstr(attempt.attempt_id)),
+    ("nonce", jstr(attempt.nonce)),
+    ("authorization_code", jstr(grant.authorization_code)),
+    ("code_verifier", jstr(grant.code_verifier)),
+    ("redirect_uri", jstr(grant.redirect_uri)),
+  ]
+  for p in client_metadata(kind, platform) {
+    pairs.push(p)
+  }
+  jobj(pairs)
+}
+
+pub let AUTH_SESSION_PATH : String = "/v1/comma/auth/session"
+pub let AUTH_EMAIL_LOGIN_PATH : String = "/v1/comma/auth/email/login"
+pub let AUTH_EMAIL_VERIFY_PATH : String = "/v1/comma/auth/email/verify"
+pub let AUTH_GOOGLE_ATTEMPT_PATH : String = "/v1/comma/auth/google/attempt"
+pub let AUTH_GOOGLE_PATH : String = "/v1/comma/auth/google"
+pub let AUTH_GOOGLE_LINK_VERIFY_PATH : String = "/v1/comma/auth/google/link/verify"
+pub let AUTH_LOGOUT_PATH : String = "/v1/comma/auth/logout"

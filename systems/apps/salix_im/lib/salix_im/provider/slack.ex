@@ -6,6 +6,7 @@ defmodule SalixIM.Provider.Slack do
   alias SalixIM.{
     Diagnostics,
     MessageRenderer,
+    OpenQuestionCards,
     ProviderConnects,
     QuestionCard,
     SlackRouterStatus,
@@ -141,6 +142,13 @@ defmodule SalixIM.Provider.Slack do
       {:ok, :noop, _, nil} ->
         {:ok, :task_card_projection_current}
 
+      # A member card of a thread rollup writes nothing to Slack: its anchor
+      # card does. Forwarding is idempotent, so verification replays it.
+      {:ok, :forward, desired, nil} ->
+        if mode == :deliver,
+          do: SalixIM.TaskCardProjection.forward_rollup(rec, desired),
+          else: {:missing, :retry_task_card_rollup_forward}
+
       {:ok, action, desired, rendered}
       when mode == :deliver and action in [:post, :update] ->
         write_task_card(tenant, connect, rec, action, desired, rendered)
@@ -240,7 +248,8 @@ defmodule SalixIM.Provider.Slack do
              params["blocks"],
              block_policy
            ),
-         {:ok, rendered} <- with_question(rendered, action, params["question"]),
+         {:ok, question} <- question(connect, action, params),
+         {:ok, rendered} <- with_question(rendered, question),
          {:ok, token} <- slack_token(tenant, connect),
          method = if(action == :post, do: "chat.postMessage", else: "chat.update"),
          body = %{
@@ -269,6 +278,8 @@ defmodule SalixIM.Provider.Slack do
       if action == :post,
         do: MentionReplyLatency.slack_reply(connect, params["thread_ts"], result)
 
+      if question, do: question_opened(connect, params, question, rendered, response)
+
       result
     else
       false ->
@@ -280,29 +291,80 @@ defmodule SalixIM.Provider.Slack do
     end
   end
 
-  # A question (`SalixIM.QuestionCard`) adds the runtime's own interactive
-  # blocks under the message's blocks, after they passed the block policy.
-  defp with_question(rendered, _action, nil), do: {:ok, rendered}
+  # A question (`SalixIM.QuestionCard`) with its decider resolved
+  # (`SalixIM.OpenQuestionCards.resolve_assignee/4`).
+  defp question(_connect, _action, %{"question" => nil}), do: {:ok, nil}
+  defp question(_connect, _action, params) when not is_map_key(params, "question"), do: {:ok, nil}
 
-  defp with_question(rendered, :post, question) do
-    with {:ok, question} <- QuestionCard.normalize(question) do
-      blocks =
-        case rendered.blocks do
-          blocks when is_list(blocks) -> blocks
-          _none -> [%{"type" => "markdown", "text" => rendered.text}]
-        end
+  defp question(connect, :post, params) do
+    with {:ok, params} <-
+           OpenQuestionCards.resolve_assignee(:slack, connect, params, str(params["channel"])),
+         do: QuestionCard.normalize(params["question"])
+  end
 
-      blocks = blocks ++ SlackQuestionCard.blocks(question)
+  defp question(_connect, :update, _params),
+    do: {:error, "question is taken only when a message is posted"}
 
-      case SlackMessageRenderer.validate_block_limit(blocks) do
-        :ok -> {:ok, %{rendered | blocks: blocks}}
-        {:error, _reason} -> {:error, "Slack messages cannot contain more than 50 blocks"}
+  # A question adds the runtime's own interactive blocks under the message's
+  # blocks, after they passed the block policy.
+  defp with_question(rendered, nil), do: {:ok, rendered}
+
+  defp with_question(rendered, question) do
+    blocks =
+      case rendered.blocks do
+        blocks when is_list(blocks) -> blocks
+        _none -> [%{"type" => "markdown", "text" => rendered.text}]
       end
+
+    blocks = blocks ++ SlackQuestionCard.blocks(question)
+
+    case SlackMessageRenderer.validate_block_limit(blocks) do
+      :ok -> {:ok, %{rendered | blocks: blocks}}
+      {:error, _reason} -> {:error, "Slack messages cannot contain more than 50 blocks"}
     end
   end
 
-  defp with_question(_rendered, :update, _question),
-    do: {:error, "question is taken only when a message is posted"}
+  defp question_opened(connect, params, question, rendered, response) do
+    channel = str(response["channel"]) |> presence() || str(params["channel"])
+    ts = str(response["ts"])
+
+    OpenQuestionCards.opened(:slack, connect, %{
+      "chat" => channel,
+      "thread" => OpenQuestionCards.slack_thread(channel, params["thread_ts"], ts),
+      "id" => ts,
+      "posted_at_ms" => OpenQuestionCards.slack_posted_at_ms(ts),
+      "question" => question,
+      "text" => rendered.text,
+      "blocks" => rendered.blocks
+    })
+  end
+
+  @doc """
+  Adds or removes one of the runtime's own reactions on a message: the mark
+  of an open question card (`SalixIM.OpenQuestionCards`). A reaction already
+  there, or already gone, is success.
+  """
+  @spec react(map(), String.t(), String.t(), String.t(), :add | :remove) ::
+          {:ok, map()} | {:error, term()}
+  def react(connect, channel, ts, name, action) when action in [:add, :remove] do
+    method = if action == :add, do: "reactions.add", else: "reactions.remove"
+
+    with {:ok, token} <- slack_token(nil, connect) do
+      case slack_request(
+             token,
+             method,
+             %{"channel" => channel, "timestamp" => ts, "name" => name},
+             request_options: [timeout_ms: 4_000, pool_retries: 0]
+           ) do
+        {:error, "Slack API error: " <> reason}
+        when reason in ["already_reacted", "no_reaction"] ->
+          {:ok, %{}}
+
+        result ->
+          result
+      end
+    end
+  end
 
   @doc """
   Post one runtime-owned interactive message into a person's own direct

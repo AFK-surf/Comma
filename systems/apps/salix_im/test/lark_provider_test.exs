@@ -262,6 +262,10 @@ defmodule SalixIM.LarkProviderTest do
     defp answer("PUT", ["im", "v1", "messages", _message_id], _body),
       do: {200, %{"code" => 0, "data" => %{}}}
 
+    # A card changed in place.
+    defp answer("PATCH", ["im", "v1", "messages", _message_id], _body),
+      do: {200, %{"code" => 0, "data" => %{}}}
+
     # One chat as Lark describes it, and its members: what a test put there.
     defp answer("GET", ["im", "v1", "chats", chat_id], _body) do
       case SystemsRuntime.get_env(:salix_im, :lark_test_chats, %{}) do
@@ -607,6 +611,31 @@ defmodule SalixIM.LarkProviderTest do
       "mentions" => []
     }
 
+  # Turns the Feishu and Lark progress card on, with its processes on this
+  # node (the test config leaves them out of the application).
+  defp enable_progress_card do
+    for {key, value} <- [
+          lark_suite_progress_card: true,
+          lark_suite_progress_card_placement: SalixIM.LarkSuiteProgressCardPlacement.Local
+        ] do
+      previous = SystemsRuntime.get_env(:salix_im, key)
+      SystemsRuntime.put_env(:salix_im, key, value)
+      on_exit(fn -> restore(:salix_im, key, previous) end)
+    end
+
+    for {name, child} <- [
+          {SalixIM.LarkSuiteProgressCardRegistry,
+           {SystemsRuntime.Registry, keys: :unique, name: SalixIM.LarkSuiteProgressCardRegistry}},
+          {SalixIM.LarkSuiteProgressCardFleetSup,
+           {SystemsRuntime.DynamicSupervisor,
+            name: SalixIM.LarkSuiteProgressCardFleetSup, strategy: :one_for_one}},
+          {SalixIM.LarkSuiteProgressCardTaskSupervisor,
+           {SystemsRuntime.TaskSupervisor, name: SalixIM.LarkSuiteProgressCardTaskSupervisor}}
+        ],
+        is_nil(Process.whereis(name)),
+        do: start_supervised!(Supervisor.child_spec(child, id: name))
+  end
+
   # The reactions the bot added so far, as message ID and emoji.
   defp reactions do
     {:messages, messages} = SystemsRuntime.Proc.info(SystemsRuntime.Proc.self(), :messages)
@@ -699,7 +728,7 @@ defmodule SalixIM.LarkProviderTest do
     Provider.call_api(ctx.router_id, "lark", api, %{
       "connect_id" => ctx.connect["connect_id"],
       "params" => params,
-      "tool_context" => %{"trusted_origin" => origin}
+      "tool_context" => %{"acting" => SalixStore.ActingPerson.encode({:person, origin, nil})}
     })
   end
 
@@ -708,7 +737,10 @@ defmodule SalixIM.LarkProviderTest do
     Provider.call_api(ctx.router_id, "lark", "lark.send_message", %{
       "connect_id" => ctx.connect["connect_id"],
       "params" => params,
-      "tool_context" => %{"trusted_origin" => person, "reply_origin" => reply}
+      "tool_context" => %{
+        "acting" => SalixStore.ActingPerson.encode({:person, person, nil}),
+        "reply_origin" => reply
+      }
     })
   end
 
@@ -1094,7 +1126,7 @@ defmodule SalixIM.LarkProviderTest do
       assert origin["source_text"] == "@Bridge summarize @Carol"
     end
 
-    test "a message for the bot is marked OnIt as it arrives, and group talk is not", ctx do
+    test "every message for the bot is marked OnIt as it arrives, and group talk is not", ctx do
       thread = "omt_om_marked_mention"
       SystemsRuntime.put_env(:salix_im, :lark_test_threads, %{"om_marked_follow" => thread})
 
@@ -1111,7 +1143,8 @@ defmodule SalixIM.LarkProviderTest do
       assert {:ok, _answer} =
                deliver(ctx, message_event("om_marked_chatter", @group, "group", "lunch?"))
 
-      # A reply in a thread the bot answered in reaches the Router unmarked.
+      # A reply in a thread the bot answered in is for the bot: it is marked
+      # without a mention. Group talk not for the bot is not.
       assert {:ok, _sent} =
                call(
                  ctx,
@@ -1127,15 +1160,92 @@ defmodule SalixIM.LarkProviderTest do
 
       assert {:ok, %{"status" => "queued"}} = deliver(ctx, follow_up)
 
+      # Another app's message in that thread reaches the Router unmarked.
+      relay =
+        "om_marked_relay"
+        |> message_event(@group, "group", "done",
+          sender: %{"sender_id" => %{"open_id" => "ou_relay"}, "sender_type" => "app"}
+        )
+        |> put_in(["event", "message", "thread_id"], thread)
+
+      assert {:ok, %{"status" => "queued"}} = deliver(ctx, relay)
+
       # Lark delivers the mention again: it is not marked twice.
       assert {:ok, %{"status" => "duplicate"}} = deliver(ctx, mention)
 
-      marked = wait_for(fn -> if length(reactions()) >= 2, do: reactions(), else: [] end)
+      wait_for(fn -> if length(reactions()) >= 3, do: reactions(), else: [] end)
+      # Give a wrong mark of the relay or of the duplicate time to arrive.
+      SystemsClock.sleep(100)
 
-      assert Enum.sort(marked) == [
+      assert Enum.sort(reactions()) == [
+               {"om_marked_follow", "OnIt"},
                {"om_marked_mention", "OnIt"},
                {"om_marked_private", "OnIt"}
              ]
+    end
+
+    test "the progress card answers exactly the messages marked OnIt", ctx do
+      enable_progress_card()
+      thread = "omt_om_card_root"
+      SystemsRuntime.put_env(:salix_im, :lark_test_threads, %{"om_card_follow" => thread})
+
+      # One card per chat turn: each case is in its own chat.
+      mention =
+        message_event("om_card_mention", "oc_card_mention", "group", "@_user_1 hi",
+          mentions: [bot_mention()]
+        )
+
+      assert {:ok, %{"status" => "queued"}} = deliver(ctx, mention)
+
+      assert {:ok, %{"status" => "queued"}} =
+               deliver(ctx, message_event("om_card_private", @private, "p2p", "hello"))
+
+      assert {:ok, _answer} =
+               deliver(
+                 ctx,
+                 message_event("om_card_chatter", "oc_card_chatter", "group", "lunch?")
+               )
+
+      assert {:ok, _sent} =
+               call(
+                 ctx,
+                 "lark.send_message",
+                 %{"text" => "Hello.", "reply_to" => "om_card_root"},
+                 origin(ctx, @group, "om_card_root")
+               )
+
+      # A reply without a mention in a thread the bot answered in is for the
+      # bot: OnIt and a card. Another app's message there gets neither.
+      follow_up =
+        "om_card_follow"
+        |> message_event(@group, "group", "thanks")
+        |> put_in(["event", "message", "thread_id"], thread)
+
+      assert {:ok, %{"status" => "queued"}} = deliver(ctx, follow_up)
+
+      relay =
+        "om_card_relay"
+        |> message_event(@group, "group", "done",
+          sender: %{"sender_id" => %{"open_id" => "ou_relay"}, "sender_type" => "app"}
+        )
+        |> put_in(["event", "message", "thread_id"], thread)
+
+      assert {:ok, %{"status" => "queued"}} = deliver(ctx, relay)
+
+      cards = fn ->
+        {:messages, messages} = SystemsRuntime.Proc.info(SystemsRuntime.Proc.self(), :messages)
+
+        for {:lark_api, "POST", ["im", "v1", "messages", id, "reply"],
+             %{"msg_type" => "interactive"}, _params} <- messages,
+            do: id
+      end
+
+      wait_for(fn -> if length(cards.()) >= 3, do: cards.(), else: [] end)
+      SystemsClock.sleep(100)
+
+      marked = for {id, "OnIt"} <- reactions(), do: id
+      assert Enum.sort(marked) == ["om_card_follow", "om_card_mention", "om_card_private"]
+      assert Enum.sort(cards.()) == Enum.sort(marked)
     end
 
     test "a control command is answered under its message and never reaches the Router", ctx do
@@ -1364,9 +1474,12 @@ defmodule SalixIM.LarkProviderTest do
         |> put_in(["event", "message", "thread_id"], "omt_joined")
 
       assert {:ok, %{"ok" => true}} = deliver(ctx, command)
-      # It is ordinary input for the Router, and nothing answers it by itself.
+      # It is ordinary input for the Router, marked OnIt like any message for
+      # the bot, and nothing answers it by itself.
       assert [_input] = router_inputs(ctx, "om_thread_cmd")
-      refute_received {:lark_api, "POST", ["im", "v1", "messages" | _rest], _body, _params}
+      assert [{"om_thread_cmd", "OnIt"}] = wait_for(&reactions/0)
+      refute_received {:lark_api, "POST", ["im", "v1", "messages", _id, "reply"], _body, _params}
+      refute_received {:lark_api, "POST", ["im", "v1", "messages"], _body, _params}
     end
 
     test "a reply in a private chat opens no thread", ctx do
@@ -1963,6 +2076,7 @@ defmodule SalixIM.LarkProviderTest do
 
     other =
       reply_origin.([sealed.("om_1", "ou_ann", "omt_1"), sealed.("om_3", "ou_ann", "omt_2")])
+
     assert other == nil
 
     drain()
@@ -2003,7 +2117,10 @@ defmodule SalixIM.LarkProviderTest do
                  "connect_id" => ctx.connect["connect_id"],
                  "tool_call_id" => "call-forward",
                  "params" => %{"message_id" => "om_installer", "chat_id" => @private},
-                 "tool_context" => %{"trusted_origin" => origin(ctx, @group, "om_ask")}
+                 "tool_context" => %{
+                   "acting" =>
+                     SalixStore.ActingPerson.encode({:person, origin(ctx, @group, "om_ask"), nil})
+                 }
                })
 
       assert_received {:lark_api, "POST", ["im", "v1", "messages", "om_installer", "forward"],
@@ -2120,6 +2237,104 @@ defmodule SalixIM.LarkProviderTest do
                )
 
       assert [_one] = router_inputs(ctx, card_id)
+    end
+
+    test "a card waits for its decider, whose reply closes that card only", ctx do
+      card = fn params, origin ->
+        assert {:ok, %{"message" => %{"message_id" => id}}} =
+                 call(
+                   ctx,
+                   "lark.send_message",
+                   Map.merge(%{"chat_id" => @group, "text" => "Ship it?"}, params),
+                   origin
+                 )
+
+        assert_received {:lark_api, "POST", ["im", "v1", "messages"], %{"content" => content},
+                         _params}
+
+        %{"body" => %{"elements" => elements}} = Jason.decode!(content)
+        form = Enum.find(elements, &(&1["tag"] == "form"))
+        [%{"value" => value}] = List.last(form["elements"])["behaviors"]
+        {id, elements, value}
+      end
+
+      # A named decider is mentioned on the card.
+      {alice_card, elements, alice_value} =
+        card.(%{"question" => %{"type" => "text", "assignee" => @user}}, nil)
+
+      assert Enum.any?(
+               elements,
+               &(is_binary(&1["content"]) and
+                   &1["content"] =~ "Waiting for <at id=#{@user}></at> to decide")
+             )
+
+      # Without one, the sender of the message the call answers decides.
+      asker =
+        ctx
+        |> origin(@group, "om_ask")
+        |> put_in(["provider_context", "sender_open_id"], "ou_carol")
+
+      {carol_card, elements, _value} = card.(%{"question" => %{"type" => "text"}}, asker)
+
+      assert Enum.any?(
+               elements,
+               &(is_binary(&1["content"]) and &1["content"] =~ "<at id=ou_carol></at>")
+             )
+
+      {alice_second, _elements, _value} =
+        card.(%{"question" => %{"type" => "text", "assignee" => @user}}, nil)
+
+      assert {:error, "question.assignee is not a Lark user ID"} =
+               call(ctx, "lark.send_message", %{
+                 "chat_id" => @group,
+                 "text" => "Ship it?",
+                 "question" => %{"type" => "text", "assignee" => "U123"}
+               })
+
+      drain()
+
+      # Outside a thread, a group message answers a card only as a reply to it.
+      reply = fn message_id, sender, parent ->
+        message_id
+        |> message_event(@group, "group", "@_user_1 Ship on Friday",
+          mentions: [bot_mention()],
+          sender: %{"sender_id" => %{"open_id" => sender}, "sender_type" => "user"}
+        )
+        |> put_in(["event", "message", "create_time"], "1791900009000")
+        |> put_in(["event", "message", "parent_id"], parent)
+      end
+
+      patches = fn ->
+        {:messages, messages} = SystemsRuntime.Proc.info(SystemsRuntime.Proc.self(), :messages)
+
+        for {:lark_api, "PATCH", ["im", "v1", "messages", id], body, _params} <- messages,
+            do: {id, body["content"]}
+      end
+
+      # Someone else's reply closes no card that waits for another person.
+      assert {:ok, _} = deliver(ctx, reply.("om_reply_bob", "ou_bob", alice_second))
+      # The decider's group message that replies to no card closes none.
+      assert {:ok, _} = deliver(ctx, reply.("om_other_alice", @user, nil))
+      # The decider's reply to the card closes that card.
+      assert {:ok, _} = deliver(ctx, reply.("om_reply_alice", @user, alice_second))
+
+      assert [{^alice_second, closed}] = wait_for(patches)
+      assert closed =~ "<at id=#{@user}></at> answered: Ship on Friday"
+      refute closed =~ "form"
+
+      # The other cards stay open, read again from the store.
+      assert :lark
+             |> SalixIM.OpenQuestionCards.open(ctx.connect, @group, nil)
+             |> Enum.map(& &1["id"]) == [alice_card, carol_card]
+
+      # A later press of the closed card is told it was answered.
+      assert {:ok, %{"toast" => %{"type" => "info"}}} =
+               deliver(
+                 ctx,
+                 question_press(alice_second, alice_value, %{"bft_question_answer" => "x"}, @user)
+               )
+
+      assert router_inputs(ctx, alice_second) == []
     end
 
     test "a card whose request would pass the size limit is refused before it is sent", ctx do
@@ -3602,6 +3817,42 @@ defmodule SalixIM.LarkProviderTest do
                meeting_call(ctx, "lark.get_chat_history", %{"chat_id" => @group}, context)
 
       refute_received {:lark_api, "POST", ["im", "v1", "messages" | _rest], _body, _params}
+    end
+
+    # In production `meeting.completed` is staged `no_wake`, so it only ever
+    # reaches a turn that a later input woke (a person, a schedule run). That
+    # turn must act for its own input: the passive meeting context must not
+    # refuse its sends.
+    test "passive meeting context that rode in with a later turn neither grants nor restricts",
+         ctx do
+      meeting_source = "meeting-activation:mtg_lark"
+      meeting = meeting_context(ctx, meeting_source, %{})
+      person_source = "im_provider:lark:om_person"
+
+      person =
+        ctx
+        |> origin(@group, "om_person")
+        |> Map.put("source_message_id", person_source)
+
+      context = %{
+        "source_message_id" => person_source,
+        "source_message_ids" => [meeting_source, person_source],
+        "trusted_origin" => person,
+        "trusted_origins" => meeting["trusted_origins"] ++ [person],
+        "passive_source_message_ids" => [meeting_source]
+      }
+
+      reply = %{"chat_id" => @group, "reply_to" => "om_person", "text" => "Done"}
+      direct = %{"user_id" => @user, "text" => "Your balance alert"}
+
+      assert {:ok, _sent} = meeting_call(ctx, "lark.send_message", reply, context)
+      assert {:ok, _sent} = meeting_call(ctx, "lark.send_message", direct, context)
+
+      # The same meeting as a source that asks restricts the turn as before.
+      woken_by_meeting = Map.delete(context, "passive_source_message_ids")
+
+      assert {:error, @refused} =
+               meeting_call(ctx, "lark.send_message", direct, woken_by_meeting)
     end
 
     test "a grant that expired, or one of another connect, opens nothing", ctx do

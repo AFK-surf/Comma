@@ -1,0 +1,88 @@
+// The window-resize settle (packages/app/src/components/shellResizeSettle.ts) and paused surfaces
+// (commaSurfacePause.ts, commaSurfaceMotion.ts): while the window is dragged the shell tracks it 1:1 and every width
+// transition stands down; the drag is over at the host's end-of-resize, after 500 ms with no resize, or at a press in
+// the page. A hidden surface (Home kept mounted under another route) runs no frames and keeps its draft's selection.
+// Both are pure: events and moments in, the state after out.
+
+///|
+/// shellResizeSettle.ts windowResizeQuietPeriodMs.
+pub let resize_quiet_ms : Double = 500.0
+
+///|
+/// What can happen to the window's size.
+#derive(Eq, Debug)
+pub enum ResizeEvent {
+  // A resize frame at this moment.
+  Resized(Double)
+  // The host's end-of-resize (`surfaces.windowResizeSettled`, macOS and Windows).
+  HostSettled
+  // A press inside the page: the window's edge has been let go.
+  PointerDown
+  // The clock reached this moment.
+  Tick(Double)
+}
+
+///|
+/// Whether a resize is in flight, and when its quiet period runs out.
+#derive(Eq, Debug)
+pub struct ResizeState {
+  resizing : Bool
+  quiet_until : Double
+}
+
+///|
+/// No resize in flight.
+pub let resize_still : ResizeState = ResizeState::{ resizing: false, quiet_until: 0.0 }
+
+///|
+/// The state after `e`. It flips twice a drag (on at the first frame, off at the settle), never once a frame.
+pub fn resize_step(s : ResizeState, e : ResizeEvent) -> ResizeState {
+  match e {
+    ResizeEvent::Resized(at) => ResizeState::{ resizing: true, quiet_until: at + resize_quiet_ms }
+    ResizeEvent::HostSettled | ResizeEvent::PointerDown => resize_still
+    ResizeEvent::Tick(at) => if s.resizing && at >= s.quiet_until { resize_still } else { s }
+  }
+}
+
+///|
+/// Whether width transitions run now (`body.comma-window-is-resizing` turns them off).
+pub fn ResizeState::transitions_on(self : ResizeState) -> Bool {
+  !self.resizing
+}
+
+///|
+/// A surface kept mounted while hidden (Home under another route): whether it is seen, and the draft selection it
+/// holds while hidden (commaSurfacePause.ts stashes the selection as it hides and gives it back as it shows).
+#derive(Eq, Debug)
+pub struct Surface {
+  seen : Bool
+  kept_selection : Option[(Int, Int)]
+}
+
+///|
+/// A surface in sight with nothing kept.
+pub let surface_seen : Surface = Surface::{ seen: true, kept_selection: None }
+
+///|
+/// The surface hidden, `selection` (a field's selection in it, if one had it) kept for its return.
+pub fn Surface::hide(self : Surface, selection : Option[(Int, Int)]) -> Surface {
+  if !self.seen {
+    return self
+  }
+  Surface::{ seen: false, kept_selection: selection }
+}
+
+///|
+/// The surface shown again: the selection it kept, to give back to its field (None: none was kept).
+pub fn Surface::show(self : Surface) -> (Surface, Option[(Int, Int)]) {
+  if self.seen {
+    return (self, None)
+  }
+  (surface_seen, self.kept_selection)
+}
+
+///|
+/// Whether its looping animations run (`data-comma-surface-paused`: none while hidden).
+pub fn Surface::runs_frames(self : Surface) -> Bool {
+  self.seen
+}

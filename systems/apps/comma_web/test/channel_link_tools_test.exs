@@ -315,7 +315,10 @@ defmodule CommaWeb.ChannelLinkToolsTest do
     assert {:tool_failure, _content, "forbidden", _, _, _} =
              ChannelLink.link(%{"provider" => "wechat"}, tool_ctx(c, c.other, "call-other"))
 
-    unknown = %{tool_ctx(c, c.user, "call-unknown") | trusted_origin: %{"provider" => "internal"}}
+    unknown = %{
+      tool_ctx(c, c.user, "call-unknown")
+      | acting: {:person, %{"provider" => "internal"}, nil}
+    }
 
     assert {:tool_failure, _content, "requester_unknown", _, _, _} =
              ChannelLink.link(%{"provider" => "wechat"}, unknown)
@@ -416,10 +419,12 @@ defmodule CommaWeb.ChannelLinkToolsTest do
       tool_call_id: tool_call_id,
       group_id: group(c),
       tenant_id: tenant(c),
-      trusted_origin: %{
-        "provider" => "internal",
-        "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
+         }, nil}
     }
   end
 

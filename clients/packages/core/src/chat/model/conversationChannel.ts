@@ -3764,7 +3764,9 @@ export function normalizeServerMessages(
       : display
         ? userParts(display)
         : [{ kind: "markdown" as const, text: strippedText }];
-    const messageType = stringValue(message.metadata?.message_type);
+    const messageType =
+      stringValue(message.metadata?.message_type) ??
+      noticeKindMessageType(message.metadata?.kind);
     const milestones =
       !platformMessage && message.actor_type === "agent"
         ? milestonesOfBlocks(content)
@@ -3872,10 +3874,18 @@ const HIDDEN_TASK_WATCH_TYPES = new Set([
   "task_status_pending",
   "task_worker_nudge",
   "task_worker_stopped",
+  "task_cancelled",
 ]);
 
 function isHiddenTaskWatchMessage(messageType: unknown): boolean {
   return typeof messageType === "string" && HIDDEN_TASK_WATCH_TYPES.has(messageType);
+}
+
+const NOTICE_KIND_MESSAGE_TYPES = new Set(["sandbox_notice", "cloud_vm_notice"]);
+
+function noticeKindMessageType(value: unknown): string | undefined {
+  const kind = stringValue(value);
+  return kind && NOTICE_KIND_MESSAGE_TYPES.has(kind) ? kind : undefined;
 }
 
 function internalEvent(eventType: string) {
@@ -4639,7 +4649,10 @@ function guestAuthorOf(message: SalixMessage): Pick<ChatMessage, "authorName"> {
   return name ? { authorName: name } : {};
 }
 
-/** A Task together's line for its people when a member left it or was taken out (a product event of the server's). */
+/**
+ * A Task together's line for its people when a member joined, left it or was taken out (a product event of the
+ * server's). Any other status draws no line.
+ */
 function memberChangeOf(message: SalixMessage): Pick<ChatMessage, "memberChange"> {
   if (message.kind !== "app_event") return {};
   if (message.metadata?.event_type !== COLLABORATION_MEMBER_CHANGED) return {};
@@ -4649,7 +4662,8 @@ function memberChangeOf(message: SalixMessage): Pick<ChatMessage, "memberChange"
   } | null;
   const status = member?.status;
   const userId = member?.user_id;
-  return (status === "left" || status === "removed") && typeof userId === "string"
+  return (status === "joined" || status === "left" || status === "removed") &&
+    typeof userId === "string"
     ? { memberChange: { status, userId } }
     : {};
 }

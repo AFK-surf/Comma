@@ -1828,6 +1828,76 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmConnectionsTest do
     end
   end
 
+  # `BridgeForTeams.SwarmGovernance.ensure_account_connector/3`: under strict
+  # governance Salix uses only the Swarm lead's Feishu or Lark account, so only
+  # the lead connects one. An org owner who is not the lead is refused instead
+  # of getting an account that is connected but never used.
+  describe "accounts under strict Swarm governance" do
+    setup %{conn: conn, org: org} do
+      for provider <- ~w(feishu lark notion), do: configure_org_oauth(org, provider)
+      %{strict: fn on -> put_governance(conn, org, on) end}
+    end
+
+    test "only the Swarm's lead connects a Feishu or Lark account", %{
+      conn: conn,
+      org: org,
+      project: project,
+      strict: strict
+    } do
+      strict.(true)
+      lead = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, lead.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, lead.id, "admin")
+      lead_conn = log_in_user(build_conn(), lead)
+
+      for provider <- ~w(feishu lark) do
+        assert %{"error" => %{"code" => "swarm_lead_required", "message" => message}} =
+                 conn
+                 |> post(connections_path(org, project, "/accounts"), %{"provider" => provider})
+                 |> json_response(403)
+
+        assert message =~ "lead"
+
+        pending = start_account!(lead_conn, org, project, provider)
+        assert pending["authorized_by"] == "bft_user|" <> lead.id
+      end
+
+      # Another provider's account is not governed: the owner connects it.
+      assert start_account!(conn, org, project, "notion")["provider"] == "notion"
+    end
+
+    test "with governance off the owner connects a Feishu or Lark account", %{
+      conn: conn,
+      org: org,
+      project: project,
+      user: owner
+    } do
+      for provider <- ~w(feishu lark) do
+        pending = start_account!(conn, org, project, provider)
+        assert pending["authorized_by"] == "bft_user|" <> owner.id
+      end
+    end
+
+    test "the owner of a CXO Swarm connects a Feishu or Lark account under governance", %{
+      conn: conn,
+      org: org,
+      strict: strict
+    } do
+      {:ok, cxo} =
+        BridgeForTeams.TestSupport.CanonicalAgentClient.create_provisioned_project(
+          org.id,
+          %{"name" => "Board", "slug" => "board"},
+          kind: "cxo"
+        )
+
+      strict.(true)
+
+      for provider <- ~w(feishu lark) do
+        assert start_account!(conn, org, cxo, provider)["group_id"] == cxo.salix_group_id
+      end
+    end
+  end
+
   describe "Composio" do
     test "connecting a toolkit opens the Composio Connect Link", %{
       conn: conn,
@@ -2209,6 +2279,29 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmConnectionsTest do
         "client_id" => "#{provider}-client-id",
         "client_secret" => "#{provider}-secret"
       })
+  end
+
+  defp put_governance(conn, org, on) do
+    assert %{"strict_swarm_governance" => ^on} =
+             conn
+             |> put("/dashboard/api/v1/orgs/#{org.slug}/settings/swarm-governance", %{
+               "strict_swarm_governance" => on
+             })
+             |> json_response(200)
+             |> data()
+  end
+
+  # Start connecting a `provider` account and return its pending Salix state.
+  defp start_account!(conn, org, project, provider) do
+    assert %{"redirect_url" => url} =
+             conn
+             |> post(connections_path(org, project, "/accounts"), %{"provider" => provider})
+             |> json_response(200)
+             |> data()
+
+    state = URI.parse(url).query |> URI.decode_query() |> Map.fetch!("state")
+    {:ok, pending} = SalixStore.OAuth.AuthState.get(state)
+    pending
   end
 
   defp seed_oauth_connection(org, project, provider, alias_name, account_name) do

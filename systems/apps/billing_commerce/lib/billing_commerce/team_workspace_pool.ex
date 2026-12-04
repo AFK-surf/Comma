@@ -4,7 +4,8 @@ defmodule BillingCommerce.TeamWorkspacePool do
   scheduling, backfill, manual grants, and refund/dispute compensation.
 
   Invariants:
-  - Lock order: `ba_teams_<org>` (`FOR NO KEY UPDATE`) -> `billing_subscriptions`
+  - Lock order: the organization billing account (`ba_teams_<org>` or legacy
+    `bridge-ba-*`, `FOR NO KEY UPDATE`) -> `billing_subscriptions`
     -> `billing_subscription_cycles` -> `ba_team_pool_<org>` (`FOR NO KEY UPDATE`)
     -> `credit_grants` ordered by `(expires_at ASC NULLS LAST, priority ASC, id ASC)`.
   - `issued <= due` (TLA+ `StripeCredits.tla`): monthly windows and `planned`
@@ -25,6 +26,9 @@ defmodule BillingCommerce.TeamWorkspacePool do
   @planned_stale_after_seconds 900
   @max_limit 200
   @backfill_batch_size 100
+  @monthly_max_seats 10_000
+  @monthly_max_months 36
+  @monthly_max_lead_months 24
 
   @doc """
   Issue a non-expiring grant to an organization's shared pool. The idempotency
@@ -264,7 +268,7 @@ defmodule BillingCommerce.TeamWorkspacePool do
         %DateTime{} = cycle_start,
         %DateTime{} = cycle_end
       ) do
-    case TeamWorkspacePools.org_id_from_teams_account(org_billing_account_id) do
+    case TeamWorkspacePools.resolve_org_id_for_billing_account(repo, org_billing_account_id) do
       {:ok, org_id} ->
         now = SystemsClock.utc_now()
 
@@ -619,10 +623,9 @@ defmodule BillingCommerce.TeamWorkspacePool do
   defp fetch_backfill_page(repo, at, org_filter, batch_size, cursor) do
     {filter_sql, base_params} =
       if is_binary(org_filter) and org_filter != "" do
-        {"AND c.billing_account_id = $2",
-         [at, TeamWorkspacePools.org_billing_account_id(org_filter)]}
+        {"AND a.product_owner_id = $2", [at, org_filter]}
       else
-        {"AND c.billing_account_id LIKE 'ba_teams_%'", [at]}
+        {"", [at]}
       end
 
     {cursor_sql, params} =
@@ -652,6 +655,8 @@ defmodule BillingCommerce.TeamWorkspacePool do
       FROM billing_subscription_cycles c
       JOIN billing_accounts a ON a.id = c.billing_account_id
       WHERE a.teams_subscription_required = true
+        AND a.surface = 'bridge' AND a.product_owner_type = 'organization'
+        AND (a.id LIKE 'ba_teams_%' OR a.id LIKE 'bridge-ba-%')
         AND c.status <> 'replaced'
         AND c.period_end > $1
         #{filter_sql}
@@ -675,6 +680,15 @@ defmodule BillingCommerce.TeamWorkspacePool do
   each monthly slice with zero-error telescoping proration so every window
   maintains monthly granularity and per-member cap reset boundaries.
   Rejects overlapping windows unless attaching to exact existing slices.
+
+  `org_billing_account_id` is optional. By default it is the account that the
+  organization owns (`TeamWorkspacePools.resolve_org_billing_account_id/2`).
+  A pool still recorded on the derived `ba_teams_<org>` placeholder is aligned
+  to the owned legacy `bridge-ba-*` account.
+
+  A replay of `manual_ref` returns the original allocations with
+  `idempotent: true` when its slices and credits match them, and
+  `{:error, :idempotency_conflict}` otherwise.
   """
   @spec grant_manual_pool(map()) :: {:ok, map()} | {:error, term()}
   def grant_manual_pool(attrs) when is_map(attrs) do
@@ -683,6 +697,7 @@ defmodule BillingCommerce.TeamWorkspacePool do
     credits = attrs[:credits] || attrs["credits"]
     valid_from = attrs[:valid_from] || attrs["valid_from"]
     expires_at = attrs[:expires_at] || attrs["expires_at"]
+    requested_org_ba = attrs[:org_billing_account_id] || attrs["org_billing_account_id"]
 
     manual_ref =
       attrs[:manual_ref] || attrs["manual_ref"] || attrs[:idempotency_key] ||
@@ -698,179 +713,671 @@ defmodule BillingCommerce.TeamWorkspacePool do
       end
 
     with :ok <- validate_manual_pool_args(org_id, credits, valid_from, expires_at, manual_ref) do
-      org_ba_id = TeamWorkspacePools.org_billing_account_id(org_id)
-      slices = MonthlyWindows.slice(valid_from, expires_at)
       total_sec = DateTime.diff(expires_at, valid_from, :second)
 
+      plan =
+        valid_from
+        |> MonthlyWindows.slice(expires_at)
+        |> Enum.map(fn %{period_start: w_start, period_end: w_end} = slice ->
+          Map.merge(slice, %{
+            payment_key: manual_ref,
+            target_seats: 0,
+            credits:
+              div(credits * DateTime.diff(w_end, valid_from, :second), total_sec) -
+                div(credits * DateTime.diff(w_start, valid_from, :second), total_sec)
+          })
+        end)
+
       run_tx(repo, fn ->
-        {:ok, pool} = TeamWorkspacePools.ensure_pool(org_id, org_ba_id, repo: repo)
-        lock_account!(repo, pool.pool_billing_account_id)
+        with {:ok, org_ba_id, pool} <- lock_org_pool(repo, org_id, requested_org_ba),
+             {:ok, entries} <-
+               replay_or_write_manual_plan(
+                 repo,
+                 org_id,
+                 pool,
+                 plan,
+                 {:keys, [manual_ref]},
+                 # Pre-check ALL slices BEFORE writing any window/grant so
+                 # multi-month manual grants stay atomic.
+                 fn ->
+                   with :ok <- precheck_manual_slices_no_overlap(repo, org_id, plan),
+                        :ok <- precheck_slices_unfunded(repo, org_id, plan, :monthly_manual) do
+                     precheck_keys_unused(repo, org_id, plan)
+                   end
+                 end,
+                 at
+               ) do
+          first = hd(entries)
 
-        # Pre-check ALL slices for partial overlap BEFORE writing any window/grant
-        # so multi-month manual grants are strictly atomic even inside outer transactions.
-        case precheck_manual_slices_no_overlap(repo, org_id, slices) do
-          :ok ->
-            slice_results =
-              Enum.reduce_while(slices, {:ok, []}, fn %{
-                                                        window_index: idx,
-                                                        period_start: w_start,
-                                                        period_end: w_end
-                                                      },
-                                                      {:ok, acc} ->
-                slice_credits =
-                  div(credits * DateTime.diff(w_end, valid_from, :second), total_sec) -
-                    div(credits * DateTime.diff(w_start, valid_from, :second), total_sec)
-
-                case find_or_create_exact_window(
-                       repo,
-                       org_id,
-                       pool.pool_billing_account_id,
-                       nil,
-                       idx,
-                       w_start,
-                       w_end
-                     ) do
-                  {:ok, window} ->
-                    existing =
-                      Ecto.Adapters.SQL.query!(
-                        repo,
-                        """
-                        SELECT id, grant_id, delta_credits, status
-                        FROM team_workspace_pool_allocations
-                        WHERE provider = 'manual' AND payment_key = $1 AND window_id = $2
-                        FOR UPDATE
-                        """,
-                        [manual_ref, window.id]
-                      ).rows
-
-                    entry =
-                      case existing do
-                        [[alloc_id, grant_id, delta_credits, status]] ->
-                          %{
-                            allocation_id: alloc_id,
-                            window_id: window.id,
-                            pool_billing_account_id: pool.pool_billing_account_id,
-                            grant_id: grant_id,
-                            credits: to_int(delta_credits),
-                            status: status,
-                            idempotent: true
-                          }
-
-                        [] ->
-                          alloc_id = id("tpa")
-
-                          Ecto.Adapters.SQL.query!(
-                            repo,
-                            """
-                            INSERT INTO team_workspace_pool_allocations (
-                              id, org_id, pool_billing_account_id, window_id, cycle_id,
-                              provider, payment_key, invoice_id, grant_id, target_seats,
-                              delta_credits, status, disputes, refunded, inserted_at, updated_at
-                            ) VALUES (
-                              $1, $2, $3, $4, NULL,
-                              'manual', $5, NULL, NULL, 0,
-                              $6, 'planned', '{}'::jsonb, false, now(), now()
-                            )
-                            """,
-                            [
-                              alloc_id,
-                              org_id,
-                              pool.pool_billing_account_id,
-                              window.id,
-                              manual_ref,
-                              slice_credits
-                            ]
-                          )
-
-                          {grant_id, status} =
-                            if DateTime.compare(window.period_start, at) != :gt and
-                                 slice_credits > 0 do
-                              grant =
-                                issue_pool_grant!(
-                                  repo,
-                                  org_id,
-                                  pool.pool_billing_account_id,
-                                  window,
-                                  alloc_id,
-                                  nil,
-                                  "manual",
-                                  manual_ref,
-                                  nil,
-                                  slice_credits,
-                                  at
-                                )
-
-                              Ecto.Adapters.SQL.query!(
-                                repo,
-                                """
-                                UPDATE team_workspace_pool_allocations
-                                SET grant_id = $2, status = 'active', updated_at = now()
-                                WHERE id = $1
-                                """,
-                                [alloc_id, grant.id]
-                              )
-
-                              {grant.id, "active"}
-                            else
-                              {nil, "planned"}
-                            end
-
-                          %{
-                            allocation_id: alloc_id,
-                            window_id: window.id,
-                            pool_billing_account_id: pool.pool_billing_account_id,
-                            grant_id: grant_id,
-                            credits: slice_credits,
-                            status: status,
-                            idempotent: false
-                          }
-                      end
-
-                    {:cont, {:ok, [entry | acc]}}
-
-                  {:error, reason} ->
-                    {:halt, {:error, reason}}
-                end
-              end)
-
-            case slice_results do
-              {:ok, entries_rev} ->
-                entries = Enum.reverse(entries_rev)
-
-                if Enum.any?(entries, &(&1.status == "active" and not &1.idempotent)) do
-                  recompute_pool_balance!(
-                    repo,
-                    pool.pool_billing_account_id,
-                    SystemsClock.utc_now()
-                  )
-                end
-
-                first = hd(entries)
-
-                {:ok,
-                 %{
-                   allocation_id: first.allocation_id,
-                   window_id: first.window_id,
-                   pool_billing_account_id: pool.pool_billing_account_id,
-                   grant_id: first.grant_id,
-                   credits: Enum.sum(Enum.map(entries, & &1.credits)),
-                   status: first.status,
-                   idempotent: Enum.all?(entries, & &1.idempotent),
-                   allocations: entries
-                 }}
-
-              {:error, reason} ->
-                {:error, reason}
-            end
-
-          {:error, reason} ->
-            {:error, reason}
+          {:ok,
+           %{
+             allocation_id: first.allocation_id,
+             window_id: first.window_id,
+             pool_billing_account_id: pool.pool_billing_account_id,
+             org_billing_account_id: org_ba_id,
+             grant_id: first.grant_id,
+             credits: Enum.sum(Enum.map(entries, & &1.credits)),
+             status: first.status,
+             idempotent: first.idempotent,
+             allocations: entries
+           }}
         end
       end)
     end
   end
 
   def grant_manual_pool(_), do: {:error, :invalid_manual_pool_request}
+
+  @doc """
+  Grants `seats * credits_per_seat` pool credits for each of `months` UTC
+  calendar months from `start_month` (`"YYYY-MM"`, not before the current
+  month). Each month is the window `[YYYY-MM-01T00:00:00Z, next month)` with
+  the full monthly amount, whatever the month length.
+
+  Attributes: `org_id`, `seats` (1..10_000), `start_month` (at most 24 months
+  after the current month), `months` (1..36), `manual_ref_prefix`, and optional
+  `org_billing_account_id`. A legacy org account that billing does not know yet
+  (`bridge-ba-*`) is created for the org.
+
+  Month `YYYY-MM` gets the allocation key `"<manual_ref_prefix>:YYYY-MM"` and
+  `target_seats = seats`. That key is the durable attribution of every month,
+  issued now or later. The caller keeps the operator, reason, and other audit
+  data under its own command ID. Grants carry no caller metadata.
+
+  In one transaction it issues the grant of the current month (`active`) and
+  writes later months as `planned` allocations without a grant, which
+  `run_due_team_pool_allocations/1` issues when they are due (`issued <= due`).
+
+  Errors, all with no change:
+    * `:month_already_funded` - a target month already has a planned, active,
+      or suspended allocation.
+    * `:overlapping_pool_window` - a window partially overlaps a target month.
+    * `:org_has_paid_coverage` - the org has current or future paid Teams seats
+      or an active Stripe subscription.
+    * `:start_month_in_past`, `:start_month_too_far`, `:invalid_credits_per_seat`.
+    * `:org_billing_account_mismatch` - the given org account belongs to
+      another org, or the pool records another account.
+    * `:idempotency_conflict` - the prefix was used with other months or seats.
+
+  A replay with the same prefix, months, and seats returns the original
+  allocations with `idempotent: true`.
+  """
+  @spec grant_monthly_manual_pool(map()) :: {:ok, map()} | {:error, term()}
+  def grant_monthly_manual_pool(attrs) when is_map(attrs) do
+    repo = attrs[:repo] || attrs["repo"] || default_repo()
+    org_id = attrs[:org_id] || attrs["org_id"]
+    seats = attrs[:seats] || attrs["seats"]
+    months = attrs[:months] || attrs["months"]
+    prefix = attrs[:manual_ref_prefix] || attrs["manual_ref_prefix"]
+    requested_org_ba = attrs[:org_billing_account_id] || attrs["org_billing_account_id"]
+
+    with {:ok, first_month} <-
+           validate_monthly_args(
+             org_id,
+             seats,
+             attrs[:start_month] || attrs["start_month"],
+             months,
+             prefix
+           ) do
+      run_tx(repo, fn ->
+        now = SystemsClock.utc_now()
+
+        with {:ok, org_ba_id, pool} <- lock_org_pool(repo, org_id, requested_org_ba) do
+          credits = seats * pool.credits_per_seat
+          plan = monthly_plan(first_month, months, prefix, seats, credits)
+
+          precheck = fn ->
+            with :ok <- positive_credits_per_seat(pool),
+                 :ok <- start_month_in_range(first_month, now),
+                 :ok <- ensure_no_paid_coverage(repo, org_ba_id, now),
+                 :ok <- precheck_manual_slices_no_overlap(repo, org_id, plan),
+                 :ok <- precheck_slices_unfunded(repo, org_id, plan, :any) do
+              precheck_keys_unused(repo, org_id, plan)
+            end
+          end
+
+          with {:ok, entries} <-
+                 replay_or_write_manual_plan(
+                   repo,
+                   org_id,
+                   pool,
+                   plan,
+                   {:prefix, prefix},
+                   precheck,
+                   now
+                 ) do
+            {:ok,
+             %{
+               org_id: org_id,
+               org_billing_account_id: org_ba_id,
+               pool_billing_account_id: pool.pool_billing_account_id,
+               manual_ref_prefix: prefix,
+               seats: seats,
+               credits_per_month: hd(entries).credits,
+               start_month: month_label(first_month),
+               months: months,
+               idempotent: hd(entries).idempotent,
+               allocations: Enum.map(entries, &Map.put(&1, :month, month_label(&1.period_start)))
+             }}
+          end
+        end
+      end)
+    end
+  end
+
+  def grant_monthly_manual_pool(_), do: {:error, :invalid_manual_pool_request}
+
+  @doc """
+  Voids the org's future manual months: `planned` manual allocations without a
+  grant whose window starts after now. It selects them by `manual_ref_prefix`
+  (only allocations of `grant_monthly_manual_pool/1`) or by `allocation_ids`
+  (at most 100). It sets them to `revoked`. It never changes an allocation that
+  is active, has a grant, or is already due (the due sweep issues it).
+
+  Returns `voided` (every selected allocation now revoked without a grant,
+  including those revoked by an earlier call), `preserved_active` (all other
+  selected allocations), `newly_voided` (count changed by this call), and
+  `unknown_allocation_ids` (requested ids that are not manual allocations of
+  this org). A replay returns the same lists with `newly_voided: 0`.
+  """
+  @spec void_planned_manual_allocations(map()) :: {:ok, map()} | {:error, term()}
+  def void_planned_manual_allocations(attrs) when is_map(attrs) do
+    repo = attrs[:repo] || attrs["repo"] || default_repo()
+    org_id = attrs[:org_id] || attrs["org_id"]
+    prefix = attrs[:manual_ref_prefix] || attrs["manual_ref_prefix"]
+    ids = attrs[:allocation_ids] || attrs["allocation_ids"]
+
+    selector =
+      cond do
+        valid_prefix?(prefix) and is_nil(ids) ->
+          {:prefix, prefix}
+
+        is_nil(prefix) and is_list(ids) and ids != [] and length(ids) <= 100 and
+            Enum.all?(ids, &(is_binary(&1) and &1 != "")) ->
+          {:ids, Enum.uniq(ids)}
+
+        true ->
+          nil
+      end
+
+    cond do
+      not (is_binary(org_id) and org_id != "") ->
+        {:error, :invalid_org_id}
+
+      is_nil(selector) ->
+        {:error, :invalid_void_selector}
+
+      true ->
+        run_tx(repo, fn ->
+          rows =
+            case TeamWorkspacePools.pool_org_billing_account_id(repo, org_id) do
+              nil ->
+                []
+
+              org_ba_id ->
+                lock_account!(repo, org_ba_id)
+                lock_account!(repo, TeamWorkspacePools.pool_billing_account_id(org_id))
+                manual_allocations(repo, org_id, selector)
+            end
+
+          now = SystemsClock.utc_now()
+
+          voidable =
+            Enum.filter(rows, fn row ->
+              row.status == "planned" and is_nil(row.grant_id) and
+                DateTime.compare(row.period_start, now) == :gt
+            end)
+
+          if voidable != [] do
+            Ecto.Adapters.SQL.query!(
+              repo,
+              """
+              UPDATE team_workspace_pool_allocations
+              SET status = 'revoked', updated_at = now()
+              WHERE id = ANY($1::text[]) AND status = 'planned' AND grant_id IS NULL
+              """,
+              [Enum.map(voidable, & &1.id)]
+            )
+          end
+
+          voidable_ids = MapSet.new(voidable, & &1.id)
+
+          rows =
+            Enum.map(rows, fn row ->
+              row = if row.id in voidable_ids, do: %{row | status: "revoked"}, else: row
+
+              %{
+                allocation_id: row.id,
+                window_id: row.window_id,
+                payment_key: row.payment_key,
+                month: month_label(row.period_start),
+                period_start: row.period_start,
+                period_end: row.period_end,
+                credits: row.credits,
+                status: row.status,
+                grant_id: row.grant_id
+              }
+            end)
+
+          {voided, other} =
+            Enum.split_with(rows, &(&1.status == "revoked" and is_nil(&1.grant_id)))
+
+          unknown =
+            case selector do
+              {:ids, requested} -> requested -- Enum.map(rows, & &1.allocation_id)
+              _ -> []
+            end
+
+          {:ok,
+           %{
+             org_id: org_id,
+             voided: voided,
+             preserved_active: other,
+             newly_voided: length(voidable),
+             unknown_allocation_ids: unknown
+           }}
+        end)
+    end
+  end
+
+  def void_planned_manual_allocations(_), do: {:error, :invalid_void_selector}
+
+  # Lock order: org account -> pool account (module invariant). Resolves and
+  # checks the org account, creates a given legacy account billing does not
+  # know yet, and provisions the pool. `ensure_pool/3` moves a pool still on
+  # the derived `ba_teams_<org>` placeholder to the org's `bridge-ba-*` account.
+  defp lock_org_pool(repo, org_id, requested) do
+    # The one decision the Comma Admin reads also make; the pool check after
+    # `ensure_pool/3` below still guards a concurrent change.
+    resolved =
+      case TeamWorkspacePools.read_org_billing_account_decision(org_id, requested, repo: repo) do
+        {:ok, account_id, :existing} -> {:ok, account_id}
+        {:ok, account_id, :create_legacy_bridge} -> ensure_org_account(repo, org_id, account_id)
+        {:error, _reason} = error -> error
+      end
+
+    with {:ok, org_ba_id} <- resolved do
+      lock_account!(repo, org_ba_id)
+      {:ok, pool} = TeamWorkspacePools.ensure_pool(org_id, org_ba_id, repo: repo)
+
+      if pool.org_billing_account_id == org_ba_id do
+        lock_account!(repo, pool.pool_billing_account_id)
+        {:ok, org_ba_id, pool}
+      else
+        {:error, :org_billing_account_mismatch}
+      end
+    end
+  end
+
+  defp ensure_org_account(repo, org_id, account_id) do
+    case BillingCore.Accounts.ensure_account(%{
+           repo: repo,
+           billing_account_id: account_id,
+           surface: "bridge",
+           product_owner_type: "organization",
+           product_owner_id: org_id,
+           enforce_product_owner_identity: true
+         }) do
+      :ok -> {:ok, account_id}
+      {:error, _} -> {:error, :org_billing_account_mismatch}
+    end
+  end
+
+  # A replay must match the stored slices exactly: keys, window bounds, and
+  # the requested amount (`target_seats` for monthly grants, so a later
+  # `credits_per_seat` change does not alter replay; `credits` for single
+  # grants). A new request runs `precheck` and then writes every slice.
+  defp replay_or_write_manual_plan(repo, org_id, pool, plan, selector, precheck, at) do
+    case manual_allocations(repo, org_id, selector) do
+      [] ->
+        with :ok <- precheck.() do
+          write_manual_plan(repo, org_id, pool, plan, at)
+        end
+
+      existing ->
+        amount = if match?({:prefix, _}, selector), do: :target_seats, else: :credits
+        identity = &slice_identity(&1, amount)
+
+        if MapSet.new(existing, identity) == MapSet.new(plan, identity) and
+             length(existing) == length(plan) do
+          {:ok,
+           Enum.map(existing, fn row ->
+             %{
+               allocation_id: row.id,
+               window_id: row.window_id,
+               pool_billing_account_id: pool.pool_billing_account_id,
+               payment_key: row.payment_key,
+               period_start: row.period_start,
+               period_end: row.period_end,
+               grant_id: row.grant_id,
+               credits: row.credits,
+               status: row.status,
+               idempotent: true
+             }
+           end)}
+        else
+          {:error, :idempotency_conflict}
+        end
+    end
+  end
+
+  defp slice_identity(slice, amount) do
+    {slice.payment_key, DateTime.to_unix(slice.period_start, :microsecond),
+     DateTime.to_unix(slice.period_end, :microsecond), Map.fetch!(slice, amount)}
+  end
+
+  defp write_manual_plan(repo, org_id, pool, plan, at) do
+    pool_id = pool.pool_billing_account_id
+
+    result =
+      Enum.reduce_while(plan, {:ok, []}, fn slice, {:ok, acc} ->
+        case find_or_create_exact_window(
+               repo,
+               org_id,
+               pool_id,
+               nil,
+               slice.window_index,
+               slice.period_start,
+               slice.period_end
+             ) do
+          {:ok, window} ->
+            alloc_id = id("tpa")
+
+            Ecto.Adapters.SQL.query!(
+              repo,
+              """
+              INSERT INTO team_workspace_pool_allocations (
+                id, org_id, pool_billing_account_id, window_id, cycle_id,
+                provider, payment_key, invoice_id, grant_id, target_seats,
+                delta_credits, status, disputes, refunded, inserted_at, updated_at
+              ) VALUES (
+                $1, $2, $3, $4, NULL,
+                'manual', $5, NULL, NULL, $6,
+                $7, 'planned', '{}'::jsonb, false, now(), now()
+              )
+              """,
+              [
+                alloc_id,
+                org_id,
+                pool_id,
+                window.id,
+                slice.payment_key,
+                slice.target_seats,
+                slice.credits
+              ]
+            )
+
+            due? = DateTime.compare(window.period_start, at) != :gt
+
+            {grant_id, status} =
+              cond do
+                due? and slice.credits > 0 ->
+                  grant =
+                    issue_pool_grant!(
+                      repo,
+                      org_id,
+                      pool_id,
+                      window,
+                      alloc_id,
+                      nil,
+                      "manual",
+                      slice.payment_key,
+                      nil,
+                      slice.credits,
+                      at
+                    )
+
+                  Ecto.Adapters.SQL.query!(
+                    repo,
+                    """
+                    UPDATE team_workspace_pool_allocations
+                    SET grant_id = $2, status = 'active', updated_at = now()
+                    WHERE id = $1
+                    """,
+                    [alloc_id, grant.id]
+                  )
+
+                  {grant.id, "active"}
+
+                # A due slice with nothing to issue is settled now, as the due
+                # sweep would settle it, so no due `planned` row is left.
+                due? ->
+                  Ecto.Adapters.SQL.query!(
+                    repo,
+                    "UPDATE team_workspace_pool_allocations SET status = 'active', updated_at = now() WHERE id = $1",
+                    [alloc_id]
+                  )
+
+                  {nil, "active"}
+
+                true ->
+                  {nil, "planned"}
+              end
+
+            entry = %{
+              allocation_id: alloc_id,
+              window_id: window.id,
+              pool_billing_account_id: pool_id,
+              payment_key: slice.payment_key,
+              period_start: window.period_start,
+              period_end: window.period_end,
+              grant_id: grant_id,
+              credits: slice.credits,
+              status: status,
+              idempotent: false
+            }
+
+            {:cont, {:ok, [entry | acc]}}
+
+          {:error, reason} ->
+            {:halt, {:error, reason}}
+        end
+      end)
+
+    with {:ok, entries_rev} <- result do
+      entries = Enum.reverse(entries_rev)
+
+      if Enum.any?(entries, &(&1.status == "active")) do
+        recompute_pool_balance!(repo, pool_id, SystemsClock.utc_now())
+      end
+
+      {:ok, entries}
+    end
+  end
+
+  # Manual allocations of one org, locked, in window order. `{:keys, k}` selects
+  # `grant_manual_pool/1` allocations (`target_seats = 0`); `{:prefix, p}`
+  # selects exactly the monthly allocations `"<p>:YYYY-MM"` (`target_seats > 0`).
+  defp manual_allocations(repo, org_id, selector) do
+    {filter, param} =
+      case selector do
+        {:keys, keys} ->
+          {"a.target_seats = 0 AND a.payment_key = ANY($2::text[])", keys}
+
+        {:ids, ids} ->
+          {"a.id = ANY($2::text[])", ids}
+
+        {:prefix, prefix} ->
+          {"a.target_seats > 0 AND left(a.payment_key, char_length($2)) = $2 " <>
+             "AND substr(a.payment_key, char_length($2) + 1) ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'",
+           prefix <> ":"}
+      end
+
+    Ecto.Adapters.SQL.query!(
+      repo,
+      """
+      SELECT a.id, a.window_id, a.payment_key, a.delta_credits, a.target_seats, a.status,
+             a.grant_id, w.period_start, w.period_end
+      FROM team_workspace_pool_allocations a
+      JOIN team_workspace_pool_windows w ON w.id = a.window_id
+      WHERE a.org_id = $1 AND a.provider = 'manual' AND #{filter}
+      ORDER BY w.period_start ASC, a.id ASC
+      FOR UPDATE OF a
+      """,
+      [org_id, param]
+    ).rows
+    |> Enum.map(fn [id, window_id, payment_key, delta, seats, status, grant_id, p_start, p_end] ->
+      %{
+        id: id,
+        window_id: window_id,
+        payment_key: payment_key,
+        credits: to_int(delta),
+        target_seats: seats,
+        status: status,
+        grant_id: grant_id,
+        period_start: p_start,
+        period_end: p_end
+      }
+    end)
+  end
+
+  # `:any` rejects a slice whose exact window has any planned, active, or
+  # suspended allocation; `:monthly_manual` only one from
+  # `grant_monthly_manual_pool/1`.
+  defp precheck_slices_unfunded(repo, org_id, plan, scope) do
+    scope_sql =
+      case scope do
+        :any -> ""
+        :monthly_manual -> "AND a.provider = 'manual' AND a.target_seats > 0"
+      end
+
+    funded? =
+      Enum.any?(plan, fn %{period_start: w_start, period_end: w_end} ->
+        Ecto.Adapters.SQL.query!(
+          repo,
+          """
+          SELECT 1
+          FROM team_workspace_pool_windows w
+          JOIN team_workspace_pool_allocations a ON a.window_id = w.id
+          WHERE w.org_id = $1 AND w.period_start = $2 AND w.period_end = $3
+            AND a.status IN ('planned', 'active', 'suspended') #{scope_sql}
+          LIMIT 1
+          """,
+          [org_id, w_start, w_end]
+        ).rows != []
+      end)
+
+    if funded?, do: {:error, :month_already_funded}, else: :ok
+  end
+
+  # A manual key is unique per window; a revoked allocation of the other entry
+  # point can still hold it.
+  defp precheck_keys_unused(repo, org_id, plan) do
+    used? =
+      Enum.any?(plan, fn slice ->
+        Ecto.Adapters.SQL.query!(
+          repo,
+          """
+          SELECT 1
+          FROM team_workspace_pool_windows w
+          JOIN team_workspace_pool_allocations a ON a.window_id = w.id
+          WHERE w.org_id = $1 AND w.period_start = $2 AND w.period_end = $3
+            AND a.provider = 'manual' AND a.payment_key = $4
+          LIMIT 1
+          """,
+          [org_id, slice.period_start, slice.period_end, slice.payment_key]
+        ).rows != []
+      end)
+
+    if used?, do: {:error, :idempotency_conflict}, else: :ok
+  end
+
+  defp ensure_no_paid_coverage(repo, org_ba_id, now) do
+    case BillingCore.TeamsAccess.coverage_in_repo(repo, org_ba_id, now) do
+      {:ok, %{managed: true, active: true}} ->
+        {:error, :org_has_paid_coverage}
+
+      {:ok, %{managed: true, has_future_paid_cycle: true}} ->
+        {:error, :org_has_paid_coverage}
+
+      # A past-due Stripe subscription may still be paid for the same months.
+      {:ok, %{managed: true, has_active_stripe_subscription: true}} ->
+        {:error, :org_has_paid_coverage}
+
+      {:ok, _} ->
+        :ok
+
+      {:error, :billing_account_not_found} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp start_month_in_range(%Date{} = first_month, now) do
+    current = now |> DateTime.to_date() |> Date.beginning_of_month()
+
+    cond do
+      Date.compare(first_month, current) == :lt ->
+        {:error, :start_month_in_past}
+
+      Date.compare(first_month, add_months(current, @monthly_max_lead_months)) == :gt ->
+        {:error, :start_month_too_far}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp positive_credits_per_seat(%{credits_per_seat: cps}) when is_integer(cps) and cps > 0,
+    do: :ok
+
+  defp positive_credits_per_seat(_), do: {:error, :invalid_credits_per_seat}
+
+  defp monthly_plan(%Date{} = first_month, months, prefix, seats, credits) do
+    Enum.map(0..(months - 1), fn idx ->
+      month_start = add_months(first_month, idx)
+
+      %{
+        window_index: idx,
+        period_start: DateTime.new!(month_start, ~T[00:00:00], "Etc/UTC"),
+        period_end: DateTime.new!(add_months(month_start, 1), ~T[00:00:00], "Etc/UTC"),
+        payment_key: prefix <> ":" <> month_label(month_start),
+        target_seats: seats,
+        credits: credits
+      }
+    end)
+  end
+
+  defp add_months(%Date{year: y, month: m}, n) do
+    total = y * 12 + (m - 1) + n
+    Date.new!(div(total, 12), rem(total, 12) + 1, 1)
+  end
+
+  defp month_label(%{year: y, month: m}),
+    do:
+      "#{String.pad_leading(Integer.to_string(y), 4, "0")}-#{String.pad_leading(Integer.to_string(m), 2, "0")}"
+
+  defp validate_monthly_args(org_id, seats, start_month, months, prefix) do
+    cond do
+      not (is_binary(org_id) and org_id != "") ->
+        {:error, :invalid_org_id}
+
+      not (is_integer(seats) and seats in 1..@monthly_max_seats) ->
+        {:error, :invalid_seats}
+
+      not (is_integer(months) and months in 1..@monthly_max_months) ->
+        {:error, :invalid_months}
+
+      not valid_prefix?(prefix) ->
+        {:error, :invalid_manual_ref_prefix}
+
+      true ->
+        with true <- is_binary(start_month),
+             [_, y, m] <- Regex.run(~r/\A(\d{4})-(\d{2})\z/, start_month),
+             {:ok, date} <- Date.new(String.to_integer(y), String.to_integer(m), 1) do
+          {:ok, date}
+        else
+          _ -> {:error, :invalid_start_month}
+        end
+    end
+  end
+
+  defp valid_prefix?(prefix),
+    do:
+      is_binary(prefix) and String.trim(prefix) == prefix and prefix != "" and
+        byte_size(prefix) <= 200
 
   @doc """
   Applies a refund or dispute payment-rights transition to all pool allocations
@@ -1089,7 +1596,7 @@ defmodule BillingCommerce.TeamWorkspacePool do
   defdelegate recompute_pool_balance!(repo, pool_id, now), to: TeamWorkspacePools
 
   defp materialize_due_allocation(repo, org_id, alloc_id, now) do
-    org_ba_id = TeamWorkspacePools.org_billing_account_id(org_id)
+    org_ba_id = pool_org_account_id(repo, org_id)
     pool_id = TeamWorkspacePools.pool_billing_account_id(org_id)
 
     repo.transaction(fn ->
@@ -1642,7 +2149,7 @@ defmodule BillingCommerce.TeamWorkspacePool do
          now,
          event_id
        ) do
-    org_ba_id = TeamWorkspacePools.org_billing_account_id(org_id)
+    org_ba_id = pool_org_account_id(repo, org_id)
 
     with [[w_start, w_end]] <-
            Ecto.Adapters.SQL.query!(
@@ -1986,7 +2493,7 @@ defmodule BillingCommerce.TeamWorkspacePool do
     do: {delta, 0}
 
   defp compute_restore_cap(repo, org_id, alloc, window) do
-    org_ba_id = TeamWorkspacePools.org_billing_account_id(org_id)
+    org_ba_id = pool_org_account_id(repo, org_id)
     pool_id = TeamWorkspacePools.pool_billing_account_id(org_id)
     prune_stale_planned_allocations!(repo, window.id, window.period_start)
 
@@ -2478,6 +2985,12 @@ defmodule BillingCommerce.TeamWorkspacePool do
       true ->
         :ok
     end
+  end
+
+  # The org account recorded on the pool (legacy orgs: `bridge-ba-*`).
+  defp pool_org_account_id(repo, org_id) do
+    TeamWorkspacePools.pool_org_billing_account_id(repo, org_id) ||
+      TeamWorkspacePools.org_billing_account_id(org_id)
   end
 
   defp lock_account!(repo, account_id) do

@@ -27,6 +27,7 @@ SECRETS = {
     "IOS_DISTRIBUTION_P12_PASSWORD": "fixture%password\r\nsecond line",
     "IOS_APP_PROFILE_B64": base64.b64encode(b"fixture app profile").decode(),
     "IOS_ACTIVITY_PROFILE_B64": base64.b64encode(b"fixture activity profile").decode(),
+    "IOS_SHARE_PROFILE_B64": base64.b64encode(b"fixture share profile").decode(),
     "IOS_WATCH_PROFILE_B64": base64.b64encode(b"fixture watch profile").decode(),
     "IOS_WATCH_WIDGETS_PROFILE_B64": base64.b64encode(b"fixture watch widgets profile").decode(),
 }
@@ -145,6 +146,7 @@ class TestFlightConfiguration(unittest.TestCase):
         directory.mkdir()
         files = {"api.p8": PEM.encode(), "distribution.p12": b"fixture p12 bytes",
                  "app.mobileprovision": b"fixture app profile", "activity.mobileprovision": b"fixture activity profile",
+                 "share.mobileprovision": b"fixture share profile",
                  "watch.mobileprovision": b"fixture watch profile",
                  "watch-widgets.mobileprovision": b"fixture watch widgets profile", "p12-password": b"fixture password\n"}
         for filename, contents in files.items():

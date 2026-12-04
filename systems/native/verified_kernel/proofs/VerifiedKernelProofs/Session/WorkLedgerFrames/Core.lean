@@ -165,14 +165,14 @@ theorem addObligation_ledger_frame_step {s raw t : Term} {j r : List Term} :
   step_iff addObligation_ledger_frame
 
 
-theorem obligationResolve_ledger_frame {s key t : Term} {j r : List Term}
-    (h : obligationResolve s key j = .ok (t, r)) : LedgerFrame s t := by
+theorem obligationResolve_ledger_frame {s key event t : Term} {j r : List Term}
+    (h : obligationResolve s key event j = .ok (t, r)) : LedgerFrame s t := by
   unfold obligationResolve at h
   ledger_frame_walk h
 
 
-theorem obligationResolve_ledger_frame_step {s key t : Term} {j r : List Term} :
-    obligationResolve s key j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key j ∧ LedgerFrame s t :=
+theorem obligationResolve_ledger_frame_step {s key event t : Term} {j r : List Term} :
+    obligationResolve s key event j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key event j ∧ LedgerFrame s t :=
   step_iff obligationResolve_ledger_frame
 
 

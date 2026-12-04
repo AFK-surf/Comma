@@ -108,6 +108,13 @@ const hostedTreeSchema = lazySchema(() =>
 /** `refresh`: read the server's sources too; `change`: the node changed, read it again. */
 type Wake = "refresh" | "change";
 
+/** A space whose cluster files should be adopted to this device in the background. */
+interface AutoAdoptPlan {
+  spaceId: string;
+  /** Files already listed under `policy: "newest"` that may need adoption; undefined when another policy was listed. */
+  candidates?: readonly DriveFile[];
+}
+
 const empty = { spaces: [] as DriveSpace[], files: [] as DriveFile[] };
 
 /** The spaces Drive adds of its own, read-only and remote: the same rows each time. */
@@ -195,6 +202,8 @@ export class DriveFiles {
   /** A read is under way that has not yet seen which Workspace it reads for: a change of the list now is its. */
   #resolving = false;
   #worker: { scope: Scoped; wakes: Queue.Queue<Wake> } | null = null;
+  /** Background auto-adopt fiber scoped to the active Drive worker & load epoch. */
+  #autoAdopt: { scope: Scoped; epoch: number; dirty: boolean } | null = null;
   readonly #transfers: DriveTransfers;
 
   constructor(ctx: Ctx, workspaces: Workspaces, skills: Skills) {
@@ -221,18 +230,27 @@ export class DriveFiles {
     ctx.kernel.source("drive", {
       start: () => this.#show(),
       stop: () => {
+        this.#stopAutoAdopt();
         if (this.#worker) ctx.runner.close(this.#worker.scope);
         this.#worker = null;
       },
       compute: (): Value => ({ ok: this.#value() }),
     });
-    this.#node?.onChange(() => this.#wake("change"));
+    this.#node?.onChange(() => {
+      if (this.#autoAdopt) {
+        // Bulk auto-adopt emits one node change per adopted file; fold them into one refresh when it finishes.
+        this.#autoAdopt.dirty = true;
+        return;
+      }
+      this.#wake("change");
+    });
     ctx.session.onChange(() => {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
       // Another account (or none): nothing of the one before is shown.
       this.#accountKey = key;
       this.#loadEpoch += 1;
+      this.#stopAutoAdopt();
       this.#hosted = empty;
       this.#system = null;
       this.#taskFiles = null;
@@ -240,7 +258,14 @@ export class DriveFiles {
       this.#versions.clear();
       this.#enrolled = false;
       this.#serverFor = null;
-      this.#lastSeenWorkspaceKey = this.#workspaceKey(workspaces.resolve(""));
+      const resolved = workspaces.resolve("");
+      this.#lastSeenWorkspaceKey = this.#workspaceKey(resolved);
+      const workspace = resolved.status === "ready" ? resolved.workspace : null;
+      const isStandard = !workspace || (workspace.kind ?? "standard") === "standard";
+      this.#useNode = Boolean(this.#node && isStandard);
+      if (this.#node) {
+        this.#status = isStandard ? { status: "starting" } : { status: "off" };
+      }
       this.#transfers.clearSync();
       this.#changed();
       this.#wake("refresh");
@@ -418,6 +443,7 @@ export class DriveFiles {
                 return yield* Effect.fail(
                   CoreError.invalid("the install's own space stays")
                 );
+              this.#stopAutoAdopt();
               const known = this.#state?.spaces.find((entry) => entry.id === space);
               if (known?.replica)
                 yield* this.#run(node, "replicaSet", { space, checkoutPath: "" });
@@ -677,6 +703,7 @@ export class DriveFiles {
 
   #resetForWorkspaceSwitch(resolved: ReturnType<Workspaces["resolve"]>): void {
     this.#loadEpoch += 1;
+    this.#stopAutoAdopt();
     this.#hosted = empty;
     this.#system = null;
     this.#taskFiles = null;
@@ -693,11 +720,70 @@ export class DriveFiles {
     const workspace = resolved.status === "ready" ? resolved.workspace : null;
     const isStandard = !workspace || (workspace.kind ?? "standard") === "standard";
     this.#useNode = Boolean(this.#node && isStandard);
-    if (this.#node && !isStandard) {
-      this.#status = { status: "off" };
+    if (this.#node) {
+      this.#status = isStandard ? { status: "starting" } : { status: "off" };
     }
     this.#transfers.clearSync();
     this.#changed();
+  }
+
+  #stopAutoAdopt(): void {
+    if (!this.#autoAdopt) return;
+    const active = this.#autoAdopt;
+    this.#autoAdopt = null;
+    this.#ctx.runner.close(active.scope);
+  }
+
+  /**
+   * Adopts cluster files into auto-synced local folders in the background so initial listing,
+   * server spaces, and user actions never block behind bulk local disk writes.
+   */
+  #startAutoAdopt(
+    node: LocalDrivePorts,
+    plans: readonly AutoAdoptPlan[],
+    origin: string,
+    pins: ReadonlySet<string>,
+    epoch: number
+  ): void {
+    if (!this.#worker || this.#autoAdopt || plans.length === 0) return;
+    const scope = this.#ctx.runner.child(this.#worker.scope);
+    const task = { scope, epoch, dirty: false };
+    this.#autoAdopt = task;
+    this.#ctx.runner.fork(
+      Effect.gen({ self: this }, function* () {
+        let adopted = 0;
+        for (const plan of plans) {
+          if (epoch !== this.#loadEpoch || !this.#useNode) return;
+          const candidates =
+            plan.candidates ??
+            (yield* this.#listSpace(node, plan.spaceId, "newest", pins, MAX_FILES).pipe(
+              Effect.orElseSucceed(() => [] as DriveFile[])
+            ));
+          if (epoch !== this.#loadEpoch || !this.#useNode) return;
+          const counts = yield* this.#adoptFromCluster(
+            node,
+            plan.spaceId,
+            candidates,
+            origin,
+            { epoch, bestEffort: true }
+          ).pipe(Effect.orElseSucceed(() => null));
+          if (counts) adopted += counts.adopt;
+        }
+        if (epoch === this.#loadEpoch && this.#useNode && (adopted > 0 || task.dirty)) {
+          this.#wake("change");
+        }
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (this.#autoAdopt === task) {
+              this.#autoAdopt = null;
+              this.#ctx.runner.close(scope);
+            }
+          })
+        )
+      ),
+      scope
+    );
   }
 
   /** Reads the node, and the server's sources when they are due (`#serverFor`); one that fails keeps what it showed. */
@@ -707,6 +793,7 @@ export class DriveFiles {
       const account = yield* this.#ctx.session.account().pipe(Effect.option);
       if (epoch !== this.#loadEpoch) return;
       if (Option.isNone(account)) {
+        this.#stopAutoAdopt();
         this.#nodeFiles = [];
         this.#nodeSpaces = [];
         this.#changed();
@@ -734,6 +821,7 @@ export class DriveFiles {
         yield* this.#loadNode(this.#node, epoch);
         if (epoch !== this.#loadEpoch) return;
       } else if (this.#node && !isStandard) {
+        this.#stopAutoAdopt();
         this.#nodeFiles = [];
         this.#nodeSpaces = [];
         this.#devices = [];
@@ -783,7 +871,9 @@ export class DriveFiles {
         return;
       }
       let state = read.success;
+      const prevRoot = this.#state?.localRoot ?? "";
       this.#state = state;
+      if (state.localRoot !== prevRoot) this.#changed();
       if (
         state.status === "error" &&
         this.#restartDue &&
@@ -830,7 +920,16 @@ export class DriveFiles {
       this.#devices = share(this.#devices, devicesOf(state, listed.success.files));
       if (this.#origin && !this.#devices.some((device) => device.id === this.#origin))
         this.#origin = null;
+      const prevStatus = this.#status.status;
       this.#setStatus({ status: "ready" });
+      if (prevStatus === "ready") this.#changed();
+      this.#startAutoAdopt(
+        node,
+        listed.success.adopt,
+        state.origin,
+        new Set(state.pins),
+        epoch
+      );
     });
   }
 
@@ -852,7 +951,10 @@ export class DriveFiles {
   #listNode(
     node: LocalDrivePorts,
     state: LocalDriveState
-  ): Effect.Effect<{ spaces: DriveSpace[]; files: DriveFile[] }, CoreError> {
+  ): Effect.Effect<
+    { spaces: DriveSpace[]; files: DriveFile[]; adopt: AutoAdoptPlan[] },
+    CoreError
+  > {
     return Effect.gen({ self: this }, function* () {
       const listed = listedSpaces(state);
       const spaces = listed.map((space) => spaceToDrive(space, state));
@@ -863,30 +965,30 @@ export class DriveFiles {
           : state.origin;
       const policy = origin !== state.origin ? `origin=${origin}` : this.#policy;
       const files: DriveFile[] = [];
+      const adopt: AutoAdoptPlan[] = [];
       for (const space of listed) {
-        // A space this device publishes and keeps in sync takes the cluster's files as they appear, path by path:
-        // never a path this device deleted (its own tombstone reads as an empty slot to fill).
-        if (space.sourcePath && space.autoAdopt && !space.sourcePaused) {
-          const candidates = yield* this.#listSpace(
-            node,
-            space.id,
-            "newest",
-            pins,
-            MAX_FILES
-          );
-          yield* this.#adoptFromCluster(node, space.id, candidates, state.origin);
-        }
-        files.push(
-          ...(yield* this.#listSpace(
-            node,
-            space.id,
-            policy,
-            pins,
-            MAX_FILES - files.length
-          ))
+        const spaceFiles = yield* this.#listSpace(
+          node,
+          space.id,
+          policy,
+          pins,
+          MAX_FILES - files.length
         );
+        files.push(...spaceFiles);
+        // A space this device publishes and keeps in sync takes the cluster's files as they appear,
+        // adopted asynchronously after the listing is shown so bulk sync never stalls the UI.
+        if (space.sourcePath && space.autoAdopt && !space.sourcePaused) {
+          if (policy === "newest") {
+            const candidates = spaceFiles.filter(
+              (file) => (file.versionCount ?? 1) === 1 && file.deviceId !== state.origin
+            );
+            if (candidates.length > 0) adopt.push({ spaceId: space.id, candidates });
+          } else {
+            adopt.push({ spaceId: space.id });
+          }
+        }
       }
-      return { spaces, files };
+      return { spaces, files, adopt };
     });
   }
 
@@ -927,7 +1029,8 @@ export class DriveFiles {
     node: LocalDrivePorts,
     space: string,
     files: readonly DriveFile[],
-    origin: string
+    origin: string,
+    options?: { epoch?: number; bestEffort?: boolean }
   ): Effect.Effect<DriveAdoptionCounts, CoreError> {
     return Effect.gen({ self: this }, function* () {
       const counts: DriveAdoptionCounts = {
@@ -936,7 +1039,11 @@ export class DriveFiles {
         differing: 0,
         skipped: 0,
       };
+      const epoch = options?.epoch;
+      const bestEffort = options?.bestEffort === true;
       for (const file of files) {
+        if (epoch !== undefined && (epoch !== this.#loadEpoch || !this.#useNode))
+          return counts;
         if ((file.versionCount ?? 1) > 1) {
           counts.differing += 1;
           continue;
@@ -946,18 +1053,40 @@ export class DriveFiles {
           continue;
         }
         const path = fullPath(file);
-        const versions = yield* this.#run(node, "versions", { space, path });
-        if (versions.some((v) => v.kind === "tombstone" && attestedBy(v, origin))) {
+        const versionsResult = yield* this.#run(node, "versions", { space, path }).pipe(
+          Effect.result
+        );
+        if (Result.isFailure(versionsResult)) {
+          if (bestEffort) {
+            counts.skipped += 1;
+            continue;
+          }
+          return yield* Effect.fail(versionsResult.failure);
+        }
+        if (epoch !== undefined && (epoch !== this.#loadEpoch || !this.#useNode))
+          return counts;
+        if (
+          versionsResult.success.some(
+            (v) => v.kind === "tombstone" && attestedBy(v, origin)
+          )
+        ) {
           counts.skipped += 1;
           continue;
         }
-        const adopted = yield* this.#run(node, "adopt", {
+        const adoptedResult = yield* this.#run(node, "adopt", {
           space,
           path,
           select: `origin=${file.deviceId}`,
           automatic: true,
-        });
-        if (adopted.skipped) counts.skipped += 1;
+        }).pipe(Effect.result);
+        if (Result.isFailure(adoptedResult)) {
+          if (bestEffort) {
+            counts.skipped += 1;
+            continue;
+          }
+          return yield* Effect.fail(adoptedResult.failure);
+        }
+        if (adoptedResult.success.skipped) counts.skipped += 1;
         else counts.adopt += 1;
       }
       return counts;
@@ -1170,6 +1299,8 @@ export class DriveFiles {
       const space = this.#nodeSpaces.find((entry) => entry.id === spaceId);
       if (!state || !space)
         return yield* Effect.fail(new CoreError("not_found", "No such space."));
+      this.#stopAutoAdopt();
+      const epoch = this.#loadEpoch;
       // What the write will do is decided before it runs: paths only other devices have land, and paths the cluster
       // disagrees about are left and recorded as failed, so the history can retry them with the cluster's copy.
       const files = this.#nodeFiles.filter((file) => file.spaceId === spaceId);
@@ -1194,7 +1325,8 @@ export class DriveFiles {
             node,
             spaceId,
             candidates,
-            state.origin
+            state.origin,
+            { epoch }
           );
         }
       } else {

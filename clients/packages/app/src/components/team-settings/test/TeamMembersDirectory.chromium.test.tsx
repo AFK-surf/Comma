@@ -5,7 +5,7 @@ import type { TeamAdminMemberPage } from "@comma/core-client";
 import { CommaI18nProvider, useCommaMessages } from "@comma/i18n/react";
 import { cleanup, render, screen } from "@comma/test-utils/render";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { commands, page } from "vitest/browser";
+import { commands, page, userEvent } from "vitest/browser";
 import { TeamMembersDirectory } from "../TeamMembersDirectory";
 
 const memberPage: TeamAdminMemberPage = {
@@ -110,11 +110,7 @@ describe("TeamMembersDirectory row overflow trigger", () => {
 
     for (const dark of [false, true]) {
       document.documentElement.classList.toggle("dark", dark);
-      const btnRect = trigger.getBoundingClientRect();
-      await commands.mouseMove(
-        btnRect.left + btnRect.width / 2,
-        btnRect.top + btnRect.height / 2
-      );
+      await userEvent.hover(trigger);
       const rowBg = getComputedStyle(cell).backgroundColor;
       const btnBg = getComputedStyle(trigger).backgroundColor;
       const rowLum = renderedLuminance(rowBg, "transparent");

@@ -80,6 +80,21 @@ test("a change renders the conversation it is of, not the Home retained beside i
   }
 });
 
+function isTaskListRead(url: string) {
+  const parsed = new URL(url);
+  return (
+    parsed.pathname.endsWith("/conversations") &&
+    parsed.searchParams.get("archive") === "include"
+  );
+}
+
+function isTaskListStream(url: string) {
+  const parsed = new URL(url);
+  return (
+    parsed.pathname.endsWith("/conversations/events") && parsed.searchParams.has("with")
+  );
+}
+
 // A reply streams into Home many times a second. Each chunk renders the reply;
 // the composer, Home's rails and the conversation's menus keep what they show.
 test("a streamed chunk renders the reply, not the composer or Home's rails", async ({
@@ -100,16 +115,73 @@ test("a streamed chunk renders the reply, not the composer or Home's rails", asy
       email: "render-scope-stream@comma.local",
       token: "comma_sess_render_scope_stream",
     });
+    let sawTaskListStream = false;
+    let resolveInitialSync: (() => void) | undefined;
+    const initialSyncDone = new Promise<void>((resolve) => {
+      resolveInitialSync = resolve;
+    });
+    let awaitingPostSendSync = false;
+    const postSendListRequests = new WeakSet<object>();
+    let resolvePostSendSync: (() => void) | undefined;
+    const postSendSyncDone = new Promise<void>((resolve) => {
+      resolvePostSendSync = resolve;
+    });
+    page.on("request", (request) => {
+      const url = request.url();
+      if (
+        awaitingPostSendSync &&
+        request.method() === "GET" &&
+        url.startsWith(stub.baseUrl) &&
+        isTaskListRead(url)
+      ) {
+        postSendListRequests.add(request);
+      }
+    });
+    page.on("response", (response) => {
+      const url = response.url();
+      if (response.request().method() !== "GET" || !url.startsWith(stub.baseUrl)) {
+        return;
+      }
+      if (isTaskListStream(url)) {
+        sawTaskListStream = true;
+        return;
+      }
+      if (!isTaskListRead(url)) return;
+      if (sawTaskListStream && resolveInitialSync) {
+        const done = resolveInitialSync;
+        resolveInitialSync = undefined;
+        void response.finished().then(done);
+      }
+      if (postSendListRequests.has(response.request()) && resolvePostSendSync) {
+        const done = resolvePostSendSync;
+        resolvePostSendSync = undefined;
+        void response.finished().then(done);
+      }
+    });
+
     await page.goto("/");
+    // Let the initial task-list stream and resync settle before sending so
+    // background task-list commits cannot land inside the chunk render window.
+    await initialSyncDone;
+    await expect(page.getByTestId("home-first-principles")).toHaveAttribute(
+      "data-deck-collapsed",
+      "false"
+    );
     const content = page.getByRole("region", { name: "Content" });
     await content
       .getByRole("textbox", { name: "AI prompt" })
       .fill("Where does it stand?");
+    awaitingPostSendSync = true;
     await content.getByRole("button", { name: /^Send(?: message)?$/ }).click();
     await stub.waitForDraft();
     const draft = content.getByTestId("chat-assistant-draft");
     await expect(draft).toContainText("The rollout");
     await expect(page.getByTestId("home-tasks-rail")).toBeVisible();
+    // chatSmokeStub broadcasts a task-list invalidation on POST .../messages.
+    // Wait for that refresh and flush a preceding draft commit before counting.
+    await postSendSyncDone;
+    stub.updateStreamingDraft("The rollout is");
+    await expect(draft).toContainText("The rollout is");
 
     const chunk = await reactRenderWork(page, async () => {
       stub.updateStreamingDraft("The rollout is on track.");

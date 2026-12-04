@@ -1,0 +1,43 @@
+// The made-up data the phone's pages show without a server (comma_app_state's fixture: Lin, lin@example.com, Smoke
+// Workspace), with the finished and cancelled Tasks Home's status switcher needs and the connected apps its cards show.
+
+import "comma_app_state"
+
+///|
+/// A connected app's card on Home (PlatformCard): its name, its icon's export name (iconRegistry.ts), how many
+/// suggested tasks it holds, and the account it is connected as where the app is connected more than once
+/// (`connectionLabel`; "" none).
+pub struct Platform {
+  name : String
+  icon : String
+  count : Int
+  account : String
+}
+
+///|
+/// The apps Lin has connected, as Home's carousel shows them.
+pub fn fixture_platforms() -> Array[Platform] {
+  [
+    Platform::{ name: "Slack", icon: "SlackBrandIcon", count: 3, account: "" },
+    Platform::{ name: "GitHub", icon: "GithubBrandIcon", count: 2, account: "lin-example" },
+    Platform::{ name: "Linear", icon: "LinearBrandIcon", count: 0, account: "" },
+    Platform::{ name: "Notion", icon: "NotionBrandIcon", count: 1, account: "" },
+  ]
+}
+
+///|
+/// The workspace's Tasks on the phone: comma_app_state's, then some done and cancelled.
+pub fn mobile_tasks() -> Array[comma_app_state::TaskItem] {
+  let now = comma_app_state::fixture_now_ms
+  let out = comma_app_state::fixture_tasks()
+  let more = [
+    comma_app_state::TaskItem::{ id: "t-notes", title: "整理周会纪要并发给 Kai 和 Mia", state: comma_app_state::TaskState::NeedsReview, assignee: "p-lin", priority: 2, updated_ms: now - 3600000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-deck", title: "Draft the launch deck for Smoke Workspace", state: comma_app_state::TaskState::Done, assignee: "p-lin", priority: 2, updated_ms: now - 7200000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-invoice", title: "核对 11 月发票", state: comma_app_state::TaskState::Done, assignee: "p-mia", priority: 1, updated_ms: now - 90000000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-venue", title: "Book a venue for the team offsite", state: comma_app_state::TaskState::Cancelled, assignee: "p-kai", priority: 1, updated_ms: now - 100000000L, report: "" },
+  ]
+  for t in more {
+    out.push(t)
+  }
+  out
+}

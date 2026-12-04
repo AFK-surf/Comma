@@ -18,6 +18,13 @@ import {
   CopilotBrandIcon,
   SparklesIcon,
 } from "../icons";
+import {
+  CursorProviderLogo,
+  DevinProviderLogo,
+  HermesProviderLogo,
+  KiroProviderLogo,
+  PiProviderLogo,
+} from "../provider-brand-logos";
 
 const icons = {
   comma: CommaMark,
@@ -37,6 +44,12 @@ const icons = {
   opencode: OpencodeBrandIcon,
   vercel: VercelBrandIcon,
   "github-copilot": CopilotBrandIcon,
+  pi: PiProviderLogo,
+  cursor: CursorProviderLogo,
+  devin: DevinProviderLogo,
+  cognition: DevinProviderLogo,
+  hermes: HermesProviderLogo,
+  kiro: KiroProviderLogo,
 };
 
 /** Whether `brand` has its own mark rather than the generic sparkles. */

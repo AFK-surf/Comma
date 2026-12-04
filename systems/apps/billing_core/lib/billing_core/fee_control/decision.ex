@@ -25,5 +25,6 @@ defmodule BillingCore.FeeControl.Decision do
             cap_remaining_credits: nil,
             authorized_at: nil,
             binding_version: nil,
-            settlement: nil
+            settlement: nil,
+            grant_pending: false
 end

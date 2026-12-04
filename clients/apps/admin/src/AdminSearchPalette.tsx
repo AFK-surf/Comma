@@ -9,16 +9,18 @@ import type { AdminLookupResult } from "./adminApi";
 import type { AdminSection } from "./adminNavigation";
 import { useAdminCommand, useAdminState } from "./adminRuntime";
 import type { SearchModel } from "./adminSearch";
-import { displayText } from "./adminUi";
+import { displayText, humanizeStatus } from "./adminUi";
 
-/** ⌘K: find an account by email or by any id it is known by, or go to a section. */
+/** ⌘K: find an account or an Organization by email, slug, name or any id it is known by, or go to a section. */
 export function AdminSearchPalette({
   model,
+  onOpenOrganization,
   onOpenSection,
   onOpenUser,
   sections,
 }: {
   model: SearchModel;
+  onOpenOrganization: (orgId: string) => void;
   onOpenSection: (section: AdminSection) => void;
   onOpenUser: (userId: string) => void;
   sections: ReadonlyArray<{ readonly label: string; readonly section: AdminSection }>;
@@ -50,22 +52,53 @@ export function AdminSearchPalette({
           value: `user:${result.user.id}`,
         }))
       : [];
+  const organizations: CommandPaletteItem[] =
+    results.status !== "ready"
+      ? []
+      : results.organizationsUnavailable
+        ? [
+            {
+              disabled: true,
+              subtitle: messages.admin_search_orgs_unavailable_body(),
+              title: messages.admin_search_orgs_unavailable(),
+              value: "notice:organizations",
+            },
+          ]
+        : results.organizations.map((organization) => ({
+            meta: humanizeStatus(organization.status),
+            subtitle: organization.slug,
+            title: organization.name,
+            value: `org:${organization.id}`,
+          }));
   const groups: CommandPaletteGroup[] = [
     { heading: messages.admin_search_accounts(), id: "accounts", items: accounts },
+    {
+      heading: messages.admin_search_organizations(),
+      id: "organizations",
+      items: organizations,
+    },
     { heading: messages.admin_search_sections(), id: "sections", items: sectionItems },
   ];
 
   return (
     <CommandPalette
       closeLabel={messages.admin_close()}
+      // The palette shows only the title to sighted operators (the description is for screen readers): a failed
+      // search, or CFT not answering, is the title, never "Nothing found".
       emptyDescription={
+        results.status === "error" ||
+        (results.status === "ready" && results.organizationsUnavailable) ||
+        needle.length >= 2
+          ? undefined
+          : messages.admin_search_hint()
+      }
+      emptyTitle={
         results.status === "error"
           ? results.message
-          : needle.length < 2
-            ? messages.admin_search_hint()
-            : undefined
+          : results.status === "ready" && results.organizationsUnavailable
+            ? messages.admin_search_orgs_unavailable_empty()
+            : messages.admin_search_empty()
       }
-      emptyTitle={messages.admin_search_empty()}
       footerHints={[
         { keys: ["↑", "↓"], label: messages.admin_search_navigate() },
         { keys: ["↵"], label: messages.admin_search_open() },
@@ -81,7 +114,8 @@ export function AdminSearchPalette({
         run(model.setOpen(false));
         const [kind, id] = splitValue(item.value);
         if (kind === "user") onOpenUser(id);
-        else onOpenSection(id as AdminSection);
+        else if (kind === "org") onOpenOrganization(id);
+        else if (kind === "section") onOpenSection(id as AdminSection);
       }}
       open={open}
       placeholder={messages.admin_search_placeholder()}

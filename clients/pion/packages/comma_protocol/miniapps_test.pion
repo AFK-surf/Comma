@@ -1,0 +1,86 @@
+import "json"
+import "tar"
+
+fn archive(files : Array[(String, String)]) -> Bytes {
+  let entries : Array[tar::Entry] = []
+  for f in files {
+    let data = f.1.to_bytes()
+    entries.push(tar::Entry::new(tar::Header::new(f.0, data.length().to_int64()), data))
+  }
+  match tar::write_all(entries) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+test "mini app bundle: regular files land with their types, a path leaving the archive never does" {
+  let tar_bytes = archive([("index.html", "<h1>hi</h1>"), ("./assets/app.js", "1"), ("../evil.js", "x"), ("a/../../b.js", "y"), ("style.CSS", "s")])
+  match mini_app_bundle(tar_bytes) {
+    Ok(files) => {
+      debug_assert(files.length() == 3, "three files: " + files.length().to_string())
+      debug_assert(files[0].path == "index.html" && files[0].mime == "text/html", "index")
+      debug_assert(files[1].path == "assets/app.js" && files[1].mime == "text/javascript", "./ stripped")
+      debug_assert(files[2].mime == "text/css", "extension case")
+      debug_assert(mini_app_bundle_file(files, "/assets/app.js").is_some(), "by path")
+      debug_assert(mini_app_bundle_file(files, "../evil.js").is_none(), "traversal skipped")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "mini app bundle: no index.html, a bad checksum or a truncated archive fail it" {
+  debug_assert(mini_app_bundle(archive([("app.js", "1")])).is_err(), "no index")
+  let good = archive([("index.html", "<p>x</p>")])
+  let bad = Bytes::new(good.length())
+  for i in 0..<good.length() {
+    bad[i] = good[i]
+  }
+  bad[0] = (88).to_byte()
+  debug_assert(mini_app_bundle(bad).is_err(), "checksum")
+  debug_assert(mini_app_bundle(good.slice(0, 515)).is_err(), "truncated")
+}
+
+test "mini app capabilities: grants, platforms, guests and links" {
+  debug_assert(mini_app_capability_of("storage.app.get").is_none(), "storage is no capability")
+  debug_assert(mini_app_capability_of("ai.decide") == Some("ai.chat"), "ai.decide")
+  debug_assert(mini_app_capability_grant("tasks.create") == Some("each"), "each")
+  debug_assert(mini_app_capability_supported("microphone", "mac", false, false), "mac mic")
+  debug_assert(!mini_app_capability_supported("location", "mac", false, false), "mac location")
+  debug_assert(!mini_app_capability_supported("camera", "ios", false, false), "phone camera")
+  debug_assert(!mini_app_capability_supported("drive.app_folder", "mac", false, true), "link has no drive")
+  debug_assert(!mini_app_capability_supported("tasks.create", "web", true, false), "guest has no tasks")
+  debug_assert(!mini_app_capability_supported("made.up", "web", false, false), "unknown")
+}
+
+test "mini app args: the broker's checks before any request" {
+  let a = fn(s : String) { json::parse(s).unwrap_or(json::Json::Null) }
+  debug_assert(mini_app_check_args("links.open", a("{\"url\":\"https://example.com/x\"}")).is_none(), "https")
+  debug_assert(mini_app_check_args("links.open", a("{\"url\":\"http://example.com\"}")).is_some(), "http")
+  debug_assert(mini_app_check_args("links.open", a("{\"url\":\"https://u:p@example.com\"}")).is_some(), "credentials")
+  debug_assert(mini_app_check_args("drive.read", a("{\"path\":\"a/../b\"}")).is_some(), "drive ..")
+  debug_assert(mini_app_check_args("drive.list", a("{\"path\":\"\"}")).is_none(), "drive root list")
+  debug_assert(mini_app_check_args("web.search", a("{\"query\":\"  \"}")).is_some(), "blank query")
+  debug_assert(mini_app_check_args("ai.decide", a("{\"state\":\"s\",\"questions\":{\"q1\":{\"type\":\"score\",\"instructions\":\"rate\",\"criteria\":[\"a\",\"b\"]}}}")).is_none(), "decide")
+  debug_assert(mini_app_check_args("ai.decide", a("{\"state\":\"s\",\"questions\":{}}")).is_some(), "no question")
+  debug_assert(mini_app_check_args("haptics", a("{\"pattern\":[3000,3000]}")).is_some(), "haptics total")
+  debug_assert(mini_app_storage_key("notes/2026-12.v1") && !mini_app_storage_key("/x") && !mini_app_storage_key(""), "keys")
+  debug_assert(mini_app_error_code("version_conflict", Some(409)) == "conflict" && mini_app_error_code("x", Some(404)) == "not_found", "codes")
+}
+
+test "mini app wire: an app, its Versions, its link and an open" {
+  let app = "{\"id\":\"a1\",\"slug\":\"standup\",\"workspace_id\":\"w\",\"name\":\"Standup Board\",\"description\":null,\"visibility\":\"workspace\",\"status\":\"active\",\"live_version\":3,\"latest_version\":3,\"capabilities\":[\"identity.basic\"],\"storage\":[\"app\",\"device\"],\"has_backend\":false,\"install\":{\"pinned_version\":null}}"
+  match decode_mini_app_detail(json::parse("{" + app.slice(1, app.length() - 1) + ",\"versions\":[{\"number\":3,\"state\":\"ready\",\"live\":true}]}").unwrap_or(json::Json::Null), "$") {
+    Ok((a, vs)) => debug_assert(a.description == "" && a.live_version == Some(3L) && a.storage == ["app", "device"] && vs.length() == 1 && vs[0].live, "detail")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_mini_app_link_read(json::parse("{\"link\":null}").unwrap_or(json::Json::Null), "$") {
+    Ok(l) => debug_assert(l.is_none(), "no link")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_mini_app_open(json::parse("{\"app\":" + app + ",\"version\":3,\"digest\":\"sha256:x\",\"viewer\":{\"id\":\"u\",\"name\":\"Lin\"}}").unwrap_or(json::Json::Null), "$") {
+    Ok(o) => debug_assert(o.version == 3L && o.digest == "sha256:x" && !o.guest && o.viewer_name == "Lin", "open")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(mini_app_runtime_headers(MiniAppVia::ViaLink("tok"), Some(2L)) == [("x-comma-app-via", "link/tok"), ("x-comma-app-version", "2")], "headers")
+  debug_assert(mini_app_bundle_path(MiniAppVia::ViaWorkspace("w"), "a1", 3L) == "/v1/comma/workspaces/w/apps/a1/versions/3/bundle", "bundle path")
+}

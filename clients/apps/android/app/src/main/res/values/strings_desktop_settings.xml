@@ -540,6 +540,8 @@
     <string name="cft_swarm_uncertain_detail">Comma 正在核对派单结果。此请求不占用在途名额。</string>
     <string name="cft_swarm_sent_details">查看请求</string>
     <string name="cft_swarm_load_more">加载更多 Swarm 请求</string>
+    <string name="cft_swarm_request_whitelist_denied">该 Swarm 仅接收已获授权成员的请求。请联系 Swarm 管理员在「访问权限」中添加你后再试。</string>
+    <string name="cft_swarm_request_forbidden">你目前无法向该 Swarm 发送请求。</string>
     <string name="cft_review_source">公司来源 · 需本人审阅</string>
     <string name="cft_review_visibility">发布后，原线程内的组织成员可以看到你的回帖。</string>
     <string name="cft_review_draft">回帖草稿</string>

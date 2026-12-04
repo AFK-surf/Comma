@@ -1,0 +1,195 @@
+// Sign-in (packages/app LoginScreen.tsx StagedLoginScreen over packages/ui login/Login.tsx, auth/styles.css): the shell
+// (`bg-primary`, centred, `24px 16px`), the stage (`max-width 360px`, `gap 20px`, `translateY(3xl)`), the Comma mark
+// (size-6xl) over the step: the address (welcome title displayXs medium, subtitle textXl quaternary, Sign in with
+// Google (lg secondary-gray, the Google mark 24), the Email field and Continue with email), or the code (Check your
+// email, the six cells `gap-md` that shake on a refusal, Resend, Use a different email); a server's refusal under the
+// button; the security check (CaptchaChallenge.tsx) a dialog over the stage.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Login.tsx VERIFICATION_CODE_LENGTH.
+pub let code_length : Int = 6
+
+///|
+/// Login.tsx DEFAULT_LOGIN_COPY's resend countdown start (resendSeconds = 60).
+pub let resend_seconds : Int = 60
+
+fn email_step(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let field = ui::Field::new(text=signals::untracked(fn() { m.email.get() }))
+  let _ = parent.box(fn(step : view::View) -> Unit {
+    let _ = step.gap(view::Live::Is(comma_tokens::space_3xl))
+    let _ = step.box(fn(top : view::View) -> Unit {
+      let _ = top.gap(view::Live::Is(comma_tokens::space_3xl))
+      let _ = top.box(fn(head : view::View) -> Unit {
+        let _ = head.lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = words_node(head, fn() { msg("auth_welcome_title") }, comma_tokens::type_scale_display_xs, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        let _ = words_node(head, fn() { msg("auth_agent_subtitle") }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_quaternary })
+      })
+      // (the Google button: lg secondary-gray, `w-full gap-lg text-sm text-secondary`, its icon slot 24)
+      let _ = top.box(fn(g : view::View) -> Unit {
+        let _ = g.gap(view::Live::Is(comma_tokens::space_sm))
+        let pending = fn() { m.login.get() == comma_app_state::LoginStage::GooglePending }
+        let _ = plain_button(g, fn() { msg("auth_sign_in_google") }, fn() { m.act(comma_app_state::AppAction::ContinueWithGoogle) }, fn(b : view::View) {
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg)).height(view::Live::Is(Some(comma_ui::Size::Lg.height()))).padding(view::Live::Is((comma_ui::Size::Lg.pad(), 0.0, comma_ui::Size::Lg.pad(), 0.0)))
+          comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().button_secondary_bg }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, insets=fn() { comma_ui::surface_insets(comma_ui::Surface::Flat, false, comma_ui::is_dark()) })
+          comma_ui::press_scale(b, comma_tokens::css_button_press_scale)
+          b.show(fn() { !pending() }, fn(x : view::View) -> Unit { let _ = google_mark_node(x, comma_tokens::space_3xl) })
+          b.show(pending, fn(x : view::View) -> Unit { let _ = comma_ui::icon_node(x, ic("LoaderIcon"), comma_tokens::space_3xl, fn() { comma_ui::colors().text_secondary }) })
+          let _ = words_node(b, fn() { msg("auth_sign_in_google") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+        })
+      })
+    })
+    // (the form: `gap-xl`; InputField "Email" (its label text-sm medium secondary over the md input), Continue)
+    let _ = step.box(fn(form : view::View) -> Unit {
+      let _ = form.gap(view::Live::Is(comma_tokens::space_xl))
+      let _ = form.box(fn(fld : view::View) -> Unit {
+        let _ = fld.gap(view::Live::Is(comma_tokens::space_sm))
+        let _ = words_node(fld, fn() { msg("auth_email_label") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+        let _ = comma_ui::input_node(fld, field, placeholder=msg("auth_email_address_placeholder"), label=msg("auth_email_label"), invalid=fn() { m.trouble.get() == comma_app_state::LoginTrouble::BadEmail }, edited=fn(s : String) { m.act(comma_app_state::AppAction::TypeEmail(s)) }, submitted=fn(s : String) { m.act(comma_app_state::AppAction::TypeEmail(s)); m.act(comma_app_state::AppAction::SubmitEmail) })
+        fld.show(fn() { m.trouble.get() == comma_app_state::LoginTrouble::BadEmail }, fn(e : view::View) -> Unit {
+          let _ = words_node(e, fn() { msg("auth_email_invalid") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+        })
+      })
+      let b = comma_ui::button_node(form, fn() { msg("auth_continue_email") }, fn() { m.act(comma_app_state::AppAction::SubmitEmail) }, size=comma_ui::Size::Md, disabled=fn() { m.email.get().trim(" ").to_string() == "" })
+      let _ = b.lies_along(view::Live::Is(view::Lies::Middle))
+      form.show(fn() { match m.trouble.get() { comma_app_state::LoginTrouble::Refused(_) => true; _ => false } }, fn(e : view::View) -> Unit {
+        let _ = words_node(e, fn() { match m.trouble.get() { comma_app_state::LoginTrouble::Refused(w) => w; _ => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      })
+    })
+  })
+}
+
+///|
+/// The code cells' shake (useErrorShake.ts over motionLoginCodeError: a unit-mass spring from `amplitude` to rest,
+/// each cell `stagger` ms after the one before) as cell `i`'s offset `ms` after the refusal.
+pub fn shake_offset(i : Int, ms : Double) -> Double {
+  let t = (ms - i.to_double() * comma_tokens::motion_login_code_error_stagger) / 1000.0
+  if t <= 0.0 {
+    return 0.0
+  }
+  let s = comma_app_state::spring_at(
+    comma_app_state::SpringConfig::{ stiffness: comma_tokens::motion_login_code_error_stiffness, damping: comma_tokens::motion_login_code_error_damping },
+    comma_app_state::SpringState::{ position: comma_tokens::motion_login_code_error_amplitude, velocity: 0.0 },
+    0.0,
+    t,
+  )
+  // (useErrorShake REST_POSITION: under 0.05 px it is at rest)
+  if s.position < 0.05 && s.position > -0.05 { 0.0 } else { s.position }
+}
+
+fn code_step(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let field = ui::Field::new()
+  let code = fn() { match m.login.get() { comma_app_state::LoginStage::Code(_, c) => c; _ => "" } }
+  let addr = fn() { match m.login.get() { comma_app_state::LoginStage::Code(a, _) => a; _ => "" } }
+  let rejected = fn() { match m.trouble.get() { comma_app_state::LoginTrouble::CodeRejected(_) => true; _ => false } }
+  let _ = parent.box(fn(step : view::View) -> Unit {
+    let _ = step.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl))
+    let _ = step.box(fn(top : view::View) -> Unit {
+      let _ = top.gap(view::Live::Is(comma_tokens::space_3xl)).width(view::Live::Is(Some(360.0)))
+      let _ = top.box(fn(head : view::View) -> Unit {
+        let _ = head.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = words_node(head, fn() { msg("auth_check_email_title") }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        let _ = words_node(head, fn() { msg("auth_enter_code_sent_to", args=[("email", addr())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+      })
+      // (the cells: `flex w-full gap-md`, each square `rounded-sm border text-xl font-medium`; filled and not active
+      // `bg-disabled text-quaternary`, else `bg-primary text-primary shadow-xs`; the border error while refused;
+      // a hidden single-line field spans the cells to take real keyboard/paste input)
+      let _ = top.box(fn(cells : view::View) -> Unit {
+        let _ = cells.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = cells.box(fn(h : view::View) -> Unit {
+          let _ = h.over(view::Live::Is(true)).alpha(view::Live::Is(0.02))
+          let t = ui::field(
+            h,
+            field,
+            label=msg("auth_verification_code_label"),
+            min_lines=1,
+            max_lines=1,
+            edited=fn(s : String) { m.act(comma_app_state::AppAction::TypeCode(s)) },
+            size_by=fn() { comma_tokens::type_scale_text_xl.size },
+            line=comma_tokens::type_scale_text_xl.line,
+            colors_by=fn() { (0L, 0L, 0L) },
+          )
+          let _ = t.fill()
+          let _ = t.ask_focus()
+        })
+        let shake = comma_ui::Eased::new(1.0)
+        cells.reacts(rejected, fn(on : Bool) -> Unit {
+          if on {
+            shake.go(cells, 0.0, 0.0, comma_tokens::ease_smooth_out)
+            shake.go(cells, 1.0, 900.0, comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 })
+          }
+        })
+        let mut i = 0
+        while i < code_length {
+          let at = i
+          let _ = cells.box(fn(c : view::View) -> Unit {
+            let filled = fn() { at < code().length() }
+            let _ = c
+            .grow(view::Live::Is(1.0))
+            .basis(view::Live::Is(Some(0.0)))
+            .aspect(view::Live::Is(1.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .points(view::Live::Is(false))
+            .offset(view::Live::By(fn() { if rejected() { (shake_offset(at, shake.shown(c) * 900.0), 0.0) } else { (0.0, 0.0) } }))
+            comma_ui::face(c, fn() { comma_tokens::radius_sm }, fn() { let k = comma_ui::colors(); if filled() { k.bg_disabled } else { k.bg_primary } }, edge=fn() { (comma_tokens::border_width_default, if rejected() { comma_ui::colors().border_error } else { comma_ui::colors().border_primary }) }, shadow=fn() { if filled() { [] } else { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } })
+            let _ = words_node(c, fn() { let s = code(); if at < s.length() { s.view(at, at + 1).to_string() } else { "" } }, comma_tokens::type_scale_text_xl, fn() { let k = comma_ui::colors(); if filled() { k.text_quaternary } else { k.text_primary } }, weight=comma_tokens::weight_medium)
+          })
+          i += 1
+        }
+      })
+    })
+    step.show(rejected, fn(e : view::View) -> Unit {
+      let _ = e.width(view::Live::Is(Some(360.0))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = words_node(e, fn() { match m.trouble.get() { comma_app_state::LoginTrouble::CodeRejected(w) => w; _ => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      let _ = comma_ui::button_node(e, fn() { msg("auth_try_again") }, fn() { m.act(comma_app_state::AppAction::RetryCode) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm)
+    })
+    let _ = step.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = words_node(r, fn() { msg("auth_code_not_received") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
+      let _ = words_node(r, fn() { msg("auth_resend_countdown", args=[("seconds", "\{resend_seconds}")]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+    })
+    let _ = comma_ui::button_node(step, fn() { msg("auth_use_different_email") }, fn() { m.act(comma_app_state::AppAction::UseDifferentEmail) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm)
+  })
+}
+
+///|
+/// The sign-in page in `root` for `m`; its dialog floats in `layer` (made in the window's root: `app_root`), else in a
+/// layer of its own in `root` (over all only where `root` is the window's root).
+pub fn login_page(root : view::View, m : comma_app_state::AppModel, layer? : comma_ui::Layer) -> Unit {
+  let layer = own_layer(root, layer)
+  let _ = root.box(fn(shell : view::View) -> Unit {
+    let _ = shell.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).moves_window(view::Live::Is(true))
+    // (the stage: `max-width 360px; gap 20px; translateY(3xl)`; Login's section `w-[360px] gap-xl`, the step's viewport
+    // `--login-stage-height: 24rem`)
+    let _ = shell.box(fn(stage : view::View) -> Unit {
+      let _ = stage.width(view::Live::Is(Some(360.0))).max_width(view::Live::Is(Some(360.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).offset(view::Live::Is((0.0, comma_tokens::space_3xl)))
+      let _ = comma_mark_node(stage, comma_tokens::space_6xl, fn() { comma_ui::colors().text_primary })
+      let _ = stage.box(fn(vp : view::View) -> Unit {
+        let _ = vp.width(view::Live::Is(Some(360.0))).height(view::Live::Is(Some(384.0)))
+        vp.show(fn() { match m.login.get() { comma_app_state::LoginStage::Code(_, _) => false; _ => true } }, fn(s : view::View) -> Unit { email_step(s, m) })
+        vp.show(fn() { match m.login.get() { comma_app_state::LoginStage::Code(_, _) => true; _ => false } }, fn(s : view::View) -> Unit { code_step(s, m) })
+      })
+    })
+  })
+  // (CaptchaChallenge.tsx: a Dialog "Security check" holding the provider's frame (`h-11xl w-full`), Cancel)
+  let check_open = signals::signal(false)
+  root.reacts(fn() { m.trouble.get() == comma_app_state::LoginTrouble::SecurityCheck }, fn(on : Bool) -> Unit { check_open.set(on) })
+  comma_ui::dialog_node(layer, check_open, fn() { msg("auth_captcha_title") }, body=fn(b : view::View) {
+    let _ = b.box(fn(fr : view::View) -> Unit {
+      let _ = fr.height(view::Live::Is(Some(comma_tokens::space_11xl))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      // (the provider's frame: the host's web view of the API's own check page, else the shield)
+      web_slot(fr, WebSlot::CaptchaSlot, fn(ph : view::View) {
+        let _ = comma_ui::icon_node(ph, ic("ShieldCheckIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().text_quaternary })
+      })
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("auth_captcha_cancel") }, fn() { check_open.set(false); m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::NoTrouble)) })
+  })
+}

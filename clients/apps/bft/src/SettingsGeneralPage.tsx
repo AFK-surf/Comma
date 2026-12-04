@@ -1,18 +1,21 @@
 import { Button } from "@comma/ui/components/Button";
 import { ChoiceList } from "@comma/ui/components/choice-list";
 import { Dropdown } from "@comma/ui/components/dropdown";
-import { useEffect, useId, useRef, useState } from "react";
+import { Toggle } from "@comma/ui/components/toggle";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import {
   BftApiError,
   type BftCli,
   type BftM2squareCountry,
   type BftM2squareRenewal,
+  type BftOrgRole,
   type BftSettingsGeneral,
+  type BftSwarmGovernance,
 } from "./api";
-import { CodeBlock, CopyButton } from "./dialogs";
+import { CodeBlock, ConfirmDialog, CopyButton, writeErrorMessage } from "./dialogs";
 import { formatRelative } from "./format";
 import { locale, messages } from "./messages";
-import { useApi } from "./resource";
+import { ResourceCacheContext, useApi, useResource } from "./resource";
 import {
   FieldError,
   FormActions,
@@ -63,6 +66,7 @@ export function organizationChanges(saved: Organization, draft: Organization) {
 export function SettingsGeneralPage({
   org,
   data,
+  role,
   onSaved,
   paymentSession,
   paymentQuoteExpired = false,
@@ -70,6 +74,8 @@ export function SettingsGeneralPage({
 }: {
   org: string;
   data: BftSettingsGeneral;
+  /** The caller's organization role; only an owner changes the governance switch. */
+  role?: BftOrgRole | undefined;
   /** Called with the saved profile, so the shell can follow a new slug. */
   onSaved: (general: BftSettingsGeneral) => void;
   paymentSession?: TeamsPaymentSession;
@@ -117,11 +123,121 @@ export function SettingsGeneralPage({
       ) : showUnmanagedBilling ? (
         <UnmanagedTeamsBilling memberCount={data.billing_policy?.member_count} />
       ) : null}
+      <SwarmGovernanceSection canChange={role === "owner"} org={org} />
       <CliSection
         cli={cli}
         onRevoke={(id) => api.revokeCliSession(org, id).then(setCli)}
       />
     </>
+  );
+}
+
+/** Why the switch was refused, in this client's words where it has its own. */
+function governanceError(error: unknown) {
+  if (error instanceof BftApiError && error.code) {
+    if (error.code === "multiple_swarm_leads" && error.swarmNames.length > 0) {
+      return t.governanceMultipleLeads(
+        error.swarmNames.join(messages.swarms.targetListSeparator)
+      );
+    }
+    const known = t.governanceErrors[error.code];
+    if (known) return known;
+  }
+  return writeErrorMessage(error);
+}
+
+/**
+ * Strict Agent Swarm governance: what it changes, and the switch. Owners and
+ * admins read it; only an owner turns it on or off, after a confirmation.
+ */
+function SwarmGovernanceSection({
+  org,
+  canChange,
+}: {
+  org: string;
+  canChange: boolean;
+}) {
+  const api = useApi();
+  const cache = useContext(ResourceCacheContext);
+  const key = `swarm-governance:${org}`;
+  const [resource, retry] = useResource(key, (signal) =>
+    api.swarmGovernance(org, signal)
+  );
+  const [written, setWritten] = useState<{
+    base: typeof resource;
+    data: BftSwarmGovernance;
+  }>();
+  const [asking, setAsking] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  if (resource.state !== "ready") {
+    return resource.state === "error" ? (
+      <FormSection title={t.governanceTitle}>
+        <p className="bft-quiet bft-quiet-inline" role="alert">
+          {t.governanceUnavailable}
+        </p>
+        <Button hierarchy="secondary-gray" onPress={retry} size="sm">
+          {messages.states.retry}
+        </Button>
+      </FormSection>
+    ) : null;
+  }
+  const strict = (written?.base === resource ? written.data : resource.data)
+    .strict_swarm_governance;
+  const close = () => {
+    if (busy) return;
+    setAsking(null);
+    setError(undefined);
+  };
+  const change = (next: boolean) => {
+    setBusy(true);
+    setError(undefined);
+    api.setSwarmGovernance(org, next).then(
+      (data) => {
+        // The page opened again shows the switch as written, not as first read.
+        cache?.set(key, data);
+        setWritten({ base: resource, data });
+        setBusy(false);
+        setAsking(null);
+      },
+      (caught: unknown) => {
+        setBusy(false);
+        setError(governanceError(caught));
+      }
+    );
+  };
+
+  return (
+    <FormSection id="swarm-governance" title={t.governanceTitle}>
+      <Toggle
+        checked={strict}
+        disabled={!canChange || busy}
+        {...(canChange ? {} : { hint: t.governanceOwnerOnly })}
+        label={t.governanceToggle}
+        onChange={(event) => setAsking(event.target.checked)}
+        size="sm"
+      />
+      <div className="bft-governance-effects">
+        <p>{t.governanceIntro}</p>
+        <ul>
+          {t.governanceEffects.map((effect) => (
+            <li key={effect}>{effect}</li>
+          ))}
+        </ul>
+      </div>
+      {asking !== null ? (
+        <ConfirmDialog
+          busy={busy}
+          confirmLabel={asking ? t.governanceOnConfirm : t.governanceOffConfirm}
+          description={asking ? t.governanceOnBody : t.governanceOffBody}
+          error={error}
+          onClose={close}
+          onConfirm={() => change(asking)}
+          title={asking ? t.governanceOnTitle : t.governanceOffTitle}
+        />
+      ) : null}
+    </FormSection>
   );
 }
 

@@ -151,6 +151,26 @@ defmodule BridgeForTeams.ProjectOAuthConnectionsTest do
       refute Map.has_key?(binding, "refresh_token")
     end
 
+    test "a privacy Swarm lists no person's own sign-in", %{org: org, project: project} do
+      binding = seed_connection(org, project, "feishu", "feishu-priv-alice", "Alice")
+      seed_connection(org, project, "notion", "Work", "Acme Workspace")
+
+      {:ok, conn} = SalixStore.OAuth.get(binding["connection_id"])
+
+      :ok =
+        SalixStore.OAuth.put(
+          binding["connection_id"],
+          Map.put(conn, "owner", "provider_user|con_1|ou_alice")
+        )
+
+      assert {:ok, [_, _]} = ProjectOAuthConnections.list_connections(org.id, project.id)
+
+      project |> Ecto.Changeset.change(kind: "privacy") |> BridgeForTeams.Repo.update!()
+
+      assert {:ok, [%{"provider" => "notion"}]} =
+               ProjectOAuthConnections.list_connections(org.id, project.id)
+    end
+
     test "cross-org project is rejected", %{project: project} do
       {:ok, other_org} = Orgs.create_org(%{name: "Other", slug: "other-proj-oauth"})
 

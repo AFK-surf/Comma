@@ -17,16 +17,13 @@ private def successful (result : Term) : Bool :=
   valueOf result "error" != a "true" &&
     ![b "async_running", b "running", b "failed", b "error", b "guidance"].contains (valueOf result "status")
 
--- A pre-contract binding cannot settle or ACK accepted work. Its tool result
--- remains on the ordinary result path; do not infer the new fence from old data.
+/-- A binding of the reply that may end the activation: its assistant message
+after the ACK it was made under, its call, and the outcome of its `end_turn`. -/
 private def validBinding (binding : Term) : Bool :=
-  let sources := binding.get (b "context_source_message_ids")
-  let source := binding.get (b "source_message_id")
   let id := binding.get (b "assistant_id")
   let ack := binding.get (b "last_ack_message_id")
   let call := binding.get (b "tool_call_id")
-  sources.isList && (wrap sources).contains source && source.isBinary && source != b "" &&
-    id.isInteger && ack.isInteger && integerValue id > integerValue ack &&
+  id.isInteger && ack.isInteger && integerValue id > integerValue ack &&
     call.isBinary && call != b "" && [b "done", b "blocked"].contains (binding.get (b "outcome"))
 
 def isWake (id event : Term) : Bool :=
@@ -60,22 +57,55 @@ private def terminalEvents (sid hwm kind details : Term) : List Term :=
    .map [(b "type", b "ack"), (b "session_id", sid), (b "last_ack_message_id", hwm)],
    .map [(b "type", b "status"), (b "session_id", sid), (b "status", b "idle")]]
 
-/-- A stopped activation can finish without a provider destination. Only the
-materialized transcript is acknowledged; queued inputs and accepted calls stay
-owned by their existing lifecycles. No notification attempt is fabricated. -/
+private def text (value : Term) : KernelM String := do
+  match ← stringChars value with
+  | .binary raw => return String.fromUTF8? raw |>.getD ""
+  | _ => return ""
+
+def resolvedAs (sid key outcome : Term) : Term :=
+  .map [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", sid),
+    (b "obligation_key", key), (b "outcome", outcome)]
+
+/-- The ledger entries a stopped activation leaves: every person and owed card
+still open, each with its outcome. -/
+def leftEvents (sid : Term) (open_ : List Term) (outcome : Term) : List Term :=
+  open_.map (fun entry => resolvedAs sid (entry.get (b "key"))
+    (if entry.get (b "kind") == b "task_card" then b "abandoned" else outcome))
+
+/-- What a runaway retirement abandons besides the ledger: an uncommitted
+visible reply and its repair. -/
+def abandonEvents (sid intent repair : Term) : List Term :=
+  (if intent.isMap then [Term.map
+    [(b "type", b "visible_reply_aborted"), (b "session_id", sid),
+     (b "idempotency_key", obligationValue intent "idempotency_key")]] else []) ++
+  (if repair.isMap then [Term.map
+    [(b "type", b "visible_reply_repair"), (b "session_id", sid), (b "status", b "aborted")]] else [])
+
+/-- A stopped activation with no person to notify settles locally: nobody of it
+has a reply destination, so each is `unreachable`. Owed Task cards are
+abandoned. No notification attempt is fabricated. -/
 def guardLocalSettlement (state : Term) : KernelM Term := do
-  if ← RoundQuery.runawayRetirementPending state then return nil
   if !(← RoundQuery.guardDispositionPending state) then return nil
-  let hasTarget := (← RoundQuery.guardDispositionBinding state (← field state "next_message_id")).isMap
-  if hasTarget && ((← RoundQuery.failureReason state) != b "guard" ||
-      (← RoundQuery.guardCleanupTargets state).isList) then return nil
+  let reason ← RoundQuery.failureReason state
+  let people ← RoundQuery.ledgerPeople state
+  if people.any (fun entry => !(wrap (entry.get (b "targets"))).isEmpty) then return nil
+  let runaway := reason == b "runaway"
+  if !runaway && (← StateQuery.pendingVisibleReply state) then return nil
   let hwm ← sub (← field state "next_message_id") (i 1)
-  let details := Term.map [(b "failure_reason", ← RoundQuery.failureReason state),
+  let details := Term.map [(b "failure_reason", reason),
     (b "context_source_message_ids", ← RoundQuery.currentSourceIds state),
-    (b "notification_outcome", b "unavailable"),
-    (b "notification_reason", b (if hasTarget then "foreign_work_prevents_safe_notification" else "no_destination")),
+    (b "source_message_ids", ← RoundQuery.currentSourceIds state),
+    (b "consecutive_unsettled_rounds", ← unsettledCount state),
+    (b "unreachable", list (people.map (fun entry => entry.get (b "key")))),
+    (b "notification_outcome", b "unavailable"), (b "notification_reason", b "no_destination"),
     (b "outcome", b "blocked")]
-  return list (terminalEvents (← field state "session_id") hwm (b "runtime_failure_disposed") details)
+  let sid ← field state "session_id"
+  let open_ ← ledgerOpen state
+  let intent ← field state "visible_reply_intent"
+  let repair ← field state "visible_reply_repair"
+  let abandon := if runaway then abandonEvents sid intent repair else []
+  return list (leftEvents sid open_ (b "unreachable") ++ abandon ++ terminalEvents sid hwm
+    (b (if runaway then "runtime_runaway_retired" else "runtime_failure_disposed")) details)
 
 def terminal (state record result : Term) (events : List Term) : KernelM Term := do
   let binding := valueOf record "terminal_reply"
@@ -102,8 +132,8 @@ def terminal (state record result : Term) (events : List Term) : KernelM Term :=
     (if onboarding then b "channel_onboarding_settled" else b "terminal_reply_delivered") details)
 
 def onboarding (state : Term) (results events : List Term) (router : Bool) : KernelM Term := do
-  let scope ← RoundQuery.sourceScope state
-  if !scope.isMap || !(← RoundQuery.channelOnboardingOrigin (scope.get (b "trusted_origin"))) || !router then return nil
+  let scope ← RoundQuery.onboardingScope state
+  if !scope.isMap || !router then return nil
   let source ← RoundQuery.onboardingSourceMessageId state (scope.get (b "source_message_id"))
   if !source.isInteger then return nil
   let next ← project state events
@@ -113,7 +143,7 @@ def onboarding (state : Term) (results events : List Term) (router : Bool) : Ker
     (← RoundQuery.onboardingSendCompleted next (← field state "last_ack_message_id")).truthy ||
     results.any (fun result => RoundQuery.onboardingSendTools.contains (valueOf result "name") &&
       ![b "running", b "async_running"].contains (valueOf result "status"))
-  if !exhausted || (← RoundQuery.sourceScope next) != scope || !(← ready next) ||
+  if !exhausted || (← RoundQuery.onboardingScope next) != scope || !(← ready next) ||
     (← RoundQuery.replyRunning next).truthy then return nil
   let sid ← field state "session_id"
   let details := Term.map [(b "source_message_id", scope.get (b "source_message_id")),
@@ -121,93 +151,167 @@ def onboarding (state : Term) (results events : List Term) (router : Bool) : Ker
   return list (events ++ [completedRepair sid] ++
     terminalEvents sid (← sub nextId (i 1)) (b "channel_onboarding_settled") details)
 
-/-- Reserve the only runtime failure notification for a stopped activation. The projection survives transcript compaction; it is not authority
-for any other destination or for a second provider dispatch. -/
-private def guardPrepare (state binding : Term) : KernelM Term := do
-  if !(← RoundQuery.guardDispositionPending state) then return nil
-  if !validBinding binding || binding.get (b "outcome") != b "blocked" then return nil
-  let expected ← RoundQuery.guardDispositionBinding state (binding.get (b "assistant_id"))
-  if !expected.isMap || binding.get (b "kind") != expected.get (b "kind") then return nil
-  if binding.get (b "assistant_id") != (← field state "next_message_id") then return nil
-  if !(← RoundQuery.bindingMatches state binding).truthy then return nil
-  let billing ← billingFailureReason state
-  return .map [(b "type", b "session_event"), (b "session_id", ← field state "session_id"),
-    (b "kind", b "runtime_failure_reply_attempted"), (b "source", b "internal_runtime"),
-    (b "event", if (← RoundQuery.failureReason state) == b "model" then (binding.put (b "failure_reason") (b "model")).put (b "billing_reason") billing else binding)]
+/-- The reservation's commit: each person without a destination resolved
+`unreachable`, then the attempt fact. -/
+def prepareEvents (sid : Term) (unreachable : List Term) (attempt : Term) : List Term :=
+  unreachable.map (fun key => resolvedAs sid key (b "unreachable")) ++
+    [.map [(b "type", b "session_event"), (b "session_id", sid), (b "kind", b "runtime_failure_reply_attempted"),
+      (b "source", b "internal_runtime"), (b "event", attempt)]]
 
-/-- Restart owns cancellation of the committed attempt's orphaned local work.
-The caller excludes live dispatch owners first. Callback records remain present
-until their capability request has synchronized its terminal state. -/
-def guardCleanupEvents (state args : Term) : KernelM Term := do
-  let .tuple [result, now] := args | fail "function_clause"
-  let attempt ← field state "runtime_failure_reply"
-  if !attempt.isMap || !now.isInteger then return nil
-  if attempt.get (b "failure_reason") == b "model" then
-    let id := attempt.get (b "tool_call_id")
-    let .tuple [.atom "ok", record] ← resolveResult state id | return list []
-    if valueOf record "status" != b "running" then return list []
-    let known := result != nil && valueOf result "id" == id && valueOf result "status" == b "completed" && successful result
-    return list [.map [(b "type", b (if known then "async_tool_call_completed" else "async_tool_call_failed")),
-      (b "session_id", ← field state "session_id"), (b "tool_call_id", id),
-      (b "result", result), (b "error_class", b "runtime_failure_notification_unknown"), (b "completed_at", now)]]
-  let targets ← RoundQuery.guardCleanupTargets state
-  if !targets.isList then return nil
+/-- Reserve the runtime failure notices of a stopped activation: one for each
+person with a reply destination, sent to that person's own destination. A
+person without one is `unreachable`. The projection survives transcript
+compaction; it is not authority for any other destination or a second dispatch. -/
+def guardPrepare (state aid : Term) : KernelM Term := do
+  if !(← RoundQuery.guardDispositionPending state) then return nil
+  let people ← RoundQuery.ledgerPeople state
+  let reachable := people.filter (fun entry => !(wrap (entry.get (b "targets"))).isEmpty)
+  if reachable.isEmpty then return nil
   let sid ← field state "session_id"
-  let events := (wrap targets).map (fun id =>
-    if result != nil && valueOf result "id" == id && valueOf result "status" == b "completed" && successful result then
+  let reason ← RoundQuery.failureReason state
+  let notices ← reachable.zipIdx.mapM (fun (entry, k) => do
+    let target := (wrap (entry.get (b "targets"))).headD nil
+    return Term.map [(b "key", entry.get (b "key")), (b "reply_target", target),
+      (b "tool_call_id", b s!"runtime-failure-reply:{← text sid}:{← text aid}:{k}")])
+  let unreachable := (people.filter (fun entry => (wrap (entry.get (b "targets"))).isEmpty)).map
+    (fun entry => entry.get (b "key"))
+  let billing ← billingFailureReason state
+  let attempt := Term.map [(b "kind", b "ledger"), (b "agent_id", ← field state "agent_id"),
+    (b "session_id", sid), (b "assistant_id", aid),
+    (b "last_ack_message_id", ← field state "last_ack_message_id"),
+    (b "context_source_message_ids", ← RoundQuery.currentSourceIds state),
+    (b "tool_call_id", b s!"runtime-failure-reply:{← text sid}:{← text aid}"),
+    (b "failure_reason", reason), (b "billing_reason", billing), (b "outcome", b "blocked"),
+    (b "notices", list notices)]
+  return .map [(b "attempt", attempt), (b "events", list (prepareEvents sid unreachable attempt))]
+
+/-- The call ids of the reserved notices. -/
+def noticeIds (attempt : Term) : List Term :=
+  (wrap (attempt.get (b "notices"))).map (fun notice => notice.get (b "tool_call_id"))
+
+/-- The result among `results` of call `id`, when it completed successfully. -/
+def completedResult (results : List Term) (id : Term) : Term :=
+  match results.find? (fun result => valueOf result "id" == id) with
+  | some result => if valueOf result "status" == b "completed" && successful result then result else nil
+  | none => nil
+
+/-- The terminal events of notices that a restart found still running. -/
+def cleanupNotices (sid : Term) (stale results : List Term) (now : Term) : List Term :=
+  stale.map (fun id =>
+    let result := completedResult results id
+    Term.map [(b "type", b (if result != nil then "async_tool_call_completed" else "async_tool_call_failed")),
+      (b "session_id", sid), (b "tool_call_id", id), (b "result", result),
+      (b "error_class", b "runtime_failure_notification_unknown"), (b "completed_at", now)])
+
+/-- A guard ends the open activation's running local calls. -/
+def cleanupCancels (sid : Term) (targets results : List Term) (now : Term) : List Term :=
+  targets.map (fun id =>
+    let result := completedResult results id
+    if result != nil then
       Term.map [(b "type", b "async_tool_call_completed"), (b "session_id", sid),
         (b "tool_call_id", id), (b "result", result), (b "completed_at", now)]
     else Term.map [(b "type", b "async_tool_call_cancelled"), (b "session_id", sid),
       (b "tool_call_id", id), (b "cancelled_at", now),
       (b "cancel_reason", b "Runtime guard ended this local execution; external completion and cleanup remain unconfirmed.")])
-  return list events
 
-/-- Complete a committed runtime failure attempt without retrying its send.
-The host supplies the actual terminal result, or nil only after excluding its
-live dependency. New input is never acknowledged by this failure receipt. -/
-def guardSettlement (state result : Term) (events : List Term) : KernelM Term := do
+/-- Restart owns cancellation of the committed attempt's orphaned local work.
+The caller excludes live dispatch owners first. Callback records remain present
+until their capability request has synchronized its terminal state. -/
+def guardCleanupEvents (state args : Term) : KernelM Term := do
+  let .tuple [given, now] := args | fail "function_clause"
+  let attempt ← field state "runtime_failure_reply"
+  if !attempt.isMap || !now.isInteger then return nil
+  let sid ← field state "session_id"
+  let results := if given.isList then wrap given else if given == nil then [] else [given]
+  -- A notice still recorded as running after restart: its delivery is unknown.
+  let stale ← (noticeIds attempt).filterM (fun id => do
+    let .tuple [.atom "ok", record] ← resolveResult state id | return false
+    return valueOf record "status" == b "running")
+  let notices := cleanupNotices sid stale results now
+  if attempt.get (b "failure_reason") != b "guard" then return list notices
+  let targets ← RoundQuery.guardCleanupTargets state
+  return list (notices ++ cleanupCancels sid (wrap targets) results now)
+
+private def running (result : Term) : Bool :=
+  [b "running", b "async_running"].contains (valueOf result "status")
+
+/-- Complete a committed runtime failure attempt without retrying its sends.
+Each delivered notice already answered its person's entry; every other noticed
+person is resolved `notified` with an unknown delivery, so each person of the
+activation has an outcome before the ACK. The host supplies the actual terminal
+results, or none only after excluding their live dependency. New input is never
+acknowledged by this failure receipt. -/
+def guardSettlement (state : Term) (results events : List Term) : KernelM Term := do
   let binding ← field state "runtime_failure_reply"
   if !validBinding binding || binding.get (b "agent_id") != (← field state "agent_id") ||
       binding.get (b "session_id") != (← field state "session_id") then return nil
   if (binding.get (b "notification_outcome")).isBinary then return nil
+  let ids := noticeIds binding
+  if results.any (fun result => !ids.contains (valueOf result "id") || running result) then return nil
   let model := binding.get (b "failure_reason") == b "model"
-  let callId := binding.get (b "tool_call_id")
-  if result != nil && valueOf result "id" != callId then return nil
-  if result != nil && [b "running", b "async_running"].contains (valueOf result "status") then return nil
+  let runaway := binding.get (b "failure_reason") == b "runaway"
+  let sid ← field state "session_id"
   let next ← project state events
-  let workRemains := (← RoundQuery.replyRunning next).truthy ||
-    integerValue (← ReplyQuery.blockingObligationCount next) > 0 || (← StateQuery.pendingVisibleReply next)
-  if !model && workRemains then return nil
+  let calls := (← field next "async_tool_calls").default empty
+  if ids.any (fun id => (calls.get id).get (b "status") == b "running") then return nil
+  let open_ := (← ledgerOpen next).map (fun entry => entry.get (b "key"))
+  let noticed := (wrap (binding.get (b "notices"))).map (fun notice => notice.get (b "key"))
+  let undelivered := noticed.filter (fun key => open_.contains key)
+  let refused := !results.isEmpty && results.all (fun result => valueOf result "status" == b "guidance")
+  let resolutions := undelivered.map (fun key => resolvedAs sid key (b "notified"))
+  let events := events ++ resolutions
+  let next ← project state events
+  let intent ← field next "visible_reply_intent"
+  let repair ← field next "visible_reply_repair"
+  let abandon := if runaway then abandonEvents sid intent repair else []
   let aid := binding.get (b "assistant_id")
+  -- Only the stopped activation's own entries: later input keeps its entries.
+  let remaining := (← ledgerOpen next).filter (fun entry =>
+    match entry.get (b "message_id") with
+    | .integer opened => opened ≤ integerValue aid
+    | _ => true)
+  -- A person with no destination cannot be notified, after a model failure
+  -- too: they are `unreachable`, never a silent fence. A model failure keeps
+  -- only owed Task cards for its resumption.
+  let left := leftEvents sid (if model then Presentation.peopleOf remaining else remaining) (b "unreachable")
+  let events := events ++ abandon ++ left
+  let next ← project state events
+  let owed := (← ledgerOpen next).any (fences (integerValue aid))
+  let workRemains := (← RoundQuery.replyRunning next).truthy || owed || (← StateQuery.pendingVisibleReply next)
+  if !model && workRemains then return nil
   if integerValue (← field next "last_ack_message_id") ≥ integerValue aid then return list events
   let messages ← StateQuery.properList ((← field next "messages").default (list []))
+  -- The notices' own completions are this attempt's tail, not later input.
   let laterInputs := messages.filter (fun message =>
     integerValue (valueOf message "id") > integerValue aid &&
-      [b "user", b "runtime", b "assistant"].contains (valueOf message "role"))
+      [b "user", b "runtime", b "assistant"].contains (valueOf message "role") &&
+      !ids.contains (valueOf message "source_tool_call_id"))
   let tail := integerValue (← field next "next_message_id") - 1
   -- A compacted later input is no longer provably this attempt's tool tail.
   let tail := if integerValue (← field next "compacted_through") > integerValue aid then integerValue aid else tail
   let hwm := i (laterInputs.foldl (fun high message => min high (integerValue (valueOf message "id") - 1)) tail)
   if integerValue hwm < integerValue aid then return nil
-  let notification := if result != nil && valueOf result "status" == b "completed" && successful result then b "delivered"
-    else if result != nil && valueOf result "status" == b "guidance" then b "refused" else b "unknown"
-  let sid ← field state "session_id"
+  let notification := if undelivered.isEmpty then b "delivered" else if refused then b "refused" else b "unknown"
   let details := binding.put (b "notification_outcome") notification
     |>.put (b "notification_hwm") hwm
+    |>.put (b "undelivered") (list undelivered)
     |>.put (b "outcome") (if notification == b "unknown" then b "failure_unknown" else b "blocked")
     |>.put (b "public_summary") (b "This request could not be completed. Any unconfirmed external effects still require cleanup.")
   let repair := .map [(b "type", b "visible_reply_repair"), (b "session_id", sid),
     (b "status", b "exhausted"), (b "diagnostic_hwm", hwm)]
+  let quiet := ids.foldl (fun acc id => withoutWake acc id) events
   if model then
     let receipt := Term.map [(b "type", b "session_event"), (b "session_id", sid),
       (b "kind", b "runtime_failure_reply_settled"), (b "event", details)]
-    -- Only this notification's own completed auto-wait can clear here.
-    let ownWait := if ← waitExact next callId then
-      [Term.map [(b "type", b "wait_clear"), (b "session_id", sid), (b "tool_call_id", callId)]] else []
-    if workRemains then return list (withoutWake events callId ++ ownWait ++ [receipt,
+    -- Only the notices' own completed auto-waits can clear here.
+    let ownWaits ← ids.filterM (fun id => waitExact next id)
+    let ownWait := ownWaits.map (fun id =>
+      Term.map [(b "type", b "wait_clear"), (b "session_id", sid), (b "tool_call_id", id)])
+    if workRemains then return list (quiet ++ ownWait ++ [receipt,
       .map [(b "type", b "status"), (b "session_id", sid), (b "status", b "idle")]])
-    return list (withoutWake events callId ++ terminalEvents sid hwm (b "runtime_failure_reply_settled") details)
-  return list (events ++ [repair] ++ terminalEvents sid hwm (b "runtime_failure_reply_settled") details)
+    return list (quiet ++ terminalEvents sid hwm (b "runtime_failure_reply_settled") details)
+  return list (quiet ++ [repair] ++ terminalEvents sid hwm
+    (b (if runaway then "runtime_runaway_retired" else "runtime_failure_reply_settled")) details)
 
 /-- A batch of only refused calls (`guidance`: a malformed call the model can
 correct in its next round) neither counts toward the runaway guard nor resets
@@ -229,104 +333,107 @@ def batch (state args : Term) : KernelM Term := do
     | [result] => do
       let terminalEvents ← terminal state result result events
       if terminalEvents != nil then pure terminalEvents
-      else pure ((← guardSettlement state result events).default (list events))
-    | _ => pure (list events)
+      else pure ((← guardSettlement state [result] events).default (list events))
+    | [] => pure (list events)
+    | _ => pure ((← guardSettlement state results events).default (list events))
   let events ← asList events
   if settled events then return list events
   return (← onboarding state results events router.truthy).default (list events)
 
-/-- End the current runaway activation as failed, not delivered. Abandon its
-reply work before ACK so even blocking cards cannot fence later input. Accepted
-async operations and queued deliveries retain their own identities and lifecycle. -/
-def retireRunaway (state : Term) : KernelM Term := do
-  if !(← RoundQuery.runawayRetirementPending state) then return nil
-  let sid ← field state "session_id"
-  let obligations ← ReplyQuery.pendingObligations state
-  let retire := (← entries (obligationMap state)).map (fun target => Term.map
-    [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", sid),
-     (b "obligation_key", target.1), (b "outcome", b "blocked")])
-  let intent ← field state "visible_reply_intent"
-  let abort := if intent.isMap then [Term.map
-    [(b "type", b "visible_reply_aborted"), (b "session_id", sid),
-     (b "idempotency_key", obligationValue intent "idempotency_key")]] else []
-  let repair := if (← field state "visible_reply_repair").isMap then [Term.map
-    [(b "type", b "visible_reply_repair"), (b "session_id", sid), (b "status", b "aborted")]] else []
-  let details := Term.map [(b "outcome", b "blocked"), (b "reason", b "runaway_unsettled_rounds"),
-    (b "abandoned_reply_obligations", obligations),
-    (b "source_message_ids", ← RoundQuery.currentSourceIds state),
-    (b "consecutive_unsettled_rounds", ← unsettledCount state)]
-  return list (retire ++ abort ++ repair ++ terminalEvents sid
-    (← sub (← field state "next_message_id") (i 1)) (b "runtime_runaway_retired") details)
-
-/-- `TerminalReply.context/4`: the terminal-reply scope for one dispatch.
-`args` carries the activation's role, trusted origin and source ids, the
-assistant message id, the round's call count, and `router_authority`: the
-host's fact that this session is the agent's canonical Router session. -/
-def replyContext (state args : Term) : KernelM Term := do
-  let key := fun (k : String) => RoundQuery.textKey args k
-  let text := fun (v : Term) => if v == nil then pure (b "") else stringChars v
-  let origin := key "trusted_origin"
-  let router := key "role" == b "router" && key "router_authority" == a "true"
-  let scope ← RoundQuery.sourceScope state
-  let targets ← RoundQuery.replyTargets (scope.get (b "trusted_origin"))
-  let sameScope := scope.isMap && scope.get (b "source_message_id") == key "source_message_id" &&
-    scope.get (b "context_source_message_ids") == key "source_message_ids" &&
-    scope.get (b "trusted_origin") == origin
-  let settle := key "call_count" == i 1 && sameScope && (← ready state) &&
+/-- Nothing but the ledger keeps the activation open: no pending visible reply,
+no input left to materialize, no reply work running. -/
+def quiet (state : Term) : KernelM Bool := do
+  return !(← StateQuery.pendingVisibleReply state) &&
+    (← StateQuery.materialize state 100) == .tuple [list [], a "false", i 0] &&
     !(← RoundQuery.replyRunning state).truthy
-  let common := [(b "agent_id", key "agent_id"), (b "session_id", ← field state "session_id"),
-    (b "context_source_message_ids", key "source_message_ids"),
-    (b "source_message_id", key "source_message_id"), (b "trusted_origin", origin),
-    (b "assistant_id", key "assistant_id"),
-    (b "last_ack_message_id", ← field state "last_ack_message_id")]
-  if targets != list [] && origin.isMap && router then
-    return .map ([(b "kind", RoundQuery.textKey origin "provider"), (b "targets", targets),
-      (b "eligible", Term.bool settle)] ++ common)
-  -- A Worker reports to the Task it was given; that report can end its turn.
-  if key "role" == b "worker" && (← RoundQuery.workerTaskSource state origin (key "source_message_id")) then
-    let settle := key "call_count" == i 1 && (← ready state) && !(← RoundQuery.replyRunning state).truthy
-    return .map ([(b "kind", b "agent_task"), (b "targets", RoundQuery.taskReplyTargets origin),
-      (b "eligible", Term.bool settle)] ++ common)
-  -- Telegram and the channel welcome keep their legacy destination binding.
-  if !router then return nil
-  let onboarding ← RoundQuery.channelOnboardingOrigin origin
-  if !(RoundQuery.textKey origin "provider" == b "telegram" || onboarding) then return nil
-  if RoundQuery.textKey origin "source_actor_type" != b "provider_user" then return nil
+
+/-- What an interactive Telegram prompt binds to: one person's Telegram entry. -/
+private def telegramEntry (entry : Term) : KernelM Term := do
+  let origin := entry.get (b "trusted_origin")
+  if RoundQuery.textKey origin "provider" != b "telegram" then return nil
   let destination := RoundQuery.textKey origin "provider_context"
   if !(destination.isMap && destination.has (b "connect_id")) then return nil
   let chat := (destination.get (b "chat_id")).default (destination.get (b "channel_id"))
   if chat == nil then return nil
-  return .map ([(b "kind", b (if onboarding then "channel_onboarding" else "telegram")),
+  let text := fun (v : Term) => if v == nil then pure (b "") else stringChars v
+  return .map [(b "obligation_key", entry.get (b "key")),
+    (b "source_message_ids", (entry.get (b "source_message_ids")).default (list [])),
+    (b "source_message_id", RoundQuery.textKey origin "source_message_id"), (b "trusted_origin", origin),
     (b "connect_id", destination.get (b "connect_id")), (b "chat_id", ← stringChars chat),
     (b "message_thread_id", ← text (destination.get (b "message_thread_id"))),
-    (b "reply_to_message_id", ← text (destination.get (b "message_id"))),
-    (b "eligible", Term.bool (settle &&
-      RoundQuery.textKey origin "source_message_id" == key "source_message_id"))] ++ common)
+    (b "reply_to_message_id", ← text (destination.get (b "message_id")))]
+
+/-- `TerminalReply.context/4`: the reply scope of one dispatch. A Router may
+answer any person of the activation: the scope holds every open entry's reply
+operations, and each Telegram entry an interactive prompt can bind to. A Worker
+reports to its own Task. A channel welcome keeps its destination binding.
+`eligible`: a standalone call that may end the activation once the ledger closes. -/
+def replyContext (state args : Term) : KernelM Term := do
+  let key := fun (k : String) => RoundQuery.textKey args k
+  let origin := key "trusted_origin"
+  let router := key "role" == b "router" && key "router_authority" == a "true"
+  let settle := key "call_count" == i 1 && (← quiet state)
+  let common := [(b "agent_id", key "agent_id"), (b "session_id", ← field state "session_id"),
+    (b "context_source_message_ids", key "source_message_ids"),
+    (b "assistant_id", key "assistant_id"),
+    (b "last_ack_message_id", ← field state "last_ack_message_id")]
+  if router then
+    let welcome ← RoundQuery.onboardingScope state
+    if welcome.isMap then
+      let origin := welcome.get (b "trusted_origin")
+      let destination := RoundQuery.textKey origin "provider_context"
+      let chat := (destination.get (b "chat_id")).default (destination.get (b "channel_id"))
+      if destination.isMap && chat != nil then
+        return .map ([(b "kind", b "channel_onboarding"),
+          (b "connect_id", destination.get (b "connect_id")), (b "chat_id", ← stringChars chat),
+          (b "source_message_id", welcome.get (b "source_message_id")), (b "trusted_origin", origin),
+          (b "eligible", Term.bool settle)] ++ common)
+    let people ← RoundQuery.ledgerPeople state
+    let targets := people.flatMap (fun entry => wrap (entry.get (b "targets")))
+    let telegram ← people.filterMapM (fun entry => do
+      let scope ← telegramEntry entry
+      return if scope.isMap then some scope else none)
+    if targets.isEmpty && telegram.isEmpty then return nil
+    return .map ([(b "kind", b "ledger"), (b "targets", list targets), (b "telegram", list telegram),
+      (b "eligible", Term.bool settle)] ++ common)
+  -- A Worker reports to the Task it was given; that report can end its turn.
+  let task := RoundQuery.taskReplyTargets origin
+  if key "role" == b "worker" && task != list [] then
+    return .map ([(b "kind", b "agent_task"), (b "targets", task), (b "eligible", Term.bool settle)] ++ common)
+  return nil
 
 def table : OpTable :=
-  [("runaway_retirement", fun state _ => retireRunaway state),
-   ("guard_failure_local_settlement", fun state _ => guardLocalSettlement state),
+  [("guard_failure_local_settlement", fun state _ => guardLocalSettlement state),
    ("guard_failure_prepare", guardPrepare),
    ("guard_failure_cleanup_targets", fun state _ => RoundQuery.guardCleanupTargets state),
    ("guard_failure_cleanup_events", guardCleanupEvents),
    ("guard_failure_settlement", fun state args => do
      let .tuple [result, events] := args | fail "function_clause"
-     guardSettlement state result (← asList events)),
+     guardSettlement state (if result == nil then [] else [result]) (← asList events)),
    ("onboarding_authority_required?", fun state _ => do
-     let scope ← RoundQuery.sourceScope state
-     return Term.bool (scope.isMap && (← RoundQuery.channelOnboardingOrigin (scope.get (b "trusted_origin"))))),
+     return Term.bool (← RoundQuery.onboardingScope state).isMap),
    ("settle_tool_batch", batch),
    ("terminal_settlement", fun state args => do
      let .tuple [record, result, events] := args | fail "function_clause"
      let events ← asList events
      let terminalEvents ← terminal state record result events
-     if terminalEvents != nil then pure terminalEvents else guardSettlement state result events),
+     if terminalEvents != nil then pure terminalEvents
+     else
+       let settled ← guardSettlement state (if result == nil then [] else [result]) events
+       if settled != nil then pure settled
+       else
+         -- A notice that completes before its siblings wakes nobody: the
+         -- runtime's own notice is not input for the model.
+         let id := valueOf result "id"
+         if result != nil && (noticeIds (← field state "runtime_failure_reply")).contains id then
+           pure (list (withoutWake events id))
+         else pure nil),
    ("onboarding_settlement", fun state args => do
      let .tuple [results, events, router] := args | fail "function_clause"
      onboarding state (← asList results) (← asList events) router.truthy),
    ("onboarding_async_settlement", fun state args => do
      let .tuple [pending, result, events, router] := args | fail "function_clause"
-     let scope ← RoundQuery.sourceScope state
+     let scope ← RoundQuery.onboardingScope state
      if !scope.isMap || valueOf pending "trusted_origin_source_message_ids" != scope.get (b "context_source_message_ids") then return nil
      onboarding state [result] (withoutWake (← asList events) (valueOf pending "tool_call_id")) router.truthy),
    ("settlement_ready?", fun state _ => return Term.bool (← ready state)),

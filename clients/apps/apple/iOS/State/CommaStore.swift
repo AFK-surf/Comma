@@ -105,6 +105,8 @@ final class CommaStore {
     @ObservationIgnored let localFiles: HostLocalFiles?
     @ObservationIgnored let apple: AppleSignInSheet
     @ObservationIgnored let workspacePreferences: UserDefaults
+    /// Where the share extension reads what the app shows (`publishShareSnapshot`).
+    @ObservationIgnored var shareSnapshots = ShareExtensionStore.appGroup()
     /// Advances with each change of the account shown, so work for the one before writes nothing.
     @ObservationIgnored var boundary = 0
     @ObservationIgnored var lifecycle: SessionSnapshot?
@@ -334,6 +336,7 @@ final class CommaStore {
         liveStatusesRequest += 1
         pushRegistrationError = nil
         toasts.clear()
+        shareSnapshots.write(nil)
     }
 }
 

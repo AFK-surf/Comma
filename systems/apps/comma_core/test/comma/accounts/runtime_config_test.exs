@@ -52,6 +52,12 @@ defmodule Comma.Accounts.RuntimeConfigTest do
   IO.puts("CFT_TO_COLLEAGUE=" <> inspect(get_in(config, [:comma_core, :cft_to_personal_colleague_handoff_enabled])))
   """
 
+  @team_workspaces_expression ~S"""
+  config = Config.Reader.read!("config/runtime.exs", env: :prod, target: :host)
+  IO.puts("TEAM_WORKSPACES=" <> inspect(get_in(config, [:comma_core, :team_workspaces_enabled])))
+  IO.puts("TEAM_WORKSPACE_ORGS=" <> inspect(get_in(config, [:comma_core, :team_workspaces_org_ids])))
+  """
+
   @telegram_env [
     {"COMMA_TELEGRAM_ENABLED", "true"},
     {"COMMA_TELEGRAM_BOT_TOKEN", "bot-token"},
@@ -191,6 +197,15 @@ defmodule Comma.Accounts.RuntimeConfigTest do
     assert output =~ "CFT_TO_COLLEAGUE=true"
   end
 
+  test "production hides Team Workspaces until the JSON turns them on", %{results: results} do
+    assert {output, 0} = results.team_workspaces_default
+    assert output =~ "TEAM_WORKSPACES=false"
+    assert output =~ "TEAM_WORKSPACE_ORGS=[]"
+    assert {output, 0} = results.team_workspaces_enabled
+    assert output =~ "TEAM_WORKSPACES=true"
+    assert output =~ ~s(TEAM_WORKSPACE_ORGS=["org-internal"])
+  end
+
   test "selfhost HTTP cookies reject non-loopback origins", %{results: results} do
     {output, status} = results.selfhost_http
     refute status == 0
@@ -325,6 +340,12 @@ defmodule Comma.Accounts.RuntimeConfigTest do
              cft_to_personal_colleague_handoff_enabled: true
            }
          }), comma_environment: "production", expression: @handoff_expression},
+      team_workspaces_default:
+        {base, comma_environment: "production", expression: @team_workspaces_expression},
+      team_workspaces_enabled:
+        {write_runtime_config!(dir, %{
+           comma: %{team_workspaces_enabled: true, team_workspaces_org_ids: ["org-internal", ""]}
+         }), comma_environment: "production", expression: @team_workspaces_expression},
       selfhost_http:
         {base,
          comma_environment: "selfhost",

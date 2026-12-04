@@ -10,8 +10,15 @@ import {
   startTestCore,
 } from "../src/testing/index.ts";
 import { comparable, replay } from "../src/testing/replay.ts";
+import { SWITCH_PREPARE_MS } from "../src/workspaces.ts";
 
 const LIST = "/v1/comma/workspaces";
+/** A workspace's balance as the server answers it. */
+const balance = (id: string) => ({
+  billing_account_id: `billing-${id}`,
+  current_credits: 1,
+  active_grants: [],
+});
 const ws = (id: string) => ({ id, group_id: `grp_${id}`, name: id });
 
 function setup(host = new FakeHost()) {
@@ -222,6 +229,19 @@ describe("the workspace the app works in", () => {
     expect(active().workspace?.id).toBe("a");
   });
 
+  it("says whether the server lets the account create a team workspace, and not when it does not say", async () => {
+    const t = setup();
+    t.api.on("GET", LIST, { data: [ws("own")] });
+    const list = t.watch({ topic: "workspaces" }) as unknown as () => WorkspacesValue;
+    await t.time.pass(100);
+    expect(list()).toMatchObject({ status: "ready", canCreateTeamWorkspace: false });
+
+    t.api.on("GET", LIST, { data: [ws("own")], can_create_team_workspace: true });
+    await t.client.call("workspace.refresh", {});
+    await t.time.pass(100);
+    expect(list()).toMatchObject({ status: "ready", canCreateTeamWorkspace: true });
+  });
+
   it("falls back to no other workspace when the selected team workspace is revoked, until one is selected", async () => {
     const t = setup();
     const team = { ...ws("team"), kind: "team", org_id: "org", org_name: "Acme" };
@@ -278,6 +298,103 @@ describe("the workspace the app works in", () => {
       selected: true,
     });
     expect(list().lost).toBeUndefined();
+  });
+
+  it("switches every surface that follows it at once, after what they show of the new one is read", async () => {
+    const t = setup();
+    t.api.on("GET", LIST, { data: [ws("a"), ws("b")] });
+    t.api.on("GET", "/v1/comma/billing/plans", { data: [] });
+    t.api.on("GET", "/v1/comma/workspaces/a/billing/summary", balance("a"));
+    t.api.on("GET", "/v1/comma/workspaces/b/billing/summary", balance("b"));
+    const answerB = t.api.hold("GET", "/v1/comma/workspaces/b/billing/summary");
+    const active = t.watch({ topic: "workspace" });
+    const billing = t.watch({ topic: "billing" }) as unknown as () => {
+      status: string;
+      workspace?: { id: string };
+    };
+    // What a window shows between two emissions: the workspace, and the balance of the one it follows.
+    const shown = () => {
+      const b = billing();
+      return `${active().workspace?.id}/${b.status === "ready" ? b.workspace!.id : b.status}`;
+    };
+    const watchFor = async (ms: number) => {
+      const seen = new Set<string>();
+      for (let at = 0; at < ms; at += 10) {
+        await t.time.pass(10);
+        seen.add(shown());
+      }
+      return [...seen];
+    };
+    await t.time.pass(100);
+    expect(shown()).toBe("a/a");
+
+    await t.client.call("workspace.select", { workspace: "b" });
+    // While the new workspace's balance is read, the window stays on the one before, whole.
+    expect(await watchFor(300)).toEqual(["a/a"]);
+
+    answerB();
+    // Then both at once: never the new workspace beside the old one's balance, or beside one loading.
+    const after = await watchFor(300);
+    expect(after.at(-1)).toBe("b/b");
+    expect(after.filter((state) => state !== "a/a" && state !== "b/b")).toEqual([]);
+  });
+
+  it("reads first what a surface shows of the active workspace by naming it", async () => {
+    const t = setup();
+    t.api.on("GET", LIST, { data: [ws("a"), ws("b")] });
+    t.api.on("GET", "/v1/comma/billing/plans", { data: [] });
+    t.api.on("GET", "/v1/comma/workspaces/a/billing/summary", balance("a"));
+    t.api.on("GET", "/v1/comma/workspaces/b/billing/summary", balance("b"));
+    const answerB = t.api.hold("GET", "/v1/comma/workspaces/b/billing/summary");
+    const active = t.watch({ topic: "workspace" });
+    // As Settings does: the balance of the workspace the app works in, by its id.
+    t.watch({ topic: "billing", prefer: "a" });
+    await t.time.pass(100);
+
+    await t.client.call("workspace.select", { workspace: "b" });
+    await t.time.pass(300);
+    expect(active().workspace?.id).toBe("a");
+    answerB();
+    await t.time.pass(100);
+    expect(active().workspace?.id).toBe("b");
+  });
+
+  it("does not wait on a surface whose answer is that there is nothing to show", async () => {
+    const t = setup();
+    t.api.on("GET", LIST, { data: [ws("a"), ws("b")] });
+    t.api.on("GET", "/v1/comma/billing/plans", { data: [] });
+    t.api.on("GET", "/v1/comma/workspaces/a/billing/summary", balance("a"));
+    t.api.on("GET", "/v1/comma/workspaces/b/billing/summary", balance("b"));
+    const active = t.watch({ topic: "workspace" });
+    // The low-credit warning of the workspace the app works in: none (`null`).
+    const warning = t.watch({ topic: "creditWarning", workspace: "a" });
+    await t.time.pass(100);
+    expect(warning()).toBeNull();
+
+    await t.client.call("workspace.select", { workspace: "b" });
+    await t.time.pass(200);
+    expect(active().workspace?.id).toBe("b");
+  });
+
+  it("switches anyway when what a surface shows of the new workspace takes too long", async () => {
+    const t = setup();
+    t.api.on("GET", LIST, { data: [ws("a"), ws("b")] });
+    t.api.on("GET", "/v1/comma/billing/plans", { data: [] });
+    t.api.on("GET", "/v1/comma/workspaces/a/billing/summary", {
+      billing_account_id: "billing-a",
+      current_credits: 1,
+      active_grants: [],
+    });
+    t.api.hold("GET", "/v1/comma/workspaces/b/billing/summary");
+    const active = t.watch({ topic: "workspace" });
+    t.watch({ topic: "billing" });
+    await t.time.pass(100);
+
+    await t.client.call("workspace.select", { workspace: "b" });
+    await t.time.pass(SWITCH_PREPARE_MS - 100);
+    expect(active().workspace?.id).toBe("a");
+    await t.time.pass(200);
+    expect(active().workspace?.id).toBe("b");
   });
 
   it("refuses selecting a workspace absent from the active list", async () => {

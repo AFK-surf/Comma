@@ -53,6 +53,14 @@ first: `im_api.lark.fetch_doc`, `update_doc`, `create_doc`, and the other
 documents shared with a chat it is in, shared with the app, or open by link
 inside the company.
 
+A Group without a Lark bot whose member signed in with the organization's
+app has the connect `lark-member` instead (`member_only`). It reads and
+writes only as that member, for that member's own requests: there is no app
+step, and `account` is always the member. It has the document, wiki, table,
+Minutes, search, cloud space and meeting operations only, and no chat,
+message or directory operations. If the member's sign-in expired or lacks a
+scope, ask them to reconnect the Lark plugin in Comma.
+
 Read a document, spreadsheet or Base in this order:
 
 1. Read it as the app (no `account`).

@@ -80,6 +80,8 @@ export type SharingDeps = {
   status: (profileId: string) => { check: Json; quota: Json };
   /// Something the overview shows changed.
   changed: () => void;
+  /// The set or version of borrowed profiles changed (added, updated, or removed).
+  profilesChanged?: () => void;
   /// A host that had not answered answers again: what is borrowed from it is checked again.
   recheck?: () => void;
   clock?: Clock.Clock;
@@ -223,6 +225,7 @@ export class Sharing {
     this.hosts.set(host, this.hosts.get(host) ?? null);
     const state = this.readState();
     const ids = new Set<string>();
+    let profilesChanged = false;
     for (const share of given as Json[]) {
       const id = String(share?.id ?? "");
       if (!/^sh-[0-9a-z]{10,40}$/.test(id)) throw new Error("bad share id");
@@ -234,14 +237,17 @@ export class Sharing {
       const next: Borrowed = { version, hash: "", kind: "profile", name: String(share?.name ?? id), host, allow: null };
       this.placeProfile(id, next, share);
       state.borrowed[id] = next;
+      profilesChanged = true;
     }
     for (const [id, had] of Object.entries(state.borrowed)) {
       if (had.host !== host || ids.has(id)) continue;
       this.drop(id, had);
       delete state.borrowed[id];
+      profilesChanged = true;
     }
     this.writeState(state);
     this.deps.changed();
+    if (profilesChanged) this.deps.profilesChanged?.();
   }
 
   private me(): string | null {
@@ -431,12 +437,14 @@ export class Sharing {
 
     // What this station uses of others': fetched when its host said it changed, asked once a run, and taken away when
     // its host is gone from the workspace.
+    let profilesChanged = false;
     for (const [id, had] of Object.entries(state.borrowed)) {
       if (this.hosts.has(had.host)) continue;
       if (peers !== null && !peers.includes(had.host)) {
         log.info("share", "the station a share was from left the workspace; its copy is taken away", { id, host: had.host });
         this.drop(id, had);
         delete state.borrowed[id];
+        if (had.kind === "profile") profilesChanged = true;
         continue;
       }
       if (!had.stale && !had.pending && this.checked.has(id)) continue;
@@ -455,8 +463,10 @@ export class Sharing {
         }
         const got = await this.ask(had.host, { method: "share.get", id });
         this.unreachable.delete(had.host);
-        if (had.kind === "profile") this.placeProfile(id, had, got);
-        else this.placeSkill(id, had, got);
+        if (had.kind === "profile") {
+          this.placeProfile(id, had, got);
+          profilesChanged = true;
+        } else this.placeSkill(id, had, got);
         had.version = Number(got?.version ?? 0);
         had.allow = Array.isArray(got?.allow) ? got.allow : null;
         had.stale = false;
@@ -495,6 +505,7 @@ export class Sharing {
       });
     }
     this.deps.changed();
+    if (profilesChanged) this.deps.profilesChanged?.();
   }
 
   // ── copies of others' shares ──

@@ -30,6 +30,7 @@ defmodule Comma.TaskRequests do
   """
 
   import Ecto.Query
+  require Logger
 
   alias Comma.Data.{TaskRequest, TaskRequestGrant, Workspace}
   alias Comma.{CftPersonalHandoff, Repo, Workspaces}
@@ -45,6 +46,10 @@ defmodule Comma.TaskRequests do
   @max_pending_limit 50
   # A Workspace lists at most this many grants; an owner revokes one to add more.
   @grant_limit 100
+  # The colleagues of an org a Team Workspace lists as targets (as `Comma.TeamWorkspaces.list_colleagues/3`).
+  @colleague_limit 200
+  # A colleague's Team Workspace as a target before any request made its grant.
+  @colleague_target "colleague:"
   @page_limit 50
   @title_bytes 200
   @content_bytes 16_000
@@ -148,28 +153,33 @@ defmodule Comma.TaskRequests do
   end
 
   defp revoke!(%TaskRequestGrant{} = grant) do
-    now = now()
-
-    Repo.transaction(fn ->
-      from(g in TaskRequestGrant, where: g.id == ^grant.id and g.status != "revoked")
-      |> Repo.update_all(
-        set: [status: "revoked", invite_token: nil, revoked_at: now, updated_at: now]
-      )
-
-      {_count, senders} =
-        from(r in TaskRequest,
-          where: r.grant_id == ^grant.id and r.status == "pending",
-          select: r.sender_user_id
-        )
-        |> Repo.update_all(set: [status: "declined", decided_at: now, updated_at: now])
-
-      senders
-    end)
+    Repo.transaction(fn -> revoke_in_transaction!(grant) end)
     |> tap(fn
       # Whoever had requests waiting sees them declined.
       {:ok, senders} -> senders |> Enum.uniq() |> Enum.each(&sent_changed/1)
       _error -> :ok
     end)
+  end
+
+  # Revokes the grant and declines its waiting requests; the senders of those.
+  defp revoke_in_transaction!(%TaskRequestGrant{} = grant) do
+    now = now()
+
+    from(g in TaskRequestGrant,
+      where: g.id == ^grant.id and g.status not in ["revoked", "blocked"]
+    )
+    |> Repo.update_all(
+      set: [status: "revoked", invite_token: nil, revoked_at: now, updated_at: now]
+    )
+
+    {_count, senders} =
+      from(r in TaskRequest,
+        where: r.grant_id == ^grant.id and r.status == "pending",
+        select: r.sender_user_id
+      )
+      |> Repo.update_all(set: [status: "declined", decided_at: now, updated_at: now])
+
+    senders
   end
 
   ## Owner: requests
@@ -591,6 +601,40 @@ defmodule Comma.TaskRequests do
         grantee_user_id
       )
       when is_binary(org_id) and is_binary(grantee_user_id) do
+    # The owner's block and this grant take the Workspace row first, one after the other.
+    Repo.transaction(fn ->
+      lock_workspace!(target_ws.id)
+
+      if blocked?(org_id, target_ws.id, grantee_user_id) do
+        Repo.rollback(:task_request_blocked)
+      else
+        case insert_org_colleague_grant(target_ws, grantee_user_id) do
+          {:ok, view} -> view
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end
+    end)
+  end
+
+  def ensure_org_colleague_grant(_target_ws, _grantee_user_id), do: {:error, :forbidden}
+
+  defp lock_workspace!(workspace_id) do
+    Repo.one!(
+      from(w in Workspace, where: w.id == ^workspace_id, lock: "FOR UPDATE", select: w.id)
+    )
+  end
+
+  defp blocked?(org_id, workspace_id, user_id) do
+    Repo.exists?(
+      from(g in TaskRequestGrant,
+        where:
+          g.org_id == ^org_id and g.workspace_id == ^workspace_id and
+            g.grantee_user_id == ^user_id and g.status == "blocked"
+      )
+    )
+  end
+
+  defp insert_org_colleague_grant(%Workspace{org_id: org_id} = target_ws, grantee_user_id) do
     now = now()
 
     case find_active_org_grant(org_id, target_ws.id, grantee_user_id) do
@@ -640,7 +684,163 @@ defmodule Comma.TaskRequests do
     end
   end
 
-  def ensure_org_colleague_grant(_target_ws, _grantee_user_id), do: {:error, :forbidden}
+  @doc """
+  The owner of a Team Workspace blocks a colleague of its org: the colleague's
+  grant to the Workspace is revoked (their waiting requests declined), and no
+  grant to it is made again (`ensure_org_colleague_grant/2`) until the owner
+  unblocks them. The block is a grant row in status `blocked`.
+  """
+  def block_colleague(user, session, workspace_id, colleague_user_id) do
+    with {:ok, workspace, colleague} <-
+           colleague_of(user, session, workspace_id, colleague_user_id) do
+      org_id = workspace.org_id
+
+      Repo.transaction(fn ->
+        lock_workspace!(workspace.id)
+
+        senders =
+          from(g in TaskRequestGrant,
+            where:
+              g.workspace_id == ^workspace.id and g.grantee_user_id == ^colleague.id and
+                g.status == "active"
+          )
+          |> Repo.all()
+          |> Enum.flat_map(&revoke_in_transaction!/1)
+
+        unless blocked?(org_id, workspace.id, colleague.id) do
+          Repo.insert!(%TaskRequestGrant{
+            id: new_id("trg_"),
+            workspace_id: workspace.id,
+            org_id: org_id,
+            created_by: user["id"],
+            grantee_user_id: colleague.id,
+            status: "blocked",
+            mode: "review",
+            daily_limit: @default_daily_limit,
+            pending_limit: @default_pending_limit
+          })
+        end
+
+        senders
+      end)
+      |> case do
+        {:ok, senders} ->
+          senders |> Enum.uniq() |> Enum.each(&sent_changed(&1, org_id))
+          incoming_changed(workspace.id)
+          audit_block(workspace, colleague, "blocked")
+          {:ok, %{"blocked" => true, "user_id" => colleague.id}}
+
+        {:error, _reason} = error ->
+          error
+      end
+    end
+  end
+
+  @doc "The owner unblocks a colleague: they reach the Workspace again as any colleague does."
+  def unblock_colleague(user, session, workspace_id, colleague_user_id) do
+    with {:ok, workspace, colleague} <-
+           colleague_of(user, session, workspace_id, colleague_user_id) do
+      now = now()
+
+      from(g in TaskRequestGrant,
+        where:
+          g.org_id == ^workspace.org_id and g.workspace_id == ^workspace.id and
+            g.grantee_user_id == ^colleague.id and g.status == "blocked"
+      )
+      |> Repo.update_all(set: [status: "revoked", revoked_at: now, updated_at: now])
+      |> case do
+        {0, _} -> :ok
+        {_count, _} -> audit_block(workspace, colleague, "unblocked")
+      end
+
+      {:ok, %{"blocked" => false, "user_id" => colleague.id}}
+    end
+  end
+
+  @doc "The colleagues the owner of a Team Workspace blocked, as people (at most `@colleague_limit`)."
+  def list_blocked(user, session, workspace_id) do
+    with {:ok, %{"kind" => "team"} = workspace} <- authorize_owner(user, session, workspace_id) do
+      ids =
+        Repo.all(
+          from(g in TaskRequestGrant,
+            where: g.workspace_id == ^workspace["id"] and g.status == "blocked",
+            order_by: [desc: g.inserted_at],
+            limit: @colleague_limit,
+            select: g.grantee_user_id
+          )
+        )
+
+      people = users(ids)
+      {:ok, ids |> Enum.map(&person(people[&1])) |> Enum.reject(&is_nil/1)}
+    else
+      {:ok, _not_team} -> {:error, :forbidden}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # The owner's Team Workspace and a person who is another member of its org
+  # (an active Team Workspace of theirs in the org, as `list_colleagues/3` lists).
+  defp colleague_of(user, session, workspace_id, colleague_user_id)
+       when is_binary(colleague_user_id) and colleague_user_id != "" do
+    with {:ok, %{"kind" => "team"} = view} <- authorize_owner(user, session, workspace_id),
+         %Workspace{org_id: org_id} = workspace when is_binary(org_id) <-
+           Repo.get(Workspace, view["id"]),
+         false <- colleague_user_id == user["id"],
+         true <-
+           Repo.exists?(
+             from(w in Workspace,
+               where:
+                 w.kind == "team" and w.org_id == ^org_id and
+                   w.owner_user_id == ^colleague_user_id and
+                   w.status in ["active", "suspended"]
+             )
+           ),
+         %Comma.Accounts.User{} = colleague <- user(colleague_user_id) do
+      {:ok, workspace, colleague}
+    else
+      {:ok, _not_team} -> {:error, :forbidden}
+      {:error, _reason} = error -> error
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp colleague_of(_user, _session, _workspace_id, _colleague_user_id),
+    do: {:error, {:bad_request, "user_id is required"}}
+
+  # The org's audit log (CFT) says who blocked or unblocked whom. Written after
+  # the block commits; a failed write is logged and does not undo the block.
+  defp audit_block(%Workspace{} = workspace, colleague, action) do
+    colleague_bft_user_id =
+      Repo.one(
+        from(w in Workspace,
+          where:
+            w.kind == "team" and w.org_id == ^workspace.org_id and
+              w.owner_user_id == ^colleague.id and not is_nil(w.bft_user_id),
+          order_by: [desc: w.updated_at],
+          limit: 1,
+          select: w.bft_user_id
+        )
+      )
+
+    case Comma.Ports.CftBridge.record_colleague_block(%{
+           org_id: workspace.org_id,
+           actor_bft_user_id: workspace.bft_user_id,
+           colleague_bft_user_id: colleague_bft_user_id,
+           action: action,
+           comma_user_id: workspace.owner_user_id,
+           workspace_id: workspace.id
+         }) do
+      :ok ->
+        :ok
+
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("task_request_block_audit_failed reason=#{inspect(reason)}")
+        :ok
+    end
+  end
 
   defp find_active_org_grant(org_id, workspace_id, grantee_user_id) do
     Repo.one(
@@ -676,14 +876,71 @@ defmodule Comma.TaskRequests do
 
       rows = Repo.all(query)
 
-      owners = users(Enum.map(rows, fn {_grant, workspace} -> workspace.owner_user_id end))
+      colleagues =
+        colleague_workspaces(user, domain, Enum.map(rows, fn {_grant, ws} -> ws.id end))
+
+      owners =
+        users(
+          Enum.map(rows, fn {_grant, workspace} -> workspace.owner_user_id end) ++
+            Enum.map(colleagues, & &1.owner_user_id)
+        )
+
       counts = usage(Enum.map(rows, fn {grant, _workspace} -> grant.id end), now)
 
       {:ok,
        Enum.map(rows, fn {grant, workspace} ->
          target_view(grant, workspace, owners, counts, now)
-       end)}
+       end) ++ Enum.map(colleagues, &colleague_target_view(&1, owners, now))}
     end
+  end
+
+  # In a Team Workspace every colleague of the org is a target without a grant
+  # (`colleague:<workspace_id>`): the first request to one makes its `review`
+  # grant (`ensure_org_colleague_grant/2`). Only the active Team Workspaces of
+  # active members, at most `@colleague_limit`, by the org index; none whose
+  # owner blocked the person, and none already reached through a grant.
+  defp colleague_workspaces(_user, :personal, _granted), do: []
+
+  defp colleague_workspaces(user, {:org, org_id}, granted) do
+    user_id = user["id"]
+
+    Repo.all(
+      from(w in Workspace,
+        as: :w,
+        join: u in Comma.Accounts.User,
+        on: u.id == w.owner_user_id,
+        join: m in Comma.Data.WorkspaceMembership,
+        on:
+          m.workspace_id == w.id and m.user_id == w.owner_user_id and m.role == "owner" and
+            m.status == "active",
+        where:
+          w.kind == "team" and w.org_id == ^org_id and w.status == "active" and
+            not is_nil(w.bft_user_id) and w.owner_user_id != ^user_id and
+            u.status == "active" and w.id not in ^granted and
+            not exists(
+              from(b in TaskRequestGrant,
+                where:
+                  b.org_id == ^org_id and b.workspace_id == parent_as(:w).id and
+                    b.grantee_user_id == ^user_id and b.status == "blocked"
+              )
+            ),
+        order_by: [asc: u.name, asc: u.email, asc: w.id],
+        limit: @colleague_limit
+      )
+    )
+  end
+
+  defp colleague_target_view(%Workspace{} = workspace, owners, now) do
+    %{
+      "grant_id" => @colleague_target <> workspace.id,
+      "workspace" => workspace_view(workspace, owners[workspace.owner_user_id]),
+      "mode" => "review",
+      "daily_limit" => @default_daily_limit,
+      "pending_limit" => @default_pending_limit,
+      "sent_today" => 0,
+      "pending" => 0,
+      "accepted_at" => unix(now)
+    }
   end
 
   @doc "How the owner's own requests to their Workspace are taken: `%{\"mode\" => \"review\" | \"auto_accept\"}`."
@@ -863,24 +1120,43 @@ defmodule Comma.TaskRequests do
            resolve_send_domain(user, session, attrs["sender_workspace_id"], sender_group_id, opts) do
       expected_org_id = domain_org_id(domain)
 
-      case find_replay_request(user["id"], client_request_id, expected_org_id) do
-        %TaskRequest{} = sent ->
-          {:ok, sent_view(sent, sent_workspaces([sent]), now(), %{})}
-
-        nil ->
-          create_request(
-            user,
-            grant_id,
-            client_request_id,
-            title || title_of(content),
-            content,
-            sender_group_id,
-            opts[:source],
-            expected_org_id
-          )
+      with nil <- find_replay_request(user["id"], client_request_id, expected_org_id),
+           {:ok, grant_id} <- colleague_grant(user, grant_id, expected_org_id) do
+        create_request(
+          user,
+          grant_id,
+          client_request_id,
+          title || title_of(content),
+          content,
+          sender_group_id,
+          opts[:source],
+          expected_org_id
+        )
+      else
+        %TaskRequest{} = sent -> {:ok, sent_view(sent, sent_workspaces([sent]), now(), %{})}
+        {:error, _reason} = error -> error
       end
     end
   end
+
+  # A `colleague:<workspace_id>` target: the grant the first request makes.
+  defp colleague_grant(user, @colleague_target <> workspace_id, org_id)
+       when is_binary(org_id) do
+    with %Workspace{kind: "team", org_id: ^org_id, status: "active"} = workspace <-
+           Repo.get(Workspace, workspace_id),
+         true <- workspace.owner_user_id != user["id"],
+         {:ok, %{"id" => grant_id}} <- ensure_org_colleague_grant(workspace, user["id"]) do
+      {:ok, grant_id}
+    else
+      {:error, _reason} = error -> error
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp colleague_grant(_user, @colleague_target <> _workspace_id, _org_id),
+    do: {:error, :not_found}
+
+  defp colleague_grant(_user, grant_id, _org_id), do: {:ok, grant_id}
 
   # The sender's own Group a request was written in: a Workspace they own, or
   # the Group Salix names. None when neither is given.
@@ -1130,7 +1406,22 @@ defmodule Comma.TaskRequests do
   revision `avatar_id`, through their active grant `grant_id`:
   `{:ok, content_type, body}`.
   """
-  def target_avatar(user, session, grant_id, avatar_id, opts \\ []) do
+  def target_avatar(user, session, grant_id, avatar_id, opts \\ [])
+
+  def target_avatar(user, session, @colleague_target <> workspace_id, avatar_id, opts) do
+    # A colleague's Team Workspace before any grant: any member of the org sees its owner's avatar.
+    with :ok <- full_session(session),
+         {:ok, {:org, org_id}} <- resolve_domain(user, session, opts),
+         %Workspace{kind: "team", org_id: ^org_id, status: "active", owner_user_id: owner} <-
+           Repo.get(Workspace, workspace_id) do
+      Comma.ProfileAvatar.fetch(owner, avatar_id)
+    else
+      {:error, _reason} = error -> error
+      _ -> {:error, :not_found}
+    end
+  end
+
+  def target_avatar(user, session, grant_id, avatar_id, opts) do
     with :ok <- full_session(session),
          {:ok, domain} <- resolve_domain(user, session, opts),
          %TaskRequestGrant{} = grant <-

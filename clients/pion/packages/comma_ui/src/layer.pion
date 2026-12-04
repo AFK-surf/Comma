@@ -1,0 +1,86 @@
+// Where Comma's floating parts are drawn (tooltip, menu, dropdown list, popup, dialog, toasts): one node over all of
+// the window, made in its root (the framework's `over_all` is over all else only among what the root holds); each part
+// is made in it as its owner is made, lives with its owner, and comes and goes by its own motion.
+
+import "comma_tokens"
+import "halt"
+import "headless"
+import "mbt_compat"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The layer floating parts are drawn in.
+pub struct Layer {
+  at : mbt_compat::Ref[Option[view::View]]
+}
+
+///|
+/// A layer not made yet (`layer_node` makes it).
+pub fn Layer::new() -> Layer {
+  Layer::{ at: mbt_compat::ref_new(None) }
+}
+
+///|
+/// The layer in `parent`, the window's root: over all of the window, taking no press itself.
+pub fn layer_node(parent : view::View, layer : Layer) -> Unit {
+  let _ = parent.box(fn(l : view::View) -> Unit {
+    let _ = l.over(view::Live::Is(true)).over_all(view::Live::Is(true))
+    layer.at.v = Some(l)
+  })
+}
+
+///|
+/// A holder for one floating part of `owner`: over all of the layer, living with `owner`.
+pub fn Layer::holder(self : Layer, owner : view::View) -> view::View {
+  match self.at.v {
+    Some(l) => l.box(fn(h : view::View) -> Unit { let _ = h.over(view::Live::Is(true)) }).lives_with(owner)
+    None => halt::saying("comma_ui: a floating part made before its layer (layer_node)")
+  }
+}
+
+///|
+/// The layer's node, for a part that floats on its own (a dialog, the toasts).
+pub fn Layer::node(self : Layer) -> view::View {
+  match self.at.v {
+    Some(l) => l
+    None => halt::saying("comma_ui: a floating part made before its layer (layer_node)")
+  }
+}
+
+///|
+/// How far in a floating part is (0 gone, 1 there): 1 while `open`, over `in_ms` on `in_ease` coming and `out_ms` on
+/// `out_ease` going, from the moment it changed.
+pub fn opening(n : view::View, open : () -> Bool, in_ms : Double, out_ms : Double, in_ease~ : comma_tokens::Bezier = comma_tokens::ease_surface_smooth_out, out_ease~ : comma_tokens::Bezier = comma_tokens::ease_sharp_in) -> Eased {
+  let e = Eased::new(if signals::untracked(open) && ui::reduced_motion() { 1.0 } else { 0.0 })
+  n.reacts(open, fn(now : Bool) -> Unit {
+    if now {
+      e.go(n, 1.0, in_ms, in_ease)
+    } else {
+      e.go(n, 0.0, out_ms, out_ease)
+    }
+  })
+  e
+}
+
+///|
+/// A press anywhere in `h` (all of the window) closes what floats in it: under it, read out a button named `label`.
+pub fn closes_outside(h : view::View, close : () -> Unit, label : String) -> Unit {
+  let _ = headless::button(h, fn() { label }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+    let _ = c.over(view::Live::Is(true))
+  })
+}
+
+///|
+/// Escape in `h`, while `open`, closes it.
+pub fn escape_closes(h : view::View, open : () -> Bool, close : () -> Unit) -> Unit {
+  let _ = h.on_key(fn(k : view::Key) -> Bool {
+    if k.code == ui::key_escape && signals::untracked(open) {
+      close()
+      true
+    } else {
+      false
+    }
+  })
+}

@@ -8,6 +8,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
+import { Toaster } from "@comma/ui/components/toast";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { CommaAuthContext, type CommaAuthContextValue } from "../../auth-context";
@@ -144,6 +145,8 @@ describe("TaskMembers avatars", () => {
     expect(list).toHaveTextContent("Pending");
     expect(list).not.toHaveTextContent("Declined User");
     expect(list).not.toHaveTextContent("Left User");
+    // A personal workspace's Task together says nothing of a team bill.
+    expect(screen.queryByTestId("task-members-billing")).toBeNull();
   });
 
   it("exposes Leave task directly in the members popover for a participant without an overflow menu", async () => {
@@ -228,5 +231,216 @@ describe("TaskMembers avatars", () => {
     await user().click(leaveButton);
     await flush();
     expect(screen.getByText("Leave this task?")).toBeTruthy();
+  });
+
+  it("tells a member of a Team Workspace's Task together that the host's workspace and cap pay for it", async () => {
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "workspace")
+          return {
+            status: "ready",
+            workspace: { id: "w_me", groupId: "g_me", name: "Team", kind: "team" },
+            selected: true,
+          };
+        if (topic.topic === "collaborations")
+          return {
+            items: [
+              {
+                id: "col_1",
+                status: "active",
+                host: { id: "u_host", name: "Host Person", avatar_id: null },
+                task: { id: "cnv_shared", group_id: "g_host", title: "Shared" },
+                members: [
+                  {
+                    person: { id: "u_me", name: "Me", avatar_id: null },
+                    status: "active",
+                  },
+                ],
+              },
+            ],
+          };
+        return undefined;
+      },
+      calls: () => null,
+    });
+    const root = createRootRoute({
+      component: () => (
+        <CommaAuthContext.Provider value={authValue}>
+          {core.wrap(
+            <TaskMembers
+              conversationId="cnv_shared"
+              groupId="g_host"
+              together
+              workspaceId="w_host"
+            />
+          )}
+        </CommaAuthContext.Provider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/", component: () => null }),
+      ]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+    await flush();
+    expect(screen.getByTestId("task-members-billing")).toHaveTextContent(
+      "Usage is billed to the host's team workspace and counts toward the host's monthly cap."
+    );
+  });
+});
+
+/** One of the host's People, as `taskRequests` lists them. */
+const person = (id: string, name: string) => ({
+  id,
+  name,
+  email: `${id}@example.com`,
+  avatar: null,
+  sends: null,
+  receives: [],
+  waiting: null,
+  lastAt: null,
+  lastTitle: null,
+});
+
+describe("TaskMembers in a Team Workspace's Task that takes people after it starts", () => {
+  // Eleven people in it besides the host, so twelve with the host: more than the faces show.
+  const inIt = Array.from({ length: 11 }, (_, i) => ({
+    person: { id: `u_in${i}`, name: `Member ${i}`, avatar_id: null },
+    status: i % 3 === 0 ? "invited" : "active",
+  }));
+
+  function setup({
+    membership = { open: true, limit: 50, count: 11 },
+    add = () => null,
+  }: {
+    membership?: { open: boolean; limit: number; count: number } | null;
+    add?: () => unknown;
+  } = {}) {
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "workspace")
+          return {
+            status: "ready",
+            workspace: { id: "w_me", groupId: "g_me", name: "Team", kind: "team" },
+            selected: true,
+          };
+        if (topic.topic === "taskMembers") return { members: inIt, membership };
+        if (topic.topic === "taskRequests")
+          return {
+            workspace: "w_me",
+            incoming: [],
+            grants: [],
+            targets: [],
+            sent: [],
+            links: [],
+            own: "review",
+            people: [
+              person("u_in0", "Member 0"),
+              person("u_lin", "Lin"),
+              person("u_sam", "Sam"),
+            ],
+            error: false,
+          };
+        return undefined;
+      },
+      calls: (name) => (name === "collaborations.add" ? add() : null),
+    });
+    const root = createRootRoute({
+      component: () => (
+        <CommaAuthContext.Provider value={authValue}>
+          {core.wrap(
+            <>
+              <TaskMembers
+                conversationId="cnv_1"
+                groupId="g_me"
+                together
+                workspaceId="w_me"
+              />
+              <Toaster />
+            </>
+          )}
+        </CommaAuthContext.Provider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/", component: () => null }),
+      ]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+    return core;
+  }
+
+  it("says how many are in it beside the faces, and lists them all", async () => {
+    setup();
+    await flush();
+    expect(screen.getByTestId("task-members-count")).toHaveTextContent("12 members");
+    expect(screen.getByTestId("task-members-billing")).toHaveTextContent(
+      "Usage is billed to your team workspace and counts toward your monthly cap."
+    );
+    await user().click(screen.getByTestId("task-members-trigger"));
+    await flush();
+    expect(screen.getAllByTestId("task-member")).toHaveLength(12);
+    expect(screen.getByTestId("task-members-spots")).toHaveTextContent(
+      "39 spots left of 50"
+    );
+  });
+
+  it("adds people of People not in it yet, at most as many as there is room for", async () => {
+    const core = setup({ membership: { open: true, limit: 50, count: 49 } });
+    await flush();
+    await user().click(screen.getByTestId("task-members-trigger"));
+    await flush();
+    await user().click(screen.getByTestId("task-members-add"));
+    await flush();
+
+    // Before anyone is picked: who is added works on the host's bill.
+    expect(screen.getByTestId("task-members-add-billing")).toHaveTextContent(
+      "Usage is billed to your team workspace and counts toward your monthly cap."
+    );
+    // Someone already in it is not offered; one spot left takes one person.
+    expect(screen.queryByRole("menuitemcheckbox", { name: "Member 0" })).toBeNull();
+    await user().click(screen.getByRole("menuitemcheckbox", { name: "Lin" }));
+    expect(screen.getByRole("menuitemcheckbox", { name: "Sam" })).toHaveAttribute(
+      "aria-disabled",
+      "true"
+    );
+    await user().click(screen.getByTestId("task-members-add-confirm"));
+    await flush();
+
+    expect(core.sentTo("collaborations.add")).toEqual([
+      { workspace: "w_me", task: "cnv_1", people: ["u_lin"] },
+    ]);
+    expect(await screen.findByText("Invited 1 person to the task.")).toBeTruthy();
+  });
+
+  it("says why people were not added, in words", async () => {
+    setup({
+      add: () => {
+        throw { code: "member_limit_reached", status: 409, detail: { limit: 50 } };
+      },
+    });
+    await flush();
+    await user().click(screen.getByTestId("task-members-trigger"));
+    await flush();
+    await user().click(screen.getByTestId("task-members-add"));
+    await flush();
+    await user().click(screen.getByRole("menuitemcheckbox", { name: "Sam" }));
+    await user().click(screen.getByTestId("task-members-add-confirm"));
+    await flush();
+    expect(
+      await screen.findByText("This task can have at most 50 people besides you.")
+    ).toBeTruthy();
+  });
+
+  it("offers no adding in a Task whose members are fixed", async () => {
+    setup({ membership: { open: false, limit: 7, count: 7 } });
+    await flush();
+    await user().click(screen.getByTestId("task-members-trigger"));
+    await flush();
+    expect(screen.queryByTestId("task-members-add")).toBeNull();
   });
 });

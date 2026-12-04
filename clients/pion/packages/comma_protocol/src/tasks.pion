@@ -1,0 +1,98 @@
+// Task status buckets, 1:1 with `clients/packages/i18n/src/task-status.ts` (`visibleTaskStatusBuckets`,
+// `taskStatusBucket`, `taskStatusFailed`), and a new Task (`chat.startTask`).
+
+import "json"
+
+pub enum TaskBucket {
+  InProgress
+  NeedsReview
+  Done
+  Cancelled
+  Loops
+  Archived
+}
+
+pub fn TaskBucket::name(self : TaskBucket) -> String {
+  match self {
+    TaskBucket::InProgress => "in_progress"
+    TaskBucket::NeedsReview => "needs_review"
+    TaskBucket::Done => "done"
+    TaskBucket::Cancelled => "cancelled"
+    TaskBucket::Loops => "loops"
+    TaskBucket::Archived => "archived"
+  }
+}
+
+pub fn bucket_eq(a : TaskBucket, b : TaskBucket) -> Bool {
+  a.name() == b.name()
+}
+
+// In display order (`visibleTaskStatusBuckets`).
+pub fn visible_task_buckets() -> Array[TaskBucket] {
+  [TaskBucket::InProgress, TaskBucket::NeedsReview, TaskBucket::Done, TaskBucket::Cancelled, TaskBucket::Loops]
+}
+
+fn in_list(s : String, xs : Array[String]) -> Bool {
+  for x in xs {
+    if x == s {
+      return true
+    }
+  }
+  false
+}
+
+pub fn normalize_task_status(status : String) -> String {
+  ascii_lower(status.trim())
+}
+
+pub fn task_status_failed(status : String) -> Bool {
+  in_list(normalize_task_status(status), ["failed", "error"])
+}
+
+// `taskStatusBucket`: a status not named is work under way.
+pub fn task_status_bucket(status : String, loop_state : Option[String]) -> TaskBucket {
+  let n = normalize_task_status(status)
+  if n == "archived" {
+    return TaskBucket::Archived
+  }
+  if in_list(n, ["cancelled", "canceled", "failed", "error"]) {
+    return TaskBucket::Cancelled
+  }
+  if in_list(n, ["closed", "completed", "done", "success", "succeeded", "terminal"]) {
+    return TaskBucket::Done
+  }
+  if in_list(n, ["escalated", "needs_review", "ready_for_review", "review", "waiting_for_review"]) {
+    return TaskBucket::NeedsReview
+  }
+  match loop_state {
+    Some(s) => if s != "ended" { TaskBucket::Loops } else { TaskBucket::InProgress }
+    None => TaskBucket::InProgress
+  }
+}
+
+// --- A new Task -------------------------------------------------------------------------------------------------
+
+// `chat.startTask` (core/src/chat/index.ts:1039): `POST /v1/comma/workspaces/:workspace/tasks`. A Task in Comma's
+// cloud on the Workspace's Task model (no `model`), its first message `text`, made once under `key` (8..128 characters:
+// made again with it, it is the same Task). Answers `{task_id, group_id}`; a refusal says why in the server's words.
+pub fn workspace_tasks_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/tasks"
+}
+
+pub let START_TASK_KEY_MIN : Int = 8
+pub let START_TASK_KEY_MAX : Int = 128
+
+pub fn start_task_body(key : String, text : String) -> json::Json {
+  jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim()))])
+}
+
+// The Task the server made: its Group and conversation.
+pub struct StartedTask {
+  pub group_id : String
+  pub task_id : String
+}
+
+pub fn decode_started_task(v : json::Json, path : String) -> Result[StartedTask, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(StartedTask::{ task_id: req_str(v, "task_id", path)?, group_id: req_str(v, "group_id", path)? })
+}

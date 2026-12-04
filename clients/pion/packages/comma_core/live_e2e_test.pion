@@ -1,0 +1,454 @@
+// End-to-end runs of this wave's areas through `FakeHost` (the host, Main's gate, the server's scripted answers, the
+// test clock): Home's Router chat, the Inbox and its marks, question cards, generated UI and Agent requests, Drive,
+// Plugins and channels, and the push registration. No network, no sleep.
+
+import "comma_protocol"
+import "json"
+
+fn lv_session(session : String, bearer : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"token\":\"" + bearer +
+  "\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"
+}
+
+let LV_WORKSPACES : String = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"
+let LV_BOOTSTRAP : String = "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"
+let LV_PROFILE : String = "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"
+
+fn lv_task(id : String, kind : String, status : String, updated : Int) -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"" + id + "\",\"kind\":\"" + kind + "\",\"status\":\"" + status + "\",\"title\":\"" + id +
+  "\",\"updated_at\":" + updated.to_string() + "}"
+}
+
+fn lv_tasks(more : Bool) -> String {
+  "{\"data\":[" + lv_task("t_review", "agent_task", "needs_review", 30) + "," + lv_task("t_run", "agent_task", "active", 20) +
+  "," + lv_task("t_old", "agent_task", "archived", 40) + "," + lv_task("c_chat", "user_chat", "active", 10) + "]" +
+  (if more { ",\"has_more\":true,\"next_cursor\":\"cur_2\"" } else { "" }) + "}"
+}
+
+fn lv_host_with(tasks : String) -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, lv_session("s_1", "bearer-1")), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, LV_PROFILE), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, LV_WORKSPACES), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, LV_BOOTSTRAP), "bootstrap asked")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, tasks), "task list asked")
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "task stream opened")
+  h
+}
+
+fn lv_host() -> FakeHost {
+  lv_host_with(lv_tasks(false))
+}
+
+fn lv_body(h : FakeHost, method : String, prefix : String) -> String {
+  match h.find(method, prefix) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => {
+      debug_assert(false, "no " + method + " " + prefix)
+      ""
+    }
+  }
+}
+
+fn lv_count(h : FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn lv_text_msg(id : String, seq : Int, actor : String, text : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"" + actor +
+  "\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]}"
+}
+
+let LV_ROUTER : String = "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"
+
+// --- Home ------------------------------------------------------------------------------------------------------------
+
+test "live e2e: Home resolves the Router chat after the workspace is made, then sends what waited" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(lv_body(h, "POST", "/v1/comma/groups/g_1/assistant-chat") == "{}", "ensureGroupChat body")
+  debug_assert(h.core.home_chat().status == "loading", "resolving")
+  h.cmd(CoreCmd::SendHomeMessage("  plan my week  "))
+  debug_assert(h.core.home_chat().queued == 1, "held until the chat is known")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":3}"), "202")
+  debug_assert(h.core.home_chat().status == "provisioning", "provisioning")
+  h.advance(2999L)
+  debug_assert(!h.has_request("POST", "/v1/comma/groups/g_1/assistant-chat"), "not before the hint")
+  h.advance(1L)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "asked again at 3 s")
+  let v = h.core.home_chat()
+  debug_assert(v.status == "ready" && v.conversation_id == Some("r_1") && v.queued == 0 && !v.kept, "ready")
+  // The chat opened (history + events) and the held words went as a message.
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/r_1/messages?limit=50"), "history")
+  debug_assert(h.stream_open("/v1/comma/groups/g_1/conversations/r_1/events"), "events stream")
+  let body = lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/r_1/messages?message_limit=24")
+  debug_assert(body.contains("\"text\":\"plan my week\""), body)
+  debug_assert(h.store.get("acct:u_1:home_chat:ws_1") == Some("r_1"), "kept for a cold start")
+  // Stop: the chat's stream closes (the API has no stop endpoint).
+  let closed = h.closed_streams.length()
+  h.cmd(CoreCmd::StopHomeReply)
+  debug_assert(h.closed_streams.length() == closed + 1 && !h.stream_open("/v1/comma/groups/g_1/conversations/r_1/events"), "stopped")
+}
+
+test "live e2e: Home shows the kept chat at once on a cold start; unread replies are read on the server" {
+  let h = lv_host()
+  h.store.set("acct:u_1:home_chat:ws_1", "r_1")
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  h2.cmd(CoreCmd::OpenHomeChat)
+  let v = h2.core.home_chat()
+  debug_assert(v.status == "ready" && v.kept && v.conversation_id == Some("r_1"), "shown from the device before the server answers")
+  debug_assert(h2.has_request("GET", "/v1/comma/groups/g_1/router-notifications"), "unread asked")
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/router-notifications", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":2,\"latest_message_id\":\"m_9\",\"latest_seq\":9}"), "unread")
+  debug_assert(h2.core.home_chat().unread_count == 2L, "two unread")
+  h2.cmd(CoreCmd::MarkHomeRead)
+  debug_assert(lv_body(h2, "POST", "/v1/comma/groups/g_1/router-notifications/read") == "{\"message_id\":\"m_9\"}", "read up to the newest")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/router-notifications/read", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":0,\"latest_message_id\":\"m_9\",\"latest_seq\":9}"), "read")
+  debug_assert(h2.core.home_chat().unread_count == 0L, "read")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "confirmed")
+  debug_assert(!h2.core.home_chat().kept, "confirmed by the server")
+}
+
+// --- Inbox -----------------------------------------------------------------------------------------------------------
+
+fn lv_unread(h : FakeHost, id : String) -> Option[Bool] {
+  match lv_item(h, id) {
+    Some(i) => Some(i.unread)
+    None => None
+  }
+}
+
+fn lv_item(h : FakeHost, id : String) -> Option[InboxItem] {
+  for i in h.core.inbox().items {
+    if i.id == id {
+      return Some(i)
+    }
+  }
+  None
+}
+
+test "live e2e: the Inbox's rows, read and unread marks, deletion until the next change, and the next page" {
+  let h = lv_host_with(lv_tasks(true))
+  let v = h.core.inbox()
+  debug_assert(v.items.length() == 3 && v.items[0].id == "g_1:t_review", "archived left out, newest first")
+  debug_assert(v.unread_count == 1 && v.live && v.has_more, "the needs-review Task is unread; the list is live")
+  h.cmd(CoreCmd::MarkInboxRead(["g_1:t_review"].to_imm()))
+  debug_assert(h.core.inbox().unread_count == 0, "read")
+  debug_assert(h.store.get("acct:u_1:marks:taskReviewSeen").unwrap_or("").contains("\"t_review\":30"), "seen at its revision, on the device")
+  h.cmd(CoreCmd::MarkInboxUnread(["g_1:t_run"].to_imm()))
+  debug_assert(lv_unread(h, "g_1:t_run") == Some(true), "marked unread")
+  h.cmd(CoreCmd::OpenInboxItem("g_1:t_run"))
+  debug_assert(lv_unread(h, "g_1:t_run") == Some(false), "opening clears the dot")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_run/messages"), "and opens the Task")
+  h.cmd(CoreCmd::DeleteInboxItems(["g_1:c_chat"].to_imm()))
+  debug_assert(lv_item(h, "g_1:c_chat").is_none(), "deleted")
+  // The server says the list changed: the deleted row comes back once it updated, the seen Task is unread again.
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events", "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "list event")
+  let next = "{\"data\":[" + lv_task("t_review", "agent_task", "needs_review", 50) + "," + lv_task("c_chat", "user_chat", "active", 60) + "]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, next), "list read again")
+  debug_assert(lv_item(h, "g_1:c_chat").is_some() && h.core.inbox().unread_count == 1, "re-notified on fresh activity")
+  h.cmd(CoreCmd::MarkAllInboxRead)
+  debug_assert(h.core.inbox().unread_count == 0, "all read")
+  // A cold start keeps the marks.
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  debug_assert(h2.core.inbox().unread_count == 0, "marks kept per account")
+}
+
+test "live e2e: the Inbox reads its next page once, and its rows join" {
+  let h = lv_host_with(lv_tasks(true))
+  h.cmd(CoreCmd::LoadMoreInbox)
+  h.cmd(CoreCmd::LoadMoreInbox)
+  debug_assert(lv_count(h, "GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50&cursor=cur_2") == 1, "one read in flight")
+  debug_assert(h.core.inbox().loading_more, "loading more")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50&cursor=cur_2", 200, "{\"data\":[" + lv_task("t_more", "agent_task", "active", 5) + "]}"), "page 2")
+  let v = h.core.inbox()
+  debug_assert(v.items.length() == 4 && !v.has_more && !v.loading_more, "joined; no more")
+}
+
+// --- Cards -----------------------------------------------------------------------------------------------------------
+
+let LV_QUESTION : String = "{\"message_id\":\"m_q\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"text\",\"text\":\"One thing\"},{\"type\":\"question\",\"prompt\":\"Ship it?\",\"choices\":[{\"id\":\"now\",\"label\":\"Now\",\"reply\":\"Ship it now.\"},{\"id\":\"later\",\"label\":\"Later\"}]},{\"type\":\"dynamic_ui\",\"summary\":\"3 trains\",\"ui_ref\":\"ui_1\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":10}}]}"
+
+fn lv_chat_with_card() -> FakeHost {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages?limit=50", 200, "{\"data\":[" + lv_text_msg("m_1", 1, "user", "hi") + "," + LV_QUESTION + "]}"), "history")
+  h
+}
+
+fn lv_card_state(h : FakeHost) -> String {
+  let cards = h.core.chat_cards("t_run")
+  if cards.questions.length() != 1 {
+    return "none"
+  }
+  match cards.questions[0].state {
+    CardState::Open => "open"
+    CardState::Sending => "sending"
+    CardState::Answered(_) => "answered"
+    CardState::AnswerFailed(c) => "failed:" + c
+  }
+}
+
+test "live e2e: a question card's answer goes once under its own request id, again after a failure, never twice" {
+  let h = lv_chat_with_card()
+  let cards = h.core.chat_cards("t_run")
+  debug_assert(cards.questions.length() == 1 && cards.dynamic_uis.length() == 1 && cards.dynamic_uis[0].index == 2, "a card and a generated UI")
+  let pick = CoreCmd::AnswerCard("t_run", "m_q", ["now"].to_imm(), None, false)
+  // A pick the card does not offer sends nothing.
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_q", ["nope"].to_imm(), None, false))
+  debug_assert(lv_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages") == 0, "refused")
+  h.cmd(pick)
+  h.cmd(pick)
+  debug_assert(lv_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages") == 1, "one answer in flight")
+  debug_assert(lv_card_state(h) == "sending", "sending")
+  let body = lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages")
+  debug_assert(body.contains("\"client_request_id\":\"question-answer:m_q\"") && body.contains("\"text\":\"Ship it now.\"") && body.contains("\"choice_ids\":[\"now\"]"), body)
+  debug_assert(h.fail("POST", "/v1/comma/groups/g_1/conversations/t_run/messages", "offline"), "lost")
+  debug_assert(lv_card_state(h) == "failed:network", "failed")
+  h.cmd(pick)
+  let again = lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages")
+  debug_assert(again == body, "the same request again: the server makes one message of it")
+  let answer = "{\"message_id\":\"m_a\",\"seq\":3,\"kind\":\"message\",\"actor_type\":\"user\",\"client_request_id\":\"question-answer:m_q\",\"content\":[{\"type\":\"text\",\"text\":\"Ship it now.\"},{\"type\":\"question_answer\",\"question_message_id\":\"m_q\",\"choice_ids\":[\"now\"]}]}"
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t_run/messages", 200, "{\"group_id\":\"g_1\",\"id\":\"t_run\",\"title\":\"t\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_a\",\"messages\":[" + answer + "]}"), "accepted")
+  debug_assert(lv_card_state(h) == "answered", "answered by the canonical message")
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_q", ["later"].to_imm(), None, false))
+  debug_assert(lv_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages") == 2, "an answered card takes no other answer")
+}
+
+test "live e2e: generated UI is read once more 2 s after a 503; too large fails display" {
+  let h = lv_chat_with_card()
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t_run", "m_q", 2))
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t_run", "m_q", 2))
+  let path = "/v1/comma/groups/g_1/conversations/t_run/messages/m_q/attachments/2"
+  debug_assert(lv_count(h, "GET", path) == 1, "one read in flight")
+  debug_assert(h.respond("GET", path, 503, ""), "503")
+  match h.core.dynamic_ui("g_1", "t_run", "m_q", 2) {
+    DynamicUiStatus::Loading => ()
+    _ => debug_assert(false, "still loading while it waits")
+  }
+  h.advance(1999L)
+  debug_assert(!h.has_request("GET", path), "not before 2 s")
+  h.advance(1L)
+  debug_assert(h.respond("GET", path, 200, "{\"kind\":\"options\",\"title\":\"Trains\"}"), "read again")
+  match h.core.dynamic_ui("g_1", "t_run", "m_q", 2) {
+    DynamicUiStatus::Ready(v) => debug_assert(v.get_str("kind") == Some("options"), "ready")
+    _ => debug_assert(false, "ready")
+  }
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t_run", "m_q", 2))
+  debug_assert(lv_count(h, "GET", path) == 2, "a kept UI is not read again")
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t_run", "m_q", 9))
+  let big = StringBuilder::new()
+  big.write_string("{\"x\":\"")
+  for _ in 0..<270000 {
+    big.write_string("a")
+  }
+  big.write_string("\"}")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages/m_q/attachments/9", 200, big.to_string()), "big")
+  match h.core.dynamic_ui("g_1", "t_run", "m_q", 9) {
+    DynamicUiStatus::Failed(kind, _) => debug_assert(kind == "display", "display")
+    _ => debug_assert(false, "too large")
+  }
+}
+
+test "live e2e: an Agent's requests stream in; a decision goes once; a lost stream opens again after 1 s" {
+  let h = lv_chat_with_card()
+  h.cmd(CoreCmd::WatchRequests("g_1", "t_run"))
+  let events = "/v1/comma/groups/g_1/conversations/t_run/requests/events"
+  debug_assert(h.stream_accept(events, 200, ""), "requests stream")
+  let snap = "{\"data\":[{\"id\":\"rq_1\",\"type\":\"computer_use_start\",\"status\":\"pending\",\"phone\":{\"title\":\"Phone\"}},{\"id\":\"rq_2\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"oauth\":{\"provider\":\"linear\",\"alias\":\"l\",\"reason\":\"r\",\"input\":{\"kind\":\"secret\"}}},{\"id\":\"rq_3\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"oauth\":{\"provider\":\"jira\",\"alias\":\"j\",\"reason\":\"r\",\"input\":{\"kind\":\"secret_fields\",\"fields\":[{\"name\":\"email\",\"secret\":false},{\"name\":\"token\"}]}}}]}"
+  debug_assert(h.stream_push(events, "event: snapshot\ndata: " + snap + "\n\n"), "snapshot")
+  let cards = h.core.chat_cards("t_run")
+  debug_assert(cards.requests.length() == 3 && cards.requests_live, "three requests")
+  h.cmd(CoreCmd::DecideRequest("g_1", "t_run", "rq_1", true))
+  h.cmd(CoreCmd::DecideRequest("g_1", "t_run", "rq_1", true))
+  let decision = "/v1/comma/groups/g_1/conversations/t_run/requests/rq_1/decision"
+  debug_assert(lv_count(h, "POST", decision) == 1 && lv_body(h, "POST", decision) == "{\"approved\":true}", "one decision")
+  debug_assert(h.respond("POST", decision, 200, "{\"id\":\"rq_1\",\"type\":\"computer_use_start\",\"status\":\"completed\",\"outcome\":\"allowed\",\"phone\":{}}"), "decided")
+  h.cmd(CoreCmd::DecideRequest("g_1", "t_run", "rq_1", false))
+  debug_assert(lv_count(h, "POST", decision) == 1, "the first decision wins: nothing more goes")
+  // (the values go as the request's input asks (agentRequests.fill): a secret's one value, a secret's named fields)
+  h.cmd(CoreCmd::SubmitRequest("g_1", "t_run", "rq_2", [("value", "lin_api_x")].to_imm()))
+  debug_assert(lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/requests/rq_2/input") == "{\"value\":\"lin_api_x\"}", "a secret's value")
+  h.cmd(CoreCmd::SubmitRequest("g_1", "t_run", "rq_3", [("token", "jira_x"), ("email", "lin@example.com")].to_imm()))
+  debug_assert(lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/requests/rq_3/input") == "{\"fields\":{\"email\":\"lin@example.com\",\"token\":\"jira_x\"}}", "fields by name")
+  debug_assert(h.stream_push(events, "event: request\ndata: {\"id\":\"rq_2\",\"type\":\"oauth_authorization\",\"status\":\"completed\",\"outcome\":\"connected\",\"oauth\":{\"provider\":\"linear\",\"alias\":\"l\",\"reason\":\"r\"}}\n\n"), "settled on the stream")
+  debug_assert(h.core.chat_cards("t_run").requests[0].status == "completed", "upserted, newest first")
+  debug_assert(h.stream_end(events, Some("reset")), "lost")
+  h.advance(999L)
+  debug_assert(!h.stream_open(events), "not before 1 s")
+  h.advance(1L)
+  debug_assert(h.stream_open(events), "opened again")
+  h.cmd(CoreCmd::UnwatchRequests("g_1", "t_run"))
+  debug_assert(!h.stream_open(events), "closed when no longer shown")
+}
+
+// --- A new Task ------------------------------------------------------------------------------------------------------
+
+test "live e2e: a new Task is made once under its key, listed again and opened before the list has it" {
+  let h = lv_host()
+  h.cmd(CoreCmd::StartTask("short", "x"))
+  debug_assert(!h.has_request("POST", "/v1/comma/workspaces/ws_1/tasks"), "a key under 8 characters is refused")
+  h.cmd(CoreCmd::StartTask("new-task-1", "  ship the report  "))
+  h.cmd(CoreCmd::StartTask("new-task-1", "ship the report"))
+  debug_assert(lv_count(h, "POST", "/v1/comma/workspaces/ws_1/tasks") == 1, "one request per key")
+  let first = lv_body(h, "POST", "/v1/comma/workspaces/ws_1/tasks")
+  debug_assert(first.starts_with("{\"client_request_id\":\"task") && first.ends_with("\",\"text\":\"ship the report\"}") && !first.contains("new-task-1"), "chat.startTask body, a random request id: " + first)
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/tasks", 200, "{\"task_id\":\"t_new\",\"group_id\":\"g_1\"}"), "made")
+  match h.core.started_task("new-task-1") {
+    Some(StartState::Started(g, t)) => debug_assert(g == "g_1" && t == "t_new", "started")
+    _ => debug_assert(false, "started")
+  }
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations?archive=include"), "the list is read again")
+  h.cmd(CoreCmd::OpenTask("t_new"))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_new/messages"), "opened before the list has it")
+  // A refusal says why in the server's words; a billing refusal, its reason.
+  h.cmd(CoreCmd::StartTask("new-task-2", "deploy"))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/tasks", 422, "{\"error\":\"refused\",\"message\":\"That model is not allowed here.\"}"), "refused")
+  match h.core.started_task("new-task-2") {
+    Some(StartState::StartFailed(code, why)) => debug_assert(code == "refused" && why == "That model is not allowed here.", "why")
+    _ => debug_assert(false, "refused")
+  }
+  h.cmd(CoreCmd::StartTask("new-task-3", "deploy"))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/tasks", 402, "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\"}"), "billing")
+  match h.core.started_task("new-task-3") {
+    Some(StartState::StartFailed(code, why)) => debug_assert(start_billing_refusal(code) && why == "insufficient_credits", "billing reason")
+    _ => debug_assert(false, "billing")
+  }
+  // (asked again with a refused key: the same request id, so the server makes one Task of both)
+  let mut refused_body = ""
+  for r in h.sent {
+    if r.req.method == "POST" && r.req.path == "/v1/comma/workspaces/ws_1/tasks" && r.req.body.unwrap_or("").contains("deploy") {
+      refused_body = r.req.body.unwrap_or("")
+      break
+    }
+  }
+  h.cmd(CoreCmd::StartTask("new-task-2", "deploy"))
+  debug_assert(lv_count(h, "POST", "/v1/comma/workspaces/ws_1/tasks") == 4 && lv_body(h, "POST", "/v1/comma/workspaces/ws_1/tasks") == refused_body, "a refused key asks again under its request id")
+}
+
+// --- Drive -----------------------------------------------------------------------------------------------------------
+
+test "live e2e: Drive lists the hosted Drive and the Task files over pages, and reads a file" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"docs/plan.md\",\"name\":\"plan.md\",\"kind\":\"file\",\"size\":5,\"modified_at\":7},{\"path\":\"docs\",\"name\":\"docs\",\"kind\":\"directory\"}]}"), "tree")
+  let f1 = "{\"conversation_id\":\"t_run\",\"task_title\":\"Report\",\"message_id\":\"m1\",\"seq\":1,\"index\":0,\"type\":\"file\",\"file_name\":\"a/b.pdf\",\"mime_type\":null,\"size\":3,\"created_at\":9}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200", 200, "{\"data\":[" + f1 + "],\"next_cursor\":\"tf_2\"}"), "page 1")
+  debug_assert(h.core.drive().loading, "still loading the next page")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200&cursor=tf_2", 200, "{\"data\":[],\"next_cursor\":null}"), "page 2")
+  let d = h.core.drive()
+  debug_assert(!d.loading && d.files.length() == 2, "two files")
+  debug_assert(d.files[0].id == "synch:comma-drive:docs/plan.md" && d.files[0].folder_path == Some("docs") && d.files[0].modified_at == 7000L, "hosted file")
+  debug_assert(d.files[1].id == "task:t_run:m1:0" && d.files[1].name == "a-b.pdf" && d.files[1].folder_path == Some("Report") && d.files[1].media_type == "application/pdf", "task file")
+  h.cmd(CoreCmd::ReadDriveFile("synch:comma-drive:docs/plan.md"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=docs%2Fplan.md", 200, "# Plan"), "bytes")
+  match h.core.drive_read("synch:comma-drive:docs/plan.md") {
+    Some(DriveRead::Read(b, media)) => debug_assert(b.length() == 6 && media == "text/markdown", "read")
+    _ => debug_assert(false, "read")
+  }
+  h.cmd(CoreCmd::ReadDriveFile("task:t_run:m1:0"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages/m1/attachments/0", 404, "{\"error\":\"not_found\"}"), "attachment")
+  match h.core.drive_read("task:t_run:m1:0") {
+    Some(DriveRead::ReadFailed(code)) => debug_assert(code == "not_found", "the server's code")
+    _ => debug_assert(false, "failed")
+  }
+}
+
+// --- Plugins ---------------------------------------------------------------------------------------------------------
+
+fn lv_plugin(id : String, installed : Bool) -> String {
+  "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"summary\":\"s\",\"category\":\"dev\",\"installed\":" +
+  (if installed { "true" } else { "false" }) + ",\"locked\":false,\"mcps\":[],\"skills\":[]}"
+}
+
+test "live e2e: Plugins read the catalog and channels, install with a sign-in page, uninstall, disconnect" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.fail("GET", "/v1/comma/workspaces/ws_1/plugins", "offline"), "catalog lost")
+  debug_assert(h.core.plugins().error == Some("network"), "a failure shows while nothing is kept")
+  h.advance(10000L)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, "{\"data\":[" + lv_plugin("github", false) + "," + lv_plugin("linear", true) + "]}"), "read again after 10 s")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/mcp-servers", 200, "{\"servers\":[{\"id\":\"m\",\"name\":\"M\",\"status\":\"connected\",\"tools\":3}]}"), "mcp")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/integrations/wechat", 200, "{\"connection\":{\"connect_id\":\"wx\",\"status\":\"connected\",\"login_status\":\"confirmed\",\"connection_active\":true,\"qrcode_url\":null,\"expires_at\":1},\"pending\":null}"), "wechat")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/integrations/signal", 200, "{\"bindings\":[{\"binding_id\":\"b1\",\"kind\":\"user\",\"peer\":\"p\"}],\"pending_claims\":[]}"), "signal")
+  let v = h.core.plugins()
+  debug_assert(v.plugins.length() == 2 && v.error.is_none() && v.mcp_servers.length() == 1 && v.wechat.is_some(), "shown")
+  debug_assert(h.store.get("acct:u_1:plugins:ws_1").is_some(), "the catalog is kept")
+  h.cmd(CoreCmd::SetPluginEnabled("github", true))
+  h.cmd(CoreCmd::SetPluginEnabled("github", true))
+  debug_assert(lv_count(h, "POST", "/v1/comma/workspaces/ws_1/plugins/github/install") == 1, "one install in flight")
+  debug_assert(lv_body(h, "POST", "/v1/comma/workspaces/ws_1/plugins/github/install") == "{\"contract\":\"unified_v1\"}", "install body")
+  debug_assert(h.core.plugins().plugins[0].activity == "installing", "installing")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/plugins/github/install", 200, "{\"plugin\":" + lv_plugin("github", true) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st\"}}"), "installed")
+  let after = h.core.plugins()
+  debug_assert(after.plugins[0].plugin.installed && after.authorization == Some(("github", "https://github.example/auth")), "the page to sign in")
+  h.cmd(CoreCmd::SetPluginEnabled("linear", false))
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/plugins/linear", 200, lv_plugin("linear", false)), "uninstalled")
+  debug_assert(!h.core.plugins().plugins[1].plugin.installed, "off")
+  h.cmd(CoreCmd::DisconnectWeChat)
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/integrations/wechat", 200, "{\"disconnected\":true}"), "wechat off")
+  h.cmd(CoreCmd::DisconnectSignal("b1"))
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/integrations/signal/bindings/b1", 200, "{\"bindings\":[],\"pending_claims\":[]}"), "signal off")
+  let ch = h.core.plugins()
+  let wx = match ch.wechat {
+    Some(w) => w.connection.is_none()
+    None => false
+  }
+  let sg = match ch.signal {
+    Some(s) => s.bindings.length() == 0
+    None => false
+  }
+  debug_assert(wx && sg && !ch.channel_busy, "both disconnected")
+}
+
+// --- Push ------------------------------------------------------------------------------------------------------------
+
+fn lv_device(token : String) -> comma_protocol::PushDevice {
+  comma_protocol::PushDevice::{ token, environment: "production", bundle_id: "surf.comma.app", locale: "en" }
+}
+
+test "live e2e: an APNs token registers once for this session; FCM is refused; a sign-out ends it" {
+  let h = lv_host()
+  h.cmd(CoreCmd::RegisterPushToken(comma_protocol::PushService::Fcm, lv_device("fcm-token")))
+  debug_assert(h.core.push().error == Some("unsupported") && lv_count(h, "POST", "/v1/comma/notifications/devices") == 0, "no FCM endpoint")
+  h.cmd(CoreCmd::RegisterPushToken(comma_protocol::PushService::Apns, comma_protocol::PushDevice::{ ..lv_device("t"), environment: "dev" }))
+  debug_assert(h.core.push().error == Some("invalid"), "environment checked before any request")
+  h.cmd(CoreCmd::RegisterPushToken(comma_protocol::PushService::Apns, lv_device("apns-1")))
+  h.cmd(CoreCmd::RegisterPushToken(comma_protocol::PushService::Apns, lv_device("apns-1")))
+  debug_assert(lv_count(h, "POST", "/v1/comma/notifications/devices") == 1, "the same token goes once")
+  let body = lv_body(h, "POST", "/v1/comma/notifications/devices")
+  debug_assert(body == "{\"token\":\"apns-1\",\"environment\":\"production\",\"workspace_id\":\"ws_1\",\"group_id\":\"g_1\",\"bundle_id\":\"surf.comma.app\",\"locale\":\"en\"}", body)
+  match h.find("POST", "/v1/comma/notifications/devices") {
+    Some(r) => debug_assert(r.authorization == Some("Bearer bearer-1"), "for this session's credential")
+    None => ()
+  }
+  debug_assert(h.respond("POST", "/v1/comma/notifications/devices", 200, "{\"id\":\"reg_1\",\"status\":\"active\"}"), "registered")
+  debug_assert(h.core.push().registration_id == Some("reg_1"), "active")
+  h.cmd(CoreCmd::UnregisterPushToken)
+  debug_assert(h.respond("DELETE", "/v1/comma/notifications/devices", 200, "null"), "unregistered")
+  debug_assert(h.core.push().status == "unregistered", "unregistered")
+  // A registration answered after the session ended is not this account's.
+  h.cmd(CoreCmd::RegisterPushToken(comma_protocol::PushService::Apns, lv_device("apns-2")))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/notifications/devices", 200, "{\"id\":\"reg_2\",\"status\":\"active\"}")
+  debug_assert(h.core.push().registration_id.is_none(), "dropped with the session")
+}

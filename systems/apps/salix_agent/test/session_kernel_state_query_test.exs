@@ -18,15 +18,6 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
     Resident.query(Resident.open(state), name, args)
   end
 
-  defp expected_snapshot(%State{} = state) do
-    %{
-      "wait_identity" => Waits.identity(state.wait),
-      "next_message_id" => state.next_message_id,
-      "last_ack_message_id" => state.last_ack_message_id,
-      "active_human_source_ids" => ask(state, :active_human_source_ids)
-    }
-  end
-
   ## Fixtures ---------------------------------------------------------------
 
   defp base(attrs \\ %{}) do
@@ -282,7 +273,7 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
            )
          ]
        })},
-      {"yieldable provider wait",
+      {"queued person waiting",
        base(%{
          next_message_id: 3,
          next_queue_id: 3,
@@ -300,7 +291,7 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
        })},
       {"plain obligation",
        base(%{
-         provider_reply_obligations: %{
+         activation_sources: %{
            "k2" => %{"provider" => "slack", "key" => "k2", "channel" => "C"}
          }
        })},
@@ -436,9 +427,7 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
     assert answer.("terminal reply tail", :needs_transcript_continuation?) == false
     assert answer.("runtime tail", :consecutive_timeouts) == 1
 
-    assert answer.("yieldable provider wait", :yieldable_provider_wait?) == true
-    assert answer.("idle waiting", :yieldable_provider_wait?) == false
-    assert answer.("yieldable provider wait", :active_human_source_ids) == ["slack-1"]
+    assert answer.("queued person waiting", :active_human_source_ids) == ["slack-1"]
 
     assert answer.("queue wake user", :work_reasons) == ["unacked_queue_item"]
     assert answer.("async running", :work_reasons) == ["process_local_background_tool_run"]
@@ -461,24 +450,27 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
              "queue_ack"
            ]
 
-    {consume_events, true, 3} =
+    # Runtime completions after a person's input join with it, in queue order,
+    # under one queue ack: nothing is consumed out of order.
+    {batch_events, true, 5} =
       answer.("runtime consume after human input", :materialize_pending_input_events)
 
-    assert Enum.map(consume_events, & &1["type"]) == ["runtime_message", "queue_consume"]
-    assert List.last(consume_events)["queue_id"] == 2
+    assert Enum.map(batch_events, & &1["type"]) == [
+             "delivery",
+             "runtime_message",
+             "runtime_message",
+             "queue_ack"
+           ]
 
-    assert answer.("activation retry budget", :materialize_pending_input_events) ==
-             {[
-                %{
-                  "type" => "session_event",
-                  "session_id" => "session-1",
-                  "kind" => "provider_activation_retry",
-                  "event" => %{"queue_id" => 1}
-                }
-              ], true, 0}
+    assert List.last(batch_events)["queue_ack_id"] == 3
 
-    assert answer.("activation retry consumed", :materialize_pending_input_events) ==
-             {[], false, 0}
+    # After the activation's model failures are exhausted, a queued person
+    # joins it like any input; the new high watermark starts a fresh failure
+    # count, so no separate retry budget is spent.
+    for name <- ["activation retry budget", "activation retry consumed"] do
+      {events, _wake?, 3} = answer.(name, :materialize_pending_input_events)
+      assert Enum.map(events, & &1["type"]) == ["delivery", "queue_ack"]
+    end
 
     assert ask(fixture("async completed"), :lookup_async_call, "call-1") ==
              {:ok,
@@ -519,7 +511,7 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
     # scheduled input is queued. The first call settles while its sibling still
     # runs, so completion_wake holds its wake; the sibling's result wakes.
     session =
-      InternalSession.open(%{fixture("yieldable provider wait") | wait: nil, status: :active})
+      InternalSession.open(%{fixture("queued person waiting") | wait: nil, status: :active})
       |> settle("call-first", [nil])
       |> settle("call-sibling", [])
 
@@ -528,14 +520,17 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
     assert for(%{"type" => "runtime_message"} = event <- events, do: event["runtime_message_id"]) ==
              ["tool-call-result:call-first", "tool-call-result:call-sibling"]
 
-    assert for(%{"type" => "queue_consume"} = event <- events, do: event["queue_id"]) == [3, 4]
+    # Full batch: the queued input joins too, under one queue ack and no exact consume.
+    assert for(%{"type" => "delivery"} = event <- events, do: event["content"]) == ["queued"]
+    assert for(%{"type" => "queue_ack"} = event <- events, do: event["queue_ack_id"]) == [4]
+    refute Enum.any?(events, &(&1["type"] == "queue_consume"))
   end
 
   for source <- ["wait_for", "auto_wait"] do
     test "in a #{source} wait the first result wakes while its sibling still runs" do
       session =
         InternalSession.open(%{
-          fixture("yieldable provider wait")
+          fixture("queued person waiting")
           | wait: Map.put(wait_for_wait(), "source", unquote(source))
         })
         |> settle("call-first", [nil])
@@ -546,19 +541,5 @@ defmodule SalixAgent.SessionKernelStateQueryTest do
       ids = for %{"type" => "runtime_message"} = event <- events, do: event["runtime_message_id"]
       assert ids == ["tool-call-result:call-first"]
     end
-  end
-
-  test "provider_wait_yield_events refuses a stale snapshot" do
-    state = fixture("yieldable provider wait")
-    assert ask(state, :provider_wait_yield_events, expected_snapshot(state)) != []
-
-    stale = %{expected_snapshot(state) | "next_message_id" => 99}
-    assert ask(state, :provider_wait_yield_events, stale) == []
-
-    other = %{expected_snapshot(state) | "active_human_source_ids" => ["someone-else"]}
-    assert ask(state, :provider_wait_yield_events, other) == []
-
-    replaced = %{expected_snapshot(state) | "wait_identity" => {:ok, "wait-other"}}
-    assert ask(state, :provider_wait_yield_events, replaced) == []
   end
 end

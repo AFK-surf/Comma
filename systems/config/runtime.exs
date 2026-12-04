@@ -1078,6 +1078,21 @@ config :comma_core,
        enabled -> enabled
      end)
 
+# The Team Workspace feature flag (`Comma.TeamWorkspaces.Availability`): off
+# in prod unless `comma.team_workspaces_enabled` turns it on for every User.
+# `comma.team_workspaces_org_ids` opens the Team Workspaces of these Comma for
+# Teams Organizations to their members; Comma admins always have them.
+config :comma_core,
+  team_workspaces_enabled:
+    (case SalixStore.ConfigJson.boolean(salix_config, ~w(comma team_workspaces_enabled)) do
+       nil -> config_env() != :prod
+       enabled -> enabled
+     end),
+  team_workspaces_org_ids:
+    SalixStore.ConfigJson.get(salix_config, ~w(comma team_workspaces_org_ids))
+    |> List.wrap()
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+
 # Serving Comma nodes export to the configured PostHog project automatically.
 # Release jobs do not send product observations.
 config :comma_core, :analytics,

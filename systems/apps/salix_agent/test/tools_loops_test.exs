@@ -125,7 +125,7 @@ defmodule SalixAgent.Tools.LoopsTest do
     task_b = in_task(ctx, "cnv_b")
     create = &Jason.decode!(LoopTools.create(%{"path" => "/loops/main.elf"}, &1))
     # A loop Task A's Session made before loops recorded their Task.
-    %{"loop_id" => legacy} = create.(Map.delete(task_a, :trusted_origin))
+    %{"loop_id" => legacy} = create.(Map.put(task_a, :acting, :none))
     %{"loop_id" => a} = create.(task_a)
     %{"loop_id" => b} = create.(task_b)
     %{"loop_id" => free} = create.(ctx)
@@ -161,7 +161,7 @@ defmodule SalixAgent.Tools.LoopsTest do
     end
 
     # Task A's rounds reach it, also one its loop woke without a Task Message.
-    woken = Map.delete(task_a, :trusted_origin)
+    woken = Map.put(task_a, :acting, :none)
     assert %{"paused_by" => "user"} = Jason.decode!(LoopTools.pause(%{"loop_id" => a}, woken))
     assert %{"status" => "active"} = Jason.decode!(LoopTools.resume(%{"loop_id" => a}, task_a))
 
@@ -176,12 +176,14 @@ defmodule SalixAgent.Tools.LoopsTest do
   defp in_task(ctx, task_id) do
     Map.merge(ctx, %{
       session_id: SalixStore.Ids.new_session_id(),
-      trusted_origin: %{
-        "provider" => "internal",
-        "conversation_kind" => "agent_task",
-        "conversation_id" => task_id,
-        "agent_group_id" => group_id(ctx)
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "conversation_kind" => "agent_task",
+           "conversation_id" => task_id,
+           "agent_group_id" => group_id(ctx)
+         }, nil}
     })
   end
 

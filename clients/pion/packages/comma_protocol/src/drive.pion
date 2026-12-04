@@ -1,0 +1,197 @@
+// Drive as Comma serves it to a client without a Drive node of its own (the web's Drive), 1:1 with
+// `clients/packages/core/src/drive/index.ts` (`#loadHosted` :1095, the hosted read :1446) and the Task Files space
+// (`drive/task-files.ts`, `task-files.ts` `listTaskFiles` :23). A device's own Drive node (the desktop's synchronicity
+// daemon) is the host's, not the API's, and is not read here.
+
+import "json"
+
+// `HOSTED_SPACE` (drive/index.ts:80) and `TASK_FILES_SPACE` (drive/task-files.ts:13).
+pub let DRIVE_HOSTED_SPACE : String = "comma-drive"
+pub let DRIVE_TASK_FILES_SPACE : String = "comma-task-files"
+// `HOSTED_READ_MAX` (drive/index.ts:86): a file over 10 MB is not read here (`too_large`).
+pub let DRIVE_HOSTED_READ_MAX : Int = 10000000
+// `PAGE` (task-files.ts:20) and `MAX_PAGES` (drive/task-files.ts:14): the newest 1,000 Task files.
+pub let TASK_FILES_PAGE : Int = 200
+pub let TASK_FILES_MAX_PAGES : Int = 5
+
+// GET (drive/index.ts:1101).
+pub fn drive_tree_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/drive/tree"
+}
+
+// GET `?path=` (drive/index.ts:1456): the file's bytes.
+pub fn drive_file_path(group : String, path : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/drive/file?path=" + enc(path)
+}
+
+// GET (task-files.ts:37).
+pub fn task_files_path(group : String, cursor : Option[String]) -> String {
+  let base = "/v1/comma/groups/" + enc(group) + "/task-files?limit=" + TASK_FILES_PAGE.to_string()
+  match cursor {
+    Some(c) => base + "&cursor=" + enc(c)
+    None => base
+  }
+}
+
+// `hostedTreeSchema` (drive/index.ts:89).
+pub struct DriveTreeEntry {
+  pub path : String
+  pub name : String
+  pub kind : String
+  pub size : Option[Double]
+  pub modified_at : Option[Double]
+}
+
+pub struct DriveTree {
+  pub entries : Array[DriveTreeEntry]
+  pub truncated : Bool
+}
+
+pub fn decode_drive_tree(v : json::Json, path : String) -> Result[DriveTree, DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "entries", path)?
+  let entries : Array[DriveTreeEntry] = []
+  for i, r in rows {
+    let p = path + ".entries[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    entries.push(DriveTreeEntry::{
+      path: req_str(r, "path", p)?,
+      name: req_str(r, "name", p)?,
+      kind: req_str(r, "kind", p)?,
+      size: nullish_num(r, "size", p)?,
+      modified_at: nullish_num(r, "modified_at", p)?,
+    })
+  }
+  Ok(DriveTree::{ entries, truncated: opt_bool(v, "truncated", path)?.unwrap_or(false) })
+}
+
+// `taskFileSchema` (comma/schemas.ts:1696).
+pub struct TaskFile {
+  pub conversation_id : String
+  pub task_title : String
+  pub message_id : String
+  pub seq : Int64
+  pub index : Int64
+  // file | image
+  pub kind : String
+  pub file_name : String
+  pub mime_type : Option[String]
+  pub size : Int64
+  pub created_at : Int64
+}
+
+pub fn decode_task_file(v : json::Json, path : String) -> Result[TaskFile, DecodeError] {
+  let _ = obj_of(v, path)?
+  let seq = req_int(v, "seq", path)?
+  let index = req_int(v, "index", path)?
+  let size = req_int(v, "size", path)?
+  if seq <= 0L || index < 0L || size < 0L {
+    return Err(DecodeError::new(path, "expected seq > 0, index and size >= 0"))
+  }
+  Ok(TaskFile::{
+    conversation_id: req_str_bounded(v, "conversation_id", path, 1, 1000000)?,
+    task_title: req_str(v, "task_title", path)?,
+    message_id: req_str_bounded(v, "message_id", path, 1, 1000000)?,
+    seq,
+    index,
+    kind: req_enum(v, "type", path, ["file", "image"])?,
+    file_name: req_str_bounded(v, "file_name", path, 1, 1000000)?,
+    mime_type: nullish_str(v, "mime_type", path)?,
+    size,
+    created_at: req_int(v, "created_at", path)?,
+  })
+}
+
+// `taskFilesPageSchema` (comma/schemas.ts:1713): `{data, next_cursor}` (`next_cursor` required, nullable).
+pub struct TaskFilesPage {
+  pub files : Array[TaskFile]
+  pub next_cursor : Option[String]
+}
+
+pub fn decode_task_files_page(v : json::Json, path : String) -> Result[TaskFilesPage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "data", path)?
+  let files : Array[TaskFile] = []
+  for i, r in rows {
+    files.push(decode_task_file(r, path + ".data[" + i.to_string() + "]")?)
+  }
+  match v.get("next_cursor") {
+    None => return Err(DecodeError::new(path + ".next_cursor", "expected string or null"))
+    _ => ()
+  }
+  Ok(TaskFilesPage::{ files, next_cursor: nullish_str(v, "next_cursor", path)? })
+}
+
+// Each Task's folder (`taskFolders`, drive/task-files.ts:47): its title without "/", trimmed; a Task without a title is
+// named by its id; Tasks listed with the same title each add the last 6 characters of their id.
+pub fn task_folders(files : Array[TaskFile]) -> Map[String, String] {
+  let order : Array[String] = []
+  let titles : Map[String, String] = Map::new()
+  for f in files {
+    match titles.get(f.conversation_id) {
+      Some(_) => ()
+      None => {
+        let t = dashes(f.task_title).trim()
+        titles.set(f.conversation_id, if t == "" { f.conversation_id } else { t })
+        order.push(f.conversation_id)
+      }
+    }
+  }
+  let counts : Map[String, Int] = Map::new()
+  for c in order {
+    let t = titles.get(c).unwrap_or("")
+    counts.set(t, counts.get(t).unwrap_or(0) + 1)
+  }
+  let out : Map[String, String] = Map::new()
+  for c in order {
+    let t = titles.get(c).unwrap_or("")
+    if counts.get(t).unwrap_or(0) > 1 {
+      let tail = if c.length() > 6 { c.slice(c.length() - 6, c.length()) } else { c }
+      out.set(c, t + " · " + tail)
+    } else {
+      out.set(c, t)
+    }
+  }
+  out
+}
+
+// `"/"` as `"-"` (`replaceAll("/", "-")`, drive/task-files.ts:53).
+pub fn dashes(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let d = if c == 47 { 45 } else { c }
+    sb.write_byte(d.to_byte())
+  }
+  sb.to_string()
+}
+
+fn last_dot(s : String) -> Int {
+  let mut i = s.length() - 1
+  while i >= 0 {
+    if s.code_unit_at(i) == 46 {
+      return i
+    }
+    i = i - 1
+  }
+  -1
+}
+
+// `driveMediaType` (drive/node-files.ts:186-214): by the name's extension.
+pub fn drive_media_type(name : String) -> String {
+  let dot = last_dot(name)
+  let ext = ascii_lower(if dot >= 0 { name.slice(dot + 1, name.length()) } else { name })
+  let table : Array[(String, String)] = [
+    ("aac", "audio/aac"), ("csv", "text/csv"), ("flac", "audio/flac"), ("gif", "image/gif"), ("jpeg", "image/jpeg"),
+    ("jpg", "image/jpeg"), ("json", "application/json"), ("m4a", "audio/mp4"), ("m4v", "video/x-m4v"),
+    ("md", "text/markdown"), ("mov", "video/quicktime"), ("mp3", "audio/mpeg"), ("mp4", "video/mp4"),
+    ("ogg", "audio/ogg"), ("pdf", "application/pdf"), ("png", "image/png"), ("svg", "image/svg+xml"),
+    ("txt", "text/plain"), ("wav", "audio/wav"), ("webm", "video/webm"), ("webp", "image/webp"),
+  ]
+  for e in table {
+    if e.0 == ext {
+      return e.1
+    }
+  }
+  "application/octet-stream"
+}

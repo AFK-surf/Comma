@@ -189,6 +189,38 @@ defmodule SalixWeb.StationHostedTasksTest do
     assert {:ok, %{"tasks" => []}} =
              router_call(context.router, "internal.station_task.list", %{"waits_for" => "ann@x"})
 
+    # A long (>200 byte) cross-origin Monoid chat link finds the indexed chat via query.
+    {:ok, station} = Stations.active_station(context.station_id)
+    long_ws = "01M3KMWTQNRGFX3QYM1SQ4FD8E"
+    long_station = String.duplicate("a", 64)
+    long_key = "chat:c-" <> String.duplicate("9", 110)
+    encoded_key = URI.encode(long_key, &URI.char_unreserved?/1)
+
+    {:ok, _} =
+      StationTaskIndex.apply_page(station, context.view.device_id, %{
+        "epoch" => "e1",
+        "since" => 2,
+        "through" => 3,
+        "rows" => [
+          %{
+            "thread" => "9",
+            "rev" => 3,
+            "title" => "Long link chat",
+            "status" => "done",
+            "created_by" => "ann@x",
+            "created_at" => 2_000,
+            "last_activity_at" => 4_000,
+            "url" => "https://app.still.fail/o/#{long_ws}/#{long_station}/#{encoded_key}"
+          }
+        ]
+      })
+
+    youdid_link = "https://app.youdid.wtf/o/#{long_ws}/#{long_station}/#{encoded_key}"
+    assert byte_size(youdid_link) > 200
+
+    assert {:ok, %{"tasks" => [%{"title" => "Long link chat"}]}} =
+             router_call(context.router, "internal.station_task.list", %{"query" => youdid_link})
+
     assert {:error, "attention must be one of" <> _} =
              router_call(context.router, "internal.station_task.list", %{"attention" => "x"})
 

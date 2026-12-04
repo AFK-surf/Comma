@@ -349,6 +349,172 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
     assert_received {:dispatched, "telegram", "Please approve the staging deploy."}
   end
 
+  test "multi-handoff batch delivers combined Router reply exactly once across sibling jobs", c do
+    # Reproduces a 3-matter ProactiveCheck batch where all mail.present events land
+    # before the Router decides on them and emits one combined Home reminder.
+    {key_a, gen_a} = present_only!(c, "batch-a")
+    {key_b, gen_b} = present_only!(c, "batch-b")
+    {key_c, gen_c} = present_only!(c, "batch-c")
+
+    group = c.workspace["default_group_id"]
+
+    assert {:ok, _} =
+             HomeMail.action(c.user, %{}, group, %{
+               "action" => "notify",
+               "key" => key_b,
+               "generation" => gen_b,
+               "request_id" => "notify-batch-b",
+               "reason" => "Action needed on B"
+             })
+
+    assert {:ok, _} =
+             HomeMail.action(c.user, %{}, group, %{
+               "action" => "notify",
+               "key" => key_a,
+               "generation" => gen_a,
+               "request_id" => "notify-batch-a",
+               "reason" => "Action needed on A"
+             })
+
+    assert {:ok, _} =
+             HomeMail.action(c.user, %{}, group, %{
+               "action" => "snooze",
+               "key" => key_c,
+               "generation" => gen_c,
+               "request_id" => "snooze-batch-c",
+               "run_at" => SystemsClock.system_time(:millisecond) + 3_600_000,
+               "reason" => "Wait on C"
+             })
+
+    combined_text = "Two items need your input: approve B and sign off on A."
+    _reminder = append_router_reply!(c, combined_text)
+
+    assert [job_b, job_a] = fallback_jobs()
+    assert job_b.args["key"] == key_b
+    assert job_a.args["key"] == key_a
+
+    # First sibling delivers the combined Router reminder; second sibling deduplicates it.
+    assert :ok = ProactiveUnreadFallback.perform(job_b)
+    settle_receive({:telegram_sent, %{"chat_id" => "42001", "text" => sent_text}})
+    assert sent_text == combined_text
+
+    assert :ok = ProactiveUnreadFallback.perform(job_a)
+    settle_refute_receive({:telegram_sent, _})
+  end
+
+  test "multi-handoff batch keeps separate replies aligned and blocks cross-turn leaks on silent turns",
+       c do
+    group = c.workspace["default_group_id"]
+
+    # 1. Two matters presented together, handled with two separate visible replies.
+    {key_a, gen_a} = present_only!(c, "sep-a")
+    {key_b, gen_b} = present_only!(c, "sep-b")
+
+    assert {:ok, _} =
+             HomeMail.action(c.user, %{}, group, %{
+               "action" => "notify",
+               "key" => key_a,
+               "generation" => gen_a,
+               "request_id" => "notify-sep-a",
+               "reason" => "A needs reply"
+             })
+
+    _reply_a = append_router_reply!(c, "Reminder for matter A.")
+
+    assert {:ok, _} =
+             HomeMail.action(c.user, %{}, group, %{
+               "action" => "notify",
+               "key" => key_b,
+               "generation" => gen_b,
+               "request_id" => "notify-sep-b",
+               "reason" => "B needs reply"
+             })
+
+    _reply_b = append_router_reply!(c, "Reminder for matter B.")
+
+    assert [job_a, job_b] = fallback_jobs()
+
+    assert :ok = ProactiveUnreadFallback.perform(job_a)
+    settle_receive({:telegram_sent, %{"text" => "Reminder for matter A."}})
+
+    assert :ok = ProactiveUnreadFallback.perform(job_b)
+    settle_receive({:telegram_sent, %{"text" => "Reminder for matter B."}})
+
+    # 2. Silent turn A followed by a later handoff B must never forward B's reply for A.
+    Repo.delete_all(from(j in Oban.Job, where: j.queue == "comma_external"))
+    {_key_silent, _req_silent, _} = present_and_notify!(c, "silent-turn-a")
+    {_key_later, _req_later, _} = present_and_notify!(c, "later-turn-b")
+    _reply_later = append_router_reply!(c, "Reminder only for later turn B.")
+
+    assert [job_silent, job_later] = fallback_jobs()
+
+    assert :ok = ProactiveUnreadFallback.perform(job_silent)
+    settle_refute_receive({:telegram_sent, _})
+
+    assert :ok = ProactiveUnreadFallback.perform(job_later)
+    settle_receive({:telegram_sent, %{"text" => "Reminder only for later turn B."}})
+
+    # 3. Same-batch silent B after A already replied must not steal A's reply.
+    Repo.delete_all(from(j in Oban.Job, where: j.queue == "comma_external"))
+    {key_x, gen_x} = present_only!(c, "half-silent-x")
+    {key_y, gen_y} = present_only!(c, "half-silent-y")
+
+    assert {:ok, _} =
+             HomeMail.action(c.user, %{}, group, %{
+               "action" => "notify",
+               "key" => key_x,
+               "generation" => gen_x,
+               "request_id" => "notify-half-silent-x",
+               "reason" => "X needs reply"
+             })
+
+    _reply_x = append_router_reply!(c, "Reminder strictly for X.")
+
+    assert {:ok, _} =
+             HomeMail.action(c.user, %{}, group, %{
+               "action" => "notify",
+               "key" => key_y,
+               "generation" => gen_y,
+               "request_id" => "notify-half-silent-y",
+               "reason" => "Y stayed silent"
+             })
+
+    assert [_job_x, job_y] = fallback_jobs()
+
+    assert :ok = ProactiveUnreadFallback.perform(job_y)
+    settle_refute_receive({:telegram_sent, _})
+  end
+
+  defp present_only!(c, thread_id) do
+    group = c.workspace["default_group_id"]
+    router = c.workspace["router_agent_id"]
+    key = MailInteraction.key("slack", thread_id)
+
+    assert {:ok, presented} =
+             ConversationServer.mail_interaction(group, c.home, c.user["id"], router, %{
+               "action" => "present",
+               "automatic" => true,
+               "pool" => "reserve",
+               "assessment" => %{
+                 "role" => "act",
+                 "cost" => "Teammate waiting now",
+                 "reversible" => false,
+                 "code" => false,
+                 "signal" => false
+               },
+               "key" => key,
+               "request_id" => "present-#{thread_id}",
+               "text" => "Background handoff for #{thread_id}",
+               "subject" => "Subject #{thread_id}",
+               "account_id" => "slack",
+               "thread_id" => thread_id,
+               "message_id" => "v1",
+               "source_url" => ""
+             })
+
+    {key, presented["generation"]}
+  end
+
   defp bind_telegram!(workspace, owner_id, telegram_user_id) do
     assert {:ok, connect} =
              ProviderConnects.ensure_managed_telegram_im_connect(

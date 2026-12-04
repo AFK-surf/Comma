@@ -347,3 +347,44 @@ html[data-comma-sidebar-dragging="true"] * {
   .comma-settings-dropdown {
   width: 100%;
 }
+
+/* A quota's bar runs to the row's edge on a narrow card, so its figure ends there too. */
+.comma-settings-page[data-layout="tabs"]
+  .comma-settings-content
+  [data-slot="quota-bar"] {
+  flex: 1;
+}
+
+.comma-settings-page[data-layout="tabs"]
+  .comma-settings-content
+  [data-slot="quota-track"] {
+  flex: 1;
+  width: auto;
+}
+
+/* A row that opens its subject's page stays a list row on a narrow card: its
+   mark, its name and the chevron on one line, and what it reports (a quota, a
+   state) on the next, under its name. */
+.comma-settings-page[data-layout="tabs"]
+  .comma-settings-content
+  [data-slot="settings-row"][data-opens="true"] {
+  align-items: center;
+  flex-flow: row wrap;
+  gap: var(--spacing-xs) var(--spacing-xl);
+}
+
+.comma-settings-page[data-layout="tabs"]
+  .comma-settings-content
+  [data-slot="settings-row"][data-opens="true"]
+  > [data-slot="settings-row-chevron"] {
+  order: 2;
+}
+
+.comma-settings-page[data-layout="tabs"]
+  .comma-settings-content
+  [data-slot="settings-row"][data-opens="true"]
+  > [data-slot="settings-control"] {
+  order: 3;
+  flex-basis: 100%;
+  padding-inline-start: calc(var(--spacing-4xl) + var(--spacing-xl));
+}

@@ -7,6 +7,7 @@ export {
   SubmenuTrigger,
   menuSelectionRowHeight,
 } from "./Menu";
+export { menuSectionHeaderClasses } from "./styles";
 export { TextEditContextMenu } from "./TextEditContextMenu";
 export { LinkContextMenu } from "./LinkContextMenu";
 export { CopyContextMenu } from "./CopyContextMenu";

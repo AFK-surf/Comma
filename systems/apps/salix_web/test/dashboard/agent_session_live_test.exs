@@ -182,10 +182,10 @@ defmodule SalixWeb.Dashboard.AgentSessionLiveTest do
     {:ok, show, html} = live(authed_conn(), "/dash/agents/#{aid}")
     assert html =~ "ArchivedShowAgent"
     assert html =~ "archived"
-    refute html =~ "Restore"
-    refute html =~ "Wake"
-    refute html =~ "delete-agent"
-    refute html =~ ">Save<"
+    refute has_element?(show, "button", "Restore")
+    refute has_element?(show, "button", "Wake")
+    refute has_element?(show, "button[phx-click='delete-agent']")
+    refute has_element?(show, "button", "Save")
 
     # The configuration form renders disabled, not just without a Save button.
     assert html =~ ~r/<input(?=[^>]*name="name")(?=[^>]*\bdisabled\b)/
@@ -198,11 +198,11 @@ defmodule SalixWeb.Dashboard.AgentSessionLiveTest do
     assert html =~ "archived and read-only"
 
     # Sessions index stays reachable without internal-only mutating ops.
-    {:ok, _sessions, html} = live(authed_conn(), "/dash/agents/#{aid}/sessions")
+    {:ok, sessions, html} = live(authed_conn(), "/dash/agents/#{aid}/sessions")
     assert html =~ "archived"
     assert html =~ "Open"
-    refute html =~ "Fork"
-    refute html =~ "Compact"
+    refute has_element?(sessions, "button", "Fork")
+    refute has_element?(sessions, "button", "Compact")
 
     # Session detail renders the transcript read-only.
     {:ok, session_show, html} = live(authed_conn(), "/dash/agents/#{aid}/sessions/#{session_id}")

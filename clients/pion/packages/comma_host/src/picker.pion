@@ -1,0 +1,85 @@
+// The system's file picker for the surfaces (comma_app_state desk.pion `PickFiles`), the same for the desktop app and
+// the phone app, through Invar's `hostapi::pick` only (the open panel, IFileOpenDialog, the GTK chooser; the document
+// picker on iOS, ACTION_OPEN_DOCUMENT on Android): the system asks on its own, its answer is read each frame until it
+// comes, and the files with their bytes go to the bridge (`Bridge::picked`: an attachment uploaded to the workspace's
+// files, a Drive upload refused). Voice: Invar's host has no audio capture, so a press says so at once.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "ui"
+
+///|
+/// A pick under way: what it is for and the system's ask.
+pub struct PickWait {
+  purpose : comma_app_state::PickFor
+  ask : hostapi::Pick
+}
+
+///|
+/// The picks under way in `waits`, read before each frame: an answered one's files handed to `bridge`.
+pub fn follow_picks(bridge : comma_bridge::Bridge, waits : Array[PickWait]) -> Unit {
+  let _ = ui::on_before_frame(fn() {
+    if waits.length() == 0 {
+      return
+    }
+    let keep : Array[PickWait] = []
+    for w in waits {
+      match w.ask.files() {
+        None => keep.push(w)
+        Some(files) => {
+          let got : Array[(String, Bytes)] = []
+          for f in files {
+            // (a folder's own entry carries no bytes)
+            if !f.name.ends_with("/") {
+              got.push((f.name, f.bytes))
+            }
+          }
+          bridge.picked(w.purpose, got)
+        }
+      }
+    }
+    waits.clear()
+    for w in keep {
+      waits.push(w)
+    }
+    if waits.length() > 0 {
+      ui::wake_after(100.0)
+    }
+  })
+}
+
+///|
+/// A surface's effect for the host carried out: the picker asked (its answer followed in `waits`), or voice (said
+/// unavailable: `voice_why`).
+pub fn pick_effect(bridge : comma_bridge::Bridge, waits : Array[PickWait], fx : comma_app_state::SurfaceFx, voice_why~ : String = "") -> Unit {
+  match fx {
+    comma_app_state::SurfaceFx::PickFiles(p) =>
+      match hostapi::pick(hostapi::PickKind::Files) {
+        Some(ask) => {
+          waits.push(PickWait::{ purpose: p, ask })
+          ui::wake_after(100.0)
+        }
+        None => bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("This system has no file picker for the app", "此系统没有可供应用使用的文件选择器"), "", comma_app_state::NoticeTone::NoticeFailed)))
+      }
+    comma_app_state::SurfaceFx::StartVoice => {
+      let why = if voice_why != "" { voice_why } else { comma_app::en_zh("This app takes no microphone input yet; type the message instead.", "此应用暂不支持麦克风输入，请直接输入文字。") }
+      bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(why))))
+    }
+    _ => ()
+  }
+}
+
+///|
+/// The picker for an app with no shell of its own (the phone): the bridge's host effects go here; the picks followed.
+pub fn install_picker(bridge : comma_bridge::Bridge) -> Unit {
+  let waits : Array[PickWait] = []
+  follow_picks(bridge, waits)
+  bridge.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::Surface(fx) => pick_effect(bridge, waits, fx)
+      _ => ()
+    }
+  })
+}

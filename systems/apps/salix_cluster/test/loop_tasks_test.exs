@@ -225,12 +225,14 @@ defmodule SalixCluster.LoopTasksTest do
       agent_id: ctx.worker,
       session_id: worker["payload"]["session_id"],
       role: "worker",
-      trusted_origin: %{
-        "provider" => "internal",
-        "conversation_kind" => "agent_task",
-        "conversation_id" => id,
-        "agent_group_id" => ctx.group_id
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "conversation_kind" => "agent_task",
+           "conversation_id" => id,
+           "agent_group_id" => ctx.group_id
+         }, nil}
     }
   end
 
@@ -703,13 +705,14 @@ defmodule SalixCluster.LoopTasksTest do
         "loop" => %{"cadence" => %{"every_minutes" => 180}, "max_runs" => 2}
       },
       "tool_context" => %{
-        source_message_id: source,
-        trusted_origin: %{
-          "source_message_id" => source,
-          "source_actor_type" => "user",
-          "agent_group_id" => ctx.group_id,
-          "source_sent_at_ms" => SystemsClock.system_time(:millisecond)
-        }
+        acting:
+          {:person,
+           %{
+             "source_message_id" => source,
+             "source_actor_type" => "user",
+             "agent_group_id" => ctx.group_id,
+             "source_sent_at_ms" => SystemsClock.system_time(:millisecond)
+           }, source}
       }
     }
 
@@ -822,13 +825,14 @@ defmodule SalixCluster.LoopTasksTest do
                  }
                },
                "tool_context" => %{
-                 source_message_id: source,
-                 trusted_origin: %{
-                   "source_message_id" => source,
-                   "source_actor_type" => "user",
-                   "agent_group_id" => ctx.group_id,
-                   "source_sent_at_ms" => SystemsClock.system_time(:millisecond)
-                 }
+                 acting:
+                   {:person,
+                    %{
+                      "source_message_id" => source,
+                      "source_actor_type" => "user",
+                      "agent_group_id" => ctx.group_id,
+                      "source_sent_at_ms" => SystemsClock.system_time(:millisecond)
+                    }, source}
                }
              })
 
@@ -1075,13 +1079,14 @@ defmodule SalixCluster.LoopTasksTest do
                  "loop" => %{"cadence" => %{"every_minutes" => 180}}
                },
                "tool_context" => %{
-                 source_message_id: source,
-                 trusted_origin: %{
-                   "source_message_id" => source,
-                   "source_actor_type" => "user",
-                   "agent_group_id" => ctx.group_id,
-                   "source_sent_at_ms" => SystemsClock.system_time(:millisecond)
-                 }
+                 acting:
+                   {:person,
+                    %{
+                      "source_message_id" => source,
+                      "source_actor_type" => "user",
+                      "agent_group_id" => ctx.group_id,
+                      "source_sent_at_ms" => SystemsClock.system_time(:millisecond)
+                    }, source}
                }
              })
 

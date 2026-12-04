@@ -263,11 +263,11 @@ def completionTarget (state args : Term) : KernelM Term := do
   | .tuple [.atom "archived", _] => return a "already_resolved"
   | _ => return a "unknown"
 
-/-! ## `SalixAgent.TerminalReply`
+/-! ## `SalixAgent.TerminalReply` and the activation source ledger
 
-The source scope is the request-local projection of the one Telegram (or channel
-welcome) request this activation answers. It fails closed: unknown carriers and
-a second human request answer `nil`. -/
+An activation has a set of sources. The ledger (`activation_sources`) holds one
+entry per destination a person of the activation waits on; the ACK waits for
+all of them. Replies, failure notices and channel welcomes bind to entries. -/
 
 /-- The sends a channel welcome can make: Slack's channel post, and the chat
 send of Feishu and Lark. -/
@@ -301,33 +301,6 @@ def channelOnboardingOrigin (origin : Term) : KernelM Bool := do
   let expected := "im_provider:".toUTF8 ++ provider ++ ":".toUTF8 ++ connect ++ ":channel_joined:".toUTF8 ++
     channel ++ ":".toUTF8 ++ event
   return textKey origin "source_message_id" == .binary expected
-
-/-- `TerminalReply.human_request?/1`. -/
-def humanRequest (message : Term) : KernelM Bool := do
-  if valueOf message "no_wake" == a "true" then return false
-  StateQuery.humanSourceOrigin (valueOf message "trusted_origin")
-
-/-- `TerminalReply.trusted_context?/1`: context carriers that add no new request. -/
-def trustedContext (message : Term) : Bool :=
-  let origin := valueOf message "trusted_origin"
-  let source := valueOf message "source_message_id"
-  let provider := textKey origin "provider"
-  let actor := textKey origin "source_actor_type"
-  let internalActor := actor == b "agent" || actor == b "system" || actor == b "provider_system"
-  let carrierActor := internalActor || actor == b "user" || actor == b "provider_user"
-  origin.isMap && source.isBinary && source != b "" &&
-    (if origin.has (b "source_message_id") then origin.get (b "source_message_id") == source
-     else true) &&
-    ((provider == b "internal" && internalActor) ||
-      (valueOf message "no_wake" == a "true" && provider != nil && provider != b "" &&
-        carrierActor))
-
-/-- The unacked `user` messages `source_scope/1` reads. -/
-private def currentUserMessages (state : Term) : KernelM (List Term) := do
-  let lastAck ← lastAckOf state
-  (← StateQuery.properList ((← field state "messages").default (list []))).filterM (fun message => do
-    if valueOf message "role" != b "user" then return false
-    greater (valueOf message "id") lastAck)
 
 /-- Explicit source-bound reply operations. Routing comes only from trusted ingress,
 not from a tool name heuristic. Telegram and channel welcome retain their legacy
@@ -368,126 +341,39 @@ def taskReplyTargets (origin : Term) : Term :=
   else list [.map [(b "tool", b "im_api.internal.send_message"),
     (b "params", .map [(b "connect_id", b "internal"), (b "conversation_id", conversation)])]]
 
-/-- A Worker activation that answers only its own Task: every unacked input
-came from the one `agent_task` Conversation of `origin`, and `source` is one of
-those inputs with exactly that origin. The host supplies the Worker role. -/
-def workerTaskSource (state origin source : Term) : KernelM Bool := do
-  if taskReplyTargets origin == list [] then return false
-  if !(source.isBinary && source != b "") || textKey origin "source_message_id" != source then
-    return false
-  let messages ← currentUserMessages state
-  let conversation := textKey origin "conversation_id"
-  let sameTask := fun (message : Term) =>
-    let other := valueOf message "trusted_origin"
-    textKey other "provider" == b "internal" && textKey other "conversation_kind" == b "agent_task" &&
-      textKey other "conversation_id" == conversation
-  return messages.all sameTask && messages.any (fun message =>
-    valueOf message "source_message_id" == source && valueOf message "trusted_origin" == origin)
+/-- The open person entries of the ledger (not owed Task cards), in key order. -/
+def ledgerPeople (state : Term) : KernelM (List Term) := do
+  return (← ledgerOpen state).filter (fun entry => entry.get (b "kind") != b "task_card")
 
-/-- `TerminalReply.source_scope/1`. -/
-def replyRequest : List Term → KernelM (Option Term)
-  | [] => pure none
-  | [request] => pure (some request)
-  | requests => do
-    let threads ← requests.mapM (fun message => StateQuery.originThread (valueOf message "trusted_origin"))
-    if threads.any (· == nil) || (uniq threads).length != 1 then return none
-    return (← requests.filterM (fun message => do
-      let origin := valueOf message "trusted_origin"
-      let telegram := origin.get (b "source_actor_type") == b "provider_user" &&
-        textKey origin "provider" == b "telegram"
-      return telegram || (← replyTargets origin) != list [])).getLast?
-
-/-- A Loop's or a schedule's delivery with no authority. It carries no origin, so it
-is not queued behind a person and can arrive while they wait. It asks nothing of them,
-so it is context for their reply. Its source id says what it is. -/
-def backgroundInput (message : Term) : Bool :=
-  let prefixed := fun (start : String) =>
-    match valueOf message "source_message_id" with
-    | .binary raw => start.toUTF8.toList.isPrefixOf raw.toList
-    | _ => false
-  !(valueOf message "trusted_origin").isMap && (prefixed "loop:" || prefixed "schedule:")
-
-/-- Pre-delivery context is sealed by `preInputEvent` to a human activation.
-It contributes no destination authority: that still comes from the human request.
-Read the accepted queue payload, never model-visible content or a source-id suffix. -/
-private def activationContext (message : Term) (requests : List Term) : Bool :=
-  if valueOf message "no_wake" != a "true" then false
-  else match valueOf message "accepted_input" with
-    | .tuple [_, kind, source, payload] =>
-      let owner := textKey payload "activation_source_message_id"
-      kind == b "user_message" && source == valueOf message "source_message_id" &&
-        owner.isBinary && owner != b "" &&
-        requests.any (fun request => valueOf request "source_message_id" == owner)
-    | _ => false
-
-def sourceScope (state : Term) : KernelM Term := do
-  let messages ← currentUserMessages state
-  let requests ← messages.filterM humanRequest
-  let context ← messages.filterM (fun message => return !(← humanRequest message))
-  let some request ← replyRequest requests | return nil
-  let origin := valueOf request "trusted_origin"
-  if !origin.isMap then return nil
-  let legacy := origin.get (b "source_actor_type") == b "provider_user" &&
-    (textKey origin "provider" == b "telegram" || (← channelOnboardingOrigin origin))
-  if !(legacy || (← replyTargets origin) != list []) then
-    return nil
-  let source := valueOf request "source_message_id"
-  if !(source.isBinary && source != b "") then return nil
-  if textKey origin "source_message_id" != source then return nil
-  if !(context.all (fun message => backgroundInput message || trustedContext message ||
-      activationContext message requests)) then
-    return nil
-  let sources := list (uniq (messages.map (fun message => valueOf message "source_message_id")))
-  if (← ReplyQuery.currentSourceMessageIds state) != sources then return nil
+/-- The channel welcome the open activation owes: its unacked input names one
+channel-onboarding origin. `nil` otherwise. -/
+def onboardingScope (state : Term) : KernelM Term := do
+  let lastAck ← lastAckOf state
+  let messages ← StateQuery.properList ((← field state "messages").default (list []))
+  let found ← messages.filterM (fun message => do
+    if valueOf message "role" != b "user" then return false
+    if !(← greater (valueOf message "id") lastAck) then return false
+    channelOnboardingOrigin (valueOf message "trusted_origin"))
+  let [welcome] := found | return nil
+  let origin := valueOf welcome "trusted_origin"
+  let source := valueOf welcome "source_message_id"
+  if !(source.isBinary && source != b "") || textKey origin "source_message_id" != source then return nil
   return .map [(b "source_message_id", source), (b "context_source_message_ids", ← currentSourceIds state),
     (b "trusted_origin", origin)]
 
-/-- The destination half of `bindingMatches` for a human source scope. -/
-private def sourceBindingMatches (state args : Term) : KernelM Bool := do
-  let scope ← sourceScope state
-  if !scope.isMap then return false
-  if scope.get (b "source_message_id") != textKey args "source_message_id" then return false
-  let origin := scope.get (b "trusted_origin")
-  if textKey args "trusted_origin" != origin then return false
-  let targets ← replyTargets origin
-  if targets != list [] then
-    return textKey args "kind" == textKey origin "provider" &&
-      (← asList targets).contains (textKey args "reply_target")
-  let destination := textKey origin "provider_context"
-  if !destination.isMap then return false
-  let kind := if (← channelOnboardingOrigin origin) then b "channel_onboarding" else b "telegram"
-  if textKey args "kind" != kind || textKey args "connect_id" != textKey destination "connect_id" then
-    return false
-  let chat := (textKey destination "chat_id").default (textKey destination "channel_id")
-  return chat != nil && textKey args "chat_id" == (← stringChars chat) &&
-    textKey args "message_thread_id" == (← stringChars ((textKey destination "message_thread_id").default (b "")))
-
-/-- The destination half of `bindingMatches` for a Worker's report to its own
-Task (`Settlement.replyContext`). -/
-private def taskBindingMatches (state args : Term) : KernelM Bool := do
-  let origin := textKey args "trusted_origin"
-  if !(← workerTaskSource state origin (textKey args "source_message_id")) then return false
-  return (← asList (taskReplyTargets origin)).contains (textKey args "reply_target")
-
-/-- `TerminalReply.matches?/2`: the binding still owns this exact activation. -/
+/-- `TerminalReply.matches?/2`: the binding still owns the open activation: the
+same agent, session and ACK, and nothing after its assistant message but its
+own result and its no-wake completion. -/
 def bindingMatches (state args : Term) : KernelM Term := do
   if !args.isMap then return Term.bool false
   if (← field state "agent_id") != textKey args "agent_id" then return Term.bool false
   if (← field state "session_id") != textKey args "session_id" then return Term.bool false
   if (← field state "last_ack_message_id") != textKey args "last_ack_message_id" then
     return Term.bool false
-  let destination ← if textKey args "kind" == b "agent_task" then taskBindingMatches state args
-    else sourceBindingMatches state args
-  if !destination then return Term.bool false
-  if !(textKey args "context_source_message_ids").isList then return Term.bool false
-  let current ← sorted (← asList (← currentSourceIds state))
-  if current != (← sorted (← asList (textKey args "context_source_message_ids"))) then
-    return Term.bool false
   let assistantId := textKey args "assistant_id"
   let toolCallId := textKey args "tool_call_id"
   return Term.bool (← allM (fun message => do
     if ← atMost (valueOf message "id") assistantId then return true
-    -- The reply call's result, and its no-wake completion from settlement.
     return (valueOf message "role" == b "tool" && valueOf message "tool_call_id" == toolCallId) ||
       (valueOf message "role" == b "runtime" && valueOf message "source_tool_call_id" == toolCallId &&
         valueOf message "no_wake" == a "true"))
@@ -518,92 +404,60 @@ def onboardingSendCompleted (state args : Term) : KernelM Term := do
       let status := valueOf message "status"
       return status != b "running" && status != b "async_running"))
 
-/-- Only calls owned by the same human request may be cancelled by its guard.
-A foreign running call remains owned by its existing lifecycle. -/
+/-- The running local calls of the open activation: their provenance lies within
+its sources. A guard cancels only these; a call of an earlier activation keeps
+its own lifecycle. -/
 def guardCleanupTargets (state : Term) : KernelM Term := do
-  let attempt ← field state "runtime_failure_reply"
-  let scope ← if attempt.isMap then pure attempt else sourceScope state
-  if !scope.isMap then return nil
+  let context := wrap (← currentSourceIds state)
   let calls := (← field state "async_tool_calls").default empty
   let running := (← entries calls).filter (fun pair => pair.2.get (b "status") == b "running")
-  let source := scope.get (b "source_message_id")
-  let context := wrap (scope.get (b "context_source_message_ids"))
-  if !(running.all (fun pair =>
-      let record := pair.2
-      let origin := record.get (b "trusted_origin")
-      let ids := normalizeIds (record.get (b "trusted_origin_source_message_ids"))
-      origin == scope.get (b "trusted_origin") && ids.contains source &&
-        ids.all (fun id => context.contains id))) then return nil
-  return list (running.map Prod.fst)
+  let own := running.filter (fun pair =>
+    let ids := normalizeIds (pair.2.get (b "trusted_origin_source_message_ids"))
+    !ids.isEmpty && ids.all (fun id => context.contains id))
+  return list (own.map Prod.fst)
 
-/-- A failure disposition identifies the existing source; only the host's
-ordinary terminal context can authorize a provider send. -/
-def guardDispositionBinding (state assistantId : Term) : KernelM Term := do
-  let scope ← sourceScope state
-  if !scope.isMap then return nil
-  let origin := scope.get (b "trusted_origin")
-  let targets ← asList (← replyTargets origin)
-  if let target :: _ := targets then
-    let binding := Term.map [(b "kind", textKey origin "provider"), (b "reply_target", target),
-      (b "agent_id", ← field state "agent_id"), (b "session_id", ← field state "session_id"),
-      (b "source_message_id", scope.get (b "source_message_id")),
-      (b "context_source_message_ids", scope.get (b "context_source_message_ids")),
-      (b "trusted_origin", origin), (b "assistant_id", assistantId),
-      (b "last_ack_message_id", ← field state "last_ack_message_id")]
-    if !(← bindingMatches state binding).truthy then return nil
-    return binding
-  let destination := origin.get (b "provider_context")
-  if origin.get (b "provider") != b "telegram" || !destination.isMap ||
-      !destination.has (b "connect_id") then return nil
-  let chat := (destination.get (b "chat_id")).default (destination.get (b "channel_id"))
-  if chat == nil then return nil
-  let binding := Term.map [(b "kind", b "telegram"),
-    (b "agent_id", ← field state "agent_id"), (b "session_id", ← field state "session_id"),
-    (b "source_message_id", scope.get (b "source_message_id")),
-    (b "context_source_message_ids", scope.get (b "context_source_message_ids")),
-    (b "trusted_origin", origin), (b "connect_id", destination.get (b "connect_id")),
-    (b "chat_id", ← stringChars chat),
-    (b "message_thread_id", ← stringChars ((destination.get (b "message_thread_id")).default (b ""))),
-    (b "assistant_id", assistantId), (b "last_ack_message_id", ← field state "last_ack_message_id")]
-  if !(← bindingMatches state binding).truthy then return nil
-  return binding
+/-- The model ended the open activation `blocked` while people still waited. -/
+def turnBlocked (state : Term) : KernelM Bool := do
+  let lastAck ← lastAckOf state
+  let facts ← StateQuery.properList ((← field state "events").default (list []))
+  match facts.reverse.find? (fun fact => fact.get (b "kind") == b "turn_blocked") with
+  | some fact => greater ((fact.get (b "event")).get (b "assistant_id")) lastAck
+  | none => return false
 
-/-- Model stopping and notification delivery are separate from accepted tool
-work. The existing guard cancellation policy applies only to runaway loops. -/
+private def unackedTranscript (state : Term) : KernelM Bool := do
+  return integerValue (← field state "next_message_id") - 1 > integerValue (← field state "last_ack_message_id")
+
+/-- Why the open activation stops without the model: `model` (the model request
+failed for good), `runaway` (unsettled rounds), `guard` (repeated results or the
+round budget), `blocked` (the model gave up while people waited), or `nil`. -/
 def failureReason (state : Term) : KernelM Term := do
   if (← terminalFailure state) || (← StateQuery.failuresExhausted state) then return b "model"
+  if (← StateQuery.runawayExhausted state) && (← unackedTranscript state) then return b "runaway"
   if ← StateQuery.modelGuardExhausted state then return b "guard"
+  -- An exhausted visible-reply repair stops the activation like a guard: each
+  -- person still waiting gets the runtime notice, not a silent ACK.
+  if (← VerifiedKernel.Session.repairExhausted state) && !(← ledgerPeople state).isEmpty then return b "repair"
+  if ← turnBlocked state then return b "blocked"
   return nil
 
-/-- Runaway termination is runtime-owned, regardless of source/send authority.
-Only the materialized transcript is retired; queued deliveries remain separate. -/
-def runawayRetirementPending (state : Term) : KernelM Bool := do
-  return (← StateQuery.runawayExhausted state) &&
-    integerValue (← field state "next_message_id") - 1 > integerValue (← field state "last_ack_message_id")
-
+/-- A stopped activation whose disposition is not yet reserved: each person of
+it gets one runtime notice, or the activation settles locally. -/
 def guardDispositionPending (state : Term) : KernelM Bool := do
-  if ← runawayRetirementPending state then return true
   if (← field state "runtime_failure_reply").isMap then return false
-  let reason ← failureReason state
-  if reason == nil then return false
-  if (← guardDispositionBinding state (← field state "next_message_id")).isMap &&
-      (reason != b "guard" || (← guardCleanupTargets state).isList) then return true
-  return integerValue (← ReplyQuery.blockingObligationCount state) == 0 &&
-    !(← StateQuery.pendingVisibleReply state) &&
-    integerValue (← field state "next_message_id") - 1 > integerValue (← field state "last_ack_message_id")
+  if (← failureReason state) == nil then return false
+  unackedTranscript state
 
-/-- Model failure can finish an already-notified source only after its accepted
-work settles. Otherwise retain its identity for retries or one notification: a
-source without a destination is acknowledged only when the failure is final and
-no send is pending. -/
+/-- Model failure acknowledges the failed transcript only after every person of
+it has had the notice and its accepted work settled. -/
 def llmFailureAck (state : Term) : KernelM Bool := do
   let attempt ← field state "runtime_failure_reply"
   if (attempt.get (b "notification_outcome")).isBinary then
     return !(← replyRunning state).truthy &&
       integerValue (← ReplyQuery.blockingObligationCount state) == 0 && !(← StateQuery.pendingVisibleReply state)
-  if (← guardDispositionBinding state (← field state "next_message_id")).isMap then return false
+  if !(← ledgerPeople state).isEmpty then return false
   if (← failureReason state) == nil then return false
-  return !(← StateQuery.pendingVisibleReply state)
+  return integerValue (← ReplyQuery.blockingObligationCount state) == 0 && !(← StateQuery.pendingVisibleReply state)
+
 
 /-! ### Registry -/
 
@@ -632,8 +486,7 @@ def miniskillInputs (state : Term) : KernelM Term := do
 
 def table : OpTable :=
   [("miniskill_inputs", fun state _ => miniskillInputs state)] ++
-  [("guard_disposition_binding", guardDispositionBinding),
-   ("runtime_failure_reason", fun state _ => failureReason state),
+  [("runtime_failure_reason", fun state _ => failureReason state),
    ("llm_failure_ack?", fun state _ => return Term.bool (← llmFailureAck state)),
    ("guard_disposition_pending?", fun state _ => return Term.bool (← guardDispositionPending state)),
    ("fresh_wakeable_input?", freshWakeableInput),
@@ -647,10 +500,8 @@ def table : OpTable :=
    ("duplicate_delivery?", duplicateDelivery),
    ("wait_expired?", fun state _ => waitExpired state),
    ("completion_target", completionTarget),
-   ("terminal_reply_source_scope", fun state _ => sourceScope state),
-   ("terminal_reply_targets", fun state _ => do
-     let scope ← sourceScope state
-     replyTargets (scope.get (b "trusted_origin"))),
+   ("ledger_people", fun state _ => return list (← ledgerPeople state)),
+   ("onboarding_scope", fun state _ => onboardingScope state),
    ("terminal_reply_matches?", bindingMatches),
    ("terminal_reply_running?", fun state _ => replyRunning state),
    ("onboarding_source_message_id", onboardingSourceMessageId),

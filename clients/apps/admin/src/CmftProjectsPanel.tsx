@@ -119,8 +119,10 @@ export function CmftProjectsPanel({ model }: { model: CmftModel }) {
   const orgs = useMemo(() => {
     const seen = new Map<string, string>();
     for (const project of allProjects) seen.set(project.org_id, project.org_name);
+    // An Organization opened from Organizations stays choosable even when it has no Swarm.
+    if (orgFilter && !seen.has(orgFilter)) seen.set(orgFilter, orgFilter);
     return [...seen];
-  }, [allProjects]);
+  }, [allProjects, orgFilter]);
 
   const visibleProjects = useMemo(
     () =>

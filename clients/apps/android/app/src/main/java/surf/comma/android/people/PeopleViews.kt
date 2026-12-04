@@ -140,11 +140,15 @@ internal class PersonAvatarView(context: Context, private val sizeDp: Int) : Fra
     }
 }
 
-/** Faces in a row, each over the one before with a ring of [ring] between them. */
+/**
+ * Faces in a row, each over the one before with a ring of [ring] between them; past [max], a count of the rest. [total]
+ * is how many there are when [faces] names only some of them (a Task together's first 8).
+ */
 internal fun Context.avatarStack(faces: List<Pair<String, JSONObject?>>, sizeDp: Int, ring: Int,
-                                 core: CoreApi? = null, max: Int = 4): LinearLayout = LinearLayout(this).apply {
+                                 core: CoreApi? = null, max: Int = 4, total: Int = faces.size): LinearLayout = LinearLayout(this).apply {
     orientation = LinearLayout.HORIZONTAL
     gravity = Gravity.CENTER
+    val count = maxOf(total, faces.size)
     faces.take(max).forEachIndexed { index, (name, source) ->
         val avatar = PersonAvatarView(context, sizeDp).apply { show(name, source, core) }
         val framed = FrameLayout(context).apply {
@@ -156,7 +160,26 @@ internal fun Context.avatarStack(faces: List<Pair<String, JSONObject?>>, sizeDp:
             if (index > 0) marginStart = -dp((sizeDp * 0.3f).toInt())
         })
     }
-    contentDescription = faces.joinToString(", ") { it.first }
+    if (count > max) {
+        val rest = text(Level.SMALL, R.color.token_text_secondary, DesignFonts.semibold).apply {
+            text = getString(R.string.people_more_count, count - max)
+            gravity = Gravity.CENTER
+            textSize = sizeDp * 0.38f
+            includeFontPadding = false
+            maxLines = 1
+            background = roundRect(color(R.color.token_bg_tertiary), dp(sizeDp) / 2f)
+        }
+        val framed = FrameLayout(context).apply {
+            background = roundRect(color(ring), dp(sizeDp + 3) / 2f)
+            setPadding(dp(1.5f), dp(1.5f), dp(1.5f), dp(1.5f))
+            addView(rest, FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp)))
+        }
+        addView(framed, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = -dp((sizeDp * 0.3f).toInt())
+        })
+    }
+    contentDescription = faces.joinToString(", ") { it.first } +
+        if (count > faces.size) ", " + resources.getString(R.string.people_more_count, count - faces.size) else ""
 }
 
 /** One row of a list of people or Tasks: a leading view, a title over a detail line, optional trailing text, and a dot while it waits. */

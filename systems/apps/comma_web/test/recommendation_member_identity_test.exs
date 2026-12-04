@@ -135,6 +135,61 @@ defmodule CommaWeb.RecommendationMemberIdentityTest do
              )
   end
 
+  test "accepts server-owned personal OAuth connections without comma_member and flags owned reauthorization_required" do
+    {workspace, connection} = fixture()
+
+    agent_owned_github =
+      connection
+      |> Map.delete("comma_member")
+      |> Map.put("owner", "comma_user|user-1")
+      |> Map.put("provider", "github")
+      |> Map.put("metadata", %{"metadata" => %{"user_id" => 456, "login" => "pengx17"}})
+
+    assert {:ok, %{"provider_user_id" => "456", "provider_login" => "pengx17"}} =
+             Identity.from_connection(workspace, "user-1", agent_owned_github)
+
+    # Another user's owner stamp or cross-tenant record still fails closed.
+    assert {:error, :member_identity_unavailable} =
+             Identity.from_connection(
+               workspace,
+               "user-1",
+               Map.put(agent_owned_github, "owner", "comma_user|other-user")
+             )
+
+    assert {:error, :member_identity_unavailable} =
+             Identity.from_connection(
+               workspace,
+               "user-1",
+               Map.put(agent_owned_github, "tenant", "other-tenant")
+             )
+
+    # An owned connection needing reauth surfaces :reauthorization_required so collection
+    # stays class="reconnect" on subsequent polls instead of flipping to an identity fault.
+    assert {:error, :reauthorization_required} =
+             Identity.from_connection(
+               workspace,
+               "user-1",
+               Map.put(connection, "status", "reauthorization_required")
+             )
+
+    assert {:error, :reauthorization_required} =
+             Identity.from_connection(
+               workspace,
+               "user-1",
+               Map.put(agent_owned_github, "status", "reauthorization_required")
+             )
+
+    # Unowned or cross-tenant reauthorization_required connections never leak status.
+    assert {:error, :member_identity_unavailable} =
+             Identity.from_connection(
+               workspace,
+               "user-1",
+               connection
+               |> Map.delete("comma_member")
+               |> Map.put("status", "reauthorization_required")
+             )
+  end
+
   defp fixture do
     {%{"id" => "workspace-1", "owner_user_id" => "user-1", "salix_tenant_id" => "tenant-1"},
      %{

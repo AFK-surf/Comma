@@ -5,8 +5,10 @@ import {
 } from "./chat/composer/draftSnippets";
 import { beginCommaMessageSend } from "../analytics/client";
 import { acceptedSendPromise } from "./chat/conversation/sendAcceptance";
+import type { RecommendationBriefOption } from "@comma/recommendation-contract";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
+  createContext,
   memo,
   useCallback,
   useEffect,
@@ -19,9 +21,18 @@ import {
 } from "react";
 import { toast } from "@comma/ui/components/toast";
 import type { CommaConversation, CommaSkill } from "@comma/core/api-schemas";
+import { useCall, useTopic } from "@comma/core-client";
 import { HomeTasksRail, HomeTasksRailLoading } from "./home/HomeTasksRail";
-import type { TaskViewModel } from "./tasks/useWorkspaceTasks";
-import { useHomeRailFolded } from "./home/HomeRailFolds";
+import { HomeFirstPrinciples } from "./home/HomeFirstPrinciples";
+import { useHomeDeskEnabled } from "./home/homeDeskPreference";
+import { HomeReviewQueue, type HomeReviewFilter } from "./home/HomeReviewQueue";
+import {
+  buildHomeReviewItems,
+  buildReviewExecutePrompt,
+  type HomeReviewItem,
+} from "./home/homeReviewModels";
+import { useWorkspaceTasks, type TaskViewModel } from "./tasks/useWorkspaceTasks";
+import { HomeRail } from "./home/HomeRailFolds";
 import { HomeRailCollapseHandle } from "./home/HomeRailHandle";
 import { AppIcon, type AppIconName } from "./icons";
 import {
@@ -62,6 +73,7 @@ import { useOnboardingOpen } from "./onboarding/onboardingPresence";
 import { useOnboardingAhead } from "./onboarding/useOnboardingAhead";
 import { getUserDisplayName } from "./UserAvatar";
 import {
+  parseRenderableRecommendationCard,
   RecommendationRail,
   type RecommendationComposerPrompt,
 } from "./recommendations/RecommendationRail";
@@ -550,6 +562,11 @@ function HomeConversation({
   // the conversation's other staged snippets.
   const composerDraftSnippets = useConversationDraftSnippets(conversationId);
   const { setItems: setComposerSnippets } = composerDraftSnippets;
+  // The texts staged now: the Home desk lights a card's chat button by them.
+  const stagedPromptTexts = useMemo(
+    () => new Set(composerDraftSnippets.items.map((snippet) => snippet.text)),
+    [composerDraftSnippets.items]
+  );
   const handleUseRecommendationPrompt = useCallback(
     (prompt: RecommendationComposerPrompt) => {
       onPendingErrorClear();
@@ -718,8 +735,15 @@ function HomeConversation({
   );
   const personalRecommendations =
     useWorkspaceCapabilityInScope("personalRecommendations", { workspaceId }) !== false;
+  const homeDeskEnabled = useHomeDeskEnabled();
   const recommendationsActive =
     surfaceActive && !onboardingAhead && personalRecommendations;
+  const [reviewQueueFilter, setReviewQueueFilter] = useState<HomeReviewFilter | null>(
+    null
+  );
+  const openReviewQueueAll = useCallback(() => setReviewQueueFilter("all"), []);
+  const openReviewQueueTasks = useCallback(() => setReviewQueueFilter("task"), []);
+  const closeReviewQueue = useCallback(() => setReviewQueueFilter(null), []);
   const recommendationsContent = useMemo(
     () =>
       workspaceId && conversationId && !guest && personalRecommendations ? (
@@ -727,6 +751,7 @@ function HomeConversation({
           active={recommendationsActive}
           greetingName={greetingName}
           onConnectApps={onConnectApps}
+          onOpenReviewQueue={openReviewQueueAll}
           onOpenTask={handleOpenRecommendationTask}
           onOpenUrl={handleOpenInCommaBrowser}
           onUsePrompt={handleUseRecommendationPrompt}
@@ -742,6 +767,7 @@ function HomeConversation({
       handleUseRecommendationPrompt,
       personalRecommendations,
       onConnectApps,
+      openReviewQueueAll,
       recommendationsActive,
       workspaceId,
     ]
@@ -774,10 +800,79 @@ function HomeConversation({
         <HomeTasksRail
           enabled={surfaceActive}
           onOpenBeside={isBound ? handleOpenTaskBeside : undefined}
+          onReviewNeedsReview={
+            isBound && workspaceId ? openReviewQueueTasks : undefined
+          }
         />
       ),
-    [guest, handleOpenTaskBeside, isBound, surfaceActive, tasksRailLoading]
+    [
+      guest,
+      handleOpenTaskBeside,
+      isBound,
+      openReviewQueueTasks,
+      surfaceActive,
+      tasksRailLoading,
+      workspaceId,
+    ]
   );
+
+  const handleSendPrompt = useCallback(
+    (text: string) => void actions.send(text),
+    [actions]
+  );
+
+  if (homeDeskEnabled && !guest && reviewQueueFilter === null) {
+    return (
+      <HomeDeskRouterChatContext.Provider
+        value={
+          <ConversationView
+            actions={actions}
+            composerPresentation={composerPresentation}
+            draftSource={draftSource}
+            groupId={groupId}
+            live
+            onOpenConversationRef={handleOpenConversationRef}
+            onOpenInCommaBrowser={handleOpenInCommaBrowser}
+            skills={isBound ? skills : noSkills}
+            state={state}
+            surfaceActive={surfaceActive}
+            variant="home"
+            workspaceId={workspaceId}
+          />
+        }
+      >
+        <HomeFirstPrinciplesHost
+          onConnectApps={onConnectApps}
+          onOpenInCommaBrowser={handleOpenInCommaBrowser}
+          onSendPrompt={handleSendPrompt}
+          onStagePrompt={handleUseRecommendationPrompt}
+          personalRecommendations={personalRecommendations}
+          stagedPromptTexts={stagedPromptTexts}
+          surfaceActive={surfaceActive}
+          workspaceId={workspaceId}
+        />
+      </HomeDeskRouterChatContext.Provider>
+    );
+  }
+
+  if (reviewQueueFilter !== null && workspaceId && !guest) {
+    return (
+      <HomeReviewQueueHost
+        greetingName={greetingName}
+        initialFilter={reviewQueueFilter}
+        onBack={closeReviewQueue}
+        onOpenTask={handleOpenTaskBeside}
+        onOpenUrl={handleOpenInCommaBrowser}
+        onSendPrompt={(text) => void actions.send(text)}
+        onStagePrompt={(prompt) => {
+          closeReviewQueue();
+          handleUseRecommendationPrompt(prompt);
+        }}
+        personalRecommendations={personalRecommendations}
+        workspaceId={workspaceId}
+      />
+    );
+  }
 
   return (
     <HomeConversationSurface
@@ -885,45 +980,6 @@ function HomeConversationSurface({
   );
 }
 
-export type HomePanelName = "greet" | "tasks";
-
-// A Home rail column; the shared geometry folds it below its 240px floor.
-export function HomeRail({
-  children,
-  id,
-  label,
-  name,
-}: {
-  children?: ReactNode;
-  id: string;
-  label: string;
-  name: HomePanelName;
-}) {
-  const folded = useHomeRailFolded(name);
-
-  return (
-    <aside
-      aria-label={label}
-      className={`comma-home-rail comma-home-${name}-rail`}
-      data-folded={folded}
-      data-testid={`home-${name}-rail`}
-      id={id}
-    >
-      <div className="comma-home-rail-surface">
-        {children ?? (
-          <>
-            <h2 className="app-sr-only">{label}</h2>
-            <div
-              className="comma-home-card-stack"
-              data-testid={`home-${name}-card-stack`}
-            />
-          </>
-        )}
-      </div>
-    </aside>
-  );
-}
-
 export function EmptyRoute({
   ariaLabel,
   icon,
@@ -952,3 +1008,381 @@ export function EmptyRoute({
 function hasDraftText(draft: string) {
   return draft.length > 0;
 }
+
+const EMPTY_TASKS: readonly TaskViewModel[] = [];
+
+/**
+ * The workspace's Tasks for a Home surface. Right after a switch the Task list
+ * can still be the previous workspace's for a frame or more: those Tasks are
+ * not this workspace's, so the surface shows none until the list catches up.
+ */
+function useHomeWorkspaceTasks(
+  workspaceId: string | undefined,
+  enabled: boolean
+): { activeGroupId: string | undefined; tasks: readonly TaskViewModel[] } {
+  const { activeGroupId, result, tasks } = useWorkspaceTasks({
+    enabled,
+    stationTasks: true,
+  });
+  const listed = result?.activeWorkspaceId;
+  return workspaceId && listed && listed !== workspaceId
+    ? { activeGroupId: undefined, tasks: EMPTY_TASKS }
+    : { activeGroupId, tasks };
+}
+
+function HomeReviewQueueHost({
+  greetingName,
+  initialFilter,
+  onBack,
+  onOpenTask,
+  onOpenUrl,
+  onSendPrompt,
+  onStagePrompt,
+  personalRecommendations,
+  workspaceId,
+}: {
+  greetingName?: string | undefined;
+  initialFilter: HomeReviewFilter;
+  onBack: () => void;
+  onOpenTask: (task: TaskViewModel) => void;
+  onOpenUrl: (url: string) => void;
+  onSendPrompt: (text: string) => void;
+  onStagePrompt: (prompt: RecommendationComposerPrompt) => void;
+  personalRecommendations: boolean;
+  workspaceId: string;
+}) {
+  const messages = useCommaMessages();
+  const locale = useCommaLocale();
+  const call = useCall();
+  const timezone = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone, []);
+  // A workspace without the personal briefing (a Team one) reads none.
+  const shown = useTopic(
+    personalRecommendations
+      ? {
+          topic: "recommendations",
+          workspace: workspaceId,
+          timezone,
+          locale,
+        }
+      : null
+  ).value;
+  const { tasks } = useHomeWorkspaceTasks(workspaceId, true);
+
+  const renderableCards = useMemo(
+    () =>
+      shown?.envelope?.snapshot?.cards?.flatMap((card) => {
+        const parsed = parseRenderableRecommendationCard(card);
+        return parsed ? [parsed] : [];
+      }) ?? [],
+    [shown?.envelope?.snapshot?.cards]
+  );
+
+  const items = useMemo(
+    () =>
+      buildHomeReviewItems({
+        cards: renderableCards,
+        copy: {
+          applyChanges: messages.home_review_action_apply_changes(),
+          approveTask: messages.home_review_action_approve_task(),
+          createAutomation: messages.home_review_action_create_automation(),
+          openLink: messages.home_review_action_open_link(),
+          postReply: messages.home_review_action_post_reply(),
+          sendReply: messages.home_review_action_send_reply(),
+          startTask: messages.home_review_action_start_task(),
+          taskNeedsReviewReason: messages.home_review_task_reason(),
+          taskSourceLabel: messages.home_review_task_source(),
+        },
+        sources: shown?.envelope?.settings.sources ?? [],
+        tasks,
+      }),
+    [messages, renderableCards, shown?.envelope?.settings.sources, tasks]
+  );
+
+  const isZh = locale.toLowerCase().startsWith("zh");
+
+  const handleExecute = useCallback(
+    async (item: HomeReviewItem, editedText?: string) => {
+      if (item.primaryAction.kind === "open_url") {
+        onOpenUrl(item.primaryAction.href);
+        return;
+      }
+      if (item.primaryAction.kind === "approve_task" && item.task) {
+        try {
+          await call("tasks.accept", {
+            conversation: item.task.conversationId,
+            group: item.task.groupId,
+            reviewVersion: item.task.archiveVersion ?? item.task.updatedAt,
+          });
+        } catch {
+          onOpenTask(item.task);
+        }
+        return;
+      }
+      onSendPrompt(buildReviewExecutePrompt(item, { editedText, isZh }));
+    },
+    [call, isZh, onOpenTask, onOpenUrl, onSendPrompt]
+  );
+
+  const handleDiscuss = useCallback(
+    (item: HomeReviewItem, editedText?: string) => {
+      if (item.task) {
+        onBack();
+        onOpenTask(item.task);
+        return;
+      }
+      onStagePrompt({
+        source: item.source,
+        sourceUrl: item.sourceUrl,
+        text:
+          editedText && editedText.trim().length > 0
+            ? editedText.trim()
+            : item.discussPrompt,
+      });
+    },
+    [onBack, onOpenTask, onStagePrompt]
+  );
+
+  const handleOpenSource = useCallback(
+    (item: HomeReviewItem) => {
+      if (item.task) {
+        onBack();
+        onOpenTask(item.task);
+        return;
+      }
+      if (item.sourceUrl) onOpenUrl(item.sourceUrl);
+    },
+    [onBack, onOpenTask, onOpenUrl]
+  );
+
+  const handleDismiss = useCallback(
+    async (item: HomeReviewItem) => {
+      if (!item.dismissSource) return true;
+      try {
+        await call("recommendations.dismiss", {
+          workspace: workspaceId,
+          ...item.dismissSource,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [call, workspaceId]
+  );
+
+  return (
+    <HomeReviewQueue
+      // Settled, snoozed and edited items belong to this workspace.
+      key={workspaceId}
+      greetingName={greetingName}
+      initialFilter={initialFilter}
+      items={items}
+      onBack={onBack}
+      onDiscuss={handleDiscuss}
+      onDismiss={handleDismiss}
+      onExecute={handleExecute}
+      onOpenSource={handleOpenSource}
+      onOpenUrl={onOpenUrl}
+      workspaceId={workspaceId}
+    />
+  );
+}
+
+const HomeDeskRouterChatContext = createContext<ReactNode>(null);
+
+function HomeDeskRouterChatOutlet() {
+  return useContext(HomeDeskRouterChatContext);
+}
+
+const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
+  onConnectApps,
+  onOpenInCommaBrowser,
+  onSendPrompt,
+  onStagePrompt,
+  personalRecommendations,
+  surfaceActive,
+  workspaceId,
+  stagedPromptTexts,
+}: {
+  onConnectApps?: (() => void) | undefined;
+  onOpenInCommaBrowser?: ((url: string) => void) | undefined;
+  onSendPrompt: (text: string) => void;
+  onStagePrompt: (prompt: RecommendationComposerPrompt) => void;
+  personalRecommendations: boolean;
+  /** The texts staged in the composer now. */
+  stagedPromptTexts?: ReadonlySet<string> | undefined;
+  surfaceActive: boolean;
+  workspaceId?: string | undefined;
+}) {
+  const messages = useCommaMessages();
+  const locale = useCommaLocale();
+  const call = useCall();
+  const timezone = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone, []);
+  const shown = useTopic(
+    personalRecommendations && workspaceId
+      ? {
+          topic: "recommendations",
+          workspace: workspaceId,
+          timezone,
+          locale,
+        }
+      : null
+  ).value;
+
+  const renderableCards = useMemo(
+    () =>
+      shown?.envelope?.snapshot?.cards?.flatMap((card) => {
+        const parsed = parseRenderableRecommendationCard(card);
+        return parsed ? [parsed] : [];
+      }) ?? [],
+    [shown?.envelope?.snapshot?.cards]
+  );
+
+  // Needs-review Tasks live in Router Chat's dock bar above the composer;
+  // Home's right-hand deck carries external recommendation items only.
+  const items = useMemo(
+    () =>
+      buildHomeReviewItems({
+        cards: renderableCards,
+        copy: {
+          applyChanges: messages.home_review_action_apply_changes(),
+          approveTask: messages.home_review_action_approve_task(),
+          createAutomation: messages.home_review_action_create_automation(),
+          openLink: messages.home_review_action_open_link(),
+          postReply: messages.home_review_action_post_reply(),
+          sendReply: messages.home_review_action_send_reply(),
+          startTask: messages.home_review_action_start_task(),
+          taskNeedsReviewReason: messages.home_review_task_reason(),
+          taskSourceLabel: messages.home_review_task_source(),
+        },
+        sources: shown?.envelope?.settings.sources ?? [],
+        tasks: EMPTY_TASKS,
+      }),
+    [messages, renderableCards, shown?.envelope?.settings.sources]
+  );
+
+  const isZh = locale.toLowerCase().startsWith("zh");
+
+  const handleExecute = useCallback(
+    async (
+      item: HomeReviewItem,
+      editedText?: string,
+      selectedOption?: RecommendationBriefOption
+    ) => {
+      if (item.primaryAction.kind === "open_url") {
+        onOpenInCommaBrowser?.(item.primaryAction.href);
+        return;
+      }
+      onSendPrompt(
+        buildReviewExecutePrompt(item, { editedText, isZh, selectedOption })
+      );
+    },
+    [isZh, onOpenInCommaBrowser, onSendPrompt]
+  );
+
+  const handleDiscuss = useCallback(
+    (
+      item: HomeReviewItem,
+      editedText?: string,
+      selectedOption?: RecommendationBriefOption
+    ) => {
+      const stagedText = item.brief
+        ? buildReviewExecutePrompt(item, { editedText, isZh, selectedOption })
+        : editedText && editedText.trim().length > 0
+          ? editedText.trim()
+          : item.discussPrompt;
+      onStagePrompt({
+        source: item.source,
+        sourceUrl: item.sourceUrl,
+        text: stagedText,
+      });
+    },
+    [isZh, onStagePrompt]
+  );
+
+  const handleOpenSource = useCallback(
+    (item: HomeReviewItem) => {
+      if (item.sourceUrl) onOpenInCommaBrowser?.(item.sourceUrl);
+    },
+    [onOpenInCommaBrowser]
+  );
+
+  const handleDismiss = useCallback(
+    async (item: HomeReviewItem) => {
+      if (!item.dismissSource || !workspaceId) return true;
+      try {
+        await call("recommendations.dismiss", {
+          workspace: workspaceId,
+          ...item.dismissSource,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [call, workspaceId]
+  );
+
+  // The briefing's manual refresh, as the Routines rail asks for it
+  // (RecommendationRail): a refusal by the hourly budget is said in a toast.
+  const isRefreshingBriefing =
+    (shown?.refreshing ?? false) ||
+    (shown?.envelope?.state === "refreshing" && !shown?.failure);
+  const refreshBriefingDisabled =
+    shown?.envelope?.settings.sources.some((source) => source.enabled) !== true &&
+    shown?.failure !== "unavailable";
+  const handleRefreshBriefing = useCallback(async () => {
+    if (!workspaceId || isRefreshingBriefing) return;
+    try {
+      const result = await call("recommendations.refresh", { workspace: workspaceId });
+      if (result.rateLimited)
+        toast.error(messages.recommendations_title(), {
+          id: `routine-refresh-refused:${workspaceId}`,
+          description: messages.recommendations_rate_limited(),
+          testId: "routine-problem-toast",
+        });
+    } catch {
+      // The core says it failed (`failure`); the refresh stays the way back.
+    }
+  }, [call, isRefreshingBriefing, messages, workspaceId]);
+  const onRefreshBriefing = useCallback(
+    () => void handleRefreshBriefing(),
+    [handleRefreshBriefing]
+  );
+  // With no snapshot yet, the deck says what the briefing waits for, as the
+  // Routines rail does (RecommendationsNoBriefing).
+  const briefingEnvelope = shown?.envelope ?? undefined;
+  const briefingDiscovering = shown?.discovering ?? false;
+  const briefing = useMemo(
+    () => ({ discovering: briefingDiscovering, envelope: briefingEnvelope }),
+    [briefingDiscovering, briefingEnvelope]
+  );
+
+  const renderRouterChat = useCallback(() => <HomeDeskRouterChatOutlet />, []);
+
+  return (
+    <HomeFirstPrinciples
+      items={items}
+      onDiscuss={handleDiscuss}
+      onDismiss={handleDismiss}
+      onExecute={handleExecute}
+      onOpenSource={handleOpenSource}
+      onOpenUrl={onOpenInCommaBrowser}
+      {...(personalRecommendations
+        ? {
+            // Before the workspace is known the briefing is not read yet:
+            // the deck waits blank instead of saying it is cleared.
+            briefing,
+            onConnectApps,
+            ...(workspaceId
+              ? { isRefreshingBriefing, onRefreshBriefing, refreshBriefingDisabled }
+              : {}),
+          }
+        : {})}
+      renderRouterChat={renderRouterChat}
+      surfaceActive={surfaceActive}
+      workspaceId={workspaceId ?? ""}
+      stagedPromptTexts={stagedPromptTexts}
+    />
+  );
+});

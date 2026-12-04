@@ -75,15 +75,15 @@ Args: the tool call ids that a live process still owns. -/
 def guardRecovery (state live : Term) : KernelM Term := do
   let attempt ← field state "runtime_failure_reply"
   if attempt.isMap && (attempt.get (b "notification_outcome")).isBinary then return list []
-  let id := attempt.get (b "tool_call_id")
-  if attempt.isMap && id.isBinary then
-    if (wrap live).contains id then return list []
-    let result ← failureReplyResult state attempt
+  if attempt.isMap && (attempt.get (b "tool_call_id")).isBinary then
+    let ids := Settlement.noticeIds attempt
+    if ids.any (fun id => (wrap live).contains id) then return list []
+    let results ← ids.filterMapM (fun id => do
+      let result ← failureReplyResult state (attempt.put (b "tool_call_id") id)
+      return if result.isMap then some result else none)
     let now := i (← clock)
-    let cleanup := (← Settlement.guardCleanupEvents state (.tuple [result, now])).default (list [])
-    return (← Settlement.guardSettlement state result (← asList cleanup)).default (list [])
-  let retired ← Settlement.retireRunaway state
-  if retired.truthy then return retired
+    let cleanup ← asList ((← Settlement.guardCleanupEvents state (.tuple [list results, now])).default (list []))
+    return (← Settlement.guardSettlement state results cleanup).default (list [])
   return (← Settlement.guardLocalSettlement state).default (list [])
 
 /-! ## Capability requests -/

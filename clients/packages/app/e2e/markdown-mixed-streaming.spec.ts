@@ -179,7 +179,7 @@ test("late references preserve an expanded nested code block", async ({ page }) 
   }
 });
 
-test("streaming longer table cells keeps existing column widths stable", async ({
+test("streaming longer table cells expands in place without a commit jump", async ({
   page,
 }) => {
   const initial = "| Project | State |\n| --- | --- |\n| A | Ready |\n";
@@ -198,10 +198,14 @@ test("streaming longer table cells keeps existing column widths stable", async (
   try {
     const content = await openDraft(page, stub, "stable-table-columns");
     const draft = content.getByTestId("chat-assistant-draft");
+    const tableSurface = draft.locator(".markdown-stream-table");
     const table = draft.getByRole("table");
     await expect(table).toContainText("Ready");
+    await expect(draft).toHaveAttribute("data-table", "true");
+    const contentBox = (await content.boundingBox())!;
+    const initialTableWidth = (await tableSurface.boundingBox())!.width;
+    expect(initialTableWidth).toBeLessThan(contentBox.width);
     const firstHeader = table.getByRole("columnheader").first();
-    const initialWidth = (await firstHeader.boundingBox())!.width;
     let text = initial;
     for (const [index, part] of rowParts.entries()) {
       text += part;
@@ -213,23 +217,28 @@ test("streaming longer table cells keeps existing column widths stable", async (
             ? "remains visible"
             : "final detail."
       );
-      expect(
-        Math.abs((await firstHeader.boundingBox())!.width - initialWidth)
-      ).toBeLessThanOrEqual(0.5);
+      const surfaceBox = (await tableSurface.boundingBox())!;
+      expect(surfaceBox.width).toBeLessThanOrEqual(contentBox.width + 1);
+      expect(surfaceBox.x + surfaceBox.width).toBeLessThanOrEqual(
+        contentBox.x + contentBox.width + 1
+      );
     }
+    const draftTableWidth = (await tableSurface.boundingBox())!.width;
+    const draftHeaderWidth = (await firstHeader.boundingBox())!.width;
+    expect(draftTableWidth).toBeGreaterThan(initialTableWidth);
     stub.completeStreamingReply();
-    await expect(
-      content.locator('[data-message-id="msg-assistant-smoke"]')
-    ).toContainText("The table is complete.");
-    expect(
-      Math.abs(
-        (await content
-          .getByRole("table")
-          .getByRole("columnheader")
-          .first()
-          .boundingBox())!.width - initialWidth
-      )
-    ).toBeLessThanOrEqual(0.5);
+    const canonical = content.locator('[data-message-id="msg-assistant-smoke"]');
+    await expect(canonical).toContainText("The table is complete.");
+    await expect(canonical).toHaveAttribute("data-table", "true");
+    const canonicalTableSurface = canonical.locator(".markdown-stream-table");
+    const canonicalFirstHeader = canonical
+      .getByRole("table")
+      .getByRole("columnheader")
+      .first();
+    const canonicalTableWidth = (await canonicalTableSurface.boundingBox())!.width;
+    const canonicalHeaderWidth = (await canonicalFirstHeader.boundingBox())!.width;
+    expect(Math.abs(canonicalTableWidth - draftTableWidth)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(canonicalHeaderWidth - draftHeaderWidth)).toBeLessThanOrEqual(0.5);
   } finally {
     await stub.close();
   }

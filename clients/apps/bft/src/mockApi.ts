@@ -246,16 +246,28 @@ function globexOverview() {
   };
 }
 
+/**
+ * The caller's role: `?role=admin` or `?role=member` (or the billing
+ * preview's `?member`), else owner.
+ */
+function mockRole(): "owner" | "admin" | "member" {
+  const params = new URLSearchParams(window.location.search);
+  const role = params.get("role");
+  if (role === "admin" || role === "member") return role;
+  return params.has("billing-preview") && params.has("member") ? "member" : "owner";
+}
+
 function context(slug: string) {
   const org = orgs.find((candidate) => candidate.slug === slug);
   if (!org) return undefined;
   const preview = new URLSearchParams(window.location.search).has("billing-preview");
-  const member = preview && new URLSearchParams(window.location.search).has("member");
+  const role = mockRole();
+  const member = role === "member";
   const previewOrg = { slug, name: "Acme Corp" };
   return {
     user: preview ? billingDemoPeople[0] : user,
     orgs: preview ? [previewOrg] : orgs,
-    org: { ...(preview ? previewOrg : org), role: member ? "member" : "owner" },
+    org: { ...(preview ? previewOrg : org), role },
     capabilities: {
       operations: true,
       triage: slug !== "globex",
@@ -864,6 +876,7 @@ function membersPage(slug: string) {
     members: visibleMembers,
     team_workspace_pool: {
       exists: true,
+      team_workspaces_enabled: true,
       pool_billing_account_id: `ba_pool_${slug}`,
       purchased_seats: purchasedSeats,
       member_count: members.length,
@@ -1985,7 +1998,191 @@ function cliLoginReply(code: string, action: string, body: Record<string, unknow
   return ok();
 }
 
+/** Strict Agent Swarm governance: `?governance` starts the mock with it on. */
+const mockGovernance = {
+  strict: new URLSearchParams(window.location.search).has("governance"),
+};
+
+const requestPeople = {
+  lin: { id: "usr_lin", name: "Lin Zhou", email: "lin@example.com" },
+  sam: { id: "usr_sam", name: "Sam Rivera", email: "sam@example.com" },
+  ada: { id: "usr_ada", name: "Ada Park", email: "ada@example.com" },
+  owner: { id: user.id, name: user.name, email: user.email },
+};
+
+/** The org's Agent Swarm requests, newest first; the caller's are Lin's. */
+const mockRequests = [
+  {
+    id: "req_legal",
+    status: "pending",
+    name: "Contracts review",
+    reason: "Draft and check vendor contracts before Legal signs them.",
+    requester: requestPeople.lin,
+    lead: requestPeople.lin,
+    decided_by: null,
+    decided_at: null,
+    decision_note: null,
+    created_project_id: null,
+    created_at: minutesAgo(35),
+  },
+  {
+    id: "req_field",
+    status: "pending",
+    name: "Field service dispatch",
+    reason: null,
+    requester: requestPeople.sam,
+    lead: requestPeople.ada,
+    decided_by: null,
+    decided_at: null,
+    decision_note: null,
+    created_project_id: null,
+    created_at: minutesAgo(190),
+  },
+  {
+    id: "req_recruit",
+    status: "rejected",
+    name: "Recruiting pipeline",
+    reason: "Screen inbound candidates for open roles.",
+    requester: requestPeople.lin,
+    lead: requestPeople.lin,
+    decided_by: requestPeople.owner,
+    decided_at: minutesAgo(1_500),
+    decision_note: "HR Helpdesk already covers this.",
+    created_project_id: null,
+    created_at: minutesAgo(2_900),
+  },
+  {
+    id: "req_brand",
+    status: "approved",
+    name: "Brand studio",
+    reason: "Campaign copy and launch assets.",
+    requester: requestPeople.lin,
+    lead: requestPeople.lin,
+    decided_by: requestPeople.owner,
+    decided_at: minutesAgo(4_300),
+    decision_note: null,
+    created_project_id: "prj_support",
+    created_at: minutesAgo(5_800),
+  },
+];
+
+const requestError = (status: number, code: string, message: string) =>
+  reply(status, { ok: false, error: { code, message, details: {} } });
+
+function requestsReply(
+  rest: string,
+  method: string,
+  url: URL,
+  body: Record<string, unknown>
+) {
+  const owner = mockRole() === "owner";
+  const visible = mockRequests.filter(
+    (request) => owner || request.requester.id === requestPeople.lin.id
+  );
+  if (rest === "" && method === "GET") {
+    const status = url.searchParams.get("status");
+    return reply(200, {
+      ok: true,
+      data: {
+        requests: status
+          ? visible.filter((request) => request.status === status)
+          : visible,
+        next_cursor: null,
+      },
+    });
+  }
+  if (rest === "" && method === "POST") {
+    if (!mockGovernance.strict) {
+      return requestError(409, "swarm_governance_off", "Not under strict governance.");
+    }
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return reply(422, {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          message: "Check the Agent Swarm name and reason.",
+          details: { fields: { name: ["can't be blank"] } },
+        },
+      });
+    }
+    const request = {
+      id: `req_${Date.now()}`,
+      status: "pending",
+      name,
+      reason: typeof body.reason === "string" ? body.reason : null,
+      requester: requestPeople.lin,
+      lead: requestPeople.lin,
+      decided_by: null,
+      decided_at: null,
+      decision_note: null,
+      created_project_id: null,
+      created_at: minutesAgo(0),
+    };
+    mockRequests.unshift(request);
+    return reply(201, { ok: true, data: { request } });
+  }
+  const action = /^\/([^/]+)\/(cancel|approve|reject)$/.exec(rest);
+  const request = action && visible.find((candidate) => candidate.id === action[1]);
+  if (!action || !request || method !== "POST") {
+    return requestError(404, "not_found", "Request not found.");
+  }
+  if (request.status !== "pending") {
+    return requestError(
+      409,
+      "request_not_pending",
+      "This request was already decided."
+    );
+  }
+  if (action[2] === "cancel") {
+    request.status = "cancelled";
+    return reply(200, { ok: true, data: { request } });
+  }
+  if (!owner) {
+    return requestError(403, "forbidden", "Only organization owners can decide.");
+  }
+  request.decided_by = requestPeople.owner;
+  request.decided_at = minutesAgo(0);
+  if (action[2] === "reject") {
+    request.status = "rejected";
+    request.decision_note = typeof body.note === "string" ? body.note : null;
+    return reply(200, { ok: true, data: { request } });
+  }
+  const rows = swarmList("acme") ?? [];
+  const created = swarmRow(
+    "acme",
+    { id: `prj_${Date.now()}`, name: request.name },
+    rows.length
+  );
+  rows.push({ ...created, created_at: minutesAgo(0) });
+  request.status = "approved";
+  request.created_project_id = created.id;
+  return reply(200, {
+    ok: true,
+    data: {
+      request,
+      project: { id: created.id, name: created.name, slug: created.slug },
+    },
+  });
+}
+
 function settingsReply(method: string, rest: string, body: Record<string, unknown>) {
+  if (rest === "/swarm-governance") {
+    if (method === "PUT") {
+      if (mockRole() !== "owner") {
+        return requestError(
+          403,
+          "forbidden",
+          "Only organization owners can change this."
+        );
+      }
+      mockGovernance.strict = body.strict_swarm_governance === true;
+    }
+    return reply(200, {
+      ok: true,
+      data: { strict_swarm_governance: mockGovernance.strict },
+    });
+  }
   const ok = (data: unknown) => reply(200, { ok: true, data });
   const { general, models, integrations } = settings;
   if (rest.startsWith("/models/")) return modelsReply(method, rest.slice(7), body);
@@ -2180,8 +2377,13 @@ function resolveMockTargets(
   );
 }
 
-function swarmRow(slug: string, project: { id: string; name: string }, index: number) {
+function swarmRow(
+  slug: string,
+  project: { id: string; name: string; kind?: string },
+  index: number
+) {
   return {
+    kind: "standard",
     ...project,
     slug: project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
     salix_group_id: `grp1_${slug}_${String(1000 + index)}`,
@@ -2193,7 +2395,13 @@ function swarmRow(slug: string, project: { id: string; name: string }, index: nu
 function swarmList(slug: string) {
   const known = context(slug)?.projects;
   if (!known) return undefined;
-  swarmRows[slug] ??= known.map((project, index) => swarmRow(slug, project, index));
+  swarmRows[slug] ??= [
+    ...known.map((project, index) => swarmRow(slug, project, index)),
+    // `?cxo` previews an organization that already has its CXO Swarm.
+    ...(new URLSearchParams(window.location.search).has("cxo")
+      ? [swarmRow(slug, { id: "prj_cxo", name: "Leadership desk", kind: "cxo" }, 2)]
+      : []),
+  ];
   return swarmRows[slug];
 }
 
@@ -2242,6 +2450,7 @@ function buildSwarmsPage(slug: string, url?: URL) {
       ? (deptRank.get(row.department_id) ?? depts.length)
       : depts.length;
   const matching = decorated
+    .filter((row) => mockRole() === "owner" || row.kind === "standard")
     .filter((row) =>
       [row.name, row.slug, row.salix_group_id, row.department_name ?? ""].some(
         (value) => value.toLowerCase().includes(query)
@@ -2260,8 +2469,22 @@ function buildSwarmsPage(slug: string, url?: URL) {
   }
   const start = Number(url?.searchParams.get("cursor") ?? 0);
   const end = start + 50;
+  const role = mockRole();
+  const strict = mockGovernance.strict;
   return {
-    viewer: { can_create: true, can_manage_departments: true },
+    viewer: {
+      can_create: role === "owner" || !strict,
+      can_manage_departments: role !== "member",
+      strict_swarm_governance: strict,
+      can_request: strict && role !== "owner",
+      ...(role === "owner"
+        ? {
+            existing_restricted_kinds: rows
+              .map((row) => row.kind)
+              .filter((kind) => kind !== "standard"),
+          }
+        : {}),
+    },
     departments: depts,
     catalog_swarms: decorated.map((row) => ({
       id: row.id,
@@ -2483,7 +2706,28 @@ function swarmsReply(
   if (method === "POST") {
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const wanted = typeof body.slug === "string" ? body.slug.trim() : "";
-    const row = swarmRow(slug, { id: `prj_${Date.now()}`, name }, rows.length);
+    const kind = typeof body.kind === "string" ? body.kind : "standard";
+    if (mockGovernance.strict && mockRole() !== "owner") {
+      return reply(403, {
+        ok: false,
+        error: {
+          code: "swarm_creation_approval_required",
+          message: "Ask an organization owner to approve a new Agent Swarm.",
+          details: {},
+        },
+      });
+    }
+    if (kind !== "standard" && rows.some((other) => other.kind === kind)) {
+      return reply(409, {
+        ok: false,
+        error: {
+          code: "swarm_kind_taken",
+          message: "This organization already has an Agent Swarm of this type.",
+          details: {},
+        },
+      });
+    }
+    const row = swarmRow(slug, { id: `prj_${Date.now()}`, name, kind }, rows.length);
     const fields = !name
       ? { name: ["can't be blank"] }
       : rows.some((other) => other.slug === (wanted || row.slug))
@@ -6728,6 +6972,18 @@ export const mockFetch: typeof fetch = async (input, init) => {
         ? (JSON.parse(init.body) as Record<string, unknown>)
         : {};
     return settingsReply(method, settingsPath[2] ?? "", body);
+  }
+  const requests =
+    /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/project-creation-requests(\/.*)?$/.exec(
+      url.pathname
+    );
+  if (requests) {
+    if (!context(decodeURIComponent(requests[1] ?? ""))) return notFound();
+    const body =
+      typeof init?.body === "string"
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : {};
+    return requestsReply(requests[2] ?? "", method, url, body);
   }
   const catalog =
     /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/(projects|departments|plugins)(\/[^/]*)?$/.exec(

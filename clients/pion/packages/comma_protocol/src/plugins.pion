@@ -1,0 +1,248 @@
+// Plugins, MCP servers and IM channels of a workspace, 1:1 with `clients/packages/core/src/plugins.ts` (the catalog
+// read :777, install :1165, uninstall :1490, MCP servers :531/:1721), `channels.ts` (WeChat :39, Signal :41) and their
+// schemas in `comma/schemas.ts` (:82 plugin, :102 authorization, :131 install result, :142 MCP servers, :880 WeChat,
+// :923 Signal).
+
+import "json"
+
+// `CATALOG_TIMEOUT_MS`, `CATALOG_RETRY_MS`, `REQUEST_TIMEOUT_MS` (plugins.ts:66-71).
+pub let PLUGIN_CATALOG_TIMEOUT_MS : Int64 = 20000L
+pub let PLUGIN_CATALOG_RETRY_MS : Int64 = 10000L
+pub let PLUGIN_REQUEST_TIMEOUT_MS : Int64 = 30000L
+
+pub fn plugins_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/plugins"
+}
+
+// DELETE uninstalls (plugins.ts:1490); `/install` installs (plugins.ts:1168).
+pub fn plugin_path(workspace : String, plugin : String) -> String {
+  plugins_path(workspace) + "/" + enc(plugin)
+}
+
+pub fn plugin_install_path(workspace : String, plugin : String) -> String {
+  plugin_path(workspace, plugin) + "/install"
+}
+
+// The install body without a credential, a device or a verification (plugins.ts:1170).
+pub fn plugin_install_body() -> json::Json {
+  jobj([("contract", jstr("unified_v1"))])
+}
+
+pub fn mcp_servers_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/mcp-servers"
+}
+
+pub fn wechat_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/integrations/wechat"
+}
+
+pub fn signal_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/integrations/signal"
+}
+
+// DELETE ends a Signal chat's binding (channels.ts:296).
+pub fn signal_binding_path(workspace : String, binding : String) -> String {
+  signal_path(workspace) + "/bindings/" + enc(binding)
+}
+
+pub struct PluginResource {
+  pub id : String
+  pub name : String
+}
+
+// `pluginSchema` (comma/schemas.ts:82); `credentialSetup` stays in `raw`.
+pub struct Plugin {
+  pub id : String
+  pub name : String
+  pub summary : String
+  pub description : Option[String]
+  pub brand : Option[String]
+  pub category : String
+  pub installed : Bool
+  pub locked : Bool
+  pub tool_groups : Bool
+  pub stations : Bool
+  pub mcps : Array[PluginResource]
+  pub skills : Array[PluginResource]
+  pub raw : json::Json
+}
+
+fn decode_resources(v : json::Json, key : String, path : String) -> Result[Array[PluginResource], DecodeError] {
+  let rows = req_array(v, key, path)?
+  let out : Array[PluginResource] = []
+  for i, r in rows {
+    let p = path + "." + key + "[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(PluginResource::{ id: req_str(r, "id", p)?, name: req_str(r, "name", p)? })
+  }
+  Ok(out)
+}
+
+pub fn decode_plugin(v : json::Json, path : String) -> Result[Plugin, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(Plugin::{
+    id: req_str(v, "id", path)?,
+    name: req_str(v, "name", path)?,
+    summary: req_str(v, "summary", path)?,
+    description: opt_str(v, "description", path)?,
+    brand: nullish_str(v, "brand", path)?,
+    category: req_str(v, "category", path)?,
+    installed: req_bool(v, "installed", path)?,
+    locked: req_bool(v, "locked", path)?,
+    tool_groups: opt_bool(v, "toolGroups", path)?.unwrap_or(false),
+    stations: opt_bool(v, "stations", path)?.unwrap_or(false),
+    mcps: decode_resources(v, "mcps", path)?,
+    skills: decode_resources(v, "skills", path)?,
+    raw: v,
+  })
+}
+
+// `pluginAuthorizationSchema` (comma/schemas.ts:102): a page to finish the install in the browser, and its state.
+pub struct PluginAuthorization {
+  pub authorization_url : Option[String]
+  pub state : String
+}
+
+// `installAnswerSchema` (plugins.ts:132): an install result, or (a server from before it) the plugin alone.
+pub struct PluginInstallAnswer {
+  pub plugin : Plugin
+  pub authorization : Option[PluginAuthorization]
+}
+
+pub fn decode_plugin_install(v : json::Json, path : String) -> Result[PluginInstallAnswer, DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("plugin") {
+    Some(p) => {
+      let authorization = match v.get("authorization") {
+        Some(json::Json::Null) => None
+        Some(a) => {
+          let ap = path + ".authorization"
+          let _ = obj_of(a, ap)?
+          let state = req_str_bounded(a, "state", ap, 1, 1000000)?
+          Some(PluginAuthorization::{ authorization_url: opt_str(a, "authorizationUrl", ap)?, state })
+        }
+        None => return Err(DecodeError::new(path + ".authorization", "expected object or null"))
+      }
+      Ok(PluginInstallAnswer::{ plugin: decode_plugin(p, path + ".plugin")?, authorization })
+    }
+    None => Ok(PluginInstallAnswer::{ plugin: decode_plugin(v, path)?, authorization: None })
+  }
+}
+
+// `mcpServersSchema` (comma/schemas.ts:142).
+pub struct McpServer {
+  pub id : String
+  pub name : String
+  pub url : Option[String]
+  // connected | needs_authorization | failed
+  pub status : String
+  pub tools : Double
+}
+
+pub fn decode_mcp_servers(v : json::Json, path : String) -> Result[Array[McpServer], DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "servers", path)?
+  let out : Array[McpServer] = []
+  for i, r in rows {
+    let p = path + ".servers[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(McpServer::{
+      id: req_str(r, "id", p)?,
+      name: req_str(r, "name", p)?,
+      url: opt_str(r, "url", p)?,
+      status: req_enum(r, "status", p, ["connected", "needs_authorization", "failed"])?,
+      tools: req_num(r, "tools", p)?,
+    })
+  }
+  Ok(out)
+}
+
+// `wechatConnectionSchema` (comma/schemas.ts:880), the fields the status shows.
+pub struct WeChatConnection {
+  pub connect_id : String
+  // pending | prepared | connected | error
+  pub status : String
+  pub login_status : String
+  pub connection_active : Bool
+  pub expires_at : Int64
+}
+
+fn decode_wechat_connection(v : json::Json, path : String) -> Result[Option[WeChatConnection], DecodeError] {
+  match v {
+    json::Json::Null => Ok(None)
+    _ => {
+      let _ = obj_of(v, path)?
+      Ok(Some(WeChatConnection::{
+        connect_id: req_str_bounded(v, "connect_id", path, 1, 1000000)?,
+        status: req_enum(v, "status", path, ["pending", "prepared", "connected", "error"])?,
+        login_status: req_enum(v, "login_status", path, [
+          "wait", "scaned", "need_verifycode", "expired", "verify_code_blocked", "binded_redirect", "confirmed",
+        ])?,
+        connection_active: req_bool(v, "connection_active", path)?,
+        expires_at: req_int(v, "expires_at", path)?,
+      }))
+    }
+  }
+}
+
+// `wechatIntegrationSchema` (comma/schemas.ts:904).
+pub struct WeChatIntegration {
+  pub connection : Option[WeChatConnection]
+  pub pending : Option[WeChatConnection]
+}
+
+pub fn decode_wechat(v : json::Json, path : String) -> Result[WeChatIntegration, DecodeError] {
+  let _ = obj_of(v, path)?
+  let c = match v.get("connection") {
+    Some(c) => c
+    None => return Err(DecodeError::new(path + ".connection", "expected object or null"))
+  }
+  let p = match v.get("pending") {
+    Some(p) => p
+    None => return Err(DecodeError::new(path + ".pending", "expected object or null"))
+  }
+  Ok(WeChatIntegration::{
+    connection: decode_wechat_connection(c, path + ".connection")?,
+    pending: decode_wechat_connection(p, path + ".pending")?,
+  })
+}
+
+// `signalIntegrationSchema.bindings` (comma/schemas.ts:928).
+pub struct SignalBinding {
+  pub binding_id : String
+  // user | group
+  pub kind : String
+  pub peer : String
+  pub display_name : Option[String]
+  pub number : Option[String]
+}
+
+pub struct SignalIntegration {
+  pub account_e164 : Option[String]
+  pub bindings : Array[SignalBinding]
+  pub pending_claims : Int
+}
+
+pub fn decode_signal(v : json::Json, path : String) -> Result[SignalIntegration, DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "bindings", path)?
+  let bindings : Array[SignalBinding] = []
+  for i, r in rows {
+    let p = path + ".bindings[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    bindings.push(SignalBinding::{
+      binding_id: req_str_bounded(r, "binding_id", p, 1, 1000000)?,
+      kind: req_enum(r, "kind", p, ["user", "group"])?,
+      peer: req_str_bounded(r, "peer", p, 1, 1000000)?,
+      display_name: nullish_str(r, "display_name", p)?,
+      number: nullish_str(r, "number", p)?,
+    })
+  }
+  let claims = req_array(v, "pending_claims", path)?
+  let account_e164 = match v.get("account") {
+    Some(json::Json::Null) => None
+    Some(a) => nullish_str(a, "e164", path + ".account")?
+    None => None
+  }
+  Ok(SignalIntegration::{ account_e164, bindings, pending_claims: claims.length() })
+}

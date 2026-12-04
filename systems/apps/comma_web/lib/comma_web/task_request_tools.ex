@@ -379,7 +379,7 @@ defmodule CommaWeb.TaskRequestTools do
   # The member the chat user is in an organization's Group, for their own
   # personal Comma (`Comma.Ports.CftBridge.resolve_personal_sender/1`).
   defp resolve_personal_sender(ctx) do
-    origin = ctx[:trusted_origin] || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     with {:provider_user, connect, subject} <- CommaWeb.TrustedPrincipal.from_origin(origin),
          {params, origin_ref, origin_thread_id, link_id} <-
@@ -428,7 +428,7 @@ defmodule CommaWeb.TaskRequestTools do
   end
 
   defp own_targets({:personal, user}, ctx) do
-    case CommaWeb.TrustedPrincipal.from_origin(ctx[:trusted_origin] || %{}) do
+    case CommaWeb.TrustedPrincipal.from_origin(SalixStore.ActingPerson.origin(ctx) || %{}) do
       {:provider_user, _connect, _subject} -> TaskRequests.own_targets(user)
       _other -> {:ok, []}
     end
@@ -477,7 +477,7 @@ defmodule CommaWeb.TaskRequestTools do
   end
 
   defp resolve_requester(ctx) do
-    origin = ctx[:trusted_origin] || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     case CommaWeb.TrustedPrincipal.from_origin(origin) do
       {:provider_user, connect, subject} ->
@@ -657,7 +657,7 @@ defmodule CommaWeb.TaskRequestTools do
   # Router serves a Group that is not theirs: it replies with the result in
   # the chat message the request was asked in.
   defp sender_group(ctx) do
-    case CommaWeb.TrustedPrincipal.from_origin(ctx[:trusted_origin] || %{}) do
+    case CommaWeb.TrustedPrincipal.from_origin(SalixStore.ActingPerson.origin(ctx) || %{}) do
       {:comma_user, _subject} -> [sender_group_id: ctx[:group_id]]
       _other -> source(ctx)
     end
@@ -665,7 +665,7 @@ defmodule CommaWeb.TaskRequestTools do
 
   # The chat message the turn answers, from its server-sealed origin.
   defp source(ctx) do
-    origin = ctx[:trusted_origin] || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     with {:provider_user, _connect, _subject} <- CommaWeb.TrustedPrincipal.from_origin(origin),
          group when is_binary(group) and group != "" <- ctx[:group_id],
@@ -708,7 +708,7 @@ defmodule CommaWeb.TaskRequestTools do
   # private link (the tool waits for it, `SalixAgent.Tools.TaskRequests`),
   # `{:link_unavailable, guidance}` when none can be sent, or an error.
   defp requester(ctx) do
-    origin = ctx[:trusted_origin] || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     case CommaWeb.TrustedPrincipal.from_origin(origin) do
       {:provider_user, connect, subject} ->
@@ -761,7 +761,7 @@ defmodule CommaWeb.TaskRequestTools do
 
   # A retry of the same call is the same request.
   defp request_key(ctx, args) do
-    origin = ctx[:trusted_origin] || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     "agent:" <>
       (:crypto.hash(

@@ -1,0 +1,449 @@
+// comma_app_state: the folds at their hard widths, the rail fold's spring, shortcuts (chords, sequences and their
+// timeout, typing), history, Settings over a route, the resize settle, paused surfaces, sign-in, Theme Studio, and the
+// fixture's filters and dates.
+
+import "signals"
+
+test "Home's rails fold exactly at 681 and 997, both ways, with no hysteresis" {
+  debug_assert(home_greet_fold_width == 681.0 && home_tasks_fold_width == 997.0, "the thresholds")
+  let open = rail_folds_open
+  debug_assert(resolve_rail_folds(open, 997.0) == open, "both rails at 997")
+  let one = resolve_rail_folds(open, 996.0)
+  debug_assert(one == RailFolds::{ greet: false, tasks: true }, "Tasks yields first below 997 (Greeting kept)")
+  let none = resolve_rail_folds(one, 680.0)
+  debug_assert(none == RailFolds::{ greet: true, tasks: true }, "no rail below 681")
+  debug_assert(resolve_rail_folds(none, 681.0) == one, "back at 681 at once")
+  debug_assert(resolve_rail_folds(one, 997.0) == open, "and at 997")
+  // (the Chat Sidebar open: Tasks keeps its column and Greeting yields)
+  debug_assert(resolve_rail_folds(open, 996.0, tasks_first=true) == RailFolds::{ greet: true, tasks: false }, "tasks first")
+  // (an unchanged answer is the same value)
+  debug_assert(physical_equal(resolve_rail_folds(one, 900.0), one), "previous kept when nothing changes")
+}
+
+test "the desk at 1440 and 1024 keeps its deck; below 681 of route it folds" {
+  let wide = AppModel::new(w=1440.0, h=900.0)
+  debug_assert(wide.route_width() == 1440.0 - left_rail_width - 8.0, "route width \{wide.route_width()}")
+  debug_assert(wide.folds.get() == rail_folds_open, "1440: nothing folded")
+  let narrow = AppModel::new(w=1024.0, h=700.0)
+  debug_assert(narrow.route_width() < home_tasks_fold_width, "1024: \{narrow.route_width()}")
+  debug_assert(!narrow.folds.get().tasks, "1024: the deck stays (the desk has no Greeting rail)")
+  let _ = wide.dispatch(AppAction::Resized(700.0, 700.0, 10.0))
+  debug_assert(wide.folds.get().tasks, "a resize under 681 of route folds the deck")
+  debug_assert(!wide.resize.get().transitions_on(), "while the window moves, transitions stand down")
+  let _ = wide.dispatch(AppAction::Tick(509.0))
+  debug_assert(!wide.resize.get().transitions_on(), "still within the quiet period")
+  let _ = wide.dispatch(AppAction::Tick(510.0))
+  debug_assert(wide.resize.get().transitions_on(), "settled 500 ms after the last frame")
+  let _ = wide.dispatch(AppAction::Resized(1100.0, 700.0, 600.0))
+  let _ = wide.dispatch(AppAction::PointerDown)
+  debug_assert(wide.resize.get().transitions_on(), "a press in the page settles it")
+}
+
+test "the rail keeps its column only while the frame holds it" {
+  debug_assert(rail_fits_frame(68.0 + 425.0, home_content_min_width), "Home at its minimum")
+  debug_assert(!rail_fits_frame(68.0 + 424.0, home_content_min_width), "a pixel less")
+  debug_assert(!rail_fits_frame(68.0 + 425.0 + 319.0, home_content_min_width, chat_sidebar_open=true), "with the sidebar's 320")
+  debug_assert(rail_fits_frame(0.0, home_content_min_width), "an unmeasured frame keeps it")
+  debug_assert(chat_sidebar_max_for_frame(1440.0, 68.0, 425.0) == Some(947.0), "sidebar bound")
+  debug_assert(chat_sidebar_max_for_frame(700.0, 68.0, 425.0) == Some(320.0), "never under its minimum")
+}
+
+test "the rail fold's spring: time alone, a turn back keeps its velocity, rests at half a pixel" {
+  let f = Fold::new(false, 0.0)
+  f.go(true, 0.0)
+  let mid = f.at(50.0)
+  debug_assert(mid.position > 0.0 && mid.position < 1.0 && mid.velocity > 0.0, "on its way at 50 ms")
+  debug_assert(f.at(50.0) == mid, "the same moment, the same state")
+  f.go(false, 50.0)
+  debug_assert(f.at(50.0).velocity == mid.velocity, "turned back from where it is, with its velocity")
+  debug_assert(!f.at_rest(60.0, 300.0), "moving")
+  debug_assert(f.at_rest(2000.0, 300.0) && f.progress(2000.0) < 0.01, "home again")
+  let g = Fold::new(false, 0.0)
+  g.go(true, 0.0, instant=true)
+  debug_assert(g.progress(0.0) == 1.0, "reduced motion lands at once")
+  // (275 / 30: under-damped, ζ ≈ 0.9)
+  let z = rail_fold_spring.damping / (2.0 * rail_fold_spring.stiffness.sqrt())
+  debug_assert(z < 1.0 && z > 0.85, "ζ \{z}")
+}
+
+test "shortcuts: chords on ⌘ (Ctrl elsewhere), G-sequences within a second, Escape" {
+  let (a, _) = key_step(keys_idle, key("KeyK", mods="cmd"), 0.0, Platform::MacOS)
+  debug_assert(a == Some(Shortcut::GoSearch), "⌘K")
+  let (b, _) = key_step(keys_idle, key("KeyK", mods="ctrl"), 0.0, Platform::MacOS)
+  debug_assert(b == None, "Ctrl+K is not the Mac's")
+  let (c, _) = key_step(keys_idle, key("KeyK", mods="ctrl"), 0.0, Platform::Windows)
+  debug_assert(c == Some(Shortcut::GoSearch), "Ctrl+K on Windows")
+  let (d, _) = key_step(keys_idle, key("Comma", mods="cmd"), 0.0, Platform::MacOS)
+  debug_assert(d == Some(Shortcut::GoSettings), "⌘,")
+  let (e, _) = key_step(keys_idle, key("KeyB", mods="cmd+alt"), 0.0, Platform::MacOS)
+  debug_assert(e == Some(Shortcut::ToggleRightSidebar), "⌥⌘B")
+  let (f, _) = key_step(keys_idle, key("KeyB", mods="cmd"), 0.0, Platform::MacOS)
+  debug_assert(f == Some(Shortcut::ToggleLeftSidebar), "⌘B")
+  let (g0, s1) = key_step(keys_idle, key("KeyG"), 100.0, Platform::MacOS)
+  debug_assert(g0 == None && s1.pending != None, "G waits for its second key")
+  for pair in [("KeyC", Shortcut::GoCommaAssistant), ("KeyI", Shortcut::GoInbox), ("KeyT", Shortcut::GoTasks), ("KeyD", Shortcut::GoDrive), ("KeyP", Shortcut::GoPlugins)] {
+    let (code, want) = pair
+    let (hit, after) = key_step(s1, key(code), 1100.0, Platform::MacOS)
+    debug_assert(hit == Some(want) && after == keys_idle, "G then \{code}")
+  }
+  let (late, _) = key_step(s1, key("KeyT"), 1101.0, Platform::MacOS)
+  debug_assert(late == None, "past the 1000 ms timeout")
+  let (typed, st) = key_step(keys_idle, key("KeyG"), 0.0, Platform::MacOS, typing=true)
+  debug_assert(typed == None && st == keys_idle, "a G typed in a field starts nothing")
+  let (n, _) = key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS, browser=true)
+  debug_assert(n == None, "⌘N stays the browser's")
+  let (esc, _) = key_step(s1, key("Escape"), 0.0, Platform::MacOS)
+  debug_assert(esc == Some(Shortcut::Escape), "Escape")
+  debug_assert(keycaps(Shortcut::GoSettings, Platform::MacOS) == ["⌘", ","], "keycaps")
+  debug_assert(keycaps(Shortcut::GoTasks, Platform::Linux) == ["G", "T"], "sequence keycaps")
+  debug_assert(keycaps(Shortcut::ToggleRightSidebar, Platform::Windows) == ["Alt", "Ctrl", "B"], "alt keycaps")
+}
+
+test "routes: shortcuts navigate, history goes back and forth, Settings sits over a route, Escape closes" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::Key(key("KeyG"), 0.0, false))
+  let _ = m.dispatch(AppAction::Key(key("KeyT"), 200.0, false))
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None), "G T opens Tasks")
+  debug_assert(m.route.get().nav() == Some(Nav::Tasks), "lights Tasks")
+  let _ = m.dispatch(AppAction::SelectTask(Some("t-smoke")))
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "a task beside the board")
+  let fx = m.dispatch(AppAction::Key(key("Comma", mods="cmd"), 300.0, false))
+  debug_assert(fx.length() == 0 && m.settings.get() == Some(SettingsTab::General), "⌘, opens Settings on General")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "over the route, which stays")
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 400.0, false))
+  debug_assert(m.settings.get() == None, "Escape closes Settings first")
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 500.0, false))
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None), "then the open task")
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "back")
+  let _ = m.dispatch(AppAction::Back)
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.route.get() == Route::Home && !m.can_back(), "back to Home, nothing further")
+  let _ = m.dispatch(AppAction::Forward)
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None) && m.can_forward(), "forward")
+  let search = m.dispatch(AppAction::Key(key("KeyK", mods="cmd"), 600.0, false))
+  debug_assert(search == [Effect::OpenSearch], "⌘K asks the host for the search")
+  let _ = m.dispatch(AppAction::Key(key("KeyB", mods="cmd"), 700.0, false))
+  debug_assert(!m.left_rail_open.get(), "⌘B hides the rail")
+  debug_assert(settings_tab_of("models") == SettingsTab::Models && settings_tab_of("nope") == SettingsTab::General, "category ids")
+  debug_assert(task_state_of("needs_review") == Some(TaskState::NeedsReview) && task_state_of("archived") == None, "status ids")
+}
+
+test "tasks: filters, newest first, board columns in bucket order, view switch" {
+  let ts = fixture_tasks()
+  let all = filter_tasks(ts, None)
+  debug_assert(ids(all) == ["t-smoke", "t-q4", "t-trip"], "newest change first")
+  let running = filter_tasks(ts, Some(TaskState::InProgress))
+  debug_assert(ids(running) == ["t-q4", "t-trip"], "in progress only")
+  let cols = board_columns(ts)
+  debug_assert(cols.length() == 2 && cols[0].0 == TaskState::InProgress && cols[1].0 == TaskState::NeedsReview, "In progress, then Needs Review")
+  debug_assert(count_in(ts, TaskState::InProgress) == 2 && count_in(ts, TaskState::Done) == 0, "counts")
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, None))
+  let _ = m.dispatch(AppAction::SetTasksView(TasksView::List))
+  let _ = m.dispatch(AppAction::SetTaskFilter(Some(TaskState::NeedsReview)))
+  debug_assert(m.route.get() == Route::Tasks(TasksView::List, Some(TaskState::NeedsReview), None), "list, filtered")
+  debug_assert(short_date(fixture_now_ms) == "Jul 3" && stamp(fixture_now_ms) == "Jul 3, 9:46 AM", "dates: \{stamp(fixture_now_ms)}")
+}
+
+test "sign-in: the address checked, the code normalized and sent at six, refusals, the security check" {
+  let m = AppModel::new(route=Route::Login)
+  debug_assert(m.login.get() == LoginStage::Email, "starts at the address")
+  debug_assert(m.dispatch(AppAction::SubmitEmail).length() == 0, "nothing typed: nothing sent")
+  let _ = m.dispatch(AppAction::TypeEmail("lin@example"))
+  let _ = m.dispatch(AppAction::SubmitEmail)
+  debug_assert(m.trouble.get() == LoginTrouble::BadEmail, "not an address")
+  let _ = m.dispatch(AppAction::TypeEmail(" lin@example.com "))
+  debug_assert(m.trouble.get() == LoginTrouble::NoTrouble, "typing clears it")
+  debug_assert(m.dispatch(AppAction::SubmitEmail) == [Effect::RequestCode("lin@example.com")], "a code asked for, trimmed")
+  let _ = m.dispatch(AppAction::CodeSent("lin@example.com"))
+  debug_assert(m.dispatch(AppAction::TypeCode("ab-12")) == [], "not six yet")
+  debug_assert(m.login.get() == LoginStage::Code("lin@example.com", "AB12"), "normalized")
+  debug_assert(m.dispatch(AppAction::TypeCode("ab12cd9")) == [Effect::VerifyCode("lin@example.com", "AB12CD")], "sent at six")
+  let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::CodeRejected("That code is not right.")))
+  debug_assert(m.trouble.get() == LoginTrouble::CodeRejected("That code is not right."), "the refusal shows")
+  let _ = m.dispatch(AppAction::UseDifferentEmail)
+  debug_assert(m.login.get() == LoginStage::Email, "another address")
+  debug_assert(m.dispatch(AppAction::ContinueWithGoogle) == [Effect::StartGoogle] && m.login.get() == LoginStage::GooglePending, "Google")
+  let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::SecurityCheck))
+  debug_assert(m.login.get() == LoginStage::Email && m.trouble.get() == LoginTrouble::SecurityCheck, "a security check first")
+  let _ = m.dispatch(AppAction::SignedIn)
+  debug_assert(m.route.get() == Route::Home && m.login.get() == LoginStage::SignedIn, "in, at Home")
+  debug_assert(email_shaped("a@b.co") && !email_shaped("a@b") && !email_shaped("a b@c.d") && !email_shaped("@b.c"), "EMAIL_PATTERN")
+}
+
+test "appearance: the scheme, the picker, Theme Studio's sample held in range" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::SetScheme(Scheme::Dark))
+  debug_assert(m.scheme.get() == Scheme::Dark, "dark")
+  let _ = m.dispatch(AppAction::SetStudio(Studio::{ hue: 390.0, chroma: 0.1, lightness: 0.9, scheme: Scheme::Light }))
+  let s = m.studio.get()
+  debug_assert(s.hue == 30.0 && s.lightness == comma_tokens::theme_lightness_max, "hue wrapped, lightness held: \{s.hue} \{s.lightness}")
+  debug_assert(m.theme.get() == ThemeChoice::Custom, "a sample makes the theme custom")
+  debug_assert(studio_default.theme() == comma_tokens::default_theme, "the default sample is Comma's")
+}
+
+test "a hidden surface runs no frames and gives its selection back" {
+  let s = surface_seen.hide(Some((2, 5)))
+  debug_assert(!s.runs_frames(), "paused")
+  let (back, sel) = s.show()
+  debug_assert(back.runs_frames() && sel == Some((2, 5)), "shown, selection back")
+  let (again, none) = back.show()
+  debug_assert(again == back && none == None, "showing a shown surface gives nothing")
+  let _ = signals::untracked(fn() { 0 })
+}
+
+fn ids(ts : Array[TaskItem]) -> Array[String] {
+  let out : Array[String] = []
+  for t in ts {
+    out.push(t.id)
+  }
+  out
+}
+
+test "inbox: rows newest first in day groups, compact times, M and K step and mark read" {
+  let rows = inbox_rows(fixture_tasks(), None)
+  debug_assert(ids(rows) == ["t-smoke", "t-q4", "t-trip"], "newest first")
+  let g = inbox_groups(rows, parity_clock_ms)
+  debug_assert(g.length() == 1 && g[0].0 == InboxDay::On("Jul 3") && g[0].1.length() == 3, "one earlier day")
+  let today = inbox_groups(rows, fixture_now_ms)
+  debug_assert(today[0].0 == InboxDay::Today, "today at the stand-in's clock")
+  debug_assert(compact_relative(fixture_now_ms - 30000L, parity_clock_ms) == ("inbox_time_days", 561), "561d")
+  debug_assert(compact_relative(fixture_now_ms - 30000L, fixture_now_ms) == ("inbox_time_now", 0), "now under a minute")
+  debug_assert(compact_relative(fixture_now_ms - 90L * 60000L, fixture_now_ms) == ("inbox_time_hours", 2), "90 minutes round to 2h")
+  let m = AppModel::new(route=Route::Place(Nav::Inbox))
+  debug_assert(m.unread("t-smoke"), "the review starts unread")
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 0.0, false))
+  debug_assert(m.route.get() == Route::InboxOpen("t-smoke") && !m.unread("t-smoke"), "M opens the first and reads it")
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 10.0, false))
+  debug_assert(m.route.get() == Route::InboxOpen("t-q4") && inbox_position(rows, "t-q4") == (2, 3), "M steps on: 2 / 3")
+  let _ = m.dispatch(AppAction::Key(key("KeyK"), 20.0, false))
+  let _ = m.dispatch(AppAction::Key(key("KeyK"), 30.0, false))
+  debug_assert(m.route.get() == Route::InboxOpen("t-smoke"), "K steps back, held at the top")
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 40.0, true))
+  debug_assert(m.route.get() == Route::InboxOpen("t-smoke"), "an M typed in a field does not step")
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "steps replace: Back leaves the Inbox selection")
+  let _ = m.dispatch(AppAction::MarkUnread("t-q4"))
+  debug_assert(m.unread("t-q4"), "marked unread")
+  let _ = m.dispatch(AppAction::MarkAllRead)
+  debug_assert(!m.unread("t-q4"), "all read")
+}
+
+test "palette: groups by the words typed, arrows go round, a choice runs" {
+  let en = fn(s : Shortcut) -> String {
+    match s {
+      Shortcut::GoInbox => "Go to Inbox"
+      Shortcut::GoDrive => "Go to Drive"
+      Shortcut::GoTasks => "Go to Tasks"
+      _ => "Other"
+    }
+  }
+  let none = palette_groups("", fixture_tasks(), fixture_files(), en)
+  debug_assert(none.length() == 2 && none[0].heading == "search_palette_tasks" && none[0].entries[0] == PaletteEntry::PaletteTask("t-smoke"), "tasks lead with nothing typed")
+  let typed = palette_groups("go in", fixture_tasks(), fixture_files(), en)
+  debug_assert(typed.length() == 1 && typed[0].entries == [PaletteEntry::PaletteAction(Shortcut::GoInbox)], "the words name Go to Inbox")
+  let files = palette_groups("GREET", fixture_tasks(), fixture_files(), en)
+  debug_assert(files.length() == 1 && files[0].heading == "search_palette_files" && files[0].entries == [PaletteEntry::PaletteFile("f-greet")], "a file by name, any case")
+  debug_assert(palette_move(0, -1, 4) == 3 && palette_move(3, 1, 4) == 0, "round past the ends")
+  let m = AppModel::new()
+  let fx = m.dispatch(AppAction::Key(key("KeyK", mods="cmd"), 0.0, false))
+  debug_assert(fx == [Effect::OpenSearch] && m.palette.get() == Some(Palette::{ query: "", active: 0 }), "⌘K opens it")
+  let _ = m.dispatch(AppAction::PaletteType("drive"))
+  let _ = m.dispatch(AppAction::PaletteMove(1, 2))
+  debug_assert(m.palette.get() == Some(Palette::{ query: "drive", active: 1 }), "typed and moved")
+  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteFile("f-greet")))
+  debug_assert(m.palette.get() == None && m.route.get() == Route::Place(Nav::Drive) && m.drive.get().preview == Some("f-greet"), "a file opens in Drive")
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 100.0, false))
+  debug_assert(m.palette.get() == None, "Escape closes it")
+}
+
+test "chat sidebar: tabs open it, its width held to 320–720 and to the route's minimum" {
+  let m = AppModel::new(w=1440.0)
+  let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Files))
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_tab.get() == SidebarTab::Files, "a tab opens it")
+  let _ = m.dispatch(AppAction::ResizeSidebar(100.0))
+  debug_assert(m.sidebar_width.get() == chat_sidebar_min_width, "no narrower than 320")
+  let _ = m.dispatch(AppAction::ResizeSidebar(2000.0))
+  debug_assert(m.sidebar_width.get() == chat_sidebar_max_width, "no wider than 720")
+  let n = AppModel::new(w=1000.0)
+  let _ = n.dispatch(AppAction::ResizeSidebar(2000.0))
+  debug_assert(n.sidebar_width.get() == 1000.0 - left_rail_width - home_content_min_width, "Home keeps its 425: \{n.sidebar_width.get()}")
+  debug_assert(n.route_width() == 1000.0 - left_rail_width - comma_tokens::space_md, "closed, it takes nothing")
+}
+
+test "cards: a question starts on its recommendation and answers once; a request needs its fields" {
+  let m = AppModel::new(chat=fixture_card_chat())
+  debug_assert(m.card_state(sample_question).pick == "staged", "the recommended choice")
+  let _ = m.dispatch(AppAction::CardPick("q-ship", "later"))
+  debug_assert(m.dispatch(AppAction::CardSubmit(sample_question)) == [Effect::AnswerCard("q-ship", "later")], "sent with the pick")
+  debug_assert(m.card_state(sample_question).answer == CardAnswer::Picked("later"), "answered")
+  debug_assert(m.dispatch(AppAction::CardSubmit(sample_question)) == [], "once")
+  let _ = m.dispatch(AppAction::CardPick("q-ship", "now"))
+  debug_assert(m.card_state(sample_question).pick == "later", "an answered card keeps its pick")
+  debug_assert(m.dispatch(AppAction::CardSubmit(sample_request)) == [], "the key is not optional")
+  let _ = m.dispatch(AppAction::CardType("r-linear", "key", "lin_api_x"))
+  debug_assert(m.dispatch(AppAction::CardSubmit(sample_request)) == [Effect::FillRequest("r-linear", [("key", "lin_api_x")])], "sent")
+  debug_assert(m.card_state(sample_request).answer == CardAnswer::Sent && m.card_state(sample_request).values == [], "what was typed is not kept")
+  debug_assert(m.card_state(sample_options).pick == "h1", "options start on the recommended")
+  debug_assert(m.dispatch(AppAction::CardSkip("o-trip")) == [Effect::AnswerCard("o-trip", "")] && m.card_state(sample_options).answer == CardAnswer::Skipped, "skipped")
+}
+
+test "drive, plugins, apps, people: listing, preview, add and take out, run, roles" {
+  let fs = fixture_files()
+  let root = drive_listing(fs, "s-smoke", [])
+  debug_assert(root[0].name == "reports" && root[0].folder && root.length() == 5, "folders first: \{root.length()}")
+  debug_assert(drive_listing(fs, "s-smoke", ["reports"])[0].name == "Q4-report.docx" && drive_folder_count(fs, "s-smoke", ["reports"]) == 1, "in a folder")
+  debug_assert(size_label(2140L) == "2.0 KB" && size_label(1048576L) == "1.0 MB" && size_label(412L) == "412 B", "sizes")
+  debug_assert(kind_of_name("A.PNG") == FileKind::KindImage && kind_of_name("x.docx") == FileKind::KindOffice, "kinds")
+  let m = AppModel::new(route=Route::Place(Nav::Drive))
+  debug_assert(m.dispatch(AppAction::PreviewFile(Some("f-plan"))) == [Effect::OpenDocument("f-plan")], "a PDF goes to the host's web view")
+  debug_assert(m.dispatch(AppAction::PreviewFile(Some("f-brief"))) == [] && m.drive.get().preview == Some("f-brief"), "Markdown previews natively")
+  let _ = m.dispatch(AppAction::OpenDrivePath(["reports"]))
+  debug_assert(m.drive.get().path == ["reports"] && m.drive.get().preview == None, "a folder")
+  let ps = fixture_plugins()
+  debug_assert(installed_plugins(ps).length() == 4 && plugin_categories(ps, "").length() == 2, "installed, categories")
+  debug_assert(plugin_categories(ps, "linear")[0].1.length() == 1, "search")
+  debug_assert(m.dispatch(AppAction::SetPlugin("github", true)) == [Effect::SetPlugin("github", true)], "added")
+  debug_assert(match find_plugin(m.plugins.get(), "github") { Some(p) => p.status == PluginStatus::Connected; None => false }, "connected")
+  debug_assert(filter_apps(fixture_apps(), "trip").length() == 1, "apps search")
+  debug_assert(m.dispatch(AppAction::RunApp(Some("a-standup"))) == [Effect::RunApp("a-standup")] && m.app_running.get() == Some("a-standup"), "an app runs")
+  debug_assert(people_listed("lin@example.com").length() == 2 && role_of_person("p-kai") == Role::Editor, "people")
+}
+
+test "host ports: effects through act, sign out, the account and conversations loaded" {
+  let m = AppModel::new(threads=[])
+  let seen : Array[Effect] = []
+  m.on_effect(fn(e : Effect) { seen.push(e) })
+  m.act(AppAction::Key(key("KeyK", mods="cmd"), 0.0, false))
+  debug_assert(seen == [Effect::OpenSearch], "a shortcut's effect reaches the sink once")
+  m.act(AppAction::SignOut)
+  debug_assert(seen[1] == Effect::SignOut, "sign out asks the host")
+  let _ = m.dispatch(AppAction::AccountLoaded(Account::{ name: "Kai", email: "kai@example.com", workspace: "Smoke Workspace" }))
+  debug_assert(m.account.get().name == "Kai", "the account")
+  debug_assert(m.thread_messages("t-smoke") == [], "nothing loaded")
+  let _ = m.dispatch(AppAction::ChatLoaded("t-smoke", fixture_task_chat()))
+  debug_assert(m.thread_messages("t-smoke").length() == 2, "loaded by conversation")
+  let _ = m.dispatch(AppAction::ChatLoaded("home", fixture_home_chat()))
+  debug_assert(m.chat.get().length() == 2 && m.thread_messages("home").length() == 2, "Home's chat")
+}
+
+test "links: the Electron app's grammar for home, a task and a Mini App; anything else refused" {
+  debug_assert(parse_app_link("comma://home", "comma") == Some(AppLink::LinkHome), "home")
+  debug_assert(parse_app_link("COMMA://Home/", "comma") == Some(AppLink::LinkHome), "scheme and host in any case, a bare /")
+  debug_assert(parse_app_link("comma-staging://task?workspace=w1&group=g.2&task=t:3", "comma-staging") == Some(AppLink::LinkTask("w1", "g.2", "t:3")), "a task")
+  debug_assert(parse_app_link("comma://task?task=t&group=g&workspace=w", "comma") == Some(AppLink::LinkTask("w", "g", "t")), "its parameters in any order")
+  let token = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ_-01234"
+  debug_assert(parse_app_link("comma://apps/link/" + token, "comma") == Some(AppLink::LinkMiniApp(token)), "a Mini App link")
+  for bad in [
+    "comma-staging://home", "https://home", "comma:home", "comma://home#x", "comma://home?x=1", "comma://user@home",
+    "comma://home:8080", "comma://task?workspace=w&group=g", "comma://task?workspace=w&group=g&task=t&task=u",
+    "comma://task?workspace=w&group=g&task=t&extra=1", "comma://task?workspace=..&group=g&task=t",
+    "comma://task?workspace=w%20x&group=g&task=t", "comma://task/x?workspace=w&group=g&task=t",
+    "comma://apps/link/short", "comma://apps/link/" + token + "/more", "comma://apps/link/" + token + "?a=b",
+    "comma://settings",
+  ] {
+    debug_assert(parse_app_link(bad, "comma") == None, "refused: " + bad)
+  }
+}
+
+test "links open their place once signed in; one that comes before waits for sign-in" {
+  let m = AppModel::new(route=Route::Login)
+  let fx = m.dispatch(AppAction::OpenLink(AppLink::LinkTask("w", "g", "t-smoke")))
+  debug_assert(fx.length() == 0 && m.route.get() == Route::Login, "held while signed out")
+  let _ = m.dispatch(AppAction::SignedIn)
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "opened at sign-in")
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let token = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ_-01234"
+  let fx2 = m.dispatch(AppAction::OpenLink(AppLink::LinkMiniApp(token)))
+  debug_assert(m.route.get() == Route::Place(Nav::Apps) && m.settings.get() == None && fx2 == [Effect::OpenAppLink(token)], "Apps, Settings closed, the token to the host")
+  let _ = m.dispatch(AppAction::OpenLink(AppLink::LinkHome))
+  debug_assert(m.route.get() == Route::Home && m.can_back(), "home, with the way back kept")
+}
+
+test "notifications: only a task newly needing review, never on the first load; opening one reads it" {
+  let m = AppModel::new(tasks=[], unread=[])
+  let t = fn(id : String, s : TaskState) { TaskItem::{ id, title: "T " + id, state: s, assignee: "", priority: 0, updated_ms: 0L, report: "" } }
+  let first = m.dispatch(AppAction::TasksLoaded([t("a", TaskState::NeedsReview), t("b", TaskState::InProgress)]))
+  debug_assert(first.length() == 0 && m.inbox_unread.get().length() == 0, "the first load says nothing")
+  let again = m.dispatch(AppAction::TasksLoaded([t("a", TaskState::NeedsReview), t("b", TaskState::NeedsReview), t("c", TaskState::NeedsReview), t("d", TaskState::Done)]))
+  debug_assert(again == [Effect::NotifyReview("b", "T b"), Effect::NotifyReview("c", "T c")], "b moved there and c is new: \{again.length()}")
+  debug_assert(m.unread("b") && m.unread("c") && !m.unread("a"), "both unread in the Inbox")
+  let same = m.dispatch(AppAction::TasksLoaded([t("a", TaskState::NeedsReview), t("b", TaskState::NeedsReview), t("c", TaskState::NeedsReview)]))
+  debug_assert(same.length() == 0, "nothing new, nothing said")
+  let _ = m.dispatch(AppAction::NoticeOpened("c"))
+  debug_assert(m.route.get() == Route::InboxOpen("c") && !m.unread("c"), "opened in the Inbox and read")
+  let _ = m.dispatch(AppAction::SignedOut)
+  let _ = m.dispatch(AppAction::SignedIn)
+  let after = m.dispatch(AppAction::TasksLoaded([t("e", TaskState::NeedsReview)]))
+  debug_assert(after.length() == 0, "a new sign-in's first load says nothing")
+}
+
+test "desktop preferences and the updater: each change one effect; a check only from rest" {
+  let m = AppModel::new()
+  debug_assert(m.dispatch(AppAction::SetMenuBarIcon(false)) == [Effect::MenuBarIcon(false)] && !m.desktop.get().in_menu_bar, "menu bar off")
+  debug_assert(m.dispatch(AppAction::SetLaunchAtLogin(true)) == [Effect::LaunchAtLogin(true)] && m.desktop.get().launch_at_login, "launch on")
+  debug_assert(m.dispatch(AppAction::CheckUpdates) == [Effect::CheckUpdates] && m.update.get() == UpdateView::Checking, "checking")
+  debug_assert(m.dispatch(AppAction::CheckUpdates).length() == 0, "not twice")
+  debug_assert(m.dispatch(AppAction::RestartToUpdate).length() == 0, "nothing to restart into yet")
+  let _ = m.dispatch(AppAction::UpdateState(UpdateView::ReadyOnRestart("0.2.0")))
+  debug_assert(m.dispatch(AppAction::RestartToUpdate) == [Effect::ApplyUpdate], "restart into it")
+  let n = AppModel::new(update=UpdateView::NoFeed)
+  debug_assert(n.dispatch(AppAction::CheckUpdates).length() == 0 && n.update.get() == UpdateView::NoFeed, "no feed, nothing to ask")
+}
+
+test "a security check's answer: its challenge, a printable token of at most 2048" {
+  debug_assert(captcha_answer("ch_1\n0.abc-DEF_x", "ch_1") == Some("0.abc-DEF_x"), "taken")
+  debug_assert(captcha_answer("ch_2\n0.abc", "ch_1") == None, "another challenge")
+  debug_assert(captcha_answer("ch_1\n", "ch_1") == None && captcha_answer("ch_1", "ch_1") == None, "no token")
+  debug_assert(captcha_answer("ch_1\nab cd", "ch_1") == None && captcha_answer("ch_1\nab\ncd", "ch_1") == None, "space or line inside")
+  let mut long = ""
+  for _ in 0..<2049 {
+    long = long + "a"
+  }
+  debug_assert(captcha_answer("ch_1\n" + long, "ch_1") == None && captcha_answer("ch_1\n" + long.slice(0, 2048), "ch_1") != None, "2048 at most")
+  debug_assert(captcha_answer("\nabc", "") == None, "no challenge, nothing taken")
+}
+
+test "the security check's frame: the API's page by its origin, every value a safe script literal" {
+  let url = "https://salix-staging.comma.surf/v1/comma/auth/captcha?challenge_id=ch_1&action=email"
+  debug_assert(url_origin(url) == "https://salix-staging.comma.surf" && url_origin("http://127.0.0.1:4200/x") == "http://127.0.0.1:4200" && url_origin("nope") == "", "origins")
+  let html = captcha_frame_html(url, "ch_1")
+  debug_assert(html.contains("o=\"https://salix-staging.comma.surf\"") && html.contains("c=\"ch_1\"") && html.contains("f.src=\"" + url + "\""), "the origin, the challenge and the page")
+  let evil = captcha_frame_html("https://a.example/x?\"</script><b>", "x\"+alert(1)+\"")
+  debug_assert(!evil.contains("</script><b>") && !evil.contains("\"+alert(1)+\""), "nothing ends the literal or the script")
+  debug_assert(evil.contains("\\u0022\\u003c/script\\u003e"), "escaped as \\uXXXX")
+}
+
+test "new task: ⌘N opens the panel, Create asks once under its key, a refusal keeps it, the Task made opens" {
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, None))
+  let rev0 = m.rev.get()
+  let fx = m.dispatch(AppAction::Key(key("KeyN", mods="cmd"), 0.0, false))
+  debug_assert(fx == [] && m.rev.get() > rev0, "⌘N opens the panel in the model; every dispatch moves rev")
+  let key0 = match m.new_task.get() {
+    Some(d) => d.key
+    None => {
+      debug_assert(false, "open")
+      ""
+    }
+  }
+  debug_assert(key0.length() >= 8, "a key the server takes (8..128)")
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "nothing to send while empty")
+  let _ = m.dispatch(AppAction::NewTaskType("  Ship the report  "))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartTask(key0, "Ship the report")], "Create asks the host")
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "once while it is asked")
+  let _ = m.dispatch(AppAction::NewTaskFailed("another-key", "no"))
+  debug_assert(match m.new_task.get() { Some(d) => d.stage == NewTaskStage::NewTaskStarting; None => false }, "another panel's answer is not this one's")
+  let _ = m.dispatch(AppAction::NewTaskFailed(key0, "Out of credits"))
+  debug_assert(match m.new_task.get() { Some(d) => d.stage == NewTaskStage::NewTaskRefused("Out of credits") && d.text == "  Ship the report  "; None => false }, "refused: the words kept")
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartTask(key0, "Ship the report")], "asked again under the same key")
+  let _ = m.dispatch(AppAction::NewTaskStarted(key0, "t-new"))
+  debug_assert(m.new_task.get() == None && m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-new")), "made: it opens beside the board")
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  debug_assert(match m.new_task.get() { Some(d) => d.key != key0 && d.text == ""; None => false }, "a new panel, a new key")
+  let _ = m.dispatch(AppAction::CloseNewTask)
+  debug_assert(m.new_task.get() == None, "closed")
+  let _ = m.dispatch(AppAction::SignedOut)
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  debug_assert(m.new_task.get() == None, "signed out: no panel")
+}

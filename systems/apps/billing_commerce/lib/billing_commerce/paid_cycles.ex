@@ -397,7 +397,10 @@ defmodule BillingCommerce.PaidCycles do
         [cycle_id, updated_metadata, billing_account_id]
       )
 
-      case BillingCore.TeamWorkspacePools.org_id_from_teams_account(billing_account_id) do
+      case BillingCore.TeamWorkspacePools.resolve_org_id_for_billing_account(
+             repo,
+             billing_account_id
+           ) do
         {:ok, org_id} ->
           {provider, payment_key} =
             BillingCommerce.TeamWorkspacePool.payment_identity(allocation_key, source)

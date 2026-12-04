@@ -89,6 +89,12 @@ const app = useWebApp(
   { routes: "recommendations", evaluationsStep: true }
 );
 
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
+});
+
 type RecommendationCalls = {
   refreshes: number;
   reads: number;

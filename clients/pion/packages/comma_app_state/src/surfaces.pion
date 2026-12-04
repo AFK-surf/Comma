@@ -1,0 +1,942 @@
+// The rest of the shell's places and surfaces as data without IO: the Inbox (its rows, day groups, compact times and
+// stepping: inbox/InboxView.tsx, InboxGroup.tsx, tasks/TaskSequenceNavigator.tsx), the command palette's groups and
+// matching (search/AppCommandPalette.tsx, searchText.ts titleMatches), the Chat Sidebar's tabs and width
+// (right-sidebar/RightSidebar.tsx), the cards an agent puts in a chat (question/QuestionCard.tsx, the dynamic UI
+// cards' options and stages layouts in chat-contract/src/dynamic-ui/cards.ts, requests/AgentRequestCard.tsx's fields),
+// Drive's spaces and files (drive/), Plugins (plugins/PluginsRoute.tsx, ui/components/plugins/Plugins.tsx), Mini Apps
+// (apps/AppsRoute.tsx) and People (people/PeopleRoute.tsx). The fixture is made up: lin@example.com in "Smoke
+// Workspace", with Lin, Kai and Mia.
+
+///|
+/// One day in milliseconds.
+pub let day_ms : Int64 = 86400000L
+
+///|
+/// The clock the React parity baselines were drawn at (the stand-in's tasks then read 561 days old: "561d").
+pub let parity_clock_ms : Int64 = fixture_now_ms + 561L * day_ms
+
+// ---- Inbox
+
+///|
+/// The day an Inbox group holds (groupInboxItems): today, yesterday, or an earlier day by its short date.
+#derive(Eq, Debug)
+pub enum InboxDay {
+  Today
+  Yesterday
+  On(String)
+}
+
+///|
+/// The host's live Inbox (comma_core's): its rows newest first, the ids of the unread ones, whether the server has
+/// more, and whether its next page is being read.
+#derive(Eq, Debug)
+pub struct InboxFeed {
+  rows : Array[TaskItem]
+  unread : Array[String]
+  has_more : Bool
+  loading_more : Bool
+}
+
+///|
+/// The Inbox's rows: every task the status `filter` lets through (None: all), newest change first (filter_tasks).
+pub fn inbox_rows(tasks : Array[TaskItem], filter : Option[TaskState]) -> Array[TaskItem] {
+  filter_tasks(tasks, filter)
+}
+
+///|
+/// `rows` grouped by the day of their last change against `now_ms` (UTC days), each group in the rows' order.
+pub fn inbox_groups(rows : Array[TaskItem], now_ms : Int64) -> Array[(InboxDay, Array[TaskItem])] {
+  let today = now_ms / day_ms * day_ms
+  let yesterday = today - day_ms
+  let out : Array[(InboxDay, Array[TaskItem])] = []
+  for t in rows {
+    let d = if t.updated_ms >= today {
+      InboxDay::Today
+    } else if t.updated_ms >= yesterday {
+      InboxDay::Yesterday
+    } else {
+      InboxDay::On(short_date(t.updated_ms))
+    }
+    let mut placed = false
+    for g in out {
+      if g.0 == d {
+        g.1.push(t)
+        placed = true
+        break
+      }
+    }
+    if !placed {
+      out.push((d, [t]))
+    }
+  }
+  out
+}
+
+///|
+/// formatCompactRelative: how long ago `at_ms` was at `now_ms`, as the i18n key that says it ("inbox_time_now",
+/// "inbox_time_minutes", "inbox_time_hours", "inbox_time_days") and its count (each step rounded, as Math.round does).
+pub fn compact_relative(at_ms : Int64, now_ms : Int64) -> (String, Int) {
+  let gone = now_ms - at_ms
+  let seconds = if gone <= 0L { 0L } else { (gone + 500L) / 1000L }
+  if seconds < 60L {
+    return ("inbox_time_now", 0)
+  }
+  let minutes = (seconds + 30L) / 60L
+  if minutes < 60L {
+    return ("inbox_time_minutes", minutes.to_int())
+  }
+  let hours = (minutes + 30L) / 60L
+  if hours < 24L {
+    return ("inbox_time_hours", hours.to_int())
+  }
+  ("inbox_time_days", ((hours + 12L) / 24L).to_int())
+}
+
+///|
+/// The row `step` away from `current` in `rows` (TaskSequence: M next, K previous), held to the list's ends; the
+/// first row when nothing is open.
+pub fn inbox_step(rows : Array[TaskItem], current : Option[String], step : Int) -> Option[String] {
+  if rows.length() == 0 {
+    return None
+  }
+  let at = match current {
+    Some(id) => {
+      let mut i = -1
+      let mut k = 0
+      while k < rows.length() {
+        if rows[k].id == id {
+          i = k
+          break
+        }
+        k += 1
+      }
+      i
+    }
+    None => -1
+  }
+  if at < 0 {
+    return Some(rows[if step < 0 { rows.length() - 1 } else { 0 }].id)
+  }
+  let next = at + step
+  let held = if next < 0 { 0 } else if next >= rows.length() { rows.length() - 1 } else { next }
+  Some(rows[held].id)
+}
+
+///|
+/// Where `id` is among `rows` (1-based) and how many there are: the header's "1 / 3".
+pub fn inbox_position(rows : Array[TaskItem], id : String) -> (Int, Int) {
+  let mut k = 0
+  while k < rows.length() {
+    if rows[k].id == id {
+      return (k + 1, rows.length())
+    }
+    k += 1
+  }
+  (0, rows.length())
+}
+
+// ---- Command palette
+
+///|
+/// What a palette row opens: a task, an app command, or a file in Drive.
+#derive(Eq, Debug)
+pub enum PaletteEntry {
+  PaletteTask(String)
+  PaletteAction(Shortcut)
+  PaletteFile(String)
+}
+
+///|
+/// A palette group: its heading's i18n key and its rows.
+#derive(Eq, Debug)
+pub struct PaletteGroup {
+  heading : String
+  entries : Array[PaletteEntry]
+}
+
+///|
+/// The palette while open: the words typed and the row lit (an index into its rows in order).
+#derive(Eq, Debug)
+pub struct Palette {
+  query : String
+  active : Int
+}
+
+///|
+/// The commands the palette offers beside the tasks (AppCommandPalette paletteActions), in its order.
+pub fn palette_actions() -> Array[Shortcut] {
+  [
+    Shortcut::GoCommaAssistant,
+    Shortcut::GoInbox,
+    Shortcut::GoTasks,
+    Shortcut::GoDrive,
+    Shortcut::GoPlugins,
+    Shortcut::NewTask,
+    Shortcut::GoSettings,
+    Shortcut::ToggleLeftSidebar,
+    Shortcut::ToggleRightSidebar,
+  ]
+}
+
+///|
+/// The i18n key of a command's title (appShortcutCopy.ts).
+pub fn Shortcut::title_key(self : Shortcut) -> String {
+  match self {
+    Shortcut::GoSettings => "settings_go_settings"
+    Shortcut::GoCommaAssistant => "settings_go_comma_assistant"
+    Shortcut::GoSearch => "settings_go_search"
+    Shortcut::GoInbox => "settings_go_inbox"
+    Shortcut::GoDrive => "settings_go_drive"
+    Shortcut::GoTasks => "settings_go_tasks"
+    Shortcut::GoPlugins => "settings_go_plugins"
+    Shortcut::NewTask => "settings_new_task"
+    Shortcut::ToggleLeftSidebar => "settings_toggle_left_sidebar"
+    Shortcut::HistoryBack => "settings_history_back"
+    Shortcut::HistoryForward => "settings_history_forward"
+    Shortcut::ToggleRightSidebar => "settings_toggle_right_sidebar"
+    Shortcut::Escape => "common_close"
+  }
+}
+
+// (ASCII letters to lower case: the fixture's titles and what is typed; other code units are kept)
+fn lower(s : String) -> String {
+  let lowers = "abcdefghijklmnopqrstuvwxyz"
+  let b = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let ch = s.code_unit_at(i)
+    if ch >= 0x41 && ch <= 0x5A {
+      b.write_string(lowers.view(ch - 0x41, ch - 0x40).to_string())
+    } else {
+      b.write_string(s.view(i, i + 1).to_string())
+    }
+    i += 1
+  }
+  b.to_string()
+}
+
+///|
+/// titleMatches: every word of `query` (split on spaces, case-folded) is in one of `titles`.
+pub fn title_matches(query : String, titles : Array[String]) -> Bool {
+  let words : Array[String] = []
+  for w in lower(query).split(" ") {
+    let t = w.to_string()
+    if t != "" {
+      words.push(t)
+    }
+  }
+  for title in titles {
+    let hay = lower(title)
+    let mut all = true
+    for w in words {
+      if !hay.contains(w) {
+        all = false
+        break
+      }
+    }
+    if all {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The palette's groups for `query` (AppCommandPalette): with nothing typed, Tasks (the latest 20, newest first) then
+/// Actions; with words typed, the Actions they name, then the Tasks and the Files whose titles hold them. `title` gives
+/// a command's title in the locale shown (`english` its English name, which also matches); empty groups are left out.
+pub fn palette_groups(
+  query : String,
+  tasks : Array[TaskItem],
+  files : Array[DriveFile],
+  title : (Shortcut) -> String,
+  english~ : (Shortcut) -> String = fn(_s : Shortcut) { "" },
+) -> Array[PaletteGroup] {
+  let q = query.trim(" ").to_string()
+  let actions : Array[PaletteEntry] = []
+  for a in palette_actions() {
+    if q == "" || title_matches(q, [title(a), english(a)]) {
+      actions.push(PaletteEntry::PaletteAction(a))
+    }
+  }
+  let task_rows : Array[PaletteEntry] = []
+  for t in filter_tasks(tasks, None) {
+    if task_rows.length() >= 20 {
+      break
+    }
+    if q == "" || title_matches(q, [t.title]) {
+      task_rows.push(PaletteEntry::PaletteTask(t.id))
+    }
+  }
+  let file_rows : Array[PaletteEntry] = []
+  if q != "" {
+    for f in files {
+      if !f.folder && title_matches(q, [f.name]) {
+        file_rows.push(PaletteEntry::PaletteFile(f.id))
+      }
+    }
+  }
+  let groups = if q == "" {
+    [PaletteGroup::{ heading: "search_palette_tasks", entries: task_rows }, PaletteGroup::{ heading: "search_palette_actions", entries: actions }]
+  } else {
+    [
+      PaletteGroup::{ heading: "search_palette_actions", entries: actions },
+      PaletteGroup::{ heading: "search_palette_tasks", entries: task_rows },
+      PaletteGroup::{ heading: "search_palette_files", entries: file_rows },
+    ]
+  }
+  let out : Array[PaletteGroup] = []
+  for g in groups {
+    if g.entries.length() > 0 {
+      out.push(g)
+    }
+  }
+  out
+}
+
+///|
+/// The groups' rows in order (what the lit index counts through).
+pub fn palette_flat(groups : Array[PaletteGroup]) -> Array[PaletteEntry] {
+  let out : Array[PaletteEntry] = []
+  for g in groups {
+    for e in g.entries {
+      out.push(e)
+    }
+  }
+  out
+}
+
+///|
+/// The lit row `delta` on from `active` among `count` rows, going round past either end (cmdk `loop`).
+pub fn palette_move(active : Int, delta : Int, count : Int) -> Int {
+  if count <= 0 {
+    return 0
+  }
+  let n = (active + delta) % count
+  if n < 0 { n + count } else { n }
+}
+
+// ---- Chat Sidebar
+
+///|
+/// A Chat Sidebar tab: the task's context, its files, the workers running it, a browser page.
+#derive(Eq, Debug)
+pub enum SidebarTab {
+  Context
+  Files
+  Workers
+  Browser
+}
+
+///|
+/// The tabs in strip order.
+pub fn sidebar_tabs() -> Array[SidebarTab] {
+  [SidebarTab::Context, SidebarTab::Files, SidebarTab::Workers, SidebarTab::Browser]
+}
+
+///|
+/// The Chat Sidebar's width for a drag to `want` in a window `frame` wide: no narrower than its 320 minimum, no wider
+/// than its 720 maximum or than leaves the route its minimum beside the rail (chatSidebarMaxWidthForFrame).
+pub fn sidebar_width_for(want : Double, frame : Double, rail : Bool, content_min_width : Double) -> Double {
+  let floor_by_frame = match chat_sidebar_max_for_frame(frame, if rail { left_rail_width } else { 0.0 }, content_min_width) {
+    Some(w) => w
+    None => chat_sidebar_max_width
+  }
+  let hi = if floor_by_frame < chat_sidebar_max_width { floor_by_frame } else { chat_sidebar_max_width }
+  if want < chat_sidebar_min_width {
+    chat_sidebar_min_width
+  } else if want > hi {
+    if hi < chat_sidebar_min_width { chat_sidebar_min_width } else { hi }
+  } else {
+    want
+  }
+}
+
+// ---- Cards in a chat
+
+///|
+/// A choice of a question card (ChatQuestionChoice): its id, label, what it means, and whether the agent recommends it.
+#derive(Eq, Debug)
+pub struct Choice {
+  id : String
+  label : String
+  detail : String
+  recommended : Bool
+}
+
+///|
+/// One option of a dynamic UI `options` card (pick layout): its id, primary words, meta line, price, tags, reason and
+/// whether it is recommended.
+#derive(Eq, Debug)
+pub struct CardOption {
+  id : String
+  primary : String
+  meta : String
+  price : String
+  tags : Array[String]
+  reason : String
+  recommended : Bool
+}
+
+///|
+/// A stage of a `schedule` card's stages layout: done, current or upcoming.
+#derive(Eq, Debug)
+pub enum StageState {
+  StageDone
+  StageCurrent
+  StageUpcoming
+}
+
+///|
+/// A stage: its label, state and detail ("" none).
+#derive(Eq, Debug)
+pub struct Stage {
+  label : String
+  state : StageState
+  detail : String
+}
+
+///|
+/// A field an agent request asks for (AgentRequestCard secret fields): its name, label, whether it is a secret and
+/// whether it may be left empty.
+#derive(Eq, Debug)
+pub struct RequestField {
+  name : String
+  label : String
+  secret : Bool
+  optional : Bool
+}
+
+///|
+/// A card in a chat: a question to answer (one of its choices, or skip), a dynamic UI options card, a dynamic UI
+/// stages card, or an agent's request for values to fill in.
+#derive(Eq, Debug)
+pub enum Card {
+  Question(String, String, Array[Choice])
+  Options(String, String, Array[CardOption])
+  Stages(String, String, Array[Stage], String)
+  Request(String, String, String, Array[RequestField])
+}
+
+///|
+/// A card's state as the host knows it (`AppAction::CardsLoaded`).
+#derive(Eq, Debug)
+pub struct CardMark {
+  id : String
+  state : CardState
+}
+
+///|
+/// What became of a card: still open, answered with a choice (or an option, or values sent), or skipped.
+#derive(Eq, Debug)
+pub enum CardAnswer {
+  Open
+  Picked(String)
+  Sent
+  Skipped
+}
+
+///|
+/// A card's state: its pick so far (a choice or option id, "" none), the values typed into its fields, and its answer.
+#derive(Eq, Debug)
+pub struct CardState {
+  pick : String
+  values : Array[(String, String)]
+  answer : CardAnswer
+}
+
+///|
+/// A card nothing has been done to: a question or options card starts on its recommended choice.
+pub fn card_state_new(c : Card) -> CardState {
+  let pick = match c {
+    Card::Question(_, _, choices) => {
+      let mut p = ""
+      for ch in choices {
+        if ch.recommended {
+          p = ch.id
+          break
+        }
+      }
+      p
+    }
+    Card::Options(_, _, items) => {
+      let mut p = if items.length() > 0 { items[0].id } else { "" }
+      for it in items {
+        if it.recommended {
+          p = it.id
+          break
+        }
+      }
+      p
+    }
+    _ => ""
+  }
+  CardState::{ pick, values: [], answer: CardAnswer::Open }
+}
+
+///|
+/// The value typed into field `name` of `s` ("" none).
+pub fn CardState::value(self : CardState, name : String) -> String {
+  for v in self.values {
+    if v.0 == name {
+      return v.1
+    }
+  }
+  ""
+}
+
+///|
+/// Whether a request card's fields hold enough to send (RequestInputCard `ready`: every field not optional filled,
+/// and at least one filled).
+pub fn request_ready(fields : Array[RequestField], s : CardState) -> Bool {
+  let mut any = false
+  for f in fields {
+    let v = s.value(f.name).trim(" ").to_string()
+    if v != "" {
+      any = true
+    } else if !f.optional {
+      return false
+    }
+  }
+  any
+}
+
+// ---- Drive
+
+///|
+/// What a Drive file is for its preview: Markdown, code, an image, a PDF, an Office document, or other.
+#derive(Eq, Debug)
+pub enum FileKind {
+  KindMarkdown
+  KindCode
+  KindImage
+  KindPdf
+  KindOffice
+  KindOther
+}
+
+///|
+/// A Drive space (DriveSpaceRail): its id, name, whether Comma serves it (remote) and whether it syncs to this device.
+#derive(Eq, Debug)
+pub struct DriveSpace {
+  id : String
+  name : String
+  remote : Bool
+  synced : Bool
+}
+
+///|
+/// A Drive entry: its id, space, folder path (segments), name, whether it is a folder, size in bytes, last change (ms,
+/// UTC), versions, kind and what it holds (text kinds; "" else).
+#derive(Eq, Debug)
+pub struct DriveFile {
+  id : String
+  space : String
+  path : Array[String]
+  name : String
+  folder : Bool
+  size : Int64
+  modified_ms : Int64
+  versions : Int
+  kind : FileKind
+  body : String
+}
+
+///|
+/// How Drive lists a folder: rows or tiles.
+#derive(Eq, Debug)
+pub enum DriveView {
+  DriveList
+  DriveGrid
+}
+
+///|
+/// Where Drive is: the space open, the folder path in it, the view, and the file previewed beside the list.
+#derive(Eq, Debug)
+pub struct DriveAt {
+  space : String
+  path : Array[String]
+  view : DriveView
+  preview : Option[String]
+}
+
+///|
+/// The fixture's spaces.
+pub fn fixture_spaces() -> Array[DriveSpace] {
+  [
+    DriveSpace::{ id: "s-smoke", name: "Smoke Workspace", remote: true, synced: true },
+    DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: false },
+  ]
+}
+
+///|
+/// The fixture's Drive entries.
+pub fn fixture_files() -> Array[DriveFile] {
+  [
+    DriveFile::{ id: "f-reports", space: "s-smoke", path: [], name: "reports", folder: true, size: 0L, modified_ms: fixture_now_ms - 3600000L, versions: 1, kind: FileKind::KindOther, body: "" },
+    DriveFile::{ id: "f-brief", space: "s-smoke", path: [], name: "smoke-brief.md", folder: false, size: 2140L, modified_ms: fixture_now_ms - 30000L, versions: 1, kind: FileKind::KindMarkdown, body: smoke_report },
+    DriveFile::{ id: "f-greet", space: "s-smoke", path: [], name: "greet.ts", folder: false, size: 412L, modified_ms: fixture_now_ms - 120000L, versions: 2, kind: FileKind::KindCode, body: "export function greet(name: string): string {\n  const now = new Date().toISOString();\n  return `Hello, ${name} (${now})`;\n}\n" },
+    DriveFile::{ id: "f-shot", space: "s-smoke", path: [], name: "home-1440x900.png", folder: false, size: 286720L, modified_ms: fixture_now_ms - 600000L, versions: 1, kind: FileKind::KindImage, body: "" },
+    DriveFile::{ id: "f-plan", space: "s-smoke", path: [], name: "release-plan.pdf", folder: false, size: 1048576L, modified_ms: fixture_now_ms - 7200000L, versions: 1, kind: FileKind::KindPdf, body: "" },
+    DriveFile::{ id: "f-q4", space: "s-smoke", path: ["reports"], name: "Q4-report.docx", folder: false, size: 53248L, modified_ms: fixture_now_ms - 86400000L, versions: 1, kind: FileKind::KindOffice, body: "" },
+    DriveFile::{ id: "f-notes", space: "s-docs", path: [], name: "notes.md", folder: false, size: 980L, modified_ms: fixture_now_ms - 172800000L, versions: 1, kind: FileKind::KindMarkdown, body: "# Notes\n\n- Ask Kai about the desktop build\n- Mia books the trip\n" },
+  ]
+}
+
+///|
+/// The kind a file's name says (its extension).
+pub fn kind_of_name(name : String) -> FileKind {
+  let l = lower(name)
+  if l.ends_with(".md") || l.ends_with(".markdown") {
+    FileKind::KindMarkdown
+  } else if l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".gif") || l.ends_with(".webp") {
+    FileKind::KindImage
+  } else if l.ends_with(".pdf") {
+    FileKind::KindPdf
+  } else if l.ends_with(".docx") || l.ends_with(".xlsx") || l.ends_with(".pptx") || l.ends_with(".doc") || l.ends_with(".xls") || l.ends_with(".ppt") {
+    FileKind::KindOffice
+  } else if l.ends_with(".ts") || l.ends_with(".tsx") || l.ends_with(".js") || l.ends_with(".py") || l.ends_with(".rs") || l.ends_with(".sh") || l.ends_with(".json") || l.ends_with(".pion") || l.ends_with(".ex") {
+    FileKind::KindCode
+  } else {
+    FileKind::KindOther
+  }
+}
+
+fn same_path(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+///|
+/// What a folder lists (DriveFileList): its folders first, then its files, each by name.
+pub fn drive_listing(files : Array[DriveFile], space : String, path : Array[String]) -> Array[DriveFile] {
+  let folders : Array[DriveFile] = []
+  let rest : Array[DriveFile] = []
+  for f in files {
+    if f.space == space && same_path(f.path, path) {
+      if f.folder { folders.push(f) } else { rest.push(f) }
+    }
+  }
+  let by_name = fn(xs : Array[DriveFile]) {
+    let mut i = 1
+    while i < xs.length() {
+      let cur = xs[i]
+      let mut j = i - 1
+      while j >= 0 && lower(cur.name) < lower(xs[j].name) {
+        xs[j + 1] = xs[j]
+        j -= 1
+      }
+      xs[j + 1] = cur
+      i += 1
+    }
+  }
+  by_name(folders)
+  by_name(rest)
+  for f in rest {
+    folders.push(f)
+  }
+  folders
+}
+
+///|
+/// How many entries a folder holds (DriveFolderRow's "{count} items").
+pub fn drive_folder_count(files : Array[DriveFile], space : String, path : Array[String]) -> Int {
+  let mut n = 0
+  for f in files {
+    if f.space == space && same_path(f.path, path) {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+/// A file by id.
+pub fn find_file(files : Array[DriveFile], id : String) -> Option[DriveFile] {
+  for f in files {
+    if f.id == id {
+      return Some(f)
+    }
+  }
+  None
+}
+
+///|
+/// A size as Drive shows it: bytes under 1 KB, else KB or MB with one decimal ("2.1 KB", "1.0 MB").
+pub fn size_label(bytes : Int64) -> String {
+  if bytes < 1024L {
+    return "\{bytes} B"
+  }
+  let tenths = if bytes < 1048576L { bytes * 10L / 1024L } else { bytes * 10L / 1048576L }
+  let unit = if bytes < 1048576L { "KB" } else { "MB" }
+  "\{tenths / 10L}.\{tenths % 10L} \{unit}"
+}
+
+// ---- Plugins
+
+///|
+/// What a plugin is: an IM channel (a bot in a chat app), an integration with an MCP server, or one connected through
+/// an account.
+#derive(Eq, Debug)
+pub enum PluginKind {
+  Channel
+  Mcp
+  Account
+}
+
+///|
+/// Where a plugin is: not added, connected, or added and waiting for a sign-in.
+#derive(Eq, Debug)
+pub enum PluginStatus {
+  Available
+  Connected
+  NeedsSetup
+}
+
+///|
+/// A plugin (PluginDefinition): its id, name, summary, description, its brand's icon export name, kind, category's
+/// i18n key or name, status and tools.
+#derive(Eq, Debug)
+pub struct Plugin {
+  id : String
+  name : String
+  summary : String
+  description : String
+  icon : String
+  kind : PluginKind
+  category : String
+  status : PluginStatus
+  tools : Array[String]
+}
+
+///|
+/// The fixture's plugins.
+pub fn fixture_plugins() -> Array[Plugin] {
+  [
+    Plugin::{ id: "slack", name: "Slack", summary: "Talk to Comma in Slack channels and DMs", description: "Add the Comma bot to your Slack workspace. Mention it in a channel or send it a direct message to start a task.", icon: "SlackBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read channel"] },
+    Plugin::{ id: "feishu", name: "Feishu / Lark", summary: "Hand tasks to Comma from Feishu chats", description: "Create a Comma bot in your Feishu or Lark tenant and chat with it in groups and DMs.", icon: "ChatBubbleIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read chat"] },
+    Plugin::{ id: "telegram", name: "Telegram", summary: "Message Comma from Telegram", description: "Connect a Telegram bot so you can send Comma tasks from your phone.", icon: "TelegramBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::NeedsSetup, tools: ["Send message"] },
+    Plugin::{ id: "linear", name: "Linear", summary: "Issues, projects and cycles", description: "Let Comma read and update Linear issues, projects and cycles through Linear's MCP server.", icon: "LinearBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Connected, tools: ["Search issues", "Create issue", "Update issue"] },
+    Plugin::{ id: "github", name: "GitHub", summary: "Repositories, pull requests and issues", description: "Connect GitHub so Comma can open pull requests, review code and triage issues.", icon: "GithubBrandIcon", kind: PluginKind::Account, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Open pull request", "Comment"] },
+    Plugin::{ id: "notion", name: "Notion", summary: "Pages and databases", description: "Let Comma search and write Notion pages and databases.", icon: "NotionBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Search pages", "Create page"] },
+  ]
+}
+
+///|
+/// The plugins added (connected or waiting for setup), in the fixture's order.
+pub fn installed_plugins(ps : Array[Plugin]) -> Array[Plugin] {
+  let out : Array[Plugin] = []
+  for p in ps {
+    if p.status != PluginStatus::Available {
+      out.push(p)
+    }
+  }
+  out
+}
+
+///|
+/// The categories of `ps` in first-seen order, each with its plugins `query` names (all for none).
+pub fn plugin_categories(ps : Array[Plugin], query : String) -> Array[(String, Array[Plugin])] {
+  let out : Array[(String, Array[Plugin])] = []
+  let q = query.trim(" ").to_string()
+  for p in ps {
+    if q != "" && !title_matches(q, [p.name, p.summary]) {
+      continue
+    }
+    let mut placed = false
+    for c in out {
+      if c.0 == p.category {
+        c.1.push(p)
+        placed = true
+        break
+      }
+    }
+    if !placed {
+      out.push((p.category, [p]))
+    }
+  }
+  out
+}
+
+///|
+/// A plugin by id.
+pub fn find_plugin(ps : Array[Plugin], id : String) -> Option[Plugin] {
+  for p in ps {
+    if p.id == id {
+      return Some(p)
+    }
+  }
+  None
+}
+
+// ---- Mini Apps
+
+///|
+/// A Mini App (MiniAppEntry): its id, name, state words, what it is about, and whether it can run.
+#derive(Eq, Debug)
+pub struct MiniApp {
+  id : String
+  name : String
+  state : String
+  about : String
+  runnable : Bool
+}
+
+///|
+/// How the Apps page shows its apps (AppsView): a gallery of cards or a list.
+#derive(Eq, Debug)
+pub enum AppsView {
+  Gallery
+  AppsList
+}
+
+///|
+/// The fixture's Mini Apps.
+pub fn fixture_apps() -> Array[MiniApp] {
+  [
+    MiniApp::{ id: "a-standup", name: "Standup Board", state: "Published", about: "Kai, Mia and Lin's daily notes", runnable: true },
+    MiniApp::{ id: "a-expense", name: "Expense Tracker", state: "Draft", about: "Trip costs for Shanghai", runnable: true },
+    MiniApp::{ id: "a-release", name: "Release Checklist", state: "Published", about: "Steps before tagging release/1.4", runnable: true },
+  ]
+}
+
+///|
+/// The apps `query` names (all for none).
+pub fn filter_apps(apps : Array[MiniApp], query : String) -> Array[MiniApp] {
+  let q = query.trim(" ").to_string()
+  let out : Array[MiniApp] = []
+  for a in apps {
+    if q == "" || title_matches(q, [a.name, a.about]) {
+      out.push(a)
+    }
+  }
+  out
+}
+
+///|
+/// An app by id.
+pub fn find_app(apps : Array[MiniApp], id : String) -> Option[MiniApp] {
+  for a in apps {
+    if a.id == id {
+      return Some(a)
+    }
+  }
+  None
+}
+
+// ---- People
+
+///|
+/// What a person may do in the workspace's shared tasks: host them, edit, or only read.
+#derive(Eq, Debug)
+pub enum Role {
+  Host
+  Editor
+  Viewer
+}
+
+///|
+/// Everyone in People but the account itself, by name.
+pub fn people_listed(me : String) -> Array[Person] {
+  let out : Array[Person] = []
+  for p in fixture_people() {
+    if p.email != me {
+      out.push(p)
+    }
+  }
+  out
+}
+
+///|
+/// The role the fixture gives a person in the shared tasks (Lin hosts; Kai edits; Mia reads).
+pub fn role_of_person(id : String) -> Role {
+  match id {
+    "p-lin" => Role::Host
+    "p-kai" => Role::Editor
+    _ => Role::Viewer
+  }
+}
+
+///|
+/// The tasks a person is on (assigned to them).
+pub fn tasks_of_person(tasks : Array[TaskItem], id : String) -> Array[TaskItem] {
+  let out : Array[TaskItem] = []
+  for t in filter_tasks(tasks, None) {
+    if t.assignee == id {
+      out.push(t)
+    }
+  }
+  out
+}
+
+// ---- the chat sample with cards
+
+///|
+/// The question card the sample chat carries (an approval: which way to ship).
+pub let sample_question : Card = Card::Question("q-ship", "这个版本要怎么发布？", [
+  Choice::{ id: "staged", label: "先发 Staging，再推生产", detail: "按主线发布流程：Staging 验证通过后再推生产。", recommended: true },
+  Choice::{ id: "now", label: "直接发布生产", detail: "跳过 Staging，风险更高。", recommended: false },
+  Choice::{ id: "later", label: "下周再发", detail: "等 Kai 完成桌面端验收。", recommended: false },
+])
+
+///|
+/// The options card the sample carries (dynamic UI `options`, pick layout: no option has a secondary line).
+pub let sample_options : Card = Card::Options("o-trip", "上海出差 · 酒店", [
+  CardOption::{ id: "h1", primary: "外滩智选假日酒店", meta: "距会场 1.2 km · 含早", price: "¥688", tags: ["免费取消"], reason: "离会场最近，评分 4.7", recommended: true },
+  CardOption::{ id: "h2", primary: "静安全季酒店", meta: "距会场 3.5 km", price: "¥529", tags: [], reason: "", recommended: false },
+  CardOption::{ id: "h3", primary: "浦东亚朵酒店", meta: "距会场 6.0 km · 含早", price: "¥612", tags: ["会员价"], reason: "", recommended: false },
+])
+
+///|
+/// The stages card the sample carries (dynamic UI `schedule`, stages layout).
+pub let sample_stages : Card = Card::Stages("s-release", "release/1.4 发布进度", [
+  Stage::{ label: "合并分支", state: StageState::StageDone, detail: "" },
+  Stage::{ label: "打 tag", state: StageState::StageDone, detail: "" },
+  Stage::{ label: "Staging 验证", state: StageState::StageCurrent, detail: "进行中" },
+  Stage::{ label: "推生产", state: StageState::StageUpcoming, detail: "" },
+], "预计今天完成 Staging 验证")
+
+///|
+/// The request card the sample carries (an agent asks for an API key).
+pub let sample_request : Card = Card::Request("r-linear", "Fill in Linear API key", "To create the follow-up issue in Linear, Comma needs an API key for Smoke Workspace.", [
+  RequestField::{ name: "key", label: "Linear API key", secret: true, optional: false },
+  RequestField::{ name: "team", label: "Team", secret: false, optional: true },
+])
+
+///|
+/// A chat where the agent asks and reports with cards (the Chat Sidebar picture and the cards' tests).
+pub fn fixture_card_chat() -> Array[Message] {
+  [
+    Message::{ id: "m-c1", from: "", at_ms: fixture_now_ms, parts: [Part::Said("帮我安排 release/1.4 的发布，顺便订下周上海的酒店。")] },
+    Message::{
+      id: "m-c2",
+      from: "Comma",
+      at_ms: fixture_now_ms,
+      parts: [
+        Part::Markdown("好的，发布进度如下："),
+        Part::Card(sample_stages),
+        Part::Card(sample_question),
+        Part::Markdown("酒店我找了三家，推荐第一家："),
+        Part::Card(sample_options),
+        Part::Card(sample_request),
+      ],
+    },
+  ]
+}
+
+///|
+/// A card's id.
+pub fn Card::id(self : Card) -> String {
+  match self {
+    Card::Question(id, _, _) | Card::Options(id, _, _) | Card::Stages(id, _, _, _) | Card::Request(id, _, _, _) => id
+  }
+}

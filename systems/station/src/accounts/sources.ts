@@ -8,13 +8,12 @@
 // names; its Tasks come through the instance's host `salix:<id>`.
 //
 // The machine's own login of a runtime is read and used only while some Workspace has `local` for it.
-import { runtimeLabel } from "../agents/runtime.ts";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isMachine, type Runtime } from "../agents/profiles.ts";
 import type { ConfigFile } from "../ops/config.ts";
 import { wall } from "../ops/fibers.ts";
-import { type Lang, stationLang, tr } from "../ops/i18n.ts";
+import { type Lang, stationLang } from "../ops/i18n.ts";
 import type { Profile } from "../sessions/config.ts";
 
 type Json = any;
@@ -36,7 +35,17 @@ export const localModelId = (runtime: Runtime) => `local-model-${runtime}`;
 
 const isObject = (v: unknown): v is Record<string, any> => v !== null && typeof v === "object" && !Array.isArray(v);
 export const sourceOf = (v: unknown): Source | undefined => (SOURCES.includes(v as Source) ? (v as Source) : undefined);
-const title = (r: Runtime) => runtimeLabel(r);
+
+/// Whether a local device profile (`machine-*` or `local-model-*`) serves `workspace`:
+/// either its explicit `workspaces` list names `workspace`, or a legacy `accountSources` entry enabled it there.
+export function localProfileServesWorkspace(profile: Profile, workspace: string | null, legacySource: Source): boolean {
+  if (workspace === null) return false;
+  const scopes = (profile as Json).workspaces;
+  if (Array.isArray(scopes)) return scopes.includes(workspace);
+  if (isMachine(profile)) return legacySource === "local";
+  if (profile.id === localModelId(profile.runtime)) return legacySource === "endpoint";
+  return false;
+}
 
 /// A Session refused for its Workspace's source: the reason is the person's to read.
 export class SourceRefusal extends Error {}
@@ -128,9 +137,13 @@ export class AccountSources {
     });
   }
 
-  /// Whether the machine's own login of a runtime is in use: some Workspace chose `local` for it.
+  /// Whether the machine's own login of a runtime is enabled in at least one Workspace (either via the unified
+  /// `machine-<runtime>` profile's `workspaces` or a legacy `accountSources` entry).
   localActive(runtime: Runtime): boolean {
     if (this.managed) return false;
+    const profiles = Array.isArray(this.config.raw()?.profiles) ? this.config.raw().profiles : [];
+    const hasScopedMachine = profiles.some((p: Json) => p?.id === `machine-${runtime}` && Array.isArray(p?.workspaces) && p.workspaces.length > 0);
+    if (hasScopedMachine) return true;
     return Object.values(this.stored()).some((ws) => isObject(ws) && ws[runtime]?.source === "local");
   }
 
@@ -139,36 +152,32 @@ export class AccountSources {
     return host === null ? [] : profiles.filter((p) => isObject(p.share) && p.share.borrowed === true && p.share.host === host);
   }
 
-  /// Of a runtime's profiles, those a Session may run on, by where it came from: a desktop connection's host keeps to
-  /// its Workspace's source (refused with the reason under `none`, or with nothing in the source); anything else may
-  /// use any but the machine's login not in use and what a Workspace lent for its own Tasks.
-  eligible(profiles: Profile[], runtime: Runtime, host: string | null, lang: Lang = stationLang()): Profile[] {
+  /// Of a runtime's profiles, those a Session may run on, by where it came from:
+  /// - Managed Workload (`managed: true`): ONLY the profiles its Salix connection lent it (`station_profiles`).
+  /// - Desktop Workspace connection (`salix:<id>`): the Workspace's lent Cloud profiles (always eligible without
+  ///   a separate per-device opt-in) PLUS any enabled local device profiles (`machine-<runtime>`, `local-model-<runtime>`)
+  ///   scoped to that Workspace. No default `none` refusal.
+  /// - Other hosts: own profiles + active machine profiles, excluding any desktop Workspace's lent profiles.
+  eligible(profiles: Profile[], runtime: Runtime, host: string | null, _lang: Lang = stationLang()): Profile[] {
     // A Workload's connection lends its cloud accounts. Desktop opt-in and
     // other local profiles grant that managed connection no account access.
     if (this.managed) return this.lent(profiles, host ?? "salix").filter((p) => p.runtimes.includes(runtime));
     if (host !== null && host.startsWith(INSTANCE_HOST)) {
       const workspace = this.workspaceOfHost(host);
-      const source = workspace === null ? "none" : this.source(workspace, runtime);
-      if (source === "none") throw new SourceRefusal(tr(lang, "station.source.none", { runtime: title(runtime) }));
-      if (source === "local") {
-        const local = profiles.filter((p) => isMachine(p) && p.runtimes.includes(runtime));
-        if (local.length === 0) throw new SourceRefusal(tr(lang, "station.source.localMissing", { runtime: title(runtime) }));
-        return local;
-      }
-      if (source === "endpoint") {
-        const server = profiles.filter((p) => p.id === localModelId(runtime) && p.runtimes.includes(runtime));
-        if (server.length === 0) throw new SourceRefusal(tr(lang, "station.source.endpointMissing", { runtime: title(runtime) }));
-        return server;
-      }
+      const legacy = workspace === null ? "none" : this.source(workspace, runtime);
       const lent = this.lent(profiles, host).filter((p) => p.runtimes.includes(runtime));
-      if (lent.length === 0) throw new SourceRefusal(tr(lang, "station.source.workspaceMissing", { runtime: title(runtime) }));
-      return lent;
+      const local = profiles.filter((p) => {
+        if (!p.runtimes.includes(runtime)) return false;
+        if (!isMachine(p) && p.id !== localModelId(runtime)) return false;
+        return localProfileServesWorkspace(p, workspace, legacy);
+      });
+      return [...lent, ...local];
     }
     return profiles.filter((p) => {
       if (!p.runtimes.includes(runtime)) return false;
       if (isMachine(p)) return this.localActive(runtime);
-      const host = isObject(p.share) && p.share.borrowed === true ? String(p.share.host ?? "") : "";
-      return !host.startsWith(INSTANCE_HOST);
+      const borrowedHost = isObject(p.share) && p.share.borrowed === true ? String(p.share.host ?? "") : "";
+      return !borrowedHost.startsWith(INSTANCE_HOST);
     });
   }
 }

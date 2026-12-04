@@ -3534,6 +3534,15 @@ defmodule SalixWeb.ConversationMessagingTest do
 
     assert prefix_status["draft"]["status"] == "streaming"
 
+    # While the reply streams, the person still waits in the ledger.
+    {:ok, streaming} =
+      SalixAgent.InternalSessionStore.read(
+        agent_id,
+        get_in(agent_participant, ["payload", "session_id"])
+      )
+
+    assert [_entry] = SalixAgent.ProviderReplyObligation.pending(streaming)
+
     messages_before_send =
       req(
         :get,
@@ -3585,6 +3594,124 @@ defmodule SalixWeb.ConversationMessagingTest do
                _ -> false
              end
            end)
+
+    # The draft was only a preview: the message committed through
+    # `im_api.internal.send_message`, whose egress fact closed the person's
+    # ledger entry, so no runtime notice follows.
+    session_id = get_in(agent_participant, ["payload", "session_id"])
+
+    assert eventually(fn ->
+             with {:ok, session} <- SalixAgent.InternalSessionStore.read(agent_id, session_id) do
+               SalixAgent.ProviderReplyObligation.pending(session) == [] and
+                 not Enum.any?(
+                   SalixAgent.InternalSession.get(session, :events),
+                   &(&1["kind"] == "runtime_failure_reply_settled")
+                 )
+             else
+               _ -> false
+             end
+           end)
+  end
+
+  test "a Comma reply narrowed by its delivery filter answers only the people it reached", %{
+    group_id: group_id,
+    agent_id: agent_id
+  } do
+    previous_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+    SystemsRuntime.put_env(:salix_agent, :llm, StreamingInternalSendLLM)
+    StreamingInternalSendLLM.configure(SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      StreamingInternalSendLLM.clear()
+      SystemsRuntime.put_env(:salix_agent, :llm, previous_llm)
+    end)
+
+    conversation = create_conversation_with_agent(group_id, agent_id, title: "Filtered reply")
+    conversation_id = conversation["conversation_id"]
+    participants = conversation_participants(group_id, conversation_id)
+    alice = Enum.find(participants, &(&1["actor_type"] == "user"))["participant_id"]
+    agent = Enum.find(participants, &(&1["agent_id"] == agent_id))
+    session_id = get_in(agent, ["payload", "session_id"])
+
+    assert req(
+             :post,
+             "/v1/runtime/agent-groups/#{group_id}/conversations/#{conversation_id}/messages",
+             json: %{
+               participant_id: alice,
+               actor_type: "user",
+               user_id: "current",
+               content: [%{type: "text", text: "答复我"}],
+               client_request_id: "filtered-reply-1"
+             }
+           ).status == 201
+
+    # The round holds while the test decides what the reply reached.
+    settle_receive({:streaming_internal_send_started, _llm_pid})
+    {:ok, session} = SalixAgent.InternalSessionStore.read(agent_id, session_id)
+
+    # The real delivery seals who wrote the input apart from the receiving Agent.
+    [input] =
+      for %{role: "user"} = message <- SalixAgent.InternalSession.get(session, :messages),
+          do: message
+
+    origin = input.trusted_origin
+    assert origin["source_participant_id"] == alice
+    assert origin["participant_id"] != alice
+
+    send_to = fn ids ->
+      SalixAgent.InternalSession.provider_egress_event(
+        session_id,
+        "im_api.internal.send_message",
+        %{"connect_id" => "internal", "conversation_id" => conversation_id},
+        %{"delivered_to" => %{"participant_ids" => ids}},
+        "reply"
+      )
+    end
+
+    waiting = fn session, events ->
+      session
+      |> SalixAgent.InternalSession.apply_events(events)
+      |> SalixAgent.ProviderReplyObligation.pending()
+      |> Enum.map(& &1["source_message_ids"])
+    end
+
+    assert [[source]] = waiting.(session, [])
+
+    for {ids, expected} <- [
+          {[alice], []},
+          {[agent["participant_id"]], [[source]]},
+          {["ptp1_someone_else"], [[source]]},
+          {[], [[source]]}
+        ] do
+      assert waiting.(session, [send_to.(ids)]) == expected, inspect(ids)
+    end
+
+    # Bob writes in the same conversation (his input as the delivery seals it,
+    # with his own sender): a reply sent to Alice alone leaves Bob waiting.
+    bob =
+      origin
+      |> Map.merge(%{
+        "source_participant_id" => "ptp1_bob",
+        "source_message_id" => "bob-request",
+        "message_id" => "msg1_bob"
+      })
+
+    with_bob =
+      SalixAgent.InternalSession.apply_events(session, [
+        %{
+          "type" => "delivery",
+          "from_queue" => true,
+          "message_id" => SalixAgent.InternalSession.get(session, :next_message_id),
+          "role" => "user",
+          "source_message_id" => "bob-request",
+          "content" => "and me",
+          "trusted_origin" => bob
+        }
+      ])
+
+    assert waiting.(with_bob, []) == [[source, "bob-request"]]
+    assert waiting.(with_bob, [send_to.([alice])]) == [["bob-request"]]
+    assert waiting.(with_bob, [send_to.(["ptp1_bob"])]) == [[source]]
   end
 
   test "a rejected streamed internal send clears participant draft without appending a Message",
@@ -3685,7 +3812,11 @@ defmodule SalixWeb.ConversationMessagingTest do
         "/v1/runtime/agent-groups/#{group_id}/conversations/#{conversation_id}/messages"
       ).body
 
-    assert Enum.map(messages, &content_text(&1["content"])) == ["这条不要发出去"]
+    # The rejected send appends nothing. The person got no reply, so the
+    # stopped activation sends them its one runtime notice.
+    assert [question, notice] = Enum.map(messages, &content_text(&1["content"]))
+    assert question == "这条不要发出去"
+    assert notice =~ "I couldn't complete this request"
   end
 
   @tag :spinfoam

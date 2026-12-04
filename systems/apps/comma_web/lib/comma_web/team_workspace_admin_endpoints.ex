@@ -54,9 +54,34 @@ defmodule CommaWeb.TeamWorkspaceAdminEndpoints do
     with_target(conn, workspace_id, fn _user, _session, target ->
       target.principal
       |> CftBridge.list_team_admin_members(target.org_ref, params, target.request)
+      |> with_avatars(target.workspace)
       |> respond_json(conn)
     end)
   end
+
+  # CFT does not hold Comma avatars: each member whose Team Workspace is active
+  # gets the `avatar` of its owner, read at `team-colleagues/:ws/avatar/:id`
+  # (or as the viewer's own profile avatar on their own row).
+  defp with_avatars({:ok, %{"members" => members} = page}, %{"org_id" => org_id})
+       when is_list(members) and is_binary(org_id) do
+    avatars =
+      Comma.TeamWorkspaces.member_avatars(org_id, Enum.map(members, &member_id/1))
+
+    {:ok,
+     %{
+       page
+       | "members" =>
+           Enum.map(members, fn
+             %{} = member -> Map.put(member, "avatar", Map.get(avatars, member_id(member)))
+             other -> other
+           end)
+     }}
+  end
+
+  defp with_avatars(result, _workspace), do: result
+
+  defp member_id(%{"bft_user_id" => id}), do: id
+  defp member_id(_member), do: nil
 
   def icon(conn, workspace_id) do
     with_target(conn, workspace_id, fn _user, _session, target ->

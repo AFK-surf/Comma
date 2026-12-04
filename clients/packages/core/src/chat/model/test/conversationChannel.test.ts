@@ -111,6 +111,19 @@ describe("the runtime's watch notes in a Task", () => {
             },
           ],
         },
+        {
+          message_id: "cancelled_note",
+          actor_type: "system",
+          role_label: "runtime",
+          kind: "message",
+          metadata: { message_type: "task_cancelled" },
+          content: [
+            {
+              type: "text",
+              text: "The Router cancelled this Task. Stop work now.",
+            },
+          ],
+        },
       ] as SalixMessage[],
       [],
       "agent_task",
@@ -203,6 +216,18 @@ beforeEach(() => {
 });
 
 /** A server message of a Task, for the brief and display tests. */
+/** A Task together's product event: one of its people joined, left or was taken out. */
+const memberChanged = (id: string, status: string): SalixMessage => ({
+  message_id: id,
+  actor_type: "system",
+  kind: "app_event",
+  content: [],
+  metadata: {
+    event_type: "collaboration.member_changed",
+    member: { user_id: `u_${id}`, status },
+  },
+});
+
 function taskMessage(id: string, extra: Partial<SalixMessage>): SalixMessage {
   return {
     message_id: id,
@@ -324,6 +349,24 @@ describe("ConversationChannel", () => {
     expect(normalizeServerMessages([reply, ...events], [], "user_chat")).toEqual(
       normalizeServerMessages([reply], [], "user_chat")
     );
+  });
+
+  it("draws a Task together's line for who joined, left or was taken out, and none for another status", () => {
+    const lines = normalizeServerMessages(
+      [
+        memberChanged("joined", "joined"),
+        memberChanged("left", "left"),
+        memberChanged("removed", "removed"),
+        memberChanged("declined", "declined"),
+      ],
+      [],
+      "agent_task"
+    ).flatMap((row) => (row.memberChange ? [row.memberChange] : []));
+    expect(lines).toEqual([
+      { status: "joined", userId: "u_joined" },
+      { status: "left", userId: "u_left" },
+      { status: "removed", userId: "u_removed" },
+    ]);
   });
 
   it("marks a Task's brief from the data, and reads a person's message out of its wire text", () => {

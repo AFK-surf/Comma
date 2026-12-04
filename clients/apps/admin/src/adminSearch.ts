@@ -1,9 +1,13 @@
 // The search behind ⌘K: an operator types an email or any id an account is known by (user, Workspace, Salix tenant,
-// Agent group), and the server names the accounts (GET /v1/comma/admin/lookup). Each query waits a moment for the
+// Agent group), and the server names the accounts and the Comma for Teams Organizations (GET /v1/comma/admin/lookup). Each query waits a moment for the
 // operator to stop typing; a newer query stops the one before.
 import { messages } from "@comma/i18n";
 import { Duration, Effect, FiberHandle, SubscriptionRef } from "effect";
-import { AdminApi, type AdminLookupResult } from "./adminApi";
+import {
+  AdminApi,
+  type AdminLookupResult,
+  type AdminOrganizationRef,
+} from "./adminApi";
 
 export const searchDelay = Duration.millis(200);
 const minimumQueryLength = 2;
@@ -12,7 +16,13 @@ export type SearchResults =
   | { readonly status: "idle" }
   | { readonly status: "loading" }
   | { readonly status: "error"; readonly message: string }
-  | { readonly status: "ready"; readonly results: ReadonlyArray<AdminLookupResult> };
+  | {
+      readonly status: "ready";
+      readonly results: ReadonlyArray<AdminLookupResult>;
+      readonly organizations: ReadonlyArray<AdminOrganizationRef>;
+      /** CFT did not answer: Organizations could not be searched, the accounts still show. */
+      readonly organizationsUnavailable: boolean;
+    };
 
 export interface SearchState {
   readonly open: boolean;
@@ -58,7 +68,16 @@ export const makeSearchModel = Effect.gen(function* () {
           onSuccess: (lookup) =>
             update((current) =>
               current.query.trim() === query
-                ? { ...current, results: { status: "ready", results: lookup.data } }
+                ? {
+                    ...current,
+                    results: {
+                      status: "ready",
+                      results: lookup.data,
+                      organizations: lookup.organizations ?? [],
+                      organizationsUnavailable:
+                        lookup.organizations_unavailable === true,
+                    },
+                  }
                 : current
             ),
         })

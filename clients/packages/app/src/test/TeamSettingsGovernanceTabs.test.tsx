@@ -373,6 +373,27 @@ describe("Settings › Team Workspace › Usage", () => {
     expect(screen.queryByRole("button", { name: "Open CFT billing" })).toBeNull();
   });
 
+  it("shows the billing period and says how far use went past a member's soft limit", async () => {
+    const baseline = teamOverview("member");
+    await openTab(
+      {
+        ...baseline,
+        usage: {
+          ...baseline.usage,
+          me: { ...baseline.usage.me!, monthly_used_credits: 65_000_000 },
+          exhaustion_state: "member_cap_exhausted",
+        },
+      },
+      "Usage"
+    );
+    expect(
+      setting("team.usage.me.period").getByText("Dec 1, 2026 – Jan 1, 2027")
+    ).toBeVisible();
+    // The bar stops at full; the words keep the real amount and what is past the limit.
+    expect(setting("team.usage.me.used").getByText("$65 of $50")).toBeVisible();
+    expect(setting("team.usage.me.over").getByText("$15")).toBeVisible();
+  });
+
   it("shows a member only their own monthly limit and used amount", async () => {
     const baseline = teamOverview("member");
     await openTab(
@@ -384,6 +405,7 @@ describe("Settings › Team Workspace › Usage", () => {
       "Usage"
     );
     expect(setting("team.usage.me.used").getByText("$12.50 of $50")).toBeVisible();
+    expect(hasSetting("team.usage.me.over")).toBe(false);
     expect(screen.queryByRole("heading", { name: "Company pool" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Open CFT billing" })).toBeNull();
   });

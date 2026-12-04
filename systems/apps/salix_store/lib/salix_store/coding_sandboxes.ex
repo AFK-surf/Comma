@@ -22,7 +22,7 @@ defmodule SalixStore.CodingSandboxes do
 
   alias __MODULE__.GitHubACL
   alias SalixStore.Compute.{Allocation, Environment, Pool, ProviderBinding, Workload}
-  alias SalixStore.Repo
+  alias SalixStore.{Repo, TenantConfigs}
 
   defmodule Attachment do
     use Ecto.Schema
@@ -49,7 +49,7 @@ defmodule SalixStore.CodingSandboxes do
                   activity activity_at
                   quiet_at given_run facts task_reason reason github_acl github_wait_at detach_requested detach_attempts
                   worktree_released worktree_sandbox worktree_sandboxes cold_disk_generation
-                  keepalive_until keepalive_reminded_for)
+                  keepalive_until keepalive_reminded_for keepalive_authorized_by)
 
   def kind, do: @kind
   def kinds, do: @kinds
@@ -254,7 +254,9 @@ defmodule SalixStore.CodingSandboxes do
   defp unreleased_disks(%{"worktree_released" => true}), do: []
   defp unreleased_disks(spec), do: List.wrap(spec["worktree_sandbox"])
 
-  defp lock_scope(tenant, key) do
+  @doc false
+  # Inside a transaction: the tenant-scoped advisory lock of `key`, held to commit.
+  def lock_scope(tenant, key) do
     Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
       "coding-sandbox:" <> tenant,
       key
@@ -675,9 +677,11 @@ defmodule SalixStore.CodingSandboxes do
     {Repo.aggregate(held, :count), leases}
   end
 
+  # A Task holds a lease while attached: active, reopening, or ending until
+  # its detach clears the lease.
   defp held_leases(id, now_ms) do
     from(a in Attachment,
-      where: a.workload_id == ^id and a.status == "active",
+      where: a.workload_id == ^id and a.status in ["active", "reopening", "ending"],
       where: fragment("jsonb_typeof(?->'keepalive_until') = 'number'", a.spec),
       where: fragment("(?->>'keepalive_until')::bigint > ?", a.spec, ^now_ms)
     )
@@ -686,15 +690,23 @@ defmodule SalixStore.CodingSandboxes do
   @doc """
   Releases every keepalive lease on the Workload's attachments under the
   Workload's row lock, and makes its active Tasks due, so their idle checks
-  apply the usual limits at once. Answers how many unexpired leases of active
+  apply the usual limits at once. With `generation`, only while the Workload
+  still runs that generation. Answers how many unexpired leases of attached
   Tasks it released.
   """
-  def release_keepalives(%Workload{id: id}, now_ms) when is_integer(now_ms) do
+  def release_keepalives(%Workload{id: id}, now_ms, generation \\ nil)
+      when is_integer(now_ms) do
     Repo.transaction(fn ->
-      lock!(id)
-      count = Repo.aggregate(held_leases(id, now_ms), :count)
-      drop_keepalives!(id)
-      count
+      live = lock!(id)
+
+      # A release decided for one run leaves a later run's leases alone.
+      if is_nil(generation) or live.generation == generation do
+        count = Repo.aggregate(held_leases(id, now_ms), :count)
+        drop_keepalives!(id)
+        count
+      else
+        0
+      end
     end)
   end
 
@@ -709,13 +721,356 @@ defmodule SalixStore.CodingSandboxes do
       where: fragment("? \\? 'keepalive_until'", a.spec),
       update: [
         set: [
-          spec: fragment("? - 'keepalive_until' - 'keepalive_reminded_for'", a.spec),
+          spec:
+            fragment(
+              "? - 'keepalive_until' - 'keepalive_reminded_for' - 'keepalive_authorized_by'",
+              a.spec
+            ),
           next_check_at:
             fragment("CASE WHEN ? = 'active' THEN ? ELSE ? END", a.status, ^at, a.next_check_at)
         ]
       ]
     )
     |> Repo.update_all([])
+  end
+
+  # --- Always-on seats of an organization (keepalive quota)
+  #
+  # The seats of quota tenant `K` (an organization's canonical tenant) are the
+  # tenant config `always_on_sandboxes` of `K`: `%{"limit", "revision"}`. No
+  # row is 0 seats. A Workload is in a seat while it runs (`starting`,
+  # `ready`), carries `keepalive_quota_tenant: K` and holds an unexpired
+  # lease: an isolated Workload in its own spec (`keepalive_until`), a member
+  # Workload on an attachment still attached (`active`, `reopening`,
+  # `ending`). A member Workload of tenant `K` leased before the marker
+  # existed holds one too, until its lease ends; a renewal marks it. A grant
+  # and a limit change take the
+  # advisory lock `(K, "always-on")` first, in one SalixStore transaction; what
+  # gives a seat back (a release, an expiry, a stop) takes only the Workload's
+  # row lock.
+
+  @always_on_config "always_on_sandboxes"
+  @always_on_max 1000
+  @always_on_lock "always-on"
+
+  def always_on_max, do: @always_on_max
+
+  @doc """
+  The always-on seats of quota tenant `quota_tenant`:
+  `%{"limit" => n, "revision" => r}`. No row, or one this code cannot read,
+  is `limit` 0.
+  """
+  def always_on_limit(quota_tenant) when is_binary(quota_tenant) do
+    case TenantConfigs.get(quota_tenant, @always_on_config) do
+      {:ok, %{"value" => value}} -> always_on_value(value)
+      {:error, :not_found} -> %{"limit" => 0, "revision" => 0}
+    end
+  end
+
+  defp always_on_value(value) do
+    revision =
+      case value["revision"] do
+        r when is_integer(r) and r >= 0 -> r
+        _ -> 0
+      end
+
+    limit =
+      case value["limit"] do
+        n when is_integer(n) and n >= 0 and n <= @always_on_max -> n
+        _ -> 0
+      end
+
+    %{"limit" => limit, "revision" => revision}
+  end
+
+  @doc """
+  Sets the always-on seats of `quota_tenant` to `limit` (0..#{@always_on_max})
+  under the seats' lock, and advances the revision by one. With
+  `expected_revision:` the write applies only at that revision, else
+  `{:error, {:revision_conflict, current}}`. Answers `{:ok, %{"limit",
+  "revision"}}`. A lower limit stops no sandbox: grants and renewals are
+  refused until the seats in use fall within it.
+  """
+  def put_always_on_limit(quota_tenant, limit, opts \\ [])
+
+  def put_always_on_limit(quota_tenant, limit, opts)
+      when is_binary(quota_tenant) and is_integer(limit) and limit >= 0 and
+             limit <= @always_on_max do
+    Repo.transaction(fn ->
+      lock_scope(quota_tenant, @always_on_lock)
+      current = always_on_limit(quota_tenant)
+
+      expected = Keyword.get(opts, :expected_revision)
+
+      if not is_nil(expected) and expected != current["revision"],
+        do: Repo.rollback({:revision_conflict, current})
+
+      next = %{"limit" => limit, "revision" => current["revision"] + 1}
+
+      {:ok, _} =
+        TenantConfigs.put(%{
+          "tenant_id" => quota_tenant,
+          "name" => @always_on_config,
+          "value" => next,
+          "updated_at" => SystemsClock.system_time(:second)
+        })
+
+      next
+    end)
+  end
+
+  def put_always_on_limit(_quota_tenant, _limit, _opts), do: {:error, :invalid_limit}
+
+  @doc """
+  Grants a keepalive lease that takes a seat of `quota_tenant`, in one
+  transaction: the seats' lock, the limit read under it, the seats the
+  tenant's other Workloads hold at the database's time, then the Workload's
+  row lock. The grant applies only when those seats plus this Workload fit
+  the limit (`{:error, {:keepalive_limit_reached, limit}}` otherwise), the
+  Workload still runs (`{:error, :sandbox_not_running}`) and no idle stop
+  has claimed it (`{:error, :sandbox_unavailable}`, `claim_idle_stop/2`).
+  The Workload is marked `keepalive_quota_tenant` and `fun` writes the lease
+  through `update/2` on `ref`. Answers what `update/2` answers.
+  """
+  def grant_keepalive(quota_tenant, ref, fun)
+      when is_binary(quota_tenant) and is_function(fun, 1) do
+    id = ref_id(ref)
+
+    Repo.transaction(fn ->
+      lock_scope(quota_tenant, @always_on_lock)
+      %{"limit" => limit} = always_on_limit(quota_tenant)
+      now = db_now_ms()
+      others = count_seats(quota_tenant, now, id)
+
+      if others + 1 > limit,
+        do: Repo.rollback({:keepalive_limit_reached, limit})
+
+      workload = lock!(id)
+
+      if workload.spec["state"] not in ["starting", "ready"],
+        do: Repo.rollback(:sandbox_not_running)
+
+      if idle_stop_claimed?(workload.spec),
+        do: Repo.rollback(:sandbox_unavailable)
+
+      if workload.spec["keepalive_quota_tenant"] != quota_tenant do
+        write!(
+          workload,
+          Map.put(workload.spec, "keepalive_quota_tenant", quota_tenant),
+          workload.observed_state
+        )
+      end
+
+      case __MODULE__.update(ref, fun) do
+        {:ok, saved} -> saved
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  defp ref_id({_tenant, _task, id}), do: id
+  defp ref_id(id) when is_binary(id), do: id
+
+  @doc """
+  Claims the isolated Workload `id` of `generation` for an idle stop, under
+  its row lock: unless `held?.(spec)` (a lease granted since the idle check
+  read it), the spec gets `stopping_for_idle`, and a grant is refused for
+  the rest of this run: the check finishes the stop
+  (`SalixWeb.CodingSandboxes.check/1`), and the end of the run or the next
+  generation clears it. Answers `{:ok, workload}`,
+  `{:error, :lease_held}` or `{:error, :stale_generation}`.
+  """
+  def claim_idle_stop(id, generation, held?) when is_function(held?, 1) do
+    __MODULE__.update(id, fn w ->
+      cond do
+        w.generation != generation ->
+          {:error, :stale_generation}
+
+        held?.(w.spec) ->
+          {:error, :lease_held}
+
+        true ->
+          {:ok, Map.put(w.spec, "stopping_for_idle", true)}
+      end
+    end)
+  end
+
+  defp idle_stop_claimed?(spec), do: spec["stopping_for_idle"] == true
+
+  @doc """
+  Whether Workload `workload` counts against the seats of `quota_tenant`:
+  it is marked with it, or it is a member Workload of that tenant leased
+  before the marker existed.
+  """
+  def seat_of?(%Workload{spec: spec} = workload, quota_tenant) do
+    case spec["keepalive_quota_tenant"] do
+      ^quota_tenant -> true
+      nil -> shared?(workload) and spec["tenant_id"] == quota_tenant
+      _other -> false
+    end
+  end
+
+  @doc """
+  The always-on seats of `quota_tenant` now: how many Workloads hold a seat
+  (`occupied`) and the first `max` of them (`workloads`), latest lease
+  first, read in one statement and so one snapshot, each with
+  `workload_id`, `kind`, `group_id`, `state`, `keepalive_until` (ms),
+  `started_at` (ms, nil while starting) and `task_count` (the Tasks holding
+  a lease on it); and its `limit` and `revision`, read apart
+  (`always_on_limit/1`). A grant checks the limit again under the seats'
+  lock (`grant_keepalive/3`).
+  """
+  def always_on_usage(quota_tenant, max \\ @always_on_max)
+      when is_binary(quota_tenant) and is_integer(max) and max > 0 do
+    now = db_now_ms()
+    [marked, legacy] = Enum.map(seat_queries(quota_tenant, now, nil), &seat_row(&1, now))
+
+    # One statement: the rows and their count read the same snapshot.
+    rows =
+      from(r in subquery(union_all(marked, ^legacy)),
+        select: %{row: r, occupied: over(count(r.workload_id))},
+        order_by: [desc_nulls_last: r.keepalive_until, asc: r.workload_id],
+        limit: ^max
+      )
+      |> Repo.all()
+
+    Map.merge(always_on_limit(quota_tenant), %{
+      "occupied" =>
+        case rows do
+          [%{occupied: occupied} | _] -> occupied
+          [] -> 0
+        end,
+      "workloads" =>
+        Enum.map(rows, fn %{row: row} ->
+          row
+          |> Map.delete(:ready_at)
+          |> Map.put(:started_at, if(is_integer(row.ready_at), do: row.ready_at))
+        end)
+    })
+  end
+
+  defp seat_row(query, now) do
+    from(w in query,
+      select: %{
+        workload_id: w.id,
+        kind: w.kind,
+        group_id: fragment("?->>'group_id'", w.spec),
+        state: fragment("?->>'state'", w.spec),
+        ready_at: fragment("?->'ready_at'", w.spec),
+        keepalive_until:
+          fragment(
+            """
+            CASE WHEN ? = 'coding_sandbox'
+              THEN CASE WHEN jsonb_typeof(?->'keepalive_until') = 'number'
+                THEN (?->>'keepalive_until')::bigint END
+              ELSE (SELECT max(CASE WHEN jsonb_typeof(a.spec->'keepalive_until') = 'number'
+                       THEN (a.spec->>'keepalive_until')::bigint END)
+                    FROM coding_sandbox_attachments AS a
+                    WHERE a.workload_id = ? AND a.status IN ('active', 'reopening', 'ending'))
+            END
+            """,
+            w.kind,
+            w.spec,
+            w.spec,
+            w.id
+          ),
+        task_count:
+          fragment(
+            """
+            CASE WHEN ? = 'coding_sandbox' THEN 1
+              ELSE (SELECT count(*) FROM coding_sandbox_attachments AS a
+                    WHERE a.workload_id = ? AND a.status IN ('active', 'reopening', 'ending')
+                      AND CASE WHEN jsonb_typeof(a.spec->'keepalive_until') = 'number'
+                        THEN (a.spec->>'keepalive_until')::bigint > ? ELSE false END)
+            END
+            """,
+            w.kind,
+            w.id,
+            ^now
+          )
+      }
+    )
+  end
+
+  @doc "Whether member Workload `workload` has a Task holding an unexpired lease at `now_ms`."
+  def keepalive_held?(%Workload{id: id}, now_ms) when is_integer(now_ms),
+    do: Repo.exists?(held_leases(id, now_ms))
+
+  # The database's time, in the epoch milliseconds leases are written in.
+  defp db_now_ms do
+    %{rows: [[ms]]} =
+      Repo.query!("SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint", [])
+
+    ms
+  end
+
+  defp count_seats(quota_tenant, now, except) do
+    quota_tenant
+    |> seat_queries(now, except)
+    |> Enum.map(&Repo.aggregate(&1, :count))
+    |> Enum.sum()
+  end
+
+  # The Workloads of `quota_tenant` that run and hold a lease at `now`, but
+  # `except`: those marked with it, through the partial index on
+  # `keepalive_quota_tenant`, and the tenant's member Workloads leased before
+  # the marker existed, through its Environments. The two never overlap.
+  defp seat_queries(quota_tenant, now, except) do
+    marked =
+      from(w in Workload,
+        where: w.kind in @kinds,
+        where: fragment("? \\? 'keepalive_quota_tenant'", w.spec),
+        where: fragment("?->>'keepalive_quota_tenant' = ?", w.spec, ^quota_tenant),
+        where: fragment("?->>'state' IN ('starting', 'ready')", w.spec),
+        where:
+          (w.kind == @kind and
+             fragment(
+               "CASE WHEN jsonb_typeof(?->'keepalive_until') = 'number' THEN (?->>'keepalive_until')::bigint > ? ELSE false END",
+               w.spec,
+               w.spec,
+               ^now
+             )) or
+            (w.kind == @shared_kind and
+               fragment(
+                 """
+                 EXISTS (
+                   SELECT 1 FROM coding_sandbox_attachments AS a
+                   WHERE a.workload_id = ? AND a.status IN ('active', 'reopening', 'ending')
+                     AND CASE WHEN jsonb_typeof(a.spec->'keepalive_until') = 'number'
+                       THEN (a.spec->>'keepalive_until')::bigint > ? ELSE false END
+                 )
+                 """,
+                 w.id,
+                 ^now
+               ))
+      )
+
+    legacy =
+      from(w in Workload,
+        join: e in Environment,
+        on: e.id == w.environment_id,
+        where: e.tenant_id == ^quota_tenant and e.owner_type == "member",
+        where: w.kind == @shared_kind,
+        where: fragment("NOT (? \\? 'keepalive_quota_tenant')", w.spec),
+        where: fragment("?->>'state' IN ('starting', 'ready')", w.spec),
+        where:
+          fragment(
+            """
+            EXISTS (
+              SELECT 1 FROM coding_sandbox_attachments AS a
+              WHERE a.workload_id = ? AND a.status IN ('active', 'reopening', 'ending')
+                AND CASE WHEN jsonb_typeof(a.spec->'keepalive_until') = 'number'
+                  THEN (a.spec->>'keepalive_until')::bigint > ? ELSE false END
+            )
+            """,
+            w.id,
+            ^now
+          )
+      )
+
+    for query <- [marked, legacy] do
+      if except, do: from(w in query, where: w.id != ^except), else: query
+    end
   end
 
   @doc """
@@ -800,7 +1155,8 @@ defmodule SalixStore.CodingSandboxes do
         "state_at" => DateTime.to_iso8601(now),
         "sandbox" => nil,
         "idle" => nil,
-        "reason" => nil
+        "reason" => nil,
+        "stopping_for_idle" => nil
       })
 
     {1, _} =

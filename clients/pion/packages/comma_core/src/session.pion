@@ -1,0 +1,877 @@
+// The bearer session lifecycle, ported from `clients/packages/core/src/session/electron-lifecycle.ts` and its base
+// `lifecycle.ts`: startup (the stored credential restored at once, then probed), email-code and Google sign-in,
+// sign-out, a product request refused (401: invalidated; 409 `session_changed`: probed again), and the revocation
+// drain. Every change of the snapshot goes through `publish`, which keeps the generation/revision rules
+// (lifecycle.ts:625): the generation moves only when the lease opens, closes or names another session; the revision
+// moves on every change. Main's gate (`Effect::Gate`) is told before anything acts on a change.
+//
+// The abuse-protection challenge of a protected request is abuse.pion's. Not in this wave (each a later port of the
+// same file): accounts kept signed in (add/switch/forget), Sign in with Apple, guest sessions.
+
+import "comma_protocol"
+import "json"
+
+fn Core::phase_is(self : Core, name : String) -> Bool {
+  self.snapshot.phase_name() == name
+}
+
+fn Core::next_epoch(self : Core) -> Int {
+  self.epoch = self.epoch + 1
+  self.epoch
+}
+
+fn lease_opt_eq(a : Option[comma_protocol::SessionLease], b : Option[comma_protocol::SessionLease]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => comma_protocol::lease_eq(x, y)
+    _ => false
+  }
+}
+
+// `publish` (lifecycle.ts:625).
+fn Core::publish(self : Core, phase : comma_protocol::SessionPhase) -> Unit {
+  let before_lease = self.told_lease
+  let cur = comma_protocol::product_lease(self.snapshot)
+  let next_has = match phase {
+    comma_protocol::SessionPhase::SignedIn(_, _) => true
+    _ => false
+  }
+  let lease_changes = match (cur, phase) {
+    (Some(l), comma_protocol::SessionPhase::SignedIn(_, d)) => l.session_id != d.session_id
+    (Some(_), _) => true
+    (None, _) => next_has
+  }
+  let step = if lease_changes { 1 } else { 0 }
+  self.snapshot = comma_protocol::SessionSnapshot::{
+    ..self.snapshot,
+    generation: self.snapshot.generation + step,
+    revision: self.snapshot.revision + 1,
+    phase,
+  }
+  self.ver_session = self.ver_session + 1
+  let after = self.lease()
+  if !lease_opt_eq(before_lease, after) {
+    self.told_lease = after
+    // The gate moves first; every request and stream of the old lease is now refused by the host.
+    self.emit(Effect::Gate(after))
+    self.on_lease_changed(before_lease, after)
+  }
+  // Signed out: what this device kept of the account goes (`Host.deleteDb`), whatever phase closed the lease.
+  match self.snapshot.phase {
+    comma_protocol::SessionPhase::SignedOut(_) => if self.account_key != "" { self.forget_account() }
+    _ => ()
+  }
+}
+
+fn Core::publish_signed_in(self : Core, p : comma_protocol::SessionProjection) -> Unit {
+  self.gate_open = true
+  self.publish(
+    comma_protocol::SessionPhase::SignedIn(
+      comma_protocol::Principal::{ display_name: p.name, email: p.email, guest: p.guest, user_id: p.user_id },
+      comma_protocol::SessionDescriptor::{
+        audience: self.config.api_base_url,
+        expires_at_epoch_seconds: p.expires_at,
+        session_id: p.session_id,
+      },
+    ),
+  )
+}
+
+fn Core::publish_signed_out(self : Core, reason : comma_protocol::SignedOutReason) -> Unit {
+  self.gate_open = false
+  self.publish(comma_protocol::SessionPhase::SignedOut(reason))
+}
+
+fn Core::publish_transient(self : Core, phase : comma_protocol::TransientPhase) -> Unit {
+  match phase {
+    comma_protocol::TransientPhase::Authenticating => ()
+    _ => self.gate_open = false
+  }
+  self.publish(comma_protocol::SessionPhase::Transient(phase))
+}
+
+fn Core::publish_problem(self : Core, code : comma_protocol::ProblemCode, op : comma_protocol::ProblemOperation) -> Unit {
+  self.gate_open = false
+  self.publish(comma_protocol::SessionPhase::Indeterminate(comma_protocol::session_problem(code, op)))
+}
+
+fn Core::publish_cleanup(self : Core, pending : Int) -> Unit {
+  let next = if pending > 0 { comma_protocol::Cleanup::Pending(pending) } else { comma_protocol::Cleanup::Idle }
+  if comma_protocol::cleanup_eq(next, self.snapshot.cleanup) {
+    return
+  }
+  self.snapshot = comma_protocol::SessionSnapshot::{ ..self.snapshot, cleanup: next, revision: self.snapshot.revision + 1 }
+  self.ver_session = self.ver_session + 1
+}
+
+// --- Reading an auth answer ----------------------------------------------------------------------------------------
+
+// `#request`'s reading of an answer: a 3xx, an empty or non-JSON 2xx body is a protocol mismatch; a refusal is read by
+// `remoteError`; no answer is `network_unavailable`.
+fn auth_answer(r : HttpResult) -> Result[json::Json, comma_protocol::RemoteError] {
+  match r {
+    HttpResult::Failed(_) => Err(comma_protocol::remote_of(comma_protocol::OpError::NetworkUnavailable))
+    HttpResult::Answered(status, headers, body) => {
+      if status >= 300 && status < 400 {
+        return Err(comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr))
+      }
+      let parsed = comma_protocol::parse_body(body)
+      if status < 200 || status >= 300 {
+        return Err(comma_protocol::remote_error(status, comma_protocol::header_value(headers, "retry-after"), parsed))
+      }
+      match parsed {
+        Some(v) => Ok(v)
+        None => Err(comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr))
+      }
+    }
+  }
+}
+
+// Whether an operation's error keeps its attempt (`sessionOperationErrorPolicy`: `retry_operation`).
+fn retryable(e : comma_protocol::OpError, verify : Bool) -> Bool {
+  match e {
+    comma_protocol::OpError::NetworkUnavailable => true
+    comma_protocol::OpError::ProviderUnavailable => true
+    comma_protocol::OpError::RateLimited => true
+    comma_protocol::OpError::InvalidChallenge => verify
+    _ => false
+  }
+}
+
+// --- Startup -------------------------------------------------------------------------------------------------------
+
+fn Core::start_session(self : Core) -> Unit {
+  self.reprobe_idx = 0
+  let epoch = self.next_epoch()
+  let id = self.fresh_id()
+  self.vault_pending.set(id, VaultPending::Startup(epoch))
+  self.emit(Effect::ReadVault(id))
+}
+
+fn Core::on_vault_read(self : Core, id : Int, r : Result[BearerVault, String]) -> Unit {
+  let p = match self.vault_pending.get(id) {
+    Some(p) => p
+    None => return
+  }
+  self.vault_pending.remove(id)
+  match p {
+    VaultPending::Startup(epoch) => {
+      if epoch != self.epoch {
+        return
+      }
+      match r {
+        Err(_) =>
+        self.publish_problem(comma_protocol::ProblemCode::CredentialStoreUnreadable, comma_protocol::ProblemOperation::Reconcile)
+        Ok(v) => self.reconcile_with(epoch, v)
+      }
+    }
+    VaultPending::DrainRead =>
+    match r {
+      Ok(BearerVault::Readable(_, pending)) => self.drain_with(pending)
+      _ => self.draining = false
+    }
+    _ => ()
+  }
+}
+
+// `#reconcile` once the store was read.
+fn Core::reconcile_with(self : Core, epoch : Int, v : BearerVault) -> Unit {
+  match v {
+    BearerVault::Indeterminate(code) => self.publish_problem(code, comma_protocol::ProblemOperation::Reconcile)
+    BearerVault::Readable(active, pending) => {
+      let origin = self.config.api_base_url
+      let foreign = match active {
+        Some(a) => a.audience != origin
+        None => false
+      } ||
+      pending_has_foreign(pending, origin)
+      if foreign {
+        // A configured backend change retires only credentials for other origins, locally.
+        self.active_ref = None
+        self.vault_change(VaultChange::RetainAudience(origin), VaultPending::Retain(epoch))
+        return
+      }
+      match active {
+        None => {
+          self.active_ref = None
+          self.publish_cleanup(pending.length())
+          self.publish_signed_out(comma_protocol::SignedOutReason::NoSession)
+          self.start_drain()
+        }
+        Some(a) => {
+          // The host kept this session after a sign-in: shown signed in now, then confirmed by the server.
+          self.publish_cleanup(pending.length())
+          if self.phase_is("initializing") {
+            self.active_ref = Some(a.ref_)
+            self.publish_signed_in(comma_protocol::SessionProjection::{
+              expires_at: a.expires_at,
+              session_id: a.session_id,
+              user_id: a.user_id,
+              email: a.email,
+              name: None,
+              guest: false,
+              credential: None,
+            })
+          }
+          let _ = self.auth_request("GET", comma_protocol::AUTH_SESSION_PATH, None, Some(a.ref_), Pending::Probe(epoch, a.ref_))
+        }
+      }
+    }
+  }
+}
+
+fn pending_has_foreign(pending : Array[PendingRevocation], origin : String) -> Bool {
+  for p in pending {
+    if p.audience != origin {
+      return true
+    }
+  }
+  false
+}
+
+fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Unit {
+  if epoch != self.epoch {
+    return
+  }
+  match auth_answer(r) {
+    Ok(v) =>
+    match comma_protocol::decode_session_projection(v, "$") {
+      Ok(p) =>
+      match p.credential {
+        // A probe's answer must never carry a credential.
+        Some(_) => self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
+        None =>
+        self.vault_change(
+          VaultChange::Adopt(ref_, p.session_id, p.user_id, p.email, p.expires_at),
+          VaultPending::Adopt(epoch, p),
+        )
+      }
+      Err(_) => self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
+    }
+    Err(e) =>
+    if e.unauthorized {
+      self.vault_change(VaultChange::Invalidate(ref_), VaultPending::Invalidate(epoch, comma_protocol::SignedOutReason::Unauthorized))
+    } else {
+      match e.error {
+        comma_protocol::OpError::ProtocolMismatchErr =>
+        self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
+        _ =>
+        if self.lease().is_some() {
+          // Shown signed in from the store: a temporary outage does not end it; probe again in the background.
+          self.schedule_reprobe(epoch, self.reprobe_idx)
+          self.reprobe_idx = self.reprobe_idx + 1
+        } else {
+          self.publish_problem(comma_protocol::ProblemCode::SessionProbeUnavailable, comma_protocol::ProblemOperation::Reconcile)
+        }
+      }
+    }
+  }
+}
+
+fn Core::schedule_reprobe(self : Core, epoch : Int, idx : Int) -> Unit {
+  if idx < BACKGROUND_RECONCILE_MS.length() {
+    let _ = self.set_timer(Timer::Reprobe(epoch, idx), BACKGROUND_RECONCILE_MS[idx])
+  }
+}
+
+fn Core::on_reprobe(self : Core, epoch : Int, idx : Int) -> Unit {
+  if epoch != self.epoch {
+    return
+  }
+  match self.active_ref {
+    Some(ref_) => {
+      // The next re-probe is scheduled only if this one also finds no server (`on_probe`).
+      ignore(idx)
+      let _ = self.auth_request("GET", comma_protocol::AUTH_SESSION_PATH, None, Some(ref_), Pending::Probe(epoch, ref_))
+    }
+    None => ()
+  }
+}
+
+// `session.recover`: the person asked to try again.
+fn Core::retry_session(self : Core) -> Unit {
+  if self.phase_is("authenticating") || self.phase_is("signing_out") {
+    return
+  }
+  if self.phase_is("indeterminate") {
+    self.snapshot = comma_protocol::SessionSnapshot::{
+      ..self.snapshot,
+      phase: comma_protocol::SessionPhase::Transient(comma_protocol::TransientPhase::Initializing),
+      revision: self.snapshot.revision + 1,
+    }
+    self.ver_session = self.ver_session + 1
+  }
+  self.start_session()
+}
+
+// --- Signing in ----------------------------------------------------------------------------------------------------
+
+fn Core::retire_attempt(self : Core) -> Unit {
+  match self.attempt {
+    Some(a) =>
+    match a.google_window {
+      Some(w) => self.emit(Effect::CancelGoogle(w))
+      None => ()
+    }
+    None => ()
+  }
+  self.retire_guard()
+  self.attempt = None
+  let _ = self.next_epoch()
+}
+
+fn Core::start_attempt(self : Core, kind : AttemptKind) -> Option[Attempt] {
+  if !(self.phase_is("signed_out") || self.phase_is("authenticating")) {
+    return None
+  }
+  self.retire_attempt()
+  let a = Attempt::{
+    kind,
+    attempt_id: self.random_id("attempt"),
+    epoch: self.epoch,
+    email: "",
+    challenge_id: None,
+    in_flight: false,
+    google_window: None,
+    google: None,
+  }
+  self.attempt = Some(a)
+  self.last_auth_error = None
+  self.publish_transient(comma_protocol::TransientPhase::Authenticating)
+  Some(a)
+}
+
+fn Core::current_attempt(self : Core, epoch : Int) -> Option[Attempt] {
+  match self.attempt {
+    Some(a) => if a.epoch == epoch && epoch == self.epoch { Some(a) } else { None }
+    None => None
+  }
+}
+
+fn Core::request_email_code(self : Core, email : String) -> Unit {
+  let normalized = comma_protocol::ascii_lower(email.trim())
+  let resend = match self.attempt {
+    Some(a) =>
+    match a.kind {
+      AttemptKind::Email => a.email == normalized && a.challenge_id.is_some()
+      _ => false
+    }
+    None => false
+  }
+  let a = if resend {
+    match self.attempt {
+      Some(a) => if a.in_flight { return } else { a }
+      None => return
+    }
+  } else {
+    match self.start_attempt(AttemptKind::Email) {
+      Some(a) => a
+      None => {
+        self.last_auth_error = Some("conflict")
+        self.ver_session = self.ver_session + 1
+        return
+      }
+    }
+  }
+  a.email = normalized
+  a.in_flight = true
+  self.protected_request(
+    comma_protocol::AUTH_EMAIL_LOGIN_PATH,
+    comma_protocol::email_login_body(normalized, self.info.client_kind),
+    false,
+    a.epoch,
+  )
+}
+
+fn Core::on_email_login(self : Core, epoch : Int, answer : Result[json::Json, comma_protocol::RemoteError]) -> Unit {
+  let a = match self.current_attempt(epoch) {
+    Some(a) => a
+    None => return
+  }
+  a.in_flight = false
+  match answer {
+    Ok(v) =>
+    match comma_protocol::decode_email_challenge(v, "$") {
+      Ok(c) => {
+        a.challenge_id = Some(c.challenge_id)
+        self.ver_session = self.ver_session + 1
+      }
+      Err(_) => self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
+    }
+    Err(e) => self.settle_auth_error(a, e, a.challenge_id.is_some())
+  }
+}
+
+// `#settleAuthError`: a retryable error keeps the attempt (when allowed); any other retires it, signed out.
+fn Core::settle_auth_error(self : Core, a : Attempt, e : comma_protocol::RemoteError, keep_retryable : Bool) -> Unit {
+  let code = if e.unauthorized { comma_protocol::OpError::UnknownErr } else { e.error }
+  let verify = a.challenge_id.is_some()
+  self.last_auth_error = Some(code.code())
+  self.ver_session = self.ver_session + 1
+  if retryable(code, verify) && keep_retryable {
+    return
+  }
+  self.retire_attempt()
+  self.publish_signed_out(comma_protocol::SignedOutReason::NoSession)
+}
+
+fn Core::verify_code(self : Core, code : String, link : Bool) -> Unit {
+  let a = match self.attempt {
+    Some(a) => a
+    None => return
+  }
+  let kind_ok = match a.kind {
+    AttemptKind::Email => !link
+    AttemptKind::Google => link
+  }
+  let challenge = match a.challenge_id {
+    Some(c) => c
+    None => return
+  }
+  if !kind_ok || a.in_flight || a.epoch != self.epoch {
+    return
+  }
+  a.in_flight = true
+  // (a code sent again after a refusal clears it while it is asked, as LoginScreen.tsx's `setError("")`: a second
+  // refusal is a change the host sees)
+  if self.last_auth_error.is_some() {
+    self.last_auth_error = None
+  }
+  self.ver_session = self.ver_session + 1
+  let path = if link { comma_protocol::AUTH_GOOGLE_LINK_VERIFY_PATH } else { comma_protocol::AUTH_EMAIL_VERIFY_PATH }
+  let p = if link { Pending::LinkVerify(a.epoch) } else { Pending::EmailVerify(a.epoch) }
+  let _ = self.auth_request(
+    "POST",
+    path,
+    Some(comma_protocol::verify_body(challenge, code, self.info.client_kind, self.info.client.platform)),
+    None,
+    p,
+  )
+}
+
+fn Core::on_verify(self : Core, epoch : Int, r : HttpResult, _link : Bool) -> Unit {
+  let answer = auth_answer(r)
+  match self.current_attempt(epoch) {
+    None => {
+      // A retired attempt's issued credential is no one's: queued for revocation (`#quarantine`).
+      self.quarantine_issued(answer)
+      return
+    }
+    Some(a) => {
+      a.in_flight = false
+      match answer {
+        Ok(v) =>
+        match comma_protocol::decode_session_projection(v, "$") {
+          Ok(p) => self.commit_issued(a, p)
+          Err(_) => {
+            self.quarantine_issued(answer)
+            self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
+          }
+        }
+        Err(e) => self.settle_auth_error(a, e, true)
+      }
+    }
+  }
+}
+
+fn Core::quarantine_issued(self : Core, answer : Result[json::Json, comma_protocol::RemoteError]) -> Unit {
+  match answer {
+    Ok(v) =>
+    match v.get_str("credential") {
+      Some(ref_) => {
+        self.issued_unresolved.push(ref_)
+        self.vault_change(VaultChange::Quarantine(ref_), VaultPending::Quarantine(ref_))
+      }
+      None => ()
+    }
+    Err(_) => ()
+  }
+}
+
+// `#commitIssued`: the issued credential becomes the active one, then the session is signed in.
+fn Core::commit_issued(self : Core, a : Attempt, p : comma_protocol::SessionProjection) -> Unit {
+  match p.credential {
+    None => self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
+    Some(ref_) => {
+      self.issued_unresolved.push(ref_)
+      self.vault_change(VaultChange::Commit(ref_), VaultPending::Commit(a.epoch, p))
+    }
+  }
+}
+
+fn Core::sign_in_with_google(self : Core) -> Unit {
+  if !self.info.google {
+    self.last_auth_error = Some("unsupported")
+    self.ver_session = self.ver_session + 1
+    return
+  }
+  match self.start_attempt(AttemptKind::Google) {
+    None => ()
+    Some(a) => {
+      a.in_flight = true
+      let _ = self.auth_request(
+        "POST",
+        comma_protocol::AUTH_GOOGLE_ATTEMPT_PATH,
+        Some(comma_protocol::google_attempt_body(self.info.client_kind)),
+        None,
+        Pending::GoogleAttemptReq(a.epoch),
+      )
+    }
+  }
+}
+
+fn Core::on_google_attempt(self : Core, epoch : Int, r : HttpResult) -> Unit {
+  let a = match self.current_attempt(epoch) {
+    Some(a) => a
+    None => return
+  }
+  match auth_answer(r) {
+    Ok(v) =>
+    match comma_protocol::decode_google_attempt(v, "$") {
+      Ok(g) => {
+        a.google = Some(g)
+        let w = self.fresh_id()
+        a.google_window = Some(w)
+        self.emit(Effect::GoogleSignIn(w, g.client_id, g.nonce))
+      }
+      Err(_) => {
+        a.in_flight = false
+        self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
+      }
+    }
+    Err(e) => {
+      a.in_flight = false
+      self.settle_auth_error(a, e, false)
+    }
+  }
+}
+
+fn Core::on_google(self : Core, window : Int, r : Result[comma_protocol::GoogleGrant, String]) -> Unit {
+  let a = match self.attempt {
+    Some(a) =>
+    match a.google_window {
+      Some(w) => if w == window { a } else { return }
+      None => return
+    }
+    None => return
+  }
+  a.google_window = None
+  match (r, a.google) {
+    (Ok(grant), Some(g)) => {
+      self.google_grant.set(a.epoch, grant.grant)
+      self.protected_request(
+        comma_protocol::AUTH_GOOGLE_PATH,
+        comma_protocol::google_complete_body(g, grant, self.info.client_kind, self.info.client.platform),
+        true,
+        a.epoch,
+      )
+    }
+    (Err(msg), _) => {
+      a.in_flight = false
+      let e = if msg == "cancelled" { comma_protocol::OpError::Cancelled } else { comma_protocol::OpError::UnknownErr }
+      self.settle_auth_error(a, comma_protocol::remote_of(e), false)
+    }
+    _ => ()
+  }
+}
+
+fn Core::google_window_done(self : Core, epoch : Int, ok : Bool) -> Unit {
+  match self.google_grant.get(epoch) {
+    Some(g) => {
+      self.google_grant.remove(epoch)
+      self.emit(Effect::GoogleDone(g, ok))
+    }
+    None => ()
+  }
+}
+
+fn Core::on_google_complete(self : Core, epoch : Int, answer : Result[json::Json, comma_protocol::RemoteError]) -> Unit {
+  match self.current_attempt(epoch) {
+    None => {
+      self.google_window_done(epoch, false)
+      self.quarantine_issued(answer)
+    }
+    Some(a) => {
+      a.in_flight = false
+      match answer {
+        Err(e) => {
+          self.google_window_done(epoch, false)
+          self.settle_auth_error(a, e, false)
+        }
+        Ok(v) =>
+        match comma_protocol::decode_google_result(v, "$") {
+          Ok(comma_protocol::GoogleResult::LinkChallenge(challenge, email)) => {
+            // The Google account links to an existing one by an emailed code (`otp_required`).
+            a.challenge_id = Some(challenge)
+            a.email = email
+            self.ver_session = self.ver_session + 1
+            self.google_window_done(epoch, true)
+          }
+          Ok(comma_protocol::GoogleResult::Issued(p)) => {
+            self.google_window_done(epoch, true)
+            self.commit_issued(a, p)
+          }
+          Err(_) => {
+            self.google_window_done(epoch, false)
+            self.quarantine_issued(answer)
+            self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn Core::cancel_sign_in(self : Core) -> Unit {
+  if self.attempt.is_none() {
+    return
+  }
+  self.retire_attempt()
+  self.publish_signed_out(comma_protocol::SignedOutReason::NoSession)
+}
+
+// --- Signing out ---------------------------------------------------------------------------------------------------
+
+// `#signOut`: the gate closes now, the credential is queued for revocation, then revoked.
+fn Core::sign_out(self : Core) -> Unit {
+  if self.phase_is("signed_out") {
+    return
+  }
+  if !(self.phase_is("signed_in") || self.phase_is("authenticating") || self.phase_is("indeterminate")) {
+    return
+  }
+  self.retire_attempt()
+  self.active_ref = None
+  self.publish_transient(comma_protocol::TransientPhase::SigningOut)
+  self.vault_change(VaultChange::SignOut, VaultPending::SignOutChange(self.epoch))
+}
+
+// --- A product request refused -------------------------------------------------------------------------------------
+
+// `productUnauthorized`: a 401 for the current lease invalidates the session.
+fn Core::product_unauthorized(self : Core) -> Unit {
+  if !self.phase_is("signed_in") || self.lease().is_none() {
+    return
+  }
+  let ref_ = self.active_ref
+  self.active_ref = None
+  self.publish_transient(comma_protocol::TransientPhase::Invalidating)
+  let epoch = self.next_epoch()
+  match ref_ {
+    None => self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Invalidate)
+    Some(r) => self.vault_change(VaultChange::Invalidate(r), VaultPending::Invalidate(epoch, comma_protocol::SignedOutReason::Unauthorized))
+  }
+}
+
+// `productSessionChanged`: another session took this one's place; ask the server again (the lease stays meanwhile).
+fn Core::product_session_changed(self : Core) -> Unit {
+  if !self.phase_is("signed_in") {
+    return
+  }
+  match self.active_ref {
+    Some(r) => {
+      let epoch = self.next_epoch()
+      let _ = self.auth_request("GET", comma_protocol::AUTH_SESSION_PATH, None, Some(r), Pending::Probe(epoch, r))
+    }
+    None => ()
+  }
+}
+
+// --- The credential store's answers -------------------------------------------------------------------------------
+
+fn Core::on_vault_changed(self : Core, id : Int, a : VaultAnswer) -> Unit {
+  let p = match self.vault_pending.get(id) {
+    Some(p) => p
+    None => return
+  }
+  self.vault_pending.remove(id)
+  match p {
+    VaultPending::Retain(epoch) => {
+      if epoch != self.epoch {
+        return
+      }
+      match a {
+        VaultAnswer::Vault(v) => self.reconcile_with(epoch, v)
+        _ => self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Reconcile)
+      }
+    }
+    VaultPending::Adopt(epoch, proj) => {
+      if epoch != self.epoch {
+        return
+      }
+      match a {
+        VaultAnswer::Vault(v) => {
+          self.took(v)
+          self.reprobe_idx = 0
+          self.publish_signed_in(proj)
+          self.start_drain()
+        }
+        VaultAnswer::Unchanged => ()
+        _ => self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Reconcile)
+      }
+    }
+    VaultPending::Invalidate(epoch, reason) => {
+      if epoch != self.epoch {
+        return
+      }
+      match a {
+        VaultAnswer::Vault(v) => {
+          self.took(v)
+          self.active_ref = None
+          self.publish_signed_out(reason)
+        }
+        _ => self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Invalidate)
+      }
+    }
+    VaultPending::Commit(epoch, proj) => {
+      let ref_ = proj.credential.unwrap_or("")
+      let current = self.current_attempt(epoch).is_some()
+      match a {
+        VaultAnswer::Vault(v) =>
+        if current {
+          self.resolve_issued(ref_)
+          self.attempt = None
+          self.took(v)
+          self.active_ref = Some(ref_)
+          self.publish_signed_in(proj)
+          self.start_drain()
+        } else {
+          // Signed in under a retired attempt: what it committed is queued again for revocation.
+          self.vault_change(VaultChange::Quarantine(ref_), VaultPending::Quarantine(ref_))
+        }
+        _ => {
+          self.vault_change(VaultChange::Quarantine(ref_), VaultPending::Quarantine(ref_))
+          if current {
+            self.retire_attempt()
+            self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Authenticate)
+          }
+        }
+      }
+    }
+    VaultPending::Quarantine(ref_) =>
+    match a {
+      VaultAnswer::Queued(true) => {
+        self.resolve_issued(ref_)
+        self.start_drain()
+      }
+      _ => ()
+    }
+    VaultPending::SignOutChange(epoch) => {
+      if epoch != self.epoch {
+        return
+      }
+      match a {
+        VaultAnswer::Failed(_) =>
+        self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::SignOut)
+        VaultAnswer::Vault(v) => {
+          self.took(v)
+          self.publish_signed_out(comma_protocol::SignedOutReason::UserSignedOut)
+          self.start_drain()
+        }
+        _ => {
+          self.publish_signed_out(comma_protocol::SignedOutReason::UserSignedOut)
+          self.start_drain()
+        }
+      }
+    }
+    VaultPending::Revoked => ()
+    VaultPending::Release => ()
+    VaultPending::DrainRead => ()
+    VaultPending::Startup(_) => ()
+  }
+}
+
+fn Core::resolve_issued(self : Core, ref_ : String) -> Unit {
+  let keep : Array[String] = []
+  for r in self.issued_unresolved {
+    if r != ref_ {
+      keep.push(r)
+    }
+  }
+  self.issued_unresolved = keep
+}
+
+fn Core::took(self : Core, v : BearerVault) -> Unit {
+  match v {
+    BearerVault::Readable(_, pending) => self.publish_cleanup(pending.length())
+    BearerVault::Indeterminate(_) => ()
+  }
+}
+
+// --- Revocation ----------------------------------------------------------------------------------------------------
+
+// `retryPendingRevocations`: at most 4 passes of 32, one drain at a time.
+fn Core::start_drain(self : Core) -> Unit {
+  if self.draining {
+    return
+  }
+  self.draining = true
+  self.drain_pass = 0
+  self.drain_attempted = []
+  self.drain_queue = []
+  let id = self.fresh_id()
+  self.vault_pending.set(id, VaultPending::DrainRead)
+  self.emit(Effect::ReadVault(id))
+}
+
+fn Core::drain_with(self : Core, pending : Array[PendingRevocation]) -> Unit {
+  self.publish_cleanup(pending.length())
+  if self.drain_pass >= MAX_REVOCATION_PASSES || pending_has_foreign(pending, self.config.api_base_url) {
+    self.draining = false
+    return
+  }
+  self.drain_pass = self.drain_pass + 1
+  let batch : Array[String] = []
+  for p in pending {
+    if batch.length() >= MAX_REVOCATIONS_PER_PASS {
+      break
+    }
+    let mut seen = false
+    for a in self.drain_attempted {
+      if a == p.ref_ {
+        seen = true
+      }
+    }
+    if !seen {
+      batch.push(p.ref_)
+    }
+  }
+  if batch.length() == 0 {
+    self.draining = false
+    return
+  }
+  self.drain_queue = batch
+  self.next_revocation()
+}
+
+fn Core::next_revocation(self : Core) -> Unit {
+  if self.drain_queue.length() == 0 {
+    // This pass is done: read the store again for the next one.
+    let id = self.fresh_id()
+    self.vault_pending.set(id, VaultPending::DrainRead)
+    self.emit(Effect::ReadVault(id))
+    return
+  }
+  let ref_ = self.drain_queue[0]
+  let rest : Array[String] = []
+  let mut i = 1
+  while i < self.drain_queue.length() {
+    rest.push(self.drain_queue[i])
+    i = i + 1
+  }
+  self.drain_queue = rest
+  self.drain_attempted.push(ref_)
+  let _ = self.auth_request("POST", comma_protocol::AUTH_LOGOUT_PATH, Some(comma_protocol::jobj([])), Some(ref_), Pending::Revoke(ref_))
+}
+
+// `#revokeRemotely`: done once the server no longer knows it (it answered, or 401).
+fn Core::on_revoke(self : Core, ref_ : String, r : HttpResult) -> Unit {
+  let gone = match auth_answer(r) {
+    Ok(v) => comma_protocol::decode_signed_out(v, "$").is_ok()
+    Err(e) => e.unauthorized
+  }
+  if gone {
+    self.vault_change(VaultChange::Revoked(ref_), VaultPending::Revoked)
+  }
+  self.next_revocation()
+}

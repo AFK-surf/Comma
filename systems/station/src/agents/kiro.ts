@@ -183,8 +183,8 @@ export function kiroMethodOf(accountType: unknown): KiroMethod | null {
 }
 
 /// Parses `kiro-cli whoami --format json`.
-export function kiroWhoami(stdout: string): { loggedIn: boolean; email: string | null; method: KiroMethod | null } {
-  const out = { loggedIn: false, email: null, method: null };
+export function kiroWhoami(stdout: string): { loggedIn: boolean; email: string | null; method: KiroMethod | null; recognized: boolean } {
+  const out = { loggedIn: false, email: null, method: null, recognized: false };
   const start = stdout.indexOf("{");
   if (start < 0) return out;
   let parsed: Json;
@@ -196,9 +196,13 @@ export function kiroWhoami(stdout: string): { loggedIn: boolean; email: string |
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return out;
   const rawEmail = typeof parsed.email === "string" ? parsed.email : typeof parsed.account?.email === "string" ? parsed.account.email : "";
   const email = rawEmail.trim() !== "" ? rawEmail.trim() : null;
-  if (parsed.account === null && typeof parsed.accountType !== "string" && email === null) return out;
-  const loggedIn = typeof parsed.accountType === "string" || email !== null || (parsed.account !== null && typeof parsed.account === "object");
-  return { loggedIn, email, method: kiroMethodOf(parsed.accountType ?? parsed.account?.accountType) };
+  const hasAccountType = typeof parsed.accountType === "string" && parsed.accountType.trim() !== "";
+  if (parsed.account === null && !hasAccountType && email === null) {
+    return { loggedIn: false, email: null, method: null, recognized: true };
+  }
+  const loggedIn = hasAccountType || email !== null || (parsed.account !== null && typeof parsed.account === "object" && !Array.isArray(parsed.account));
+  const recognized = loggedIn || "account" in parsed || "accountType" in parsed || "email" in parsed;
+  return { loggedIn, email, method: kiroMethodOf(parsed.accountType ?? parsed.account?.accountType), recognized };
 }
 
 export function kiroNotedIn(text: string): { email: string | null; method: KiroMethod | null } {

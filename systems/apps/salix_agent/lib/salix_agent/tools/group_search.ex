@@ -346,7 +346,7 @@ defmodule SalixAgent.Tools.GroupSearch do
         ids != [] and Enum.all?(ids, fn id -> Enum.any?(origins, &names?(&1, id)) end)
 
       :error ->
-        match?([_], origins) and Map.get(ctx, :trusted_origin) in origins
+        match?([_], origins) and SalixStore.ActingPerson.origin(ctx) in origins
     end
   end
 
@@ -379,7 +379,7 @@ defmodule SalixAgent.Tools.GroupSearch do
     rest = Map.get(ctx, :trusted_origins) || []
     rest = if is_map(rest), do: Map.values(rest), else: List.wrap(rest)
 
-    [Map.get(ctx, :trusted_origin) | rest]
+    [SalixStore.ActingPerson.origin(ctx) | rest]
     |> Enum.filter(&is_map/1)
     |> Enum.uniq()
   end

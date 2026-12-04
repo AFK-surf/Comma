@@ -182,3 +182,42 @@ it("keeps a sandbox Task on its sandbox: it picks from the models its station ru
   );
   expect(onClose).not.toHaveBeenCalled();
 });
+
+it("labels and switches to newly supported station runtimes", async () => {
+  const previous = studio.task_models;
+  studio.task_models = {
+    claude: ["claude-opus-5-5"],
+    grok: ["grok-4"],
+    cursor: ["cursor-sonnet"],
+    copilot: ["copilot-gpt-5"],
+  };
+  try {
+    const onSwitch = vi.fn(async () => ({}));
+    const { dialog, onClose, user } = await open(onSwitch, {
+      place: { kind: "station", deviceId: "dev_studio", name: "Studio Mac" },
+      model: { kind: "runtime", provider: "grok" },
+    });
+    expect(dialog.getByTestId("task-run-current")).toHaveTextContent(
+      "NowStudio Mac · Grok Build default model"
+    );
+    await user.click(dialog.getByRole("button", { name: /Switch to/ }));
+    for (const name of [
+      "Grok Build default model",
+      "Cursor default model",
+      "cursor-sonnet",
+      "GitHub Copilot default model",
+    ]) {
+      expect(options().getByRole("option", { name })).toBeInTheDocument();
+    }
+    await user.click(options().getByRole("option", { name: "cursor-sonnet" }));
+    await user.click(dialog.getByRole("button", { name: "Switch" }));
+    await flush();
+    expect(onSwitch).toHaveBeenCalledWith({
+      runsOn: { kind: "station", deviceId: "dev_studio" },
+      model: { kind: "runtime", provider: "cursor", model: "cursor-sonnet" },
+    });
+    expect(onClose).toHaveBeenCalledOnce();
+  } finally {
+    studio.task_models = previous;
+  }
+});

@@ -1,0 +1,19 @@
+# Offscreen pictures of comma_ui and comma_app (native GPU through Invar's host and film). Run it with scripts/shots.sh; the pure
+# packages' tests never build it.
+[package]
+name = "comma_ui_shots"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_ui = { workspace = true }
+comma_app = { workspace = true }
+comma_app_state = { workspace = true }
+view = { workspace = true }
+ui = { workspace = true }
+hostapi = { workspace = true }
+host = { workspace = true }
+film = { workspace = true }
+
+[link.macos]
+frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit"]

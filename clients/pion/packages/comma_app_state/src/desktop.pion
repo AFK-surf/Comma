@@ -1,0 +1,292 @@
+// The desktop shell's state without IO: the links the system opens the app with (`<scheme>://…`, the Electron app's
+// grammar: apps/electron/src/main/{task-link,mini-app-link,launcher-link}.ts), the shell's preferences (launch at
+// login, the menu bar's or tray's icon), the updater as Settings shows it, the tasks that newly need review (a system
+// notification each), and a security check's answer as its page says it. The host (comma_desktop) does the system's
+// part and tells the model through actions.
+
+///|
+/// A link the app was opened with: Home, a task (its workspace, group and task ids), a Mini App's link token. A
+/// navigation hint only: the server authorizes what it names.
+#derive(Eq, Debug)
+pub enum AppLink {
+  LinkHome
+  LinkTask(String, String, String)
+  LinkMiniApp(String)
+}
+
+///|
+/// The route a link opens.
+pub fn AppLink::route(self : AppLink, view~ : TasksView = TasksView::Board) -> Route {
+  match self {
+    AppLink::LinkHome => Route::Home
+    AppLink::LinkTask(_, _, task) => Route::Tasks(view, None, Some(task))
+    AppLink::LinkMiniApp(_) => Route::Place(Nav::Apps)
+  }
+}
+
+// (task-link.ts SAFE_ID, MAX_ID_LENGTH: letters, digits, `_ . : -`, at most 256, not `.` or `..`)
+fn safe_id(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 256 || s == "." || s == ".." {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2E || c == 0x3A || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+// (mini-app-link.ts linkToken: 43 of `A-Z a-z 0-9 _ -`)
+fn link_token(s : String) -> Bool {
+  if s.length() != 43 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+// (ASCII letters alike in either case, as a URL's scheme and host are)
+fn same_ci(a : String, b : String) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    let x = a.code_unit_at(i)
+    let y = b.code_unit_at(i)
+    let lx = if x >= 0x41 && x <= 0x5A { x + 32 } else { x }
+    let ly = if y >= 0x41 && y <= 0x5A { y + 32 } else { y }
+    if lx != ly {
+      return false
+    }
+  }
+  true
+}
+
+fn cut_at(s : String, unit : Int) -> (String, Option[String]) {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == unit {
+      return (s.slice(0, i), Some(s.slice(i + 1, s.length())))
+    }
+  }
+  (s, None)
+}
+
+///|
+/// The link `url` of the app's `scheme` (`comma`, `comma-staging`, `comma-dev`: comma_protocol's `url_scheme`), or None
+/// for anything else: another scheme, a user, a port or a fragment, an unknown place, a parameter missing, repeated or
+/// unknown, an id outside its alphabet.
+pub fn parse_app_link(url : String, scheme : String) -> Option[AppLink] {
+  let (proto, rest) = cut_at(url, 0x3A)
+  let after = match rest {
+    Some(r) => r
+    None => return None
+  }
+  if !same_ci(proto, scheme) || !after.starts_with("//") {
+    return None
+  }
+  let body = after.slice(2, after.length())
+  if body.contains("#") {
+    return None
+  }
+  let (hostpath, query) = cut_at(body, 0x3F)
+  let (host_raw, path_rest) = cut_at(hostpath, 0x2F)
+  let host = host_raw
+  if host.contains("@") || host.contains(":") {
+    return None
+  }
+  // ("" or "/" alone is no path)
+  let path = match path_rest {
+    Some(p) => if p == "" { "" } else { "/" + p }
+    None => ""
+  }
+  let params : Array[(String, String)] = []
+  match query {
+    Some(q) =>
+    if q != "" {
+      for part in q.split("&") {
+        let (k, v) = cut_at(part.to_string(), 0x3D)
+        for p in params {
+          if p.0 == k {
+            return None
+          }
+        }
+        params.push((k, v.unwrap_or("")))
+      }
+    }
+    None => ()
+  }
+  let only = fn(names : Array[String]) -> Bool {
+    if params.length() != names.length() {
+      return false
+    }
+    for p in params {
+      if !names.contains(p.0) {
+        return false
+      }
+    }
+    true
+  }
+  let param = fn(k : String) -> String {
+    for p in params {
+      if p.0 == k {
+        return p.1
+      }
+    }
+    ""
+  }
+  if same_ci(host, "home") && path == "" && only([]) {
+    return Some(AppLink::LinkHome)
+  }
+  if same_ci(host, "task") && path == "" && only(["workspace", "group", "task"]) {
+    let (w, g, t) = (param("workspace"), param("group"), param("task"))
+    return if safe_id(w) && safe_id(g) && safe_id(t) { Some(AppLink::LinkTask(w, g, t)) } else { None }
+  }
+  if same_ci(host, "apps") && path.starts_with("/link/") && only([]) {
+    let token = path.slice(6, path.length())
+    return if link_token(token) { Some(AppLink::LinkMiniApp(token)) } else { None }
+  }
+  None
+}
+
+///|
+/// The shell's own preferences (Settings › General): start at login, and keep an icon in the menu bar (macOS) or the
+/// system tray (Windows, Linux) while the window is closed.
+#derive(Eq, Debug)
+pub struct DesktopPrefs {
+  launch_at_login : Bool
+  in_menu_bar : Bool
+}
+
+///|
+/// What a desktop starts with before the host says what the system has.
+pub let desktop_prefs_default : DesktopPrefs = DesktopPrefs::{ launch_at_login: false, in_menu_bar: true }
+
+///|
+/// The updater as Settings › About shows it: no release feed set (nothing to check), nothing asked yet, asking the
+/// feed, nothing newer, a newer version on its way (its percent, -1 not known), downloaded and ready on restart (its
+/// version), or failed (the host's or the feed's words).
+#derive(Eq, Debug)
+pub enum UpdateView {
+  NoFeed
+  UpdateIdle
+  Checking
+  UpToDate
+  Downloading(String, Int)
+  ReadyOnRestart(String)
+  UpdateFailed(String)
+}
+
+///|
+/// The tasks of `after` that need review and did not in `before` (new, or moved there): one system notification each.
+pub fn review_arrivals(before : Array[TaskItem], after : Array[TaskItem]) -> Array[TaskItem] {
+  let out : Array[TaskItem] = []
+  for t in after {
+    if t.state != TaskState::NeedsReview {
+      continue
+    }
+    let mut was = false
+    for b in before {
+      if b.id == t.id && b.state == TaskState::NeedsReview {
+        was = true
+      }
+    }
+    if !was {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///|
+/// The longest Turnstile token a security check's answer may carry (CaptchaChallenge.tsx, the core's
+/// MAX_CAPTCHA_TOKEN).
+pub let captcha_token_max : Int = 2048
+
+///|
+/// What a security check's page said (`<challenge id>\n<token>`, posted by the frame comma_desktop serves round the
+/// API's own check page) read as the token for challenge `challenge_id`: None for another challenge, an empty or
+/// too long token, or one with anything but printable ASCII. What a page says is never trusted: the core checks it
+/// again and the server decides.
+pub fn captcha_answer(said : String, challenge_id : String) -> Option[String] {
+  let (id, token) = cut_at(said, 0x0A)
+  let t = match token {
+    Some(t) => t
+    None => return None
+  }
+  if challenge_id == "" || id != challenge_id || t.length() == 0 || t.length() > captcha_token_max {
+    return None
+  }
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c < 0x21 || c > 0x7E {
+      return None
+    }
+  }
+  Some(t)
+}
+
+// (`s` as a JavaScript string literal: letters, digits and `-_.:/?=&%~+,;!*()` as they are, anything else `\uXXXX`, so
+// nothing in it ends the literal or the script)
+fn js_string(s : String) -> String {
+  let hex = "0123456789abcdef"
+  let out = StringBuilder()
+  out.write_string("\"")
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let plain = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D || c == 0x5F || c == 0x2E || c == 0x3A || c == 0x2F || c == 0x3F || c == 0x3D || c == 0x26 || c == 0x25 || c == 0x7E || c == 0x2B || c == 0x2C || c == 0x3B || c == 0x21 || c == 0x2A || c == 0x28 || c == 0x29
+    if plain {
+      out.write_string(s.slice(i, i + 1))
+    } else {
+      out.write_string("\\u")
+      for k in 0..<4 {
+        let d = (c >> (12 - 4 * k)) & 15
+        out.write_string(hex.slice(d, d + 1))
+      }
+    }
+  }
+  out.write_string("\"")
+  out.to_string()
+}
+
+///|
+/// The origin (`scheme://host[:port]`) of an absolute URL, "" when it has none.
+pub fn url_origin(url : String) -> String {
+  let at = url.index_of("://")
+  if at <= 0 {
+    return ""
+  }
+  let mut i = at + 3
+  while i < url.length() {
+    let c = url.code_unit_at(i)
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      break
+    }
+    i = i + 1
+  }
+  if i == at + 3 { "" } else { url.slice(0, i) }
+}
+
+///|
+/// The page the desktop's web view serves round a security check (CaptchaChallenge.tsx in a native view): the API's
+/// own check page `url` in a frame filling it, scripts and its own origin's storage on, no referrer; what that frame
+/// posts (`{type: "comma.captcha", challengeId, token}`) taken only from it and only from the API's `origin`, and said
+/// to the app as `<challenge id>\n<token>` (`captcha_answer` reads it).
+pub fn captcha_frame_html(url : String, challenge_id : String) -> String {
+  let origin = url_origin(url)
+  "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">" +
+  "<style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}iframe{border:0;width:100%;height:100%;display:block}</style>" +
+  "</head><body><iframe id=\"f\" sandbox=\"allow-scripts allow-same-origin\" referrerpolicy=\"no-referrer\"></iframe><script>" +
+  "(function(){var f=document.getElementById(\"f\"),o=" + js_string(origin) + ",c=" + js_string(challenge_id) + ";" +
+  "addEventListener(\"message\",function(e){if(e.origin!==o||e.source!==f.contentWindow)return;var d=e.data;" +
+  "if(!d||d.type!==\"comma.captcha\"||d.challengeId!==c||typeof d.token!==\"string\"||!d.token||d.token.length>" + captcha_token_max.to_string() + ")return;" +
+  "if(window.mbuiHost)window.mbuiHost.post(c+\"\\n\"+d.token)});f.src=" + js_string(url) + "})()</script></body></html>"
+}

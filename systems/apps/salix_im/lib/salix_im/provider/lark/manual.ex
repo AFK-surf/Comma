@@ -66,6 +66,28 @@ defmodule SalixIM.Provider.Lark.Manual do
   def worker_api_names,
     do: document_api_names() ++ table_api_names() ++ minutes_api_names() ++ meeting_api_names()
 
+  # What a Lark member connect may call (`SalixIM.Provider`): the same
+  # operations as Feishu's (`OperationRegistry.member_api_names/1`).
+  @member_apis ~w(lark.fetch_doc lark.list_doc_comments lark.fetch_doc_media
+                  lark.list_wiki_spaces lark.list_wiki_nodes lark.get_base
+                  lark.list_base_fields lark.list_base_records lark.get_sheet
+                  lark.get_sheet_range lark.get_minute lark.list_minutes
+                  lark.fetch_minute_media lark.search_docs lark.list_drive_files
+                  lark.search_meetings lark.get_meeting lark.get_note lark.list_accounts
+                  lark.update_doc lark.insert_doc_media lark.add_doc_comment
+                  lark.reply_doc_comment lark.resolve_doc_comment lark.request_doc_access)
+
+  @doc """
+  The operations a Lark member connect may call: documents, tables, Minutes,
+  search, the cloud space and meetings as the member, and nothing that runs
+  as the app or reads chats or the directory.
+  """
+  @spec member_api_names() :: [String.t()]
+  def member_api_names do
+    names = MapSet.new(manual()["apis"], & &1["name"])
+    Enum.filter(@member_apis, &MapSet.member?(names, &1))
+  end
+
   @doc "The safety class of one operation, in the shape of `OperationRegistry.metadata/2`."
   @spec metadata(String.t()) :: {:ok, map()} | {:error, :unsupported}
   def metadata(api) do

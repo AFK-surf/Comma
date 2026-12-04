@@ -24,6 +24,8 @@ export class AdminShellLinks extends Context.Service<
     readonly applyRedeemCode: (target: AdminRedeemTarget) => Effect.Effect<void>;
     /** Opens the account's page in Users. */
     readonly openUser: (userId: string) => Effect.Effect<void>;
+    /** Opens Dedicated Runtimes (CMFT) narrowed to the Organization's Swarms. */
+    readonly openCmftOrganization: (orgId: string) => Effect.Effect<void>;
   }
 >()("admin/AdminShellLinks") {}
 
@@ -121,6 +123,11 @@ export interface Confirmation {
   readonly open: (request: ConfirmationRequest) => Effect.Effect<void>;
   readonly setReason: (reason: string) => Effect.Effect<void>;
   readonly setValue: (value: string) => Effect.Effect<void>;
+  /**
+   * Gives the open command a new idempotency key, keeping what the operator typed: after the server finished the old
+   * key with a refusal, another try is another command.
+   */
+  readonly rekey: (key: string) => Effect.Effect<void>;
   /** Closes the dialog, unless the command is under way. */
   readonly cancel: Effect.Effect<void>;
   readonly confirm: Effect.Effect<void>;
@@ -172,6 +179,7 @@ export const makeConfirmation = Effect.gen(function* () {
     setReason: (reason) =>
       update((current) => ({ ...current, reason, error: undefined })),
     setValue: (value) => update((current) => ({ ...current, value, error: undefined })),
+    rekey: (key) => update((current) => ({ ...current, key })),
     cancel: update((current) => (current.busy ? current : { ...current, open: false })),
     confirm: Effect.gen(function* () {
       const current = yield* SubscriptionRef.get(state);

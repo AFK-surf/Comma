@@ -156,6 +156,9 @@ defmodule CommaWeb.OpenThreadsTest do
              "messages" => %{"matches" => page_2_threads, "paging" => %{"pages" => 2}}
            }}
 
+        {"/api/users.info", _, _} ->
+          {:ok, %{"ok" => false, "error" => "user_not_found"}}
+
         {"/api/conversations.info", _, _} ->
           {:ok,
            %{

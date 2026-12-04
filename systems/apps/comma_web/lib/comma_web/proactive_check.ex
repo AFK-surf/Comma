@@ -41,7 +41,7 @@ defmodule CommaWeb.ProactiveCheck do
   @screen_concurrency 8
   @judge_timeout_ms 45_000
   # Link and full-mail reads before the screening, for the newest matters.
-  @evidence_limit 8
+  @evidence_limit 16
   # One check hands over at most this many matters, earliest due first.
   @handoffs_per_check 3
   @history_bytes 2_400
@@ -53,6 +53,10 @@ defmodule CommaWeb.ProactiveCheck do
   @provider_snooze_min_s 15 * 60
   @provider_snooze_default_s 60 * 60
   @provider_snooze_max_s 6 * 60 * 60
+  # Cooldown after a billing-denied cancel (`:insufficient_credits` or denied
+  # billing status) so 15-minute polls and webhooks do not re-enqueue doomed
+  # checks 96+ times a day while still recovering automatically after top-ups.
+  @billing_denied_cooldown_s 2 * 60 * 60
   # The judgment sees the owner's latest Home matters, so a later notice about
   # the same matter is judged with what happened to the earlier one.
   @matters_limit 20
@@ -74,6 +78,7 @@ defmodule CommaWeb.ProactiveCheck do
   @handled_repeat_ms 7 * 24 * 60 * 60 * 1000
   @levels_by_rank ~w(low normal ask high critical)
   @started_calendar_veto_reason "Calendar event has already started."
+  @routine_calendar_reminder_veto_reason "Automated calendar reminder email; pre-meeting prep handles upcoming meetings."
   @slack_veto_reasons %{
     other_users: "Watched-channel Slack message addressed to other user(s).",
     other_thread: "Watched-channel Slack thread reply belongs to other participant(s).",
@@ -81,8 +86,29 @@ defmodule CommaWeb.ProactiveCheck do
       "Watched-channel Slack message does not address this member and shows no urgent owner obligation."
   }
 
-  def enqueue(profile_id),
-    do: %{"profile_id" => profile_id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
+  def enqueue(profile_id) when is_binary(profile_id) do
+    if billing_cooldown_active?(profile_id) do
+      {:ok, :billing_cooldown}
+    else
+      %{"profile_id" => profile_id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
+    end
+  end
+
+  @doc false
+  def billing_cooldown_active?(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id) do
+    cutoff = DateTime.add(now, -@billing_denied_cooldown_s, :second)
+
+    Repo.exists?(
+      from(j in Oban.Job,
+        where:
+          j.state == "cancelled" and
+            j.cancelled_at >= ^cutoff and
+            j.worker == "CommaWeb.ProactiveCheck" and
+            fragment("? @> ?", j.args, ^%{"profile_id" => profile_id})
+      )
+    )
+  end
 
   @impl Oban.Worker
   def timeout(_job), do: 180_000
@@ -1906,8 +1932,8 @@ defmodule CommaWeb.ProactiveCheck do
   `{:error, :invalid_attention_decision}`. The server enforces only narrow
   routing guards: signal-only triggers (`meeting_prep`, `web_radar`, Gmail
   `mentions_your_work`) cannot escalate above `signal`; already-started
-  confirmed calendar events settle as `briefing` (`role: "calendar"`); and
-  watched-channel Slack bystander messages (`slackAudience` in `other_users`,
+  confirmed calendar events and automated routine calendar reminder emails
+  settle as `briefing` (`role: "calendar"`); and watched-channel Slack bystander messages (`slackAudience` in `other_users`,
   `other_thread`, `unaddressed_group`) cannot claim `link: "named"` or escalate
   bystander chatter to `interrupt`/`ask`. Any other `interrupt`, `ask` or
   `signal` matter that is not routable settles as `briefing`.
@@ -2001,6 +2027,20 @@ defmodule CommaWeb.ProactiveCheck do
           |> Map.put("role", "calendar")
           |> Map.put("reason", @started_calendar_veto_reason)
           |> Map.put("veto", "started_calendar")
+
+        {:ok, {:settle, "briefing", vetoed}}
+
+      # Routine automated calendar reminder emails (e.g. Google Calendar
+      # "Notification:" start-time alarms) never escalate to interrupt/ask;
+      # pre-meeting prep owns the before-start window while invitations,
+      # reschedules, and cancellations remain unrestricted.
+      decision in ~w(interrupt ask) and
+          ProactiveAttentionSource.routine_calendar_reminder_mail?(matter) ->
+        vetoed =
+          assessment
+          |> Map.put("role", "calendar")
+          |> Map.put("reason", @routine_calendar_reminder_veto_reason)
+          |> Map.put("veto", "routine_calendar_reminder_mail")
 
         {:ok, {:settle, "briefing", vetoed}}
 
@@ -2225,7 +2265,9 @@ defmodule CommaWeb.ProactiveCheck do
   defp model_view(item, now, member_identity) do
     at = ProactiveAttentionSource.age_from(item)
     facts = item["facts"] || %{}
-    display_facts = if is_map(facts), do: Map.drop(facts, ~w(userNames channelNames)), else: facts
+
+    display_facts =
+      if is_map(facts), do: Map.drop(facts, ~w(userNames channelNames botUserIds)), else: facts
 
     mentioned_others =
       ProactiveAttentionSource.mentioned_other_users(item, facts, member_identity)

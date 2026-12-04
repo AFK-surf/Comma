@@ -30,8 +30,8 @@ Verify remote contacts and release-signed packages separately.
 
 ## Native Apple clients
 
-[Targets](../clients/apps/apple/project.yml): iOS18/watchOS11, iPhone Task sheets retain Home, iPad split.
-iPhone: client core. Watch: HTTPS/Keychain. Authority fences streams/results. Foreground SSE≤2, auth30s. Background closes. No Task timers.
+[Targets](../clients/apps/apple/project.yml): iPhone Task sheets retain Home, iPad split.
+iPhone: client core. Watch: HTTPS/Keychain. ShareExt: Router, app bearer. Authority fences streams/results. Foreground SSE≤2, auth30s. Background closes. No Task timers.
 Pages24/100/50, explicit more. Draft response/source/connection checks. Cancel retains text until canonical recovery.
 Retry IDs/canonical Messages reconcile. Attachments8×10MB/Message, authorized downloads, iOS isolated Dynamic UI, Watch widget summaries.
 Watch revocable bearer: Home/Tasks/messages/review. Phone revocation revokes Watch. Errors preserve work.

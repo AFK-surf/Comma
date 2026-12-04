@@ -346,8 +346,8 @@ test("adds, switches off and removes profiles, and shows subscription quota", as
   // An API key: pick the provider, paste a key; it is named for the provider.
   await page.getByRole("button", { name: "Add profile", exact: true }).click();
   await page.screenshot({ path: testInfo.outputPath("provider-picker.png") });
-  const gateways = page.getByRole("region", { name: "Gateways", exact: true });
-  await gateways.getByRole("button", { name: "OpenRouter", exact: true }).click();
+  const other = page.getByRole("region", { name: "Other", exact: true });
+  await other.getByRole("button", { name: "OpenRouter", exact: true }).click();
   await expect(page.getByRole("radio")).toHaveCount(0);
   await page
     .getByRole("textbox", { name: "API key", exact: true })
@@ -380,7 +380,7 @@ test("adds, switches off and removes profiles, and shows subscription quota", as
   // A gateway on the reader's own endpoint speaks the protocol chosen for it.
   await page.getByRole("button", { name: "Add profile", exact: true }).click();
   await page
-    .getByRole("region", { name: "Gateways", exact: true })
+    .getByRole("region", { name: "Other", exact: true })
     .getByRole("button", { name: "Cloudflare AI Gateway", exact: true })
     .click();
   await page
@@ -406,7 +406,7 @@ test("adds, switches off and removes profiles, and shows subscription quota", as
   // A provider with both offers two buttons; its plan signs in at once.
   await page.getByRole("button", { name: "Add profile", exact: true }).click();
   await page
-    .getByRole("region", { name: "Model labs", exact: true })
+    .getByRole("region", { name: "Popular", exact: true })
     .getByRole("button", { name: "Anthropic", exact: true })
     .click();
   await expect(page.getByRole("button", { name: /^API key/ })).toBeVisible();
@@ -440,7 +440,7 @@ test("adds, switches off and removes profiles, and shows subscription quota", as
   let popups = 0;
   page.on("popup", () => (popups += 1));
   await page
-    .getByRole("region", { name: "Gateways", exact: true })
+    .getByRole("region", { name: "Other", exact: true })
     .getByRole("button", { name: "GitHub Copilot", exact: true })
     .click();
   await expect(

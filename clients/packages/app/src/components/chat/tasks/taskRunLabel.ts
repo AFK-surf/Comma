@@ -1,9 +1,9 @@
-import type { ChatTaskRun } from "@comma/core/chat";
+import { STATION_RUNTIME_NAMES, type ChatTaskRun } from "@comma/core/chat";
 import type { useCommaMessages } from "@comma/i18n/react";
 
 type CommaMessages = ReturnType<typeof useCommaMessages>;
 
-const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex" };
+export const RUNTIME_NAMES: Record<string, string> = STATION_RUNTIME_NAMES;
 
 /**
  * A Task's place and model in reader words ("Mac Studio · Claude Sonnet"):

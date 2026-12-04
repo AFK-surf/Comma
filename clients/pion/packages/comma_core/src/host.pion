@@ -1,0 +1,217 @@
+// The core's boundary with its host, as data (sans-IO). The core never performs IO: it answers each `Input` with
+// `Effect`s the host carries out off the render thread (comma_net's native driver, or `FakeHost` in tests), and the
+// host reports back with further `Input`s. This is `clients/packages/core/src/host.ts`'s `Host` turned inside out:
+//
+// - Credentials (host.ts:1-7, utility-protocol.ts:38): the bearer lives only in the host. An auth request names the
+//   credential it needs by its opaque reference (`credential`); a product request names only the session it is for
+//   (`lease`), and the host refuses it once that lease is not the one its gate holds (`Effect::Gate`). Answers that
+//   issue a credential reach the core as a reference (`SessionProjection.credential`), never a bearer.
+// - Waiting is the core's: timers are effects on the host's clock (`SetTimer`), so a test clock drives them.
+
+import "comma_protocol"
+
+pub struct HttpRequest {
+  pub method : String
+  // From `/v1`, with its query.
+  pub path : String
+  pub headers : Array[(String, String)]
+  pub body : Option[String]
+  // A product request's session (no credential in it); None for an auth request.
+  pub lease : Option[comma_protocol::SessionLease]
+  // An auth request's credential, by reference; None: the request carries no credential (a sign-in).
+  pub credential : Option[String]
+}
+
+pub enum HttpResult {
+  // status, headers, body
+  Answered(Int, Array[(String, String)], Bytes)
+  // No answer (the network, the host's gate refused the lease, ...): the message says why.
+  Failed(String)
+}
+
+// `BearerCredential` (utility-protocol.ts:45): who and which session, never the bearer.
+pub struct BearerCredential {
+  pub ref_ : String
+  pub audience : String
+  pub session_id : String
+  pub user_id : String
+  pub email : String
+  pub expires_at : Int64
+}
+
+pub struct PendingRevocation {
+  pub ref_ : String
+  pub audience : String
+}
+
+// `BearerVault` (utility-protocol.ts:58), without the kept accounts of multi-account (not in this wave).
+pub enum BearerVault {
+  Readable(Option[BearerCredential], Array[PendingRevocation])
+  Indeterminate(comma_protocol::ProblemCode)
+}
+
+// `BearerVaultChange` (utility-protocol.ts:78).
+pub enum VaultChange {
+  Commit(String)
+  Adopt(String, String, String, String, Int64)
+  Invalidate(String)
+  SignOut
+  Quarantine(String)
+  Release(String)
+  Revoked(String)
+  RetainAudience(String)
+}
+
+pub enum VaultAnswer {
+  Vault(BearerVault)
+  // `quarantine`'s answer: whether it is queued.
+  Queued(Bool)
+  // The store changed under the core: nothing written.
+  Unchanged
+  // The write's outcome is unknown.
+  Failed(String)
+}
+
+pub enum Effect {
+  Http(Int, HttpRequest, Int64)
+  // An event stream: its body comes as `StreamChunk`s until `StreamEnded`.
+  OpenStream(Int, HttpRequest)
+  CloseStream(Int)
+  // Stop a request the core gave up on (its timeout).
+  Abort(Int)
+  // Fire timer `id` at the host clock's `at` (ms).
+  SetTimer(Int, Int64)
+  CancelTimer(Int)
+  ReadVault(Int)
+  ChangeVault(Int, VaultChange)
+  // Open the product gate for this lease, or close it (None): told before any request acts on it.
+  Gate(Option[comma_protocol::SessionLease])
+  // The desktop's Google sign-in (system browser + loopback listener) for the server's client id and nonce.
+  GoogleSignIn(Int, String, String)
+  CancelGoogle(Int)
+  // Tell the Google window how the sign-in ended (its success or failure page).
+  GoogleDone(String, Bool)
+  // The single-writer cache (comma_store), in order.
+  StorePut(String, String)
+  StoreDelete(String)
+  StoreDeletePrefix(String)
+}
+
+pub enum Input {
+  // The core starts, with what the store kept (cold start shows it at once).
+  Start(Array[(String, String)])
+  Cmd(CoreCmd)
+  HttpDone(Int, HttpResult)
+  // A stream's answer head: status; a refused stream's body (bounded), empty when 2xx.
+  StreamOpened(Int, Int, Bytes)
+  StreamChunk(Int, Bytes)
+  // The stream ended: None at its end, Some(reason) when it failed.
+  StreamEnded(Int, Option[String])
+  TimerFired(Int)
+  VaultRead(Int, Result[BearerVault, String])
+  VaultChanged(Int, VaultAnswer)
+  GoogleGranted(Int, Result[comma_protocol::GoogleGrant, String])
+}
+
+pub enum Theme {
+  Light
+  Dark
+  System
+}
+
+pub enum LocalePref {
+  En
+  Zh
+  SystemLocale
+}
+
+pub enum CoreCmd {
+  RequestEmailCode(String)
+  VerifyEmailCode(String)
+  SignInWithGoogle
+  VerifyGoogleLink(String)
+  CancelSignIn
+  SignOut
+  RetrySession
+  SelectWorkspace(String)
+  OpenChat(String, String)
+  CloseChat(String)
+  LoadOlder(String)
+  SetComposer(String, String)
+  Send(String)
+  RetrySend(String, String)
+  StopReply(String)
+  SetTaskFilter(Option[comma_protocol::TaskBucket])
+  OpenTask(String)
+  RefreshTasks
+  // A new Task in the current workspace (start.pion): its key (8..128 characters, made once under it) and its first
+  // message.
+  StartTask(String, String)
+  SetTheme(Theme)
+  SetHue(Double)
+  SetLocale(LocalePref)
+  SetDevApi(String)
+  // The person's answer to the CAPTCHA `Core::auth().captcha` shows: its challenge id and the Turnstile token, or
+  // None when they closed it (the sign-in step fails `cancelled`).
+  AnswerCaptcha(String, Option[String])
+  // --- Home's Router chat (home.pion) ---
+  // Resolves the current workspace's chat with Comma and opens it.
+  OpenHomeChat
+  // Sends words to it (held until the chat is resolved).
+  SendHomeMessage(String)
+  // Stops its streaming reply (the chat's `StopReply`).
+  StopHomeReply
+  RefreshRouterUnread
+  // Marks the Router chat's replies read up to its newest.
+  MarkHomeRead
+  // --- The Inbox (inbox.pion); rows by id `<group>:<conversation>` ---
+  // (Lists cross threads as `ImmArray`: a command is `Send`, comma_net's `NetEvent::Command` carries it.)
+  OpenInboxItem(String)
+  MarkInboxRead(ImmArray[String])
+  MarkInboxUnread(ImmArray[String])
+  MarkAllInboxRead
+  DeleteInboxItems(ImmArray[String])
+  LoadMoreInbox
+  // --- Cards (cards.pion) ---
+  // A question card's answer: conversation, question message, the choices picked, the other text, skipped.
+  AnswerCard(String, String, ImmArray[String], Option[String], Bool)
+  // An Agent's requests in a conversation (group, conversation), followed while shown.
+  WatchRequests(String, String)
+  UnwatchRequests(String, String)
+  // (group, conversation, request, the card's values)
+  SubmitRequest(String, String, String, ImmArray[(String, String)])
+  DeclineRequest(String, String, String)
+  DecideRequest(String, String, String, Bool)
+  // A message's generated UI: (group, conversation, message, block index).
+  LoadDynamicUi(String, String, String, Int)
+  // --- Drive (drive.pion) ---
+  OpenDrive
+  RefreshDrive
+  ReadDriveFile(String)
+  // A file sent into the current workspace's files (drive_io.pion): its key (the host's, its answer's), its name and
+  // its bytes.
+  UploadGroupFile(String, String, ImmArray[Byte])
+  // --- Plugins and channels (plugins.pion) ---
+  OpenPlugins
+  SetPluginEnabled(String, Bool)
+  DisconnectWeChat
+  DisconnectSignal(String)
+  // --- Push (push.pion) ---
+  RegisterPushToken(comma_protocol::PushService, comma_protocol::PushDevice)
+  UnregisterPushToken
+  // --- Mini Apps (miniapps.pion) ---
+  MiniApp(MiniAppCmd)
+  // --- Settings' areas and People (workspace_extra.pion) ---
+  Extra(ExtraCmd)
+}
+
+// What the host tells the core about itself at construction.
+pub struct HostInfo {
+  pub channel : comma_protocol::CommaChannel
+  pub client : comma_protocol::ClientIdentity
+  pub client_kind : comma_protocol::ClientKind
+  // A random seed for ids (client request ids, authority instance id); fixed in tests.
+  pub seed : Int64
+  pub google : Bool
+  pub timezone : Option[String]
+}

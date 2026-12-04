@@ -111,7 +111,17 @@ export function confettiFlight(
  * popper at each side of the rail throws paper and ribbons across it once.
  * Reduced motion keeps the copy and leaves the burst out.
  */
-export function RoutinesCleared({ celebrate }: { celebrate: boolean }) {
+export function RoutinesCleared({
+  celebrate,
+  detail,
+  title,
+}: {
+  celebrate: boolean;
+  /** A quieter line under the title. */
+  detail?: string | undefined;
+  /** What was cleared, if not the briefing (the Home deck's decisions). */
+  title?: string | undefined;
+}) {
   const messages = useCommaMessages();
   const stageRef = useRef<HTMLDivElement>(null);
   const copyRef = useRef<HTMLDivElement>(null);
@@ -166,8 +176,9 @@ export function RoutinesCleared({ celebrate }: { celebrate: boolean }) {
       <div className="comma-routines-cleared-copy" ref={copyRef}>
         <CelebrateIcon aria-hidden="true" className="comma-routines-cleared-mark" />
         <p className="comma-routines-cleared-title">
-          {messages.recommendations_cleared()}
+          {title ?? messages.recommendations_cleared()}
         </p>
+        {detail ? <p className="comma-routines-cleared-detail">{detail}</p> : null}
       </div>
       <div
         aria-hidden="true"

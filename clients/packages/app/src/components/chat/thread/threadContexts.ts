@@ -48,3 +48,10 @@ export const ThreadUserAvatarContext = createContext<ThreadUserAvatar | undefine
 export const ThreadReplyActionsContext = createContext<ThreadReplyActions | undefined>(
   undefined
 );
+
+/**
+ * Sends a message of the account's own Router chat or Task into a Team Workspace's Task together (the dialog opens);
+ * absent where nothing can be sent from (a Task together itself, another person's Group, no Team Workspace).
+ */
+export type ThreadForward = (message: ChatMessage, source: ThreadFileSource) => void;
+export const ThreadForwardContext = createContext<ThreadForward | undefined>(undefined);

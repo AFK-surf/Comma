@@ -215,8 +215,8 @@ defmodule CommaWeb.TeamWorkspaceSharedTenantTest do
       tenant_id: who.ws["salix_tenant_id"],
       group_id: who.ws["default_group_id"],
       agent_id: who.ws["router_agent_id"],
-      trusted_origin: %{"principal_ref" => %{"subject_id" => who.user["id"]}},
-      tool_call_id: "call_#{uniq()}"
+      tool_call_id: "call_#{uniq()}",
+      acting: {:person, %{"principal_ref" => %{"subject_id" => who.user["id"]}}, nil}
     }
   end
 

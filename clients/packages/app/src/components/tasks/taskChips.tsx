@@ -303,7 +303,7 @@ export function TaskRequestChip({
       : messages.task_request_chip_to({ name });
   return (
     <Chip
-      className={`comma-task-label-chip comma-task-platform-chip${iconOnly ? " comma-task-request-chip-icon" : ""}`}
+      className={`comma-task-label-chip comma-task-platform-chip${iconOnly ? " comma-task-request-chip-icon" : " comma-task-request-chip"}`}
       kind="platform"
       nested={nested}
       onOpen={onOpen}

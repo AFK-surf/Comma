@@ -151,6 +151,10 @@ test("following the newest turn rescans nothing while it grows", async ({ page }
         return querySelectorAll.call(this, selector) as never;
       };
     });
+    // The Home with a Tasks rail holds the Task card that opens the Worker page.
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await page.goto("/");
 
     await page
@@ -263,6 +267,10 @@ test("a wheel over a code block leaves the tail and stays away", async ({ page }
       email: "follow-loop-code-block@comma.local",
       token: "comma_sess_follow_loop_code_block",
     });
+    // The Home with a Tasks rail holds the Task card that opens the Worker page.
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await page.goto("/");
 
     await page
@@ -326,6 +334,10 @@ test("back-to-bottom is available without new messages after scrolling and resiz
       apiBaseUrl: stub.baseUrl,
       email: "back-bottom@comma.local",
       token: "comma_sess_back_bottom",
+    });
+    // The Home with a Tasks rail holds the Task card that opens the Worker page.
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
     });
     await page.goto("/");
     await page

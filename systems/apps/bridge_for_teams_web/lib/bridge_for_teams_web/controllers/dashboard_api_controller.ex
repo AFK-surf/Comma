@@ -12,6 +12,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
   import BridgeForTeamsWeb.ProjectAPIResponse, only: [send_ok: 2, send_ok: 3, send_error: 5]
 
+  alias BridgeForTeams.CLI.Login, as: CLILogin
+
   alias BridgeForTeams.{
     Accounts,
     Agents,
@@ -68,7 +70,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
   def session(conn, _params) do
     user = conn.assigns.current_user
-    send_ok(conn, %{"user" => public_user(user), "orgs" => public_orgs(user)})
+    send_ok(conn, %{"user" => public_user(user), "orgs" => public_orgs(conn)})
   end
 
   def org_billing_overview(conn, %{"org" => slug}) do
@@ -265,7 +267,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
       send_ok(conn, %{
         "user" => public_user(user),
-        "orgs" => public_orgs(user),
+        "orgs" => public_orgs(conn),
         "org" => %{"slug" => org.slug, "name" => org.name, "role" => role},
         "capabilities" => %{
           "operations" => admin?,
@@ -2379,10 +2381,20 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
   defp public_user(user), do: %{"id" => user.id, "name" => user.name, "email" => user.email}
 
-  defp public_orgs(user) do
-    user.id
+  # A BFT CLI session sees only the orgs granted to it where the user is
+  # still a member.
+  defp public_orgs(conn) do
+    conn.assigns.current_user.id
     |> Orgs.list_orgs_for_user()
+    |> granted_orgs(conn.assigns[:current_cli_session])
     |> Enum.map(&%{"slug" => &1.slug, "name" => &1.name})
+  end
+
+  defp granted_orgs(orgs, nil), do: orgs
+
+  defp granted_orgs(orgs, cli_session) do
+    granted = cli_session |> CLILogin.list_active_cli_session_orgs() |> MapSet.new(& &1.id)
+    Enum.filter(orgs, &MapSet.member?(granted, &1.id))
   end
 
   defp project_not_found(conn),

@@ -12,7 +12,7 @@ defmodule CommaWeb.CmftContextBundle do
       Disclosure after `disabled_tools`, role and inspector filtering, and the
       skill index of `SalixAgent.SkillProjection`);
     * the group facts (`SalixAgent.GroupContext`);
-    * for a Router, the Swarm's Worker roster and the installed/installable
+    * for a Router, the installed/installable
       plugin catalog (`SalixAgent.PluginCatalogContext`);
     * the CMFT delivery contract: replies go out only through `im_api.*`
       tools of the CFT MCP server, silence is allowed, how to reach the whole
@@ -27,7 +27,6 @@ defmodule CommaWeb.CmftContextBundle do
 
   alias SalixAgent.ToolPolicy
 
-  @roster_limit 50
   @cloud_loop_controls ~w(wait_for end_turn call help)
   @default_runtime "claude"
   @runtimes ~w(claude codex)
@@ -49,14 +48,14 @@ defmodule CommaWeb.CmftContextBundle do
         role,
         record,
         session_context(agent_id, inbound),
-        project_ctx[:router_agent_id]
+        project_ctx[:router_agent_id],
+        target_kind
       )
 
     sections =
       [
         prompt,
         group_section(project_ctx),
-        if(role == "router", do: roster_section(project_ctx)),
         if(role == "router", do: plugin_section(project_ctx, role)),
         cmft_contract(role, project_ctx, target_kind)
       ]
@@ -74,26 +73,34 @@ defmodule CommaWeb.CmftContextBundle do
     }
   end
 
-  # The Session as the cloud round would see it for this input: its own
-  # context (identity, admitted sources, current trusted origins) plus this
-  # input's source id and trusted origin, so Task-delegated grants and Triage
-  # instructions apply to the prompt as they would in Salix.
+  # The Session as the cloud round would see it for this input: this input's
+  # source id and trusted origin, so Task-delegated grants and Triage
+  # instructions apply to the prompt as they would in Salix. The dispatch
+  # carries both (and the Session's platform), so the Session is not read.
+  # An input without a trusted origin (a schedule, a heartbeat) takes the
+  # Session's own context (identity, admitted sources, current trusted
+  # origins) from its owner or the store.
   @doc false
   def session_context(agent_id, inbound) do
     session_id = inbound[:session_id]
-
-    base =
-      with true <- is_binary(session_id),
-           {:ok, context, _origins} <-
-             SalixAgent.session_context(agent_id, session_id, [], timeout: 2_000) do
-        context
-      else
-        _ -> %{}
-      end
-      |> then(&if(is_binary(session_id), do: Map.put(&1, :session_id, session_id), else: &1))
-
     origin = inbound[:trusted_origin]
     source = inbound[:source_message_id]
+
+    base =
+      cond do
+        not is_binary(session_id) ->
+          %{}
+
+        is_map(origin) and map_size(origin) > 0 ->
+          if is_binary(inbound[:platform]), do: %{platform: inbound[:platform]}, else: %{}
+
+        true ->
+          case SalixAgent.session_context(agent_id, session_id, [], timeout: 2_000) do
+            {:ok, context, _origins} -> context
+            _ -> %{}
+          end
+      end
+      |> then(&if(is_binary(session_id), do: Map.put(&1, :session_id, session_id), else: &1))
 
     base
     |> then(fn ctx ->
@@ -119,7 +126,7 @@ defmodule CommaWeb.CmftContextBundle do
   # (`runtime_kind: :external`): the same sections as the cloud round, without
   # the cloud loop's own turn rules (`call`, `wait_for`, `end_turn`) that a
   # CMFT runtime does not have.
-  defp session_prompt(agent_id, role, record, session_context, router_agent_id) do
+  defp session_prompt(agent_id, role, record, session_context, router_agent_id, target_kind) do
     fun =
       SystemsRuntime.get_env(
         :comma_web,
@@ -137,9 +144,11 @@ defmodule CommaWeb.CmftContextBundle do
 
       # The cloud loop's own controls are no tools of a CMFT runtime.
       disclosure =
-        Map.update(disclosure, "tools", [], fn tools ->
+        disclosure
+        |> Map.update("tools", [], fn tools ->
           Enum.reject(List.wrap(tools), &(&1["name"] in @cloud_loop_controls))
         end)
+        |> Map.put("cmft_workspace", target_kind == :workspace)
 
       # The round configuration already materialized the skill projection.
       SalixAgent.ToolPolicy.compose_session_prompt(
@@ -218,37 +227,6 @@ defmodule CommaWeb.CmftContextBundle do
     _ -> nil
   end
 
-  defp roster_section(ctx) do
-    tenant = ctx[:tenant_id] || ctx[:salix_tenant_id]
-    group = ctx[:group_id] || ctx[:salix_group_id]
-
-    case SalixAgent.AgentControl.page_workers(tenant, group, limit: @roster_limit) do
-      {:ok, %{items: [_ | _] = workers}} -> render_roster(workers)
-      _ -> nil
-    end
-  rescue
-    _ -> nil
-  end
-
-  defp render_roster(workers) do
-    lines =
-      Enum.map(workers, fn worker ->
-        id = worker["agent_id"] || worker["id"]
-        name = worker["name"] || id
-        purpose = worker["purpose"] || worker["management_purpose"]
-
-        "- #{name} (agent_id: #{id})" <>
-          if(is_binary(purpose) and purpose != "",
-            do: ": " <> String.slice(purpose, 0, 300),
-            else: ""
-          )
-      end)
-
-    "## Swarm Workers\n\nHand a Worker its work with `im_api.internal.task.create` (agent_id from this list). " <>
-      "A Worker's result comes back to you in this session as a message.\n\n" <>
-      Enum.join(lines, "\n")
-  end
-
   defp plugin_section(ctx, role) do
     tenant = ctx[:tenant_id] || ctx[:salix_tenant_id]
     group = ctx[:group_id] || ctx[:salix_group_id]
@@ -278,7 +256,6 @@ defmodule CommaWeb.CmftContextBundle do
     - Comma chat: `im_api.internal.send_message` with the message's `conversation_id`.
     - Slack, Feishu, Lark, QQ or Telegram: that provider's `im_api.<provider>.*` reply or send tool, with the coordinates of `trusted_origin`.
     - Interactive cards: `ui.create`. Sign-in requests: `oauth.request_authorization`, posted in the chat that asked.
-    You may stay silent when a message needs no answer (for example a heartbeat with nothing to report, or a message not addressed to you). Answer each message where it came from, once.
 
     Tools: `tools/list` shows the core tools. Every other tool you are allowed is reachable without loss: find it with `cft_tool_search` (by words or a category such as `im_api.slack`), read its exact schema with `cft_tool_help`, and call it with `cft_tool_call` (`name`, `arguments`). Files: `cft_vfs_read` reads a file of your workspace or an inbound attachment (`attachments[].vfs_path`); `cft_vfs_write` writes a text or base64 file and returns its `path` and `file_ref` for `im_api.*` file sends and `ui.create`. Tools you are not allowed are not found and cannot be called.
     """
@@ -287,7 +264,7 @@ defmodule CommaWeb.CmftContextBundle do
       if role == "worker" do
         "\nYou are a Worker. This session is one Task of yours. Report the Task's result with the Task tools you were told to use (for Triage, `im_api.internal.triage.complete`); do not post to channels the Task did not name."
       else
-        "\nYou are the Swarm's Router: one continuous session for the whole Swarm. Keep each conversation's thread apart by its `conversation_id` and `trusted_origin`."
+        "\nYou are the Swarm's Router. This single session receives inputs across the Swarm."
       end
 
     workspace_part =
@@ -297,7 +274,7 @@ defmodule CommaWeb.CmftContextBundle do
             do: "they run here; the Router stays in the Comma cloud",
             else: "they run here too, each in its own session"
           ) <>
-          ") are started only with `im_api.internal.task.create`. Never create a CFT Task from a workspace chat that a CFT Task started, and never forward a message back to the channel it came from as a new inbound message: that loops."
+          ") are started only with `im_api.internal.task.create`. Use the configured placement for this workspace; do not pass its device_id in runs_on. Never create a CFT Task from a workspace chat that a CFT Task started, and never forward a message back to the channel it came from as a new inbound message: that loops."
       else
         ""
       end

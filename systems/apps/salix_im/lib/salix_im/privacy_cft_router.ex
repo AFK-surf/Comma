@@ -251,7 +251,9 @@ defmodule SalixIM.PrivacyCftRouter do
           with :ok <- retire(binding),
                do: ensure_binding(provider, connect, envelope, message, sender)
         else
-          if status == "active", do: touch(binding), else: provision(binding)
+          if status == "active",
+            do: with({:ok, binding} <- touch(binding), do: refresh_scope(binding)),
+            else: provision(binding)
         end
 
       {:ok, %{"status" => "retiring"} = binding} ->
@@ -310,15 +312,10 @@ defmodule SalixIM.PrivacyCftRouter do
     with {:ok, group} <- GroupDirectory.get_group(binding["group_id"]),
          router_agent_id when router_agent_id != "" <- text(group["router_agent_id"]),
          {:ok, _scope} <-
-           PrivacyCftBindings.put_worker_scope(worker_agent_id, %{
-             "version" => 1,
-             "agent_id" => worker_agent_id,
-             "group_id" => binding["group_id"],
-             "provider" => binding["provider"],
-             "connect_id" => binding["connect_id"],
-             "chat_id" => binding["chat_id"],
-             "external" => binding["external"] != false
-           }),
+           PrivacyCftBindings.put_worker_scope(
+             worker_agent_id,
+             worker_scope(binding, worker_agent_id)
+           ),
          {:ok, _worker} <-
            PrivacyCftWorkers.ensure_worker(
              group["tenant_id"],
@@ -362,6 +359,48 @@ defmodule SalixIM.PrivacyCftRouter do
       other -> {:error, {:privacy_provision_failed, other}}
     end
   end
+
+  # The scope of the binding's Worker (`SalixAgent.PrivacyCftPolicy`). Its
+  # `chat_type` is `p2p` only for a binding of a private chat; anything else,
+  # a missing one too, is `group`, which unlocks nothing.
+  defp worker_scope(binding, worker_agent_id) do
+    %{
+      "version" => 1,
+      "agent_id" => worker_agent_id,
+      "group_id" => binding["group_id"],
+      "provider" => binding["provider"],
+      "connect_id" => binding["connect_id"],
+      "chat_id" => binding["chat_id"],
+      "chat_type" => if(binding["chat_type"] == "p2p", do: "p2p", else: "group"),
+      "external" => binding["external"] != false
+    }
+  end
+
+  # A Worker scope written before it carried `chat_type` gets it, from the
+  # binding, on the chat's next message: one read, and a write only when the
+  # scope differs. Until then the Worker has no personal document reads. A
+  # failed read or write leaves the scope as it was; the message still goes
+  # to the binding's Task.
+  defp refresh_scope(%{"worker_agent_id" => agent_id} = binding)
+       when is_binary(agent_id) and agent_id != "" do
+    wanted = worker_scope(binding, agent_id)
+
+    case PrivacyCftBindings.worker_scope(agent_id) do
+      {:ok, ^wanted} ->
+        :ok
+
+      {:ok, %{"agent_id" => ^agent_id} = current} ->
+        if Map.take(current, Map.keys(wanted)) != wanted,
+          do: PrivacyCftBindings.put_worker_scope(agent_id, Map.merge(current, wanted))
+
+      _none_or_error ->
+        :ok
+    end
+
+    {:ok, binding}
+  end
+
+  defp refresh_scope(binding), do: {:ok, binding}
 
   defp touch(binding) do
     if now() - (binding["last_active_at"] || 0) < @touch_ms do
@@ -410,8 +449,22 @@ defmodule SalixIM.PrivacyCftRouter do
     You keep no long-term memory, and nothing of this chat reaches any other chat or Agent.
     To read earlier messages of this chat, call #{read_tool} with this connect_id and chat_id.
     #{if binding["external"] == false, do: "This is an internal chat: you may read the organization's public files under /org.", else: "This chat may include people outside the organization: you have no organization files."}
+    """ <> personal_docs_prompt(binding)
+  end
+
+  # Only an internal private chat's Worker reads the person's own documents
+  # (`SalixAgent.PrivacyCftPolicy.personal_docs?/1`).
+  defp personal_docs_prompt(%{"chat_type" => "p2p", "external" => false} = binding) do
+    provider = binding["provider"]
+
+    """
+    When the person asks about their own #{label(binding)} documents, wiki, Base, spreadsheets, Minutes or cloud space, read them as that person, read-only: call the im_api.#{provider} read operations (such as im_api.#{provider}.search_docs and im_api.#{provider}.fetch_doc) with connect_id #{binding["connect_id"]}. They run only with the person's own read-only sign-in, never as the bot.
+    If a read says the person is not signed in, or their sign-in expired, call privacy_im.sign_in with action start, send them the link to confirm in #{label(binding)}, then call it with action status. Never ask anyone for a token, a password or to run a command.
+    You may also search and read the public web.
     """
   end
+
+  defp personal_docs_prompt(_binding), do: ""
 
   defp opening(binding) do
     "Privacy chat opened for #{label(binding)} chat #{binding["chat_id"]}. " <>

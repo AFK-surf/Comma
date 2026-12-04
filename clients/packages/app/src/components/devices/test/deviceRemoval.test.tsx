@@ -51,9 +51,10 @@ async function refusedRemoval(code: string) {
   const nav = document.querySelector<HTMLElement>('[data-slot="settings-page"] nav')!;
   fireEvent.click(within(nav).getByText("Devices"));
   await flush();
-  fireEvent.click(screen.getByLabelText("More actions for Old Mac"));
+  // Removal is on the device's own page.
+  fireEvent.click(screen.getByRole("button", { name: "Open Old Mac" }));
   await flush();
-  fireEvent.click(screen.getByRole("menuitem", { name: "Delete device" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete device Old Mac" }));
   await flush();
   const dialog = screen.getByRole("dialog");
   fireEvent.click(within(dialog).getByRole("button", { name: /Delete device/ }));

@@ -44,6 +44,8 @@ defmodule SalixIM.Conversations do
     "_list_index_previous_updated_at",
     "dynamic_title"
   ]
+  @parent_reported_filter_max_batches 8
+
   @spec list_group_conversations(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def list_group_conversations(group_id, opts \\ []) do
     with {:ok, _group} <- GroupDirectory.get_group(group_id),
@@ -52,24 +54,135 @@ defmodule SalixIM.Conversations do
          {:ok, kind} <- strict_conversation_kind(opts[:kind]),
          {:ok, archive} <- strict_archive_filter(opts[:archive]),
          {:ok, statuses} <- strict_status_filters(opts[:status], opts[:statuses]),
-         {:ok, records} <-
+         {:ok, exclude_parent_reported?} <-
+           strict_boolean_opt(
+             opts[:exclude_parent_reported_children],
+             "exclude_parent_reported_children"
+           ),
+         {:ok, data, has_more, next_cursor} <-
+           list_group_conversation_page(
+             group_id,
+             cursor,
+             limit,
+             kind,
+             opts[:active_since],
+             archive,
+             statuses,
+             exclude_parent_reported?
+           ) do
+      {:ok,
+       %{"data" => Enum.map(data, &project_conversation/1), "has_more" => has_more}
+       |> put_optional("next_cursor", next_cursor)}
+    end
+  end
+
+  defp list_group_conversation_page(
+         group_id,
+         cursor,
+         limit,
+         kind,
+         active_since,
+         archive,
+         statuses,
+         false
+       ) do
+    with {:ok, records} <-
            list_conversation_records(
              group_id,
              cursor,
              limit + 1,
              kind,
-             opts[:active_since],
+             active_since,
              archive,
              statuses
            ) do
       {data, rest} = Enum.split(records, limit)
 
-      {:ok,
-       %{"data" => Enum.map(data, &project_conversation/1), "has_more" => rest != []}
-       |> put_optional(
-         "next_cursor",
-         if(rest != [], do: encode_conversation_cursor(List.last(data)))
-       )}
+      {:ok, data, rest != [],
+       if(rest != [], do: encode_conversation_cursor(List.last(data)), else: nil)}
+    end
+  end
+
+  defp list_group_conversation_page(
+         group_id,
+         cursor,
+         limit,
+         kind,
+         active_since,
+         archive,
+         statuses,
+         true
+       ) do
+    list_visible_conversation_batches(
+      group_id,
+      cursor,
+      limit,
+      kind,
+      active_since,
+      archive,
+      statuses,
+      [],
+      @parent_reported_filter_max_batches
+    )
+  end
+
+  defp list_visible_conversation_batches(
+         group_id,
+         cursor,
+         limit,
+         kind,
+         active_since,
+         archive,
+         statuses,
+         acc,
+         batches_left
+       ) do
+    remaining = max(limit - length(acc), 0)
+    batch_limit = min(max(remaining + 1, 20), @max_limit + 1)
+
+    with {:ok, rows} <-
+           list_conversation_records(
+             group_id,
+             cursor,
+             batch_limit,
+             kind,
+             active_since,
+             archive,
+             statuses
+           ) do
+      visible = Enum.reject(rows, &SalixIM.ChildTaskReport.reports_to_parent?/1)
+      next_acc = acc ++ visible
+      exhausted? = length(rows) < batch_limit
+
+      cond do
+        length(next_acc) > limit ->
+          {data, _rest} = Enum.split(next_acc, limit)
+          {:ok, data, true, encode_conversation_cursor(List.last(data))}
+
+        exhausted? ->
+          {:ok, next_acc, false, nil}
+
+        batches_left <= 1 ->
+          {:ok, next_acc, true, encode_conversation_cursor(List.last(rows))}
+
+        true ->
+          last_row = List.last(rows)
+
+          next_cursor =
+            {SalixIM.TaskArchive.list_timestamp(last_row), last_row["conversation_id"] || ""}
+
+          list_visible_conversation_batches(
+            group_id,
+            next_cursor,
+            limit,
+            kind,
+            active_since,
+            archive,
+            statuses,
+            next_acc,
+            batches_left - 1
+          )
+      end
     end
   end
 
@@ -1725,6 +1838,12 @@ defmodule SalixIM.Conversations do
 
   defp strict_conversation_kind(_value),
     do: {:error, {:bad_request, "invalid conversation kind"}}
+
+  defp strict_boolean_opt(nil, _name), do: {:ok, false}
+  defp strict_boolean_opt(value, _name) when is_boolean(value), do: {:ok, value}
+
+  defp strict_boolean_opt(_value, name),
+    do: {:error, {:bad_request, "invalid " <> name}}
 
   defp optional_limit(value) when value in [nil, ""], do: {:ok, nil}
   defp optional_limit(value), do: strict_limit(value)

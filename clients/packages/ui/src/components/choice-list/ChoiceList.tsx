@@ -9,6 +9,8 @@ export type ChoiceListOption = {
   description?: ReactNode;
   /** Beside the label, e.g. a Recommended badge. */
   badge?: ReactNode;
+  /** This option alone cannot be picked, e.g. one that is used up. */
+  disabled?: boolean;
 };
 
 export type ChoiceListProps = {
@@ -75,6 +77,7 @@ export function ChoiceList({
     >
       {options.map((option, index) => {
         const checked = picked.has(option.id);
+        const optionDisabled = disabled || option.disabled === true;
         const descriptionId = option.description
           ? `${name}-${option.id}-description`
           : undefined;
@@ -91,7 +94,7 @@ export function ChoiceList({
               }
               checked={checked}
               className="comma-choice-list-input"
-              disabled={disabled}
+              disabled={optionDisabled}
               name={name}
               onChange={(event) => toggle(option.id, event.currentTarget.checked)}
               onKeyDown={
@@ -102,7 +105,7 @@ export function ChoiceList({
             />
             <ChoiceListIndicator
               checked={checked}
-              disabled={disabled}
+              disabled={optionDisabled}
               multiple={multiple}
             />
             <span className="comma-choice-list-body">

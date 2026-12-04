@@ -196,7 +196,10 @@ export const MenuItem = <T extends object = object>({
           menuItemClasses.root,
           gutter === "default" && menuItemClasses.gutter,
           className,
-          state.isDisabled && menuItemClasses.disabled
+          // A row with a note says why it is unavailable ("Offline"): that note stays readable
+          // while the rest of the row dims.
+          state.isDisabled &&
+            (layout === "row" && note ? "cursor-not-allowed" : menuItemClasses.disabled)
         )
       }
       data-checked={selected ? "true" : undefined}
@@ -243,7 +246,10 @@ export const MenuItem = <T extends object = object>({
           >
             <span
               className={cx(
-                layout === "row" ? menuItemClasses.leading : menuItemClasses.leadingTile
+                layout === "row"
+                  ? menuItemClasses.leading
+                  : menuItemClasses.leadingTile,
+                state.isDisabled && layout === "row" && !!note && menuItemClasses.dimmed
               )}
               data-slot="menu-item-leading"
             >
@@ -321,7 +327,13 @@ export const MenuItem = <T extends object = object>({
             {shortcut && (
               <span
                 aria-hidden
-                className={menuItemClasses.shortcut}
+                className={cx(
+                  menuItemClasses.shortcut,
+                  state.isDisabled &&
+                    layout === "row" &&
+                    !!note &&
+                    menuItemClasses.dimmed
+                )}
                 data-slot="menu-item-shortcut"
               >
                 {shortcut}

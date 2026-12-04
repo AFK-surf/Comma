@@ -147,23 +147,275 @@ defmodule Salix.Bindings.AgentMeetingTest do
                "agent_id" => router_id,
                "group_id" => group_id,
                "role" => "router",
-               "source_message_id" => source_message_id,
-               "trusted_origin" => %{
-                 "provider" => "feishu",
-                 "agent_group_id" => group_id,
-                 "source_actor_type" => "provider_user",
-                 "source_message_id" => source_message_id,
-                 "source_text" => "加入会议 https://meet.google.com/abc-defg-hij",
-                 "provider_context" => %{
-                   "connect_id" => connect_id,
-                   "chat_id" => "oc_direct_human",
-                   "chat_type" => "group",
-                   "message_id" => "om_direct_human",
-                   "sender_type" => "user",
-                   "sender_open_id" => "ou_direct_human"
-                 }
-               }
+               "acting" =>
+                 SalixStore.ActingPerson.encode(
+                   {:person,
+                    %{
+                      "provider" => "feishu",
+                      "agent_group_id" => group_id,
+                      "source_actor_type" => "provider_user",
+                      "source_message_id" => source_message_id,
+                      "source_text" => "加入会议 https://meet.google.com/abc-defg-hij",
+                      "provider_context" => %{
+                        "connect_id" => connect_id,
+                        "chat_id" => "oc_direct_human",
+                        "chat_type" => "group",
+                        "message_id" => "om_direct_human",
+                        "sender_type" => "user",
+                        "sender_open_id" => "ou_direct_human"
+                      }
+                    }, source_message_id}
+                 )
              })
+  end
+
+  # A CMFT machine's `meeting.join` (`SalixAgent.ExternalToolCall`) reads the
+  # person's whole message: a long one's dispatch token carries no origin, and
+  # the input's dedupe row gives it whole, without reading the Session.
+  defmodule CmftDispatcher do
+    def maybe_dispatch_staged_delivery(_agent_id, _entry, _opts),
+      do: {:cmft_forward, fn -> {:ok, %{"ok" => true}} end}
+  end
+
+  test "a CMFT meeting.join finds the Meet link at the end of a long message", %{
+    tenant_id: tenant_id,
+    group_id: group_id,
+    router_id: router_id
+  } do
+    previous = SystemsRuntime.get_env(:salix_agent, :cmft_inbound_dispatcher)
+    SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, CmftDispatcher)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :cmft_inbound_dispatcher)
+    end)
+
+    connect_id = "feishu-cmft-long"
+
+    assert {:ok, _connect} =
+             CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), %{
+               "tenant_id" => tenant_id,
+               "group_id" => group_id,
+               "connect_id" => connect_id,
+               "provider" => "feishu",
+               "status" => "connected"
+             })
+
+    {:ok, router} = AgentControl.get_record(router_id)
+    {:ok, session_id} = SalixStore.RuntimeIds.persisted_router_session_id(router)
+    source_message_id = "im_provider:feishu:#{connect_id}:om_long"
+    text = String.duplicate("会", 1_070) <> " https://meet.google.com/abc-defg-hij"
+    assert byte_size(text) > 3_200
+
+    origin = %{
+      "provider" => "feishu",
+      "agent_group_id" => group_id,
+      "source_actor_type" => "provider_user",
+      "source_message_id" => source_message_id,
+      "source_text" => text,
+      "provider_context" => %{
+        "connect_id" => connect_id,
+        "chat_id" => "oc_long",
+        "chat_type" => "group",
+        "message_id" => "om_long",
+        "sender_type" => "user",
+        "sender_open_id" => "ou_long"
+      }
+    }
+
+    assert {:ok, :committed, []} =
+             SalixAgent.AgentActor.SessionDelivery.stage(
+               router_id,
+               %{
+                 source_message_id: source_message_id,
+                 payload: %{
+                   session_id: session_id,
+                   kind: "user",
+                   role: "user",
+                   content: text,
+                   trusted_origin: origin
+                 }
+               },
+               cmft_check: true
+             )
+
+    join = fn inline ->
+      {:ok, result} =
+        SalixAgent.ExternalToolCall.execute(router_id, session_id, "meeting.join", %{},
+          role: "router",
+          source_message_ids: [source_message_id],
+          requester_source_message_ids: [source_message_id],
+          origins: inline
+        )
+
+      to_string(result[:content])
+    end
+
+    # A meeting runtime is configured, so the join reaches the link check
+    # (it stops later, at the Feishu app this test has none of).
+    SystemsRuntime.put_env(:salix_meet, :runtime_driver, fn _doc -> {:error, :test_runtime} end)
+
+    session_reads = :counters.new(1, [])
+    handler = {__MODULE__, :session_reads}
+
+    :telemetry.attach(
+      handler,
+      [:salix_store, :repo, :query],
+      fn _event, _measurements, metadata, counter ->
+        if (metadata.query || "") =~ ~r/\bsalix_session(s|_records)\b/ and
+             session_id in List.wrap(metadata[:params]),
+           do: :counters.add(counter, 1, 1)
+      end,
+      session_reads
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    # A token without the origin: the whole message, from the dedupe row,
+    # without reading the Session. The link at its end is found.
+    whole = join.(%{})
+    assert :counters.get(session_reads, 1) == 0
+    refute whole =~ "meet_url_not_in_current_source"
+    refute whole =~ "meeting_source_not_unique"
+    assert whole =~ "Feishu tenant app is not configured"
+
+    # The same message cut short loses the link.
+    cut = SalixAgent.ExternalToolCall.compact_origin(origin, 512)
+    assert join.(%{source_message_id => cut}) =~ "meeting_source_not_unique"
+  end
+
+  # A CMFT machine that calls `meeting.join` as soon as it holds the frame,
+  # before it acks: its token carries no origin for a long message.
+  defmodule EagerJoinDispatcher do
+    def maybe_dispatch_staged_delivery(agent_id, entry, _opts) do
+      case SystemsRuntime.get_env(:salix_web, :eager_join_mode, :join) do
+        :cloud ->
+          :passthrough
+
+        :reject ->
+          {:cmft_forward, fn -> {:error, {:cmft_inbound_rejected, :station_full}} end}
+
+        :join ->
+          {:cmft_forward,
+           fn ->
+             source = entry.source_message_id
+
+             {:ok, result} =
+               SalixAgent.ExternalToolCall.execute(
+                 agent_id,
+                 entry.payload.session_id,
+                 "meeting.join",
+                 %{},
+                 role: "router",
+                 source_message_ids: [source],
+                 requester_source_message_ids: [source],
+                 origins: %{}
+               )
+
+             SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:joined_before_ack, result})
+             {:ok, %{"ok" => true}}
+           end}
+      end
+    end
+  end
+
+  test "a CMFT meeting.join made before the ack finds a long Telegram message's person, and a refused frame stays stageable",
+       %{tenant_id: tenant_id, group_id: group_id, router_id: router_id} do
+    previous = SystemsRuntime.get_env(:salix_agent, :cmft_inbound_dispatcher)
+    SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, EagerJoinDispatcher)
+    SystemsRuntime.put_env(:salix_meet, :runtime_driver, fn _doc -> {:error, :test_runtime} end)
+
+    on_exit(fn ->
+      SystemsRuntime.delete_env(:salix_web, :eager_join_mode)
+
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :cmft_inbound_dispatcher)
+    end)
+
+    connect_id = "telegram-cmft-long"
+
+    assert {:ok, _connect} =
+             CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), %{
+               "tenant_id" => tenant_id,
+               "group_id" => group_id,
+               "connect_id" => connect_id,
+               "provider" => "telegram",
+               "status" => "connected"
+             })
+
+    {:ok, router} = AgentControl.get_record(router_id)
+    {:ok, session_id} = SalixStore.RuntimeIds.persisted_router_session_id(router)
+
+    entry = fn message_id ->
+      source_message_id = "im_provider:telegram:#{connect_id}:#{message_id}"
+      text = String.duplicate("会", 1_070) <> " https://meet.google.com/abc-defg-hij"
+
+      origin = %{
+        "provider" => "telegram",
+        "agent_group_id" => group_id,
+        "source_actor_type" => "provider_user",
+        "source_message_id" => source_message_id,
+        "source_text" => text,
+        "provider_context" => %{
+          "connect_id" => connect_id,
+          "chat_id" => "tg_chat_1",
+          "chat_type" => "private",
+          "message_id" => message_id,
+          "from_user_id" => "tg_user_1"
+        }
+      }
+
+      %{
+        source_message_id: source_message_id,
+        payload: %{
+          session_id: session_id,
+          kind: "user",
+          role: "user",
+          content: text,
+          trusted_origin: origin
+        }
+      }
+    end
+
+    stage = &SalixAgent.AgentActor.SessionDelivery.stage(router_id, &1, cmft_check: true)
+
+    # The machine joins before it acks, with a token that carries no origin
+    # (the message is past the token's 4 KiB): the input's dedupe row
+    # already names its person.
+    long = entry.("1001")
+    assert byte_size(long.payload.content) > 3_200
+    assert {:ok, :committed, []} = stage.(long)
+    assert_received {:joined_before_ack, result}
+    content = to_string(result[:content])
+    refute content =~ "router_current_human_request_required"
+    refute content =~ "meet_url_not_in_current_source"
+
+    # A frame the machine refuses is no duplicate: its retry, here after the
+    # Swarm returned to the cloud, stages it once.
+    refused = entry.("1002")
+    SystemsRuntime.put_env(:salix_web, :eager_join_mode, :reject)
+    assert {:error, {:cmft_inbound_rejected, :station_full}} = stage.(refused)
+    assert {:error, {:cmft_inbound_rejected, :station_full}} = stage.(refused)
+
+    assert {:ok, false} =
+             SalixAgent.InternalSessionStore.input_committed?(
+               router_id,
+               session_id,
+               refused.source_message_id
+             )
+
+    SystemsRuntime.put_env(:salix_web, :eager_join_mode, :cloud)
+    assert {:ok, :committed, _wake} = stage.(refused)
+    assert {:ok, :duplicate} = stage.(refused)
+
+    assert {:ok, true} =
+             SalixAgent.InternalSessionStore.input_committed?(
+               router_id,
+               session_id,
+               refused.source_message_id
+             )
   end
 
   test "direct Feishu app origin cannot authorize Router meeting join", %{
@@ -177,22 +429,25 @@ defmodule Salix.Bindings.AgentMeetingTest do
                "agent_id" => router_id,
                "group_id" => group_id,
                "role" => "router",
-               "source_message_id" => source_message_id,
-               "trusted_origin" => %{
-                 "provider" => "feishu",
-                 "agent_group_id" => group_id,
-                 "source_actor_type" => "provider_user",
-                 "source_message_id" => source_message_id,
-                 "source_text" => "加入会议 https://meet.google.com/abc-defg-hij",
-                 "provider_context" => %{
-                   "connect_id" => "app-direct",
-                   "chat_id" => "oc_app_direct",
-                   "chat_type" => "group",
-                   "message_id" => "om_app_direct",
-                   "sender_type" => "app",
-                   "sender_open_id" => "cli_untrusted_relay"
-                 }
-               }
+               "acting" =>
+                 SalixStore.ActingPerson.encode(
+                   {:person,
+                    %{
+                      "provider" => "feishu",
+                      "agent_group_id" => group_id,
+                      "source_actor_type" => "provider_user",
+                      "source_message_id" => source_message_id,
+                      "source_text" => "加入会议 https://meet.google.com/abc-defg-hij",
+                      "provider_context" => %{
+                        "connect_id" => "app-direct",
+                        "chat_id" => "oc_app_direct",
+                        "chat_type" => "group",
+                        "message_id" => "om_app_direct",
+                        "sender_type" => "app",
+                        "sender_open_id" => "cli_untrusted_relay"
+                      }
+                    }, source_message_id}
+                 )
              })
   end
 
@@ -262,15 +517,18 @@ defmodule Salix.Bindings.AgentMeetingTest do
                "agent_id" => router_id,
                "group_id" => group_id,
                "role" => "router",
-               "source_message_id" => source_message_id,
-               "trusted_origin" => %{
-                 "provider" => "internal",
-                 "agent_group_id" => group_id,
-                 "conversation_kind" => "user_chat",
-                 "source_actor_type" => "provider_user",
-                 "conversation_id" => conversation_id,
-                 "message_id" => message_id
-               }
+               "acting" =>
+                 SalixStore.ActingPerson.encode(
+                   {:person,
+                    %{
+                      "provider" => "internal",
+                      "agent_group_id" => group_id,
+                      "conversation_kind" => "user_chat",
+                      "source_actor_type" => "provider_user",
+                      "conversation_id" => conversation_id,
+                      "message_id" => message_id
+                    }, source_message_id}
+                 )
              })
   end
 end

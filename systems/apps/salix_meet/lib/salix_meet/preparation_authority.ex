@@ -91,7 +91,7 @@ defmodule SalixMeet.PreparationAuthority do
     # Settling a turn has no external effect and remains possible after expiry.
     scopes =
       [
-        get_in(ctx, [:trusted_origin, "meeting_preparation"])
+        get_in(SalixStore.ActingPerson.origin(ctx) || %{}, ["meeting_preparation"])
         | List.wrap(ctx[:organization_scopes])
       ]
       |> Enum.reject(&is_nil/1)

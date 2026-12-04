@@ -1,0 +1,4 @@
+# Offscreen pictures and local toolchain output; the pictures go to the PR, never to Git.
+/shots/
+/out/
+*.png

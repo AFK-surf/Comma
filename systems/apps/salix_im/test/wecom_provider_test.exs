@@ -179,7 +179,7 @@ defmodule SalixIM.WeComProviderTest do
     Provider.call_api(ctx.router_id, "wecom", "wecom.send_message", %{
       "connect_id" => ctx.connect["connect_id"],
       "params" => params,
-      "tool_context" => %{"trusted_origin" => origin}
+      "tool_context" => %{"acting" => SalixStore.ActingPerson.encode({:person, origin, nil})}
     })
   end
 

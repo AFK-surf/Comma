@@ -283,7 +283,10 @@ defmodule CommaWeb.SwarmTaskRequestTest do
       }
 
       assert {:error, :forbidden} =
-               CommaWeb.TaskRequestTools.report(report, %{report_ctx | trusted_origin: nil})
+               CommaWeb.TaskRequestTools.report(report, %{
+                 report_ctx
+                 | acting: {:person, nil, nil}
+               })
 
       assert {:error, :forbidden} =
                CommaWeb.TaskRequestTools.report(
@@ -661,7 +664,11 @@ defmodule CommaWeb.SwarmTaskRequestTest do
     assert {:ok, %{"status" => "reported"}} =
              CommaWeb.TaskRequestTools.report(
                %{"request_id" => id, "task_id" => task, "content" => "Recovered result"},
-               %{group_id: group, agent_id: ctx.router.salix_agent_id, trusted_origin: origin}
+               %{
+                 group_id: group,
+                 agent_id: ctx.router.salix_agent_id,
+                 acting: {:person, origin, nil}
+               }
              )
 
     assert %{"report_content" => "Recovered result"} =
@@ -827,7 +834,7 @@ defmodule CommaWeb.SwarmTaskRequestTest do
           Map.put(origin, "source_actor_type", "system"),
           put_in(origin, ["principal_ref", "subject_id"], outsider["id"])
         ] do
-      turn = Map.merge(owner_turn, %{trusted_origin: blocked, trusted_origins: [blocked]})
+      turn = Map.merge(owner_turn, %{trusted_origins: [blocked], acting: {:person, blocked, nil}})
       assert {:error, :forbidden} = CommaWeb.SwarmTaskRequestTools.targets(turn)
       assert {:error, :forbidden} = CommaWeb.TaskRequestTools.send_request(args, turn)
     end
@@ -1000,7 +1007,7 @@ defmodule CommaWeb.SwarmTaskRequestTest do
              CommaWeb.TaskRequestTools.report(report, %{
                group_id: group,
                agent_id: ctx.router.salix_agent_id,
-               trusted_origin: nil
+               acting: {:person, nil, nil}
              })
 
     # Another request's token, a token naming another request, or a mapping
@@ -2090,7 +2097,7 @@ defmodule CommaWeb.SwarmTaskRequestTest do
     assert billing["bft_user_id"] == ctx.member.id
     assert billing["billing_account_id"] == ctx.org.billing_account_id
 
-    %{group_id: group, agent_id: ctx.router.salix_agent_id, trusted_origin: origin}
+    %{group_id: group, agent_id: ctx.router.salix_agent_id, acting: {:person, origin, nil}}
   end
 
   defp reconciliation_due!(id) when is_binary(id), do: reconciliation_due!([id])

@@ -42,7 +42,8 @@ defmodule SalixWeb.OAuthFlow do
 
   alias Salix.Control.{OAuthApps, OAuthBindings}
   alias SalixStore.OAuth, as: Connections
-  alias SalixStore.OAuth.{Adapters, AuthState}
+  alias SalixStore.OAuth.{Adapters, AuthState, LarkDevice}
+  alias SalixStore.PrivacyCftBindings
 
   @auth_state_ttl_ms 600_000
 
@@ -746,6 +747,125 @@ defmodule SalixWeb.OAuthFlow do
     end
   end
 
+  # ---- a person's read-only sign-in with a privacy bot's app ----
+
+  @doc """
+  Begins the read-only Feishu or Lark sign-in of a person who writes to the
+  privacy connect `connect_id` of the `privacy` Group `group_id`, by a device
+  code (`SalixStore.OAuth.LarkDevice`) with that connect's own app and only
+  the read-only user scopes (`LarkDevice.privacy_readonly_scopes/1`). The
+  answer has the link the person confirms. An app that does not offer the
+  device-code sign-in or those user scopes answers `{:device_refused, code}`.
+  """
+  def begin_privacy_device(tenant_id, group_id, provider, connect_id)
+      when provider in ~w(feishu lark) do
+    with {:ok, app} <- require_app(tenant_id, provider, privacy_source(group_id, connect_id)) do
+      LarkDevice.begin(provider, app, LarkDevice.privacy_readonly_scopes(provider))
+    end
+  end
+
+  @doc """
+  Asks once whether the person `open_id` confirmed a sign-in
+  `begin_privacy_device/4` began. Only that person's own account can confirm
+  it: an open_id is one person to one app, and the connect's app is the one
+  the person writes to. Anyone else's confirmation (the link forwarded to
+  them) is refused and nothing is kept, and so is a token granted any scope
+  beyond the read-only ones. Confirmed, it becomes the Group's
+  OAuth Binding `PrivacyCftBindings.sign_in_alias/3`, with a fixed id, owned
+  by that person, refreshed with the same app, and replacing their earlier
+  sign-in.
+  """
+  def poll_privacy_device(tenant_id, group_id, provider, connect_id, open_id, device_code)
+      when provider in ~w(feishu lark) and is_binary(device_code) do
+    source = privacy_source(group_id, connect_id)
+
+    with {:ok, app} <- require_app(tenant_id, provider, source) do
+      case LarkDevice.poll(provider, app, device_code) do
+        {:ok, %{"tokens" => tokens, "account" => account}} ->
+          cond do
+            not present?(open_id) or account["provider_account_id"] != open_id ->
+              {:error, {:device_refused, "not_requester"}}
+
+            not privacy_readonly_grant?(provider, tokens) ->
+              {:error, {:device_refused, "grant_not_read_only"}}
+
+            true ->
+              persist_privacy_sign_in(tenant_id, provider, source, open_id, tokens, account)
+          end
+
+        other ->
+          other
+      end
+    end
+  end
+
+  # Feishu and Lark keep what a person granted the app before, so the token
+  # can hold more than this sign-in asked for. A token whose granted scopes
+  # name anything beyond the read-only ones is not kept. A response that names
+  # no scopes holds what was asked.
+  defp privacy_readonly_grant?(provider, tokens) do
+    allowed = ["offline_access" | LarkDevice.privacy_readonly_scopes(provider)]
+    Enum.all?(clean_scopes(tokens["scopes"]), &(&1 in allowed))
+  end
+
+  defp privacy_source(group_id, connect_id),
+    do: %{"kind" => "privacy_im_connect", "group_id" => group_id, "connect_id" => connect_id}
+
+  defp persist_privacy_sign_in(tenant_id, provider, source, open_id, tokens, account) do
+    %{"group_id" => group_id, "connect_id" => connect_id} = source
+    alias_name = PrivacyCftBindings.sign_in_alias(provider, connect_id, open_id)
+    binding_id = PrivacyCftBindings.sign_in_binding_id(provider, alias_name)
+    owner = SalixAgent.Principal.encode!({:provider_user, connect_id, open_id})
+
+    tokens =
+      if clean_scopes(tokens["scopes"]) == [],
+        do: Map.put(tokens, "scopes", LarkDevice.privacy_readonly_scopes(provider)),
+        else: tokens
+
+    auth = %{
+      "tenant" => tenant_id,
+      "group_id" => group_id,
+      "owner" => owner,
+      "authorized_by" => owner,
+      "app_source" => source
+    }
+
+    connection_id = "conn-" <> random_hex()
+
+    with :ok <-
+           Connections.put(
+             connection_id,
+             connection_record(connection_id, auth, provider, tokens, account)
+           ) do
+      case OAuthBindings.put_fixed(
+             tenant_id,
+             group_id,
+             provider,
+             alias_name,
+             connection_id,
+             binding_id
+           ) do
+        {:ok, binding, previous} ->
+          # Only this binding ever names the earlier sign-in, and Feishu and
+          # Lark have no revocation: its record goes.
+          if previous, do: delete_connection_record(previous)
+
+          {:ok,
+           %{
+             "binding_id" => binding["binding_id"],
+             "connection_id" => connection_id,
+             "provider_account_name" => account["provider_account_name"]
+           }}
+
+        {:error, reason} ->
+          _ = delete_connection_record(connection_id)
+          {:error, "persist binding: " <> format_reason(reason)}
+      end
+    else
+      {:error, reason} -> {:error, "persist connection: " <> format_reason(reason)}
+    end
+  end
+
   # ---- terminal outcome + response rendering (willow finishOAuthCallback) ----
 
   defp finish(auth, provider, completion, error_message) do
@@ -958,6 +1078,31 @@ defmodule SalixWeb.OAuthFlow do
 
       {:error, reason} ->
         {:error, {:internal, format_reason(reason)}}
+    end
+  end
+
+  # A privacy bot's own app: the active connect of a `privacy` Group, of this
+  # tenant, on this brand. A person's read-only sign-in begins, is confirmed
+  # and refreshes with it, never with the tenant's provider app or the
+  # deployment default.
+  defp require_app(tenant_id, provider, %{"kind" => "privacy_im_connect"} = source)
+       when provider in ~w(feishu lark) do
+    with {:ok, %{"project_kind" => "privacy"}} <- Salix.Control.Groups.get(source["group_id"]),
+         {:ok, connect} <-
+           SalixIM.ProviderConnects.get_active_connect_by_id(
+             source["group_id"],
+             source["connect_id"],
+             provider
+           ),
+         true <- connect["tenant_id"] == tenant_id,
+         id when is_binary(id) and id != "" <- connect["app_id"],
+         secret when is_binary(secret) and secret != "" <-
+           SalixIM.ProviderConnects.app_secret(connect) do
+      {:ok, %{"client_id" => id, "client_secret" => secret, "source" => "privacy_im_connect"}}
+    else
+      _unavailable ->
+        {:error,
+         {:precondition_failed, "#{provider} privacy bot app is not usable for a sign-in"}}
     end
   end
 

@@ -1,0 +1,444 @@
+// A small native code highlighter for chat code blocks (Comma's web client asks Shiki in a worker; a native client
+// draws code without a grammar engine or a web view): a single-pass lexer per language that tells apart the token
+// classes code_theme_made.pion colours (Shiki's vitesse themes): keywords, storage (declarations), strings,
+// comments, numbers, constants, types, functions, variables, properties, punctuation, operators and command options.
+// TypeScript / JavaScript, Rust, Python, Elixir, Pion, JSON and Bash; anything else is plain text.
+
+///|
+/// A token's class.
+#derive(Eq, Debug)
+pub enum Tok {
+  Plain
+  Keyword
+  Storage
+  Str
+  Comment
+  Number
+  Constant
+  TypeName
+  FunctionName
+  Variable
+  Property
+  Punct
+  Operator
+  Option
+}
+
+///|
+/// The colour of `t` in `theme`.
+pub fn tok_color(t : Tok, theme : CodeTheme) -> Int64 {
+  match t {
+    Tok::Plain => theme.plain
+    Tok::Keyword => theme.keyword
+    Tok::Storage => theme.storage
+    Tok::Str => theme.string
+    Tok::Comment => theme.comment
+    Tok::Number => theme.number
+    Tok::Constant => theme.constant
+    Tok::TypeName => theme.type_name
+    Tok::FunctionName => theme.function_name
+    Tok::Variable => theme.variable
+    Tok::Property => theme.property
+    Tok::Punct => theme.punctuation
+    Tok::Operator => theme.operator
+    Tok::Option => theme.option
+  }
+}
+
+///|
+/// A language the highlighter knows.
+#derive(Eq, Debug)
+pub enum Lang {
+  Ts
+  Rust
+  Python
+  Elixir
+  Pion
+  Json
+  Bash
+  Text
+}
+
+///|
+/// The language a fence's info string names (ts, tsx, typescript, js, jsx, javascript, rs, rust, py, python, ex, exs,
+/// elixir, pion, json, jsonc, sh, bash, shell, zsh, console); anything else is text.
+pub fn lang_of(info : String) -> Lang {
+  let l = ascii_lower(info.trim(" ").to_string())
+  match l {
+    "ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" | "mjs" | "cjs" => Lang::Ts
+    "rs" | "rust" => Lang::Rust
+    "py" | "python" => Lang::Python
+    "ex" | "exs" | "elixir" => Lang::Elixir
+    "pion" => Lang::Pion
+    "json" | "jsonc" | "json5" => Lang::Json
+    "sh" | "bash" | "shell" | "zsh" | "console" => Lang::Bash
+    _ => Lang::Text
+  }
+}
+
+fn words_of(lang : Lang) -> (Array[String], Array[String], Array[String], Array[String]) {
+  // (keywords, storage, constants, builtin types)
+  match lang {
+    Lang::Ts =>
+      (
+        ["import", "export", "from", "return", "if", "else", "for", "while", "do", "switch", "case", "break", "continue", "default", "try", "catch", "finally", "throw", "await", "yield", "as", "of", "in", "new", "delete", "typeof", "instanceof", "void"],
+        ["function", "const", "let", "var", "class", "interface", "type", "enum", "async", "extends", "implements", "public", "private", "protected", "readonly", "static", "declare", "namespace"],
+        ["true", "false", "null", "undefined", "this", "super"],
+        ["string", "number", "boolean", "any", "unknown", "never", "object", "bigint", "symbol"],
+      )
+    Lang::Rust =>
+      (
+        ["use", "mod", "return", "if", "else", "match", "for", "while", "loop", "break", "continue", "in", "as", "where", "await", "move", "unsafe", "crate", "super", "pub", "ref"],
+        ["fn", "let", "mut", "const", "static", "struct", "enum", "impl", "trait", "type", "dyn", "async"],
+        ["true", "false", "self", "Self", "None", "Some", "Ok", "Err"],
+        ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str", "String", "Vec", "Option", "Result", "Box"],
+      )
+    Lang::Python =>
+      (
+        ["import", "from", "return", "if", "elif", "else", "for", "while", "break", "continue", "in", "not", "and", "or", "is", "as", "with", "try", "except", "finally", "raise", "pass", "yield", "await", "lambda", "global", "nonlocal", "assert", "del"],
+        ["def", "class", "async"],
+        ["True", "False", "None", "self", "cls"],
+        ["int", "str", "float", "bool", "list", "dict", "set", "tuple", "bytes", "object"],
+      )
+    Lang::Elixir =>
+      (
+        ["do", "end", "if", "else", "unless", "case", "cond", "with", "fn", "when", "and", "or", "not", "in", "receive", "after", "try", "rescue", "catch", "raise", "import", "alias", "require", "use", "quote", "unquote"],
+        ["def", "defp", "defmodule", "defstruct", "defmacro", "defmacrop", "defprotocol", "defimpl"],
+        ["true", "false", "nil"],
+        [],
+      )
+    Lang::Pion =>
+      (
+        ["import", "return", "if", "else", "match", "for", "while", "loop", "break", "continue", "in", "as", "is", "guard", "test", "scope", "spawn"],
+        ["fn", "let", "mut", "pub", "struct", "enum", "trait", "impl", "type", "derive"],
+        ["true", "false", "None", "Some", "Ok", "Err", "self"],
+        ["Int", "Int64", "UInt", "UInt64", "Double", "Float", "Bool", "Byte", "Char", "String", "Bytes", "Unit", "Array", "Map", "Option", "Result", "World"],
+      )
+    Lang::Json => ([], [], ["true", "false", "null"], [])
+    Lang::Bash =>
+      (
+        ["if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac", "in", "function", "return", "exit"],
+        ["export", "local", "readonly", "declare"],
+        ["true", "false"],
+        [],
+      )
+    Lang::Text => ([], [], [], [])
+  }
+}
+
+fn is_ident_start(c : Int) -> Bool {
+  (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || c == 0x5F || c == 0x24
+}
+
+fn is_ident_char(c : Int) -> Bool {
+  is_ident_start(c) || (c >= 0x30 && c <= 0x39)
+}
+
+fn is_digit(c : Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+fn has(words : Array[String], w : String) -> Bool {
+  for x in words {
+    if x == w {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// `code` lexed as `lang`, line by line (a block comment or string carries over lines).
+pub fn highlight(code : String, lang : Lang) -> Array[Array[(String, Tok)]] {
+  let lines : Array[Array[(String, Tok)]] = [[]]
+  let push = fn(s : String, t : Tok) {
+    // (a run split at each newline into the lines it spans)
+    let mut start = 0
+    let mut i = 0
+    while i < s.length() {
+      if s.code_unit_at(i) == 0x0A {
+        if i > start {
+          add(lines[lines.length() - 1], s.view(start, i).to_string(), t)
+        }
+        lines.push([])
+        start = i + 1
+      }
+      i += 1
+    }
+    if start < s.length() {
+      add(lines[lines.length() - 1], s.view(start, s.length()).to_string(), t)
+    }
+  }
+  if lang == Lang::Text {
+    push(code, Tok::Plain)
+    return lines
+  }
+  let (keywords, storage, constants, types) = words_of(lang)
+  let n = code.length()
+  let at = fn(i : Int) -> Int { if i >= 0 && i < n { code.code_unit_at(i) } else { -1 } }
+  let mut i = 0
+  // (Bash: the first word of each command is its name)
+  let mut command_start = true
+  // (TypeScript: after `:` an identifier names a type)
+  let mut after_colon = false
+  while i < n {
+    let c = at(i)
+    // comments
+    let line_comment = match lang {
+      Lang::Python | Lang::Elixir | Lang::Bash => c == 0x23
+      Lang::Json => false
+      _ => c == 0x2F && at(i + 1) == 0x2F
+    }
+    if line_comment {
+      let mut j = i
+      while j < n && at(j) != 0x0A {
+        j += 1
+      }
+      push(code.view(i, j).to_string(), Tok::Comment)
+      i = j
+      continue
+    }
+    if (lang == Lang::Ts || lang == Lang::Rust || lang == Lang::Pion) && c == 0x2F && at(i + 1) == 0x2A {
+      let mut j = i + 2
+      while j < n && !(at(j) == 0x2A && at(j + 1) == 0x2F) {
+        j += 1
+      }
+      j = if j + 2 <= n { j + 2 } else { n }
+      push(code.view(i, j).to_string(), Tok::Comment)
+      i = j
+      continue
+    }
+    // strings (Python's triple quotes, TypeScript's templates with their `${…}` holes)
+    if c == 0x22 || c == 0x27 || (c == 0x60 && lang == Lang::Ts) {
+      if lang == Lang::Rust && c == 0x27 && at(i + 2) != 0x27 && !(at(i + 1) == 0x5C) {
+        // (a Rust lifetime: 'a)
+        let mut j = i + 1
+        while j < n && is_ident_char(at(j)) {
+          j += 1
+        }
+        push(code.view(i, j).to_string(), Tok::Keyword)
+        i = j
+        continue
+      }
+      let triple = lang == Lang::Python && at(i + 1) == c && at(i + 2) == c
+      let mut j = i + (if triple { 3 } else { 1 })
+      let mut seg = i
+      let mut closed = false
+      while j < n {
+        let d = at(j)
+        if d == 0x5C {
+          j += 2
+          continue
+        }
+        if c == 0x60 && d == 0x24 && at(j + 1) == 0x7B {
+          // (a template's hole: the string so far, `${`, what is inside, `}`)
+          push(code.view(seg, j).to_string(), Tok::Str)
+          push("${", Tok::Keyword)
+          let mut k = j + 2
+          let mut depth = 1
+          while k < n && depth > 0 {
+            if at(k) == 0x7B { depth += 1 }
+            if at(k) == 0x7D { depth -= 1 }
+            if depth > 0 { k += 1 }
+          }
+          let inner = code.view(j + 2, k).to_string()
+          for line in highlight(inner, Lang::Ts) {
+            for r in line {
+              push(r.0, if r.1 == Tok::Plain { Tok::Variable } else { r.1 })
+            }
+          }
+          if k < n {
+            push("}", Tok::Keyword)
+            k += 1
+          }
+          j = k
+          seg = k
+          continue
+        }
+        if triple {
+          if d == c && at(j + 1) == c && at(j + 2) == c {
+            j += 3
+            closed = true
+            break
+          }
+        } else if d == c {
+          j += 1
+          closed = true
+          break
+        } else if d == 0x0A && c != 0x60 {
+          break
+        }
+        j += 1
+      }
+      let _ = closed
+      let end = if j > n { n } else { j }
+      // (a JSON key: a string a colon follows)
+      let mut k = end
+      while k < n && (at(k) == 0x20 || at(k) == 0x09) {
+        k += 1
+      }
+      let t = if lang == Lang::Json && at(k) == 0x3A { Tok::Property } else { Tok::Str }
+      push(code.view(seg, end).to_string(), t)
+      i = end
+      command_start = false
+      after_colon = false
+      continue
+    }
+    // numbers
+    if is_digit(c) || (c == 0x2E && is_digit(at(i + 1))) {
+      let mut j = i + 1
+      while j < n && (is_ident_char(at(j)) || at(j) == 0x2E) {
+        j += 1
+      }
+      push(code.view(i, j).to_string(), if lang == Lang::Bash { Tok::Str } else { Tok::Number })
+      i = j
+      command_start = false
+      continue
+    }
+    // Elixir atoms and module attributes
+    if lang == Lang::Elixir && (c == 0x3A || c == 0x40) && is_ident_start(at(i + 1)) {
+      let mut j = i + 1
+      while j < n && (is_ident_char(at(j)) || at(j) == 0x3F || at(j) == 0x21) {
+        j += 1
+      }
+      push(code.view(i, j).to_string(), Tok::Constant)
+      i = j
+      continue
+    }
+    // Bash options and variables
+    if lang == Lang::Bash && c == 0x2D && (at(i - 1) == 0x20 || i == 0) {
+      let mut j = i
+      while j < n && at(j) != 0x20 && at(j) != 0x0A && at(j) != 0x3D {
+        j += 1
+      }
+      push(code.view(i, j).to_string(), Tok::Option)
+      i = j
+      continue
+    }
+    if lang == Lang::Bash && c == 0x24 {
+      let mut j = i + 1
+      if at(j) == 0x7B {
+        while j < n && at(j) != 0x7D {
+          j += 1
+        }
+        j += 1
+      } else {
+        while j < n && is_ident_char(at(j)) {
+          j += 1
+        }
+      }
+      let e = if j > n { n } else { j }
+      push(code.view(i, e).to_string(), Tok::Variable)
+      i = e
+      continue
+    }
+    // words
+    if is_ident_start(c) {
+      let mut j = i + 1
+      while j < n && (is_ident_char(at(j)) || (lang == Lang::Bash && (at(j) == 0x2D || at(j) == 0x2E || at(j) == 0x2F))) {
+        j += 1
+      }
+      // (Elixir and Ruby-like names may end in ? or !)
+      if lang == Lang::Elixir && (at(j) == 0x3F || at(j) == 0x21) {
+        j += 1
+      }
+      let w = code.view(i, j).to_string()
+      let mut k = j
+      while k < n && at(k) == 0x20 {
+        k += 1
+      }
+      let next = at(k)
+      let first = w.code_unit_at(0)
+      let t = if lang == Lang::Bash {
+        if has(keywords, w) {
+          Tok::Keyword
+        } else if has(storage, w) {
+          Tok::Storage
+        } else if command_start {
+          Tok::FunctionName
+        } else {
+          Tok::Str
+        }
+      } else if has(keywords, w) {
+        Tok::Keyword
+      } else if has(storage, w) {
+        Tok::Storage
+      } else if has(constants, w) {
+        Tok::Constant
+      } else if has(types, w) {
+        Tok::TypeName
+      } else if next == 0x28 || (lang == Lang::Rust && next == 0x21) {
+        Tok::FunctionName
+      } else if after_colon && lang == Lang::Ts {
+        Tok::TypeName
+      } else if first >= 0x41 && first <= 0x5A {
+        Tok::TypeName
+      } else if next == 0x3A && at(k + 1) != 0x3A && (lang == Lang::Ts || lang == Lang::Python || lang == Lang::Elixir) && at(i - 1) != 0x3F {
+        Tok::Property
+      } else if at(i - 1) == 0x2E {
+        Tok::Property
+      } else {
+        Tok::Variable
+      }
+      push(w, t)
+      i = j
+      command_start = false
+      after_colon = false
+      continue
+    }
+    // spaces, punctuation and operators
+    if c == 0x20 || c == 0x09 {
+      let mut j = i
+      while j < n && (at(j) == 0x20 || at(j) == 0x09) {
+        j += 1
+      }
+      push(code.view(i, j).to_string(), Tok::Plain)
+      i = j
+      continue
+    }
+    if c == 0x0A {
+      push("\n", Tok::Plain)
+      command_start = true
+      after_colon = false
+      i += 1
+      continue
+    }
+    let t = if c == 0x3D || c == 0x2B || c == 0x2A || c == 0x25 || c == 0x21 || c == 0x26 || c == 0x7C || c == 0x3C || c == 0x3E || c == 0x2D || c == 0x2F || c == 0x3F {
+      Tok::Operator
+    } else {
+      Tok::Punct
+    }
+    if lang == Lang::Bash && (c == 0x7C || c == 0x26 || c == 0x3B) {
+      command_start = true
+    }
+    after_colon = c == 0x3A && lang == Lang::Ts
+    push(code.view(i, i + 1).to_string(), t)
+    i += 1
+  }
+  lines
+}
+
+fn add(line : Array[(String, Tok)], s : String, t : Tok) -> Unit {
+  let n = line.length()
+  if n > 0 && line[n - 1].1 == t {
+    line[n - 1] = (line[n - 1].0 + s, t)
+  } else {
+    line.push((s, t))
+  }
+}
+
+fn ascii_lower(s : String) -> String {
+  let lower = "abcdefghijklmnopqrstuvwxyz"
+  let b = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      b.write_string(lower.view(c - 0x41, c - 0x40).to_string())
+    } else {
+      b.write_string(s.view(i, i + 1).to_string())
+    }
+    i += 1
+  }
+  b.to_string()
+}

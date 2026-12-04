@@ -1,0 +1,954 @@
+// Mini Apps on the wire, 1:1 with `clients/packages/core/src/miniapps.ts` and their schemas in `comma/schemas.ts`
+// (:2341 app, :2388 Version, :2415 link, :2430 open, :2448 link resolve, :2467 storage docs): a Workspace's apps, an
+// app's settings and link, the runtime routes an opened app reaches through its access path (`x-comma-app-via`), the
+// capabilities and their grants (MINI_APP_CAPABILITIES), the argument checks the broker makes before any request, the
+// MIME types a bundle's files are served with, and the bundle itself (an uncompressed ustar archive, read with the
+// `tar` package; a path that leaves the archive or anything that is not a regular file never lands).
+//
+// Bounds (miniapps.ts:13-16): 8 open sessions per window and 64 in all; 60 invocations a minute per app, 5 of them
+// notifications; device storage 1 MiB per app (32 KiB per value) for 128 apps; 8 bundles kept, 64 MiB in all.
+
+import "base64"
+import "json"
+import "tar"
+
+pub let MINI_APP_RATE_PER_MINUTE : Int = 60
+pub let MINI_APP_NOTIFY_PER_MINUTE : Int = 5
+pub let MINI_APP_MAX_SESSIONS_PER_CLIENT : Int = 8
+pub let MINI_APP_MAX_SESSIONS : Int = 64
+pub let MINI_APP_DEVICE_MAX_BYTES : Int = 1048576
+pub let MINI_APP_DEVICE_VALUE_MAX_BYTES : Int = 32768
+pub let MINI_APP_DEVICE_MAX_APPS : Int = 128
+pub let MINI_APP_BUNDLE_CACHE_ENTRIES : Int = 8
+pub let MINI_APP_BUNDLE_CACHE_BYTES : Int = 67108864
+pub let MINI_APP_BACKEND_MAX_BODY : Int = 1048576
+pub let MINI_APP_DRIVE_MAX_BYTES : Int = 20971520
+pub let MINI_APP_BUNDLE_TIMEOUT_MS : Int64 = 60000L
+pub let MINI_APP_DRIVE_TIMEOUT_MS : Int64 = 120000L
+// (the most files a bundle holds: the tar reader's entry bound)
+pub let MINI_APP_BUNDLE_MAX_FILES : Int = 10000
+
+// --- Routes ------------------------------------------------------------------------------------------------------
+
+pub fn mini_apps_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/apps"
+}
+
+pub fn mini_app_path(workspace : String, app : String) -> String {
+  mini_apps_path(workspace) + "/" + enc(app)
+}
+
+// The runtime routes of an opened app (`runtimePath`).
+pub fn mini_app_runtime_path(app : String) -> String {
+  "/v1/comma/apps/" + enc(app)
+}
+
+// `GET /v1/comma/apps/links/:token` (miniapps.ts:875).
+pub fn mini_app_link_path(token : String) -> String {
+  "/v1/comma/apps/links/" + enc(token)
+}
+
+// How the app is reached: its Workspace, a link's token, or a collaboration (group, task).
+#derive(Eq, Debug)
+pub enum MiniAppVia {
+  ViaWorkspace(String)
+  ViaLink(String)
+  ViaCollaboration(String, String)
+}
+
+pub fn mini_app_via_header(via : MiniAppVia) -> String {
+  match via {
+    MiniAppVia::ViaWorkspace(ws) => "workspace/" + ws
+    MiniAppVia::ViaLink(t) => "link/" + t
+    MiniAppVia::ViaCollaboration(g, t) => "collaboration/" + g + "/" + t
+  }
+}
+
+// `#viaHeader` (miniapps.ts:1170): the access path of a runtime request, and the Version a Task's card pinned.
+pub fn mini_app_runtime_headers(via : MiniAppVia, pinned : Option[Int64]) -> Array[(String, String)] {
+  let h : Array[(String, String)] = [("x-comma-app-via", mini_app_via_header(via))]
+  match pinned {
+    Some(v) => h.push(("x-comma-app-version", v.to_string()))
+    None => ()
+  }
+  h
+}
+
+// The Version's bundle through the access path (miniapps.ts:1293).
+pub fn mini_app_bundle_path(via : MiniAppVia, app : String, version : Int64) -> String {
+  match via {
+    MiniAppVia::ViaWorkspace(ws) => mini_app_path(ws, app) + "/versions/" + version.to_string() + "/bundle"
+    MiniAppVia::ViaLink(t) => mini_app_link_path(t) + "/bundle"
+    MiniAppVia::ViaCollaboration(g, t) =>
+    "/v1/comma/collaborations/" + enc(g) + "/" + enc(t) + "/apps/" + enc(app) + "/versions/" + version.to_string() + "/bundle"
+  }
+}
+
+// --- The app -----------------------------------------------------------------------------------------------------
+
+// `miniAppSchema` (comma/schemas.ts:2341).
+pub struct MiniApp {
+  pub id : String
+  pub slug : String
+  pub workspace_id : String
+  pub name : String
+  pub description : String
+  pub icon_url : Option[String]
+  pub cover_url : Option[String]
+  // private | workspace | link
+  pub visibility : String
+  // active | disabled
+  pub status : String
+  pub live_version : Option[Int64]
+  pub latest_version : Option[Int64]
+  pub author : String
+  pub capabilities : Array[String]
+  pub egress : Array[String]
+  pub secrets : Array[String]
+  pub grants : Array[String]
+  pub installed : Bool
+  pub pinned_version : Option[Int64]
+  // app | user | device
+  pub storage : Array[String]
+  pub has_backend : Bool
+  pub created_at : String
+  pub updated_at : String
+  pub raw : json::Json
+}
+
+fn str_list(v : json::Json, key : String, path : String) -> Result[Array[String], DecodeError] {
+  match v.get(key) {
+    None | Some(json::Json::Null) => Ok([])
+    Some(json::Json::Array(xs)) => {
+      let out : Array[String] = []
+      for i, x in xs {
+        match x {
+          json::Json::Str(s) => out.push(s)
+          _ => return Err(DecodeError::new(path + "." + key + "[" + i.to_string() + "]", "expected string"))
+        }
+      }
+      Ok(out)
+    }
+    Some(_) => Err(DecodeError::new(path + "." + key, "expected array"))
+  }
+}
+
+fn nullable_int(v : json::Json, key : String, path : String) -> Result[Option[Int64], DecodeError] {
+  match v.get(key) {
+    None | Some(json::Json::Null) => Ok(None)
+    Some(_) => Ok(Some(req_int(v, key, path)?))
+  }
+}
+
+pub fn decode_mini_app(v : json::Json, path : String) -> Result[MiniApp, DecodeError] {
+  let _ = obj_of(v, path)?
+  let author = match v.get("author") {
+    Some(a) =>
+    match a {
+      json::Json::Object(_) => req_str(a, "name", path + ".author")?
+      _ => ""
+    }
+    None => ""
+  }
+  let pinned = match v.get("install") {
+    Some(i) =>
+    match i {
+      json::Json::Object(_) => nullable_int(i, "pinned_version", path + ".install")?
+      _ => None
+    }
+    None => None
+  }
+  let storage = str_list(v, "storage", path)?
+  for s in storage {
+    if s != "app" && s != "user" && s != "device" {
+      return Err(DecodeError::new(path + ".storage", "expected app, user or device"))
+    }
+  }
+  Ok(MiniApp::{
+    id: req_str_bounded(v, "id", path, 1, 256)?,
+    slug: req_str(v, "slug", path)?,
+    workspace_id: req_str(v, "workspace_id", path)?,
+    name: req_str(v, "name", path)?,
+    description: nullish_str(v, "description", path)?.unwrap_or(""),
+    icon_url: nullish_str(v, "icon_url", path)?,
+    cover_url: nullish_str(v, "cover_url", path)?,
+    visibility: req_enum(v, "visibility", path, ["private", "workspace", "link"])?,
+    status: req_enum(v, "status", path, ["active", "disabled"])?,
+    live_version: nullable_int(v, "live_version", path)?,
+    latest_version: nullable_int(v, "latest_version", path)?,
+    author,
+    capabilities: str_list(v, "capabilities", path)?,
+    egress: str_list(v, "egress", path)?,
+    secrets: str_list(v, "secrets", path)?,
+    grants: str_list(v, "grants", path)?,
+    installed: opt_bool(v, "installed", path)?.unwrap_or(false),
+    pinned_version: pinned,
+    storage,
+    has_backend: req_bool(v, "has_backend", path)?,
+    created_at: opt_str(v, "created_at", path)?.unwrap_or(""),
+    updated_at: opt_str(v, "updated_at", path)?.unwrap_or(""),
+    raw: v,
+  })
+}
+
+// `miniAppListSchema`: `{data: [app]}`.
+pub fn decode_mini_app_list(v : json::Json, path : String) -> Result[Array[MiniApp], DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "data", path)?
+  let out : Array[MiniApp] = []
+  for i, r in rows {
+    out.push(decode_mini_app(r, path + ".data[" + i.to_string() + "]")?)
+  }
+  Ok(out)
+}
+
+// `miniAppVersionSchema` (comma/schemas.ts:2388).
+pub struct MiniAppVersion {
+  pub number : Int64
+  // uploading | ready | failed
+  pub state : String
+  pub commit : Option[String]
+  pub digest : Option[String]
+  pub has_backend : Bool
+  pub notes : Option[String]
+  pub created_at : String
+  pub live : Bool
+}
+
+pub fn decode_mini_app_version(v : json::Json, path : String) -> Result[MiniAppVersion, DecodeError] {
+  let _ = obj_of(v, path)?
+  let number = req_int(v, "number", path)?
+  if number <= 0L {
+    return Err(DecodeError::new(path + ".number", "expected a positive integer"))
+  }
+  Ok(MiniAppVersion::{
+    number,
+    state: req_enum(v, "state", path, ["uploading", "ready", "failed"])?,
+    commit: nullish_str(v, "commit", path)?,
+    digest: nullish_str(v, "digest", path)?,
+    has_backend: opt_bool(v, "has_backend", path)?.unwrap_or(false),
+    notes: nullish_str(v, "notes", path)?,
+    created_at: opt_str(v, "created_at", path)?.unwrap_or(""),
+    live: opt_bool(v, "live", path)?.unwrap_or(false),
+  })
+}
+
+// `miniAppDetailSchema`: the app with its Versions.
+pub fn decode_mini_app_detail(v : json::Json, path : String) -> Result[(MiniApp, Array[MiniAppVersion]), DecodeError] {
+  let app = decode_mini_app(v, path)?
+  let versions : Array[MiniAppVersion] = []
+  match v.get("versions") {
+    None | Some(json::Json::Null) => ()
+    Some(json::Json::Array(rows)) => {
+      for i, r in rows {
+        versions.push(decode_mini_app_version(r, path + ".versions[" + i.to_string() + "]")?)
+      }
+    }
+    Some(_) => return Err(DecodeError::new(path + ".versions", "expected array"))
+  }
+  Ok((app, versions))
+}
+
+// `miniAppLinkSchema` (comma/schemas.ts:2415).
+#derive(Eq, Debug)
+pub struct MiniAppLink {
+  pub token : String
+  pub url : String
+  pub created_at : String
+}
+
+pub fn decode_mini_app_link(v : json::Json, path : String) -> Result[MiniAppLink, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(MiniAppLink::{
+    token: req_str_bounded(v, "token", path, 1, 256)?,
+    url: req_str(v, "url", path)?,
+    created_at: opt_str(v, "created_at", path)?.unwrap_or(""),
+  })
+}
+
+// `miniAppLinkReadSchema`: the link, or `{link: null}` when the app has none.
+pub fn decode_mini_app_link_read(v : json::Json, path : String) -> Result[Option[MiniAppLink], DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("token") {
+    Some(_) => Ok(Some(decode_mini_app_link(v, path)?))
+    None => Ok(None)
+  }
+}
+
+// `miniAppOpenSchema` (comma/schemas.ts:2430): the app as opened, its Version and digest, who views it.
+pub struct MiniAppOpened {
+  pub app : MiniApp
+  pub version : Int64
+  pub digest : String
+  pub viewer_id : String
+  pub viewer_name : String
+  pub viewer_avatar : Option[String]
+  pub guest : Bool
+}
+
+pub fn decode_mini_app_open(v : json::Json, path : String) -> Result[MiniAppOpened, DecodeError] {
+  let _ = obj_of(v, path)?
+  let app = match v.get("app") {
+    Some(a) => decode_mini_app(a, path + ".app")?
+    None => return Err(DecodeError::new(path + ".app", "expected object"))
+  }
+  let viewer = match v.get("viewer") {
+    Some(w) => obj_of(w, path + ".viewer")?
+    None => return Err(DecodeError::new(path + ".viewer", "expected object"))
+  }
+  let version = req_int(v, "version", path)?
+  if version <= 0L {
+    return Err(DecodeError::new(path + ".version", "expected a positive integer"))
+  }
+  Ok(MiniAppOpened::{
+    app,
+    version,
+    digest: req_str_bounded(v, "digest", path, 1, 256)?,
+    viewer_id: req_str(viewer, "id", path + ".viewer")?,
+    viewer_name: req_str(viewer, "name", path + ".viewer")?,
+    viewer_avatar: nullish_str(viewer, "avatar_url", path + ".viewer")?,
+    guest: opt_bool(v, "guest", path)?.unwrap_or(false),
+  })
+}
+
+// `miniAppLinkResolveSchema`: the app a link opens and its Version.
+pub fn decode_mini_app_link_resolve(v : json::Json, path : String) -> Result[(MiniApp, Int64), DecodeError] {
+  let _ = obj_of(v, path)?
+  let app = match v.get("app") {
+    Some(a) => decode_mini_app(a, path + ".app")?
+    None => return Err(DecodeError::new(path + ".app", "expected object"))
+  }
+  Ok((app, req_int(v, "version", path)?))
+}
+
+// `miniAppSecretsSchema`.
+pub fn decode_mini_app_secrets(v : json::Json, path : String) -> Result[Array[String], DecodeError] {
+  let _ = obj_of(v, path)?
+  str_list(v, "secrets", path)
+}
+
+// --- Capabilities --------------------------------------------------------------------------------------------------
+
+// `MINI_APP_CAPABILITIES` (miniapps.ts:80): each capability, its grant (once | each | none) and its ops.
+pub let MINI_APP_CAPABILITIES : Array[(String, String, Array[String])] = [
+  ("identity.basic", "once", ["viewer"]),
+  ("ai.chat", "once", ["ai.chat", "ai.decide"]),
+  ("web.search", "once", ["web.search"]),
+  ("chat.draft", "none", ["chat.draft"]),
+  ("tasks.create", "each", ["tasks.propose"]),
+  ("files.pick", "each", ["files.pick"]),
+  ("drive.app_folder", "once", ["drive.list", "drive.read", "drive.write", "drive.delete"]),
+  ("calendar.read", "once", ["calendar.events"]),
+  ("notifications", "once", ["notify"]),
+  ("clipboard.write", "none", ["clipboard.write"]),
+  ("links.open", "each", ["links.open"]),
+  ("microphone", "once", ["microphone.devices", "microphone.watch", "microphone.start", "microphone.startChannels", "microphone.stop"]),
+  ("camera", "each", ["camera.capture"]),
+  ("location", "once", ["location.current"]),
+  ("screen.wake", "none", ["screen.keepAwake"]),
+  ("fullscreen", "none", ["screen.fullscreen"]),
+  ("clipboard.read", "each", ["clipboard.read"]),
+  ("share", "none", ["share"]),
+  ("haptics", "none", ["haptics"]),
+  ("midi", "once", ["midi.start", "midi.stop"]),
+  ("usb", "none", []),
+  ("bluetooth", "none", []),
+]
+
+// `DEVICE_CAPABILITIES` and `MAC_UNSUPPORTED` (miniapps.ts:121, :135).
+let DEVICE_CAPABILITIES : Array[String] = [
+  "microphone", "camera", "location", "screen.wake", "fullscreen", "clipboard.read", "share", "haptics", "midi", "usb", "bluetooth",
+]
+
+let MAC_UNSUPPORTED : Array[String] = ["location", "share", "haptics"]
+
+// The capability an op belongs to.
+pub fn mini_app_capability_of(op : String) -> Option[String] {
+  for c in MINI_APP_CAPABILITIES {
+    if c.2.contains(op) {
+      return Some(c.0)
+    }
+  }
+  None
+}
+
+// A capability's grant: once, each or none; None for no capability.
+pub fn mini_app_capability_grant(capability : String) -> Option[String] {
+  for c in MINI_APP_CAPABILITIES {
+    if c.0 == capability {
+      return Some(c.1)
+    }
+  }
+  None
+}
+
+// `miniAppCapabilitySupported` (miniapps.ts:152): whether this platform (mac | web | ios | android) and viewer can use
+// `capability` at all.
+pub fn mini_app_capability_supported(capability : String, platform : String, guest : Bool, link_only : Bool) -> Bool {
+  if mini_app_capability_grant(capability).is_none() {
+    return false
+  }
+  if DEVICE_CAPABILITIES.contains(capability) {
+    return platform == "web" || (platform == "mac" && !MAC_UNSUPPORTED.contains(capability))
+  }
+  if capability == "calendar.read" {
+    return platform == "mac" && !guest
+  }
+  if capability == "drive.app_folder" {
+    return !guest && !link_only
+  }
+  if guest && capability == "tasks.create" {
+    return false
+  }
+  true
+}
+
+// `miniAppErrorCode` (miniapps.ts:352): the app's error for a refusal the server or the core answered.
+pub fn mini_app_error_code(code : String, status : Option[Int]) -> String {
+  let own = ["app_paused", "not_granted", "signup_required", "rate_limited", "not_found", "quota_exceeded", "unsupported", "denied"]
+  if own.contains(code) {
+    return code
+  }
+  if code == "version_conflict" || code == "conflict" {
+    return "conflict"
+  }
+  if code == "temporarily_unavailable" || code == "network" || code == "network_unavailable" || code == "timeout" || code == "unavailable" {
+    return "unavailable"
+  }
+  if code == "invalid" || code == "invalid_params" {
+    return "invalid"
+  }
+  match status {
+    Some(404) => "not_found"
+    Some(400) | Some(422) => "invalid"
+    _ => "failed"
+  }
+}
+
+// --- What an invocation answers ------------------------------------------------------------------------------------
+
+// `MiniAppInvokeResult`: done with a value; refused with the app's error code; a grant the viewer gives first (once);
+// a confirm the viewer makes for this call (each); or the host's to do (the core allowed it).
+#derive(Debug)
+pub enum MiniAppAnswer {
+  Done(json::Json)
+  Refused(String, String)
+  NeedsGrant(String)
+  NeedsConfirm(String, String, json::Json)
+  ForHost(String, json::Json)
+}
+
+pub fn mini_app_answer_json(a : MiniAppAnswer) -> json::Json {
+  match a {
+    MiniAppAnswer::Done(v) => jobj([("status", jstr("done")), ("value", v)])
+    MiniAppAnswer::Refused(code, message) => jobj([("status", jstr("error")), ("code", jstr(code)), ("message", jstr(message))])
+    MiniAppAnswer::NeedsGrant(c) => jobj([("status", jstr("grant")), ("capability", jstr(c))])
+    MiniAppAnswer::NeedsConfirm(c, op, args) => jobj([("status", jstr("confirm")), ("capability", jstr(c)), ("op", jstr(op)), ("args", args)])
+    MiniAppAnswer::ForHost(op, args) => jobj([("status", jstr("host")), ("op", jstr(op)), ("args", args)])
+  }
+}
+
+// Bytes as the frame takes them back (`{"$bytes": base64}`, as the iOS host's bundle files).
+pub fn mini_app_bytes_json(b : Bytes) -> json::Json {
+  jobj([("$bytes", jstr(base64::encode(b)))])
+}
+
+// --- Argument checks (`#checkArgs`, miniapps.ts:1581) ----------------------------------------------------------
+
+fn text_arg(args : json::Json, name : String, max : Int) -> Bool {
+  match args.get(name) {
+    Some(json::Json::Str(s)) => s.length() <= max
+    _ => false
+  }
+}
+
+fn absent(args : json::Json, name : String) -> Bool {
+  match args.get(name) {
+    None => true
+    _ => false
+  }
+}
+
+fn int_arg(args : json::Json, name : String) -> Option[Int64] {
+  match args.get(name) {
+    Some(json::Json::Int(i)) => Some(i)
+    Some(json::Json::Float(f)) => if f == f.floor() && f.abs() < 9007199254740992.0 { Some(f.to_int64()) } else { None }
+    _ => None
+  }
+}
+
+fn trimmed_nonempty(args : json::Json, name : String) -> Bool {
+  match args.get(name) {
+    Some(json::Json::Str(s)) => s.trim() != ""
+    _ => false
+  }
+}
+
+// Whether `value` is an https URL without credentials (`httpsUrl`, miniapps.ts:70).
+pub fn mini_app_https_url(value : String) -> Bool {
+  if !value.starts_with("https://") {
+    return false
+  }
+  let rest = value.slice(8, value.length())
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 || c == 35 {
+      end = i
+      break
+    }
+  }
+  let authority = rest.slice(0, end)
+  authority != "" && !authority.contains("@") && !authority.contains(" ")
+}
+
+fn decision_key(k : String) -> Bool {
+  if k.length() < 1 || k.length() > 64 {
+    return false
+  }
+  for i in 0..<k.length() {
+    let c = k.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn decision_text(v : Option[json::Json]) -> Bool {
+  match v {
+    Some(json::Json::Str(s)) => s.trim() != ""
+    _ => false
+  }
+}
+
+fn only_keys(o : json::Json, keys : Array[String]) -> Bool {
+  match o {
+    json::Json::Object(m) => {
+      for k in m.keys() {
+        if !keys.contains(k) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+// `miniAppDecisionRequestSchema` (comma/schemas.ts:2529).
+fn decision_request(args : json::Json) -> Bool {
+  if !only_keys(args, ["state", "questions"]) {
+    return false
+  }
+  match args.get("state") {
+    Some(json::Json::Str(_)) | Some(json::Json::Object(_)) | Some(json::Json::Array(_)) => ()
+    _ => return false
+  }
+  let qs = match args.get("questions") {
+    Some(json::Json::Object(m)) => m
+    _ => return false
+  }
+  if qs.len() < 1 || qs.len() > 8 {
+    return false
+  }
+  for e in qs.entries() {
+    let (k, q) = e
+    if !decision_key(k) {
+      return false
+    }
+    let kind = match q.get("type") {
+      Some(json::Json::Str(t)) => t
+      _ => return false
+    }
+    if !decision_text(q.get("instructions")) {
+      return false
+    }
+    if kind == "choice" {
+      if !only_keys(q, ["type", "instructions", "criteria"]) {
+        return false
+      }
+      match q.get("criteria") {
+        Some(json::Json::Object(c)) => {
+          if c.len() < 2 || c.len() > 32 {
+            return false
+          }
+          for ce in c.entries() {
+            if !decision_key(ce.0) || !decision_text(Some(ce.1)) {
+              return false
+            }
+          }
+        }
+        _ => return false
+      }
+    } else if kind == "noul" {
+      if !only_keys(q, ["type", "instructions", "criteria"]) {
+        return false
+      }
+      match q.get("criteria") {
+        None => ()
+        Some(c) =>
+        if !only_keys(c, ["true", "false"]) || !decision_text(c.get("true")) || !decision_text(c.get("false")) {
+          return false
+        }
+      }
+    } else if kind == "score" {
+      if !only_keys(q, ["type", "instructions", "criteria"]) {
+        return false
+      }
+      match q.get("criteria") {
+        Some(json::Json::Array(xs)) => {
+          if xs.length() < 2 || xs.length() > 10 {
+            return false
+          }
+          for x in xs {
+            if !decision_text(Some(x)) {
+              return false
+            }
+          }
+        }
+        _ => return false
+      }
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+// An ISO time's comparable form (`YYYY-MM-DDTHH:MM:SS…Z` or a date): None when it is not one.
+fn iso_key(s : String) -> Option[String] {
+  if s.length() < 10 || s.length() > 64 {
+    return None
+  }
+  for i in 0..<10 {
+    let c = s.code_unit_at(i)
+    let digit = c >= 48 && c <= 57
+    if (i == 4 || i == 7) != (c == 45) || (i != 4 && i != 7 && !digit) {
+      return None
+    }
+  }
+  Some(s)
+}
+
+// Whether a drive path stays inside the app's folder.
+fn drive_path(args : json::Json, op : String) -> Bool {
+  let path = match args.get("path") {
+    Some(json::Json::Str(p)) => p
+    _ => return false
+  }
+  if path.length() > 1024 || path.contains("\\") {
+    return false
+  }
+  let mut stripped = path
+  while stripped.starts_with("/") {
+    stripped = stripped.slice(1, stripped.length())
+  }
+  for part in stripped.split("/") {
+    if part == ".." || part == "." {
+      return false
+    }
+  }
+  op == "drive.list" || stripped != ""
+}
+
+// Why an op's args cannot be used (the message of an `invalid`), or None when they can.
+pub fn mini_app_check_args(op : String, args : json::Json) -> Option[String] {
+  if op == "ai.decide" {
+    if comma_json_size(args) <= 12 * 1024 && decision_request(args) { None } else { Some("Use state and 1 to 8 typed questions within 12 KiB.") }
+  } else if op == "web.search" {
+    if text_arg(args, "query", 2000) && trimmed_nonempty(args, "query") { None } else { Some("query must contain 1 to 2,000 characters.") }
+  } else if op == "ai.chat" {
+    match args.get("messages") {
+      Some(json::Json::Array(xs)) => {
+        if xs.length() < 1 || xs.length() > 100 {
+          return Some("messages is a list")
+        }
+        for x in xs {
+          let role_ok = match x.get("role") {
+            Some(json::Json::Str(r)) => r == "user" || r == "assistant" || r == "system"
+            _ => false
+          }
+          if !role_ok || !text_arg(x, "content", 100000) || !only_keys(x, ["role", "content"]) {
+            return Some("messages is a list")
+          }
+        }
+        None
+      }
+      _ => Some("messages is a list")
+    }
+  } else if op == "chat.draft" || op == "tasks.propose" {
+    if text_arg(args, "text", 4000) && trimmed_nonempty(args, "text") { None } else { Some("text is required") }
+  } else if op == "clipboard.write" {
+    if text_arg(args, "text", 100000) { None } else { Some("text is required") }
+  } else if op == "microphone.startChannels" {
+    let count = match int_arg(args, "channelCount") {
+      Some(c) => if c >= 1L && c <= 32L { c } else { return Some("channelCount must be an integer from 1 to 32.") }
+      None => return Some("channelCount must be an integer from 1 to 32.")
+    }
+    match args.get("channels") {
+      None => ()
+      Some(json::Json::Array(xs)) => {
+        if xs.length() == 0 || xs.length().to_int64() > count {
+          return Some("channels must contain unique input indices below channelCount.")
+        }
+        let seen : Array[Int64] = []
+        for x in xs {
+          match x {
+            json::Json::Int(i) =>
+            if i < 0L || i >= count || seen.contains(i) {
+              return Some("channels must contain unique input indices below channelCount.")
+            } else {
+              seen.push(i)
+            }
+            _ => return Some("channels must contain unique input indices below channelCount.")
+          }
+        }
+      }
+      Some(_) => return Some("channels must contain unique input indices below channelCount.")
+    }
+    if absent(args, "deviceId") || text_arg(args, "deviceId", 512) { None } else { Some("deviceId is a string of up to 512 characters.") }
+  } else if op == "microphone.start" {
+    if absent(args, "deviceId") || text_arg(args, "deviceId", 512) { None } else { Some("deviceId is a string of up to 512 characters.") }
+  } else if op == "microphone.stop" || op == "midi.stop" {
+    if int_arg(args, "stream").is_some() { None } else { Some("stream is required") }
+  } else if op == "camera.capture" {
+    match args.get("facing") {
+      None => None
+      Some(json::Json::Str(f)) => if f == "user" || f == "environment" { None } else { Some("facing is user or environment") }
+      _ => Some("facing is user or environment")
+    }
+  } else if op == "screen.keepAwake" || op == "screen.fullscreen" {
+    match args.get("on") {
+      Some(json::Json::Bool(_)) => None
+      _ => Some("on is true or false")
+    }
+  } else if op == "share" {
+    if (!absent(args, "title") && !text_arg(args, "title", 200)) || (!absent(args, "text") && !text_arg(args, "text", 4000)) || (!absent(args, "url") && !text_arg(args, "url", 4000)) {
+      return Some("title, text and url are strings")
+    }
+    if absent(args, "title") && absent(args, "text") && absent(args, "url") {
+      return Some("Share a title, text or url.")
+    }
+    match args.get_str("url") {
+      Some(u) => if mini_app_https_url(u) { None } else { Some("Only https links are shared.") }
+      None => None
+    }
+  } else if op == "haptics" {
+    match args.get("pattern") {
+      Some(json::Json::Array(xs)) => {
+        if xs.length() < 1 || xs.length() > 10 {
+          return Some("pattern is 1 to 10 durations of at most 5 seconds in total")
+        }
+        let mut sum = 0L
+        for x in xs {
+          match x {
+            json::Json::Int(ms) => {
+              if ms < 0L || ms > 5000L {
+                return Some("pattern is 1 to 10 durations of at most 5 seconds in total")
+              }
+              sum = sum + ms
+            }
+            _ => return Some("pattern is 1 to 10 durations of at most 5 seconds in total")
+          }
+        }
+        if sum <= 5000L { None } else { Some("pattern is 1 to 10 durations of at most 5 seconds in total") }
+      }
+      _ => Some("pattern is 1 to 10 durations of at most 5 seconds in total")
+    }
+  } else if op == "notify" {
+    if text_arg(args, "title", 200) && (absent(args, "body") || text_arg(args, "body", 1000)) { None } else { Some("title is required") }
+  } else if op == "links.open" {
+    if !text_arg(args, "url", 4000) {
+      return Some("url is required")
+    }
+    if mini_app_https_url(args.get_str("url").unwrap_or("")) { None } else { Some("Only https links open.") }
+  } else if op == "drive.list" || op == "drive.read" || op == "drive.write" || op == "drive.delete" {
+    if !drive_path(args, op) {
+      return Some("path is a path inside the app's folder")
+    }
+    if op != "drive.write" {
+      return None
+    }
+    match args.get("data") {
+      Some(json::Json::Str(_)) => None
+      Some(json::Json::Object(o)) => if o.get("$bytes").is_some() { None } else { Some("data is text or bytes") }
+      _ => Some("data is text or bytes")
+    }
+  } else if op == "calendar.events" {
+    match (iso_key(args.get_str("from").unwrap_or("")), iso_key(args.get_str("to").unwrap_or(""))) {
+      (Some(f), Some(t)) => if t > f { None } else { Some("from and to are ISO times at most 366 days apart") }
+      _ => Some("from and to are ISO times at most 366 days apart")
+    }
+  } else if op == "files.pick" {
+    match args.get("accept") {
+      None => ()
+      Some(json::Json::Array(xs)) => {
+        if xs.length() > 20 {
+          return Some("accept is a list of types")
+        }
+        for x in xs {
+          match x {
+            json::Json::Str(s) => if s.length() > 100 { return Some("accept is a list of types") }
+            _ => return Some("accept is a list of types")
+          }
+        }
+      }
+      Some(_) => return Some("accept is a list of types")
+    }
+    match args.get("multiple") {
+      None | Some(json::Json::Bool(_)) => None
+      _ => Some("multiple is true or false")
+    }
+  } else {
+    None
+  }
+}
+
+// `toUpperCase` for the ASCII letters (an HTTP method).
+pub fn ascii_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 97 && c <= 122 {
+      sb.write_byte((c - 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+// The UTF-8 size of a value's JSON text.
+pub fn comma_json_size(v : json::Json) -> Int {
+  encode(v).to_bytes().length()
+}
+
+// A storage key: 1–256 letters, digits and `._/-`, starting with a letter or digit (`KEY`, miniapps.ts:169).
+pub fn mini_app_storage_key(k : String) -> Bool {
+  if k.length() < 1 || k.length() > 256 {
+    return false
+  }
+  for i in 0..<k.length() {
+    let c = k.code_unit_at(i)
+    let alnum = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+    if !alnum && (i == 0 || (c != 46 && c != 95 && c != 47 && c != 45)) {
+      return false
+    }
+  }
+  true
+}
+
+// --- The bundle ----------------------------------------------------------------------------------------------------
+
+// `MIME` (miniapps.ts:387).
+let MINI_APP_MIME : Array[(String, String)] = [
+  ("html", "text/html"), ("htm", "text/html"), ("js", "text/javascript"), ("mjs", "text/javascript"), ("css", "text/css"),
+  ("json", "application/json"), ("map", "application/json"), ("svg", "image/svg+xml"), ("png", "image/png"),
+  ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp"), ("avif", "image/avif"),
+  ("ico", "image/x-icon"), ("woff", "font/woff"), ("woff2", "font/woff2"), ("ttf", "font/ttf"), ("otf", "font/otf"),
+  ("txt", "text/plain"), ("md", "text/markdown"), ("wasm", "application/wasm"), ("mp3", "audio/mpeg"),
+  ("wav", "audio/wav"), ("ogg", "audio/ogg"), ("mp4", "video/mp4"), ("webm", "video/webm"),
+]
+
+// `miniAppMime`: a bundle file's type by its extension.
+pub fn mini_app_mime(path : String) -> String {
+  let mut dot = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 46 {
+      dot = i
+    }
+  }
+  let ext = ascii_lower(path.slice(dot + 1, path.length()))
+  for m in MINI_APP_MIME {
+    if m.0 == ext {
+      return m.1
+    }
+  }
+  "application/octet-stream"
+}
+
+// A file of a bundle: its path relative to `dist/`, its type and its bytes.
+pub struct MiniAppFile {
+  pub path : String
+  pub mime : String
+  pub data : Bytes
+}
+
+// `untarMiniAppBundle` (miniapps.ts:426): the regular files of an uncompressed ustar archive. A path that leaves the
+// archive (absolute, `..`, a drive letter) and anything that is not a regular file are skipped; a malformed or
+// truncated header, a bad checksum, or more than 64 MiB or 10,000 entries fail the bundle.
+pub fn untar_mini_app_bundle(archive : Bytes) -> Result[Array[MiniAppFile], String] {
+  let limits = tar::Limits::{ ..tar::Limits::default(), max_entries: MINI_APP_BUNDLE_MAX_FILES, max_entry_size: MINI_APP_BUNDLE_CACHE_BYTES.to_int64() }
+  let entries = match tar::read_all_with_limits(archive, limits) {
+    Ok(es) => es
+    Err(e) => return Err(tar::error_message(e))
+  }
+  let out : Array[MiniAppFile] = []
+  for e in entries {
+    let t = e.header.typeflag
+    if t != tar::type_reg() && t != tar::type_reg_a() {
+      continue
+    }
+    let name = e.header.name
+    // (TS: an absolute path or one with `..` is skipped, not cleaned)
+    if name.starts_with("/") || name.starts_with("\\") {
+      continue
+    }
+    match tar::clean_extract_path(name) {
+      Ok(p) => out.push(MiniAppFile::{ path: p, mime: mini_app_mime(p), data: e.data })
+      Err(_) => continue
+    }
+  }
+  Ok(out)
+}
+
+// The bytes a bundle's files hold.
+pub fn mini_app_bundle_size(files : Array[MiniAppFile]) -> Int {
+  let mut n = 0
+  for f in files {
+    n = n + f.data.length()
+  }
+  n
+}
+
+// A bundle as the runtime takes it: its files, `index.html` among them (miniapps.ts:1309).
+pub fn mini_app_bundle(archive : Bytes) -> Result[Array[MiniAppFile], String] {
+  let files = untar_mini_app_bundle(archive)?
+  if mini_app_bundle_file(files, "index.html").is_none() {
+    return Err("The bundle has no index.html.")
+  }
+  Ok(files)
+}
+
+// A bundle's file by its path (a leading `/` and `./` ignored).
+pub fn mini_app_bundle_file(files : Array[MiniAppFile], path : String) -> Option[MiniAppFile] {
+  let mut p = path
+  while p.starts_with("/") {
+    p = p.slice(1, p.length())
+  }
+  if p.starts_with("./") {
+    p = p.slice(2, p.length())
+  }
+  for f in files {
+    if f.path == p {
+      return Some(f)
+    }
+  }
+  None
+}
+
+// A bundle made of `files` (path, text): an uncompressed ustar archive, as the server serves one (the demo's app and
+// tests).
+pub fn mini_app_pack(files : Array[(String, String)]) -> Bytes {
+  let entries : Array[tar::Entry] = []
+  for f in files {
+    let data = f.1.to_bytes()
+    entries.push(tar::Entry::new(tar::Header::new(f.0, data.length().to_int64()), data))
+  }
+  match tar::write_all(entries) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}

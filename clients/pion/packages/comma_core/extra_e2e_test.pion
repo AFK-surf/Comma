@@ -1,0 +1,194 @@
+// End-to-end runs of Settings' areas and People through `FakeHost` (the host, its gate, the server's scripted answers):
+// each area read when shown, each change one request on the real path with the real body, the answer replacing what
+// is shown, a refusal kept as the failed change, and nothing of an account kept for the next. No network, no sleep.
+
+import "comma_protocol"
+
+fn wx_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"), "bootstrap asked")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "task list asked")
+  h
+}
+
+fn wx_body(h : FakeHost, method : String, prefix : String) -> String {
+  match h.find(method, prefix) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => {
+      debug_assert(false, "no " + method + " " + prefix)
+      ""
+    }
+  }
+}
+
+let WX_NO_CATALOG : comma_protocol::LabelCatalog = comma_protocol::LabelCatalog::{ auto: false, labels: [], colors: [], pending: -1, updated_at: None }
+
+let WX_NO_SUMMARY : comma_protocol::BillingSummary = comma_protocol::BillingSummary::{ current_credits: -1L, non_llm_credits: 0L, workspace_kind: None, org_name: None, managed_by_org: false, subscription: None }
+
+let WX_NO_BRIEFING : comma_protocol::BriefingSettings = comma_protocol::BriefingSettings::{ member_mode: false, auto_sources: false, schedule_on: false, hour: -1, minute: -1, timezone: "", sources: [] }
+
+fn wx(c : ExtraCmd) -> CoreCmd {
+  CoreCmd::Extra(c)
+}
+
+let WX_CATALOG : String = "{\"approval_policy\":\"ask\",\"labels\":[{\"id\":\"lb1\",\"name\":\"Bug\",\"color\":\"#EF4444\",\"created_at\":1719900000}],\"proposals\":[{\"id\":\"p1\",\"op\":\"create\",\"status\":\"pending\"}],\"colors\":[\"#EF4444\"]}"
+
+test "settings e2e: Labels read the catalog; create, rename, delete each answer the catalog; a refused policy goes back" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("labels")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-labels", 200, WX_CATALOG), "catalog read")
+  let c = h.core.extra().labels.unwrap_or(WX_NO_CATALOG)
+  debug_assert(c.labels.length() == 1 && c.labels[0].name == "Bug" && c.pending == 1 && !c.auto, "catalog shown")
+  h.cmd(wx(ExtraCmd::CreateLabel("Design", "#8B5CF6", "")))
+  debug_assert(wx_body(h, "POST", "/v1/comma/groups/g_1/task-labels") == "{\"name\":\"Design\",\"color\":\"#8B5CF6\"}", "create body")
+  debug_assert(h.core.extra().busy.contains("label:new"), "busy while it goes")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/task-labels", 200, "{\"labels\":[{\"id\":\"lb1\",\"name\":\"Bug\",\"color\":\"#EF4444\"},{\"id\":\"lb2\",\"name\":\"Design\",\"color\":\"#8B5CF6\"}]}"), "created")
+  debug_assert(h.core.extra().labels.unwrap_or(WX_NO_CATALOG).labels.length() == 2 && h.core.extra().busy.length() == 0, "the answer replaces the catalog")
+  h.cmd(wx(ExtraCmd::UpdateLabel("lb2", "Design system", "", "UI work")))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/groups/g_1/task-labels/lb2") == "{\"name\":\"Design system\",\"description\":\"UI work\"}", "update body")
+  debug_assert(h.respond("PATCH", "/v1/comma/groups/g_1/task-labels/lb2", 200, "{\"labels\":[{\"id\":\"lb2\",\"name\":\"Design system\",\"color\":\"#8B5CF6\",\"description\":\"UI work\"}]}"), "updated")
+  h.cmd(wx(ExtraCmd::DeleteLabel("lb2")))
+  debug_assert(h.respond("DELETE", "/v1/comma/groups/g_1/task-labels/lb2", 200, "{\"labels\":[]}"), "deleted")
+  debug_assert(h.core.extra().labels.unwrap_or(WX_NO_CATALOG).labels.length() == 0, "gone")
+  // (a policy shows at once; refused, it fails and the catalog is read again)
+  h.cmd(wx(ExtraCmd::SetLabelPolicy(true)))
+  debug_assert(h.core.extra().labels.unwrap_or(WX_NO_CATALOG).auto, "auto at once")
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/groups/g_1/task-labels/policy") == "{\"approval_policy\":\"auto\"}", "policy body")
+  debug_assert(h.respond("PATCH", "/v1/comma/groups/g_1/task-labels/policy", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"no\"}}"), "refused")
+  debug_assert(h.core.extra().failed == Some(("label:policy", "forbidden")), "the failed change")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-labels", 200, WX_CATALOG), "read again")
+  debug_assert(!h.core.extra().labels.unwrap_or(WX_NO_CATALOG).auto, "back to the saved policy")
+}
+
+test "settings e2e: Archived and Shared tasks page by 50, an unarchived or stopped Task leaves its list" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("archived")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=only&limit=50", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"archived\",\"title\":\"Old\",\"archived_at\":1719500000,\"archived_from_status\":\"completed\",\"updated_at\":1719500001}],\"has_more\":true,\"next_cursor\":\"c2\"}"), "first page")
+  debug_assert(h.core.extra().archived.unwrap_or([]).length() == 1 && h.core.extra().archived_more, "a page and more")
+  h.cmd(wx(ExtraCmd::MoreArchived))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=only&limit=50&cursor=c2", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t2\",\"kind\":\"agent_task\",\"status\":\"archived\",\"title\":\"Older\",\"updated_at\":5}],\"has_more\":false}"), "next page")
+  debug_assert(h.core.extra().archived.unwrap_or([]).length() == 2 && !h.core.extra().archived_more, "joined")
+  h.cmd(wx(ExtraCmd::Unarchive("t1")))
+  debug_assert(wx_body(h, "POST", "/v1/comma/groups/g_1/conversations/t1/unarchive") == "{\"expected_updated_at\":1719500001}", "unarchive names the version it saw")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t1/unarchive", 200, "{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"completed\",\"title\":\"Old\"}"), "unarchived")
+  debug_assert(h.core.extra().archived.unwrap_or([]).length() == 1, "left the list")
+  h.cmd(wx(ExtraCmd::Open("shared")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-shares", 200, "{\"data\":[{\"conversation\":{\"id\":\"t9\",\"title\":\"Shared\"},\"shared_at\":1719990000,\"artifact_count\":2}],\"has_more\":false,\"next_cursor\":null}"), "shares read")
+  debug_assert(h.core.extra().shared.unwrap_or([])[0].artifact_count == 2L, "shown")
+  h.cmd(wx(ExtraCmd::StopSharing("t9")))
+  debug_assert(h.respond("DELETE", "/v1/comma/groups/g_1/conversations/t9/share", 200, "{\"revoked\":true}"), "stopped")
+  debug_assert(h.core.extra().shared.unwrap_or([]).length() == 0, "left the list")
+}
+
+test "settings e2e: Privacy lists the open sessions, this one first; a sign-out leaves the list and it is read again" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("privacy")))
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"session_id\":\"s_1\",\"expires_at\":2000000000}"), "this session")
+  debug_assert(h.respond("GET", "/v1/comma/auth/sessions?limit=100", 200, "{\"data\":[{\"id\":\"s_2\",\"device_label\":\"iPhone\",\"last_seen_at\":200},{\"id\":\"s_1\",\"device_label\":\"Mac\",\"last_seen_at\":100},{\"id\":\"s_old\",\"revoked_at\":5}],\"has_more\":true,\"next_cursor\":\"n2\"}"), "page 1")
+  debug_assert(h.respond("GET", "/v1/comma/auth/sessions?limit=100&cursor=n2", 200, "{\"data\":[{\"id\":\"s_3\",\"device_label\":\"Chrome\",\"last_seen_at\":300}],\"has_more\":false}"), "page 2")
+  let rows = h.core.extra().sessions.unwrap_or([])
+  debug_assert(rows.length() == 3 && rows[0].id == "s_1" && rows[0].current && rows[1].id == "s_3" && rows[2].id == "s_2", "this one first, then the most recent; the revoked one gone")
+  h.cmd(wx(ExtraCmd::RevokeSession("s_3")))
+  debug_assert(h.core.extra().sessions.unwrap_or([]).length() == 2, "gone at once")
+  debug_assert(h.respond("DELETE", "/v1/comma/auth/sessions/s_3", 404, "{\"error\":{\"code\":\"not_found\"}}"), "already gone is what was asked")
+  debug_assert(h.core.extra().failed == None && h.has_request("GET", "/v1/comma/auth/session"), "no failure; read again")
+  h.cmd(wx(ExtraCmd::RevokeOtherSessions))
+  debug_assert(wx_body(h, "POST", "/v1/comma/auth/sessions/revoke-all") == "{\"keep_current\":true}", "keeps this one")
+}
+
+test "settings e2e: the account's deletion mails a code, then sends its six digits; the session ends with it" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::DeleteAccount("123456")))
+  debug_assert(!h.has_request("POST", "/v1/comma/me/account-deletion"), "nothing before a code was mailed")
+  h.cmd(wx(ExtraCmd::RequestDeletionCode))
+  debug_assert(h.respond("POST", "/v1/comma/me/account-deletion/code", 200, "{\"challenge_id\":\"del_1\"}"), "code mailed")
+  debug_assert(h.core.extra().deletion == Some("del_1"), "its challenge")
+  h.cmd(wx(ExtraCmd::DeleteAccount("12ab56")))
+  debug_assert(h.core.extra().failed == Some(("deletion:delete", "invalid_code")), "six digits only")
+  h.cmd(wx(ExtraCmd::DeleteAccount("123456")))
+  debug_assert(wx_body(h, "POST", "/v1/comma/me/account-deletion") == "{\"challenge_id\":\"del_1\",\"code\":\"123456\"}", "delete body")
+  debug_assert(h.respond("POST", "/v1/comma/me/account-deletion", 200, "{\"deleted\":true}"), "deleted")
+  debug_assert(h.core.lease().is_none(), "the session ended")
+}
+
+test "settings e2e: Usage & billing reads the balance and plans; the portal's page opens once; a code is redeemed" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("usage")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 200, "{\"billing_account_id\":\"ba\",\"current_credits\":\"1200\",\"workspace_kind\":\"team\",\"active_subscription\":{\"package_code\":\"pro\",\"package_version\":\"1\",\"status\":\"active\",\"source_id\":\"s\"},\"active_grants\":[]}"), "summary")
+  debug_assert(h.respond("GET", "/v1/comma/billing/plans", 200, "{\"data\":[{\"plan_key\":\"pro\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000}]}"), "plans")
+  let v = h.core.extra()
+  debug_assert(v.summary.unwrap_or(WX_NO_SUMMARY).current_credits == 1200L && v.plans.length() == 1 && v.team, "balance (digits), plans, a Team workspace")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/task-request-blocks"), "a Team workspace's blocked people are read")
+  h.cmd(wx(ExtraCmd::OpenBillingPortal))
+  debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/billing/portal").contains("/v1/comma/billing/stripe/checkout/return?environment="), "the return page")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/billing/portal", 200, "{\"id\":\"b\",\"provider\":\"stripe\",\"url\":\"https://billing.example.com/p\"}"), "portal")
+  debug_assert(h.core.extra().page == Some((1, "https://billing.example.com/p")), "the page to open")
+  h.cmd(wx(ExtraCmd::Redeem("CODE-1")))
+  debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/billing/redeem").contains("\"code\":\"CODE-1\""), "redeem body")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/billing/redeem", 200, "{}"), "redeemed")
+  debug_assert(h.core.extra().redeemed == "ok" && h.has_request("GET", "/v1/comma/workspaces/ws_1/billing/summary"), "the balance read again")
+}
+
+test "settings e2e: People merge grants and targets; a mode change, a revoke and a request go on their paths" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("people")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/task-request-grants", 200, "[{\"id\":\"gr1\",\"status\":\"active\",\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"grantee\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"created_at\":1},{\"id\":\"gr0\",\"status\":\"revoked\",\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"grantee\":{\"id\":\"u_x\",\"name\":\"X\",\"email\":null},\"created_at\":1}]"), "grants")
+  debug_assert(h.respond("GET", "/v1/comma/task-request-targets?workspace_id=ws_1", 200, "{\"data\":[{\"grant_id\":\"gt1\",\"workspace\":{\"id\":\"w2\",\"name\":\"Kai's\",\"owner\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"}},\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"sent_today\":0,\"pending\":0}]}"), "targets")
+  let cs = h.core.extra().contacts.unwrap_or([])
+  debug_assert(cs.length() == 1 && cs[0].sends == Some(("gr1", false)) && cs[0].receives == Some("gt1"), "one person, both ways; a revoked grant is no one")
+  h.cmd(wx(ExtraCmd::SetRequestMode("gr1", true)))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/task-request-grants/gr1") == "{\"mode\":\"auto_accept\"}", "mode body")
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/task-request-grants/gr1", 200, "{}"), "mode saved")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/task-request-grants"), "people read again")
+  h.cmd(wx(ExtraCmd::SendRequest("gt1", "key-1", "Please review the deck")))
+  debug_assert(wx_body(h, "POST", "/v1/comma/task-request-targets/gt1/requests") == "{\"content\":\"Please review the deck\",\"client_request_id\":\"key-1\",\"sender_workspace_id\":\"ws_1\"}", "request body")
+  h.cmd(wx(ExtraCmd::RevokeGrant("gr1")))
+  debug_assert(h.has_request("DELETE", "/v1/comma/workspaces/ws_1/task-request-grants/gr1"), "revoke")
+}
+
+test "settings e2e: Briefing and Model & API save what was chosen; preferences are kept on the device; a sign-out forgets the areas" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/recommendations", 200, "{\"state\":\"fresh\",\"snapshot\":null,\"settings\":{\"relevanceMode\":\"generic\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":null,\"sourceRevision\":1,\"sources\":[]}}"), "briefing")
+  h.cmd(wx(ExtraCmd::SetBriefing("time", "07:30")))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/recommendations/settings") == "{\"schedule\":{\"hour\":7,\"minute\":30}}", "time patch")
+  debug_assert(h.core.extra().briefing.unwrap_or(WX_NO_BRIEFING).hour == 7, "shown at once")
+  h.cmd(wx(ExtraCmd::Open("models")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}}}"), "agents")
+  h.cmd(wx(ExtraCmd::SetModel("router", "gpt-x", "pf1")))
+  debug_assert(wx_body(h, "PUT", "/v1/comma/workspaces/ws_1/agents/ag_r/model") == "{\"selection\":{\"kind\":\"catalog\",\"model\":\"gpt-x\",\"reasoning_effort\":null,\"allow_paid\":false,\"profile_id\":\"pf1\"}}", "router model body")
+  h.cmd(wx(ExtraCmd::SetReplyStyle("concise")))
+  debug_assert(wx_body(h, "PUT", "/v1/comma/workspaces/ws_1/reply-style") == "{\"reply_style\":\"concise\"}", "reply style body")
+  h.cmd(wx(ExtraCmd::SetPref("fontSize", "large")))
+  let kept = h.store.get(PREFS_KEY).unwrap_or("")
+  debug_assert(kept == "[[\"fontSize\",\"large\"]]", "kept on the device: \{kept}")
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  let v = h.core.extra()
+  debug_assert(v.briefing == None && v.models == None, "nothing of the account kept")
+  debug_assert(v.prefs.length() == 1, "the device's preferences stay")
+}
+
+test "settings e2e: the email changes in three steps, each under the challenge the step before answered" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::SendNewEmailCode("new@example.com", "123456")))
+  debug_assert(!h.has_request("POST", "/v1/comma/me/email-change/new-email-code"), "nothing before the first code")
+  h.cmd(wx(ExtraCmd::RequestEmailCode))
+  debug_assert(wx_body(h, "POST", "/v1/comma/me/email-change/code") == "{}", "first code")
+  debug_assert(h.respond("POST", "/v1/comma/me/email-change/code", 200, "{\"challenge_id\":\"em_1\"}"), "mailed")
+  debug_assert(h.core.extra().email_step == 1, "step 1")
+  h.cmd(wx(ExtraCmd::SendNewEmailCode(" new@example.com ", "123456")))
+  debug_assert(wx_body(h, "POST", "/v1/comma/me/email-change/new-email-code") == "{\"email\":\"new@example.com\",\"challenge_id\":\"em_1\",\"code\":\"123456\"}", "new address body")
+  debug_assert(h.respond("POST", "/v1/comma/me/email-change/new-email-code", 200, "{\"challenge_id\":\"em_2\"}"), "second code")
+  h.cmd(wx(ExtraCmd::ConfirmEmail("654321")))
+  debug_assert(wx_body(h, "POST", "/v1/comma/me/email-change") == "{\"challenge_id\":\"em_2\",\"code\":\"654321\"}", "confirm body")
+  debug_assert(h.respond("POST", "/v1/comma/me/email-change", 200, "{\"user\":{\"id\":\"u_1\",\"email\":\"new@example.com\"}}"), "changed")
+  debug_assert(h.core.extra().email_step == 3 && h.has_request("GET", "/v1/comma/me/profile"), "done; the profile read again")
+}

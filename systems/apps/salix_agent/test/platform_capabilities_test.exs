@@ -29,7 +29,7 @@ defmodule SalixAgent.PlatformCapabilitiesTest do
           do: %{"name" => name, "callable" => true, "helpable" => true}
 
     config = %{role: "router", tool_specs: [], tool_disclosure: %{"tools" => entries}}
-    ctx = %{trusted_origin: %{"provider" => "telegram"}}
+    ctx = %{acting: {:person, %{"provider" => "telegram"}, nil}}
     scoped = PlatformCapabilities.scope_config(config, ctx)
     assert Enum.map(scoped.tool_disclosure["tools"], & &1["name"]) == ["fs.read_file"]
     # Even a stale full disclosure cannot bypass the current source gate.

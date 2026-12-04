@@ -1,0 +1,78 @@
+// The client cache: one writer (the core, through its `StorePut` / `StoreDelete` / `StoreDeletePrefix` effects, in
+// order) and a cold-start read of everything (`entries`, handed to the core as `Input::Start`). Two stores: memory
+// (tests, wasm32 until its OPFS store) and the system SQLite (desktop), one `kv` table in WAL mode.
+
+pub trait KvStore {
+  get(self : Self, key : String) -> Option[String]
+  put(self : Self, key : String, value : String) -> Result[Unit, String]
+  delete(self : Self, key : String) -> Result[Unit, String]
+  delete_prefix(self : Self, prefix : String) -> Result[Unit, String]
+  entries(self : Self) -> Array[(String, String)]
+}
+
+pub struct MemoryStore {
+  map : Map[String, String]
+}
+
+pub fn MemoryStore::new() -> MemoryStore {
+  MemoryStore::{ map: Map::new() }
+}
+
+impl KvStore for MemoryStore {
+  fn get(self : MemoryStore, key : String) -> Option[String] {
+    self.map.get(key)
+  }
+
+  fn put(self : MemoryStore, key : String, value : String) -> Result[Unit, String] {
+    self.map.set(key, value)
+    Ok(())
+  }
+
+  fn delete(self : MemoryStore, key : String) -> Result[Unit, String] {
+    self.map.remove(key)
+    Ok(())
+  }
+
+  fn delete_prefix(self : MemoryStore, prefix : String) -> Result[Unit, String] {
+    for k in self.map.keys() {
+      if k.starts_with(prefix) {
+        self.map.remove(k)
+      }
+    }
+    Ok(())
+  }
+
+  fn entries(self : MemoryStore) -> Array[(String, String)] {
+    let out : Array[(String, String)] = []
+    for k in self.map.keys() {
+      match self.map.get(k) {
+        Some(v) => out.push((k, v))
+        None => ()
+      }
+    }
+    out
+  }
+}
+
+// One write as the core gives it.
+pub enum StoreWrite {
+  Put(String, String)
+  Delete(String)
+  DeletePrefix(String)
+}
+
+// Applies writes in order; answers how many failed (a failed cache write loses only what a cold start shows).
+pub fn apply_writes(store : dyn KvStore, writes : Array[StoreWrite]) -> Int {
+  let mut failed = 0
+  for w in writes {
+    let r = match w {
+      StoreWrite::Put(k, v) => store.put(k, v)
+      StoreWrite::Delete(k) => store.delete(k)
+      StoreWrite::DeletePrefix(p) => store.delete_prefix(p)
+    }
+    if r.is_err() {
+      failed = failed + 1
+    }
+  }
+  failed
+}

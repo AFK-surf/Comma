@@ -3,7 +3,7 @@ defmodule SalixAgent.TerminalReplyTest do
 
   alias SalixAgent.TestSupport.SessionData
 
-  alias SalixAgent.{AsyncToolResults, SessionToolExecution, TerminalReply, Tools}
+  alias SalixAgent.{SessionToolExecution, TerminalReply, Tools}
   alias SalixAgent.InternalSession
   alias SalixAgent.InternalSession.State
 
@@ -32,22 +32,29 @@ defmodule SalixAgent.TerminalReplyTest do
     }
   end
 
+  @args %{"connect_id" => "telegram-1", "chat_id" => "42", "text" => "answer"}
+
+  # The Router's reply scope of the one-call round at message 2.
+  defp context do
+    scope =
+      InternalSession.query(InternalSession.open(session()), :terminal_reply_context, %{
+        "role" => "router",
+        "router_authority" => true,
+        "agent_id" => "agent",
+        "source_message_ids" => [@source],
+        "assistant_id" => 2,
+        "call_count" => 1
+      })
+
+    %{terminal_reply_context: scope, llm_tool_envelope: true}
+  end
+
+  # The binding a `done` decision's reply to the waiting person gets.
   defp reply_binding do
-    %{
-      "kind" => "telegram",
-      "trusted_origin" => telegram_origin(),
-      "agent_id" => "agent",
-      "session_id" => "session",
-      "assistant_id" => 2,
-      "last_ack_message_id" => 0,
-      "source_message_id" => @source,
-      "context_source_message_ids" => [@source],
-      "connect_id" => "telegram-1",
-      "chat_id" => "42",
-      "message_thread_id" => "",
-      "tool_call_id" => @call,
-      "outcome" => "done"
-    }
+    call = %{id: @call, name: @tool, args: @args}
+    ctx = Map.put(context(), :terminal_decision_outcome, "done")
+    {:ok, %{terminal_reply: binding}} = TerminalReply.authorize(call, ctx)
+    binding
   end
 
   defp session do
@@ -79,6 +86,7 @@ defmodule SalixAgent.TerminalReplyTest do
       session_id: "session",
       tool_call_id: @call,
       tool_name: @tool,
+      input: @args,
       terminal_reply: reply_binding(),
       trusted_origin_source_message_ids: [@source]
     }
@@ -91,7 +99,10 @@ defmodule SalixAgent.TerminalReplyTest do
       error: false,
       status: "completed",
       content: ~s({"message_id":42}),
-      events: []
+      # The provider seam's egress fact of the confirmed send.
+      events: [
+        SalixAgent.InternalSession.provider_egress_event("session", @tool, @args, nil, @call)
+      ]
     }
   end
 
@@ -102,6 +113,7 @@ defmodule SalixAgent.TerminalReplyTest do
         "type" => "async_tool_call_started",
         "tool_call_id" => @call,
         "tool_name" => @tool,
+        "input" => @args,
         "terminal_reply" => reply_binding(),
         "status" => "running"
       },
@@ -117,7 +129,9 @@ defmodule SalixAgent.TerminalReplyTest do
     ])
   end
 
-  defp completion_events, do: AsyncToolResults.internal_events(pending(), result())
+  # The completion and the resolution of the entry the send answered.
+  defp completion_events,
+    do: SessionToolExecution.recovered_internal_events(pending(), result())
 
   test "successful async final reply atomically persists delivery, retires wait and ACKs its tool tail" do
     events = settle(running(), pending(), result(), completion_events())
@@ -138,15 +152,31 @@ defmodule SalixAgent.TerminalReplyTest do
     assert SessionData.query(settled, :work_reasons) == []
   end
 
-  test "reply settlement rejects forged destinations, origin, and pre-contract bindings" do
+  test "a reply that did not reach the waiting person cannot settle" do
+    foreign_args = Map.put(@args, "chat_id", "foreign-chat")
+    foreign = %{pending() | input: foreign_args}
+
+    sent = %{
+      result()
+      | events: [
+          SalixAgent.InternalSession.provider_egress_event(
+            "session",
+            @tool,
+            foreign_args,
+            nil,
+            @call
+          )
+        ]
+    }
+
+    events = SessionToolExecution.recovered_internal_events(foreign, sent)
+    assert settle(running(), foreign, sent, events) == nil
+
+    # A binding that is not this round's cannot settle either.
     for binding <- [
-          Map.put(reply_binding(), "chat_id", "foreign-chat"),
-          Map.put(reply_binding(), "connect_id", "foreign-connect"),
-          Map.put(reply_binding(), "message_thread_id", "foreign-thread"),
-          Map.put(reply_binding(), "trusted_origin", %{"source_message_id" => @source}),
-          reply_binding()
-          |> Map.delete("context_source_message_ids")
-          |> Map.put("source_message_ids", [@source])
+          Map.put(reply_binding(), "assistant_id", 1),
+          Map.put(reply_binding(), "agent_id", "other"),
+          Map.delete(reply_binding(), "outcome")
         ] do
       assert settle(
                running(),
@@ -204,11 +234,7 @@ defmodule SalixAgent.TerminalReplyTest do
       assert settle(running(), pending(), failure, completion_events()) == nil
     end
 
-    for invalid <- [
-          nil,
-          %{},
-          Map.put(reply_binding(), "context_source_message_ids", [@source, "B"])
-        ] do
+    for invalid <- [nil, %{}] do
       assert settle(
                running(),
                %{pending() | terminal_reply: invalid},
@@ -255,22 +281,19 @@ defmodule SalixAgent.TerminalReplyTest do
              nil
   end
 
-  test "a runtime failure reply retains source checks and its settlement binding" do
-    ctx = %{
-      terminal_reply_context: Map.put(reply_binding(), "eligible", true),
-      llm_tool_envelope: true,
-      runtime_failure_delivery: true
-    }
+  test "a runtime failure notice needs an explicit outcome and never carries a decision binding" do
+    ctx = Map.put(context(), :runtime_failure_delivery, true)
 
     call = %{
       id: @call,
       name: @tool,
-      args: %{"connect_id" => "telegram-1", "chat_id" => "42", "text" => "answer"},
+      args: @args,
       reply_intent: %{"reply_mode" => "final", "final_outcome" => "blocked"}
     }
 
-    assert {:ok, %{terminal_reply: %{"outcome" => "blocked", "tool_call_id" => @call}}} =
-             TerminalReply.authorize(call, ctx)
+    # The notice settles through the stopped activation's own disposition.
+    assert {:ok, final} = TerminalReply.authorize(call, ctx)
+    refute Map.has_key?(final, :terminal_reply)
 
     assert {:ok, progress} =
              TerminalReply.authorize(%{call | reply_intent: %{"reply_mode" => "progress"}}, ctx)
@@ -279,17 +302,10 @@ defmodule SalixAgent.TerminalReplyTest do
 
     for refused <- [
           %{call | args: Map.put(call.args, "chat_id", "other")},
-          %{call | reply_intent: %{}},
           %{call | reply_intent: %{"reply_mode" => "final"}}
         ] do
       assert {:error, _} = TerminalReply.authorize(refused, ctx)
     end
-
-    assert {:error, _} =
-             TerminalReply.authorize(call, %{
-               ctx
-               | terminal_reply_context: Map.put(reply_binding(), "eligible", false)
-             })
   end
 
   test "call normalization cannot import a forged runtime terminal binding" do

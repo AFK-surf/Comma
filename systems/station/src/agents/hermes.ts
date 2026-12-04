@@ -89,31 +89,130 @@ export const HERMES_VERSION_ERROR = "Hermes Agent requires version 0.21.7 or new
 
 export const classifyFailure = (text: string): FailureReason => failureOf(text);
 
-/// Whether the machine's Hermes home has credentials/config set up (`auth.json`, `.env`, or `config.yaml`).
+// Matches upstream Hermes `_has_any_provider_configured()` (`hermes_cli/main.py` + `PROVIDER_REGISTRY`).
+const HERMES_PROVIDER_ENV_VARS = new Set([
+  "OPENROUTER_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "NOUS_API_KEY",
+  "GOOGLE_API_KEY",
+  "GEMINI_API_KEY",
+  "LM_API_KEY",
+  "GLM_API_KEY",
+  "ZAI_API_KEY",
+  "Z_AI_API_KEY",
+  "KIMI_API_KEY",
+  "KIMI_CODING_API_KEY",
+  "KIMI_CN_API_KEY",
+  "STEPFUN_API_KEY",
+  "ARCEEAI_API_KEY",
+  "GMI_API_KEY",
+  "ACTUAL_API_KEY",
+  "MINIMAX_API_KEY",
+  "MINIMAX_CN_API_KEY",
+  "DASHSCOPE_API_KEY",
+  "ALIBABA_CODING_PLAN_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "DEEPINFRA_API_KEY",
+  "XAI_API_KEY",
+  "NVIDIA_API_KEY",
+  "AI_GATEWAY_API_KEY",
+  "OPENCODE_ZEN_API_KEY",
+  "OPENCODE_GO_API_KEY",
+  "KILOCODE_API_KEY",
+  "HF_TOKEN",
+  "XIAOMI_API_KEY",
+  "TOKENHUB_API_KEY",
+  "TOKENPLAN_API_KEY",
+  "OLLAMA_API_KEY",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AZURE_FOUNDRY_API_KEY",
+]);
+
+const HERMES_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
+
+function unquoteValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed.startsWith("#")) return "";
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const q = trimmed[0]!;
+    const end = trimmed.indexOf(q, 1);
+    if (end > 0) return trimmed.slice(1, end).trim();
+  }
+  const comment = trimmed.indexOf(" #");
+  return (comment >= 0 ? trimmed.slice(0, comment) : trimmed).trim();
+}
+
+function isYamlPresent(val: string): boolean {
+  return val !== "" && !/^(?:null|~)$/i.test(val);
+}
+
+function hermesModelConfigConfigured(yamlText: string): boolean {
+  let inModel = false;
+  let modelIndent = -1;
+  for (const line of yamlText.split(/\r?\n/)) {
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+    if (!/^\s/.test(line)) {
+      inModel = /^model\s*:\s*(?:#.*)?$/.test(line);
+      modelIndent = -1;
+      continue;
+    }
+    if (!inModel) continue;
+    const indent = line.length - line.trimStart().length;
+    if (modelIndent < 0) modelIndent = indent;
+    if (indent !== modelIndent) continue;
+    const m = /^\s*(provider|base_url|api_key)\s*:\s*(.*)$/.exec(line);
+    if (!m) continue;
+    const key = m[1]!;
+    const val = unquoteValue(m[2]!);
+    if (!isYamlPresent(val)) continue;
+    if (key === "api_key") return true;
+    if (key === "provider" && val.toLowerCase() !== "auto") return true;
+    if (key === "base_url" && val.replace(/\/+$/, "").toLowerCase() !== HERMES_DEFAULT_BASE_URL) return true;
+  }
+  return false;
+}
+
+/// Whether the machine's Hermes home has LLM provider credentials or a custom endpoint configured
+/// (`auth.json`, provider keys in `.env`, or non-default `model:` settings in `config.yaml`).
 export function hermesSignedIn(env: Env): { email: string | null } | null {
   try {
     const authPath = hermesAuthFile(env);
     if (existsSync(authPath)) {
       const parsed = JSON.parse(readFileSync(authPath, "utf8"));
-      if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
-        const email = typeof parsed.email === "string" && parsed.email !== "" ? parsed.email : null;
-        return { email };
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const active = typeof parsed.active_provider === "string" && parsed.active_provider.trim() !== "" ? parsed.active_provider.trim() : null;
+        const providers = parsed.providers && typeof parsed.providers === "object" && !Array.isArray(parsed.providers) ? parsed.providers : null;
+        const hasProvider = providers !== null && Object.values(providers).some((v) => v && typeof v === "object" && !Array.isArray(v) && Object.keys(v as object).length > 0);
+        const hasDirectCred = ["token", "access_token", "api_key", "apiKey", "refresh_token"].some(
+          (k) => typeof parsed[k] === "string" && parsed[k].trim() !== "",
+        );
+        if (active !== null || hasProvider || hasDirectCred) {
+          const activeEmail = active && providers && typeof providers[active]?.email === "string" ? providers[active].email.trim() : "";
+          const rawEmail = typeof parsed.email === "string" && parsed.email.trim() !== "" ? parsed.email.trim() : activeEmail;
+          return { email: rawEmail !== "" ? rawEmail : null };
+        }
       }
     }
   } catch {}
   try {
     const envPath = hermesEnvFile(env);
     if (existsSync(envPath)) {
-      const lines = readFileSync(envPath, "utf8").split("\n");
-      if (lines.some((l) => /^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*\S/.test(l))) return { email: null };
+      for (const line of readFileSync(envPath, "utf8").split(/\r?\n/)) {
+        const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+        if (!m) continue;
+        const key = m[1]!.toUpperCase();
+        if (!HERMES_PROVIDER_ENV_VARS.has(key)) continue;
+        if (unquoteValue(m[2]!) !== "") return { email: null };
+      }
     }
   } catch {}
   try {
     const cfgPath = hermesConfigFile(env);
-    if (existsSync(cfgPath)) {
-      const text = readFileSync(cfgPath, "utf8");
-      if (/^\s*(?:model|provider|api_key)\s*:\s*\S/m.test(text)) return { email: null };
-    }
+    if (existsSync(cfgPath) && hermesModelConfigConfigured(readFileSync(cfgPath, "utf8"))) return { email: null };
   } catch {}
   return null;
 }

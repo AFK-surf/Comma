@@ -36,7 +36,11 @@ const group = peopleMentionMenu(
   {
     peopleGroupLabel: "People",
     collaborateLabel: "Collaborate",
+    collaborateHint:
+      "Start one task together. You both can talk to Comma and see how it goes.",
     requestLabel: "Request their Comma",
+    requestHint:
+      "Hand this to their Comma. Once they accept, their Comma does it and sends you the result.",
     noResultsLabel: "No results",
   },
   (person) => <Avatar alt="" name={person.name} size="xs" />

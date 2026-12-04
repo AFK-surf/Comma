@@ -136,7 +136,13 @@ function releaseChatWidth(chat: HTMLElement) {
 }
 
 /** Keep animated geometry on the layout owner, outside the content trees. */
-export function HomeLayout({ children }: { children: ReactNode }) {
+export function HomeLayout({
+  children,
+  testId = "home-responsive-layout",
+}: {
+  children: ReactNode;
+  testId?: string;
+}) {
   const { collapsed, folds, widths } = useContext(HomeRailStateContext);
   const shut = mergeHomeRailFolds(folds, collapsed);
   // React renders only the first value of each fold; the fold motion writes
@@ -171,11 +177,48 @@ export function HomeLayout({ children }: { children: ReactNode }) {
       className="comma-home-layout"
       ref={layoutRef}
       data-greet-folded={shut.greet}
-      data-testid="home-responsive-layout"
+      data-testid={testId}
       style={style}
     >
       {children}
     </div>
+  );
+}
+
+// A Home rail column; the shared geometry folds it below its 240px floor.
+export function HomeRail({
+  children,
+  id,
+  label,
+  name,
+}: {
+  children?: ReactNode;
+  id: string;
+  label: string;
+  name: CommaHomeRailName;
+}) {
+  const folded = useHomeRailFolded(name);
+
+  return (
+    <aside
+      aria-label={label}
+      className={`comma-home-rail comma-home-${name}-rail`}
+      data-folded={folded}
+      data-testid={`home-${name}-rail`}
+      id={id}
+    >
+      <div className="comma-home-rail-surface">
+        {children ?? (
+          <>
+            <h2 className="app-sr-only">{label}</h2>
+            <div
+              className="comma-home-card-stack"
+              data-testid={`home-${name}-card-stack`}
+            />
+          </>
+        )}
+      </div>
+    </aside>
   );
 }
 

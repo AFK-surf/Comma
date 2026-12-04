@@ -128,8 +128,13 @@ structure intact. Nested code stays in its list item or quotation. Tool
 execution activity is chat-owned structured data and gets a separate chat
 bubble. Markdown does not infer tool calls from prose, code fences, or JSON text.
 
-- Tables use stable equal-width columns with a minimum column width. Wide tables
-  scroll horizontally.
+- Tables size columns proportionally to their content (`table-auto`) with
+  `fit-content` natural widths up to the container width; short columns stay
+  single-line, longer prose columns keep a readable minimum width, and wide
+  tables scroll horizontally. In chat bubble presentation, the chat surface
+  renders `[data-kind="table"]` slots up to full conversation width with their
+  own table border and no bubble shell or tail; `onTablePresenceChange` reports
+  table slot presence without `:has()`.
 - Code, tables, block math, and diagram source/preview use `ScrollArea` with
   `edgeEffect="none"`. Extend that base component for scrolling behavior.
 - Markdown images use a fixed preview frame and contain the whole image. A partial

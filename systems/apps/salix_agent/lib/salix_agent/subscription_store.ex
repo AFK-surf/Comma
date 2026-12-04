@@ -209,6 +209,9 @@ defmodule SalixAgent.SubscriptionStore do
     end
   end
 
+  @defer_profiles_notify_key {__MODULE__, :defer_profiles_notify}
+  @pending_profiles_notify_key {__MODULE__, :pending_profiles_notify}
+
   def create(tenant, value) do
     version = id()
 
@@ -216,51 +219,57 @@ defmodule SalixAgent.SubscriptionStore do
            "INSERT INTO subscription_accounts (tenant_id,id,value,version) VALUES ($1,$2,$3,$4)",
            [tenant, value["id"], value, version]
          ) do
-      {:ok, _} -> {:ok, Map.put(value, "version", version)}
-      error -> error
+      {:ok, _} ->
+        notify_profiles_changed(tenant)
+        {:ok, Map.put(value, "version", version)}
+
+      error ->
+        error
     end
   end
 
   def connect(tenant, provider, email, credentials) do
     email_key = if is_binary(email), do: email |> String.trim() |> String.downcase(), else: ""
 
-    Repo.transaction(fn ->
-      with {:ok, _} <- query("SET LOCAL lock_timeout = '5s'", []),
-           # This lock serializes tenant imports across nodes. Hash collisions
-           # only serialize unrelated tenants. They do not identify accounts.
-           {:ok, _} <-
-             query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
-               "subscription-connect:" <> tenant
-             ]),
-           {:ok, %{rows: rows}} <-
-             query(
-               """
-               SELECT value,version FROM subscription_accounts
-               WHERE tenant_id=$1 AND value->>'source'=$2
-                 AND value->>'credential'='subscription'
-                 AND lower(btrim(value->>'email'))=$3 AND $3<>''
-               ORDER BY id LIMIT 1 FOR UPDATE
-               """,
-               [tenant, provider, email_key]
-             ),
-           record = connected_record(rows, provider),
-           {:ok, ciphertext} <- seal(tenant, record["id"], credentials),
-           value =
-             record
-             |> Map.drop(["version", "quota", "expires_at", "cooldown_until", "reset_attempt"])
-             |> Map.merge(%{
-               "credential" => "subscription",
-               "email" => email,
-               "credentials" => ciphertext,
-               "credential_revision" => id(),
-               "status" => "ok",
-               "prepared" => false
-             }),
-           {:ok, saved} <- save_connection(tenant, value, record["version"]) do
-        saved
-      else
-        {:error, reason} -> Repo.rollback(reason)
-      end
+    with_deferred_profiles_notify(tenant, fn ->
+      Repo.transaction(fn ->
+        with {:ok, _} <- query("SET LOCAL lock_timeout = '5s'", []),
+             # This lock serializes tenant imports across nodes. Hash collisions
+             # only serialize unrelated tenants. They do not identify accounts.
+             {:ok, _} <-
+               query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+                 "subscription-connect:" <> tenant
+               ]),
+             {:ok, %{rows: rows}} <-
+               query(
+                 """
+                 SELECT value,version FROM subscription_accounts
+                 WHERE tenant_id=$1 AND value->>'source'=$2
+                   AND value->>'credential'='subscription'
+                   AND lower(btrim(value->>'email'))=$3 AND $3<>''
+                 ORDER BY id LIMIT 1 FOR UPDATE
+                 """,
+                 [tenant, provider, email_key]
+               ),
+             record = connected_record(rows, provider),
+             {:ok, ciphertext} <- seal(tenant, record["id"], credentials),
+             value =
+               record
+               |> Map.drop(["version", "quota", "expires_at", "cooldown_until", "reset_attempt"])
+               |> Map.merge(%{
+                 "credential" => "subscription",
+                 "email" => email,
+                 "credentials" => ciphertext,
+                 "credential_revision" => id(),
+                 "status" => "ok",
+                 "prepared" => false
+               }),
+             {:ok, saved} <- save_connection(tenant, value, record["version"]) do
+          saved
+        else
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
     end)
   end
 
@@ -290,7 +299,16 @@ defmodule SalixAgent.SubscriptionStore do
   # of one account with the same edition differ only by background writes, so
   # the fields a user edits are the same in both. Versions written before
   # editions existed have no dot: each is its own edition.
-  def update(tenant, value, expected), do: write(tenant, value, expected, id())
+  def update(tenant, value, expected) do
+    case write(tenant, value, expected, id()) do
+      {:ok, _} = ok ->
+        notify_profiles_changed(tenant)
+        ok
+
+      error ->
+        error
+    end
+  end
 
   @doc "Writes as `update/3`, keeping the edition of `expected`: a background write."
   def update_background(tenant, value, expected) when is_binary(expected),
@@ -319,9 +337,15 @@ defmodule SalixAgent.SubscriptionStore do
            id,
            version
          ]) do
-      {:ok, %{num_rows: 1}} -> {:ok, nil}
-      {:ok, _} -> {:error, :conflict}
-      error -> error
+      {:ok, %{num_rows: 1}} ->
+        notify_profiles_changed(tenant)
+        {:ok, nil}
+
+      {:ok, _} ->
+        {:error, :conflict}
+
+      error ->
+        error
     end
   end
 
@@ -359,9 +383,24 @@ defmodule SalixAgent.SubscriptionStore do
   def apply_background(tenant, id, still?, change)
       when is_function(still?, 1) and is_function(change, 1) do
     locked_account(tenant, id, fn current ->
-      if still?.(current),
-        do: update_background(tenant, change.(current), current["version"]),
-        else: {:error, :conflict}
+      if still?.(current) do
+        next = change.(current)
+
+        case update_background(tenant, next, current["version"]) do
+          {:ok, _} = ok ->
+            if station_effective_status(current) != station_effective_status(next) or
+                 current["disabled"] != next["disabled"] do
+              notify_profiles_changed(tenant)
+            end
+
+            ok
+
+          error ->
+            error
+        end
+      else
+        {:error, :conflict}
+      end
     end)
   end
 
@@ -411,22 +450,66 @@ defmodule SalixAgent.SubscriptionStore do
   end
 
   def locked_account(tenant, id, operation) when is_function(operation, 1) do
-    Repo.transaction(fn ->
-      with {:ok, %{rows: [[value, version]]}} <-
-             query(
-               "SELECT value,version FROM subscription_accounts WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
-               [tenant, id]
-             ),
-           result <- operation.(Map.put(value, "version", version)) do
-        case result do
-          {:ok, value} -> value
+    with_deferred_profiles_notify(tenant, fn ->
+      Repo.transaction(fn ->
+        with {:ok, %{rows: [[value, version]]}} <-
+               query(
+                 "SELECT value,version FROM subscription_accounts WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+                 [tenant, id]
+               ),
+             result <- operation.(Map.put(value, "version", version)) do
+          case result do
+            {:ok, value} -> value
+            {:error, reason} -> Repo.rollback(reason)
+          end
+        else
+          {:ok, %{rows: []}} -> Repo.rollback(:not_found)
           {:error, reason} -> Repo.rollback(reason)
         end
-      else
-        {:ok, %{rows: []}} -> Repo.rollback(:not_found)
-        {:error, reason} -> Repo.rollback(reason)
-      end
+      end)
     end)
+  end
+
+  defp with_deferred_profiles_notify(tenant, fun) do
+    if Process.get(@defer_profiles_notify_key) do
+      fun.()
+    else
+      Process.put(@defer_profiles_notify_key, tenant)
+      Process.delete(@pending_profiles_notify_key)
+
+      try do
+        result = fun.()
+
+        if match?({:ok, _}, result) and Process.get(@pending_profiles_notify_key) == tenant do
+          _ = SalixStore.Stations.Events.profiles_changed(tenant)
+        end
+
+        result
+      after
+        Process.delete(@defer_profiles_notify_key)
+        Process.delete(@pending_profiles_notify_key)
+      end
+    end
+  end
+
+  # A token refresh temporarily claims the row with `status: "login"` and an
+  # integer `refresh_deadline`. Treat an active claim as effectively `"ok"` so
+  # routine refreshes do not broadcast churn while an actual sign-out
+  # (`status: "login"` with `refresh_deadline: nil`) does.
+  defp station_effective_status(%{"status" => "login", "refresh_deadline" => deadline})
+       when is_integer(deadline),
+       do: "ok"
+
+  defp station_effective_status(record), do: record["status"]
+
+  defp notify_profiles_changed(tenant) do
+    if Process.get(@defer_profiles_notify_key) == tenant do
+      Process.put(@pending_profiles_notify_key, tenant)
+    else
+      _ = SalixStore.Stations.Events.profiles_changed(tenant)
+    end
+
+    :ok
   end
 
   def binding_exists?(tenant, id) do
@@ -696,16 +779,21 @@ defmodule SalixAgent.SubscriptionStore do
   that account if it is on that list.
   """
   def station_accounts(tenant, account_id \\ nil) do
+    now = SystemsClock.system_time(:second)
+
     query(
       """
       SELECT value,version FROM subscription_accounts
       WHERE tenant_id=$1 AND value->>'disabled'='false'
         AND ((value->>'credential'='subscription' AND value->>'source'=ANY($2)
-            AND value->>'status'='ok')
+            AND (value->>'status'='ok'
+              OR (value->>'status'='login'
+                AND NULLIF(value->>'refresh_deadline', '') IS NOT NULL
+                AND (value->>'refresh_deadline')::bigint > $4)))
           OR (value->>'credential'='api_key' AND value->>'protocol'=ANY($3)))
       ORDER BY id LIMIT #{@station_accounts}
       """,
-      [tenant, StationRuntime.supported(), StationRuntime.account_key_protocols()]
+      [tenant, StationRuntime.supported(), StationRuntime.account_key_protocols(), now]
     )
     |> case do
       {:ok, %{rows: rows}} ->

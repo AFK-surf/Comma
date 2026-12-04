@@ -1,0 +1,107 @@
+// A new Task on the phone (iOS NewTaskSheet): its sheet over the page (the page's ground, 20 in, under the status
+// bar): "New task" `.title3` semibold with Cancel, the first message in a filled field of up to six lines, Create
+// (the model's New task panel: `chat.startTask`, its key made once), why it was refused under it. Made, the sheet goes
+// and the Task opens in its own sheet.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The New task sheet in `parent` while the model's New task panel is open; the Task made opens in `nav`.
+pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
+  // (made: the route the model went to names the Task asked for here; it opens in its sheet)
+  let asked = signals::signal(false)
+  parent.reacts(fn() { m.route.get() }, fn(r : comma_app_state::Route) {
+    match r {
+      comma_app_state::Route::Tasks(_, _, Some(id)) =>
+        if signals::untracked(fn() { asked.get() }) {
+          asked.set(false)
+          nav.open_task(id)
+        }
+      _ => ()
+    }
+  }, at_start=false)
+  parent.show(fn() { m.new_task.get() != None }, fn(s : view::View) -> Unit {
+    let _ = s.over(view::Live::Is(true)).ground(view::Live::By(page)).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=comma_app::en_zh("New task", "新任务")))))
+    let _ = s.box(fn(top : view::View) -> Unit { let _ = top.height(view::Live::By(fn() { Some(safe_top()) })).shrink(view::Live::Is(0.0)) })
+    let _ = s.box(fn(body : view::View) -> Unit {
+      let _ = body.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((page_margin, comma_tokens::space_md, page_margin, comma_tokens::space_xl)))
+      let _ = body.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(touch)))
+        let _ = h.box(fn(t : view::View) -> Unit {
+          let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = comma_app::words_node(t, fn() { comma_app::en_zh("New task", "新任务") }, type_title3, ink_primary, weight=weight_semibold)
+        })
+        let _ = comma_app::plain_button(h, fn() { comma_app::en_zh("Cancel", "取消") }, fn() { m.act(comma_app_state::AppAction::CloseNewTask) }, fn(b : view::View) {
+          let _ = b.min_height(view::Live::Is(Some(touch))).padding(view::Live::Is((comma_tokens::space_md, 0.0, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = comma_app::words_node(b, fn() { comma_app::en_zh("Cancel", "取消") }, type_body, brand)
+        })
+      })
+      let _ = body.box(fn(cap : view::View) -> Unit {
+        let _ = cap.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).min_height(view::Live::Is(Some(touch * 3.0)))
+        comma_ui::face(cap, fn() { comma_tokens::radius_2xl }, surface)
+        let field = ui::Field::new()
+        let t = ui::field(
+          cap,
+          field,
+          placeholder=comma_app::en_zh("What should the Task do?", "这个任务要做什么？"),
+          label=comma_app::en_zh("New task", "新任务"),
+          min_lines=3,
+          max_lines=6,
+          edited=fn(s : String) { m.act(comma_app_state::AppAction::NewTaskType(s)) },
+          size_by=fn() { type_body.size },
+          line=type_body.line,
+          colors_by=fn() { (ink_primary(), ink_placeholder(), brand()) },
+        )
+        let _ = t.fill()
+        let _ = t.ask_focus()
+      })
+      body.show(fn() { match m.new_task.get() { Some(d) => match d.stage { comma_app_state::NewTaskStage::NewTaskRefused(_) => true; _ => false }; None => false } }, fn(e : view::View) -> Unit {
+        let why = match m.new_task.get() { Some(d) => match d.stage { comma_app_state::NewTaskStage::NewTaskRefused(w) => w; _ => "" }; None => "" }
+        let _ = comma_app::words_node(e, fn() { why }, type_subheadline, error, wrap=true)
+      })
+      let _ = capsule_button(body, fn() {
+        match m.new_task.get() { Some(d) => if d.stage == comma_app_state::NewTaskStage::NewTaskStarting { comma_app::en_zh("Creating…", "创建中…") } else { comma_app::en_zh("Create", "创建") }; None => "" }
+      }, fn() {
+        asked.set(true)
+        m.act(comma_app_state::AppAction::NewTaskSubmit)
+      }, disabled=fn() {
+        match m.new_task.get() { Some(d) => d.text.trim(" ").to_string() == "" || d.stage == comma_app_state::NewTaskStage::NewTaskStarting; None => true }
+      })
+    })
+  })
+}
+
+///|
+/// The tasks whose title holds `q` (any case; "" none), every status, newest change first.
+pub fn search_rows(tasks : Array[comma_app_state::TaskItem], q : String) -> Array[comma_app_state::TaskItem] {
+  let needle = fold_case(q.trim(" ").to_string())
+  if needle == "" {
+    return []
+  }
+  let out : Array[comma_app_state::TaskItem] = []
+  for t in comma_app_state::filter_tasks(tasks, None) {
+    if fold_case(t.title).contains(needle) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+fn fold_case(s : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      sb.write_string("abcdefghijklmnopqrstuvwxyz".slice(c - 0x41, c - 0x40))
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}

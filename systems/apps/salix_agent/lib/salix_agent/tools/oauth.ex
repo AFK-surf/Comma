@@ -518,10 +518,11 @@ defmodule SalixAgent.Tools.OAuth do
 
     record =
       if SalixAgent.TelegramInteraction.source?(ctx) do
-        scope = ctx[:terminal_reply_context]
-
-        unless is_map(scope) and scope["eligible"] == true and ctx[:llm_tool_envelope] == true,
-          do: raise("Telegram authorization must be a standalone current-source call.")
+        unless ctx[:llm_tool_envelope] == true,
+          do:
+            raise(
+              "Telegram authorization must be bound to one Telegram person of this activation."
+            )
 
         request_id =
           [ctx.agent_id, session_id(ctx), tool_call_id(ctx)]
@@ -1054,7 +1055,7 @@ defmodule SalixAgent.Tools.OAuth do
   end
 
   def conversation_surface(ctx) do
-    case Map.get(ctx, :trusted_origin) do
+    case SalixStore.ActingPerson.origin(ctx) do
       %{"provider" => "internal", "conversation_id" => conversation_id} = origin
       when is_binary(conversation_id) and conversation_id != "" ->
         %{

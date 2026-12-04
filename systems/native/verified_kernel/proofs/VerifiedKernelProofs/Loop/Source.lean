@@ -76,8 +76,11 @@ def activationRouter (machine event : Term) : Term :=
 def decodeRoundOf : Term → VerifiedKernel.AgentLoop.Round.State :=
   native_decl% "VerifiedKernel.Session.Loop.decodeRound"
 
-/-- The private `noticeCall` of `Loop.lean`: the notice call for a binding. -/
-def noticeCallOf : Term → Term := native_decl% "VerifiedKernel.Session.Loop.noticeCall"
+/-- The private `noticeCall` of `Loop.lean`: the notice call of one reserved notice. -/
+def noticeCallOf : Term → Term → Term := native_decl% "VerifiedKernel.Session.Loop.noticeCall"
+
+/-- The notice calls of an attempt: one per reserved notice, in order. -/
+def noticeCallsOf (attempt : Term) : Term := list ((wrap (mkey attempt "notices")).map (noticeCallOf attempt))
 
 /-! ## Effects -/
 
@@ -167,18 +170,11 @@ def resetEvent (eventId aid count created : Term) : Term :=
     (b "event", .map [(b "assistant_message_id", aid), (b "tool_call_count", count)]),
     (b "created_at", created)]
 
-/-- The transcript record of the failure notice `call` at `aid`. -/
+/-- The transcript record of the failure notices of `attempt` at `aid`. -/
 abbrev noticeRecord : Term → Term → Term → Term := native_decl% "VerifiedKernel.Session.Loop.noticeRecord"
 
 def waitSetEvent (sid wait : Term) : Term :=
   .map [(b "type", b "wait_set"), (b "session_id", sid), (b "wait", wait)]
-
-/-- The binding that `guardNotice` passes to `guard_failure_prepare`. -/
-def noticeBinding (disposition callId : Term) : Term :=
-  let binding := match disposition with
-    | .map xs => Term.map (xs.filter (fun (k, _) => k != b "eligible"))
-    | other => other
-  (binding.put (b "outcome") (b "blocked")).put (b "tool_call_id") callId
 
 /-- The events of a tool-turn record: its intent, then its admission events. -/
 def intentEvents (record : Term) : List Term :=
@@ -258,33 +254,25 @@ inductive CommitSource (state machine event : Term) : List Term → Term → Ter
       (named : p = "boundary" ∨ p = "async_boundary" ∨ p = "boundary_after_tools")
       (session : FieldIs state "session_id" sid) :
       CommitSource state machine event [statusIdle sid] (list []) nil
-  /-- Runaway retirement. -/
-  | guardRetire (events : List Term)
+  /-- Local settlement of a stopped activation with nobody to notify. -/
+  | guardLocal (events : List Term)
       (entry : GuardEntry machine event)
-      (retire : Answers state "runaway_retirement" nil (list events)) :
-      CommitSource state machine event events (list []) nil
-  /-- Local settlement of a runtime failure. -/
-  | guardLocal (retire : Term) (events : List Term)
-      (entry : GuardEntry machine event)
-      (retireAnswer : Answers state "runaway_retirement" nil retire) (retireNotList : retire.isList = false)
       (settle : Answers state "guard_failure_local_settlement" nil (list events)) :
       CommitSource state machine event events (list []) nil
-  /-- The runtime failure notice: its runtime message record and its attempt. -/
-  | notice (retire settle reply sid aid disposition callId attempt : Term)
+  /-- The runtime failure notices: their runtime message record, the
+  unreachable people, and the attempt that reserves one notice per person. -/
+  | notice (settle reply sid aid reserved : Term)
       (entry : GuardEntry machine event)
-      (retireAnswer : Answers state "runaway_retirement" nil retire) (retireNotList : retire.isList = false)
       (settleAnswer : Answers state "guard_failure_local_settlement" nil settle)
       (settleNotList : settle.isList = false)
       (replyField : FieldIs state "runtime_failure_reply" reply) (noReply : reply.isMap = false)
       (config : (fact (guardMachine machine event) "guard_config").truthy = true)
       (session : FieldIs state "session_id" sid)
       (nextId : FieldIs state "next_message_id" aid)
-      (dispositionAnswer : Answers state "guard_disposition_binding" aid disposition)
-      (dispositionMap : disposition.isMap = true)
-      (prepare : Answers state "guard_failure_prepare" (noticeBinding disposition callId) attempt)
-      (attemptMap : attempt.isMap = true) :
+      (prepare : Answers state "guard_failure_prepare" aid reserved)
+      (reservedMap : reserved.isMap = true) :
       CommitSource state machine event
-        [noticeRecord sid aid (noticeCallOf (mkey attempt "event")), attempt] (hwmOpts aid) nil
+        (noticeRecord sid aid (mkey reserved "attempt") :: wrap (mkey reserved "events")) (hwmOpts aid) nil
   /-- Cleanup of orphaned local work before the notice runs. -/
   | noticeCleanup (now : Term) (events : List Term)
       (entry : event = a "continue" ∧ phaseIs machine "notice_cleanup")
@@ -379,24 +367,13 @@ inductive DispatchSource (state machine event : Term) : Term → Term → Prop
       (entry : event = a "continue" ∧ phaseIs machine "notice_cleanup")
       (cleanup : Answers state "guard_failure_cleanup_events" (.tuple [nil, now]) (list events))
       (authorized : (mkey machine "notice_authorized").truthy = true) :
-      DispatchSource state machine event (list [mkey machine "notice"])
+      DispatchSource state machine event (mkey machine "notice")
         (.map [(b "mode", b "runtime_failure_notice"), (b "aid", mkey machine "notice_aid")])
 
 /-! ## Write sources -/
 
-/-- The place that emits `write events`: the provider-wait yield. -/
+/-- The place that emits `write events`. None: a wait never yields to queued
+input (the provider-wait yield, the only writer, is removed). -/
 inductive WriteSource (state machine event : Term) : List Term → Prop
-  | yield (waitIdentity nmid ack human : Term) (events : List Term)
-      (entry : ActivationEntry machine event)
-      (next : Answers state "activation_next" (activationRouter machine event) (a "yield"))
-      (identity : Answers state "wait_identity" nil waitIdentity)
-      (nextId : FieldIs state "next_message_id" nmid)
-      (acked : FieldIs state "last_ack_message_id" ack)
-      (humans : Answers state "active_human_source_ids" nil human)
-      (yielded : Answers state "provider_wait_yield_events"
-        (.map [(b "wait_identity", waitIdentity), (b "next_message_id", nmid),
-          (b "last_ack_message_id", ack), (b "active_human_source_ids", human)]) (list events))
-      (nonempty : events ≠ []) :
-      WriteSource state machine event events
 
 end VerifiedKernel.Session.LoopProof

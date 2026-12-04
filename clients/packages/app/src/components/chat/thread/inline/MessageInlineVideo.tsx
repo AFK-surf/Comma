@@ -1,4 +1,4 @@
-import { useCall, useTopic } from "@comma/core-client";
+import { useCall } from "@comma/core-client";
 import { useCommaLocale } from "@comma/i18n/react";
 import { ChatPanelVideo } from "@comma/ui/components/chat-panel";
 import {
@@ -20,6 +20,7 @@ import {
   type ConversationFileSource,
 } from "../../../../runtime-files/fileSources";
 import type { InlineMediaType } from "../../../../runtime-files/inlineMedia";
+import { useFileStream } from "../../../../runtime-files/useFileStream";
 import { MediaMenuContext } from "../../../file-preview/useMediaContextMenu";
 import { useDriveObjectUrl } from "../../../drive/useDriveObjectUrl";
 import type { ChatRegistryAttempt } from "../../ChatProvider";
@@ -61,19 +62,12 @@ export function MessageInlineVideo({
   const call = useCall();
   const openMediaMenu = useContext(MediaMenuContext);
   const key = conversationFileSourceKey(source);
-  const { value: stream } = useTopic(
-    active
-      ? {
-          topic: "fileStream",
-          source: JSON.stringify(conversationFileSource(source)),
-          type: mediaType,
-        }
-      : null
-  );
+  const fileSource = useMemo(() => conversationFileSource(source), [source]);
+  const stream = useFileStream(active ? fileSource : undefined, mediaType);
   // Read a part at a time, at any size, only where the host cannot stream (a Task's on a machine, on the web).
-  const wholeRead = stream?.status === "unsupported";
-  const streamFailed = stream?.status === "failed";
-  const streamUrl = stream?.status === "ready" ? (stream.url ?? undefined) : undefined;
+  const wholeRead = stream.status === "unsupported";
+  const streamFailed = stream.status === "failed";
+  const streamUrl = stream.status === "ready" ? stream.url : undefined;
   const [loaded, setLoaded] = useState<{ blob: Blob; key: string }>();
   const blob = loaded?.key === key ? loaded.blob : undefined;
   const blobUrl = useDriveObjectUrl(blob);

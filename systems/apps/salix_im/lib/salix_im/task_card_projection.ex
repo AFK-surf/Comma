@@ -8,6 +8,26 @@ defmodule SalixIM.TaskCardProjection do
   authoritative. Each provider adapter owns only its message address, write
   evidence and native layout: `SalixIM.SlackTaskCard`,
   `SalixIM.FeishuTaskCard` and `SalixIM.LarkTaskCard`.
+
+  ## Thread rollup
+
+  Tasks of one Router that answer the same provider thread share one card.
+  The thread is the Task's server-written `source_refs["task_reply_source"]`.
+  The first Task of the thread keeps its card: the anchor. A later Task of
+  the thread gets a member card Participant that never writes to the
+  provider. Each member delivery that changes the member's row appends one
+  `provider.output` event to the anchor card Participant
+  (`forward_rollup/2`). The anchor applies rows in its own delivery order and
+  renders all Tasks as one compact card. Only the anchor's delivery stream
+  writes the provider message, so receipts, ordering and quarantine stay
+  those of one card.
+
+  Bounds: `rollup_anchor/3` reads one page of at most 20 active Tasks of
+  the Group and the participant pages of at most 12 of them. An anchor keeps
+  at most 32 member rows and renders at most 12 rows. A thread whose Tasks
+  are outside that page gets no rollup: a later Task posts its own card. Two
+  Tasks created at the same time can each see no card yet and post two
+  cards.
   """
 
   alias SalixIM.{AgentModelLabel, ConversationMessage, Conversations, ConversationServer}
@@ -24,6 +44,13 @@ defmodule SalixIM.TaskCardProjection do
   @timeline_details_limit 2
   @timeline_window_limit 3
   @initial_timeline_scan_limit 200
+
+  @rollup_candidate_limit 20
+  @rollup_member_limit 32
+  @rollup_render_limit 12
+  @rollup_summary_chars 140
+  @rollup_participant_page 100
+  @pull_request_url ~r{https://github\.com/[^\s<>()\[\]]+/pull/\d+}
 
   def projection_version, do: @projection_version
   def lifecycles, do: @lifecycles
@@ -206,6 +233,7 @@ defmodule SalixIM.TaskCardProjection do
     )
     |> Map.put("output", next_output)
     |> Map.put("surface_kind", "task_card")
+    |> advance_rollup(metadata["task_card_rollup_row"])
   end
 
   @doc "Canonical recent-message window: valid entries, unique, ordered and bounded."
@@ -465,6 +493,313 @@ defmodule SalixIM.TaskCardProjection do
     }
 
     projectable_card_message?(msg, primary_pid)
+  end
+
+  # -- Thread rollup ---------------------------------------------------------
+
+  @doc """
+  The provider thread a Task answers, from its server-written
+  `task_reply_source`, or nil. Slack: connect, channel and thread. Feishu and
+  Lark: connect, chat and thread, else the root or source message.
+  """
+  def reply_thread(%{"source_refs" => %{"task_reply_source" => %{} = source}}) do
+    connect = str(source["connect_id"])
+
+    case str(source["provider"]) do
+      "slack" ->
+        thread_key("slack", connect, source["channel"], source["thread_ts"])
+
+      provider when provider in ["feishu", "lark"] ->
+        thread =
+          Enum.find(
+            [source["thread_id"], source["root_message_id"], source["message_id"]],
+            &(str(&1) != "")
+          )
+
+        thread_key(provider, connect, source["chat_id"], thread)
+
+      _other ->
+        nil
+    end
+  end
+
+  def reply_thread(_conversation), do: nil
+
+  defp thread_key(provider, connect, place, thread) do
+    if connect != "" and str(place) != "" and str(thread) != "",
+      do: {provider, connect, str(place), str(thread)},
+      else: nil
+  end
+
+  @doc """
+  The card Participant a new card of `conversation` joins, or `:none`.
+
+  Candidates are the active Tasks of the same Router that answer the same
+  thread (`reply_thread/1`), oldest first. The first candidate with a card for
+  this address (`card?`) is the anchor, or the anchor that card joined. When
+  no candidate has a card yet, the oldest candidate older than
+  `conversation` is the anchor and `ensure` creates its card: its own
+  publication may still be running. A quarantined, legacy or full anchor card
+  is not joined.
+  """
+  def rollup_anchor(conversation, card?, ensure)
+      when is_function(card?, 1) and is_function(ensure, 1) do
+    group_id = conversation["agent_group_id"]
+
+    with {provider, _connect, _place, _thread} = thread <- reply_thread(conversation),
+         [_ | _] = candidates <- thread_tasks(conversation, thread),
+         {:ok, participant} <- anchor_card(group_id, conversation, candidates, card?, ensure),
+         {:ok, participant} <- follow_anchor(group_id, participant),
+         true <- participant["provider"] == provider and joinable?(participant),
+         true <- participant["conversation_id"] != conversation["conversation_id"] do
+      {:ok,
+       %{
+         "conversation_id" => participant["conversation_id"],
+         "participant_id" => participant["participant_id"]
+       }}
+    else
+      _none -> :none
+    end
+  end
+
+  defp thread_tasks(conversation, thread) do
+    case SalixIM.TaskActivityProjection.list(
+           conversation["agent_group_id"],
+           @rollup_candidate_limit
+         ) do
+      {:ok, %{"data" => tasks}} ->
+        tasks
+        |> Enum.filter(
+          &(&1["conversation_id"] != conversation["conversation_id"] and
+              is_binary(&1["created_by_agent_id"]) and
+              &1["created_by_agent_id"] == conversation["created_by_agent_id"] and
+              reply_thread(&1) == thread)
+        )
+        |> Enum.sort_by(&creation_order/1)
+        |> Enum.take(@rollup_render_limit)
+
+      _unavailable ->
+        []
+    end
+  end
+
+  defp creation_order(conversation),
+    do: {int_or(conversation["created_at"], 0), str(conversation["conversation_id"])}
+
+  defp anchor_card(group_id, conversation, [oldest | _] = candidates, card?, ensure) do
+    Enum.find_value(candidates, fn candidate ->
+      case card_participants(group_id, candidate["conversation_id"], card?) do
+        [participant | _] -> {:ok, participant}
+        [] -> nil
+      end
+    end) ||
+      if creation_order(oldest) < creation_order(conversation) do
+        with {:ok, participant} <- ensure.(oldest),
+             do: {:ok, Map.put(participant, "conversation_id", oldest["conversation_id"])}
+      else
+        :none
+      end
+  end
+
+  # A Task Conversation holds a router, its workers and a few provider
+  # surfaces: one participant page bounds this read.
+  defp card_participants(group_id, conversation_id, card?) do
+    case Conversations.list_group_conversation_participants(group_id, conversation_id,
+           limit: @rollup_participant_page
+         ) do
+      {:ok, %{"participants" => participants}} ->
+        Enum.filter(participants, &(participant?(&1) and card?.(&1)))
+
+      _unavailable ->
+        []
+    end
+  end
+
+  # The anchor card may itself be a member of an older card: join that one.
+  # A member never names a member, so one hop is enough.
+  defp follow_anchor(group_id, participant) do
+    case get_in(participant, ["payload", "rollup_anchor"]) do
+      %{"conversation_id" => conversation_id, "participant_id" => participant_id} ->
+        with {:ok, anchor} <-
+               Conversations.get_group_conversation_participant(
+                 group_id,
+                 conversation_id,
+                 participant_id
+               ),
+             nil <- get_in(anchor, ["payload", "rollup_anchor"]) do
+          {:ok, anchor}
+        else
+          _ -> :none
+        end
+
+      _anchor ->
+        {:ok, participant}
+    end
+  end
+
+  defp joinable?(%{"payload" => payload} = participant) do
+    participant?(participant) and payload["projection_version"] == @projection_version and
+      str(payload["blocked_reason"]) == "" and
+      length(List.wrap(payload["rollup_rows"])) < @rollup_member_limit
+  end
+
+  defp joinable?(_participant), do: false
+
+  @doc "Marks new card attrs as a member of `anchor` (see `rollup_anchor/3`)."
+  def join_rollup(attrs, anchor),
+    do: put_in(attrs, ["payload", "rollup_anchor"], anchor)
+
+  @doc "True for a member card, which forwards its row instead of writing."
+  def rollup_member?(%{"rollup_anchor" => %{"conversation_id" => _, "participant_id" => _}}),
+    do: true
+
+  def rollup_member?(_payload), do: false
+
+  @doc """
+  Forwards a member's current row to its anchor card. The idempotency key is
+  the member delivery, so a replay appends nothing new. A row that did not
+  change since the last forward is not sent again.
+  """
+  def forward_rollup(rec, desired) do
+    row = rollup_row(desired, rec["conversation_id"])
+    anchor = desired["rollup_anchor"]
+    delivery = str(rec["delivery_id"] || rec["operation_ref"] || rec["message_id"])
+
+    cond do
+      row == desired["rollup_row"] ->
+        {:ok, rollup_receipt(desired, row)}
+
+      delivery == "" ->
+        {:error, :task_card_rollup_delivery_unidentified}
+
+      true ->
+        case ConversationServer.send_provider_participant_message(
+               rec["agent_group_id"],
+               anchor["conversation_id"],
+               anchor["participant_id"],
+               %{
+                 "idempotency_key" =>
+                   "task-card-rollup:" <> str(rec["conversation_id"]) <> ":" <> delivery,
+                 "content" => "Task card rollup row",
+                 "metadata" => %{"task_card_rollup_row" => row}
+               }
+             ) do
+          {:ok, _queued} -> {:ok, rollup_receipt(desired, row)}
+          {:error, _reason} = error -> error
+        end
+    end
+  end
+
+  defp rollup_receipt(desired, row),
+    do: %{"participant_receipt" => %{"payload" => Map.put(desired, "rollup_row", row)}}
+
+  @doc "One compact row of a Task card projection."
+  def rollup_row(payload, conversation_id) do
+    %{
+      "conversation_id" => str(conversation_id),
+      "title" => title(payload["title"]),
+      "lifecycle" => lifecycle(payload["lifecycle"], "active"),
+      "summary" => rollup_summary(payload)
+    }
+  end
+
+  defp rollup_summary(payload) do
+    text =
+      case output(payload) do
+        "" -> str(payload["output"])
+        latest -> latest
+      end
+
+    case Regex.run(@pull_request_url, text) do
+      [url | _] ->
+        url
+
+      nil ->
+        text
+        |> String.split("\n")
+        |> Enum.map(&String.trim/1)
+        |> Enum.find("", &(&1 != ""))
+        |> one_line()
+    end
+  end
+
+  defp one_line(text) do
+    if String.length(text) > @rollup_summary_chars,
+      do: String.slice(text, 0, @rollup_summary_chars - 1) <> "…",
+      else: text
+  end
+
+  defp advance_rollup(payload, %{"conversation_id" => id} = row)
+       when is_binary(id) and id != "" do
+    row = %{
+      "conversation_id" => id,
+      "title" => title(row["title"]),
+      "lifecycle" => lifecycle(row["lifecycle"], "active"),
+      "summary" => row["summary"] |> str() |> one_line()
+    }
+
+    rows = List.wrap(payload["rollup_rows"])
+
+    rows =
+      cond do
+        Enum.any?(rows, &(&1["conversation_id"] == id)) ->
+          Enum.map(rows, &if(&1["conversation_id"] == id, do: row, else: &1))
+
+        length(rows) < @rollup_member_limit ->
+          rows ++ [row]
+
+        true ->
+          rows
+      end
+
+    Map.put(payload, "rollup_rows", rows)
+  end
+
+  defp advance_rollup(payload, _row), do: payload
+
+  @doc "True when the card shows the rows of more than one Task."
+  def rollup?(%{"rollup_rows" => [_ | _]}), do: true
+  def rollup?(_payload), do: false
+
+  @doc """
+  The rollup card: title, aggregate status, the shown rows (the anchor
+  first) and the number of rows not shown.
+  """
+  def rollup(payload, anchor_conversation_id) do
+    rows = [rollup_row(payload, anchor_conversation_id) | List.wrap(payload["rollup_rows"])]
+    total = length(rows)
+    statuses = Enum.map(rows, &elem(status(&1["lifecycle"]), 0))
+    done = Enum.count(statuses, &(&1 == "complete"))
+
+    status =
+      cond do
+        "in_progress" in statuses -> "in_progress"
+        "error" in statuses -> "error"
+        true -> "complete"
+      end
+
+    %{
+      "title" => "#{total} parallel tasks (#{done}/#{total} done)",
+      "status" => status,
+      "rows" => Enum.take(rows, @rollup_render_limit),
+      "hidden" => max(total - @rollup_render_limit, 0)
+    }
+  end
+
+  @doc "The rollup rows as a compact Markdown list."
+  def rollup_lines(%{"rows" => rows, "hidden" => hidden}) do
+    lines =
+      Enum.map(rows, fn row ->
+        {_status, label} = status(row["lifecycle"])
+
+        case row["summary"] do
+          "" -> "- **#{label}** · #{row["title"]}"
+          summary -> "- **#{label}** · #{row["title"]} — #{summary}"
+        end
+      end)
+
+    lines = if hidden > 0, do: lines ++ ["- +#{hidden} more"], else: lines
+    Enum.join(lines, "\n")
   end
 
   defp nonempty_audience?(nil), do: true

@@ -151,6 +151,41 @@ describe("Comma web static worker", () => {
     expect(assetsFetch).not.toHaveBeenCalled();
   });
 
+  it("serves the HTML preview runtime with an offline opaque sandbox CSP", async () => {
+    const assetsFetch = vi.fn();
+
+    const response = await worker.fetch(
+      new Request("https://app.comma.surf/html-preview-runtime/"),
+      {
+        ASSETS: { fetch: assetsFetch },
+      }
+    );
+
+    expect(response.status).toBe(200);
+    const policy = response.headers.get("content-security-policy") ?? "";
+    expect(policy.split("; ")).toEqual(
+      expect.arrayContaining([
+        "sandbox allow-scripts",
+        "default-src 'none'",
+        "connect-src 'none'",
+        "frame-src blob:",
+        "form-action 'none'",
+        "script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:",
+      ])
+    );
+    expect(policy).not.toContain("allow-same-origin");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await response.text()).toMatch(/^<!doctype html>/);
+
+    const post = await worker.fetch(
+      new Request("https://app.comma.surf/html-preview-runtime/", { method: "POST" }),
+      { ASSETS: { fetch: assetsFetch } }
+    );
+    expect(post.status).toBe(405);
+    expect(assetsFetch).not.toHaveBeenCalled();
+  });
+
   it("opens an app link in the main app without leaking its token", async () => {
     const assetsFetch = vi.fn(async (request: Request) =>
       new URL(request.url).pathname === "/"

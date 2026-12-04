@@ -81,9 +81,6 @@ private def waitSetEvent (event : Term) : Bool :=
 
 private def taskCreate : Term := b "im_api.internal.task.create"
 private def cardOperation : Term := b "im_api.slack.post_task_card"
-private def slackVisible : List Term := [b "im_api.slack.post_message", b "im_api.slack.reply_message",
-  b "im_api.slack.post_channel_message", b "im_api.slack.upload_file", cardOperation,
-  b "im_api.slack.bind_thread_to_task"]
 
 /-- `ProviderReplyObligation.value/2`: the string key, else the atom key. -/
 private def ov (value : Term) (key : String) : Term :=
@@ -139,30 +136,43 @@ private def cardNotApplicable (result : Term) : Bool :=
 private def resolved (sessionId key : Term) : Term :=
   .map [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", sessionId), (b "obligation_key", key)]
 
-private def replyResolutions (sessionId operation params : Term) : KernelM (List Term) := do
-  if !slackVisible.contains operation then return []
-  let target ← normalizeObligation (.map [(b "provider", b "slack"), (b "connect_id", ov params "connect_id"),
-    (b "channel", ov params "channel"), (b "thread_ts", ov params "thread_ts")])
-  return if target.isMap then [resolved sessionId (target.get (b "key"))] else []
-
 private def cardResolutions (sessionId operation params : Term) : KernelM (List Term) := do
   if operation != cardOperation then return []
   let target ← normalizeObligation (.map [(b "provider", b "slack"), (b "kind", b "task_card"),
     (b "conversation_id", ov params "conversation_id")])
   return if target.isMap then [resolved sessionId (target.get (b "key"))] else []
 
-/-- `ProviderReplyObligation.resolution_events/3`. -/
+/-- `ProviderReplyObligation.resolution_events/3`: a successful Task carries its
+source's request, a delivered interactive prompt leaves its person waiting, and
+an owed Slack card resolves by its exact key. A send answers nobody here: the
+provider seam records its egress (`Replies.egressEvent`). -/
 def resolutionEvents (sessionId result fallback : Term) : KernelM (List Term) := do
   if !result.isMap || !successfulTerminal result then return []
   let (operation, params) ← operationAndParams result fallback
   if operation == b "" then return []
+  -- A Task the Router marks as its own work carries nobody's request.
+  let handed := if operation == taskCreate && ov params "triage_delegation_ref" == nil &&
+      ov params "own_work" != a "true" then
+      let source := ov params "source_message_id"
+      [Term.map ([(b "type", b "provider_reply_obligation_resolved"), (b "session_id", sessionId),
+        (b "handed_off", a "true"), (b "outcome", b "handed_off")] ++
+        (if source.isBinary then [(b "source_message_id", source)] else []))]
+    else []
   let automatic ← if operation == taskCreate then
       let target := automaticCardTarget result
-      if target.isMap then
-        pure ((← replyResolutions sessionId cardOperation target) ++ (← cardResolutions sessionId cardOperation target))
-      else pure []
+      if target.isMap then cardResolutions sessionId cardOperation target else pure []
     else pure []
-  return (← replyResolutions sessionId operation params) ++ (← cardResolutions sessionId operation params) ++ automatic
+  -- A delivered interactive prompt leaves its person waiting on their answer.
+  let prompt := ov result "terminal_reply"
+  let awaiting := if ov prompt "kind" == b "telegram" && (ov prompt "obligation_key").isBinary then
+      [Term.map [(b "type", b "session_event"), (b "session_id", sessionId),
+        (b "kind", b "activation_source_awaiting"), (b "source", b "internal_runtime"),
+        (b "event", .map [(b "obligation_key", ov prompt "obligation_key"), (b "tool_call_id", ov result "id")])],
+       Term.map [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", sessionId),
+        (b "obligation_key", ov prompt "obligation_key"), (b "tool_call_id", ov result "id"),
+        (b "outcome", b "awaiting_person")]]
+    else []
+  return handed ++ awaiting ++ (← cardResolutions sessionId operation params) ++ automatic
 
 /-- `ProviderReplyObligation.card_obligation_events/3`: the candidate card
 obligation of a successful Task creation. -/
@@ -192,13 +202,13 @@ def toolBatchEvents (state args : Term) : KernelM Term := do
   let first ← field state "next_message_id"
   -- The runtime failure notice is recorded by its runtime message, not as a
   -- tool result: the model never called it.
-  let notice := (← field state "runtime_failure_reply").get (b "tool_call_id")
+  let notices := Settlement.noticeIds (← field state "runtime_failure_reply")
   let mut id := integerValue first
   let mut hwm := id - 1
   let mut wait := false
   let mut events : List Term := []
   for result in ← asList results do
-    let recorded := !(notice.isBinary && atomFirst result "id" == notice)
+    let recorded := !(notices.contains (atomFirst result "id"))
     let event ← toolResultEvent sessionId trace result (i id)
     if recorded then
       hwm := max hwm id
@@ -212,7 +222,8 @@ def toolBatchEvents (state args : Term) : KernelM Term := do
       else hwm := max hwm (integerValue explicit)
       extra := extra ++ [sideEvent]
     wait := wait || extra.any waitSetEvent
-    let obligations := (← resolutionEvents sessionId result nil) ++ (← cardObligationEvents sessionId result nil)
+    -- A card is admitted while its person's entry is still open, so it goes first.
+    let obligations := (← cardObligationEvents sessionId result nil) ++ (← resolutionEvents sessionId result nil)
     events := events ++ (if recorded then [event] else []) ++ extra ++ obligations
   Presentation.finishToolBatch state
     (.tuple [list events, i hwm, Term.bool wait, RoundQuery.textKey pending "checkpoint", results])
@@ -435,16 +446,15 @@ def loopRecord (state args : Term) : KernelM Term := do
   return .map [(b "record", .map [(b "intent", list (leading ++ [assistant, activity])), (b "aid", aid),
     (b "base", i first), (b "admission", nil), (b "speculative", a "false")]), (b "scope", scope)]
 
-/-- The runtime failure notice's scope: the stored source scope and the
-current source ids, as the loop's `guardNotice` authorized it. -/
+/-- The runtime failure notices' scope: each reserved notice's own reply
+operation, as the loop's `guardNotice` reserved them. -/
 def noticeScope (state args : Term) : KernelM Term := do
-  let .tuple [aid, role, router] := args | fail "function_clause"
-  let scope ← RoundQuery.sourceScope state
-  Settlement.replyContext state (.map [(b "role", role),
-    (b "router_authority", Term.bool (role == b "router" && router.truthy)),
-    (b "agent_id", ← field state "agent_id"), (b "trusted_origin", RoundQuery.textKey scope "trusted_origin"),
-    (b "source_message_id", RoundQuery.textKey scope "source_message_id"),
-    (b "source_message_ids", ← RoundQuery.currentSourceIds state), (b "assistant_id", aid), (b "call_count", i 1)])
+  let .tuple [aid, _role, _router] := args | fail "function_clause"
+  let attempt ← field state "runtime_failure_reply"
+  let targets := (wrap (attempt.get (b "notices"))).map (fun notice => notice.get (b "reply_target"))
+  return .map [(b "kind", b "ledger"), (b "targets", list targets), (b "eligible", a "true"),
+    (b "agent_id", ← field state "agent_id"), (b "session_id", ← field state "session_id"),
+    (b "assistant_id", aid), (b "last_ack_message_id", ← field state "last_ack_message_id")]
 
 /-! ## Call envelopes (`Tools.prepare_for_dispatch/2`) -/
 
@@ -507,6 +517,13 @@ private def envelopeCall (envelope : Bool) (call : Term) : KernelM Term := do
     if target == b "wait_for" then
       return ← guide call (b "wait_for is a direct internal session control; call wait_for directly instead of using the call envelope")
         (b "wait_for") envelope "envelope_misuse"
+    -- The person this call acts for, when the model names one.
+    let acting := orElse ((argsOf call).get (b "source_message_id")) ((argsOf call).get (a "source_message_id"))
+    let call := if acting.isBinary then call.put (a "acting_source_message_id") acting else call
+    -- A Task for the named person carries that request, so it hands it off.
+    let params := if acting.isBinary && target == b "im_api.internal.task.create" && params.isMap &&
+        !(params.get (b "source_message_id")).isBinary && !(params.get (a "source_message_id")).isBinary
+      then params.put (b "source_message_id") acting else params
     return call.put (a "reply_intent") intent |>.put (a "name") target |>.put (b "name") target
       |>.put (a "args") params |>.put (b "args") params
   | .tuple [.atom "error", reason, target] => guide call reason target envelope "envelope_misuse"

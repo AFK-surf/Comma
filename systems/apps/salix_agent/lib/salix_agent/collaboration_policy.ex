@@ -82,7 +82,12 @@ defmodule SalixAgent.CollaborationPolicy do
   # `/.runtime` projections) stay out: writes stay in `/task/`, while
   # `/.conversation-attachments/` is read-only so the Worker can inspect and
   # copy files returned by its own sandbox sub-tasks into `/task/`.
+  # `/task/<task>/imports/` holds the snapshots people import into the Task
+  # (a GitHub repository's tarball and its metadata, a Feishu or Lark
+  # document's Markdown): the Worker reads them and
+  # passes them to sandbox sub-tasks, and never writes, moves or deletes them.
   @task_root "/task/"
+  @imports_folder "imports"
   @attachments_root "/.conversation-attachments/"
   @max_task_create_files 20
   @path_args ~w(path prefix from to)
@@ -129,10 +134,29 @@ defmodule SalixAgent.CollaborationPolicy do
   @doc "The folder a Collaborative Task's Worker reads and writes files in."
   def task_root, do: @task_root
 
+  @doc "The read-only folder of a Task's imported snapshots: `/task/<task>/imports/`."
+  def imports_folder(task_id) when is_binary(task_id),
+    do: @task_root <> task_id <> "/" <> @imports_folder <> "/"
+
+  @doc """
+  Whether `path` is in a Task's imports folder (`/task/<task>/imports/` or
+  under it), which a Collaborative Task's Worker only reads.
+  """
+  def import_path?(path) when is_binary(path) do
+    # Empty and `.` segments name the same folder to a reader that collapses them.
+    case path |> String.split("/") |> Enum.reject(&(&1 in ["", "."])) do
+      ["task", _task, @imports_folder | _rest] -> String.starts_with?(path, "/")
+      _other -> false
+    end
+  end
+
+  def import_path?(_path), do: false
+
   @doc """
   Whether a call's arguments stay where the round may reach: a Collaborative
   Task's Worker keeps file writes in `task_root/0`, may read/stat or copy from
-  `attachments_root/0` into `task_root/0`, may attach only `task_root/0` files
+  `attachments_root/0` into `task_root/0`, never writes, moves or deletes in a
+  Task's imports folder (`import_path?/1`), may attach only `task_root/0` files
   to sandbox sub-tasks, and may send only `task_root/0` or `attachments_root/0`
   attachments. A Team Collaborative Task's Worker may also read, stat and list
   under `/org`, and makes no sub-task with a `repo` or a `mini_app`. A
@@ -222,11 +246,17 @@ defmodule SalixAgent.CollaborationPolicy do
   defp task_paths?("fs.stat_file", args), do: readable_path?(arg_value(args, "path"))
 
   defp task_paths?("fs.copy_file", args) do
-    readable_path?(arg_value(args, "from")) and task_path?(arg_value(args, "to"))
+    readable_path?(arg_value(args, "from")) and writable_path?(arg_value(args, "to"))
   end
 
-  defp task_paths?(name, args) do
+  defp task_paths?("fs.list_files", args), do: task_paths?(:read, "fs.list_files", args)
+
+  defp task_paths?(name, args), do: task_paths?(:write, name, args)
+
+  defp task_paths?(access, name, args) do
     paths = for key <- @path_args, Map.has_key?(args, key), do: args[key]
+    allowed? = if access == :write, do: &writable_path?/1, else: &task_path?/1
+
     # Listing names its folder: an empty prefix would list every mount.
     required =
       case name do
@@ -236,7 +266,7 @@ defmodule SalixAgent.CollaborationPolicy do
       end
 
     Enum.all?(required, &Map.has_key?(args, &1)) and paths != [] and
-      Enum.all?(paths, &task_path?/1)
+      Enum.all?(paths, allowed?)
   end
 
   defp allowed_task_create_args?(args) do
@@ -286,6 +316,13 @@ defmodule SalixAgent.CollaborationPolicy do
 
   defp task_path?(path) when is_binary(path), do: safe_prefixed_path?(path, @task_root)
   defp task_path?(_path), do: false
+
+  # A write names neither the imports folder (`/task/<task>/imports`) nor
+  # anything under it.
+  defp writable_path?(path) when is_binary(path),
+    do: task_path?(path) and not import_path?(path)
+
+  defp writable_path?(_path), do: false
 
   defp attachment_path?(path) when is_binary(path),
     do: safe_prefixed_path?(path, @attachments_root)

@@ -16,6 +16,20 @@ defmodule SalixCluster.LarkSuiteProgressCardPlacement do
     _, _ -> {:error, :owner_unavailable}
   end
 
+  def cast(agent_id, target, message) do
+    owner = SalixCluster.Ring.owner(agent_id)
+
+    if owner == Node.self() do
+      SalixIM.LarkSuiteProgressCard.cast_local(target, message)
+    else
+      :erpc.cast(owner, SalixIM.LarkSuiteProgressCard, :cast_local, [target, message])
+    end
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
   def local_owner?(agent_id) do
     SalixCluster.Ring.owner(agent_id) == Node.self()
   rescue

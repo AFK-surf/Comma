@@ -58,6 +58,8 @@ defmodule Comma.Admin.AuditEvent do
     cmft_unbind_workspace
     cmft_set_workspace_mode
     cmft_create_workspace_connect_line
+    grant_org_monthly_pool
+    void_org_monthly_pool
   )
 
   @primary_key {:id, :binary_id, autogenerate: true}

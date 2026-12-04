@@ -86,6 +86,50 @@ defmodule SalixAgent.OAuthStore do
   @callback source_app(tenant :: String.t(), provider :: String.t(), source :: map()) ::
               {:ok, map()} | {:error, term()}
 
+  @doc """
+  Begins the read-only sign-in of a person of the privacy connect
+  `connect_id` (`SalixWeb.OAuthFlow.begin_privacy_device/4`): the link they
+  confirm, with the device code to poll.
+  """
+  @callback begin_privacy_sign_in(
+              tenant :: String.t(),
+              group_id :: String.t(),
+              provider :: String.t(),
+              connect_id :: String.t()
+            ) :: {:ok, map()} | {:error, term()}
+
+  @doc """
+  One poll of a privacy sign-in (`SalixWeb.OAuthFlow.poll_privacy_device/6`):
+  `{:ok, completion}` once `open_id` confirmed it, `:pending`, `:slow_down`,
+  or `{:error, reason}`.
+  """
+  @callback poll_privacy_sign_in(
+              tenant :: String.t(),
+              group_id :: String.t(),
+              provider :: String.t(),
+              connect_id :: String.t(),
+              open_id :: String.t(),
+              device_code :: String.t()
+            ) :: {:ok, map()} | :pending | :slow_down | {:error, term()}
+
+  @doc """
+  The read-only sign-in of the person `open_id` of a privacy connect, read by
+  its fixed id: `{:ok, binding}`, `:none`, or `{:error, reason}`.
+  """
+  @callback privacy_sign_in(
+              group_id :: String.t(),
+              provider :: String.t(),
+              connect_id :: String.t(),
+              open_id :: String.t()
+            ) :: {:ok, map()} | :none | {:error, term()}
+
+  @doc """
+  One OAuth binding of a Group by its id, as `bindings_for_group/1` details
+  it: `{:ok, binding}`, `:none`, or `{:error, reason}`. Lists nothing.
+  """
+  @callback binding(group_id :: String.t(), binding_id :: String.t()) ::
+              {:ok, map()} | :none | {:error, term()}
+
   @doc "Whether the tenant has its own app for `provider`, not the deployment's default."
   @callback own_provider_app?(tenant :: String.t(), provider :: String.t()) :: boolean()
 
@@ -101,6 +145,10 @@ defmodule SalixAgent.OAuthStore do
               String.t() | nil
 
   @optional_callbacks latest_message: 2,
+                      begin_privacy_sign_in: 4,
+                      poll_privacy_sign_in: 6,
+                      privacy_sign_in: 4,
+                      binding: 2,
                       source_app: 3,
                       define_provider: 3,
                       poll_device: 1,
@@ -145,6 +193,34 @@ defmodule SalixAgent.OAuthStore do
     if mod && function_exported?(mod, :source_app, 3),
       do: mod.source_app(tenant, provider, source),
       else: {:error, "provider app for #{provider} is not configured"}
+  end
+
+  def begin_privacy_sign_in(tenant, group_id, provider, connect_id),
+    do: optional(:begin_privacy_sign_in, [tenant, group_id, provider, connect_id])
+
+  def poll_privacy_sign_in(tenant, group_id, provider, connect_id, open_id, device_code),
+    do:
+      optional(:poll_privacy_sign_in, [
+        tenant,
+        group_id,
+        provider,
+        connect_id,
+        open_id,
+        device_code
+      ])
+
+  def binding(group_id, binding_id), do: optional(:binding, [group_id, binding_id])
+
+  def privacy_sign_in(group_id, provider, connect_id, open_id),
+    do: optional(:privacy_sign_in, [group_id, provider, connect_id, open_id])
+
+  defp optional(name, args) do
+    mod = impl()
+
+    if mod && SystemsRuntime.Proc.ensure_loaded?(mod) &&
+         function_exported?(mod, name, length(args)),
+       do: apply(mod, name, args),
+       else: {:error, :oauth_store_not_configured}
   end
 
   def define_provider(tenant, provider, attrs),

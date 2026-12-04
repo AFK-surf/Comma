@@ -142,6 +142,7 @@ import { IconFolder2 as CentralFolder2FilledIcon } from "@central-icons-react/ro
 import { IconLayoutAlignLeft as CentralPanelLeftIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconLayoutAlignLeft";
 import { IconLayoutAlignRight as CentralPanelRightIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconLayoutAlignRight";
 import { IconColumnWideAdd as CentralColumnWideAddIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconColumnWideAdd";
+import { IconSidebarSimpleRightSquare as CentralSidebarSimpleRightSquareFilledIcon } from "@central-icons-react/round-filled-radius-2-stroke-2/IconSidebarSimpleRightSquare";
 import { IconLinear as CentralLinearBrandIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconLinear";
 import { IconLayoutColumn as CentralLayoutColumnIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconLayoutColumn";
 import { IconLoader as CentralLoaderIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconLoader";
@@ -438,6 +439,9 @@ export const WindowAppIcon = createCentralIcon(CentralWindowAppIcon);
 export const PanelLeftIcon = createCentralIcon(CentralPanelLeftIcon);
 export const PanelRightIcon = createCentralIcon(CentralPanelRightIcon);
 export const ColumnWideAddIcon = createCentralIcon(CentralColumnWideAddIcon);
+export const SidebarSimpleRightSquareFilledIcon = createCentralIcon(
+  CentralSidebarSimpleRightSquareFilledIcon
+);
 export const MoreHorizontalIcon = createCentralIcon(CentralMoreHorizontalIcon);
 export const DragHandleIcon = createCentralIcon(CentralDragHandleIcon);
 export const ColorRollIcon = createCentralIcon(CentralColorRollIcon);

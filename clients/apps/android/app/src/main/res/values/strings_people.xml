@@ -37,6 +37,8 @@
     <string name="people_email">邮箱</string>
     <string name="people_compose_placeholder">你们要一起做什么？</string>
     <string name="people_together_note">由你付费，开始后不能再加人。</string>
+    <string name="people_together_note_team">用量由你的公司工作空间承担，并计入你的个人月度上限；开始后仍可添加同事，新加入的人能看到之前的全部消息。</string>
+    <string name="people_more_count">+%1$d</string>
     <string name="people_invite_email_note">我们会发邮件邀请对方，对方用该邮箱注册 Comma 后即可加入。</string>
     <string name="people_start">开始</string>
     <string name="people_start_failed">没能开始，请稍后再试。</string>

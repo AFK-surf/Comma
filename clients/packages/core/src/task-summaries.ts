@@ -83,6 +83,7 @@ function fromItem(item: ProductInboxItem): TaskSummary {
             : { requested_by_avatar: item.requestedBy.avatar }),
         }),
     ...(item.together === undefined ? {} : { together: item.together }),
+    ...(item.togetherCount === undefined ? {} : { together_count: item.togetherCount }),
     ...(item.loop === undefined ? {} : { loop: item.loop }),
     ...(item.runStartedAt === undefined ? {} : { run_started_at: item.runStartedAt }),
   };

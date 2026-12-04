@@ -1,0 +1,92 @@
+// The Comma channels and their API origins, 1:1 with `clients/packages/config/src/index.ts`
+// (`commaConfigs`, `parseCommaChannel`, `parseCommaChannelStrict`).
+
+pub enum CommaChannel {
+  Dev
+  Staging
+  Prod
+}
+
+pub struct CommaConfig {
+  pub channel : CommaChannel
+  pub product_name : String
+  pub api_base_url : String
+  pub web_base_url : String
+  // The URL scheme the desktop app of this channel registers.
+  pub url_scheme : String
+}
+
+pub fn CommaChannel::name(self : CommaChannel) -> String {
+  match self {
+    CommaChannel::Dev => "dev"
+    CommaChannel::Staging => "staging"
+    CommaChannel::Prod => "prod"
+  }
+}
+
+// `parseCommaChannel`: anything unknown (or absent) is `dev`.
+pub fn parse_channel(value : String) -> CommaChannel {
+  if value == "prod" {
+    CommaChannel::Prod
+  } else if value == "staging" {
+    CommaChannel::Staging
+  } else {
+    CommaChannel::Dev
+  }
+}
+
+// `parseCommaChannelStrict`: empty is `dev`; anything else unknown is an error.
+pub fn parse_channel_strict(value : String) -> Result[CommaChannel, String] {
+  if value == "" || value == "dev" {
+    Ok(CommaChannel::Dev)
+  } else if value == "staging" {
+    Ok(CommaChannel::Staging)
+  } else if value == "prod" {
+    Ok(CommaChannel::Prod)
+  } else {
+    Err("Invalid COMMA_BUILD_FLAVOR \"" + value + "\". Expected prod, staging, or dev.")
+  }
+}
+
+pub fn config_for(channel : CommaChannel) -> CommaConfig {
+  match channel {
+    CommaChannel::Dev =>
+    CommaConfig::{
+      channel: CommaChannel::Dev,
+      product_name: "Comma Dev",
+      api_base_url: "http://127.0.0.1:4200",
+      web_base_url: "http://127.0.0.1:5173",
+      url_scheme: "comma-dev",
+    }
+    CommaChannel::Staging =>
+    CommaConfig::{
+      channel: CommaChannel::Staging,
+      product_name: "Comma Staging",
+      api_base_url: "https://salix-staging.comma.surf",
+      web_base_url: "https://app-staging.comma.surf",
+      url_scheme: "comma-staging",
+    }
+    CommaChannel::Prod =>
+    CommaConfig::{
+      channel: CommaChannel::Prod,
+      product_name: "Comma",
+      api_base_url: "https://salix.comma.surf",
+      web_base_url: "https://app.comma.surf",
+      url_scheme: "comma",
+    }
+  }
+}
+
+// The dev channel may point at another API origin (Settings › custom API address); other channels keep theirs.
+pub fn config_with_api_override(channel : CommaChannel, api_override : String) -> CommaConfig {
+  let base = config_for(channel)
+  match channel {
+    CommaChannel::Dev =>
+    if api_override.trim() == "" {
+      base
+    } else {
+      CommaConfig::{ ..base, api_base_url: api_override.trim() }
+    }
+    _ => base
+  }
+}

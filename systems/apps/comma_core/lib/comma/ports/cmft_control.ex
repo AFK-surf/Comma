@@ -152,6 +152,30 @@ defmodule Comma.Ports.CmftControl do
 
   def resolve_cmft_project(_), do: {:ok, :cloud}
 
+  @doc """
+  Whether an agent of `role` in `salix_group_id` ran on the group's CMFT
+  machine when this node last knew, from its ETS cache alone (no database or
+  RPC): the group in `"cmft"` mode and, in a `workers_only` workspace, not
+  the Router. Unknown answers false. A hint for work that only prepares a
+  cloud round, never a routing decision (`resolve_cmft_project/1` decides).
+  """
+  def runs_on_cmft_cached?(salix_group_id, role) when is_binary(salix_group_id) do
+    member? =
+      case Cache.get_groups(SystemsClock.monotonic_time(:millisecond)) do
+        {:hit, group_set} -> MapSet.member?(group_set, salix_group_id)
+        :miss -> Cache.last_known_member?(salix_group_id)
+      end
+
+    member? and
+      case Cache.workspace_mode(salix_group_id) do
+        {:ok, "workers_only"} -> role != "router"
+        {:ok, _full} -> true
+        :miss -> false
+      end
+  end
+
+  def runs_on_cmft_cached?(_group_id, _role), do: false
+
   def invalidate_cmft_group_cache do
     Cache.invalidate()
   end
@@ -178,6 +202,10 @@ defmodule Comma.Ports.CmftControl do
   def thread_affinity(thread_key, project_id),
     do: rpc(:thread_affinity, [thread_key, project_id])
 
+  @doc "See `BridgeForTeams.Cmft.channel_thread_source/2`."
+  def channel_thread_source(thread_key, project_id),
+    do: rpc(:channel_thread_source, [thread_key, project_id])
+
   def bind_workspace(project_ref, device_id, mode),
     do: rpc(:bind_workspace, [project_ref, device_id, mode])
 
@@ -202,10 +230,18 @@ defmodule Comma.Ports.CmftControl do
         else: min(rpc_timeout, max(hot_path_timeout_ms(), 2_000))
 
     case rpc(:resolve_cmft_project, [salix_group_id], timeout) do
-      {:ok, {:cmft, ctx}} -> {:ok, {:cmft, ctx}}
-      {:ok, :cloud} -> {:ok, :cloud}
-      {:error, _} -> {:error, :cft_unavailable}
-      _ -> {:error, :cft_unavailable}
+      {:ok, {:cmft, ctx}} ->
+        Cache.note_workspace_mode(salix_group_id, ctx[:cmft_workspace_mode])
+        {:ok, {:cmft, ctx}}
+
+      {:ok, :cloud} ->
+        {:ok, :cloud}
+
+      {:error, _} ->
+        {:error, :cft_unavailable}
+
+      _ ->
+        {:error, :cft_unavailable}
     end
   end
 

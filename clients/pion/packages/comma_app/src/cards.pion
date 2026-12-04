@@ -1,0 +1,429 @@
+// The cards an agent puts in a chat: a question (chat/question/QuestionCard.tsx over agent-card.css and the
+// ChoiceList: its prompt, the choices with the recommended one marked, Skip and Send ⌘↵, closing into a one-line
+// receipt), the dynamic UI options card's pick layout and the schedule card's stages layout (chat-contract
+// dynamic-ui/cards.ts, cardStyles.ts `.wc-card`), and an agent's request for values (requests/AgentRequestCard.tsx
+// RequestInputCard: its fields, a secret one hidden, Send while they hold enough). What a card does goes through the
+// model (`CardPick`, `CardType`, `CardSubmit`, `CardSkip`); its answer leaves as an effect.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "ui"
+import "view"
+
+// (agent-card.css `.comma-agent-card`: `width: container-md`, `radius-2xl`, `bg-popup-secondary`, a 1px border-primary
+// ring and shadow-sm, text-sm primary)
+fn agent_card_face(v : view::View) -> Unit {
+  let _ = v.width(view::Live::Is(Some(comma_tokens::width_md))).max_width(view::Live::Is(Some(comma_tokens::width_md)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+  comma_ui::face(v, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+}
+
+// (cardStyles.ts `.wc-card`: `max-width: container-md`, `padding xl`, `radius-2xl`, `bg-popup-secondary`, the 1px
+// border-primary ring and shadow-sm, `gap lg`)
+fn wc_card_face(v : view::View) -> Unit {
+  let _ = v.width(view::Live::Is(Some(comma_tokens::width_md))).max_width(view::Live::Is(Some(comma_tokens::width_md)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_lg))
+  comma_ui::face(v, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+}
+
+// (`.wc-head`: the title `text-sm font-medium text-secondary`, one line, the meta `text-xs text-tertiary`)
+fn wc_head(v : view::View, title : String, meta : String) -> Unit {
+  let _ = v.box(fn(h : view::View) -> Unit {
+    let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_sm))
+    let _ = words_node(h, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+    if meta != "" {
+      let _ = words_node(h, fn() { meta }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+    }
+  })
+}
+
+// (the receipt a card closes into (`.comma-agent-receipt`): `max-width container-md`, `gap-lg`, `padding lg xl lg lg`,
+// `radius-xl`, bg-secondary, a 1px border-secondary ring; its 20 brand disc with the 12 check (muted: bg-tertiary and
+// fg-tertiary), the prompt `text-xs text-tertiary` over the answer `font-medium text-primary`)
+fn receipt_node(parent : view::View, prompt : String, answer : String, muted : Bool) -> view::View {
+  parent.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).width(view::Live::Is(Some(comma_tokens::width_md))).max_width(view::Live::Is(Some(comma_tokens::width_md)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    comma_ui::face(r, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+    let _ = r.box(fn(i : view::View) -> Unit {
+      let _ = i.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      .ground(view::Live::By(fn() { let c = comma_ui::colors(); if muted { c.bg_tertiary } else { c.bg_brand_solid } }))
+      let _ = comma_ui::icon_node(i, ic(if muted { "ArrowRightIcon" } else { "CheckIcon" }), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); if muted { c.fg_tertiary } else { c.text_white } })
+    })
+    let _ = r.box(fn(t : view::View) -> Unit {
+      let _ = t.gap(view::Live::Is(comma_tokens::space_xxs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(t, fn() { prompt }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      let _ = words_node(t, fn() { answer }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if muted { c.text_secondary } else { c.text_primary } }, weight=if muted { comma_tokens::weight_regular } else { comma_tokens::weight_medium }, wrap=true)
+    })
+  })
+}
+
+// (a ChoiceList option (choice-list.css): `padding lg`, `radius-lg`, bg-popup-secondary with a 1px border-primary
+// inset ring, picked bg-quaternary; the radio `margin-top xxs`; the label `font-medium` with the Recommended badge, the
+// detail `text-tertiary`; in a question card the words a step down, text-xs on the 20 line)
+fn choice_row(parent : view::View, label : String, detail : String, recommended : Bool, picked : () -> Bool, pick : () -> Unit, open : () -> Bool) -> view::View {
+  let role = comma_ui::with_line(comma_tokens::type_mini, comma_tokens::type_small.line)
+  headless::button(parent, fn() { label }, fn(_v : view::View) { if open() { pick() } }, fn(v : view::View, _b : headless::Button) -> Unit {
+    let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, open) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = v.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+    comma_ui::face(v, fn() { comma_tokens::radius_lg }, fn() {
+      let c = comma_ui::colors()
+      if picked() { c.bg_quaternary } else { comma_ui::mix(c.bg_secondary, hand.shown(v), c.bg_popup_secondary) }
+    }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+    comma_ui::press_scale(v, comma_tokens::motion_scale_pressed, on=open)
+    let _ = v.box(fn(ind : view::View) -> Unit {
+      let _ = ind.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      comma_ui::radio_look(ind, picked, fn() { !open() })
+    })
+    let _ = v.box(fn(body : view::View) -> Unit {
+      let _ = body.gap(view::Live::Is(comma_tokens::space_xxs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = body.box(fn(l : view::View) -> Unit {
+        let _ = l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
+        let _ = words_node(l, fn() { label }, role, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+        if recommended {
+          let _ = comma_ui::badge_node(l, fn() { msg("chat_question_recommended") }, tone=comma_ui::Tone::Brand, size=comma_ui::BadgeSize::BadgeSm)
+        }
+      })
+      if detail != "" {
+        let _ = words_node(body, fn() { detail }, role, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      }
+    })
+  })
+}
+
+// (the card's foot (`.comma-agent-card-foot`): `padding lg md md xl`, its actions at the end `gap-xs`)
+fn card_foot(parent : view::View, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(f : view::View) -> Unit {
+    let _ = f.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md)))
+    body(f)
+  })
+}
+
+// (Send's keycap (`.comma-question-card-send-key`): the shortcut on the primary button, quieter than its words)
+fn send_key(parent : view::View, mac : Bool) -> Unit {
+  let _ = parent.box(fn(k : view::View) -> Unit {
+    let _ = k.padding(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
+    let _ = words_node(k, fn() { if mac { "⌘↵" } else { "Ctrl↵" } }, comma_tokens::type_mini, fn() { comma_ui::alpha(comma_ui::colors().button_primary_fg, 0.7) })
+  })
+}
+
+///|
+/// A question card in `parent` for `c` (QuestionCard): its head (`padding xl xl 0`, the prompt `text-sm
+/// font-semibold`), the choices (`padding lg md 0`, `gap-sm`), and its foot: Skip (secondary-gray xs) and Send (primary
+/// xs, ⌘↵); answered or skipped, the receipt.
+pub fn question_card(parent : view::View, m : comma_app_state::AppModel, c : comma_app_state::Card) -> view::View {
+  let (id, prompt, choices) = match c { comma_app_state::Card::Question(i, p, ch) => (i, p, ch); _ => ("", "", []) }
+  let state = fn() { m.card_state(c) }
+  let open = fn() { state().answer == comma_app_state::CardAnswer::Open }
+  parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+    slot.show(open, fn(card : view::View) -> Unit {
+      agent_card_face(card)
+      let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=prompt))))
+      let _ = card.box(fn(h : view::View) -> Unit {
+        let _ = h.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0)))
+        let _ = words_node(h, fn() { prompt }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+      })
+      let _ = card.box(fn(list : view::View) -> Unit {
+        let _ = list.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, 0.0)))
+        for ch in choices {
+          let cid = ch.id
+          let _ = choice_row(list, ch.label, ch.detail, ch.recommended, fn() { state().pick == cid }, fn() { m.act(comma_app_state::AppAction::CardPick(id, cid)) }, open)
+        }
+      })
+      card_foot(card, fn(f : view::View) {
+        let _ = comma_ui::button_node(f, fn() { msg("chat_question_skip") }, fn() { m.act(comma_app_state::AppAction::CardSkip(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        let _ = comma_ui::button_node(f, fn() { msg("chat_question_send") }, fn() { m.act(comma_app_state::AppAction::CardSubmit(c)) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { state().pick == "" }, adornment=fn(a : view::View) { send_key(a, m.platform == comma_app_state::Platform::MacOS) })
+      })
+    })
+    slot.show(fn() { !open() }, fn(r : view::View) -> Unit {
+      let s = state()
+      let (words, muted) = match s.answer {
+        comma_app_state::CardAnswer::Picked(pid) => {
+          let mut l = pid
+          for ch in choices {
+            if ch.id == pid {
+              l = ch.label
+            }
+          }
+          (l, false)
+        }
+        _ => (msg("chat_question_skipped"), true)
+      }
+      let _ = receipt_node(r, prompt, words, muted)
+    })
+  })
+}
+
+///|
+/// A dynamic UI options card in `parent` (the pick layout): its head; the chosen option (`.wc-pick`: `padding lg`,
+/// `radius-lg`, bg-secondary, `gap-md`: the Recommended badge, its primary `text-md font-semibold text-primary`, its
+/// meta `text-xs text-tertiary`, the price `text-title-3 font-semibold`, the reason `text-sm text-secondary`, its tags);
+/// then "Other options" (`text-xs text-tertiary`) over the rest (`.wc-opt-alt`: `gap-lg py-md`, a 1px border-secondary
+/// between). A press on another option makes it the chosen one; the foot's Choose sends it.
+pub fn options_card(parent : view::View, m : comma_app_state::AppModel, c : comma_app_state::Card) -> view::View {
+  let (id, title, items) = match c { comma_app_state::Card::Options(i, t, xs) => (i, t, xs); _ => ("", "", []) }
+  let state = fn() { m.card_state(c) }
+  let open = fn() { state().answer == comma_app_state::CardAnswer::Open }
+  parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+    slot.switch_by(fn() { state() }, fn(card : view::View, s : comma_app_state::CardState) -> Unit {
+      wc_card_face(card)
+      let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+      wc_head(card, title, "")
+      let mut chosen = if items.length() > 0 { items[0] } else { comma_app_state::CardOption::{ id: "", primary: "", meta: "", price: "", tags: [], reason: "", recommended: false } }
+      for it in items {
+        if it.id == s.pick {
+          chosen = it
+        }
+      }
+      let pick = chosen
+      let _ = card.box(fn(p : view::View) -> Unit {
+        let _ = p.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+        let _ = p.box(fn(top : view::View) -> Unit {
+          let _ = top.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg))
+          let _ = top.box(fn(l : view::View) -> Unit {
+            let _ = l.gap(view::Live::Is(comma_tokens::space_xs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            if pick.recommended {
+              let _ = l.box(fn(b : view::View) -> Unit {
+                let _ = b.row(view::Live::Is(true))
+                let _ = comma_ui::badge_node(b, fn() { msg("chat_question_recommended") }, tone=comma_ui::Tone::Brand, size=comma_ui::BadgeSize::BadgeSm)
+              })
+            }
+            let _ = words_node(l, fn() { pick.primary }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+            if pick.meta != "" {
+              let _ = words_node(l, fn() { pick.meta }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            }
+          })
+          if pick.price != "" {
+            let _ = words_node(top, fn() { pick.price }, comma_tokens::type_title3, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+          }
+        })
+        if pick.reason != "" {
+          let _ = words_node(p, fn() { pick.reason }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        }
+        if pick.tags.length() > 0 {
+          let _ = p.box(fn(tags : view::View) -> Unit {
+            let _ = tags.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+            for t in pick.tags {
+              let _ = comma_ui::badge_node(tags, fn() { t }, tone=comma_ui::Tone::Gray, size=comma_ui::BadgeSize::BadgeSm)
+            }
+          })
+        }
+      })
+      if items.length() > 1 {
+        let _ = card.box(fn(rest : view::View) -> Unit {
+          let _ = rest.box(fn(h : view::View) -> Unit {
+            let _ = h.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xs)))
+            let _ = words_node(h, fn() { en_zh("Other options", "其他选项") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          })
+          let mut first = true
+          for it in items {
+            if it.id == pick.id {
+              continue
+            }
+            let oid = it.id
+            let top_rule = !first
+            first = false
+            let _ = plain_button(rest, fn() { it.primary }, fn() { if open() { m.act(comma_app_state::AppAction::CardPick(id, oid)) } }, fn(row : view::View) {
+              let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_md)))
+              if top_rule {
+                let _ = row.box(fn(rule : view::View) -> Unit {
+                  let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+                })
+              }
+              let _ = row.box(fn(l : view::View) -> Unit {
+                let _ = l.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = words_node(l, fn() { it.primary }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+                if it.meta != "" {
+                  let _ = words_node(l, fn() { it.meta }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+                }
+              })
+              if it.price != "" {
+                let _ = words_node(row, fn() { it.price }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+              }
+            })
+          }
+        })
+      }
+      // (`.wc-foot`: the action proposes the choice, as comma.request does; answered, it says what was chosen)
+      let _ = card.box(fn(f : view::View) -> Unit {
+        let _ = f.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = f.box(fn(src : view::View) -> Unit {
+          let _ = src.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let said = match s.answer {
+            comma_app_state::CardAnswer::Picked(_) => en_zh("Chosen: ", "已选：") + pick.primary
+            comma_app_state::CardAnswer::Skipped => msg("chat_question_skipped")
+            _ => ""
+          }
+          let _ = words_node(src, fn() { said }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        })
+        if s.answer == comma_app_state::CardAnswer::Open {
+          let _ = comma_ui::button_node(f, fn() { en_zh("Choose", "就选这个") }, fn() { m.act(comma_app_state::AppAction::CardSubmit(c)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        }
+      })
+    })
+  })
+}
+
+///|
+/// A dynamic UI stages card in `parent` (the schedule card's stages layout): its head, the summary
+/// (`text-title-3 font-semibold text-primary`) over the current stage (`text-xs text-tertiary`), and the stages
+/// (`.wc-stages`: each a track of two `h-xxs` lines, utility-gray-200 or brand where reached, round its mark: done a 20
+/// brand disc with the check, current a 20 ring of 2px brand round an 8 brand core, upcoming a 1px fg-quinary ring; its
+/// label `text-xs`, current `font-medium text-primary`, done secondary, upcoming tertiary; its detail `text-micro`).
+pub fn stages_card(parent : view::View, c : comma_app_state::Card) -> view::View {
+  let (_id, title, stages, summary) = match c { comma_app_state::Card::Stages(i, t, st, su) => (i, t, st, su); _ => ("", "", [], "") }
+  parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+    let _ = slot.box(fn(card : view::View) -> Unit {
+      wc_card_face(card)
+      let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+      wc_head(card, title, "")
+      let _ = card.box(fn(top : view::View) -> Unit {
+        let _ = top.gap(view::Live::Is(comma_tokens::space_xxs))
+        if summary != "" {
+          let _ = words_node(top, fn() { summary }, comma_tokens::type_title3, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+        }
+        for st in stages {
+          if st.state == comma_app_state::StageState::StageCurrent {
+            let line = if st.detail == "" { st.label } else { st.label + " · " + st.detail }
+            let _ = words_node(top, fn() { line }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          }
+        }
+      })
+      let _ = card.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true))
+        let mut i = 0
+        while i < stages.length() {
+          let st = stages[i]
+          let reached = st.state != comma_app_state::StageState::StageUpcoming
+          let next_reached = i + 1 < stages.length() && stages[i + 1].state != comma_app_state::StageState::StageUpcoming
+          let first = i == 0
+          let last = i == stages.length() - 1
+          let _ = row.box(fn(s : view::View) -> Unit {
+            let _ = s.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_sm))
+            let _ = s.box(fn(track : view::View) -> Unit {
+              let _ = track.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let line = fn(on : Bool, hidden : Bool) {
+                let _ = track.box(fn(l : view::View) -> Unit {
+                  let _ = l.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(comma_tokens::space_xxs))).alpha(view::Live::Is(if hidden { 0.0 } else { 1.0 }))
+                  .ground(view::Live::By(fn() { let c2 = comma_ui::colors(); if on { c2.bg_brand_solid } else { c2.utility_gray_200 } }))
+                })
+              }
+              line(reached, first)
+              let _ = track.box(fn(mark : view::View) -> Unit {
+                let _ = mark.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                match st.state {
+                  comma_app_state::StageState::StageDone => {
+                    comma_ui::face(mark, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_brand_solid })
+                    let _ = comma_ui::icon_node(mark, ic("CheckIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_white })
+                  }
+                  comma_app_state::StageState::StageCurrent => {
+                    comma_ui::face(mark, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (2.0, comma_ui::colors().bg_brand_solid) })
+                    let _ = mark.box(fn(core : view::View) -> Unit {
+                      let _ = core.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+                    })
+                  }
+                  comma_app_state::StageState::StageUpcoming =>
+                    comma_ui::face(mark, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().fg_quinary) })
+                }
+              })
+              line(next_reached, last)
+            })
+            let ink = fn() {
+              let c2 = comma_ui::colors()
+              match st.state {
+                comma_app_state::StageState::StageCurrent => c2.text_primary
+                comma_app_state::StageState::StageDone => c2.text_secondary
+                comma_app_state::StageState::StageUpcoming => c2.text_tertiary
+              }
+            }
+            let _ = s.box(fn(lb : view::View) -> Unit {
+              let _ = lb.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = words_node(lb, fn() { st.label }, comma_tokens::type_mini, ink, weight=if st.state == comma_app_state::StageState::StageCurrent { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, wrap=true)
+              if st.detail != "" {
+                let _ = words_node(lb, fn() { st.detail }, comma_tokens::type_micro, fn() { comma_ui::colors().text_tertiary })
+              }
+            })
+          })
+          i += 1
+        }
+      })
+    })
+  })
+}
+
+///|
+/// An agent's request card in `parent` (RequestInputCard): its head with the mark (`.comma-agent-card-mark`: a 24
+/// `radius-lg` bg-secondary square, border-secondary inset, its 16 glyph) beside the title (`font-semibold`) and the
+/// reason (`text-secondary`); its fields (`padding lg xl 0`, `gap-md`: sm inputs, a secret one with the eye); its foot:
+/// Decline and Send (disabled until the fields hold enough). Sent or declined, the receipt.
+pub fn request_card(parent : view::View, m : comma_app_state::AppModel, c : comma_app_state::Card) -> view::View {
+  let (id, title, reason, fields) = match c { comma_app_state::Card::Request(i, t, r, fs) => (i, t, r, fs); _ => ("", "", "", []) }
+  let state = fn() { m.card_state(c) }
+  let open = fn() { state().answer == comma_app_state::CardAnswer::Open }
+  parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+    slot.show(open, fn(card : view::View) -> Unit {
+      agent_card_face(card)
+      let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+      let _ = card.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0)))
+        let _ = h.box(fn(mark : view::View) -> Unit {
+          let _ = mark.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          comma_ui::face(mark, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+          let _ = comma_ui::icon_node(mark, ic("SignInKeyIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_secondary })
+        })
+        let _ = h.box(fn(t : view::View) -> Unit {
+          let _ = t.gap(view::Live::Is(comma_tokens::space_xxs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(t, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+          let _ = words_node(t, fn() { reason }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        })
+      })
+      let typed : Array[(String, ui::Field)] = []
+      let take_all = fn() {
+        for t in typed {
+          m.act(comma_app_state::AppAction::CardType(id, t.0, t.1.text()))
+        }
+      }
+      let _ = card.box(fn(fs : view::View) -> Unit {
+        let _ = fs.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, 0.0)))
+        for fd in fields {
+          let name = fd.name
+          let _ = fs.box(fn(row : view::View) -> Unit {
+            let _ = row.gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = words_node(row, fn() { fd.label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+            let field = ui::Field::new()
+            let _ = comma_ui::input_node(row, field, placeholder=if fd.optional { msg("agent_request_optional") } else { "" }, label=fd.label, size=comma_ui::ControlSize::ControlSm, trailing?=if fd.secret { Some(ic("EyeIcon")) } else { None }, submitted=fn(_v : String) {
+              take_all()
+              m.act(comma_app_state::AppAction::CardSubmit(c))
+            })
+            typed.push((name, field))
+          })
+        }
+      })
+      card_foot(card, fn(f : view::View) {
+        let _ = comma_ui::button_node(f, fn() { msg("agent_request_decline") }, fn() { m.act(comma_app_state::AppAction::CardSkip(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        let _ = comma_ui::button_node(f, fn() { msg("chat_question_send") }, fn() {
+          take_all()
+          m.act(comma_app_state::AppAction::CardSubmit(c))
+        }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+      })
+    })
+    slot.show(fn() { !open() }, fn(r : view::View) -> Unit {
+      let sent = state().answer == comma_app_state::CardAnswer::Sent
+      let _ = receipt_node(r, title, if sent { en_zh("Sent", "已发送") } else { msg("agent_request_phone_denied") }, !sent)
+    })
+  })
+}
+
+///|
+/// The card `c` in a chat, `m` holding what was done to it.
+pub fn card_node(parent : view::View, m : comma_app_state::AppModel, c : comma_app_state::Card) -> view::View {
+  match c {
+    comma_app_state::Card::Question(_, _, _) => question_card(parent, m, c)
+    comma_app_state::Card::Options(_, _, _) => options_card(parent, m, c)
+    comma_app_state::Card::Stages(_, _, _, _) => stages_card(parent, c)
+    comma_app_state::Card::Request(_, _, _, _) => request_card(parent, m, c)
+  }
+}

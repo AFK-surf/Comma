@@ -41,6 +41,13 @@ defmodule SalixIM.Provider.LarkSuite.API do
       when is_binary(token) and token != "",
       do: {:ok, token}
 
+  # A member connect (`member_only`, `SalixIM.Provider`) acts only as its
+  # member. Without the member's token it has no identity: it never falls
+  # back to an app token, its app id, or a key made from the app's secret,
+  # even where the tenant has an app.
+  def tenant_access_token(%{"member_only" => true}, region),
+    do: {:error, member_only_error(region)}
+
   def tenant_access_token(%{"tenant_access_token" => token}, _region)
       when is_binary(token) and token != "",
       do: {:ok, token}
@@ -55,12 +62,17 @@ defmodule SalixIM.Provider.LarkSuite.API do
     end
   end
 
+  def app_id(%{"member_only" => true}, region), do: {:error, member_only_error(region)}
+
   def app_id(connect, region) when is_map(connect) do
     with {:ok, app} <- tenant_app(connect, region),
          app_id <- app_id_for(connect, app),
          :ok <- ensure_value(app_id, "#{region.product} app id is not configured"),
          do: {:ok, app_id}
   end
+
+  def resource_ref_signing_key(%{"member_only" => true}, region),
+    do: {:error, member_only_error(region)}
 
   def resource_ref_signing_key(connect, region) when is_map(connect) do
     with {:ok, app} <- tenant_app(connect, region),
@@ -77,6 +89,10 @@ defmodule SalixIM.Provider.LarkSuite.API do
        )}
     end
   end
+
+  defp member_only_error(region),
+    do:
+      "#{region.provider}-member acts only as the member who signed in, and this call has no member identity"
 
   def reset_token_cache(region) do
     case SystemsRuntime.ETS.whereis(region.token_cache_table) do

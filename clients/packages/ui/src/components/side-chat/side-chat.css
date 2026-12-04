@@ -298,9 +298,19 @@ html[data-comma-window-role="side-chat"] #root {
 }
 
 .comma-chat-route[data-variant="side-chat"]
-  .markdown-stream-bubble:is([data-kind="code_block"], [data-kind="table"]) {
+  .markdown-stream-bubble[data-kind="code_block"] {
   width: 100%;
   padding: 0;
+}
+
+.comma-chat-route[data-variant="side-chat"] .markdown-stream-bubble[data-kind="table"] {
+  width: fit-content;
+  max-width: 100%;
+  border-radius: 0;
+  background: transparent;
+  backdrop-filter: none;
+  padding: 0;
+  overflow-wrap: break-word;
 }
 
 .comma-chat-route[data-variant="side-chat"]
@@ -325,7 +335,7 @@ html[data-comma-window-role="side-chat"] #root {
 }
 
 .comma-chat-route[data-variant="side-chat"]
-  .markdown-stream-bubble
+  .markdown-stream-bubble:not([data-kind="table"])
   > .markdown-stream-bubble-block
   > .markdown-stream-surface {
   border-radius: 20px;

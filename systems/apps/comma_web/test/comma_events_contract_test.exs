@@ -1748,12 +1748,14 @@ defmodule CommaWeb.CommaEventsContractTest do
         tool_call_id: tool_call_id,
         group_id: group,
         tenant_id: tenant,
-        trusted_origin: %{
-          "provider" => "internal",
-          "conversation_id" => conversation["id"],
-          "message_id" => "msg-plugin-card",
-          "principal_ref" => %{"namespace" => "comma_user", "subject_id" => sender}
-        }
+        acting:
+          {:person,
+           %{
+             "provider" => "internal",
+             "conversation_id" => conversation["id"],
+             "message_id" => "msg-plugin-card",
+             "principal_ref" => %{"namespace" => "comma_user", "subject_id" => sender}
+           }, nil}
       }
     end
 
@@ -1876,12 +1878,14 @@ defmodule CommaWeb.CommaEventsContractTest do
           tool_call_id: tool_call_id,
           group_id: group,
           tenant_id: tenant,
-          trusted_origin: %{
-            "provider" => "internal",
-            "conversation_id" => conversation_id,
-            "message_id" => "msg-plugin-page",
-            "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
-          }
+          acting:
+            {:person,
+             %{
+               "provider" => "internal",
+               "conversation_id" => conversation_id,
+               "message_id" => "msg-plugin-page",
+               "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
+             }, nil}
         }
       )
     end

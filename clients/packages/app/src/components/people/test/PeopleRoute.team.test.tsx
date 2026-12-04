@@ -26,8 +26,25 @@ const authValue = {
   signOut: vi.fn(),
 } as unknown as CommaAuthContextValue;
 
+const colleague = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  name,
+  email: `${id}@acme.test`,
+  avatar: null,
+  sends: null,
+  // Every colleague of the org is a target before any request made its grant.
+  receives: [{ grant: `colleague:ws_${id}`, workspace: "Acme Robotics", full: false }],
+  waiting: null,
+  lastAt: null,
+  lastTitle: null,
+  ...extra,
+});
+
 describe("PeopleRoute in team workspace", () => {
-  it("shows deduplicated team colleagues, hides public invite actions, and connects by targetWorkspaceId", async () => {
+  function renderTeam(
+    people: unknown[],
+    calls: (name: string) => unknown = () => null
+  ) {
     const core = createScriptedCore({
       values: (topic) => {
         if (topic.topic === "workspace") {
@@ -47,19 +64,7 @@ describe("PeopleRoute in team workspace", () => {
         if (topic.topic === "taskRequests") {
           return {
             workspace: "ws_team",
-            people: [
-              {
-                id: "u_li",
-                name: "Li Wei",
-                email: "li@acme.test",
-                avatar: null,
-                sends: null,
-                receives: [],
-                waiting: null,
-                lastAt: null,
-                lastTitle: null,
-              },
-            ],
+            people,
             grants: [],
             targets: [],
             incoming: [],
@@ -69,55 +74,23 @@ describe("PeopleRoute in team workspace", () => {
             error: false,
           };
         }
-        if (topic.topic === "teamColleagues") {
-          return {
-            status: "ready",
-            workspaceId: "ws_team",
-            colleagues: [
-              {
-                bftUserId: "bft_li",
-                commaUserId: "u_li",
-                workspaceId: "ws_li",
-                name: "Li Wei",
-                email: "li@acme.test",
-                avatar: null,
-                connected: false,
-              },
-              {
-                bftUserId: "bft_priya",
-                commaUserId: "u_priya",
-                workspaceId: "ws_priya",
-                name: "Priya Raman",
-                email: "priya@acme.test",
-                avatar: {
-                  source: "colleague-avatar",
-                  workspace: "ws_team",
-                  colleague: "ws_priya",
-                  revision: "avt_priya",
-                },
-                connected: false,
-              },
-            ],
-          };
-        }
         return undefined;
       },
-      calls: () => null,
+      calls,
     });
-
     const root = createRootRoute({});
     const home = createRoute({
       getParentRoute: () => root,
       path: "/",
       component: () => <div data-testid="home" />,
     });
-    const people = createRoute({
+    const peopleRoute = createRoute({
       getParentRoute: () => root,
       path: "/people",
       component: PeopleRoute,
     });
     const router = createRouter({
-      routeTree: root.addChildren([home, people]),
+      routeTree: root.addChildren([home, peopleRoute]),
       history: createMemoryHistory({ initialEntries: ["/people"] }),
     });
     render(
@@ -125,36 +98,48 @@ describe("PeopleRoute in team workspace", () => {
         {core.wrap(<RouterProvider router={router} />)}
       </CommaAuthContext.Provider>
     );
+    return core;
+  }
+
+  it("lists the org's colleagues as people, with nothing to connect and no public invite", async () => {
+    renderTeam([colleague("u_li", "Li Wei"), colleague("u_priya", "Priya Raman")]);
     await flush();
 
-    // Auto-enabled in team workspace without bouncing to home.
     expect(screen.getByTestId("people-route")).toBeInTheDocument();
+    expect(screen.getByText("Li Wei")).toBeInTheDocument();
+    expect(screen.getByText("Priya Raman")).toBeInTheDocument();
+    expect(screen.queryByTestId("people-team-colleagues")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Invite by email" })).toBeNull();
+  });
 
-    const colleaguesSection = screen.getByTestId("people-team-colleagues");
-    // Li Wei is already in `people` so must be deduplicated from the colleagues section.
-    expect(within(colleaguesSection).queryByText("Li Wei")).toBeNull();
-    expect(within(colleaguesSection).getByText("Priya Raman")).toBeInTheDocument();
-    // Her face is read as the list first shows her, before any Connect.
-    expect(core.sentTo("files.read")).toEqual([
-      {
-        source: "colleague-avatar",
-        workspace: "ws_team",
-        colleague: "ws_priya",
-        revision: "avt_priya",
-      },
+  it("blocks a colleague from their menu, and unblocks a blocked one", async () => {
+    const core = renderTeam([
+      colleague("u_priya", "Priya Raman"),
+      colleague("u_li", "Li Wei", { blocked: true }),
     ]);
+    await flush();
 
-    await user().click(
-      within(colleaguesSection).getByRole("button", { name: "Connect" })
-    );
+    await user().click(screen.getByText("Priya Raman"));
+    await flush();
+    await user().click(screen.getByRole("button", { name: "More for Priya Raman" }));
+    await user().click(screen.getByRole("menuitem", { name: "Block Priya Raman" }));
     await flush();
     expect(core.sent).toContainEqual([
-      "teamColleagues.connect",
-      { workspace: "ws_team", targetWorkspaceId: "ws_priya" },
+      "taskRequests.block",
+      { workspace: "ws_team", user: "u_priya" },
     ]);
 
-    // External email invite is hidden in Team workspace StartTogether composer.
-    expect(screen.queryByRole("button", { name: "Invite by email" })).toBeNull();
+    await user().click(screen.getByText("Li Wei"));
+    await flush();
+    expect(screen.getByTestId("people-blocked")).toBeInTheDocument();
+    await user().click(screen.getByRole("button", { name: "More for Li Wei" }));
+    await user().click(screen.getByRole("menuitem", { name: "Unblock Li Wei" }));
+    await flush();
+    expect(core.sent).toContainEqual([
+      "taskRequests.unblock",
+      { workspace: "ws_team", user: "u_li" },
+    ]);
   });
 });
 

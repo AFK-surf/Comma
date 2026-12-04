@@ -69,7 +69,7 @@ defmodule SalixAgent.SessionKernelLifecycleTest do
   test "normalize keeps only recognizable provider reply obligations" do
     state =
       base(%{
-        provider_reply_obligations: %{
+        activation_sources: %{
           "stale" => %{
             "provider" => "slack",
             "connect_id" => "c1",
@@ -87,7 +87,7 @@ defmodule SalixAgent.SessionKernelLifecycleTest do
       })
 
     normalized = kernel_normalize(state)
-    assert map_size(normalized.provider_reply_obligations) == 2
+    assert map_size(normalized.activation_sources) == 2
   end
 
   test "normalize adopts provider states from the newest assistant carrier" do

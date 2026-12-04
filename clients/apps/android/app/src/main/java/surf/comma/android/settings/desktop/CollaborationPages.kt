@@ -22,6 +22,7 @@ import androidx.core.view.isVisible
 import org.json.JSONObject
 import surf.comma.android.BuildConfig
 import surf.comma.android.R
+import surf.comma.android.core.CoreError
 import surf.comma.android.miniapps.MiniAppLinks
 import surf.comma.android.chat.render.BubbleTail
 import surf.comma.android.people.PersonAvatarView
@@ -1029,7 +1030,7 @@ internal class SendRequestPage(ctx: SettingsContext, private val model: TaskRequ
                 model.scope.perform("taskRequests.sendSwarm", json(
                     "org" to org.string("org_id"), "swarm" to target.string("swarm_id"),
                     "title" to title, "content" to content, "key" to requestKey,
-                )) != null
+                ), refusal = ::swarmRefusal) != null
             if (sentRequest) { sent = true; ctx.back() }
         }
     }
@@ -1050,4 +1051,14 @@ internal class SendRequestPage(ctx: SettingsContext, private val model: TaskRequ
         super.render()
         send.isEnabled = !sent && content.isNotBlank() && (if (org == null) !TaskRequestsModel.full(target) else title.isNotBlank())
     }
+}
+
+/**
+ * Why a company Swarm refused a request, in the app's words; null keeps the shared wording. A Swarm the server no
+ * longer offers this person (hidden, or gone) refuses with `forbidden` or `not_found`.
+ */
+internal fun swarmRefusal(error: CoreError): PageError? = when (error.code) {
+    "inbound_whitelist_denied" -> PageError.Text(R.string.cft_swarm_request_whitelist_denied)
+    "forbidden", "not_found" -> PageError.Text(R.string.cft_swarm_request_forbidden)
+    else -> null
 }

@@ -12,6 +12,7 @@ defmodule SalixIM.ProviderHTTP do
   require Logger
 
   @slack_initial_thread_context_delivery_timeout_ms 1_000
+  @slack_initial_context_join_timeout_ms 500
   @slack_command_budget_ms 2_500
   @slack_command_channel_timeout_ms 500
   @slack_retry_num_key "__salix_slack_retry_num"
@@ -28,6 +29,7 @@ defmodule SalixIM.ProviderHTTP do
 
   alias SalixIM.Provider.Slack.{
     Addressee,
+    InitialChannelContext,
     InitialThreadContext,
     MessageReferences,
     SourceMessageId,
@@ -47,6 +49,7 @@ defmodule SalixIM.ProviderHTTP do
     GroupDirectory,
     LarkMessageAck,
     MentionReplyLatency,
+    OpenQuestionCards,
     ProviderConnects,
     ProviderIdentity,
     ProviderIdentityBarrier,
@@ -320,7 +323,14 @@ defmodule SalixIM.ProviderHTTP do
          {:ok, said, locale} <- SlackQuestionCard.answer(payload) do
       card = %{channel: channel, ts: card_ts, thread_ts: thread_ts}
 
-      case consume_slack_event(connect, slack_question_answer(connect, payload, card, user, said)) do
+      # A card a thread reply closed holds its receipt already
+      # (`SalixIM.OpenQuestionCards`): the press is told so before it could
+      # be replayed as a message.
+      case slack_question_answered(connect, card) ||
+             consume_slack_event(
+               connect,
+               slack_question_answer(connect, payload, card, user, said)
+             ) do
         {:ok, :duplicate} ->
           tell.(locale, :answered_before)
 
@@ -338,6 +348,15 @@ defmodule SalixIM.ProviderHTTP do
 
           text = blank_default(at(payload, ["message", "text"]), said)
           _ = SlackProvider.update_surface(nil, connect, channel, card_ts, text, blocks)
+
+          explicit_thread_ts =
+            first_nonblank([
+              at(payload, ["message", "thread_ts"]),
+              at(payload, ["container", "thread_ts"])
+            ])
+
+          card_thread = OpenQuestionCards.slack_thread(channel, explicit_thread_ts, card_ts)
+          OpenQuestionCards.pressed(:slack, connect, channel, card_thread, card_ts)
           {:ok, :accepted}
 
         {:error, _reason} = error ->
@@ -347,6 +366,16 @@ defmodule SalixIM.ProviderHTTP do
       true -> {:error, {:ignored, :invalid_interaction_payload}}
       :choosing -> {:ok, :accepted}
       {:empty, locale, key} -> tell.(locale, key)
+    end
+  end
+
+  defp slack_question_answered(connect, card) do
+    case ProviderReceipts.fetch_slack(
+           connect["connect_id"],
+           "question:" <> card.channel <> ":" <> card.ts
+         ) do
+      {:ok, _receipt} -> {:ok, :duplicate}
+      _none -> nil
     end
   end
 
@@ -598,6 +627,9 @@ defmodule SalixIM.ProviderHTTP do
       else
         other -> other
       end
+
+    # A delivered reply may close a question card of its thread.
+    OpenQuestionCards.observe_reply(:slack, connect, envelope, result)
 
     slack_ingress_stage("im_ingress_diagnostic", fn ->
       emit_slack_diagnostic(connect, envelope, result)
@@ -2009,7 +2041,9 @@ defmodule SalixIM.ProviderHTTP do
             dispatch_feishu_bot_menu(connect, envelope)
 
           true ->
-            dispatch_feishu_message_event(connect, envelope)
+            connect
+            |> dispatch_feishu_message_event(envelope)
+            |> tap(&OpenQuestionCards.observe_reply(:feishu, connect, envelope, &1))
         end
 
       {:error, :invalid_envelope} = error ->
@@ -2221,9 +2255,22 @@ defmodule SalixIM.ProviderHTTP do
                    dispatch_feishu_router_message(connect, message, answer["message_id"])
                  end
                ) do
-            {:ok, :duplicate} -> {:ok, QuestionCard.feishu_answered_before(envelope)}
-            {:ok, _status} -> {:ok, answer["response"]}
-            {:error, _reason} = error -> error
+            {:ok, :duplicate} ->
+              {:ok, QuestionCard.feishu_answered_before(envelope)}
+
+            {:ok, _status} ->
+              OpenQuestionCards.pressed(
+                :feishu,
+                connect,
+                answer["chat_id"],
+                answer["thread_id"],
+                answer["message_id"]
+              )
+
+              {:ok, answer["response"]}
+
+            {:error, _reason} = error ->
+              error
           end
       end
     end
@@ -2256,7 +2303,7 @@ defmodule SalixIM.ProviderHTTP do
           {:ok, %{ok: true, status: "handled"}}
 
         :queued ->
-          if feishu_message_addressed?(connect, envelope),
+          if feishu_person_message?(envelope),
             do: LarkMessageAck.acknowledge(:feishu, connect, message_id)
 
           {:ok, %{ok: true, status: "queued"}}
@@ -3388,7 +3435,7 @@ defmodule SalixIM.ProviderHTTP do
 
     with {:ok, route} <- resolve_slack_message_route(connect, slack_route_keys(event)) do
       message = slack_provider_message(connect, envelope, await_slack_user_profile(profile))
-      message = maybe_preload_slack_initial_thread_context(connect, route, message)
+      message = maybe_preload_slack_initial_context(connect, route, message)
 
       emit_slack_diagnostic(connect, envelope, {:lifecycle, :received, message.source_message_id})
       observe_slack_mention(connect, message)
@@ -3401,7 +3448,9 @@ defmodule SalixIM.ProviderHTTP do
             {:lifecycle, :delivered, message.source_message_id}
           )
 
-          if message.bot_mentioned do
+          # Only a relevant message reaches this path: a mention, a DM, or a
+          # reply in a thread the bot takes part in. Mark a person's message.
+          if message.metadata["app_authored"] != true do
             SlackMentionAck.acknowledge(connect, message.channel_id, message.message_ts)
           end
 
@@ -3621,19 +3670,34 @@ defmodule SalixIM.ProviderHTTP do
     }
   end
 
-  defp maybe_preload_slack_initial_thread_context(
+  defp maybe_preload_slack_initial_context(
          connect,
          %{"role" => "router"},
-         %{bot_mentioned: true, thread_reply: true} = message
+         %{bot_mentioned: true} = message
        ) do
-    if slack_router_thread_participating?(connect, message) do
+    if slack_router_thread_participating?(connect, message) or
+         SalixIM.ControlCommand.parse(message.command_text) != :none do
       message
     else
-      preload_slack_initial_thread_context(connect, message)
+      preload_thread? = message.thread_reply == true
+
+      preload_channel? =
+        slack_group_channel?(message) and slack_channel_context_anchor_ts(message) != ""
+
+      preload_slack_initial_context(connect, message, preload_thread?, preload_channel?)
     end
   end
 
-  defp maybe_preload_slack_initial_thread_context(_connect, _agent, message), do: message
+  defp maybe_preload_slack_initial_context(_connect, _agent, message), do: message
+
+  defp slack_group_channel?(%{channel_id: channel_id, metadata: metadata}) do
+    channel_type = trim(metadata["channel_type"])
+    channel_id != "" and channel_type != "im" and not String.starts_with?(channel_id, "D")
+  end
+
+  defp slack_channel_context_anchor_ts(message) do
+    first_nonblank([message.thread_ts, message.message_ts])
+  end
 
   defp slack_router_thread_participating?(connect, message) do
     SlackRouterThreadParticipations.participating?(
@@ -3646,35 +3710,126 @@ defmodule SalixIM.ProviderHTTP do
     )
   end
 
-  defp preload_slack_initial_thread_context(connect, message) do
-    case load_slack_initial_thread_context(connect, message) do
-      {:ok, context} ->
-        %{
-          message
-          | metadata:
-              Map.put(
-                message.metadata,
-                "slack_thread_context",
-                InitialThreadContext.metadata(context)
-              ),
-            pre_deliveries: [
-              InitialThreadContext.pre_delivery(context, message.source_message_id)
-            ]
-        }
+  defp preload_slack_initial_context(connect, message, true, true) do
+    channel_task =
+      SystemsRuntime.Task.async(fn ->
+        load_slack_initial_channel_context(connect, message)
+      end)
 
-      {:error, reason} ->
-        Logger.warning("slack initial thread context unavailable: reason=#{inspect(reason)}")
+    thread_result = load_slack_initial_thread_context(connect, message)
 
-        %{
-          message
-          | metadata:
-              Map.put(
-                message.metadata,
-                "slack_thread_context",
-                InitialThreadContext.unavailable_metadata(message.message_ts)
-              )
-        }
+    channel_result =
+      await_slack_preload_task(channel_task, @slack_initial_context_join_timeout_ms)
+
+    message
+    |> apply_slack_initial_channel_context(channel_result)
+    |> apply_slack_initial_thread_context(thread_result)
+  end
+
+  defp preload_slack_initial_context(connect, message, true, false) do
+    thread_result = load_slack_initial_thread_context(connect, message)
+    apply_slack_initial_thread_context(message, thread_result)
+  end
+
+  defp preload_slack_initial_context(connect, message, false, true) do
+    channel_result = load_slack_initial_channel_context(connect, message)
+    apply_slack_initial_channel_context(message, channel_result)
+  end
+
+  defp preload_slack_initial_context(_connect, message, false, false), do: message
+
+  defp await_slack_preload_task(task, timeout_ms) do
+    case SystemsClock.yield(task, timeout_ms) do
+      {:ok, result} ->
+        result
+
+      {:exit, _reason} ->
+        {:error, :loader_exit}
+
+      nil ->
+        SystemsRuntime.Task.ignore(task)
+        {:error, :timeout}
     end
+  end
+
+  defp apply_slack_initial_channel_context(message, {:ok, %{message_count: count} = context})
+       when count > 0 do
+    %{
+      message
+      | metadata:
+          Map.put(
+            message.metadata,
+            "slack_channel_context",
+            InitialChannelContext.metadata(context)
+          ),
+        pre_deliveries:
+          message.pre_deliveries ++
+            [InitialChannelContext.pre_delivery(context, message.source_message_id)]
+    }
+  end
+
+  defp apply_slack_initial_channel_context(message, {:ok, _empty_context}), do: message
+
+  defp apply_slack_initial_channel_context(message, {:error, reason}) do
+    Logger.warning("slack initial channel context unavailable: reason=#{inspect(reason)}")
+
+    %{
+      message
+      | metadata:
+          Map.put(
+            message.metadata,
+            "slack_channel_context",
+            InitialChannelContext.unavailable_metadata(slack_channel_context_anchor_ts(message))
+          )
+    }
+  end
+
+  defp apply_slack_initial_thread_context(message, {:ok, context}) do
+    %{
+      message
+      | metadata:
+          Map.put(
+            message.metadata,
+            "slack_thread_context",
+            InitialThreadContext.metadata(context)
+          ),
+        pre_deliveries:
+          message.pre_deliveries ++
+            [InitialThreadContext.pre_delivery(context, message.source_message_id)]
+    }
+  end
+
+  defp apply_slack_initial_thread_context(message, {:error, reason}) do
+    Logger.warning("slack initial thread context unavailable: reason=#{inspect(reason)}")
+
+    %{
+      message
+      | metadata:
+          Map.put(
+            message.metadata,
+            "slack_thread_context",
+            InitialThreadContext.unavailable_metadata(message.message_ts)
+          )
+    }
+  end
+
+  defp load_slack_initial_channel_context(connect, message) do
+    mirror_scope = %{
+      "tenant_id" => connect["tenant_id"],
+      "workspace_id" => connect["workspace_id"],
+      "channel_id" => message.channel_id
+    }
+
+    InitialChannelContext.load(
+      SlackAPI.installation(connect),
+      message.channel_id,
+      slack_channel_context_anchor_ts(message),
+      mirror_scope: mirror_scope
+    )
+  rescue
+    _exception -> {:error, :credential_unavailable}
+  catch
+    _kind, _reason -> {:error, :credential_unavailable}
   end
 
   defp load_slack_initial_thread_context(connect, message) do
@@ -4068,7 +4223,8 @@ defmodule SalixIM.ProviderHTTP do
       trusted_source_text: message.source_text
     ]
 
-    if is_map(message.metadata["slack_thread_context"]) do
+    if is_map(message.metadata["slack_thread_context"]) or
+         is_map(message.metadata["slack_channel_context"]) do
       Keyword.put(
         options,
         :rpc_timeout,
@@ -4631,13 +4787,12 @@ defmodule SalixIM.ProviderHTTP do
     end
   end
 
-  # A message of a private chat, or one that mentions the bot: what
-  # `SalixIM.LarkMessageAck` marks. A thread reply without a mention is not.
-  defp feishu_message_addressed?(connect, envelope) do
-    message = get_in(envelope, ["event", "message"]) || %{}
-
-    trim(message["chat_type"]) == "p2p" or feishu_message_mentions_bot(connect, message) == :ok
-  end
+  # What `SalixIM.LarkMessageAck` marks once a message is queued: a queued
+  # message passed `ensure_feishu_router_relevant/2`, so it is addressed to the
+  # bot (a private chat, a mention, or a reply on a conversation of the bot).
+  # Only a bot's message is left unmarked.
+  defp feishu_person_message?(envelope),
+    do: LarkMessageAck.marked?(get_in(envelope, ["event", "sender", "sender_type"]))
 
   defp feishu_message_from_own_connect?(connect, sender) do
     sender_id = sender["sender_id"] || %{}

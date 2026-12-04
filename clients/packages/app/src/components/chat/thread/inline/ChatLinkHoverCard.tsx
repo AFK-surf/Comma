@@ -14,6 +14,7 @@ import {
   LinkPreviewCard,
   LinkPreviewSkeleton,
   LinkProviderIcon,
+  normalizeLinkDestination,
   providerFromHref,
   type CommaRecommendationLinkPreview,
 } from "../../../links/linkPreviewCards";
@@ -86,6 +87,9 @@ export function ChatLinkHoverCard({
   );
 
   const destination = describeLinkDestination(href);
+  const showDestination =
+    Boolean(source?.appName) ||
+    normalizeLinkDestination(label) !== normalizeLinkDestination(destination);
 
   return (
     <HoverCard
@@ -110,9 +114,11 @@ export function ChatLinkHoverCard({
             </span>
             <div className="comma-recommendation-link-preview-body">
               <strong>{label}</strong>
-              <span className="comma-recommendation-link-preview-url" title={href}>
-                {source?.appName ? `${source.appName} · ${destination}` : destination}
-              </span>
+              {showDestination ? (
+                <span className="comma-recommendation-link-preview-url" title={href}>
+                  {source?.appName ? `${source.appName} · ${destination}` : destination}
+                </span>
+              ) : null}
             </div>
           </div>
         )

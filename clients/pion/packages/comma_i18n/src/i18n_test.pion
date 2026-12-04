@@ -1,0 +1,27 @@
+// The catalogs as the web shows them: lookup, parameters and plural forms in both locales.
+
+test "a message in both locales" {
+  debug_assert(text(Locale::En, m_cft_link_start) == "Link an organization", "en text")
+  debug_assert(key_named("cft_link_start") == Some(m_cft_link_start), "key by name")
+  debug_assert(key_named("no_such_message") == None, "no key for an unknown name")
+  debug_assert(m_cft_link_start.name() == "cft_link_start", "name of a key")
+  debug_assert(message_count > 6000, "every message is there")
+}
+
+test "parameters are filled in and unknown ones kept" {
+  let en = format(Locale::En, m_cft_link_success, [("org", "Acme"), ("email", "lin@example.com")])
+  debug_assert(en == "Acme is now linked to your personal Comma account (lin@example.com).", "en filled: \{en}")
+  let zh = format(Locale::ZhCn, m_cft_link_success, [("org", "Acme")])
+  debug_assert(zh == "Acme 已关联到你的个人 Comma 账号（{email}）。", "zh keeps a missing parameter: \{zh}")
+  debug_assert(params(m_cft_link_success) == ["email", "org"], "parameters listed")
+  debug_assert(fill("{a}{b} {} {1x} {", [("a", "1"), ("b", "2")]) == "12 {} {1x} {", "only {ident} is a parameter")
+}
+
+test "plural forms follow the locale's rule" {
+  let one = plural(Locale::En, m_airdrop_offer_files_title, 1, [("formattedCount", "1"), ("sender", "Lin")])
+  let many = plural(Locale::En, m_airdrop_offer_files_title, 3, [("formattedCount", "3"), ("sender", "Lin")])
+  debug_assert(one == "1 file from Lin", "en one: \{one}")
+  debug_assert(many == "3 files from Lin", "en other: \{many}")
+  debug_assert(plural_category(Locale::ZhCn, 1) == "other", "zh has no one")
+  debug_assert(locale_of("zh-Hans-CN") == Locale::ZhCn && locale_of("en-US") == Locale::En, "locale tags")
+}

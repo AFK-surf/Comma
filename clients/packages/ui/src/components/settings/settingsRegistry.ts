@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { SettingsPanelItem, SettingsPanelSection } from "../settings-panel";
+import type { SettingsDetailStatus } from "./SettingsDetailHeader";
 
 export type SettingsCategoryIcon =
   | "archived-tasks"
@@ -42,6 +43,12 @@ export interface SettingsCategoryDetail {
   id: string;
   title: string;
   description?: ReactNode;
+  /** The subject's mark (a provider's), before its title. */
+  icon?: ReactNode;
+  /** How the subject stands now, beside its title. */
+  status?: SettingsDetailStatus;
+  /** What needs the reader first, between the title and the sections. */
+  banner?: ReactNode;
   backLabel: string;
   onBack: () => void;
   actions?: ReactNode;
@@ -60,6 +67,8 @@ export interface SettingsCategoryDefinition {
   label: string;
   sections: readonly SettingsPanelSection[];
   title?: string;
+  /** What the page is for, in one plain line under its title. */
+  description?: string;
   /** Optional control rendered opposite the category title (space-between). */
   titleAction?: ReactNode;
   /** Compact buttons (Drive's Transfer size) and statuses as coloured text, as the Team Workspace pages use. */

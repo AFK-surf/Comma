@@ -10,13 +10,19 @@ export {
 } from "./model/screenShare";
 export * from "./model/userMessageText";
 export * from "./model/attachmentQuota";
+export * from "./model/forwardMessage";
 export { projectionToChannelState } from "./view-state";
 export * from "./model/mentionSerialization";
 export * from "./model/visibleReplyPresentation";
 export * from "./model/inlineElementContract";
 export * from "./model/channelStateChange";
 export { taskActivity, transcriptMessages } from "./model/taskActivity";
-export { taskRunOptions, type TaskRunOption } from "./model/taskRunOptions";
+export {
+  STATION_RUNTIME_NAMES,
+  STATION_RUNTIME_VENDORS,
+  taskRunOptions,
+  type TaskRunOption,
+} from "./model/taskRunOptions";
 export {
   QUICK_CHAT_MESSAGE_TYPE,
   STALE_WARNING_BACKOFF_MS,

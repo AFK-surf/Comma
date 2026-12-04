@@ -65,16 +65,20 @@ export function AuditLogView({ model }: { model: AuditLogModel }) {
 }
 
 /** The events about one target, as the rows of a section: a User's page shows the events about that User. */
-export function AuditLogPanel({ model }: { model: AuditLogModel }) {
+export function AuditLogPanel({
+  model,
+  title = messages.admin_user_activity_title(),
+}: {
+  model: AuditLogModel;
+  /** The section's title; the events about one account by default. */
+  title?: string;
+}) {
   const run = useAdminCommand();
   const { filters, list, selected } = useAdminState(model.state);
 
   return (
     <div className="admin-page-sections">
-      <AdminSection
-        action={<AuditFilters model={model} />}
-        title={messages.admin_user_activity_title()}
-      >
+      <AdminSection action={<AuditFilters model={model} />} title={title}>
         <AuditEventRows
           filtered={isFiltered(filters)}
           onLoadMore={() => run(model.loadMore)}
@@ -466,6 +470,7 @@ export const actionLabels: Record<string, () => string> = {
   disable_redeem_code: messages.admin_action_disable_redeem_code,
   disable_oauth_client: messages.admin_action_disable_oauth_client,
   enable_oauth_client: messages.admin_action_enable_oauth_client,
+  grant_org_monthly_pool: messages.admin_action_grant_org_monthly_pool,
   update_free_router_models: messages.admin_action_update_free_router_models,
   issue_workspace_credits: messages.admin_action_issue_workspace_credits,
   revoke_all_user_sessions: messages.admin_action_revoke_all_user_sessions,
@@ -473,6 +478,7 @@ export const actionLabels: Record<string, () => string> = {
   rotate_oauth_client_secret: messages.admin_action_rotate_oauth_client_secret,
   set_admin_access: messages.admin_action_set_admin_access,
   update_user: messages.admin_action_update_user,
+  void_org_monthly_pool: messages.admin_action_void_org_monthly_pool,
 };
 
 const auditActions = Object.keys(actionLabels).toSorted();
@@ -485,6 +491,7 @@ function targetTypeLabel(type: string): string {
   const labels: Record<string, () => string> = {
     billing_account: messages.admin_target_type_billing_account,
     oauth_client: messages.admin_target_type_oauth_client,
+    organization: messages.admin_target_type_organization,
     redeem_code: messages.admin_target_type_redeem_code,
     session: messages.admin_target_type_session,
     user: messages.admin_target_type_user,

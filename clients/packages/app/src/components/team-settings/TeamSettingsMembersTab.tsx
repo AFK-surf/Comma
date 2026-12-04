@@ -109,8 +109,10 @@ export function useTeamSettingsMembersTab(
   const admin = myRole !== "member";
   const manage = admin && permissions.capabilities.can_manage_members;
   const count = (n: number) => formatCount(locale, n);
+  // An org without purchased seats (self-serve, or a pool funded only by
+  // manual or prepaid grants) shows no "N of 0 seats".
   const seatFact =
-    seats.purchased_seats === null
+    seats.purchased_seats === null || seats.purchased_seats <= 0
       ? null
       : m.team_settings_member_seats_fact({
           used: count(seats.occupied_seats),

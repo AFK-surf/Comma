@@ -6,8 +6,16 @@ import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 // Bound of the bootstrap: one loop per core while the topic is live, one `POST /v1/comma/me/bootstrap` in flight, one
 // request per `retry_after_seconds` clamped to 1–10 s (10 s after a failure without an answer), nothing after `ready`
 // or a terminal answer.
-import { CoreError, Priority, type Topic, type Value } from "@comma/core-kernel";
+import {
+  CoreError,
+  Priority,
+  topicKey,
+  type Topic,
+  type Value,
+  type Watch,
+} from "@comma/core-kernel";
 import { Effect, Option, Result } from "effect";
+import { z } from "zod";
 import type { Account } from "./account.ts";
 import { route } from "./api.ts";
 import {
@@ -16,11 +24,12 @@ import {
   workspaceBootstrapSchema,
   workspaceSchema,
 } from "./comma/schemas.ts";
-import type {
-  OnboardingWorkspace,
-  ResolvedWorkspace,
-  WorkspaceSummary,
-  WorkspacesValue,
+import {
+  TOPICS,
+  type OnboardingWorkspace,
+  type ResolvedWorkspace,
+  type WorkspaceSummary,
+  type WorkspacesValue,
 } from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
 import type { SessionLease } from "./host.ts";
@@ -34,13 +43,27 @@ export const ACTIVE_WORKSPACE_META = "activeWorkspace";
  * a message meant for the organization must not go to the person's own workspace.
  */
 export const LOST_WORKSPACE_META = "lostWorkspace";
+/**
+ * The account's meta key for whether the server lets it create a Team Workspace (the Team Workspace feature flag,
+ * `can_create_team_workspace` in the list's answer). A server that does not say lets it not.
+ */
+export const CAN_CREATE_TEAM_WORKSPACE_META = "canCreateTeamWorkspace";
 /** Longest workspace id `workspace.select` keeps. */
 const MAX_WORKSPACE_ID = 256;
+/**
+ * Longest a switch (`workspace.select`) waits for what the shown surfaces read of the new workspace before it switches
+ * anyway: what is not ready by then loads after the switch, as it did before switches waited.
+ */
+export const SWITCH_PREPARE_MS = 1_500;
 export const ONBOARDING_WORKSPACE: Topic = { topic: "onboardingWorkspace" };
 
 const MAX_RETRY_S = 10;
 /** Answers that a later bootstrap cannot change: the session is gone, or the account has no workspace it may use. */
 const TERMINAL = new Set([401, 403, 404]);
+
+const workspacesPageSchema = pageSchema(workspaceSchema).extend({
+  can_create_team_workspace: z.boolean().optional().catch(undefined),
+});
 
 /** Whether a workspace can have plugins and the onboarding's calls: ready (or from before workspaces had a status). */
 export function workspaceUsable(workspace: Pick<Workspace, "status">): boolean {
@@ -68,6 +91,43 @@ export function toWorkspaceSummary(workspace: Workspace): WorkspaceSummary {
   };
 }
 
+/**
+ * The topic as it reads `to` when it shows the workspace the app works in (`from`): its `workspace` or `prefer`
+ * param, left empty (it follows that workspace) or naming `from` (a surface names the active workspace itself), names
+ * `to`. Null for a topic of another workspace, of something within one, or without such a param.
+ */
+function switchedTopic(
+  topic: Topic,
+  from: string | undefined,
+  to: string
+): Topic | null {
+  const params = TOPICS[topic.topic as keyof typeof TOPICS] as
+    | Record<string, readonly [string, string]>
+    | undefined;
+  if (!params || topic.topic === "workspace") return null;
+  // A topic that names more than its workspace (a conversation, a plugin, a Task) is of that thing, not the workspace.
+  const own = Object.entries(params).filter(
+    ([name]) => name !== "workspace" && name !== "prefer"
+  );
+  if (own.some(([, [, kept]]) => kept === "req")) return null;
+  const names = (["workspace", "prefer"] as const).filter((name) => params[name]);
+  // The param the topic names its workspace in, if any; else the first it may leave empty to follow the active one.
+  const named = names.find((name) => String(topic[name] ?? "") !== "");
+  if (named) return topic[named] === from ? { ...topic, [named]: to } : null;
+  const follows = names.find((name) => params[name]![1] === "def");
+  return follows ? { ...topic, [follows]: to } : null;
+}
+
+/**
+ * Whether a topic has its answer: a value (or an error), not `status: "loading"`, and not one its source says still
+ * waits (`Source.pending`).
+ */
+function settled(value: Value | undefined, pending: boolean): boolean {
+  if (value === undefined || pending) return false;
+  if (!("ok" in value)) return true;
+  return (value.ok as { status?: unknown } | null)?.status !== "loading";
+}
+
 export class Workspaces {
   readonly #ctx: Ctx;
   readonly #live: Live;
@@ -81,6 +141,8 @@ export class Workspaces {
   #cachedSummaries: WorkspaceSummary[] = [];
   /** When the last read of the list began (`ctx.now()`), null before the first. */
   #lastReadAt: number | null = null;
+  /** A switch (`workspace.select`) under way: the workspace it goes to, and what reads that workspace meanwhile. */
+  #switching: { workspace: string; watches: Watch[] } | null = null;
 
   constructor(ctx: Ctx) {
     this.#ctx = ctx;
@@ -124,7 +186,7 @@ export class Workspaces {
                   CoreError.invalid("workspace is not in active list")
                 );
               }
-              this.select(account, workspace);
+              this.#switchTo(account, workspace);
               return Effect.succeed(null);
             })
           );
@@ -159,6 +221,7 @@ export class Workspaces {
       if (key !== this.#accountKey) {
         // Another account (or none): nothing of the one before is shown or kept going.
         this.#accountKey = key;
+        this.#endSwitch();
         this.#listFailure = null;
         this.#bootstrap = { status: "preparing" };
         if (this.#live.live(ONBOARDING_WORKSPACE)) {
@@ -182,8 +245,86 @@ export class Workspaces {
     this.#listeners.add(listener);
   }
 
+  /**
+   * A switch the person asked for, made in one step. Every shown topic of the workspace the app works in (one that
+   * follows it, or names it) is first read for the new workspace, as the same topic with that workspace named: its
+   * source loads what it keeps per workspace. Once each has an answer (or after `SWITCH_PREPARE_MS`), the
+   * workspace the app works in changes, and every topic shows the new workspace in the same emission instead of one
+   * surface after another with loading states between.
+   *
+   * Bound: one switch at a time (a later one replaces it), one watch per shown following topic while it waits.
+   */
+  #switchTo(account: Account, workspace: string): void {
+    this.#endSwitch();
+    if (
+      account.meta<string>(ACTIVE_WORKSPACE_META) === workspace &&
+      account.meta<WorkspaceSummary>(LOST_WORKSPACE_META) === null
+    )
+      return;
+    // The workspace the app shows already (the first, never selected): only the selection is kept.
+    const from = this.resolveForAccount(account, "")?.id;
+    if (from === workspace) {
+      this.select(account, workspace);
+      return;
+    }
+    const store = this.#ctx.kernel.store;
+    const pending = new Set<Watch>();
+    const read = new Set<string>();
+    // While the shown topics are gathered, one already answered does not make the switch before the rest are asked.
+    let gathering = true;
+    const switching = { workspace, watches: [] as Watch[] };
+    const done = () => {
+      if (this.#switching !== switching) return;
+      this.#switching = null;
+      if (!account.closed && this.#ctx.session.current() === account)
+        this.select(account, workspace);
+      // After the switch the topics that follow it keep what was read alive themselves.
+      for (const watch of switching.watches) watch.drop();
+    };
+    const prepare = (topic: Topic) => {
+      const key = topicKey(topic);
+      if (read.has(key)) return;
+      read.add(key);
+      let answered = false;
+      let watch: Watch | undefined;
+      const check = () => {
+        // Its source may answer as the watch starts it: that is checked once the watch is kept.
+        if (answered || !watch || !settled(store.value(topic), store.pending(topic)))
+          return;
+        answered = true;
+        pending.delete(watch);
+        if (pending.size === 0 && !gathering) done();
+      };
+      watch = store.watch(topic, check);
+      switching.watches.push(watch);
+      pending.add(watch);
+      check();
+    };
+    this.#switching = switching;
+    for (const topic of store.liveTopics()) {
+      const next = switchedTopic(topic, from, workspace);
+      if (next && store.subscribed(topic)) prepare(next);
+    }
+    gathering = false;
+    if (pending.size === 0) {
+      done();
+      return;
+    }
+    this.#ctx.runner.fork(
+      Effect.sleep(SWITCH_PREPARE_MS).pipe(Effect.andThen(Effect.sync(done)))
+    );
+  }
+
+  /** Drops a switch under way without making it (another switch, or a direct selection, replaces it). */
+  #endSwitch(): void {
+    const switching = this.#switching;
+    this.#switching = null;
+    for (const watch of switching?.watches ?? []) watch.drop();
+  }
+
   /** Makes `workspace` the one the app works in for `account` (`workspace.select` checks it is in the list first). */
   select(account: Account, workspace: string): void {
+    if (this.#switching?.workspace !== workspace) this.#endSwitch();
     const wasLost = account.meta<WorkspaceSummary>(LOST_WORKSPACE_META) !== null;
     const changed = account.meta<string>(ACTIVE_WORKSPACE_META) !== workspace;
     if (wasLost) account.setMeta(LOST_WORKSPACE_META, null);
@@ -288,6 +429,8 @@ export class Workspaces {
       status: "ready",
       activeWorkspaceId: resolved?.id ?? null,
       workspaces: this.#cachedSummaries,
+      canCreateTeamWorkspace:
+        account!.meta<boolean>(CAN_CREATE_TEAM_WORKSPACE_META) === true,
       ...(lost ? { lost } : {}),
     };
   }
@@ -361,17 +504,20 @@ export class Workspaces {
           `${account.dbName}:${WORKSPACES_DOC}`,
           priority,
           ctx.api
-            .request(
-              account,
-              "GET",
-              "/v1/comma/workspaces",
-              pageSchema(workspaceSchema)
-            )
+            .request(account, "GET", "/v1/comma/workspaces", workspacesPageSchema)
             .pipe(
               Effect.tap((page) =>
                 Effect.sync(() => {
                   this.#noteLost(account, this.list(account), page.data);
-                  if (account.putDoc(WORKSPACES_DOC, page.data, ctx.now())) {
+                  const canCreate = page.can_create_team_workspace === true;
+                  const createChanged =
+                    account.meta<boolean>(CAN_CREATE_TEAM_WORKSPACE_META) !== canCreate;
+                  if (createChanged)
+                    account.setMeta(CAN_CREATE_TEAM_WORKSPACE_META, canCreate);
+                  if (
+                    account.putDoc(WORKSPACES_DOC, page.data, ctx.now()) ||
+                    createChanged
+                  ) {
                     this.#listFailure = null;
                     this.#changed();
                   }

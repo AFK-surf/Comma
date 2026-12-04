@@ -1,0 +1,186 @@
+// The Inbox's read state. The server keeps no per-person read state for Inbox rows (`clients/packages/app/src/
+// components/inbox/inboxDeletion.ts:14-25`): what the reader did is kept on the device, per account, as revision marks
+// (`clients/packages/core/src/marks.ts`): the needs-review Tasks seen (`taskReviewSeen`, by conversation), and the
+// rows deleted (`inboxDeleted`) and marked unread (`inboxUnread`), by row id `<group>:<conversation>`
+// (`contract.ts:970`). A mark records the row's revision (its `updated_at`) and never moves back; past its limit the
+// oldest revisions go first (marks.ts:18-24, `#merge` :155). The rows are the workspace's Task list
+// (`task_list_path`), kept current by its event stream.
+
+import "json"
+
+// `LIMITS` (marks.ts:18).
+pub let MARKS_SEEN_LIMIT : Int = 300
+pub let MARKS_INBOX_LIMIT : Int = 500
+
+pub fn inbox_item_id(group : String, conversation : String) -> String {
+  group + ":" + conversation
+}
+
+// One kind of revision marks: id -> revision.
+pub struct RevisionMarks {
+  pub ids : Array[String]
+  pub revisions : Array[Double]
+}
+
+pub fn RevisionMarks::empty() -> RevisionMarks {
+  RevisionMarks::{ ids: [], revisions: [] }
+}
+
+pub fn RevisionMarks::get(self : RevisionMarks, id : String) -> Option[Double] {
+  for i, k in self.ids {
+    if k == id {
+      return Some(self.revisions[i])
+    }
+  }
+  None
+}
+
+pub fn RevisionMarks::has(self : RevisionMarks, id : String) -> Bool {
+  self.get(id).is_some()
+}
+
+// `#merge` (marks.ts:155): each entry raises its mark (never lowers it); past `limit` the lowest revisions go. Answers
+// None when nothing changed.
+pub fn RevisionMarks::merge(self : RevisionMarks, entries : Array[(String, Double)], limit : Int) -> Option[RevisionMarks] {
+  let ids : Array[String] = []
+  let revs : Array[Double] = []
+  for i, k in self.ids {
+    ids.push(k)
+    revs.push(self.revisions[i])
+  }
+  let mut changed = false
+  for e in entries {
+    if e.0 == "" {
+      continue
+    }
+    let mut found = -1
+    for i, k in ids {
+      if k == e.0 {
+        found = i
+        break
+      }
+    }
+    if found >= 0 {
+      if revs[found] >= e.1 {
+        continue
+      }
+      revs[found] = e.1
+    } else {
+      ids.push(e.0)
+      revs.push(e.1)
+    }
+    changed = true
+  }
+  if !changed {
+    return None
+  }
+  while ids.length() > limit {
+    // The lowest revision goes first (the first of equals, as a stable sort leaves them).
+    let mut low = 0
+    for i, r in revs {
+      if r < revs[low] {
+        low = i
+      }
+    }
+    let ki : Array[String] = []
+    let kr : Array[Double] = []
+    for i, k in ids {
+      if i != low {
+        ki.push(k)
+        kr.push(revs[i])
+      }
+    }
+    ids.clear()
+    revs.clear()
+    for i, k in ki {
+      ids.push(k)
+      revs.push(kr[i])
+    }
+  }
+  Some(RevisionMarks::{ ids, revisions: revs })
+}
+
+// `marks.unmark` (marks.ts:97): None when none of `ids` was marked.
+pub fn RevisionMarks::unmark(self : RevisionMarks, drop : Array[String]) -> Option[RevisionMarks] {
+  let ids : Array[String] = []
+  let revs : Array[Double] = []
+  let mut changed = false
+  for i, k in self.ids {
+    let mut gone = false
+    for d in drop {
+      if d == k {
+        gone = true
+        break
+      }
+    }
+    if gone {
+      changed = true
+    } else {
+      ids.push(k)
+      revs.push(self.revisions[i])
+    }
+  }
+  if changed { Some(RevisionMarks::{ ids, revisions: revs }) } else { None }
+}
+
+// Kept as a JSON object `{id: revision}` (the account's meta, marks.ts:142).
+pub fn RevisionMarks::to_json(self : RevisionMarks) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  for i, k in self.ids {
+    pairs.push((k, json::Json::Float(self.revisions[i])))
+  }
+  jobj(pairs)
+}
+
+pub fn revision_marks_from(v : json::Json) -> RevisionMarks {
+  let m = RevisionMarks::empty()
+  match v.as_obj() {
+    Some(o) => {
+      for e in o.entries() {
+        match e.1 {
+          json::Json::Int(i) => {
+            m.ids.push(e.0)
+            m.revisions.push(i.to_double())
+          }
+          json::Json::Float(f) => {
+            m.ids.push(e.0)
+            m.revisions.push(f)
+          }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  m
+}
+
+// `isInboxItemDeleted` (inboxDeletion.ts:73): deleted until the row updates past its mark.
+pub fn inbox_item_deleted(deleted : RevisionMarks, id : String, updated_at : Double) -> Bool {
+  match deleted.get(id) {
+    Some(at) => updated_at <= at
+    None => false
+  }
+}
+
+// `isInboxItemUnread` (inboxDeletion.ts:85) with `taskReviewNeedsAttention` (taskReviewAttention.ts:40): marked unread
+// by the reader, or a needs-review Task not seen since it last updated.
+pub fn inbox_item_unread(
+  seen : RevisionMarks,
+  unread : RevisionMarks,
+  id : String,
+  conversation : String,
+  needs_review : Bool,
+  updated_at : Double,
+) -> Bool {
+  if unread.has(id) {
+    return true
+  }
+  if !needs_review {
+    return false
+  }
+  match seen.get(conversation) {
+    Some(at) => updated_at > at
+    None => true
+  }
+}

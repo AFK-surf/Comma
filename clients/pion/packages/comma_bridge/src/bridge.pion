@@ -1,0 +1,816 @@
+// The bridge between the headless core (comma_core, its `CoreSignals`) and comma_app's model
+// (`comma_app_state::AppModel`) on the render thread, the same for the desktop app and the browser app. No IO and no
+// bearer: it reads the core's values and asks the core for things only through `CoreCmd`s (`BridgePorts::dispatch`;
+// the host does the rest). What differs between the apps comes in through `BridgePorts` (the platform, opening a
+// link, the window's own buttons) and `Bridge::on_shell` (the desktop shell's effects: login items, the tray, updates,
+// system notifications).
+//
+// - Core → model (`Bridge::from_core`): the session (sign-in or sign-out) and its account, the sign-in under way (the
+//   code sent, a refusal, a security check), the tasks, the open task's conversation with its cards (`ChatLoaded`, as
+//   it streams), Home's Router chat and its unread replies, the Inbox, Drive, Plugins, the settings' scheme and the
+//   locale, each turned into the model's own `AppAction` (the model changes only through `dispatch`).
+// - Model → core (`Bridge::from_model`): what a person did on comma_app's pages that the model shows (Google sign-in
+//   pending, the six characters of a code, "Use a different email", a task opened or closed beside the board, the
+//   board's status filter, Theme Studio's scheme and hue, Home, Drive or Plugins shown, the Inbox's marks, deletions
+//   and next page, a Drive file previewed), turned into `CoreCmd`s.
+// - The model's effects (`Bridge::effect`): what the host is asked to do (send a code, send a message, answer a card,
+//   add a plugin, sign out). The pages act through `AppModel::act`, which hands each effect to the sink `Bridge::new`
+//   sets (`AppModel::on_effect`); `Bridge::act` goes the same way (the keyboard's shortcuts, the smoke test).
+//
+// `Bridge::sync` runs both directions until nothing moves; it runs after each core step (`after_step`) and whenever
+// the model's state changes (a reaction on the root in `render_app`).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_ui"
+import "signals"
+
+///|
+/// What an app gives the bridge: its core (on the render thread, read for the views the signals do not carry) and the
+/// core's signals, how a command reaches the core, how a link opens, the platform the keys and the window are for,
+/// and whether the window draws its own buttons (traffic lights on macOS).
+pub struct BridgePorts {
+  pub core : comma_core::Core
+  pub signals : comma_core::CoreSignals
+  pub dispatch : (comma_core::CoreCmd) -> Unit
+  pub open_url : (String) -> Unit
+  pub platform : comma_app_state::Platform
+  pub traffic_lights : Bool
+}
+
+// What a card in a chat answers to in the core (`Bridge::effect` turns its answer into the command).
+enum CardRef {
+  // A question card: conversation, question message.
+  QuestionRef(String, String)
+  // An Agent request decided by allow or deny: group, conversation, request.
+  DecisionRef(String, String, String)
+  // An Agent request filled in on the card: group, conversation, request.
+  InputRef(String, String, String)
+  // An Agent request finished on a page in the browser: group, conversation, request, the page.
+  PageRef(String, String, String, String)
+  // Generated UI shown as a card (no answer goes to the core).
+  UiRef
+}
+
+pub struct Bridge {
+  pub model : comma_app_state::AppModel
+  ports : BridgePorts
+  // What the bridge last saw or did, so each change crosses once.
+  mut signed_in : Bool
+  mut auth_error : Option[String]
+  mut captcha : String
+  mut tasks_seen : Array[comma_protocol::TaskConversation]
+  mut tasks_moved : Bool
+  mut scheme_seen : Option[comma_core::Theme]
+  mut locale_seen : Option[comma_core::LocalePref]
+  mut login_seen : comma_app_state::LoginStage
+  mut trouble_seen : comma_app_state::LoginTrouble
+  mut verified : String
+  mut open_conv : String
+  mut filter_seen : Option[comma_app_state::TaskState]
+  mut studio_seen : comma_app_state::Studio
+  mut busy : Bool
+  mut again : Bool
+  // The model's `rev` when `sync` last ended: what it had seen of the model by then.
+  mut rev_seen : Int
+  mut chat_seen : Array[comma_app_state::Message]
+  mut account_seen : String
+  // The desktop shell's part of the model's effects (login items, the tray, updates, notifications).
+  mut shell : (comma_app_state::Effect) -> Unit
+  // The security check's page shown in the app's own web view (the desktop shell), not the browser.
+  pub mut captcha_in_view : Bool
+  // Home's Router chat: opened this session, the thread and unread count last given, the reply marked read.
+  mut home_opened : Bool
+  mut home_seen : Array[comma_app_state::Message]
+  mut home_unread_seen : Int64
+  mut home_read_for : String
+  // The Inbox: the feed last given, its rows' Inbox ids by conversation, the unread ids last given, the next-page
+  // asks seen.
+  mut inbox_seen : Option[comma_app_state::InboxFeed]
+  inbox_ids : Map[String, String]
+  mut unread_seen : Array[String]
+  mut more_seen : Int
+  // The open chat's cards: what each answers to, the generated UI asked for, the marks last given, the requests
+  // followed (group, conversation).
+  card_refs : Map[String, CardRef]
+  uis_asked : Map[String, Bool]
+  mut marks_seen : Array[comma_app_state::CardMark]
+  mut watching : (String, String)
+  // Drive: opened this session, the listing last given, the files read (their text), the file previewed.
+  mut drive_opened : Bool
+  mut drive_ver : Int
+  drive_text : Map[String, String]
+  mut preview_seen : Option[String]
+  // Plugins: opened this session, the listing last given, the sign-in page last opened.
+  mut plugins_opened : Bool
+  mut plugins_ver : Int
+  mut auth_page_seen : String
+  // The area shown last (Home, the Inbox, Drive, Plugins: `place_of`), and the workspace they were opened in.
+  mut place_seen : String
+  mut workspace_seen : String
+  // The phone's push token as its host gives it (`set_push_device`; none on the desktop and in the browser), and the
+  // registration last asked for it (workspace, environment and token; "" none in this session).
+  mut push_device : Option[(comma_protocol::PushService, comma_protocol::PushDevice)]
+  mut push_for : String
+  // The surfaces' effects under way (surfaces.pion).
+  surf : SurfaceLink
+  // Mini Apps: the list, the apps run and what their hosts need (miniapps.pion).
+  mini : MiniRuns
+  // Settings' categories and People (workspace_extra.pion).
+  extra : ExtraBridge
+}
+
+pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.0) -> Bridge {
+  // (nothing of the fixture's: the core fills the model; the surfaces it has no data for yet stay empty)
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Login,
+    w~,
+    h~,
+    platform=ports.platform,
+    tasks=[],
+    chat=[],
+    threads=[],
+    unread=[],
+    files=[],
+    plugins=[],
+    apps=[],
+    spaces=[],
+  )
+  let b = Bridge::{
+    model: m,
+    ports,
+    signed_in: false,
+    auth_error: None,
+    captcha: "",
+    tasks_seen: [],
+    tasks_moved: false,
+    scheme_seen: None,
+    locale_seen: None,
+    login_seen: signals::untracked(fn() { m.login.get() }),
+    trouble_seen: comma_app_state::LoginTrouble::NoTrouble,
+    verified: "",
+    open_conv: "",
+    filter_seen: None,
+    studio_seen: signals::untracked(fn() { m.studio.get() }),
+    busy: false,
+    rev_seen: -1,
+    again: false,
+    chat_seen: [],
+    account_seen: "",
+    shell: fn(_e : comma_app_state::Effect) { () },
+    captcha_in_view: false,
+    home_opened: false,
+    home_seen: [],
+    home_unread_seen: 0L,
+    home_read_for: "",
+    inbox_seen: None,
+    inbox_ids: Map::new(),
+    unread_seen: [],
+    more_seen: 0,
+    card_refs: Map::new(),
+    uis_asked: Map::new(),
+    marks_seen: [],
+    watching: ("", ""),
+    drive_opened: false,
+    drive_ver: -1,
+    drive_text: Map::new(),
+    preview_seen: None,
+    plugins_opened: false,
+    plugins_ver: -1,
+    auth_page_seen: "",
+    place_seen: "",
+    workspace_seen: "",
+    push_device: None,
+    push_for: "",
+    surf: SurfaceLink::new(),
+    mini: new_mini_runs(),
+    extra: ExtraBridge::new(),
+  }
+  m.on_effect(fn(e : comma_app_state::Effect) { b.effect(e) })
+  b.read_files()
+  b.install_apps_host()
+  b
+}
+
+// What a person did, with the effects the model returns carried out.
+pub fn Bridge::act(self : Bridge, a : comma_app_state::AppAction) -> Unit {
+  self.model.act(a)
+  self.sync()
+}
+
+// An effect the model asks the host for.
+pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
+  let send = self.ports.dispatch
+  match e {
+    comma_app_state::Effect::RequestCode(addr) => send(comma_core::CoreCmd::RequestEmailCode(addr))
+    // (the code and Google are read from the model's sign-in stage in `from_model`, where every way to them ends; a
+    // code asked for again with the stage unchanged is Try again: the same six characters sent once more)
+    comma_app_state::Effect::VerifyCode(_, code) =>
+    if signals::untracked(fn() { self.model.login.get() }) == self.login_seen {
+      self.verified = code
+      if signals::untracked(fn() { self.ports.signals.auth.get() }).kind == "google" {
+        send(comma_core::CoreCmd::VerifyGoogleLink(code))
+      } else {
+        send(comma_core::CoreCmd::VerifyEmailCode(code))
+      }
+    }
+    comma_app_state::Effect::StartGoogle => ()
+    comma_app_state::Effect::SendMessage(thread, words) =>
+    if thread == "home" {
+      // (Home's thread is the workspace's Router chat: the core holds the words until it is resolved)
+      send(comma_core::CoreCmd::SendHomeMessage(words))
+    } else {
+      send(comma_core::CoreCmd::SetComposer(thread, words))
+      send(comma_core::CoreCmd::Send(thread))
+    }
+    comma_app_state::Effect::StopRun(thread) =>
+    if thread == "home" {
+      send(comma_core::CoreCmd::StopHomeReply)
+    } else {
+      send(comma_core::CoreCmd::StopReply(thread))
+    }
+    // (the command palette is the model's own; the core keeps no search of its own yet)
+    comma_app_state::Effect::OpenSearch => ()
+    comma_app_state::Effect::StartTask(key, words) => send(comma_core::CoreCmd::StartTask(key, words))
+    comma_app_state::Effect::SignOut => {
+      // (this device's push registration goes with the session that made it, while that session can still end it:
+      // CommaStore+Session.swift signOut)
+      if self.push_for != "" && self.push_for != PUSH_ENDED {
+        send(comma_core::CoreCmd::UnregisterPushToken)
+      }
+      // (none registered again while the session ends: `forget_session` clears it once it has)
+      self.push_for = PUSH_ENDED
+      send(comma_core::CoreCmd::SignOut)
+    }
+    comma_app_state::Effect::AnswerCard(id, pick) => self.answer_card(id, pick)
+    comma_app_state::Effect::FillRequest(id, values) =>
+    match self.card_refs.get(id) {
+      Some(CardRef::InputRef(group, conv, req)) => send(comma_core::CoreCmd::SubmitRequest(group, conv, req, values.to_imm()))
+      _ => ()
+    }
+    comma_app_state::Effect::SetPlugin(id, on) => self.set_plugin(id, on)
+    // (the app the model runs is opened in `from_model`, where every way to it ends: a run, a close, a link)
+    comma_app_state::Effect::RunApp(_) => ()
+    comma_app_state::Effect::OpenDocument(_) => ()
+    comma_app_state::Effect::OpenAppLink(token) => self.mini_open_link(token)
+    comma_app_state::Effect::LaunchAtLogin(_) | comma_app_state::Effect::MenuBarIcon(_) | comma_app_state::Effect::CheckUpdates | comma_app_state::Effect::ApplyUpdate | comma_app_state::Effect::NotifyReview(_, _) | comma_app_state::Effect::NotifyRouter(_) =>
+    (self.shell)(e)
+    comma_app_state::Effect::Surface(fx) => self.surface_effect(fx)
+    comma_app_state::Effect::Settings(c) => self.settings_effect(c)
+  }
+  self.sync()
+}
+
+// A card's answer ("" skipped) as the core's command for what the card is.
+fn Bridge::answer_card(self : Bridge, id : String, pick : String) -> Unit {
+  let send = self.ports.dispatch
+  match self.card_refs.get(id) {
+    Some(CardRef::QuestionRef(conv, question)) => {
+      let picks : Array[String] = if pick == "" { [] } else { [pick] }
+      send(comma_core::CoreCmd::AnswerCard(conv, question, picks.to_imm(), None, pick == ""))
+    }
+    Some(CardRef::DecisionRef(group, conv, req)) =>
+    if pick == "" {
+      send(comma_core::CoreCmd::DeclineRequest(group, conv, req))
+    } else {
+      send(comma_core::CoreCmd::DecideRequest(group, conv, req, pick == ALLOW))
+    }
+    Some(CardRef::PageRef(group, conv, req, page)) =>
+    if pick == OPEN_PAGE {
+      (self.ports.open_url)(page)
+    } else {
+      send(comma_core::CoreCmd::DeclineRequest(group, conv, req))
+    }
+    Some(CardRef::InputRef(group, conv, req)) => if pick == "" { send(comma_core::CoreCmd::DeclineRequest(group, conv, req)) }
+    Some(CardRef::UiRef) | None => ()
+  }
+}
+
+// Where the shell's effects go.
+pub fn Bridge::on_shell(self : Bridge, f : (comma_app_state::Effect) -> Unit) -> Unit {
+  self.shell = f
+  self.surf.has_shell = true
+}
+
+// The push token this device's host gives (Invar's `hostapi::push_token` / `push_service`): `service` "apns" (a
+// production build's), "apns-sandbox" (a development build's) or "fcm"; "" or no token, none. Registered with Comma
+// for the session signed in, in the workspace it works in, once each (comma_core push.pion: the server takes APNs
+// tokens only, so an FCM token ends `unsupported` in the core, before any request); again for a new token, workspace
+// or session.
+pub fn Bridge::set_push_device(self : Bridge, service : String, token : String, bundle_id~ : String, locale~ : String) -> Unit {
+  let next = if token == "" {
+    None
+  } else if service == "apns" {
+    Some((comma_protocol::PushService::Apns, "production"))
+  } else if service == "apns-sandbox" {
+    Some((comma_protocol::PushService::Apns, "sandbox"))
+  } else if service == "fcm" {
+    Some((comma_protocol::PushService::Fcm, "production"))
+  } else {
+    None
+  }
+  self.push_device = match next {
+    Some((svc, environment)) => Some((svc, comma_protocol::PushDevice::{ token, environment, bundle_id, locale }))
+    None => None
+  }
+  self.sync()
+}
+
+// (the session is ending: its push registration ended and no other is asked for it)
+let PUSH_ENDED : String = "ended"
+
+// The push token registered for the session and workspace signed in (each change of either asks again).
+fn Bridge::push_from_core(self : Bridge) -> Unit {
+  match self.push_device {
+    Some((svc, dev)) =>
+    if self.workspace_seen != "" {
+      let key = self.workspace_seen + "|" + dev.environment + "|" + dev.token
+      if key != self.push_for && self.push_for != PUSH_ENDED {
+        self.push_for = key
+        (self.ports.dispatch)(comma_core::CoreCmd::RegisterPushToken(svc, dev))
+      }
+    }
+    None => ()
+  }
+}
+
+// Signs out, as the account menu's Sign out does (`AppAction::SignOut`).
+pub fn Bridge::sign_out(self : Bridge) -> Unit {
+  self.act(comma_app_state::AppAction::SignOut)
+}
+
+// Both directions until nothing moves (a step started inside it is taken up by the same loop).
+pub fn Bridge::sync(self : Bridge) -> Unit {
+  if self.busy {
+    self.again = true
+    return
+  }
+  self.busy = true
+  let mut rounds = 0
+  self.again = true
+  while self.again && rounds < 16 {
+    self.again = false
+    rounds = rounds + 1
+    signals::untracked(fn() {
+      self.from_core()
+      self.from_model()
+    })
+  }
+  self.busy = false
+  self.rev_seen = signals::untracked(fn() { self.model.rev.get() })
+}
+
+fn Bridge::model_do(self : Bridge, a : comma_app_state::AppAction) -> Unit {
+  for e in self.model.dispatch(a) {
+    self.effect(e)
+  }
+  self.again = true
+}
+
+// The account changed or signed out: nothing of the areas opened under the one before is kept.
+fn Bridge::forget_session(self : Bridge) -> Unit {
+  self.open_conv = ""
+  self.chat_seen = []
+  self.home_opened = false
+  self.home_seen = []
+  self.home_unread_seen = 0L
+  self.home_read_for = ""
+  self.inbox_seen = None
+  self.inbox_ids.clear()
+  self.unread_seen = []
+  self.more_seen = signals::untracked(fn() { self.model.inbox_more.get() })
+  self.card_refs.clear()
+  self.uis_asked.clear()
+  self.marks_seen = []
+  self.watching = ("", "")
+  self.drive_opened = false
+  self.drive_ver = -1
+  self.drive_text.clear()
+  self.preview_seen = None
+  self.plugins_opened = false
+  self.plugins_ver = -1
+  self.auth_page_seen = ""
+  self.place_seen = ""
+  self.workspace_seen = ""
+  // (a session's registration ends with it on the server: the next session registers afresh)
+  self.push_for = ""
+  self.forget_mini()
+  self.extra.forget()
+}
+
+// --- Core → model ------------------------------------------------------------------------------------------------------
+
+fn Bridge::from_core(self : Bridge) -> Unit {
+  let s = self.ports.signals
+  let m = self.model
+  let session = s.session.get()
+  let on = session.phase_name() == "signed_in"
+  if on != self.signed_in {
+    self.signed_in = on
+    if on {
+      self.verified = ""
+      self.forget_session()
+      self.model_do(comma_app_state::AppAction::SignedIn)
+      // (the model filters the board itself: the core holds every bucket)
+      (self.ports.dispatch)(comma_core::CoreCmd::SetTaskFilter(None))
+      self.filter_seen = None
+    } else {
+      self.forget_session()
+      if m.route.get() != comma_app_state::Route::Login {
+        self.model_do(comma_app_state::AppAction::SignedOut)
+      }
+    }
+  }
+  // The sign-in under way.
+  let auth = s.auth.get()
+  if !on {
+    if auth.awaiting_code {
+      match m.login.get() {
+        comma_app_state::LoginStage::Code(_, _) => ()
+        _ => self.model_do(comma_app_state::AppAction::CodeSent(auth.email))
+      }
+    }
+    if auth.error != self.auth_error {
+      self.auth_error = auth.error
+      match auth.error {
+        Some(code) => {
+          let words = comma_app::msg(auth_error_key(code))
+          match m.login.get() {
+            comma_app_state::LoginStage::Code(_, _) => {
+              // (the same code is not sent twice: a new one is typed)
+              self.verified = ""
+              self.model_do(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::CodeRejected(words)))
+            }
+            _ => self.model_do(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::Refused(words)))
+          }
+        }
+        None => ()
+      }
+    }
+    let cid = match auth.captcha {
+      Some(c) => c.challenge_id
+      None => ""
+    }
+    if cid != self.captcha {
+      self.captcha = cid
+      match auth.captcha {
+        Some(c) => {
+          // (the abuse check's page is the API's own: in the dialog's web view where the shell has one, which hands
+          // its token back; else in the browser, the dialog standing meanwhile)
+          if !self.captcha_in_view {
+            (self.ports.open_url)(c.url)
+          }
+          self.model_do(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::SecurityCheck))
+        }
+        None =>
+        if m.trouble.get() == comma_app_state::LoginTrouble::SecurityCheck {
+          self.model_do(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::NoTrouble))
+        }
+      }
+      self.trouble_seen = m.trouble.get()
+    }
+  }
+  // The account signed in (its name and address; the workspace keeps the model's until the core names one).
+  match session.phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) =>
+    if p.email != self.account_seen {
+      self.account_seen = p.email
+      let a = m.account.get()
+      let name = match p.display_name { Some(n) => n; None => name_of_email(p.email) }
+      self.model_do(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..a, email: p.email, name }))
+    }
+    _ => ()
+  }
+  // The open task's conversation with its cards, as it streams in.
+  if self.open_conv != "" {
+    let _ = s.chats_version.get()
+    let _ = s.cards_version.get()
+    let th = self.chat_with_cards(self.open_conv)
+    if th != self.chat_seen {
+      self.chat_seen = th
+      self.model_do(comma_app_state::AppAction::ChatLoaded(self.open_conv, th))
+    }
+    self.marks_from_core(self.open_conv)
+  }
+  // The tasks (all buckets but Archived).
+  let _ = s.tasks.get()
+  let all = self.ports.core.tasks_in(None)
+  if !same_tasks(all, self.tasks_seen) {
+    self.tasks_seen = all
+    self.model_do(comma_app_state::AppAction::TasksLoaded(task_items(all)))
+    self.tasks_moved = true
+  }
+  if on {
+    // (the workspace known, or another one: Home, Drive and Plugins open again in it as they are shown)
+    let ws = self.ports.core.current_workspace().unwrap_or("")
+    if ws != self.workspace_seen {
+      self.workspace_seen = ws
+      self.home_opened = false
+      self.drive_opened = false
+      self.plugins_opened = false
+      self.place_seen = ""
+      self.extra.forget()
+      self.again = true
+    }
+    self.push_from_core()
+    self.home_from_core()
+    self.inbox_from_core()
+    self.drive_from_core()
+    self.plugins_from_core()
+    self.mini_from_core()
+    self.new_task_from_core()
+    self.surfaces_from_core()
+    self.extra_from_core()
+  }
+  // The scheme and the language.
+  let st = s.settings.get()
+  if self.scheme_seen != Some(st.theme) {
+    self.scheme_seen = Some(st.theme)
+    let scheme = scheme_of(st.theme)
+    self.model_do(comma_app_state::AppAction::SetScheme(scheme))
+    apply_settings(st)
+  }
+  if self.locale_seen != Some(st.locale) {
+    self.locale_seen = Some(st.locale)
+    comma_app::set_locale(locale_of(st.locale))
+  }
+}
+
+// (the name an address gives before the account names itself: its local part)
+fn name_of_email(e : String) -> String {
+  let mut i = 0
+  while i < e.length() {
+    if e.code_unit_at(i) == 0x40 {
+      return e.view(0, i).to_string()
+    }
+    i += 1
+  }
+  e
+}
+
+fn auth_error_key(code : String) -> String {
+  if code == "invalid_challenge" || code == "invalid_verification_code" || code == "invalid_code" {
+    "auth_verification_code_invalid"
+  } else if code == "challenge_expired" || code == "verification_code_expired" {
+    "auth_verification_code_expired"
+  } else if code == "network_unavailable" {
+    "auth_network_unavailable"
+  } else if code == "rate_limited" {
+    "auth_rate_limited"
+  } else {
+    "auth_sign_in_failed"
+  }
+}
+
+fn same_tasks(a : Array[comma_protocol::TaskConversation], b : Array[comma_protocol::TaskConversation]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i, t in a {
+    let u = b[i]
+    if t.id != u.id || t.title != u.title || t.status != u.status || t.loop_state != u.loop_state || t.updated_at != u.updated_at {
+      return false
+    }
+  }
+  true
+}
+
+fn state_of(t : comma_protocol::TaskConversation) -> Option[comma_app_state::TaskState] {
+  match comma_protocol::task_status_bucket(t.status, t.loop_state) {
+    comma_protocol::TaskBucket::InProgress => Some(comma_app_state::TaskState::InProgress)
+    comma_protocol::TaskBucket::NeedsReview => Some(comma_app_state::TaskState::NeedsReview)
+    comma_protocol::TaskBucket::Done => Some(comma_app_state::TaskState::Done)
+    comma_protocol::TaskBucket::Cancelled => Some(comma_app_state::TaskState::Cancelled)
+    comma_protocol::TaskBucket::Loops => Some(comma_app_state::TaskState::Loops)
+    comma_protocol::TaskBucket::Archived => None
+  }
+}
+
+fn bucket_of(s : comma_app_state::TaskState) -> comma_protocol::TaskBucket {
+  match s {
+    comma_app_state::TaskState::InProgress => comma_protocol::TaskBucket::InProgress
+    comma_app_state::TaskState::NeedsReview => comma_protocol::TaskBucket::NeedsReview
+    comma_app_state::TaskState::Done => comma_protocol::TaskBucket::Done
+    comma_app_state::TaskState::Cancelled => comma_protocol::TaskBucket::Cancelled
+    comma_app_state::TaskState::Loops => comma_protocol::TaskBucket::Loops
+  }
+}
+
+// (seconds since the epoch on the wire; the views read ms)
+fn ms_of(t : Option[Double]) -> Int64 {
+  match t {
+    Some(x) => (if x < 100000000000.0 { x * 1000.0 } else { x }).to_int64()
+    None => 0L
+  }
+}
+
+fn task_item(t : comma_protocol::TaskConversation, state : comma_app_state::TaskState) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{
+    id: t.id,
+    title: t.title,
+    state,
+    assignee: t.requested_by.unwrap_or(""),
+    priority: 0,
+    updated_ms: ms_of(if t.updated_at.is_some() { t.updated_at } else { t.created_at }),
+    report: "",
+  }
+}
+
+pub fn task_items(all : Array[comma_protocol::TaskConversation]) -> Array[comma_app_state::TaskItem] {
+  let out : Array[comma_app_state::TaskItem] = []
+  for t in all {
+    match state_of(t) {
+      Some(state) => out.push(task_item(t, state))
+      None => ()
+    }
+  }
+  out
+}
+
+fn scheme_of(t : comma_core::Theme) -> comma_app_state::Scheme {
+  match t {
+    comma_core::Theme::Light => comma_app_state::Scheme::Light
+    comma_core::Theme::Dark => comma_app_state::Scheme::Dark
+    comma_core::Theme::System => comma_app_state::Scheme::System
+  }
+}
+
+fn theme_of(s : comma_app_state::Scheme) -> comma_core::Theme {
+  match s {
+    comma_app_state::Scheme::Light => comma_core::Theme::Light
+    comma_app_state::Scheme::Dark => comma_core::Theme::Dark
+    comma_app_state::Scheme::System => comma_core::Theme::System
+  }
+}
+
+fn locale_of(l : comma_core::LocalePref) -> comma_i18n::Locale {
+  match l {
+    comma_core::LocalePref::Zh => comma_i18n::Locale::ZhCn
+    _ => comma_i18n::Locale::En
+  }
+}
+
+// A chat as comma_app's thread shows it: the person's words in bubbles, an agent's Markdown, a send not yet taken, the
+// reply streaming in.
+pub fn thread_of(v : Option[comma_core::ChatView]) -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  match v {
+    None => ()
+    Some(c) => {
+      for r in c.rows {
+        match r {
+          comma_core::ChatRow::Message(msg) => {
+            let at = ms_of(msg.created_at)
+            if msg.is_user() {
+              out.push(comma_app_state::Message::{ id: msg.message_id, from: "", at_ms: at, parts: [comma_app_state::Part::Said(msg.text())] })
+            } else {
+              out.push(comma_app_state::Message::{ id: msg.message_id, from: msg.role_label.unwrap_or("Comma"), at_ms: at, parts: [comma_app_state::Part::Markdown(msg.text())] })
+            }
+          }
+          comma_core::ChatRow::Outgoing(p) =>
+          out.push(comma_app_state::Message::{ id: p.client_request_id, from: "", at_ms: 0L, parts: [comma_app_state::Part::Said(p.text)] })
+          comma_core::ChatRow::Draft(d) =>
+          if d.text != "" {
+            out.push(comma_app_state::Message::{ id: "draft:" + d.draft_id, from: "Comma", at_ms: 0L, parts: [comma_app_state::Part::Markdown(d.text)] })
+          }
+        }
+      }
+    }
+  }
+  // (a row with no moment of its own (a send not yet taken, the reply streaming, a message without `created_at`) takes
+  // its neighbour's, so the stamp over the thread never reads the epoch)
+  let mut known = 0L
+  for m in out {
+    if m.at_ms > 0L && known == 0L {
+      known = m.at_ms
+    }
+  }
+  for i, m in out {
+    if m.at_ms > 0L {
+      known = m.at_ms
+    } else {
+      out[i] = comma_app_state::Message::{ ..m, at_ms: known }
+    }
+  }
+  out
+}
+
+// --- Model → core ------------------------------------------------------------------------------------------------------
+
+fn Bridge::from_model(self : Bridge) -> Unit {
+  let m = self.model
+  let s = self.ports.signals
+  let send = self.ports.dispatch
+  let login = m.login.get()
+  if login != self.login_seen {
+    let was = self.login_seen
+    self.login_seen = login
+    match login {
+      comma_app_state::LoginStage::GooglePending => send(comma_core::CoreCmd::SignInWithGoogle)
+      comma_app_state::LoginStage::Code(_, code) =>
+      if code.length() == 6 && code != self.verified {
+        self.verified = code
+        if s.auth.get().kind == "google" {
+          send(comma_core::CoreCmd::VerifyGoogleLink(code))
+        } else {
+          send(comma_core::CoreCmd::VerifyEmailCode(code))
+        }
+      }
+      comma_app_state::LoginStage::Email =>
+      match was {
+        // ("Use a different email": the attempt the code was for ends)
+        comma_app_state::LoginStage::Code(_, _) =>
+        if s.auth.get().awaiting_code {
+          self.verified = ""
+          send(comma_core::CoreCmd::CancelSignIn)
+        }
+        _ => ()
+      }
+      comma_app_state::LoginStage::SignedIn => ()
+    }
+  }
+  let trouble = m.trouble.get()
+  if trouble != self.trouble_seen {
+    let was = self.trouble_seen
+    self.trouble_seen = trouble
+    // (the security check's dialog closed by the person: the sign-in step it held ends `cancelled`)
+    if was == comma_app_state::LoginTrouble::SecurityCheck && trouble == comma_app_state::LoginTrouble::NoTrouble {
+      match s.auth.get().captcha {
+        Some(c) => send(comma_core::CoreCmd::AnswerCaptcha(c.challenge_id, None))
+        None => ()
+      }
+    }
+  }
+  // The task open beside the board or in the Inbox (its conversation, live, and its Agent's requests), and the
+  // board's filter.
+  let route = m.route.get()
+  let want = match route {
+    comma_app_state::Route::Tasks(_, _, Some(id)) => id
+    comma_app_state::Route::Chat(id) => id
+    comma_app_state::Route::InboxOpen(id) => id
+    _ => ""
+  }
+  if want != self.open_conv && self.signed_in {
+    if self.open_conv != "" {
+      send(comma_core::CoreCmd::CloseChat(self.open_conv))
+    }
+    self.open_conv = want
+    self.chat_seen = []
+    if want != "" {
+      let row = match route {
+        comma_app_state::Route::InboxOpen(_) => self.inbox_ids.get(want)
+        _ => None
+      }
+      match row {
+        // (a row opened in the Inbox: the core marks it read and opens its Task)
+        Some(r) => send(comma_core::CoreCmd::OpenInboxItem(r))
+        None => send(comma_core::CoreCmd::OpenTask(want))
+      }
+    }
+  }
+  self.watch_requests()
+  match route {
+    comma_app_state::Route::Tasks(_, f, _) =>
+    if f != self.filter_seen && self.signed_in {
+      self.filter_seen = f
+      send(comma_core::CoreCmd::SetTaskFilter(match f { Some(x) => Some(bucket_of(x)); None => None }))
+    }
+    _ => ()
+  }
+  if self.signed_in {
+    self.areas_from_model(route)
+    self.inbox_from_model()
+    self.drive_from_model()
+    self.mini_from_model()
+    self.extra_from_model()
+  }
+  // Theme Studio: its scheme is the person's theme; a custom sample draws the app and keeps its hue.
+  let studio = m.studio.get()
+  if studio != self.studio_seen {
+    let was = self.studio_seen
+    self.studio_seen = studio
+    if studio.scheme != was.scheme {
+      send(comma_core::CoreCmd::SetTheme(theme_of(studio.scheme)))
+    }
+    if studio.hue != was.hue {
+      send(comma_core::CoreCmd::SetHue(studio.hue))
+    }
+  }
+  if m.theme.get() == comma_app_state::ThemeChoice::Custom {
+    comma_ui::set_theme(Some(studio.theme()))
+  } else {
+    comma_ui::set_theme(None)
+  }
+}
+
+// The look follows the core's theme setting.
+pub fn apply_settings(st : comma_core::Settings) -> Unit {
+  match st.theme {
+    comma_core::Theme::Light => comma_ui::set_dark(Some(false))
+    comma_core::Theme::Dark => comma_ui::set_dark(Some(true))
+    comma_core::Theme::System => comma_ui::set_dark(None)
+  }
+}

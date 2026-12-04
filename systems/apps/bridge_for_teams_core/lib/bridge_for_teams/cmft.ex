@@ -1102,6 +1102,26 @@ defmodule BridgeForTeams.Cmft do
   end
 
   @doc """
+  The latest input dispatched on `thread_key`, if the thread belongs to
+  `project_id`: `{:ok, {source_message_id, trusted_origin}}`, or `{:ok, nil}`
+  for none. A CMFT machine's draft of its turn is placed by it.
+  """
+  def channel_thread_source(thread_key, project_id)
+      when is_binary(thread_key) and is_binary(project_id) do
+    case Repo.one(
+           from(t in CmftChannelThread,
+             where: t.thread_key == ^thread_key and t.project_id == ^project_id,
+             select: {t.last_source_message_id, t.last_trusted_origin}
+           )
+         ) do
+      {id, %{} = origin} when is_binary(id) and id != "" -> {:ok, {id, origin}}
+      _ -> {:ok, nil}
+    end
+  rescue
+    _ -> {:error, :cft_unavailable}
+  end
+
+  @doc """
   The station (or bound workspace device) that last accepted `thread_key`, if
   the thread belongs to `project_id`: the next dispatch prefers it while it
   stays eligible.

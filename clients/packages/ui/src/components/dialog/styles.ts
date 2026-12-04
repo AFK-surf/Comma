@@ -38,6 +38,10 @@ export const dialogActionsRowSplit =
 export const dialogActionsTrailingGroup =
   "flex flex-wrap items-center justify-end gap-md";
 
+/** Actions marked `leading`, such as a way to get help, at the footer's start. */
+export const dialogActionsLeadingGroup =
+  "flex flex-wrap items-center justify-start gap-md";
+
 /**
  * Footer action button — Figma 7724:26629: 32px tall on 12px side padding,
  * shorter than the shared `md` button the rest of the app uses.

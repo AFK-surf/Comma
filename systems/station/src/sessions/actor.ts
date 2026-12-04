@@ -223,6 +223,7 @@ export class SessionActor {
   private startFailures = 0;
   private agains = 0;
   private tryingAgain = false;
+  private notifiedStartFailure: { message: string; pendingKey: string } | null = null;
   private queued = 0;
   /// For `status()`: a turn being started (its runtime opening, before the turn begins); when the running turn (or its
   /// start) began; when the wait began; when the starts began failing, and why the last did.
@@ -320,6 +321,25 @@ export class SessionActor {
   /// Delivers any pending messages.
   kick(): Promise<void> {
     return this.enqueue(() => this.pump());
+  }
+
+  /// Retries a session stuck in `cannot_start` backoff (for example after new profiles arrive),
+  /// without repeating the failure notice if it still cannot start.
+  retryCannotStart(): Promise<void> {
+    return this.enqueue(async () => {
+      if (this.startFailures === 0 || this.turn || this.starting || this.agent?.session.busy()) return;
+      if (this.deps.store.pendingMessages(this.key).length === 0) {
+        this.startFailures = 0;
+        this.notifiedStartFailure = null;
+        return;
+      }
+      this.tryingAgain = true;
+      try {
+        await this.pump();
+      } finally {
+        this.tryingAgain = false;
+      }
+    });
   }
 
   /// A word from the station for the agent outside any conversation (a job's notice): it joins the running turn, or
@@ -573,7 +593,8 @@ export class SessionActor {
     // The turn is for the first person whose message it takes.
     const first = pending.find((m: any) => m.message.authorKind === "person");
     const by: TurnFor = first ? { person: personRef(first), thread: first.message.thread, profile: null } : nobody;
-    await this.startTurn("input", text, by);
+    const pendingKey = pending.map((m: any) => `${m.message.thread}:${m.message.n}`).join(",");
+    await this.startTurn("input", text, by, pendingKey);
     this.delivered(pending, widgets);
   }
 
@@ -812,7 +833,7 @@ export class SessionActor {
 
   /// Starts a turn with `text` for someone. On failure the thread is told and the error thrown, so callers leave their
   /// messages pending for the next attempt, which `startAgain` makes.
-  private async startTurn(kind: string, text: string, by: TurnFor = nobody): Promise<void> {
+  private async startTurn(kind: string, text: string, by: TurnFor = nobody, pendingKey = ""): Promise<void> {
     const store = this.deps.store;
     this.starting = true;
     this.runningSince ??= this.now();
@@ -847,6 +868,7 @@ export class SessionActor {
       if (agent.busy() && (await agent.steer(prompt))) {
         if (kind === "input") this.setBrowsing(false);
         this.startFailures = 0;
+        this.notifiedStartFailure = null;
         return;
       }
       this.steered = [];
@@ -862,6 +884,7 @@ export class SessionActor {
         await agent.prompt(prompt);
       }
       this.startFailures = 0;
+      this.notifiedStartFailure = null;
     } catch (error) {
       const message = (error as Error).message;
       const turn = this.turn;
@@ -875,8 +898,15 @@ export class SessionActor {
       if (this.startFailures === 0) this.failingSince = this.now();
       this.startFailures++;
       this.lastStartFailure = Array.from(message).slice(0, LAST_FAILURE_CHARS).join("");
-      // Said once: the tries that follow are the station's own, and say so in its log.
-      if (!this.tryingAgain) await this.notice(`⚠️ ${t("station.notice.cannotStart", { error: message })}`, null, { session: this.key, cannotStart: message });
+      const sameFailure =
+        this.notifiedStartFailure !== null &&
+        this.notifiedStartFailure.message === message &&
+        this.notifiedStartFailure.pendingKey === pendingKey;
+      // Said once per pending batch and error: retries and back-to-back kicks do not duplicate it.
+      if (!this.tryingAgain && !sameFailure) {
+        await this.notice(`⚠️ ${t("station.notice.cannotStart", { error: message })}`, null, { session: this.key, cannotStart: message });
+        this.notifiedStartFailure = { message, pendingKey };
+      }
       this.startAgain(message);
       throw error;
     } finally {
@@ -900,6 +930,7 @@ export class SessionActor {
               if (this.agains !== again || this.startFailures === 0) return;
               if (this.deps.store.pendingMessages(this.key).length === 0) {
                 this.startFailures = 0;
+                this.notifiedStartFailure = null;
                 return;
               }
               this.tryingAgain = true;

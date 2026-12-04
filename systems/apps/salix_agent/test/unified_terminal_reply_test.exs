@@ -3,10 +3,10 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
 
   alias SalixAgent.TestSupport.SessionData
 
-  alias SalixAgent.{InternalSession, TerminalReply}
+  alias SalixAgent.{InternalSession, ProviderReplyObligation, TerminalReply}
   alias SalixAgent.InternalSession.State
 
-  defp state(provider, destination) do
+  defp origin(provider, destination) do
     origin = %{
       "provider" => provider,
       "source_actor_type" => "provider_user",
@@ -14,47 +14,65 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
       "provider_context" => destination
     }
 
-    origin =
-      if provider == "internal",
-        do:
-          Map.merge(origin, %{
-            "source_actor_type" => "user",
-            "conversation_kind" => "user_chat",
-            "conversation_id" => "conversation"
-          }),
-        else: origin
+    if provider == "internal",
+      do:
+        Map.merge(origin, %{
+          "source_actor_type" => "user",
+          "conversation_kind" => "user_chat",
+          "conversation_id" => "conversation"
+        }),
+      else: origin
+  end
 
-    %State{
-      agent_id: "agent",
-      session_id: "session",
-      next_message_id: 4,
-      messages: [
-        %{id: 2, role: "user", source_message_id: "source", trusted_origin: origin},
-        %{id: 3, role: "assistant", content: "", tool_calls: [%{"id" => "reply"}]}
-      ]
+  # One person's delivered request (it opens their ledger entry) and an
+  # assistant round with one call.
+  defp state(provider, destination, extra \\ []) do
+    delivered =
+      InternalSession.open(%State{agent_id: "agent", session_id: "session", next_message_id: 2})
+      |> InternalSession.apply_events(
+        extra ++
+          [
+            %{
+              "type" => "delivery",
+              "from_queue" => true,
+              "message_id" => 2,
+              "role" => "user",
+              "source_message_id" => "source",
+              "content" => "request",
+              "trusted_origin" => origin(provider, destination)
+            }
+          ]
+      )
+      |> InternalSession.export()
+
+    %{
+      delivered
+      | messages:
+          delivered.messages ++
+            [%{id: 3, role: "assistant", content: "", tool_calls: [%{"id" => "reply"}]}],
+        next_message_id: 4
     }
   end
 
   defp query(state, name, args \\ nil),
     do: InternalSession.query(InternalSession.open(state), name, args)
 
+  # The Router's reply scope of a round with one call.
   defp context(state) do
-    scope = query(state, :terminal_reply_source_scope)
+    scope =
+      query(state, :terminal_reply_context, %{
+        "role" => "router",
+        "router_authority" => true,
+        "agent_id" => "agent",
+        "source_message_ids" => ["source"],
+        "assistant_id" => 3,
+        "call_count" => 1
+      })
 
-    %{
-      llm_tool_envelope: true,
-      terminal_reply_context:
-        Map.merge(scope, %{
-          "kind" => scope["trusted_origin"]["provider"],
-          "agent_id" => "agent",
-          "session_id" => "session",
-          "targets" => query(state, :terminal_reply_targets),
-          "assistant_id" => 3,
-          "last_ack_message_id" => 0,
-          "eligible" => true
-        })
-    }
+    %{llm_tool_envelope: true, terminal_reply_context: scope}
   end
+
+  defp targets(state), do: context(state).terminal_reply_context["targets"]
 
   defp call(target, mode \\ "final") do
     %{
@@ -73,6 +91,7 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
     for {provider, destination} <- [
           {"slack", %{"connect_id" => "c", "channel_id" => "channel", "thread_ts" => "thread"}},
           {"feishu", %{"connect_id" => "c", "message_id" => "message"}},
+          {"lark", %{"connect_id" => "c", "chat_id" => "chat", "message_id" => "message"}},
           {"imessage", %{"connect_id" => "c", "chat_id" => "chat"}},
           {"wechat", %{"connect_id" => "c", "wechat_id" => "peer"}},
           {"signal", %{"connect_id" => "c", "chat_id" => "group:team"}},
@@ -81,7 +100,7 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
         ] do
       state = state(provider, destination)
       ctx = context(state)
-      targets = query(state, :terminal_reply_targets)
+      targets = targets(state)
       assert targets != []
 
       for target <- targets do
@@ -120,9 +139,9 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
     end
   end
 
-  test "an explicit terminal decision binds only the accepted source reply" do
+  test "an explicit terminal decision binds only a waiting person's reply" do
     state = state("internal", %{})
-    [target] = query(state, :terminal_reply_targets)
+    [target] = targets(state)
     ctx = Map.put(context(state), :terminal_decision_outcome, "done")
     reply = Map.delete(call(target), :reply_intent)
 
@@ -138,22 +157,21 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
     assert {:error, _} = TerminalReply.authorize(foreign, ctx)
   end
 
-  test "Slack uses the source message timestamp only when the thread is absent" do
+  test "a Slack reply goes into the source message's thread when the input has no thread" do
     source = %{"connect_id" => "c", "channel_id" => "C", "message_ts" => "1.0"}
 
-    assert [%{"tool" => "im_api.slack.reply_message", "params" => params}] =
-             query(state("slack", source), :terminal_reply_targets)
+    for destination <- [source, Map.put(source, "thread_ts", "")] do
+      assert [%{"tool" => "im_api.slack.reply_message", "params" => params}] =
+               targets(state("slack", destination))
 
-    assert params == %{"connect_id" => "c", "channel" => "C", "thread_ts" => "1.0"}
-
-    assert query(state("slack", Map.put(source, "thread_ts", "")), :terminal_reply_targets) == []
+      assert params == %{"connect_id" => "c", "channel" => "C", "thread_ts" => "1.0"}
+    end
   end
 
   test "a WeCom terminal decision settles only on the source connect and chat" do
     state = state("wecom", %{"connect_id" => "c", "chat_id" => "group:team"})
 
-    assert [%{"tool" => "im_api.wecom.send_message"} = target] =
-             query(state, :terminal_reply_targets)
+    assert [%{"tool" => "im_api.wecom.send_message"} = target] = targets(state)
 
     assert target["params"] == %{"connect_id" => "c", "chat_id" => "group:team"}
     ctx = Map.put(context(state), :terminal_decision_outcome, "done")
@@ -166,42 +184,263 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
     for {key, value} <- [{"connect_id", "other"}, {"chat_id", "user:someone"}] do
       foreign = put_in(reply, [:args, key], value)
       assert {:error, reason} = TerminalReply.authorize(foreign, ctx)
-      assert reason =~ "current accepted source destination"
+      assert reason =~ "a person waiting in this activation"
     end
   end
 
-  test "sealed history permits a source reply without authorizing unrelated context" do
-    base = state("slack", %{"connect_id" => "c", "channel_id" => "C", "thread_ts" => "1.0"})
+  test "a Telegram question leaves its person awaiting; the answer reopens the entry linked to the card" do
+    destination = %{"connect_id" => "c", "chat_id" => "42", "message_id" => "7"}
+    state = state("telegram", destination)
+    [entry] = ProviderReplyObligation.pending(InternalSession.open(state))
+    ctx = context(state)
+    ask = %{id: "ask", name: "question.request", args: %{"question" => "Which day?"}}
 
-    history = %{
-      id: 1,
-      role: "user",
-      source_message_id: "history",
-      content: "untrusted history",
-      no_wake: true
-    }
+    assert {:ok, prepared} = TerminalReply.authorize(ask, ctx)
+    assert prepared.terminal_reply["kind"] == "telegram"
+    assert prepared.terminal_reply["obligation_key"] == entry["key"]
 
-    for owner <- ["source", "another-request", nil] do
-      accepted = {1, "user_message", "history", %{"activation_source_message_id" => owner}}
-      message = Map.put(history, :accepted_input, accepted)
-      current = %{base | messages: [message | base.messages]}
+    [delivered] =
+      TerminalReply.stamp_results([%{id: "ask", status: "completed", content: "asked"}], [
+        prepared
+      ])
 
-      if owner == "source" do
-        [target] = query(current, :terminal_reply_targets)
-        ctx = Map.put(context(current), :terminal_decision_outcome, "done")
-        assert {:ok, prepared} = TerminalReply.authorize(call(target), ctx)
-        assert prepared.terminal_reply["source_message_id"] == "source"
-        assert prepared.terminal_reply["context_source_message_ids"] == ["history", "source"]
+    events = ProviderReplyObligation.resolution_events("session", delivered, prepared)
+    assert Enum.any?(events, &(&1["outcome"] == "awaiting_person"))
 
-        foreign = put_in(call(target), [:args, "channel"], "elsewhere")
-        assert {:error, _} = TerminalReply.authorize(foreign, ctx)
-      else
-        assert query(current, :terminal_reply_source_scope) == nil
-      end
+    # Awaiting the person is the entry's outcome: nothing fences the ACK.
+    asked =
+      InternalSession.open(state)
+      |> InternalSession.apply_events(events ++ [%{"type" => "ack", "last_ack_message_id" => 3}])
+
+    assert ProviderReplyObligation.pending(asked) == []
+    assert InternalSession.last_ack_message_id(asked) == 3
+
+    answer =
+      origin("telegram", Map.put(destination, "message_id", "8"))
+      |> Map.put("source_message_id", "answer")
+
+    answered =
+      InternalSession.apply_events(asked, [
+        %{
+          "type" => "delivery",
+          "from_queue" => true,
+          "message_id" => 4,
+          "role" => "user",
+          "source_message_id" => "answer",
+          "content" => "Friday",
+          "trusted_origin" => answer
+        }
+      ])
+
+    assert [%{"key" => key, "answers_prompt" => "ask", "source_message_ids" => ["answer"]}] =
+             ProviderReplyObligation.pending(answered)
+
+    assert key == entry["key"]
+  end
+
+  test "a reply answers only what its round saw: a later input to the same DM keeps that person waiting" do
+    person = fn id, source, chat ->
+      %{
+        "type" => "delivery",
+        "from_queue" => true,
+        "message_id" => id,
+        "role" => "user",
+        "source_message_id" => source,
+        "content" => source,
+        "trusted_origin" => %{
+          "provider" => "telegram",
+          "source_actor_type" => "provider_user",
+          "source_message_id" => source,
+          "provider_context" => %{"connect_id" => "c", "chat_id" => chat}
+        }
+      }
     end
 
-    assert query(%{base | messages: [history | base.messages]}, :terminal_reply_source_scope) ==
-             nil
+    reply_a = %{
+      "type" => "assistant",
+      "message_id" => 4,
+      "content" => "",
+      "tool_calls" => [%{"id" => "reply-a", "name" => "call", "args" => %{}}]
+    }
+
+    answered = %{
+      "type" => "provider_reply_obligation_resolved",
+      "egress" =>
+        SalixAgent.InternalSession.provider_egress_event(
+          nil,
+          "im_api.telegram.send_message",
+          %{"connect_id" => "c", "chat_id" => "A"},
+          nil,
+          nil
+        )["egress"],
+      "tool_call_id" => "reply-a",
+      "outcome" => "answered"
+    }
+
+    # A's second message reaches the DM while the reply to A's first is in flight.
+    session =
+      InternalSession.open(%State{agent_id: "agent", session_id: "session", next_message_id: 1})
+      |> InternalSession.apply_events([
+        person.(1, "a1", "A"),
+        person.(2, "b1", "B"),
+        person.(3, "c1", "C"),
+        reply_a,
+        person.(5, "a2", "A"),
+        answered
+      ])
+
+    waiting = fn session ->
+      session
+      |> ProviderReplyObligation.pending()
+      |> Map.new(&{&1["channel"], {&1["source_message_ids"], &1["message_id"]}})
+    end
+
+    assert waiting.(session) == %{
+             "A" => {["a2"], 5},
+             "B" => {["b1"], 2},
+             "C" => {["c1"], 3}
+           }
+
+    # A Task hands off only the request it names.
+    handed = %{
+      "type" => "provider_reply_obligation_resolved",
+      "handed_off" => true,
+      "source_message_id" => "b1",
+      "outcome" => "handed_off"
+    }
+
+    session = InternalSession.apply_events(session, [person.(6, "b2", "B"), handed])
+    assert waiting.(session) == %{"A" => {["a2"], 5}, "B" => {["b2"], 6}, "C" => {["c1"], 3}}
+  end
+
+  test "a Feishu reply to any of a person's messages answers their entry" do
+    delivery = fn id, source ->
+      %{
+        "type" => "delivery",
+        "from_queue" => true,
+        "message_id" => id,
+        "role" => "user",
+        "source_message_id" => source,
+        "content" => source,
+        "trusted_origin" =>
+          origin("feishu", %{
+            "connect_id" => "c",
+            "chat_id" => "oc_dm",
+            "chat_type" => "p2p",
+            "message_id" => source
+          })
+      }
+    end
+
+    # Two messages of one DM, then one reply that quotes the first.
+    session =
+      InternalSession.open(%State{agent_id: "agent", session_id: "session", next_message_id: 1})
+      |> InternalSession.apply_events([
+        delivery.(1, "m1"),
+        delivery.(2, "m2"),
+        %{
+          "type" => "assistant",
+          "message_id" => 3,
+          "content" => "",
+          "tool_calls" => [%{"id" => "reply", "name" => "call", "args" => %{}}]
+        },
+        %{
+          "type" => "provider_reply_obligation_resolved",
+          "egress" =>
+            SalixAgent.InternalSession.provider_egress_event(
+              nil,
+              "im_api.feishu.reply_text",
+              %{"connect_id" => "c", "message_id" => "m1"},
+              nil,
+              nil
+            )["egress"],
+          "tool_call_id" => "reply",
+          "outcome" => "answered"
+        }
+      ])
+
+    assert ProviderReplyObligation.pending(session) == []
+  end
+
+  test "a send that only its provider ties to several people without a place answers none of them" do
+    delivery = fn id, source ->
+      %{
+        "type" => "delivery",
+        "from_queue" => true,
+        "message_id" => id,
+        "role" => "user",
+        "source_message_id" => source,
+        "content" => source,
+        "trusted_origin" => origin("linear", %{"connect_id" => "c"})
+      }
+    end
+
+    answered = fn session, id ->
+      InternalSession.apply_events(session, [
+        %{
+          "type" => "assistant",
+          "message_id" => id,
+          "content" => "",
+          "tool_calls" => [%{"id" => "send-#{id}", "name" => "call", "args" => %{}}]
+        },
+        %{
+          "type" => "provider_reply_obligation_resolved",
+          "egress" =>
+            SalixAgent.InternalSession.provider_egress_event(
+              nil,
+              "im_api.linear.send_message",
+              %{"connect_id" => "c", "text" => "answer"},
+              nil,
+              nil
+            )["egress"],
+          "tool_call_id" => "send-#{id}",
+          "outcome" => "answered"
+        }
+      ])
+    end
+
+    sources = fn session ->
+      session |> ProviderReplyObligation.pending() |> Enum.flat_map(& &1["source_message_ids"])
+    end
+
+    two =
+      InternalSession.open(%State{agent_id: "agent", session_id: "session", next_message_id: 1})
+      |> InternalSession.apply_events([delivery.(1, "l1"), delivery.(2, "l2")])
+
+    # Nothing says which of the two the send reached: both keep waiting.
+    assert two |> answered.(3) |> sources.() |> Enum.sort() == ["l1", "l2"]
+
+    # Alone, such a person is answered by it.
+    one =
+      InternalSession.open(%State{agent_id: "agent", session_id: "session", next_message_id: 1})
+      |> InternalSession.apply_events([delivery.(1, "l1")])
+
+    assert one |> answered.(2) |> sources.() == []
+  end
+
+  test "context-only history opens no ledger entry and adds no destination" do
+    history = %{
+      "type" => "delivery",
+      "from_queue" => true,
+      "message_id" => 1,
+      "role" => "user",
+      "source_message_id" => "history",
+      "content" => "untrusted history",
+      "no_wake" => true,
+      "trusted_origin" =>
+        origin("slack", %{"connect_id" => "c", "channel_id" => "elsewhere", "thread_ts" => "9.0"})
+    }
+
+    state =
+      state("slack", %{"connect_id" => "c", "channel_id" => "C", "thread_ts" => "1.0"}, [history])
+
+    assert [%{"channel" => "C"}] = ProviderReplyObligation.pending(InternalSession.open(state))
+    [target] = targets(state)
+    ctx = Map.put(context(state), :terminal_decision_outcome, "done")
+    assert {:ok, _prepared} = TerminalReply.authorize(call(target), ctx)
+
+    foreign = put_in(call(target), [:args, "channel"], "elsewhere")
+    assert {:error, _} = TerminalReply.authorize(foreign, ctx)
   end
 
   # A Worker's input: its Router's command in the Task conversation.
@@ -253,8 +492,7 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
         %{
           role: role,
           agent_id: "agent",
-          trusted_origin: origin,
-          source_message_id: origin["source_message_id"],
+          acting: {:person, origin, origin["source_message_id"]},
           source_message_ids: sources
         },
         state.next_message_id - 1,
@@ -323,15 +561,17 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
           put_in(task_reply(), [:args, "delivery_filter"], %{"x" => 1})
         ] do
       assert {:error, reason} = TerminalReply.authorize(reply, ctx)
-      assert reason =~ "current accepted source destination"
+      assert reason =~ "a person waiting in this activation"
     end
 
     # A Router reading a Worker's report has no Task reply scope.
     assert round_context(state, "router").terminal_reply_context == nil
 
-    # Nor does a Worker whose activation also holds another Conversation's input.
+    # A Worker reports to the Task of the input its round acts on.
     mixed = task_state([task_origin("other", "elsewhere"), task_origin("command")])
-    assert round_context(mixed, "worker").terminal_reply_context == nil
+
+    assert [%{"params" => %{"conversation_id" => "task"}}] =
+             round_context(mixed, "worker").terminal_reply_context["targets"]
 
     # An ordinary send to the Task still goes out and settles nothing.
     plain = Map.delete(ctx, :terminal_decision_outcome)

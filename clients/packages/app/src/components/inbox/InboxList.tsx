@@ -37,6 +37,7 @@ const hasSubtitle = (entry: InboxListEntry) =>
 export function InboxList({
   groups,
   renderRequest,
+  onArchiveItem,
   onDeleteItem,
   onMarkReadItem,
   onMarkUnreadItem,
@@ -50,6 +51,7 @@ export function InboxList({
   groups: InboxGroupModel<InboxListEntry>[];
   /** A request's row, among the Tasks' by when it came. */
   renderRequest: (row: InboxRequestEntry) => ReactNode;
+  onArchiveItem?: ((item: ProductInboxItem) => void) | undefined;
   onDeleteItem: (item: ProductInboxItem) => void;
   onMarkReadItem: (item: ProductInboxItem) => void;
   onMarkUnreadItem: (item: ProductInboxItem) => void;
@@ -227,6 +229,14 @@ export function InboxList({
                   selected={item.conversationId === selectedConversationId}
                   unread={isInboxItemUnread(seenMarks, unreadMarks, item)}
                   minute={minute}
+                  onArchive={
+                    onArchiveItem &&
+                    !item.unsupported?.includes("archive") &&
+                    item.archiveAvailability?.allowed &&
+                    item.archiveVersion
+                      ? () => onArchiveItem(item)
+                      : undefined
+                  }
                   onDelete={() => onDeleteItem(item)}
                   onMarkRead={() => onMarkReadItem(item)}
                   onMarkUnread={() => onMarkUnreadItem(item)}

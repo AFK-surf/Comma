@@ -35,7 +35,7 @@ class FakeCloud {
   }
 }
 
-type Station = { data: string; config: ConfigFile; sharing: Sharing; lent: string[] };
+type Station = { data: string; config: ConfigFile; sharing: Sharing; lent: string[]; changedCount: number; profilesChangedCount: number };
 
 function station(cloud: FakeCloud, id: string, others: () => Map<string, Station>, profiles: any[] = []): Station {
   const data = mkdtempSync(join(tmpdir(), "share-"));
@@ -44,6 +44,7 @@ function station(cloud: FakeCloud, id: string, others: () => Map<string, Station
   config.check = checkConfig;
   mkdirSync(join(data, "agent", "skills"), { recursive: true });
   const lent: string[] = [];
+  const state = { changedCount: 0, profilesChangedCount: 0 };
   const sharing = new Sharing({
     data, config, cloud: cloud.cloudFor(id),
     ask: async (to, request) => {
@@ -56,9 +57,14 @@ function station(cloud: FakeCloud, id: string, others: () => Map<string, Station
     claudeToken: async (p) => (lent.push(p.id), { token: `token-of-${p.id}`, expiresAt: Date.now() + 3600_000 }),
     codexRunning: () => false,
     status: (pid) => ({ check: { state: "ok", detail: `checked ${pid}`, models: null, checkedAt: 1 }, quota: null }),
-    changed: () => {},
+    changed: () => { state.changedCount++; },
+    profilesChanged: () => { state.profilesChangedCount++; },
   });
-  return { data, config, sharing, lent };
+  return {
+    data, config, sharing, lent,
+    get changedCount() { return state.changedCount; },
+    get profilesChangedCount() { return state.profilesChangedCount; },
+  };
 }
 
 const settle = async (...stations: Station[]) => {
@@ -316,4 +322,43 @@ test("each desktop connection's Salix lends its own Workspace's accounts, kept a
   // A Workspace with no shared account sends an empty list: only its own copies go.
   b.sharing.hostProfiles("salix:inst-a", []);
   assert.deepEqual(hosts(), [["B's Claude", "salix:inst-b"]]);
+});
+
+test("profilesChanged fires only when borrowed profiles change, never on lend failure or unchanged versions", async () => {
+  const cloud = new FakeCloud();
+  const all = new Map<string, Station>();
+  const b = station(cloud, B, () => all);
+  all.set(B, b);
+  const salixId = "sh-9999999999abcdefghij";
+  const share = (version: number) => ({
+    id: salixId,
+    version,
+    name: "Claude Max",
+    profile: { name: "Claude Max", runtime: "claude", credential: "subscription", source: "claude" },
+    email: "pat@example.com",
+  });
+
+  // Adding a profile fires profilesChanged.
+  b.sharing.hostProfiles("salix", [share(1)]);
+  assert.equal(b.profilesChangedCount, 1);
+
+  // Repeating the exact same version fires changed (overview) but not profilesChanged.
+  b.sharing.hostProfiles("salix", [share(1)]);
+  assert.equal(b.profilesChangedCount, 1);
+
+  // A lend failure (e.g. host refused or disconnected) fires changed, never profilesChanged.
+  const sub = b.config.raw().profiles.find((p: any) => p.share?.id === salixId);
+  b.sharing.attachHost("salix", async () => {
+    throw new Error("this station does not share that");
+  });
+  const changedBefore = b.changedCount;
+  await assert.rejects(b.sharing.lendClaude(sub), /did not lend it/);
+  assert.equal(b.changedCount, changedBefore + 1);
+  assert.equal(b.profilesChangedCount, 1);
+
+  // Updating version and removing the profile each fire profilesChanged.
+  b.sharing.hostProfiles("salix", [share(2)]);
+  assert.equal(b.profilesChangedCount, 2);
+  b.sharing.hostProfiles("salix", []);
+  assert.equal(b.profilesChangedCount, 3);
 });

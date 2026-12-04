@@ -1,0 +1,291 @@
+// Home's Router chat: the account's chat with Comma in the workspace it works in (`clients/packages/core/src/
+// chat/workspace-chat.ts`), resolved by `POST /groups/:g/assistant-chat` (`chat/http.ts:268`). A chat found before is
+// shown at once (kept on the device per workspace) and confirmed or replaced by the server's answer; while the
+// workspace is still being made the core asks again after the server's hint (1..10 s). Words sent before the chat is
+// known wait and go once it is. Sending, streaming the reply and stopping it are the chat's own (chat.pion). The
+// Router's unread replies come from `router-notifications` (`notifications.ts:329`, `:345`).
+//
+// Bounds: one resolution at a time, one request per wait while the workspace is made, nothing after an answer that
+// settles it (a failure waits for the next `OpenHomeChat`); at most 20 words held.
+
+import "comma_protocol"
+import "json"
+
+pub let HOME_QUEUE_MAX : Int = 20
+
+pub struct HomeChatView {
+  pub workspace_id : Option[String]
+  // idle | loading | provisioning | ready | failed
+  pub status : String
+  pub conversation_id : Option[String]
+  pub chat : Option[ChatView]
+  // Shown from the device; the server has not confirmed it yet.
+  pub kept : Bool
+  pub error : Option[String]
+  // Words waiting for the chat.
+  pub queued : Int
+  pub unread_count : Int64
+  pub latest_message_id : Option[String]
+}
+
+pub fn Core::home_chat(self : Core) -> HomeChatView {
+  let h = self.live.home
+  let (status, conv, error) = match h.status {
+    HomeStatus::Idle => ("idle", None, None)
+    HomeStatus::Resolving => ("loading", None, None)
+    HomeStatus::Provisioning(_) => ("provisioning", None, None)
+    HomeStatus::Ready(c) => ("ready", Some(c), None)
+    HomeStatus::Failed(e) => ("failed", None, Some(e))
+  }
+  let chat = match conv {
+    Some(c) => self.chat_view(c)
+    None => None
+  }
+  let (count, latest) = match h.unread {
+    Some(u) => (u.unread_count, u.latest_message_id)
+    None => (0L, None)
+  }
+  HomeChatView::{
+    workspace_id: if h.workspace == "" { None } else { Some(h.workspace) },
+    status,
+    conversation_id: conv,
+    chat,
+    kept: h.kept,
+    error,
+    queued: h.queued.length(),
+    unread_count: count,
+    latest_message_id: latest,
+  }
+}
+
+pub fn Core::version_home(self : Core) -> Int {
+  self.live.ver_home
+}
+
+fn Core::home_conversation(self : Core) -> Option[String] {
+  match self.live.home.status {
+    HomeStatus::Ready(c) => Some(c)
+    _ => None
+  }
+}
+
+fn Core::bump_home(self : Core) -> Unit {
+  self.live.ver_home = self.live.ver_home + 1
+}
+
+fn Core::open_home_chat(self : Core) -> Unit {
+  let w = match self.current_ws() {
+    Some(w) => w
+    None => return
+  }
+  let h = self.live.home
+  if h.workspace != w.id {
+    // Another workspace: its own chat (the one before stays as any chat does).
+    match self.home_conversation() {
+      Some(c) => self.close_chat(c)
+      None => ()
+    }
+    self.live.home = HomeState::{ ..new_home(), workspace: w.id, group: w.group_id }
+  }
+  let h = self.live.home
+  h.open = true
+  match h.status {
+    HomeStatus::Ready(c) => self.open_chat(h.group, c)
+    _ =>
+    match self.kept.get(self.acct_key("home_chat:" + w.id)) {
+      Some(c) => {
+        h.status = HomeStatus::Ready(c)
+        h.kept = true
+        self.open_chat(h.group, c)
+      }
+      None => ()
+    }
+  }
+  self.resolve_home()
+  self.request_router_unread()
+  self.bump_home()
+}
+
+fn Core::resolve_home(self : Core) -> Unit {
+  let h = self.live.home
+  if h.resolving || h.group == "" {
+    return
+  }
+  let req = LiveReq::AssistantChat(h.workspace)
+  if self.live_request("POST", comma_protocol::assistant_chat_path(h.group), Some(comma_protocol::assistant_chat_body()), req) {
+    h.resolving = true
+    match h.status {
+      HomeStatus::Ready(_) => ()
+      _ => h.status = HomeStatus::Resolving
+    }
+    self.bump_home()
+  }
+}
+
+fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
+  let h = self.live.home
+  if ws != h.workspace {
+    return
+  }
+  h.resolving = false
+  match comma_protocol::decode_assistant_chat(v, "$") {
+    Ok(comma_protocol::AssistantChat::Provisioning(retry)) => {
+      match h.status {
+        HomeStatus::Ready(_) => ()
+        _ => h.status = HomeStatus::Provisioning(retry)
+      }
+      self.set_live_timer(LiveTimer::HomeRetry(self.lease_gen(), ws), comma_protocol::assistant_chat_wait_ms(retry))
+    }
+    Ok(comma_protocol::AssistantChat::Ready(conv)) => {
+      match self.home_conversation() {
+        Some(before) => if before != conv.id { self.close_chat(before) }
+        None => ()
+      }
+      h.status = HomeStatus::Ready(conv.id)
+      h.kept = false
+      let k = self.acct_key("home_chat:" + ws)
+      if self.kept.get(k) != Some(conv.id) {
+        self.kept.set(k, conv.id)
+        self.emit(Effect::StorePut(k, conv.id))
+      }
+      let c = self.chat(conv.group_id, conv.id)
+      c.title = conv.title
+      match conv.messages {
+        Some(ms) => {
+          merge_messages(c, ms)
+          self.keep_chat(c)
+        }
+        None => ()
+      }
+      if h.open {
+        self.open_chat(conv.group_id, conv.id)
+      }
+      // What was sent while the chat was not known goes now, in order.
+      let waiting : Array[String] = []
+      for t in h.queued {
+        waiting.push(t)
+      }
+      h.queued.clear()
+      for t in waiting {
+        self.set_composer(conv.id, t)
+        self.send(conv.id)
+      }
+    }
+    Err(e) =>
+    self.on_home_chat_error(ws, comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: Some(200) })
+  }
+  self.bump_home()
+}
+
+fn Core::on_home_chat_error(self : Core, ws : String, e : comma_protocol::ApiError) -> Unit {
+  let h = self.live.home
+  if ws != h.workspace {
+    return
+  }
+  h.resolving = false
+  // A chat shown from the device stays; otherwise the failure shows until the next `OpenHomeChat`.
+  match h.status {
+    HomeStatus::Ready(_) => ()
+    _ => h.status = HomeStatus::Failed(e.code)
+  }
+  self.bump_home()
+}
+
+fn Core::send_home(self : Core, text : String) -> Unit {
+  let words = text.trim()
+  if words == "" {
+    return
+  }
+  match self.home_conversation() {
+    Some(c) => {
+      self.set_composer(c, words)
+      self.send(c)
+    }
+    None => {
+      if self.live.home.queued.length() < HOME_QUEUE_MAX {
+        self.live.home.queued.push(words)
+      }
+      self.open_home_chat()
+    }
+  }
+  self.bump_home()
+}
+
+// The Comma API has no endpoint that stops a reply: this is the chat's `StopReply`.
+fn Core::stop_home(self : Core) -> Unit {
+  match self.home_conversation() {
+    Some(c) => self.stop_reply(c)
+    None => ()
+  }
+  self.bump_home()
+}
+
+fn Core::request_router_unread(self : Core) -> Unit {
+  let h = self.live.home
+  if h.group == "" || h.unread_loading {
+    return
+  }
+  if self.live_request("GET", comma_protocol::router_unread_path(h.group), None, LiveReq::RouterUnread(h.group)) {
+    h.unread_loading = true
+  }
+}
+
+// Read up to the newest reply the server named, else the chat's newest message.
+fn Core::mark_home_read(self : Core) -> Unit {
+  let h = self.live.home
+  if h.group == "" {
+    return
+  }
+  let latest = match h.unread {
+    Some(u) => u.latest_message_id
+    None => None
+  }
+  let message = match latest {
+    Some(m) => Some(m)
+    None =>
+    match self.home_conversation() {
+      Some(c) =>
+      match self.chats.get(c) {
+        Some(chat) => if chat.messages.length() > 0 { Some(chat.messages[chat.messages.length() - 1].message_id) } else { None }
+        None => None
+      }
+      None => None
+    }
+  }
+  match message {
+    Some(m) =>
+    if m != "" {
+      let _ = self.live_request("POST", comma_protocol::router_read_path(h.group), Some(comma_protocol::router_read_body(m)), LiveReq::RouterRead(h.group))
+    }
+    None => ()
+  }
+}
+
+fn Core::on_router_unread(self : Core, group : String, v : json::Json, read : Bool) -> Unit {
+  let h = self.live.home
+  if !read {
+    h.unread_loading = false
+  }
+  if group != h.group {
+    return
+  }
+  match comma_protocol::decode_router_unread(v, "$") {
+    Ok(u) => {
+      h.unread = Some(u)
+      h.read_error = None
+    }
+    Err(_) => h.read_error = Some("bad_response")
+  }
+  self.bump_home()
+}
+
+fn Core::on_router_unread_error(self : Core, group : String, e : comma_protocol::ApiError, read : Bool) -> Unit {
+  let h = self.live.home
+  if !read {
+    h.unread_loading = false
+  }
+  if group == h.group {
+    h.read_error = Some(e.code)
+    self.bump_home()
+  }
+}

@@ -354,6 +354,12 @@ it("refreshes a ready workload projection only when native binding or operation 
   expect(mock.workloadRefresh).toHaveBeenCalledTimes(reads + 5);
 });
 
+/** The spinner on the Service Shell's row in the devices list, if it spins. */
+const spinner = () =>
+  screen
+    .getByRole("button", { name: /^Open Service/ })
+    .querySelector('output[aria-busy="true"]');
+
 it("stops spinning a starting workload row when background observation is paused", async () => {
   mock.state = { ...mock.state, status: "ready", desiredEnabled: true };
   mock.rows = [
@@ -371,15 +377,17 @@ it("stops spinning a starting workload row when background observation is paused
   ];
   const view = render(<Harness />);
   await act(async () => {});
-  const activeStatus = screen.getByText("Preparing").closest("output.compute-status")!;
-  expect(activeStatus.getAttribute("data-pending")).toBe("true");
+  // The Shell's row in the devices list spins while it starts.
+  expect(spinner()).not.toBeNull();
 
   mock.observationPaused = true;
   view.rerender(<Harness />);
   await act(async () => {});
   expect(screen.getByRole("button", { name: "Continue checking" })).toBeTruthy();
-  const pausedStatus = screen.getByText("Preparing").closest("output.compute-status")!;
-  expect(pausedStatus.getAttribute("data-pending")).toBe("false");
+  expect(spinner()).toBeNull();
+  expect(screen.getByRole("button", { name: /^Open Service/ })).toHaveTextContent(
+    "Preparing"
+  );
 });
 
 /** Agent VMM after the person uninstalled it, keeping its data; Main kept the node's saved setup. */

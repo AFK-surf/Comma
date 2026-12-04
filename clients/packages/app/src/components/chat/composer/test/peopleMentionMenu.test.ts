@@ -6,7 +6,9 @@ import { peopleMentionMenu } from "../peopleMentionMenu";
 const labels = {
   peopleGroupLabel: "People",
   collaborateLabel: "Collaborate",
+  collaborateHint: "One task, both of you.",
   requestLabel: "Request their Comma",
+  requestHint: "Their Comma does it.",
   noResultsLabel: "No results",
 };
 
@@ -56,6 +58,7 @@ describe("peopleMentionMenu", () => {
       catsBrowse?.groups[0]?.items.map((choice) => ({
         id: choice.id,
         label: choice.label,
+        tooltip: choice.tooltip,
         tokenLabel: choice.tokenLabel,
         plainText: choice.plainText,
         data: choice.data,
@@ -64,6 +67,7 @@ describe("peopleMentionMenu", () => {
       {
         id: "share:usr_cat",
         label: "Collaborate",
+        tooltip: "One task, both of you.",
         tokenLabel: "CatsJuice",
         plainText: shareMentionPlainText("CatsJuice", "usr_cat"),
         data: { kind: "share", userId: "usr_cat" },
@@ -71,6 +75,7 @@ describe("peopleMentionMenu", () => {
       {
         id: "request:trg_cat",
         label: "Request their Comma",
+        tooltip: "Their Comma does it.",
         tokenLabel: "CatsJuice",
         plainText: requestMentionPlainText("CatsJuice", "trg_cat"),
         data: { kind: "request", grantId: "trg_cat" },

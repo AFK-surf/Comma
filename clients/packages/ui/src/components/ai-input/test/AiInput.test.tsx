@@ -1131,6 +1131,66 @@ describe("AiInput", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows a video the renderer cannot decode as its file chip, with nothing to play", () => {
+    render(
+      <AiInput
+        attachments={[
+          {
+            id: "video-1",
+            meta: "779 KB",
+            mediaSrc: "blob:clip",
+            name: "clip.mp4",
+            type: "video",
+          },
+        ]}
+      />
+    );
+
+    const tile = screen.getByTestId("video-attachment");
+    expect(
+      screen.getByRole("button", { name: "Preview clip.mp4" })
+    ).toBeInTheDocument();
+
+    fireEvent.error(tile.querySelector("video")!);
+
+    expect(screen.queryByTestId("video-attachment")).toBeNull();
+    expect(screen.getByText("clip.mp4")).toBeVisible();
+    expect(screen.getByText("779 KB")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Preview clip.mp4" })).toBeNull();
+  });
+
+  it("shows a video with sound but no decodable picture as its file chip", () => {
+    render(
+      <AiInput
+        attachments={[
+          { id: "v1", mediaSrc: "blob:clip", name: "clip.mp4", type: "video" },
+          { id: "v2", mediaSrc: "blob:sound", name: "sound.mp4", type: "video" },
+        ]}
+      />
+    );
+    const [clip, sound] = screen
+      .getAllByTestId("video-attachment")
+      .map((tile) => tile.querySelector("video")!);
+    for (const [video, width, height] of [
+      [clip!, 320, 180],
+      [sound!, 0, 0],
+    ] as const) {
+      Object.defineProperties(video, {
+        duration: { value: 75 },
+        videoHeight: { value: height },
+        videoWidth: { value: width },
+      });
+      fireEvent.loadedMetadata(video);
+    }
+
+    expect(screen.getAllByTestId("video-attachment")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Preview clip.mp4" })).toHaveTextContent(
+      "01:15"
+    );
+    expect(screen.getByText("sound.mp4")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Preview sound.mp4" })).toBeNull();
+  });
+
   it("renders the small composer with attachments above its compact input row", () => {
     const { rerender } = render(
       <AiInput

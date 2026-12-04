@@ -1,6 +1,6 @@
 # Native Apple apps
 
-The Xcode project contains iPhone/iPad, Watch, Watch widget, and Live Activity targets.
+The Xcode project contains iPhone/iPad, share extension, Watch, Watch widget, and Live Activity targets.
 Use Xcode 27.1, Swift 6, and XcodeGen 2.44.1 for the current project.
 
 The iPhone app runs the shared client core (`clients/packages/core`) in Hermes, as the Android app does.
@@ -72,6 +72,29 @@ swift test --package-path clients/packages/apple-core
 In a wide window, main Chat uses the same trailing content column as Home. The existing Routines sidebar stays visible and interactive on the left.
 Opening and closing Chat keeps that sidebar's scroll position. Narrow windows use the full Chat width.
 Opening Chat from a Settings detail shows Routines beside Chat; closing it restores the Settings columns.
+
+## Share extension
+
+`CommaShareExtension` puts Comma in the system share sheet. From Safari it sends the page's title, address, and
+selection in the message, and the page's own text as `shared-page.md` beside it. From other apps it sends links, text,
+up to four photos, and up to four files. Each file is at most 10 MB, and all files together are at most 25 MB.
+Photos and files go from disk to disk and upload from disk. The extension removes its files when it closes.
+The message goes to the Router chat as a Quick Chat (`message_type: quick_chat`). There is no target to choose.
+A message is at most 12,000 UTF-8 bytes. The quoted selection is shortened first.
+The microphone uses the composer's dictation and waveform (`Shared/Dictation`) and the server's ASR.
+
+The extension runs no client core:
+
+- It reads the app's session from `SessionCustody`'s Keychain record (service `surf.comma.ios.credentials`). It never
+  writes, revokes, or deletes it. The app and the extension share the app's default Keychain group
+  (`keychain-access-groups`), so existing records stay where they are.
+- A 401 ends only the extension's client. The app finds the session ended the next time it asks the server.
+- The app writes a snapshot to the `group.$(COMMA_PHONE_BUNDLE_ID)` App Group: the backend, account, Workspace, and
+  Router chat. It contains no credential. It is cleared at sign-out.
+  The extension uses it only for the account and backend of the Keychain session.
+
+The extension does not open the app. After a send it shows "Sent" and closes.
+iOS presents the extension in a full-height sheet. The content and the field follow the app's chat layout.
 
 ## Touches in a screen capture
 
@@ -330,8 +353,11 @@ Put these files in a private directory:
 - `api.p8`: the App Store Connect API private key.
 - `distribution.p12`: the Apple Distribution certificate and private key.
 - `p12-password`: the P12 export password.
-- `app.mobileprovision`, `activity.mobileprovision`, `watch.mobileprovision`, and `watch-widgets.mobileprovision`: the four App Store profiles.
-  The Watch widget profile uses `surf.comma.ios.watch.widgets`. Repack `IOS_TESTFLIGHT_CONFIG` when adding this profile.
+- `app.mobileprovision`, `activity.mobileprovision`, `share.mobileprovision`, `watch.mobileprovision`, and
+  `watch-widgets.mobileprovision`: the five App Store profiles.
+  The Watch widget profile uses `surf.comma.ios.watch.widgets`. The share extension profile uses `surf.comma.ios.share`.
+  The app and share extension profiles need the `group.surf.comma.ios` App Group.
+  Repack `IOS_TESTFLIGHT_CONFIG` when adding a profile.
 
 Create the package. The output file must not already exist:
 

@@ -222,8 +222,18 @@ test(`Inbox stress ${count} rows`, async ({ page, inboxBaseURL }) => {
   await page.locator('[data-inbox-row-id="task-0"] a').focus();
   for (let index = 1; index < 35; index++) {
     await page.keyboard.press("Tab");
+    await expect(
+      page.locator(
+        `[data-inbox-row-id="task-${index - 1}"] [data-testid="inbox-item-more"]`
+      )
+    ).toBeFocused();
+    await page.keyboard.press("Tab");
     await expect(page.locator(`[data-inbox-row-id="task-${index}"] a`)).toBeFocused();
   }
+  await page.keyboard.press("Shift+Tab");
+  await expect(
+    page.locator('[data-inbox-row-id="task-33"] [data-testid="inbox-item-more"]')
+  ).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(page.locator('[data-inbox-row-id="task-33"] a')).toBeFocused();
   await page.evaluate(async () => {

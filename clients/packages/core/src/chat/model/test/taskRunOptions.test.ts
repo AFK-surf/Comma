@@ -236,6 +236,53 @@ describe("taskRunOptions", () => {
     ).toEqual([{ kind: "salix" }, { kind: "cloud_vm" }, { kind: "cloud_vm" }]);
   });
 
+  it("lists defaults, models, and vendor marks for all 8 additional station runtimes", () => {
+    const options = taskRunOptions(undefined, {
+      cloud: null,
+      devices: [
+        {
+          device_id: "dev_all",
+          name: "Studio Mac",
+          status: "connected",
+          access: "full",
+          allows_operations: true,
+          tasks_readiness: "ready",
+          os: "darwin",
+          device_runtimes: [],
+          task_models: {
+            grok: ["grok-4"],
+            devin: ["devin-latest"],
+            hermes: ["hermes-3"],
+            kiro: ["kiro-auto"],
+            dsh: ["deepseek-reasoner"],
+            pi: ["pi-default"],
+            cursor: ["cursor-sonnet"],
+            copilot: ["copilot-gpt-5"],
+          },
+        },
+      ],
+    }).filter((option) => option.place.kind === "station");
+
+    expect(
+      options
+        .filter((option) => option.model === undefined)
+        .map((option) => [option.runtime, option.vendor])
+    ).toEqual([
+      ["grok", "xai"],
+      ["devin", "cognition"],
+      ["hermes", "hermes"],
+      ["kiro", "kiro"],
+      ["dsh", "deepseek"],
+      ["pi", "pi"],
+      ["cursor", "cursor"],
+      ["copilot", "github-copilot"],
+    ]);
+    expect(options.find((option) => option.model === "cursor-sonnet")?.run).toEqual({
+      runsOn: { kind: "station", deviceId: "dev_all" },
+      model: { kind: "runtime", provider: "cursor", model: "cursor-sonnet" },
+    });
+  });
+
   it("offers Comma's default alone before the models and computers are read", () => {
     expect(taskRunOptions(undefined, undefined).map((option) => option.id)).toEqual([
       "salix",

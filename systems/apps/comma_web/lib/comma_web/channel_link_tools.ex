@@ -324,7 +324,7 @@ defmodule CommaWeb.ChannelLinkTools do
   only the owner may use (`plugin.request_install` too) ask this.
   """
   def owner(ctx) do
-    origin = ctx[:trusted_origin] || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     with {:ok, workspace} <- Workspaces.get_by_group(ctx[:group_id]),
          {:ok, user_id} <- requester_id(SalixAgent.Principal.from_origin(origin)),

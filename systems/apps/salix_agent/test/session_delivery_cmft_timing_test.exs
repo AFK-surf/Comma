@@ -45,10 +45,15 @@ defmodule SalixAgent.SessionDeliveryCmftTimingTest do
         else: SystemsRuntime.delete_env(:salix_agent, :cmft_inbound_dispatcher)
     end)
 
-    %{worker: start_supervised!(DeliveryTelemetry)}
+    SalixAgent.TestSupport.stop_all_agents()
+    agent_id = SalixAgent.TestSupport.new_agent_id()
+    SalixAgent.TestSupport.create_control_agent!(agent_id)
+    %{worker: start_supervised!(DeliveryTelemetry), agent_id: agent_id}
   end
 
-  defp stage(source) do
+  # The input's Session row and dedupe row are written before the frame
+  # leaves, so the agent exists.
+  defp stage(agent_id, source) do
     entry = %{
       source_message_id: source,
       payload: %{
@@ -59,7 +64,7 @@ defmodule SalixAgent.SessionDeliveryCmftTimingTest do
       }
     }
 
-    SessionDelivery.stage("agt1_cmft_timing", entry, cmft_check: true)
+    SessionDelivery.stage(agent_id, entry, cmft_check: true)
   end
 
   defp logged(worker, phase) do
@@ -68,9 +73,12 @@ defmodule SalixAgent.SessionDeliveryCmftTimingTest do
     event
   end
 
-  test "a CMFT delivery logs how long the station took to ack it", %{worker: worker} do
+  test "a CMFT delivery logs how long the station took to ack it", %{
+    worker: worker,
+    agent_id: agent_id
+  } do
     SystemsRuntime.PersistentTerm.put({Dispatcher, :station}, {3_000, {:ok, %{ack: true}}})
-    stage("im_provider:slack:connect:Ev-slow")
+    stage(agent_id, "im_provider:slack:connect:Ev-slow")
 
     forward = logged(worker, "cmft_forward")
     assert forward.outcome == "ok"
@@ -82,10 +90,13 @@ defmodule SalixAgent.SessionDeliveryCmftTimingTest do
     refute inspect(forward) =~ "private message text"
   end
 
-  test "a station refusal is logged with its class and no message data", %{worker: worker} do
+  test "a station refusal is logged with its class and no message data", %{
+    worker: worker,
+    agent_id: agent_id
+  } do
     refused = {:error, {:cmft_inbound_rejected, %{"text" => "private message text"}}}
     SystemsRuntime.PersistentTerm.put({Dispatcher, :station}, {10, refused})
-    assert ^refused = stage("im_provider:slack:connect:Ev-refused")
+    assert ^refused = stage(agent_id, "im_provider:slack:connect:Ev-refused")
 
     forward = logged(worker, "cmft_forward")
     assert forward.outcome == "error"
@@ -94,9 +105,12 @@ defmodule SalixAgent.SessionDeliveryCmftTimingTest do
     refute inspect(forward) =~ "private message text"
   end
 
-  test "a station timeout is logged by its class and commits nothing", %{worker: worker} do
+  test "a station timeout is logged by its class and commits nothing", %{
+    worker: worker,
+    agent_id: agent_id
+  } do
     SystemsRuntime.PersistentTerm.put({Dispatcher, :station}, {2_500, {:error, :timeout}})
-    assert {:error, :timeout} = stage("im_provider:slack:connect:Ev-timeout")
+    assert {:error, :timeout} = stage(agent_id, "im_provider:slack:connect:Ev-timeout")
 
     forward = logged(worker, "cmft_forward")
     assert forward.outcome == "error"

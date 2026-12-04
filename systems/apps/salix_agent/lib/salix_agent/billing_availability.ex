@@ -1,7 +1,8 @@
 defmodule SalixAgent.BillingAvailability do
   @moduledoc "Financial refusal results shared by paid runtime operations."
 
-  @denials ~w(insufficient_credits account_inactive missing_account sandbox_restricted)
+  @denials ~w(insufficient_credits account_inactive missing_account sandbox_restricted
+              keepalive_requires_metered_billing)
 
   def error(decision, opts \\ [])
 
@@ -122,6 +123,10 @@ defmodule SalixAgent.BillingAvailability do
 
   defp message("sandbox_restricted", _guest?, _scope),
     do: "Managed sandboxes are not available for this account. Run the Task on your own station."
+
+  defp message("keepalive_requires_metered_billing", _guest?, _scope),
+    do:
+      "A sandbox kept running must be charged to the organization's credits. Contact your organization admin."
 
   defp message(_, true, _scope), do: "Temporarily unavailable. Try again in a moment."
   defp message(_, _guest?, _scope), do: "Billing is temporarily unavailable. Try again later."

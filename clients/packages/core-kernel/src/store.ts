@@ -48,6 +48,9 @@ export interface Source {
   /// a topic whose every step a UI shows (an optimistic message before its server's answer).
   readonly coalesce?: boolean;
   readonly evictAfterMs?: number;
+  /// Whether the topic still waits for its first answer, for a source whose value does not say so itself (a `null`
+  /// that means "not read yet" here, where elsewhere it means "none"). Default: no.
+  pending?(topic: Topic): boolean;
 }
 
 /// Keeps a watched topic alive; `drop` lets it go as a UI unsubscribing does.
@@ -274,6 +277,11 @@ export class Store {
   get(topic: Topic): unknown {
     const v = this.value(topic);
     return v && "ok" in v ? v.ok : undefined;
+  }
+
+  /// Whether the topic's source says it still waits for its first answer (`Source.pending`).
+  pending(topic: Topic): boolean {
+    return this.#options.sourceOf(topic)?.pending?.(topic) ?? false;
   }
 
   /// Whether a UI subscribes to the topic now.

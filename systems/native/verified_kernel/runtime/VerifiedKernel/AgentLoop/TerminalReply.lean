@@ -64,10 +64,20 @@ private def sourceSend (name args scope : Term) : KernelM Bool := do
     (← text (key args "chat_id")) == key scope "chat_id" &&
     (← text (key args "message_thread_id")) == key scope "message_thread_id"
 
-private def defaultReplyTarget (args scope : Term) : Term :=
-  let id := key scope "reply_to_message_id"
+/-- A Telegram send to a waiting person replies to their message unless the
+call names one. -/
+private def defaultReplyTarget (name args scope : Term) : KernelM Term := do
+  let entries := match key scope "telegram" with | .list xs => xs | _ => []
+  let chat ← text (key args "chat_id")
+  let thread ← text (key args "message_thread_id")
+  let found := if name == b "im_api.telegram.send_message" then
+      entries.find? (fun entry => key entry "chat_id" == chat && key entry "message_thread_id" == thread)
+    else none
+  let id := match found with
+    | some entry => key entry "reply_to_message_id"
+    | none => key scope "reply_to_message_id"
   let current := key args "reply_to_message_id"
-  if id.isBinary && id != b "" && (current == nil || current == b "") then
+  return if id.isBinary && id != b "" && (current == nil || current == b "") then
     (args.put (b "reply_to_message_id") id).put (b "allow_sending_without_reply") (a "true")
   else args
 
@@ -94,9 +104,25 @@ private def finalOutcome (intent : Term) : Term :=
 private def ok (args bound : Term) : Term := .tuple [a "ok", args, bound]
 private def refuse (message : String) : Term := .tuple [a "error", b message]
 
+/-- The Telegram entry of the scope an interactive prompt binds to: the one its
+`source_message_id` names, or the only one. -/
+private def promptEntry (args scope : Term) : Term :=
+  let entries := match key scope "telegram" with | .list xs => xs | _ => []
+  let named := key args "source_message_id"
+  let chosen := if named.isBinary && named != b "" then
+      entries.filter (fun entry => match key entry "source_message_ids" with
+        | .list ids => ids.contains named
+        | _ => false)
+    else entries
+  match chosen with
+  | [entry] => entry
+  | _ => nil
+
 /-- `{:ok, args, binding | nil}` or `{:error, reason}`. `flags` carries
 `llm_tool_envelope`, `runtime_failure_delivery` and `terminal_decision_outcome`, the
-outcome of the model's `end_turn` whose reply this call delivers. -/
+outcome of the model's `end_turn` whose reply this call delivers. A binding
+marks a reply that may end the activation once every person of it has an
+outcome; an interactive Telegram prompt binds to its person's entry. -/
 def admit (call scope flags : Term) : KernelM Term := do
   let name := key call "name"
   let args := (key call "args").default empty
@@ -111,28 +137,34 @@ def admit (call scope flags : Term) : KernelM Term := do
     if (← sourceSend name args scope) && eligible && envelope then
       return ok args (binding scope (b "done") id)
     return refuse "A channel welcome must be one standalone send to the joined channel, with no running work."
-  if interactiveTools.contains name && scope.isMap && key scope "kind" == b "telegram" then
-    if eligible && envelope then return ok args (binding scope (b "blocked") id)
-    return refuse "Telegram questions must be standalone current-source calls with no running work."
+  if interactiveTools.contains name && scope.isMap && key scope "kind" == b "ledger" &&
+      key scope "telegram" != list [] then
+    let entry := promptEntry args scope
+    if !entry.isMap then
+      return refuse "Name the person's source_message_id: several Telegram people wait in this activation."
+    if envelope then
+      return ok args (.map [(b "kind", b "telegram"), (b "obligation_key", key entry "obligation_key"),
+        (b "telegram", entry), (b "outcome", b "blocked"), (b "tool_call_id", id),
+        (b "assistant_id", key scope "assistant_id"), (b "last_ack_message_id", key scope "last_ack_message_id"),
+        (b "agent_id", key scope "agent_id"), (b "session_id", key scope "session_id")])
+    return refuse "Telegram questions must be calls of this activation's person."
   if ← sourceSend name args scope then
-    let args := defaultReplyTarget args scope
+    let args ← defaultReplyTarget name args scope
     let outcome := finalOutcome intent
-    let settle := replyBinding name args scope outcome id
     if failure then
       if key intent "reply_mode" == b "progress" then return ok args nil
       if outcome == nil then
         return refuse "A runtime failure reply requires reply_mode=progress or final with final_outcome."
-      if eligible && envelope then return ok args (← settle)
-      return refuse "A runtime failure reply must be standalone, with no running tools or pending work."
+      return ok args nil
     if decision then
       if decisionOutcome != b "done" && decisionOutcome != b "blocked" then
         return refuse "A terminal decision reply requires a final outcome."
       if eligible && envelope then
         return ok args (← replyBinding name args scope decisionOutcome id)
-      return refuse "A terminal decision reply requires the current source and no pending work."
+      return ok args nil
     return ok args nil
   if decision then
-    return refuse "A terminal decision reply must target the current accepted source destination."
+    return refuse "A terminal decision reply must go to a person waiting in this activation."
   if failure && key intent "reply_mode" == b "final" then
     return refuse "A runtime failure reply must target the current accepted source destination."
   return ok args nil

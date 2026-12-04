@@ -62,6 +62,8 @@ import { DriveCatalog } from "./drive-catalog.ts";
 import { DriveFiles } from "./drive/index.ts";
 import { registerSystemFiles } from "./system-files.ts";
 import { registerTaskFiles } from "./task-files.ts";
+import { registerRepoSnapshots } from "./repo-snapshots.ts";
+import { registerDocSnapshots } from "./doc-imports.ts";
 import { CORE_LIMITS, type CoreLimits } from "./limits.ts";
 import { Marks } from "./marks.ts";
 import { MeetingRecorder, registerNoMeetingRecorder } from "./meeting/recorder.ts";
@@ -106,6 +108,7 @@ import { History } from "./history.ts";
 import { TaskOrder } from "./task-order.ts";
 import { TaskRequests } from "./task-requests.ts";
 import { TeamWorkspaces } from "./team-workspaces.ts";
+import { collaborationForwards } from "./collaboration-forwards.ts";
 import { Collaborations } from "./collaborations.ts";
 import { documentShares } from "./document-shares.ts";
 import { TaskShares } from "./task-shares.ts";
@@ -351,9 +354,13 @@ export class Core {
     this.teamWorkspaces = new TeamWorkspaces(ctx, this.workspaces, this.taskRequests);
     this.teamAdmin = new TeamAdmin(ctx, this.workspaces);
     this.collaborations = new Collaborations(ctx, this.workspaces);
+    collaborationForwards(ctx, this.workspaces);
     this.tasks.onTaskRequestsChanged = () => this.taskRequests.changed();
-    this.tasks.onTeamColleaguesChanged = (workspace) =>
+    // A member joined or left: People lists the org's colleagues among its targets too.
+    this.tasks.onTeamColleaguesChanged = (workspace) => {
       this.teamWorkspaces.colleaguesChanged(workspace);
+      this.taskRequests.changed();
+    };
     this.tailnet = new Tailnet(ctx, this.workspaces);
     this.labels = new Labels(ctx);
     this.agentRequests = new AgentRequests(ctx);
@@ -433,7 +440,13 @@ export class Core {
     this.downloads = new Downloads(ctx);
     this.fileStreams = new FileStreams(ctx);
     registerSystemFiles(ctx);
-    registerTaskFiles(ctx, () => this.stationConversations);
+    registerTaskFiles(
+      ctx,
+      () => this.stationConversations,
+      (task) => this.collaborations.teamImportScope(task)
+    );
+    registerRepoSnapshots(ctx);
+    registerDocSnapshots(ctx);
     registerCoding(ctx);
     this.driveCatalog = new DriveCatalog(ctx, this.workspaces);
     this.marks = new Marks(ctx);
@@ -470,6 +483,8 @@ export class Core {
     this.chat.clientLocation = (groupId) => this.locationSharing.current(groupId);
     // A Task's own conversation, as a chat read it, is the newest word on the Task: its cards and docks take it.
     this.chat.onTaskRead = (task) => this.taskSummaries.record(task);
+    this.chat.onConversationStateChanged = (snapshot) =>
+      this.chatSuggestions.observeSnapshot(snapshot);
     this.quickChat.chat = this.chat;
     // What a Task's list and page do to one a station hosts is done on its station.
     this.tasksArchive.hosted = this.stationConversations;

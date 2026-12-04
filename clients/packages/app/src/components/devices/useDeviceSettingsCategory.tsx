@@ -13,10 +13,10 @@ import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { getNativeBridge } from "@comma/native-bridge";
 import {
   DeviceSettings,
+  type DeviceSettingsItem,
   type SettingsCategoryDefinition,
 } from "@comma/ui/components/settings";
 import { Dialog } from "@comma/ui/components/dialog";
-import { InputField } from "@comma/ui/components/input";
 import { uiClock } from "@comma/ui/clock";
 import {
   useCall,
@@ -29,20 +29,21 @@ import { useWorkspacePreference } from "../activeWorkspace";
 import { useOptionalChatActionRegistry } from "../chat/ChatProvider";
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
-import { useMachineAccounts } from "./useMachineAccounts";
 import { AddComputerCommand } from "./AddComputerCommand";
 import { LinuxComputeCommand } from "./LinuxComputeCommand";
 import { AddCommaDeviceOption, AddDevice } from "./AddDevice";
+import { AddShellOption } from "./AddShellOption";
+import { AddDeviceOptions } from "./AddDeviceOption";
 import { prefillDeviceDraft } from "./routerDeviceDraft";
 import { PluginBrandArtwork } from "../plugins/PluginBrandArtwork";
 
 import { useComputeSettingsController } from "../useComputeSettingsController";
 import { ComputeSettingsView } from "../ComputeSettingsView";
+import { STATION_RUNTIME_NAMES } from "@comma/core/chat";
+import { deviceShortId } from "./deviceShortId";
 
 export function useDeviceSettingsCategory(
-  enabled: boolean,
-  /** Settings' own navigation: opens another category (Models & API, to add a workspace account). */
-  openCategory?: (categoryId: string) => void
+  enabled: boolean
 ): SettingsCategoryDefinition {
   const m = useCommaMessages();
   const locale = useCommaLocale();
@@ -115,14 +116,17 @@ export function useDeviceSettingsCategory(
   const [accessPending, setAccessPending] = useState<readonly string[]>([]);
   const [accessError, setAccessError] = useState(false);
   const [settingUp, setSettingUp] = useState(false);
+  /** The device whose page shows in place of the list. */
+  const [openDevice, setOpenDevice] = useState<string>();
   const action = useRef<AbortController | undefined>(undefined);
-  const check = (device: string) =>
+  const recheck = (device: string) =>
     void call("devices.check", { device }).catch(() => undefined);
 
   useEffect(() => {
     if (!enabled) {
       setManagement(undefined);
       setManagementPending(false);
+      setOpenDevice(undefined);
     }
   }, [enabled]);
   // Only a switch to another workspace resets what this page holds.
@@ -130,6 +134,7 @@ export function useDeviceSettingsCategory(
   useEffect(() => {
     if (heldWorkspace.current === workspaceId) return;
     heldWorkspace.current = workspaceId;
+    setOpenDevice(undefined);
     setManagement(undefined);
     setManagementPending(false);
     setManagementError(false);
@@ -163,32 +168,6 @@ export function useDeviceSettingsCategory(
     requestScreenOnHome(screen);
     overlay.closeSettings();
     void navigate({ to: "/" });
-  };
-  // Which account this Mac's Codex and Claude Code run on in the workspace: a dropdown on each agent's row. Read from
-  // this Mac's station over its local channel (not the mesh); other computers keep their rows as reported.
-  const machineWorkspace =
-    enabled && bridge.platform === "electron" ? shownWorkspace : undefined;
-  const machine = useMachineAccounts(machineWorkspace);
-  // The model server an agent on this Mac is pointed at: the dialog's agent and what is typed in it.
-  const [endpointFor, setEndpointFor] = useState<{
-    provider: "codex" | "claude";
-    address: string;
-    key: string;
-    /** The station has a key for it: an empty field keeps that one. */
-    keyed: boolean;
-    invalid: boolean;
-  }>();
-  const saveEndpoint = async () => {
-    if (!endpointFor) return;
-    const address = endpointFor.address.trim();
-    if (!/^https?:\/\/\S+$/i.test(address)) {
-      setEndpointFor({ ...endpointFor, invalid: true });
-      return;
-    }
-    if (
-      await machine.setEndpoint(endpointFor.provider, address, endpointFor.key.trim())
-    )
-      setEndpointFor(undefined);
   };
   const changeAccess = async (
     device: ShownDevice | undefined,
@@ -258,15 +237,12 @@ export function useDeviceSettingsCategory(
    * (nothing when it reports none), and Disconnect, the same removal as the plugin's. It has no access value and
    * answers no coding-agent check, and it names itself each time it connects.
    */
-  const stillfailCard = (device: ShownDevice) => ({
+  const stillfailCard = (device: ShownDevice): DeviceSettingsItem => ({
     id: device.device_id,
     name: device.name,
     mark: <PluginBrandArtwork brand="stillfail" name="Monoid" />,
     badge: m.settings_devices_stillfail_station(),
-    detail:
-      device.status === "connected"
-        ? m.plugins_station_connected()
-        : m.plugins_station_offline(),
+    detail: m.settings_devices_stillfail_station(),
     metadata: (
       [
         [m.settings_devices_device_id(), device.device_id],
@@ -282,8 +258,8 @@ export function useDeviceSettingsCategory(
     connected: device.status === "connected",
     status:
       device.status === "connected"
-        ? m.plugins_station_connected()
-        : m.plugins_station_offline(),
+        ? m.settings_devices_online()
+        : m.settings_devices_disconnected(),
     agents: Object.entries(device.task_models ?? {})
       .filter(([, models]) => models.length > 0)
       .map(([provider, models]) => ({
@@ -296,20 +272,24 @@ export function useDeviceSettingsCategory(
         status: "",
         ready: true,
         models: models.join(", "),
-        details: [[m.settings_devices_models(), models.join(", ")] as [string, string]],
       })),
     emptyAgentsLabel: null,
-    menu: [
+    manage: [
       {
         id: "disconnect",
         label: m.plugins_station_disconnect(),
+        description: m.plugins_station_disconnect_description(),
         destructive: true,
         onAction: () => openManagement("remove", device),
       },
     ],
   });
   // The Cloud VM belongs to the workspace: it can be renamed, not deleted here.
-  const card = (device: ShownDevice | undefined, isLocal: boolean, isCloud = false) => {
+  const card = (
+    device: ShownDevice | undefined,
+    isLocal: boolean,
+    isCloud = false
+  ): DeviceSettingsItem => {
     // The computer's one access value; a server from before says only whether it allows operations, and this
     // computer, before Comma lists it, has its Connector's scope.
     const access: DeviceAccess =
@@ -353,287 +333,67 @@ export function useDeviceSettingsCategory(
       return undefined;
     })();
     const agents = (device?.device_runtimes ?? [])
-      .filter((runtime) => ["codex", "claude", "agy"].includes(runtime.provider))
+      .filter((runtime) => runtime.provider in STATION_RUNTIME_NAMES)
       .map((runtime) => {
         const expired = !runtime.fresh;
-        const ready =
-          connected && permits && !failed && !expired && runtime.status === "ready";
+        // Installed is what this page says of an agent, as Monoid's station software does: an agent that
+        // waits for a sign-in is installed all the same (its account is a profile in Model & API).
+        const installed =
+          runtime.status === "ready" || runtime.issue === "authentication_required";
+        const ready = connected && permits && !failed && !expired && installed;
         function statusLabel() {
-          if (!connected) return m.settings_devices_disconnected();
+          // An offline computer says so once, beside its name; its agents do not each repeat it.
+          if (!connected) return "";
           if (!permits || runtime.issue === "permission_required")
             return m.settings_devices_permission_required();
           if (failed) return m.settings_devices_runtime_unknown();
           if (ready) return m.settings_devices_agent_available();
-          if (expired && runtime.status === "ready")
-            return m.settings_devices_agent_stale();
+          if (expired && installed) return m.settings_devices_agent_stale();
           if (runtime.status === "stale") return m.settings_devices_agent_stale();
-          if (runtime.issue === "authentication_required")
-            return m.settings_devices_agent_login();
-          if (runtime.issue === "permission_required")
-            return m.settings_devices_permission_required();
           if (runtime.status === "unavailable")
             return m.settings_devices_agent_unavailable();
           return m.settings_devices_agent_found();
         }
-        // The station reports the sign-in state; the mode only when the runtime's login names it (Codex).
-        function authenticationLabel() {
-          const mode = (
-            {
-              chatgpt: "ChatGPT",
-              api_key: "API key",
-              amazon_bedrock: "Amazon Bedrock",
-            } as Record<string, string>
-          )[runtime.auth?.mode ?? ""];
-          if (mode || runtime.auth?.backend) return mode || runtime.auth?.backend;
-          if (runtime.auth?.status === "authenticated")
-            return m.settings_devices_signed_in();
-          if (runtime.auth?.status === "unauthenticated")
-            return m.settings_devices_signed_out();
-          return m.settings_devices_not_reported();
-        }
         const name =
-          (
-            {
-              codex: "Codex",
-              claude: "Claude Code",
-            } as Record<string, string>
-          )[runtime.provider] ?? runtime.provider;
+          STATION_RUNTIME_NAMES[
+            runtime.provider as keyof typeof STATION_RUNTIME_NAMES
+          ] ?? runtime.provider;
         return {
           id: runtime.device_runtime_id,
           provider: runtime.provider,
           name,
           status: statusLabel(),
           ready,
-          attention:
-            connected && permits && runtime.issue === "authentication_required",
-          ...(connected && runtime.message ? { note: runtime.message } : {}),
-          // Only what was reported.
-          details: (
-            [
-              [m.settings_devices_version(), runtime.version],
-              [
-                m.settings_devices_models(),
-                device?.task_models?.[runtime.provider]?.join(", "),
-              ],
-              [m.settings_devices_authentication(), authenticationLabel()],
-              [
-                m.settings_devices_checked(),
-                runtime.readiness_checked_at
-                  ? new Date(runtime.readiness_checked_at * 1000).toLocaleString()
-                  : undefined,
-              ],
-            ] as const
-          ).flatMap(([label, value]) =>
-            value && value !== m.settings_devices_not_reported()
-              ? [[label, value] as [string, string]]
-              : []
-          ),
+          ...(connected && runtime.message && !installed
+            ? { note: runtime.message }
+            : {}),
+          // Only its version, in a line under its name.
+          details: runtime.version
+            ? [[m.settings_devices_version(), runtime.version] as const]
+            : [],
         };
       });
-    // On this computer each agent's row says which account it runs on, and its dropdown changes it (RFC43 §3.4).
-    // Antigravity CLI's only where this Mac's station knows it, and only on this Mac's own sign-in.
-    const rows =
-      isLocal && machineWorkspace
-        ? (
-            [
-              "codex",
-              "claude",
-              ...(machine.accounts?.agy ? (["agy"] as const) : []),
-            ] as const
-          ).map((provider) => {
-            const name =
-              provider === "codex"
-                ? "Codex"
-                : provider === "claude"
-                  ? "Claude Code"
-                  : "Antigravity CLI";
-            const agy = provider === "agy";
-            const found = agents.find((agent) => agent.provider === provider);
-            const account = machine.accounts?.[provider];
-            const login = account?.local ?? null;
-            const signingIn = login?.signIn?.state === "running";
-            const signedIn = login !== null && login.loggedIn && login.usable;
-            // The workspace's AI accounts are its Profiles, in Models & API.
-            const addWorkspace = openCategory
-              ? {
-                  label: m.settings_devices_agent_source_add_workspace(),
-                  onPress: () => openCategory("models"),
-                }
-              : undefined;
-            const server = account?.endpoint ?? null;
-            const changeEndpoint = {
-              label: m.settings_devices_agent_source_endpoint_change(),
-              onPress: () =>
-                provider !== "agy" &&
-                setEndpointFor({
-                  provider,
-                  address: server?.address ?? "",
-                  key: "",
-                  keyed: server?.keyed ?? false,
-                  invalid: false,
-                }),
-            };
-            const line = (() => {
-              if (!account) return { status: "" };
-              if (account.source === "endpoint") {
-                if (!server)
-                  return {
-                    status: m.settings_devices_agent_source_endpoint_missing(),
-                    attention: true,
-                    link: changeEndpoint,
-                  };
-                if (server.state !== "ok")
-                  return {
-                    status: m.settings_devices_agent_source_endpoint_failed({
-                      address: server.address,
-                      detail: server.detail,
-                    }),
-                    attention: true,
-                    link: changeEndpoint,
-                  };
-                return server.models.length > 0
-                  ? {
-                      status: m.settings_devices_agent_source_using_endpoint({
-                        address: server.address,
-                        count: String(server.models.length),
-                      }),
-                      ready: true,
-                      link: changeEndpoint,
-                    }
-                  : {
-                      status: m.settings_devices_agent_source_endpoint_no_models({
-                        address: server.address,
-                      }),
-                      attention: true,
-                      link: changeEndpoint,
-                    };
-              }
-              if (account.source === "workspace")
-                return account.workspaceAvailable
-                  ? {
-                      status: m.settings_devices_agent_source_using_workspace(),
-                      ready: true,
-                    }
-                  : {
-                      status: m.settings_devices_agent_source_no_workspace(),
-                      attention: true,
-                      link: addWorkspace,
-                    };
-              if (account.source === "local") {
-                if (login && !login.installed)
-                  return {
-                    status: m.settings_devices_agent_missing(),
-                    attention: true,
-                  };
-                if (signedIn)
-                  return {
-                    status: login.email
-                      ? m.settings_devices_agent_source_using_local({
-                          email: login.email,
-                        })
-                      : m.settings_devices_agent_source_using_local_unnamed(),
-                    ready: true,
-                  };
-                // Antigravity CLI signs in in its own terminal UI, which the station does not drive.
-                if (agy)
-                  return {
-                    status: m.settings_devices_agent_source_sign_in_terminal(),
-                    attention: true,
-                  };
-                return {
-                  status: m.settings_devices_agent_source_signed_out({ agent: name }),
-                  attention: true,
-                  signIn: {
-                    label: signingIn
-                      ? m.settings_devices_agent_source_stop_sign_in()
-                      : m.settings_devices_agent_source_sign_in(),
-                    pending: machine.pending,
-                    busy: signingIn,
-                    onPress: () =>
-                      signingIn
-                        ? machine.stopSignIn(provider)
-                        : machine.signIn(provider),
-                    error:
-                      login?.signIn?.state === "failed"
-                        ? login.signIn.error ||
-                          m.settings_devices_agent_sign_in_failed()
-                        : undefined,
-                  },
-                };
-              }
-              // `none` is also the station's default: only a recorded choice says "does not run".
-              if (account.chosen)
-                return { status: m.settings_devices_agent_source_off({ agent: name }) };
-              return account.workspaceAvailable
-                ? { status: m.settings_devices_agent_source_choose() }
-                : {
-                    status: m.settings_devices_agent_source_no_workspace(),
-                    link: addWorkspace,
-                  };
-            })();
-            return {
-              id: found?.id ?? `machine_${provider}`,
-              provider,
-              name,
-              status: line.status,
-              ready: line.ready === true,
-              attention: line.attention === true,
-              details: found?.details ?? [],
-              ...(line.link ? { link: line.link } : {}),
-              ...(line.signIn ? { signIn: line.signIn } : {}),
-              source: {
-                label: `${name} ${m.settings_devices_agent_source()}`,
-                placeholder: m.settings_devices_agent_source_choose_placeholder(),
-                // Nothing chosen shows nothing chosen: two available sources are not picked for the person.
-                value:
-                  account && (account.source !== "none" || account.chosen)
-                    ? account.source
-                    : undefined,
-                disabled: !account || machine.pending,
-                items: agy
-                  ? [
-                      { id: "local", label: m.settings_devices_agent_source_local() },
-                      { id: "none", label: m.settings_devices_agent_source_none() },
-                    ]
-                  : [
-                      ...(account?.workspaceAvailable || account?.source === "workspace"
-                        ? [
-                            {
-                              id: "workspace",
-                              label: m.settings_devices_agent_source_workspace(),
-                            },
-                          ]
-                        : []),
-                      { id: "local", label: m.settings_devices_agent_source_local() },
-                      {
-                        id: "endpoint",
-                        label: m.settings_devices_agent_source_endpoint(),
-                      },
-                      { id: "none", label: m.settings_devices_agent_source_none() },
-                    ],
-                onChange: (id: string) => {
-                  // A model server is chosen with its address: asked first when the station has none.
-                  if (id === "endpoint" && !server) changeEndpoint.onPress();
-                  else if (
-                    id === "workspace" ||
-                    id === "local" ||
-                    id === "endpoint" ||
-                    id === "none"
-                  )
-                    machine.change(provider, id);
-                },
-              },
-            };
-          })
-        : agents;
     const connecting = !connected && !device && isLocal;
+    const system = device
+      ? ((
+          { darwin: "macOS", linux: "Linux", windows: "Windows" } as Record<
+            string,
+            string
+          >
+        )[device.os ?? ""] ?? device.os)
+      : undefined;
+    const check = device ? checks[device.device_id] : undefined;
+    // What the list row says needs the person: what keeps it from Tasks, or a failed check.
+    const attention = !connected
+      ? undefined
+      : (tasksBlocker ??
+        (check === "failed" ? m.settings_devices_check_failed() : undefined));
     return {
       id: device?.device_id ?? "local",
       name: device?.name ?? m.settings_this_device(),
       metadata: device
         ? (
             [
-              [m.settings_devices_fact_connection(), path],
               [m.settings_devices_fact_source(), source],
               [
                 m.settings_devices_fact_hostname(),
@@ -675,16 +435,25 @@ export function useDeviceSettingsCategory(
           )
         : undefined,
       local: isLocal,
+      cloud: isCloud,
       commaDevice: !!device?.isCommaDevice,
       connected,
+      // What it is, in words a person knows; how this app reaches it is one of its folded facts.
+      detail: isCloud
+        ? [m.compute_location_cloud(), system].filter(Boolean).join(" · ")
+        : [isLocal ? m.settings_devices_local_label() : undefined, system]
+            .filter(Boolean)
+            .join(" · ") || undefined,
+      ...(path ? { link: path } : {}),
+      ...(attention ? { attention } : {}),
       ...(connected && tasksBlocker ? { notice: tasksBlocker } : {}),
       loading: connecting,
       status: connected
-        ? m.settings_devices_connected()
+        ? m.settings_devices_online()
         : device && !isLocal
           ? m.settings_devices_disconnected()
           : m.settings_devices_connecting(),
-      menu: [
+      actions: [
         // The mesh on (useScreenDevicesEnabled): this person's computer's screen, in a tab beside Home's chat. Only where its station says
         // it serves the display (`screen_view`: a Mac's or Windows' station, not Linux's). When an older server leaves it out,
         // the core infers it from the platform (`screenSaid`), and the view may then fail. Not this device's own: it
@@ -738,87 +507,44 @@ export function useDeviceSettingsCategory(
               },
             ]
           : []),
-        ...(device
-          ? [
-              {
-                id: "rename",
-                label: m.settings_devices_rename(),
-                onAction: () => openManagement("rename", device),
-              },
-            ]
-          : []),
-        // The sandbox's own: stop it, disconnect it from the workspace, its settings.
-        ...(isLocal && compute.node.available && compute.eligible
-          ? [
-              ...(compute.binding && compute.canManage
-                ? [
-                    {
-                      id: "sandbox-stop",
-                      label: m.compute_ui_stop(),
-                      onAction: () => compute.openConfirm("drain"),
-                    },
-                  ]
-                : []),
-              ...(compute.binding &&
-              compute.canManage &&
-              !compute.card.actions.some((entry) => entry.id === "remove")
-                ? [
-                    {
-                      id: "sandbox-disconnect",
-                      label: m.compute_ui_disconnect(),
-                      destructive: true,
-                      onAction: () => compute.openConfirm("remove"),
-                    },
-                  ]
-                : []),
-              {
-                id: "sandbox",
-                label: m.compute_sandbox_settings_menu(),
-                onAction: () => compute.setDetail("settings"),
-              },
-            ]
-          : []),
-        ...(device && !isLocal && !isCloud
-          ? [
-              {
-                id: "remove",
-                label: m.settings_devices_remove(),
-                destructive: true,
-                onAction: () => openManagement("remove", device),
-              },
-            ]
-          : []),
       ],
-      // Checks run by themselves each visit; only one running or failed is shown, with its retry.
+      manage: device
+        ? [
+            {
+              id: "rename",
+              label: m.settings_devices_rename(),
+              description: m.settings_devices_rename_description(),
+              onAction: () => openManagement("rename", device),
+            },
+            // The Cloud VM belongs to the workspace, and this device stays while it runs Comma.
+            ...(!isLocal && !isCloud
+              ? [
+                  {
+                    id: "remove",
+                    label: m.settings_devices_remove(),
+                    description: m.settings_devices_remove_hint(),
+                    destructive: true,
+                    onAction: () => openManagement("remove", device),
+                  },
+                ]
+              : []),
+          ]
+        : [],
+      // Checks run by themselves each visit; Check again runs one now, and one running or failed says so.
       runtimeCheck:
-        device && checks[device.device_id]
+        device && !device.isCommaDevice
           ? {
               label:
-                checks[device.device_id] === "pending"
+                check === "pending"
                   ? m.settings_devices_checking()
                   : m.settings_devices_check_again(),
-              pending: checks[device.device_id] === "pending",
+              pending: check === "pending",
               disabled: !connected || !permits,
-              error:
-                checks[device.device_id] === "failed"
-                  ? m.settings_devices_check_failed()
-                  : undefined,
-              onCheck: () => check(device.device_id),
+              error: check === "failed" ? m.settings_devices_check_failed() : undefined,
+              onCheck: () => recheck(device.device_id),
             }
           : undefined,
-      agents: rows,
-      ...(rows !== agents && (machine.problem || machine.missing)
-        ? {
-            agentsProblem: {
-              label:
-                machine.problem === "save"
-                  ? m.settings_devices_agent_source_save_failed()
-                  : m.settings_devices_agent_source_read_failed(),
-              retryLabel: m.settings_devices_agent_source_retry(),
-              onRetry: machine.retry,
-            },
-          }
-        : {}),
+      agents,
       access: {
         level: access,
         disabled:
@@ -842,7 +568,21 @@ export function useDeviceSettingsCategory(
       .map((device) =>
         device.isStillfailStation ? stillfailCard(device) : card(device, false)
       ),
-  ];
+  ].map((item, _, all) => {
+    // Two devices of one name: each row adds a short form of its id, so the person can tell them apart,
+    // also where what needs the person takes the line under its name.
+    if (
+      item.id === "local" ||
+      all.filter((other) => other.name === item.name).length < 2
+    )
+      return item;
+    const short = deviceShortId(item.id);
+    return {
+      ...item,
+      detail: [item.detail, short].filter(Boolean).join(" · "),
+      ...(item.attention ? { attention: `${short} · ${item.attention}` } : {}),
+    };
+  });
 
   const openRouter = async () => {
     if (!registry || !workspaceId) return;
@@ -918,15 +658,16 @@ export function useDeviceSettingsCategory(
       <>
         <ComputeSettingsView
           controller={compute}
-          renderHome={({ localNode, workloads }) => (
+          renderHome={({ host, workloads, workloadsFooter }) => (
             <DeviceSettings
               title={m.settings_devices()}
-              detailsLabel={m.settings_devices_details()}
-              deviceLabel={m.settings_devices_device_group()}
-              moreLabel={(name) => m.settings_devices_more({ name })}
-              offlineLabel={(count) =>
-                m.settings_devices_offline_count({ count: String(count) })
-              }
+              description={m.settings_devices_description()}
+              deviceLabel={m.settings_devices_details()}
+              connectionLabel={m.settings_devices_fact_connection()}
+              manageLabel={m.settings_devices_manage()}
+              backLabel={m.settings_devices()}
+              openLabel={(name) => m.settings_devices_open({ name })}
+              attentionLabel={m.settings_devices_needs_attention()}
               accessLevels={{
                 off: {
                   label: m.settings_devices_access_off(),
@@ -950,33 +691,53 @@ export function useDeviceSettingsCategory(
               addLabel={m.settings_devices_add()}
               addDisabled={!shownWorkspace}
               addContent={
+                shownWorkspace ? (
+                  <AddComputerCommand workspace={shownWorkspace} />
+                ) : undefined
+              }
+              addDescription={m.settings_devices_install_description()}
+              moreOptionsLabel={m.settings_devices_more_options()}
+              addOptions={
                 shownWorkspace
                   ? (close) => (
-                      <>
+                      <AddDeviceOptions>
                         <AddCommaDeviceOption
                           onSetUp={() => {
                             close();
                             setSettingUp(true);
                           }}
                         />
-                        <AddComputerCommand workspace={shownWorkspace} />
                         <LinuxComputeCommand
                           key={shownWorkspace}
                           workspace={shownWorkspace}
                         />
-                      </>
+                        {/* A Shell runs on a device too: created where a Mac's Local Sandbox is on. */}
+                        <AddShellOption
+                          canCreate={compute.workloads.canPrepare}
+                          canManage={compute.workloads.canManage}
+                          reason={compute.workloads.createUnavailable()}
+                          onCreate={() => {
+                            close();
+                            setOpenDevice(undefined);
+                            compute.workloads.openCreate();
+                          }}
+                        />
+                      </AddDeviceOptions>
                     )
                   : undefined
               }
-              guidedDisabled={pending || !registry || !workspaceId}
+              guidedDisabled={pending}
               localLabel={m.settings_devices_local_label()}
               loadingLabel={m.common_loading()}
               devices={items.map((item) => ({
                 ...item,
-                content: item.local ? localNode : undefined,
+                content: item.local ? host : undefined,
               }))}
               cloud={cloud ? card(cloud, false, true) : undefined}
-              cloudLabel={m.settings_devices_cloud_vm()}
+              workloads={workloads}
+              workloadsFooter={workloadsFooter}
+              openId={openDevice}
+              onOpen={setOpenDevice}
               loading={loading}
               hasMore={hasMore}
               {...(actionError
@@ -986,95 +747,22 @@ export function useDeviceSettingsCategory(
                   : local.error || accessError
                     ? { error: m.settings_devices_permission_failed() }
                     : {})}
-              onGuided={() => {
-                void openRouter();
-              }}
+              // Only where a Router can be asked: no dead button where none can.
+              onGuided={
+                registry && workspaceId
+                  ? () => {
+                      void openRouter();
+                    }
+                  : undefined
+              }
               onLoadMore={() => {
                 if (hasMore) void call("devices.more", {}).catch(() => undefined);
               }}
-            >
-              {bridge.platform !== "electron" && (
-                <div className="compute-panel">{localNode}</div>
-              )}
-              {workloads}
-            </DeviceSettings>
+            />
           )}
         />
         {settingUp && shownWorkspace && (
           <AddDevice workspace={shownWorkspace} onClose={() => setSettingUp(false)} />
-        )}
-        {endpointFor && (
-          <Dialog
-            isOpen
-            isDismissable={!machine.pending}
-            showCloseButton={!machine.pending}
-            title={m.settings_devices_endpoint_title({
-              agent: endpointFor.provider === "codex" ? "Codex" : "Claude Code",
-            })}
-            description={m.settings_devices_endpoint_description({
-              agent: endpointFor.provider === "codex" ? "Codex" : "Claude Code",
-              protocol:
-                endpointFor.provider === "codex"
-                  ? "OpenAI Responses"
-                  : "Anthropic Messages",
-            })}
-            onOpenChange={(open) => {
-              if (!open && !machine.pending) setEndpointFor(undefined);
-            }}
-            actions={[
-              {
-                label: m.settings_profile_cancel(),
-                hierarchy: "secondary-gray",
-                disabled: machine.pending,
-                onPress: () => setEndpointFor(undefined),
-              },
-              {
-                label: m.settings_profile_save(),
-                hierarchy: "primary",
-                disabled: machine.pending || !endpointFor.address.trim(),
-                onPress: () => {
-                  void saveEndpoint();
-                },
-              },
-            ]}
-          >
-            <div className="flex flex-col gap-lg">
-              <InputField
-                className="w-full"
-                label={m.settings_devices_endpoint_address()}
-                value={endpointFor.address}
-                placeholder="http://localhost:11434"
-                maxLength={2048}
-                disabled={machine.pending}
-                {...(endpointFor.invalid
-                  ? { errorMessage: m.settings_devices_endpoint_invalid() }
-                  : {})}
-                onChange={(event) =>
-                  setEndpointFor({
-                    ...endpointFor,
-                    address: event.target.value,
-                    invalid: false,
-                  })
-                }
-              />
-              <InputField
-                className="w-full"
-                label={m.settings_devices_endpoint_key()}
-                hint={m.settings_devices_endpoint_key_hint()}
-                type="password"
-                value={endpointFor.key}
-                {...(endpointFor.keyed
-                  ? { placeholder: m.settings_devices_endpoint_key_kept() }
-                  : {})}
-                maxLength={16384}
-                autoComplete="off"
-                disabled={machine.pending}
-                onChange={(event) =>
-                  setEndpointFor({ ...endpointFor, key: event.target.value })
-                }
-              />
-            </div>
-          </Dialog>
         )}
         {management && (
           <Dialog

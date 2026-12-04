@@ -1,0 +1,179 @@
+// Comma's Avatar (components/avatar/Avatar.tsx): a circle (or a rounded square) on `bg-avatar-bg` ringed
+// `ring-1 ring-avatar-profile-photo-border`, the person's initials on it (`font-semibold text-tertiary`) or one CJK
+// character, a person's glyph for an email seat, a placeholder with no name; a `ring-2 ring-primary` dot at its
+// bottom-right while `online` says (green online, grey not).
+
+import "comma_icons"
+import "mbt_compat"
+import "comma_tokens"
+import "signals"
+import "view"
+
+///|
+/// An avatar's size (AvatarSize): `size-6 text-xs`, `size-8 text-sm`, `size-10 text-md`, `size-12 text-lg`,
+/// `size-14 text-xl`, `size-16 text-xl`.
+#derive(Eq, Debug)
+pub enum AvatarSize {
+  AvatarXs
+  AvatarSm
+  AvatarMd
+  AvatarLg
+  AvatarXl
+  Avatar2xl
+}
+
+fn AvatarSize::looks(self : AvatarSize) -> (Double, comma_tokens::TypeRole) {
+  match self {
+    AvatarSize::AvatarXs => (tw(6.0), comma_tokens::type_mini)
+    AvatarSize::AvatarSm => (tw(8.0), comma_tokens::type_small)
+    AvatarSize::AvatarMd => (tw(10.0), comma_tokens::type_regular)
+    AvatarSize::AvatarLg => (tw(12.0), comma_tokens::type_large)
+    AvatarSize::AvatarXl => (tw(14.0), comma_tokens::type_title3)
+    AvatarSize::Avatar2xl => (tw(16.0), comma_tokens::type_title3)
+  }
+}
+
+fn small(size : AvatarSize) -> Bool {
+  size == AvatarSize::AvatarXs || size == AvatarSize::AvatarSm
+}
+
+///|
+/// The name of someone known only by an email address (Avatar.tsx EMAIL_SEAT_NAME): its face is a person.
+pub let email_seat_name : String = "@"
+
+// (the Unicode scalars of `s` with the byte span of each, decoded from its UTF-8)
+fn scalars(s : String) -> Array[(Int, Int, Int)] {
+  let out : Array[(Int, Int, Int)] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    let (len, first) = if b < 0x80 { (1, b) } else if b < 0xE0 { (2, b & 0x1F) } else if b < 0xF0 { (3, b & 0x0F) } else { (4, b & 0x07) }
+    let mut cp = first
+    let mut k = 1
+    while k < len && i + k < n {
+      cp = (cp << 6) | (s.code_unit_at(i + k) & 0x3F)
+      k += 1
+    }
+    let end = if i + len > n { n } else { i + len }
+    out.push((cp, i, end))
+    i = end
+  }
+  out
+}
+
+// (Han, kana and Hangul: Avatar.tsx `ideographic`)
+fn ideographic(cp : Int) -> Bool {
+  (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x20000 && cp <= 0x3134F) ||
+  (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x2E80 && cp <= 0x2FDF) || (cp >= 0x3005 && cp <= 0x3007) ||
+  (cp >= 0x3021 && cp <= 0x3029) || (cp >= 0x3038 && cp <= 0x303B) || (cp >= 0x3041 && cp <= 0x309F) ||
+  (cp >= 0x30A0 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) || (cp >= 0xFF66 && cp <= 0xFF9F) ||
+  (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x3130 && cp <= 0x318F) ||
+  (cp >= 0xA960 && cp <= 0xA97F) || (cp >= 0xD7B0 && cp <= 0xD7FF)
+}
+
+fn is_space(cp : Int) -> Bool {
+  cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D || cp == 0x0C || cp == 0x0B || cp == 0xA0 || cp == 0x3000 || (cp >= 0x2000 && cp <= 0x200A)
+}
+
+///|
+/// A name's initials (Avatar.tsx getInitials): one character for a CJK name, else the first letter of its first two
+/// words, upper case (ASCII, as `toUpperCase` does for Latin initials).
+pub fn initials(name : String) -> String {
+  let cps = scalars(name)
+  let out = StringBuilder::new()
+  let mut any_cjk = false
+  for c in cps {
+    let (cp, _, _) = c
+    if ideographic(cp) {
+      any_cjk = true
+    }
+  }
+  let mut taken = 0
+  let mut at_start = true
+  for c in cps {
+    let (cp, from, to) = c
+    if is_space(cp) {
+      at_start = true
+    } else {
+      if any_cjk {
+        out.write_substring(name, from, to)
+        break
+      }
+      if at_start && taken < 2 {
+        out.write_string(mbt_compat::str_to_upper(name.view(from, to).to_string()))
+        taken += 1
+      }
+      at_start = false
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// Comma's avatar in `parent` for `name`, of `size` (`square`: rounded-sm xs/sm, rounded-md larger); `online` its dot.
+/// Read out as an image named `name`. The node.
+pub fn avatar_node(
+  parent : view::View,
+  name : () -> String,
+  size~ : AvatarSize = AvatarSize::AvatarMd,
+  square~ : Bool = false,
+  online? : () -> Option[Bool],
+) -> view::View {
+  let (side, role) = size.looks()
+  let corner = if !square { side / 2.0 } else if small(size) { comma_tokens::radius_sm } else { comma_tokens::radius_md }
+  let dot = if small(size) { tw(1.5) } else { tw(2.5) }
+  parent.box(fn(a : view::View) -> Unit {
+    let _ = a
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=name())) }))
+    let _ = a.box(fn(c : view::View) -> Unit {
+      let _ = c
+      .over(view::Live::Is(true))
+      .radius(view::Live::Is(corner))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .ground(view::Live::By(fn() { colors().avatar_bg }))
+      .ring(view::Live::By(fn() { (comma_tokens::border_width_default, 0.0, colors().avatar_profile_photo_border) }))
+      let n = signals_untracked_name(name)
+      if n == email_seat_name {
+        let _ = icon_node(c, comma_icons::filled_user, side * 0.62, fn() { colors().text_tertiary })
+      } else if n == "" {
+        let _ = icon_node(c, comma_icons::outlined_placeholder, if small(size) { tw(4.0) } else { tw(5.0) }, fn() { colors().text_tertiary })
+      } else {
+        let _ = c.box(fn(w : view::View) -> Unit {
+          let _ = w
+          .words(view::Live::By(fn() { initials(name()) }), look=words_in(role, weight=comma_tokens::weight_semibold))
+          .ink(view::Live::By(fn() { colors().text_tertiary }))
+        })
+      }
+    })
+    match online {
+      Some(online) =>
+        a.show(fn() { match online() { Some(_) => true; None => false } }, fn(o : view::View) -> Unit {
+          let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::End))).lies_along(view::Live::Is(view::Lies::End))
+          let _ = o.box(fn(d : view::View) -> Unit {
+            let _ = d
+            .width(view::Live::Is(Some(dot)))
+            .height(view::Live::Is(Some(dot)))
+            .radius(view::Live::Is(dot / 2.0))
+            .ground(view::Live::By(fn() {
+              let c = colors()
+              match online() {
+                Some(true) => c.fg_success_primary
+                _ => c.fg_quaternary
+              }
+            }))
+            .ring(view::Live::By(fn() { (2.0, 0.0, colors().bg_primary) }))
+          })
+        })
+      None => ()
+    }
+  })
+}
+
+fn signals_untracked_name(name : () -> String) -> String {
+  signals::untracked(name)
+}

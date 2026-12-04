@@ -186,14 +186,14 @@ theorem addObligation_queue_frame_step {s raw t : Term} {j r : List Term} :
   step_iff addObligation_queue_frame
 
 
-theorem obligationResolve_queue_frame {s key t : Term} {j r : List Term}
-    (h : obligationResolve s key j = .ok (t, r)) : QueueFrame s t := by
+theorem obligationResolve_queue_frame {s key event t : Term} {j r : List Term}
+    (h : obligationResolve s key event j = .ok (t, r)) : QueueFrame s t := by
   unfold obligationResolve at h
   queue_frame_walk h
 
 
-theorem obligationResolve_queue_frame_step {s key t : Term} {j r : List Term} :
-    obligationResolve s key j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key j ∧ QueueFrame s t :=
+theorem obligationResolve_queue_frame_step {s key event t : Term} {j r : List Term} :
+    obligationResolve s key event j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key event j ∧ QueueFrame s t :=
   step_iff obligationResolve_queue_frame
 
 

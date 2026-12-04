@@ -97,7 +97,7 @@ defmodule SalixAgent.LlmResolver do
   end
 
   defp triage_investigation?(ctx) when is_map(ctx) do
-    triage_origin?(ctx[:trusted_origin] || ctx["trusted_origin"]) or
+    triage_origin?(SalixStore.ActingPerson.origin(ctx)) or
       Enum.any?(List.wrap(ctx[:trusted_origins] || ctx["trusted_origins"]), &triage_origin?/1) or
       ctx[:triage_investigation] == true or
       ctx["triage_investigation"] == true

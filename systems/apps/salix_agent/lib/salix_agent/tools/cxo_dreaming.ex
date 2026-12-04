@@ -183,7 +183,7 @@ defmodule SalixAgent.Tools.CxoDreaming do
     rest = Map.get(ctx, :trusted_origins) || []
     rest = if is_map(rest), do: Map.values(rest), else: List.wrap(rest)
 
-    [Map.get(ctx, :trusted_origin) | rest]
+    [SalixStore.ActingPerson.origin(ctx) | rest]
     |> Enum.filter(&is_map/1)
     |> Enum.uniq()
   end

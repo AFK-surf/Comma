@@ -245,6 +245,16 @@ export const commaChatSuggestionSchema = lazySchema(() =>
     .passthrough()
 );
 
+export const commaChatSuggestionsResponseSchema = lazySchema(() =>
+  z
+    .object({
+      data: z.array(commaChatSuggestionSchema),
+      status: z.enum(["ready", "deferred", "failed", "unchanged"]).optional(),
+      target_message_id: z.string().nullable().optional(),
+    })
+    .passthrough()
+);
+
 const slackPageSchema = <S extends z.ZodType>(row: S) =>
   z.object({ data: z.array(row), next_cursor: z.string().nullable() }).passthrough();
 
@@ -422,6 +432,8 @@ export const commaConversationSchema = lazySchema(() =>
       requested_by_id: z.string().max(256).optional(),
       /** A Task together: the User ids of the people it was started with. */
       together: z.array(z.string().max(256)).max(8).optional(),
+      /** A Task together: how many people it has now, its host included (`together` names at most the first 8). */
+      together_count: z.number().int().nonnegative().optional(),
       /** Their avatar: a `sender-avatar` file of this request at this revision. */
       requested_by_avatar: z
         .object({

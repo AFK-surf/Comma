@@ -103,7 +103,7 @@ defmodule CommaWeb.TeamWorkspaceAdminAuth do
           | {:error, atom()}
   def agent_target(ctx, opts \\ []) when is_map(ctx) do
     with {:comma_user, comma_user_id} <-
-           CommaWeb.TrustedPrincipal.from_origin(ctx[:trusted_origin] || %{}),
+           CommaWeb.TrustedPrincipal.from_origin(SalixStore.ActingPerson.origin(ctx) || %{}),
          {:ok, principal} <- principal(comma_user_id, "comma_agent"),
          {:ok, workspace} <- Workspaces.get_by_group(ctx[:group_id]),
          {:ok, workspace} <- require_team_workspace(workspace, comma_user_id) do

@@ -57,7 +57,7 @@ defmodule SalixAgent.Tools.MeetingSettings do
   # it, nobody can tell whose request this is, so nothing is read or changed
   # with the wrong person's rights.
   defp requester_origin(ctx) do
-    origins = List.wrap(ctx[:trusted_origins] || ctx[:trusted_origin])
+    origins = List.wrap(ctx[:trusted_origins] || SalixStore.ActingPerson.origin(ctx))
 
     people =
       origins
@@ -66,7 +66,7 @@ defmodule SalixAgent.Tools.MeetingSettings do
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
-    case {ctx[:trusted_origin], people} do
+    case {SalixStore.ActingPerson.origin(ctx), people} do
       {%{} = origin, [_one]} -> {:ok, origin}
       {_origin, [_ | _]} -> {:error, :requester_ambiguous_ask_them_to_repeat_alone}
       _none -> {:error, :meeting_settings_requires_provider_request}

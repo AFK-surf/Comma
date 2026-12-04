@@ -269,4 +269,76 @@ defmodule CommaWeb.ProactiveNotebookTest do
     assert Enum.count(rows, &(&1["status"] == "resolved")) == 12
     refute Enum.any?(rows, &(&1["id"] == "d"))
   end
+
+  test "MemberSourceIngest.notebook_dirty?/6 skips same-hour unchanged polls and fires on arrivals, failures, recoveries, source changes, and hour rollovers" do
+    now = ~U[2026-12-04 08:30:00Z]
+    same_hour = ~U[2026-12-04 08:15:00Z]
+    prev_hour = ~U[2026-12-04 07:45:00Z]
+    state = %Comma.Data.MemberSourceState{source_id: "s1", collected_at: same_hour, failure: nil}
+    ok_coll = %{failures: []}
+    zero = %{new: 0, changed: 0}
+
+    refute CommaWeb.MemberSourceIngest.notebook_dirty?(
+             [state],
+             ["s1"],
+             ok_coll,
+             zero,
+             "Etc/UTC",
+             now
+           )
+
+    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
+             [state],
+             ["s1"],
+             ok_coll,
+             %{new: 1, changed: 0},
+             "Etc/UTC",
+             now
+           )
+
+    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
+             [state],
+             ["s1"],
+             %{failures: [%{"sourceId" => "s1"}]},
+             zero,
+             "Etc/UTC",
+             now
+           )
+
+    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
+             [%{state | failure: %{"message" => "502"}}],
+             ["s1"],
+             ok_coll,
+             zero,
+             "Etc/UTC",
+             now
+           )
+
+    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
+             [%{state | collected_at: prev_hour}],
+             ["s1"],
+             ok_coll,
+             zero,
+             "Etc/UTC",
+             now
+           )
+
+    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
+             [state],
+             ["s1", "s2"],
+             ok_coll,
+             zero,
+             "Etc/UTC",
+             now
+           )
+
+    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
+             [state],
+             [],
+             ok_coll,
+             zero,
+             "Etc/UTC",
+             now
+           )
+  end
 end

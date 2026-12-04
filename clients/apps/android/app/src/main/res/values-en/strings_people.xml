@@ -37,6 +37,8 @@
     <string name="people_email">Email</string>
     <string name="people_compose_placeholder">What should you work on together?</string>
     <string name="people_together_note">You pay. No one can join once it starts.</string>
+    <string name="people_together_note_team">Usage is billed to your team workspace and counts toward your monthly cap. You can add colleagues after it starts, and anyone who joins sees everything said before.</string>
+    <string name="people_more_count">+%1$d</string>
     <string name="people_invite_email_note">We email them an invite: they join by signing up to Comma with that email.</string>
     <string name="people_start">Start</string>
     <string name="people_start_failed">Couldn’t start it. Try again in a moment.</string>

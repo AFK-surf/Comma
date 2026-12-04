@@ -262,6 +262,7 @@ defmodule Comma.MemberSourceItemsTest do
       |> put_in(["facts", "channelName"], "comma-ios")
       |> put_in(["facts", "userNames"], %{"UOWNER" => "peng"})
       |> put_in(["facts", "channelNames"], %{"C0BEVT4QPC7" => "comma-ios"})
+      |> put_in(["facts", "groupDm"], true)
 
     assert {:ok, %{new: 0, changed: 0}} =
              record(profile, %{"ca-slack" => [named]}, ["ca-slack"], DateTime.add(now, 1_800))
@@ -273,7 +274,8 @@ defmodule Comma.MemberSourceItemsTest do
              "ts" => "1795872000.000100",
              "channelName" => "comma-ios",
              "userNames" => %{"UOWNER" => "peng"},
-             "channelNames" => %{"C0BEVT4QPC7" => "comma-ios"}
+             "channelNames" => %{"C0BEVT4QPC7" => "comma-ios"},
+             "groupDm" => true
            }
 
     assert {stored.fingerprint, stored.changed_at, stored.attention} ==
@@ -878,6 +880,17 @@ defmodule Comma.MemberSourceItemsTest do
       assert kept_special_keys(profile, "ca-mail") == kept
       MemberSourceItems.reset(profile.id)
     end
+  end
+
+  test "has_pooled_data?/1 tracks whether any source state or item exists for a profile" do
+    {profile, _workspace} = profile_fixture!()
+    refute MemberSourceItems.has_pooled_data?(profile.id)
+
+    {:ok, _} = record(profile, %{"ca-mail" => [mail("a", "Hello")]}, ["ca-mail"])
+    assert MemberSourceItems.has_pooled_data?(profile.id)
+
+    :ok = MemberSourceItems.retain_sources(profile.id, [])
+    refute MemberSourceItems.has_pooled_data?(profile.id)
   end
 
   # Settled rows of one source: the given special rows, seen first, and 400

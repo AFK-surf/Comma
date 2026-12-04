@@ -1,0 +1,166 @@
+import "json"
+
+fn frame(kind : DraftFrameKind, key : String, text : String, rev : Int64, delta : Option[String]) -> DraftFrame {
+  DraftFrame::{
+    conversation_id: "c1",
+    delta,
+    draft_id: "d1",
+    kind,
+    response_key: key,
+    revision: Some(rev),
+    source_message_ids: ["m1"],
+    text,
+  }
+}
+
+fn ready(inc : Int) -> DraftPresentation {
+  reconcile_draft_snapshot(begin_draft_stream(idle_draft_presentation(), inc), inc, None)
+}
+
+fn active_text(p : DraftPresentation) -> String {
+  match p.active {
+    Some(a) => a.text
+    None => "<none>"
+  }
+}
+
+test "draft: frames before the stream's snapshot are refused" {
+  let p = begin_draft_stream(idle_draft_presentation(), 1)
+  let r = reduce_draft(p, 1, frame(DraftFrameKind::Started, "k", "Hel", 0L, None))
+  debug_assert(r.presentation.active.is_none(), "no snapshot yet")
+}
+
+test "draft: started then revision+delta frames append O(delta); completed is monotonic" {
+  let mut p = ready(1)
+  p = reduce_draft(p, 1, frame(DraftFrameKind::Started, "k", "Hel", 0L, None)).presentation
+  p = reduce_draft(p, 1, frame(DraftFrameKind::Delta, "k", "Hello", 1L, Some("lo"))).presentation
+  debug_assert(active_text(p) == "Hello", "delta appended")
+  p = reduce_draft(p, 1, frame(DraftFrameKind::Completed, "k", "Hello!", 2L, Some("!"))).presentation
+  debug_assert(active_text(p) == "Hello!", "completed text")
+  p = reduce_draft(p, 1, frame(DraftFrameKind::Delta, "k", "Hello! more", 3L, Some(" more"))).presentation
+  debug_assert(active_text(p) == "Hello!", "no change after completion")
+}
+
+test "draft: a stale (shorter) cumulative frame keeps the visible prefix" {
+  let mut p = ready(1)
+  p = reduce_draft(p, 1, frame(DraftFrameKind::Started, "k", "Hello wor", 0L, None)).presentation
+  p = reduce_draft(p, 1, frame(DraftFrameKind::Delta, "k", "Hello", 5L, Some("x"))).presentation
+  debug_assert(active_text(p) == "Hello wor", "no regression")
+}
+
+test "draft: cancel fences the response across one reconnect and asks for a restart" {
+  let mut p = ready(1)
+  p = reduce_draft(p, 1, frame(DraftFrameKind::Started, "k", "Hi", 0L, None)).presentation
+  let r = reduce_draft(p, 1, frame(DraftFrameKind::Cancelled, "k", "Hi", 1L, None))
+  debug_assert(r.restart_stream, "restart after cancel")
+  debug_assert(active_text(r.presentation) == "Hi", "pixels kept until the snapshot")
+  let p2 = reconcile_draft_snapshot(begin_draft_stream(r.presentation, 2), 2, Some(frame(DraftFrameKind::Started, "k", "Hi", 0L, None)))
+  debug_assert(p2.active.is_none(), "fenced replay refused on the next incarnation")
+}
+
+test "draft: an unrelated delta does not displace the active draft" {
+  let mut p = ready(1)
+  p = reduce_draft(p, 1, frame(DraftFrameKind::Started, "k", "A", 0L, None)).presentation
+  p = reduce_draft(p, 1, frame(DraftFrameKind::Delta, "other", "B", 1L, None)).presentation
+  debug_assert(active_text(p) == "A", "kept")
+}
+
+test "tasks: raw statuses fold into buckets like task-status.ts" {
+  debug_assert(task_status_bucket(" Completed ", None).name() == "done", "done")
+  debug_assert(task_status_bucket("canceled", None).name() == "cancelled", "cancelled")
+  debug_assert(task_status_bucket("error", None).name() == "cancelled", "failed folds into cancelled")
+  debug_assert(task_status_failed("ERROR"), "failed flag")
+  debug_assert(task_status_bucket("ready_for_review", None).name() == "needs_review", "review")
+  debug_assert(task_status_bucket("active", Some("running")).name() == "loops", "loop")
+  debug_assert(task_status_bucket("active", Some("ended")).name() == "in_progress", "ended loop")
+  debug_assert(task_status_bucket("whatever", None).name() == "in_progress", "unknown is in progress")
+}
+
+test "session: auth refusals map like electron-lifecycle remoteError" {
+  let body = json::parse("{\"error\":\"invalid_verification_code\"}").unwrap_or(json::Json::Null)
+  debug_assert(remote_error(400, None, Some(body)).error.code() == "invalid_challenge", "code wins")
+  let r = remote_error(429, Some("2.5"), None)
+  debug_assert(r.error.code() == "rate_limited", "429")
+  debug_assert(r.retry_after_ms == Some(2500L), "retry-after seconds to ms")
+  debug_assert(remote_error(401, None, None).unauthorized, "401")
+  debug_assert(remote_error(503, None, None).error.code() == "provider_unavailable", "503")
+  debug_assert(remote_error(500, None, None).error.code() == "unknown", "else unknown")
+}
+
+test "session: a projection that reflects a bearer is refused" {
+  let ok = json::parse("{\"expires_at\":2000000000,\"session_id\":\"s1\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"},\"credential\":\"cred-1\"}").unwrap_or(json::Json::Null)
+  match decode_session_projection(ok, "$") {
+    Ok(p) => debug_assert(p.credential == Some("cred-1") && p.user_id == "u1", "issued")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  let bad = json::parse("{\"expires_at\":2000000000,\"session_id\":\"s1\",\"token\":\"x\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}").unwrap_or(json::Json::Null)
+  debug_assert(decode_session_projection(bad, "$").is_err(), "token refused")
+}
+
+test "api: refusals of the session are 401 and 409 with a session code only" {
+  let changed = json::parse("{\"error\":{\"code\":\"session_changed\"}}").unwrap_or(json::Json::Null)
+  match session_refusal(409, Some(changed)) {
+    SessionRefusal::SessionChanged => ()
+    _ => debug_assert(false, "409 session_changed")
+  }
+  let other = json::parse("{\"error\":\"conflict\"}").unwrap_or(json::Json::Null)
+  match session_refusal(409, Some(other)) {
+    SessionRefusal::NotSession => ()
+    _ => debug_assert(false, "plain 409")
+  }
+  match session_refusal(401, None) {
+    SessionRefusal::Unauthorized => ()
+    _ => debug_assert(false, "401")
+  }
+  debug_assert(path_shape("/v1/comma/groups/g_1/conversations/c-2/messages?limit=5") == "/v1/comma/groups/:id/conversations/:id/messages", "shape")
+  debug_assert(enc("a b/c") == "a%20b%2Fc", "component encoding")
+  let h = client_headers(Some(ClientIdentity::{ kind: "electron", platform: "macos", version: Some("1.2.3") }))
+  debug_assert(header_value(h, "X-Comma-Client") == Some("electron/macos/1.2.3"), "x-comma-client")
+  debug_assert(header_value(h, "x-comma-client-capabilities") == Some("device-plugins,blender-plugin"), "caps")
+}
+
+test "models: conversation, message page and events decode the wire shapes" {
+  let src = "{\"group_id\":\"g\",\"id\":\"c\",\"title\":\"T\",\"status\":\"active\",\"kind\":\"user_chat\",\"extra\":1,\"messages\":[{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"client_request_id\":\"r1\"}],\"accepted_message_id\":\"m1\"}"
+  match decode_conversation(json::parse(src).unwrap_or(json::Json::Null), "$") {
+    Ok(c) => {
+      debug_assert(c.kind == "user_chat" && c.accepted_message_id == Some("m1"), "conversation")
+      match c.messages {
+        Some(ms) => debug_assert(ms[0].text() == "hi" && ms[0].client_request_id == Some("r1"), "message")
+        None => debug_assert(false, "messages")
+      }
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  let bad = "{\"group_id\":\"g\",\"id\":\"c\",\"title\":\"T\",\"status\":\"active\",\"kind\":\"weird\"}"
+  debug_assert(decode_conversation(json::parse(bad).unwrap_or(json::Json::Null), "$").is_err(), "kind enum")
+  let page = "{\"data\":[],\"covered\":{\"first\":3,\"last\":9},\"has_older\":true}"
+  match decode_message_page(json::parse(page).unwrap_or(json::Json::Null), "$") {
+    Ok(p) => debug_assert(p.has_older && p.covered.is_some() && p.bounds.is_none(), "page")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  let ev = "{\"type\":\"snapshot\",\"participant_draft\":{\"conversation_id\":\"c\",\"draft_id\":\"d\",\"response_key\":\"k\",\"revision\":-1,\"source_message_ids\":[\"m\"],\"text\":\"x\"}}"
+  match decode_conversation_event(json::parse(ev).unwrap_or(json::Json::Null), "$") {
+    Ok(e) => debug_assert(e.participant_draft.is_none(), "invalid participant_draft dropped, not fatal")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}
+
+test "models: bootstrap ready and provisioning" {
+  let src = "{\"status\":\"provisioning\",\"retry_after_seconds\":3,\"workspace\":{\"group_id\":\"g\",\"id\":\"w\",\"name\":\"N\"}}"
+  match decode_bootstrap(json::parse(src).unwrap_or(json::Json::Null), "$") {
+    Ok(WorkspaceBootstrap::Provisioning(w, s)) => debug_assert(w.id == "w" && s == 3L, "provisioning")
+    _ => debug_assert(false, "provisioning")
+  }
+}
+
+test "markdown: stable root blocks are parsed once while a reply streams" {
+  let md = IncrementalMarkdown::new()
+  let _ = md.update("# Title\n\nFirst para", false)
+  debug_assert(md.stable_count() == 1, "heading stable")
+  let before = md.parsed_bytes()
+  let blocks = md.update("# Title\n\nFirst paragraph grows\n\n- a\n- b", false)
+  debug_assert(md.parsed_bytes() - before < "# Title\n\nFirst paragraph grows\n\n- a\n- b".length(), "heading not parsed again")
+  debug_assert(blocks.length() == 3, "three root blocks")
+  let html = md_blocks_html(md.update("# Title\n\nFirst paragraph grows\n\n- a\n- b\n", true))
+  debug_assert(html.contains("<h1>Title</h1>") && html.contains("<li>b</li>"), html)
+}

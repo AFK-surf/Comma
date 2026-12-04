@@ -62,8 +62,7 @@ A bounded dependency error is a valid terminal outcome; unbounded silent retry i
 Accepted pending input must survive owner restart and handover.
 Model calls and capacity backoff permit bounded input admission. Storage recovery still blocks it.
 Slot release notifies one eligible owner. Watches use the global dependency limit, one per owner. Timers cover missed wakes and full watch sets.
-Reports and one thread or DM's requests batch at activation and before a reply.
-Between activations a person precedes other bot, app, schedule, and Loop requests up to 5 min older.
+Every unacked queue item joins the current activation at the next round boundary, in queue order, from anyone. No input waits for another activation ([Activation sources](#activation-sources)).
 A late provider request or handover must not drop fresh input.
 Keep durable input identity separate from model context.
 
@@ -71,19 +70,19 @@ Keep durable input identity separate from model context.
 
 A handover starts a new context generation of the same Session without a model call: one `handover` event advances `summary_sequence`, moves `compacted_through` to a tool-closed boundary before unfinished input, and freezes a metadata-only preamble. The transcript stays; the agent reads back with the `history` tools. Triggers, facts, the preamble, and projection: [Context handover](salix/README.md#context-handover).
 
-A canonical Router in a generic `wait_for` can yield to a queued human request.
-A running async tool does not own that slot; its call record and source provenance survive.
-Yield neither cancels the tool nor reports its result as the new request's.
-Active rounds, `auto_wait`, reply repair, and blocking provider obligations keep their guards.
-The yield commit rechecks the wait and transcript after current-source runtime input.
-Yield neither ensures progress during storage failure nor interrupts a model request.
-Active Routers cannot yield; queue pressure prompts delegation. `FollowupReplyGuard` holds a first reply when a same-thread follow-up is queued; answered Slack turns with a person queued use `QueueYieldGuard`; an unanswered `done` needs `no_reply` (`UnansweredPersonGuard`).
-IM and Comma guards keep queued input and send authorization.
+A running async tool keeps its record and provenance; its result joins the activation. Queued input joins a wait and wakes it.
+`FollowupReplyGuard` holds a first reply when a same-thread follow-up is queued.
 
-Two consecutive unsettled rounds retire the turn; rounds of only refused (`guidance`) calls do not count.
-The next activation names it, so the Router asks its person to resend.
-Queued input and accepted async work survive; nothing claims delivery or cancellation. Waits use no rounds.
-Guards stop at five identical results (a refused call's input does not count) or `input_round_cap` (120). Without a safe notification path, model or guard failures retire locally. Guard wakes do not reset counters.
+### Activation sources
+
+The kernel ledger (`activation_sources`) has one entry per place and thread where a person waits; bots, apps, Loops and agents open none.
+The ACK moves only when no entry at or below it is open.
+An entry closes by a confirmed send (egress fact) quoting one of its inputs or reaching only its place (`answered`); a Task naming its source (`handed_off`); a delivered Telegram prompt; `no_reply` naming its requests (`declined_source_message_ids`); an external runtime's turn; or a runtime notice. Input the reply's round missed (all, if compaction lost it) stays open.
+`end_turn done` with an entry open is refused.
+Each call is first bound (`:acting`) to the person its envelope names, whose entry its send answers, or the only one; else `:unnamed` (person-bound tools refuse) or nobody; nested calls keep it. Disclosure is the people's union. Only one Comma conversation gets a draft stream.
+
+Two unsettled rounds in a row (not `guidance`) stop the activation (runaway). Guards stop at five identical results or `input_round_cap` (120); guard wakes keep counters. Waits use no rounds.
+A stopped activation (model failure, guard, runaway, exhausted repair, `blocked`) sends each waiting person one notice, or marks them `unreachable`. Queued input and accepted async work survive.
 
 ## Runtime control and observability
 

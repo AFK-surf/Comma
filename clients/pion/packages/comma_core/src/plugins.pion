@@ -1,0 +1,295 @@
+// Plugins, MCP servers and IM channels of the workspace the app works in (`clients/packages/core/src/plugins.ts`,
+// `channels.ts`): the catalog is kept on the device (`plugins:<workspace>`) and read again each time the page shows it,
+// every 10 s while a read fails and nothing is kept; a plugin is turned on by installing it (an install that needs the
+// person's sign-in answers the page to open) and off by uninstalling it; WeChat and Signal show their connection and
+// can be disconnected.
+//
+// Bounds: one catalog read in flight (given up after 20 s); one install or uninstall in flight per plugin; one channel
+// change at a time.
+
+import "comma_protocol"
+import "json"
+
+pub struct PluginRow {
+  pub plugin : comma_protocol::Plugin
+  // installing | uninstalling | idle
+  pub activity : String
+  pub error : Option[String]
+}
+
+pub struct PluginsView {
+  pub workspace_id : Option[String]
+  pub plugins : Array[PluginRow]
+  pub loading : Bool
+  pub error : Option[String]
+  pub mcp_servers : Array[comma_protocol::McpServer]
+  pub wechat : Option[comma_protocol::WeChatIntegration]
+  pub signal : Option[comma_protocol::SignalIntegration]
+  // An install that waits for the person to sign in: the plugin and the page the host opens.
+  pub authorization : Option[(String, String)]
+  pub channel_busy : Bool
+  pub channel_error : Option[String]
+}
+
+pub fn Core::plugins(self : Core) -> PluginsView {
+  let p = self.live.plugins
+  let rows : Array[PluginRow] = []
+  for x in p.catalog {
+    rows.push(PluginRow::{
+      plugin: x,
+      activity: match p.busy.get(x.id) {
+        Some(true) => "installing"
+        Some(false) => "uninstalling"
+        None => "idle"
+      },
+      error: p.errors.get(x.id),
+    })
+  }
+  PluginsView::{
+    workspace_id: if p.workspace == "" { None } else { Some(p.workspace) },
+    plugins: rows,
+    loading: p.loading,
+    error: p.error,
+    mcp_servers: p.mcp,
+    wechat: p.wechat,
+    signal: p.signal,
+    authorization: p.authorization,
+    channel_busy: p.channel_busy,
+    channel_error: p.channel_error,
+  }
+}
+
+pub fn Core::version_plugins(self : Core) -> Int {
+  self.live.ver_plugins
+}
+
+fn Core::bump_plugins(self : Core) -> Unit {
+  self.live.ver_plugins = self.live.ver_plugins + 1
+}
+
+fn Core::open_plugins(self : Core) -> Unit {
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  if self.live.plugins.workspace != ws {
+    self.live.plugins = PluginsState::{ ..new_plugins(), workspace: ws }
+    match self.kept_json("plugins:" + ws) {
+      Some(json::Json::Array(rows)) => {
+        let list : Array[comma_protocol::Plugin] = []
+        for r in rows {
+          match comma_protocol::decode_plugin(r, "$") {
+            Ok(x) => list.push(x)
+            Err(_) => ()
+          }
+        }
+        self.live.plugins.catalog = list
+        self.live.plugins.loaded = true
+      }
+      _ => ()
+    }
+  }
+  let p = self.live.plugins
+  p.open = true
+  self.request_catalog()
+  let _ = self.live_request("GET", comma_protocol::mcp_servers_path(ws), None, LiveReq::McpServers(ws))
+  let _ = self.live_request("GET", comma_protocol::wechat_path(ws), None, LiveReq::WeChat(ws))
+  let _ = self.live_request("GET", comma_protocol::signal_path(ws), None, LiveReq::Signal(ws))
+  self.bump_plugins()
+}
+
+fn Core::request_catalog(self : Core) -> Unit {
+  let p = self.live.plugins
+  if p.loading || p.workspace == "" {
+    return
+  }
+  p.loading = self.live_request_within(
+    "GET",
+    comma_protocol::plugins_path(p.workspace),
+    None,
+    LiveReq::PluginCatalog(p.workspace),
+    comma_protocol::PLUGIN_CATALOG_TIMEOUT_MS,
+  )
+}
+
+fn Core::keep_catalog(self : Core) -> Unit {
+  let p = self.live.plugins
+  let rows : Array[json::Json] = []
+  for x in p.catalog {
+    rows.push(x.raw)
+  }
+  self.put_kept("plugins:" + p.workspace, json::Json::Array(rows))
+}
+
+fn Core::on_catalog(self : Core, ws : String, r : Result[json::Json, String]) -> Unit {
+  let p = self.live.plugins
+  if ws != p.workspace {
+    return
+  }
+  p.loading = false
+  let failed = fn(code : String) {
+    // A failure shows only while nothing is kept, and the catalog is asked again 10 s later (plugins.ts:796).
+    if !p.loaded {
+      p.error = Some(code)
+      self.set_live_timer(LiveTimer::PluginsRetry(ws), comma_protocol::PLUGIN_CATALOG_RETRY_MS)
+    }
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_page(v, "$", comma_protocol::decode_plugin) {
+      Ok(page) => {
+        p.catalog = page.data
+        p.loaded = true
+        p.error = None
+        self.keep_catalog()
+      }
+      Err(_) => failed("bad_response")
+    }
+    Err(code) => failed(code)
+  }
+  self.bump_plugins()
+}
+
+fn Core::on_mcp_servers(self : Core, ws : String, v : json::Json) -> Unit {
+  if ws == self.live.plugins.workspace {
+    match comma_protocol::decode_mcp_servers(v, "$") {
+      Ok(xs) => self.live.plugins.mcp = xs
+      Err(_) => ()
+    }
+    self.bump_plugins()
+  }
+}
+
+fn Core::on_wechat(self : Core, ws : String, v : json::Json) -> Unit {
+  if ws == self.live.plugins.workspace {
+    match comma_protocol::decode_wechat(v, "$") {
+      Ok(w) => self.live.plugins.wechat = Some(w)
+      Err(_) => ()
+    }
+    self.bump_plugins()
+  }
+}
+
+fn Core::on_signal(self : Core, ws : String, v : json::Json) -> Unit {
+  if ws == self.live.plugins.workspace {
+    match comma_protocol::decode_signal(v, "$") {
+      Ok(s) => self.live.plugins.signal = Some(s)
+      Err(_) => ()
+    }
+    self.bump_plugins()
+  }
+}
+
+fn Core::catalog_plugin(self : Core, id : String) -> Option[comma_protocol::Plugin] {
+  for x in self.live.plugins.catalog {
+    if x.id == id {
+      return Some(x)
+    }
+  }
+  None
+}
+
+// On: install (`/install`, plugins.ts:1165). Off: uninstall (DELETE, plugins.ts:1490). A locked plugin stays.
+fn Core::set_plugin(self : Core, id : String, on : Bool) -> Unit {
+  let p = self.live.plugins
+  if p.workspace == "" {
+    return
+  }
+  match p.busy.get(id) {
+    Some(_) => return
+    None => ()
+  }
+  let x = match self.catalog_plugin(id) {
+    Some(x) => x
+    None => return
+  }
+  if x.installed == on || (x.locked && !on) {
+    return
+  }
+  let sent = if on {
+    self.live_request("POST", comma_protocol::plugin_install_path(p.workspace, id), Some(comma_protocol::plugin_install_body()), LiveReq::PluginChange(p.workspace, id, true))
+  } else {
+    self.live_request("DELETE", comma_protocol::plugin_path(p.workspace, id), None, LiveReq::PluginChange(p.workspace, id, false))
+  }
+  if sent {
+    p.busy.set(id, on)
+    p.errors.remove(id)
+    self.bump_plugins()
+  }
+}
+
+fn Core::on_plugin_changed(self : Core, ws : String, id : String, install : Bool, r : Result[json::Json, String]) -> Unit {
+  let p = self.live.plugins
+  if ws != p.workspace {
+    return
+  }
+  p.busy.remove(id)
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_plugin_install(v, "$") {
+      Ok(answer) => {
+        let list : Array[comma_protocol::Plugin] = []
+        for x in p.catalog {
+          list.push(if x.id == answer.plugin.id { answer.plugin } else { x })
+        }
+        p.catalog = list
+        self.keep_catalog()
+        if install {
+          match answer.authorization {
+            Some(a) =>
+            match a.authorization_url {
+              Some(u) => p.authorization = Some((id, u))
+              None => ()
+            }
+            None => ()
+          }
+        }
+      }
+      Err(_) => p.errors.set(id, "bad_response")
+    }
+    Err(code) => p.errors.set(id, code)
+  }
+  self.bump_plugins()
+}
+
+// WeChat's connection (DELETE, channels.ts:204), or a Signal chat's binding (channels.ts:286).
+fn Core::disconnect_channel(self : Core, kind : String, binding : String) -> Unit {
+  let p = self.live.plugins
+  if p.workspace == "" || p.channel_busy {
+    return
+  }
+  let path = if kind == "wechat" {
+    comma_protocol::wechat_path(p.workspace)
+  } else {
+    if binding == "" {
+      return
+    }
+    comma_protocol::signal_binding_path(p.workspace, binding)
+  }
+  if self.live_request("DELETE", path, None, LiveReq::ChannelChange(p.workspace, kind)) {
+    p.channel_busy = true
+    p.channel_error = None
+    self.bump_plugins()
+  }
+}
+
+fn Core::on_channel_changed(self : Core, ws : String, kind : String, r : Result[json::Json, String]) -> Unit {
+  let p = self.live.plugins
+  if ws != p.workspace {
+    return
+  }
+  p.channel_busy = false
+  match r {
+    Ok(v) =>
+    if kind == "wechat" {
+      p.wechat = Some(comma_protocol::WeChatIntegration::{ connection: None, pending: None })
+    } else {
+      match comma_protocol::decode_signal(v, "$") {
+        Ok(s) => p.signal = Some(s)
+        Err(_) => p.channel_error = Some("bad_response")
+      }
+    }
+    Err(code) => p.channel_error = Some(code)
+  }
+  self.bump_plugins()
+}

@@ -55,13 +55,19 @@
   padding: var(--spacing-xl) var(--spacing-xl) 0;
 }
 
-/* The title is the conversation's text size (text-sm, the assistant message's), set apart by its weight alone. */
+/* The title is the conversation's text size (text-sm, the assistant message's), set apart by its weight alone.
+   It is one question; the message above holds the rest, so a longer prompt stops at three lines. */
 .comma-agent-card-title {
+  display: -webkit-box;
+  overflow: hidden;
   margin: 0;
   font-size: var(--text-sm);
   line-height: var(--text-sm--line-height);
   font-weight: var(--font-weight-semibold);
   text-wrap: balance;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
 .comma-agent-card-meta {
@@ -160,9 +166,14 @@
 }
 
 .comma-agent-receipt-prompt {
+  display: -webkit-box;
+  overflow: hidden;
   color: var(--color-text-tertiary);
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .comma-agent-receipt-answer {

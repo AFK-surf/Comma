@@ -250,7 +250,7 @@ defmodule SalixIM.RouterConversationLogTest do
     source
   end
 
-  test "a running model admits the burst durably and batches reports without merging human turns",
+  test "a running model admits the burst durably and batches reports and human turns",
        ctx do
     SystemsRuntime.put_env(:salix_agent, :llm, PausedLLM)
     SystemsRuntime.put_env(:salix_agent, :conversation_source_mod, ConversationSource)
@@ -302,17 +302,11 @@ defmodule SalixIM.RouterConversationLogTest do
     for index <- 1..9,
         do: assert(Enum.any?(messages, &(&1[:content] == "Worker report #{index}")))
 
+    # Every human turn queued meanwhile joins the same next round.
     assert Enum.any?(messages, &String.ends_with?(&1[:content] || "", "second request"))
-    refute Enum.any?(messages, &String.ends_with?(&1[:content] || "", "third request"))
-
-    SystemsRuntime.Proc.send(second_model, :finish)
-    settle_receive({:model_computing, third_model, messages})
     assert Enum.any?(messages, &String.ends_with?(&1[:content] || "", "third request"))
 
-    for index <- 1..9,
-        do: assert(Enum.count(messages, &(&1[:content] == "Worker report #{index}")) == 1)
-
-    SystemsRuntime.Proc.send(third_model, :finish)
+    SystemsRuntime.Proc.send(second_model, :finish)
     settle()
     settle_refute_receive({:model_computing, _, _})
   end
@@ -522,18 +516,13 @@ defmodule SalixIM.RouterConversationLogTest do
     refute_received {:model_computing, _, _}
 
     SalixAgent.DependencyJob.cancel(occupied)
+    # Everything admitted during the backoff is one activation.
     settle_receive({:model_computing, first_model, messages})
-    assert Enum.any?(messages, &String.ends_with?(&1[:content] || "", "first request"))
-    refute Enum.any?(messages, &String.ends_with?(&1[:content] || "", "second request"))
-
-    SystemsRuntime.Proc.send(first_model, :finish)
-    settle_receive({:model_computing, second_model, messages})
-
     assert Enum.count(messages, &(&1[:content] == "Worker report during capacity backoff")) == 1
     assert Enum.count(messages, &String.ends_with?(&1[:content] || "", "first request")) == 1
     assert Enum.count(messages, &String.ends_with?(&1[:content] || "", "second request")) == 1
 
-    SystemsRuntime.Proc.send(second_model, :finish)
+    SystemsRuntime.Proc.send(first_model, :finish)
     settle()
     settle_refute_receive({:model_computing, _, _})
   end
@@ -1424,10 +1413,9 @@ defmodule SalixIM.RouterConversationLogTest do
              })
 
     context = %{
-      "source_message_id" => source,
+      "acting" => %{"kind" => "person", "origin" => origin, "source_message_id" => source},
       "source_message_ids" => [source],
-      "session_id" => ctx.agent["router_session_id"],
-      "trusted_origin" => origin
+      "session_id" => ctx.agent["router_session_id"]
     }
 
     send_text = fn tool_call_id, params, sent ->
@@ -1521,10 +1509,13 @@ defmodule SalixIM.RouterConversationLogTest do
     assert followup["thread_root_message_id"] == input["message_id"]
 
     batched_context = %{
-      "source_message_id" => followup_source,
+      "acting" => %{
+        "kind" => "person",
+        "origin" => followup_origin,
+        "source_message_id" => followup_source
+      },
       "source_message_ids" => [source, followup_source],
       "session_id" => ctx.agent["router_session_id"],
-      "trusted_origin" => followup_origin,
       "trusted_origins" => [origin, followup_origin]
     }
 
@@ -1703,10 +1694,9 @@ defmodule SalixIM.RouterConversationLogTest do
              )
 
     context = %{
-      "source_message_id" => source,
+      "acting" => %{"kind" => "person", "origin" => origin, "source_message_id" => source},
       "source_message_ids" => [source],
-      "session_id" => ctx.agent["router_session_id"],
-      "trusted_origin" => origin
+      "session_id" => ctx.agent["router_session_id"]
     }
 
     {message, context}

@@ -1,0 +1,56 @@
+// comma_web: each page the address can start at lays out over the demo core, light and dark, and shows its page.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn start_page(page : String, dark : Bool) -> ui::Tester {
+  let b = start_app(page, Some(dark), false)
+  comma_ui::set_dark(Some(dark))
+  let t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1440.0, h=900.0, dark=dark, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  t
+}
+
+fn route_name(r : comma_app_state::Route) -> String {
+  match r {
+    comma_app_state::Route::Login => "login"
+    comma_app_state::Route::Home => "home"
+    comma_app_state::Route::Chat(_) => "chat"
+    comma_app_state::Route::Tasks(_, _, Some(_)) => "chat"
+    comma_app_state::Route::Tasks(_, _, None) => "tasks"
+    comma_app_state::Route::InboxOpen(_) => "inbox"
+    comma_app_state::Route::Place(comma_app_state::Nav::Inbox) => "inbox"
+    comma_app_state::Route::Place(comma_app_state::Nav::Drive) => "drive"
+    comma_app_state::Route::Place(comma_app_state::Nav::Plugins) => "plugins"
+    comma_app_state::Route::Place(comma_app_state::Nav::Apps) => "apps"
+    comma_app_state::Route::Place(comma_app_state::Nav::People) => "people"
+    comma_app_state::Route::Place(_) => "other"
+  }
+}
+
+test "every start page lays out over the demo core, light and dark" {
+  for page in ["login", "home", "chat", "tasks", "inbox", "drive", "plugins", "apps", "people", "settings"] {
+    for dark in [false, true] {
+      let t = start_page(page, dark)
+      debug_assert(t.drawn().length() > 0, page + ": something drawn")
+      debug_assert(t.scroll_faults().length() == 0, page + ": no scroll faults")
+      t.dispose()
+    }
+  }
+}
+
+test "the address names the page: route, and Settings open on Appearance" {
+  for page in ["login", "home", "chat", "tasks", "inbox", "drive", "plugins", "apps", "people"] {
+    let b = start_app(page, Some(false), false)
+    let got = route_name(b.model.route.get())
+    debug_assert(got == page, page + ": route " + got)
+    debug_assert(b.model.settings.get().is_none(), page + ": no Settings over it")
+  }
+  let s = start_app("settings", Some(false), false)
+  debug_assert(s.model.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "settings: Appearance open")
+  let u = start_app("nowhere", None, false)
+  debug_assert(route_name(u.model.route.get()) == "login", "an unknown page: sign-in")
+}

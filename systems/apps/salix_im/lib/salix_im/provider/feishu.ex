@@ -37,6 +37,7 @@ defmodule SalixIM.Provider.Feishu do
   @account_apis OperationRegistry.feishu_account_api_names()
   # Feishu takes these only from a person, so `account` names who.
   @person_apis ~w(feishu.request_doc_access)
+  @member_alias "feishu-member"
   @table_apis OperationRegistry.feishu_table_api_names()
   @document_apis OperationRegistry.worker_api_names("feishu") --
                    (@minutes_apis ++ @meeting_apis ++ @table_apis)
@@ -80,6 +81,11 @@ defmodule SalixIM.Provider.Feishu do
   def update_card(connect, message_id, card),
     do: Messages.update_card(connect, message_id, card, @region)
 
+  @doc "Takes back one card this app sent."
+  @spec delete_card(map(), String.t()) :: {:ok, map()} | {:error, term()}
+  def delete_card(connect, message_id),
+    do: Messages.delete_card(connect, message_id, @region)
+
   @doc """
   Who one person of this app's tenant is, for a person to recognise the
   account: `"name"`, `"email"` and `"workspace"` (the tenant's name). A read
@@ -115,6 +121,7 @@ defmodule SalixIM.Provider.Feishu do
       |> Map.put("__tool_call_id", scope[:tool_call_id])
 
     with :ok <- ensure_connected(connect),
+         params = member_params(connect, params),
          # Under strict Swarm governance only a lead's turn brings the bot
          # into a chat (`SalixIM.SwarmGovernance`).
          :ok <- SalixIM.SwarmGovernance.authorize_tool(connect, api),
@@ -151,6 +158,16 @@ defmodule SalixIM.Provider.Feishu do
 
   defp acting_connect(_agent_id, connect, _api, _params), do: {:ok, connect}
 
+  # A member connect (`member_only`, `SalixIM.Provider`, which admits only
+  # its operations) runs each of them as its member: whatever `account` the
+  # call names, even `app` or another person's alias, it becomes the
+  # member's. A privacy bot's personal connect names its person's own
+  # sign-in in `member_alias`.
+  defp member_params(%{"member_only" => true} = connect, params),
+    do: Map.put(params, "account", connect["member_alias"] || @member_alias)
+
+  defp member_params(_connect, params), do: params
+
   # ---- cloud documents, tables and Minutes ----
 
   defp do_call(agent_id, connect, api, params) when api in @document_apis,
@@ -172,6 +189,13 @@ defmodule SalixIM.Provider.Feishu do
     result =
       if api == "feishu.reply_text" do
         with :ok <- require_param(params, "message_id"),
+             {:ok, params} <-
+               SalixIM.OpenQuestionCards.resolve_assignee(
+                 :feishu,
+                 connect,
+                 params,
+                 {:reply_to, str(params["message_id"])}
+               ),
              {:ok, rendered} <- outbound_content(params),
              body <-
                rendered
@@ -182,10 +206,25 @@ defmodule SalixIM.Provider.Feishu do
                API.post(connect, "/im/v1/messages/#{segment(params["message_id"])}/reply", body),
              :ok <- maybe_record_thread_participation(connect, params, response),
              :ok <- maybe_record_reply_message(connect, params, response) do
+          SalixIM.OpenQuestionCards.lark_suite_opened(
+            :feishu,
+            connect,
+            params,
+            rendered,
+            response
+          )
+
           {:ok, response}
         end
       else
         with :ok <- require_param(params, "receive_id"),
+             {:ok, params} <-
+               SalixIM.OpenQuestionCards.resolve_assignee(
+                 :feishu,
+                 connect,
+                 params,
+                 if(receive_id_type(params) == "chat_id", do: str(params["receive_id"]))
+               ),
              {:ok, rendered} <- outbound_content(params),
              body <-
                rendered
@@ -200,6 +239,14 @@ defmodule SalixIM.Provider.Feishu do
                ) do
           if receive_id_type(params) == "chat_id",
             do: maybe_record_group_send_participation(connect, params["receive_id"], response)
+
+          SalixIM.OpenQuestionCards.lark_suite_opened(
+            :feishu,
+            connect,
+            params,
+            rendered,
+            response
+          )
 
           {:ok, response}
         end
@@ -1238,15 +1285,24 @@ defmodule SalixIM.Provider.Feishu do
         )
         |> Map.put("thread_id", if(source_chat?, do: str(origin["message_thread_id"]), else: ""))
 
-      with {:ok, rendered} <- outbound_content(card_params),
+      with {:ok, card_params} <-
+             SalixIM.OpenQuestionCards.resolve_assignee(
+               :feishu,
+               connect,
+               card_params,
+               if(id_type == "chat_id", do: receive_id)
+             ),
+           {:ok, rendered} <- outbound_content(card_params),
            body =
              maybe_put(
                rendered,
                "uuid",
                message_uuid("feishu.send_message", uuid_params(target, params))
              ),
-           :ok <- MessageRenderer.validate_request(body) do
-        post_message(connect, target, params, body)
+           :ok <- MessageRenderer.validate_request(body),
+           {:ok, sent} <- post_message(connect, target, params, body) do
+        SalixIM.OpenQuestionCards.lark_suite_opened(:feishu, connect, card_params, rendered, sent)
+        {:ok, sent}
       end
     end
   end

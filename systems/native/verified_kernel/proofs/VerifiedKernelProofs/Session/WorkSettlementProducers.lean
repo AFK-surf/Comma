@@ -95,11 +95,47 @@ theorem onboarding_events_ordinary {state output : Term} {results input journal 
     | (rename_i member; rcases member with ⟨rfl, rfl⟩)
     | rfl
 
+theorem resolutions_ordinary (sid outcome : Term) (keys : List Term) :
+    OrdinaryBatch (keys.map (fun key => Settlement.resolvedAs sid key outcome)) := by
+  intro event member
+  obtain ⟨_, _, rfl⟩ := List.mem_map.mp member
+  constructor
+  · simp +decide [Settlement.resolvedAs, BinaryKeys, b, Term.text, Term.isBinary]
+  · simp +decide [Settlement.resolvedAs, OrdinaryKind, Term.get, b, Term.text]
+
+theorem left_events_ordinary (sid outcome : Term) (open_ : List Term) :
+    OrdinaryBatch (Settlement.leftEvents sid open_ outcome) := by
+  intro event member
+  obtain ⟨_, _, rfl⟩ := List.mem_map.mp member
+  constructor
+  · simp +decide [Settlement.resolvedAs, BinaryKeys, b, Term.text, Term.isBinary]
+  · simp +decide [Settlement.resolvedAs, OrdinaryKind, Term.get, b, Term.text]
+
+theorem abandon_events_ordinary (sid intent repair : Term) :
+    OrdinaryBatch (Settlement.abandonEvents sid intent repair) := by
+  intro event member
+  simp only [Settlement.abandonEvents, List.mem_append] at member
+  rcases member with member | member <;> split at member <;>
+    simp only [List.mem_singleton, List.not_mem_nil] at member <;> subst event <;>
+    (constructor
+     · simp +decide [BinaryKeys, b, Term.text, Term.isBinary]
+     · simp +decide [OrdinaryKind, Term.get, b, Term.text])
+
+theorem without_wakes_raw {xs : List Term} (ids : List Term) (safe : RawOrdinaryBatch xs) :
+    RawOrdinaryBatch (ids.foldl (fun acc id => Settlement.withoutWake acc id) xs) := by
+  induction ids generalizing xs with
+  | nil => exact safe
+  | cons id rest ih =>
+    simp only [List.foldl_cons]
+    apply ih
+    unfold Settlement.withoutWake
+    exact raw_ordinary_filter safe _
+
 -- Keep branch splitting from simplifying the entire nested continuation.
 set_option backward.split false in
-theorem guard_settlement_events_ordinary {state result output : Term} {input journal rest : List Term}
+theorem guard_settlement_events_ordinary {state output : Term} {results input journal rest : List Term}
     (safe : RawOrdinaryBatch input)
-    (call : Settlement.guardSettlement state result input journal = .ok (output, rest)) :
+    (call : Settlement.guardSettlement state results input journal = .ok (output, rest)) :
     output = nil ∨ ∃ events, output = list events ∧ RawOrdinaryBatch events := by
   unfold Settlement.guardSettlement at call
   repeat' first
@@ -118,6 +154,10 @@ theorem guard_settlement_events_ordinary {state result output : Term} {input jou
   all_goals repeat' first
     | assumption
     | exact raw_ordinary_filter safe _
+    | (apply without_wakes_raw; simp only [raw_ordinary_append])
+    | exact (resolutions_ordinary _ _ _).raw
+    | exact (left_events_ordinary _ _ _).raw
+    | exact (abandon_events_ordinary _ _ _).raw
     | apply And.intro
     | exact ordinary_nil.raw
     | (apply OrdinaryBatch.raw

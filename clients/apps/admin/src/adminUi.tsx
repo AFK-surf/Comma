@@ -458,12 +458,14 @@ const statusLabels: Record<string, () => string> = {
   inactive: messages.admin_state_inactive,
   missing: messages.admin_state_missing,
   pending: messages.admin_state_pending,
+  planned: messages.admin_state_planned,
   provisioning: messages.admin_state_provisioning,
   ready: messages.admin_state_ready,
   rejected: messages.admin_state_rejected,
   revoked: messages.admin_state_revoked,
   started: messages.admin_state_started,
   succeeded: messages.admin_state_succeeded,
+  suspended: messages.admin_state_suspended,
   unknown: messages.admin_state_unknown,
 };
 
@@ -533,6 +535,7 @@ function statusColor(status: string): BadgeColor {
       return "gray";
     case "pending":
     case "started":
+    case "suspended":
       return "warning";
     case "failed":
     case "invalid":

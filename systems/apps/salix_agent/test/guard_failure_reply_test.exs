@@ -1,50 +1,48 @@
 defmodule SalixAgent.GuardFailureReplyTest do
   use SystemsClock.Case, async: true
 
-  alias SalixAgent.{InternalSession, TerminalReply}
+  alias SalixAgent.{InternalSession, ProviderReplyObligation}
   alias SalixAgent.InternalSession.State
 
   @source "telegram-request"
-  @call "guard-failure-call"
 
-  defp origin do
+  defp origin(source \\ @source) do
     %{
       "provider" => "telegram",
       "source_actor_type" => "provider_user",
-      "source_message_id" => @source,
+      "source_message_id" => source,
       "provider_context" => %{"connect_id" => "telegram", "chat_id" => "42"}
     }
   end
 
-  defp reply_binding do
+  defp delivery(id, origin) do
     %{
-      "kind" => "telegram",
-      "agent_id" => "agent",
-      "session_id" => "session",
-      "source_message_id" => @source,
-      "trusted_origin" => origin(),
-      "context_source_message_ids" => [@source],
-      "assistant_id" => 3,
-      "last_ack_message_id" => 0,
-      "tool_call_id" => @call,
-      "connect_id" => "telegram",
-      "chat_id" => "42",
-      "message_thread_id" => "",
-      "outcome" => "blocked"
+      "type" => "delivery",
+      "from_queue" => true,
+      "message_id" => id,
+      "role" => "user",
+      "source_message_id" => origin["source_message_id"],
+      "content" => "request #{id}",
+      "trusted_origin" => origin
     }
   end
 
-  defp exhausted do
-    InternalSession.open(%State{
-      agent_id: "agent",
-      session_id: "session",
-      next_message_id: 3,
-      messages: [
-        %{id: 1, seq: 1, role: "user", source_message_id: @source, trusted_origin: origin()},
-        %{id: 2, seq: 2, role: "assistant", content: "", tool_calls: []}
-      ],
-      last_seq: 2,
-      repeated_tool_result_streak: %{"count" => 5}
+  # A stopped activation of one person: their delivered request opens their
+  # ledger entry, an assistant round follows, and the repeated-result guard is
+  # exhausted.
+  defp exhausted(origin \\ origin()) do
+    delivered =
+      InternalSession.open(%State{agent_id: "agent", session_id: "session", next_message_id: 1})
+      |> InternalSession.apply_events([delivery(1, origin)])
+      |> InternalSession.export()
+
+    InternalSession.open(%{
+      delivered
+      | messages:
+          delivered.messages ++ [%{id: 2, seq: 2, role: "assistant", content: "", tool_calls: []}],
+        next_message_id: 3,
+        last_seq: 2,
+        repeated_tool_result_streak: %{"count" => 5}
     })
   end
 
@@ -77,7 +75,7 @@ defmodule SalixAgent.GuardFailureReplyTest do
          %{"provider_context" => %{"connect_id" => "wecom", "chat_id" => "user:peer"}},
          "im_api.wecom.send_message", %{"connect_id" => "wecom", "chat_id" => "user:peer"}}
       ] do
-    test "#{provider} cold guard recovery preserves and releases the next human request" do
+    test "#{provider} cold guard recovery notifies its person and leaves the next request queued" do
       origin =
         Map.merge(unquote(Macro.escape(destination)), %{
           "provider" => unquote(provider),
@@ -85,13 +83,8 @@ defmodule SalixAgent.GuardFailureReplyTest do
           "source_message_id" => @source
         })
 
-      state = InternalSession.export(exhausted())
-      [request, assistant] = state.messages
-      state = %{state | messages: [Map.put(request, :trusted_origin, origin), assistant]}
-      session = InternalSession.open(state)
-
       session =
-        InternalSession.apply_event(session, %{
+        InternalSession.apply_event(exhausted(origin), %{
           "type" => "queue_append",
           "queue_id" => 1,
           "kind" => "user_message",
@@ -107,11 +100,10 @@ defmodule SalixAgent.GuardFailureReplyTest do
         })
 
       {:ok, session} = InternalSession.load(InternalSession.persist(session))
-      assert InternalSession.materialize_pending_input_events(session) == {[], false, 0}
       assert InternalSession.query(session, :guard_disposition_pending?)
       assert "runtime_failure_reply" in InternalSession.query(session, :work_reasons)
 
-      {events, call, authorized} = prepare_notice(session)
+      {events, [call], authorized} = prepare_notice(session)
       refute authorized
       assert call["args"]["tool"] == unquote(operation)
 
@@ -119,13 +111,10 @@ defmodule SalixAgent.GuardFailureReplyTest do
                unquote(Macro.escape(route))
 
       assert State.validate_events(events) == :ok
-      binding = call["runtime_failure_reply"]
-      forged = put_in(binding, ["reply_target", "params", "connect_id"], "foreign")
-      assert InternalSession.query(session, :guard_failure_prepare, forged) == nil
 
       reserved = InternalSession.apply_events(session, events)
       {:ok, reserved} = InternalSession.load(InternalSession.persist(reserved))
-      assert InternalSession.query(reserved, :guard_failure_prepare, binding) == nil
+      assert InternalSession.query(reserved, :guard_failure_prepare, 4) == nil
       cleanup = InternalSession.query(reserved, :guard_failure_cleanup_events, {nil, 124})
       assert cleanup == []
       refusal = %{id: call["id"], name: unquote(operation), status: "guidance", error: true}
@@ -133,6 +122,7 @@ defmodule SalixAgent.GuardFailureReplyTest do
       assert State.validate_events(settlement) == :ok
       settled = InternalSession.apply_events(reserved, settlement)
       assert InternalSession.last_ack_message_id(settled) == 3
+      assert ProviderReplyObligation.pending(settled) == []
       assert length(InternalSession.get(settled, :input_queue)) == 1
       {next_events, true, _} = InternalSession.materialize_pending_input_events(settled)
       next = InternalSession.apply_events(settled, next_events)
@@ -141,32 +131,20 @@ defmodule SalixAgent.GuardFailureReplyTest do
     end
   end
 
-  defp attempted do
-    session = exhausted()
-    event = InternalSession.query(session, :guard_failure_prepare, reply_binding())
-    assert is_map(event)
-
-    InternalSession.apply_events(session, [
-      %{
-        "type" => "runtime_message",
-        "from_queue" => true,
-        "message_id" => 3,
-        "runtime_message_id" => @call,
-        "runtime_message_type" => "runtime_failure_reply",
-        "dedupe_key" => @call,
-        "summary" => "Runtime failure notice for the current source.",
-        "no_wake" => true
-      },
-      event
-    ])
+  # The stopped activation with its notice reserved and recorded.
+  defp attempted(session \\ exhausted()) do
+    {events, [call], _authorized} = prepare_notice(session)
+    {InternalSession.apply_events(session, events), call}
   end
 
-  defp result(status) do
+  defp result(call, status) do
     %{
-      id: @call,
+      id: call["id"],
       name: "im_api.telegram.send_message",
+      input: Jason.encode!(call["args"]["params"]),
       status: status,
-      error: status != "completed"
+      error: status != "completed",
+      content: ~s({"ok":true})
     }
   end
 
@@ -207,13 +185,13 @@ defmodule SalixAgent.GuardFailureReplyTest do
 
     assert InternalSession.query(running, :guard_disposition_pending?)
 
-    {events, call, _authorized} = prepare_notice(running)
+    {events, [call], _authorized} = prepare_notice(running)
 
     assert call["args"]["reply_mode"] == "progress"
     assert call["args"]["params"]["text"] =~ "out of Comma credits"
     reserved = InternalSession.apply_events(running, events)
     assert InternalSession.query(reserved, :guard_failure_cleanup_events, {nil, 123}) == []
-    receipt = %{result("guidance") | id: call["id"]}
+    receipt = result(call, "guidance")
     settlement = InternalSession.query(reserved, :guard_failure_settlement, {receipt, []})
     settled = InternalSession.apply_events(reserved, settlement)
     assert InternalSession.last_ack_message_id(settled) == 0
@@ -290,7 +268,7 @@ defmodule SalixAgent.GuardFailureReplyTest do
     assert InternalSession.query(session, :guard_disposition_pending?)
     assert InternalSession.activity_issue(session) == "model_unavailable"
 
-    {_events, call, _authorized} = prepare_notice(session)
+    {_events, [call], _authorized} = prepare_notice(session)
 
     assert call["args"]["reply_mode"] == "progress"
     assert call["args"]["params"]["text"] =~ "Choose another model in Settings > Model & API"
@@ -318,18 +296,20 @@ defmodule SalixAgent.GuardFailureReplyTest do
 
     assert InternalSession.activity_issue(session) == "quota_exhausted"
 
-    {_events, call, _authorized} = prepare_notice(session)
+    {_events, [call], _authorized} = prepare_notice(session)
 
     assert call["args"]["params"]["text"] =~ "has reached its usage limit. It resets on its own"
   end
 
   test "a committed attempt consumes its budget and failure ends only its activation" do
-    session = attempted()
-    assert InternalSession.query(session, :guard_failure_prepare, reply_binding()) == nil
+    {session, call} = attempted()
+    assert InternalSession.query(session, :guard_failure_prepare, 4) == nil
 
-    events = InternalSession.query(session, :guard_failure_settlement, {result("guidance"), []})
+    events =
+      InternalSession.query(session, :guard_failure_settlement, {result(call, "guidance"), []})
+
     assert State.validate_events(events) == :ok
-    assert TerminalReply.settled?(events)
+    assert InternalSession.settlement_completed?(events)
     refute Enum.any?(events, &(&1["kind"] == "terminal_reply_delivered"))
     fact = Enum.find(events, &(&1["kind"] == "runtime_failure_reply_settled"))
     assert fact["event"]["notification_outcome"] == "refused"
@@ -338,28 +318,26 @@ defmodule SalixAgent.GuardFailureReplyTest do
     settled = InternalSession.apply_events(session, events)
     assert InternalSession.last_ack_message_id(settled) == 3
     assert InternalSession.get(settled, :runtime_failure_reply) == nil
+    assert ProviderReplyObligation.pending(settled) == []
     refute InternalSession.query(settled, :needs_transcript_continuation?)
 
-    assert InternalSession.query(settled, :guard_failure_settlement, {result("guidance"), []}) ==
+    assert InternalSession.query(
+             settled,
+             :guard_failure_settlement,
+             {result(call, "guidance"), []}
+           ) ==
              nil
   end
 
   for target? <- [false, true] do
     test "local failure with target=#{target?} preserves foreign accepted work and queued input" do
-      state = InternalSession.export(exhausted())
-      [request, assistant] = state.messages
+      origin =
+        if unquote(target?),
+          do: origin(),
+          else: Map.delete(origin(), "provider_context")
 
       session =
-        InternalSession.open(%{
-          state
-          | messages: [
-              if(unquote(target?), do: request, else: Map.delete(request, :trusted_origin)),
-              assistant
-            ]
-        })
-
-      session =
-        InternalSession.apply_events(session, [
+        InternalSession.apply_events(exhausted(origin), [
           %{
             "type" => "async_tool_call_started",
             "tool_call_id" => "foreign-work",
@@ -383,41 +361,64 @@ defmodule SalixAgent.GuardFailureReplyTest do
           }
         ])
 
+      # A person with a reply destination gets the notice; one without is unreachable.
       events = InternalSession.query(session, :guard_failure_local_settlement)
-      assert is_list(events)
-      settled = InternalSession.apply_events(session, events)
 
-      assert InternalSession.get(settled, :input_queue) ==
-               InternalSession.get(session, :input_queue)
+      if unquote(target?) do
+        assert events == nil
+      else
+        assert is_list(events)
+        settled = InternalSession.apply_events(session, events)
 
-      assert InternalSession.get(settled, :messages) == InternalSession.get(session, :messages)
+        assert InternalSession.get(settled, :input_queue) ==
+                 InternalSession.get(session, :input_queue)
 
-      assert {:ok, %{"status" => "running"}} =
-               InternalSession.lookup_async_call(settled, "foreign-work")
+        assert InternalSession.get(settled, :messages) == InternalSession.get(session, :messages)
 
-      assert InternalSession.last_ack_message_id(settled) == 2
-      {next_events, true, _} = InternalSession.materialize_pending_input_events(settled)
-      next = InternalSession.apply_events(settled, next_events)
-      assert "next" in InternalSession.query(next, :current_source_ids)
+        assert {:ok, %{"status" => "running"}} =
+                 InternalSession.lookup_async_call(settled, "foreign-work")
+
+        assert InternalSession.last_ack_message_id(settled) == 2
+
+        assert Enum.any?(
+                 events,
+                 &(&1["type"] == "provider_reply_obligation_resolved" and
+                     &1["outcome"] == "unreachable")
+               )
+
+        {next_events, true, _} = InternalSession.materialize_pending_input_events(settled)
+        next = InternalSession.apply_events(settled, next_events)
+        assert "next" in InternalSession.query(next, :current_source_ids)
+      end
     end
   end
 
-  test "successful failure notification uses the ordinary blocked settlement" do
-    session = attempted()
+  test "a delivered notice answers its person and settles the stopped activation" do
+    {session, call} = attempted()
+    delivered = result(call, "completed")
+    # The provider seam's egress fact of the delivered notice.
+    answered = [
+      InternalSession.provider_egress_event(
+        "session",
+        delivered.name,
+        Jason.decode!(delivered.input),
+        nil,
+        delivered.id
+      )
+    ]
 
-    events =
-      TerminalReply.settle(session, %{terminal_reply: reply_binding()}, result("completed"), [])
-
-    delivered = Enum.find(events, &(&1["kind"] == "terminal_reply_delivered"))
-    assert delivered["event"]["outcome"] == "blocked"
+    events = InternalSession.query(session, :guard_failure_settlement, {delivered, answered})
+    fact = Enum.find(events, &(&1["kind"] == "runtime_failure_reply_settled"))
+    assert fact["event"]["notification_outcome"] == "delivered"
     settled = InternalSession.apply_events(session, events)
     assert InternalSession.last_ack_message_id(settled) == 3
     assert InternalSession.get(settled, :runtime_failure_reply) == nil
   end
 
   test "unknown delivery survives archive and cold snapshot without another dispatch" do
-    session = attempted()
+    {session, _call} = attempted()
     seq = InternalSession.get(session, :last_seq)
+    attempt = InternalSession.get(session, :runtime_failure_reply)
 
     archived =
       InternalSession.apply_events(session, [
@@ -433,8 +434,8 @@ defmodule SalixAgent.GuardFailureReplyTest do
 
     assert InternalSession.get(archived, :messages) == []
     {:ok, reloaded} = InternalSession.load(InternalSession.persist(archived))
-    assert InternalSession.get(reloaded, :runtime_failure_reply) == reply_binding()
-    assert InternalSession.query(reloaded, :guard_failure_prepare, reply_binding()) == nil
+    assert InternalSession.get(reloaded, :runtime_failure_reply) == attempt
+    assert InternalSession.query(reloaded, :guard_failure_prepare, 4) == nil
 
     events = InternalSession.query(reloaded, :guard_failure_settlement, {nil, []})
     fact = Enum.find(events, &(&1["kind"] == "runtime_failure_reply_settled"))
@@ -443,38 +444,28 @@ defmodule SalixAgent.GuardFailureReplyTest do
     refute Enum.any?(events, &(&1["type"] == "assistant"))
   end
 
-  test "later human input remains unacknowledged after the earlier failed attempt" do
-    session =
-      InternalSession.apply_events(attempted(), [
-        %{
-          "type" => "delivery",
-          "from_queue" => true,
-          "message_id" => 4,
-          "role" => "user",
-          "source_message_id" => "next",
-          "content" => "next request",
-          "trusted_origin" => Map.put(origin(), "source_message_id", "next")
-        }
-      ])
+  test "the same person's later input is not answered by the earlier notice" do
+    {attempted, _call} = attempted()
+    session = InternalSession.apply_events(attempted, [delivery(4, origin("next"))])
 
     events = InternalSession.query(session, :guard_failure_settlement, {nil, []})
     settled = InternalSession.apply_events(session, events)
     assert InternalSession.last_ack_message_id(settled) == 3
     assert Enum.any?(InternalSession.get(settled, :messages), &(&1[:source_message_id] == "next"))
+    assert [%{"source_message_ids" => ["next"]}] = ProviderReplyObligation.pending(settled)
   end
 
-  test "foreign destinations and unrelated running work cannot gain guard authority" do
-    session = exhausted()
-
-    for forged <- [
-          Map.put(reply_binding(), "chat_id", "other"),
-          Map.put(reply_binding(), "source_message_id", "other")
-        ] do
-      assert InternalSession.query(session, :guard_failure_prepare, forged) == nil
-    end
-
+  test "a guard cancels only the running work of its own activation" do
     running =
-      InternalSession.apply_events(session, [
+      InternalSession.apply_events(exhausted(), [
+        %{
+          "type" => "async_tool_call_started",
+          "tool_call_id" => "own",
+          "tool_name" => "env.exec",
+          "status" => "running",
+          "trusted_origin" => origin(),
+          "trusted_origin_source_message_ids" => [@source]
+        },
         %{
           "type" => "async_tool_call_started",
           "tool_call_id" => "foreign",
@@ -485,7 +476,7 @@ defmodule SalixAgent.GuardFailureReplyTest do
         }
       ])
 
-    assert InternalSession.query(running, :guard_failure_cleanup_targets) == nil
+    assert InternalSession.query(running, :guard_failure_cleanup_targets) == ["own"]
   end
 
   # The kernel's failure notice: the reserved events, the notice call, and

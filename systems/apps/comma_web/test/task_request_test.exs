@@ -563,12 +563,14 @@ defmodule CommaWeb.TaskRequestTest do
       session_id: SalixStore.Ids.new_session_id(),
       tool_call_id: "call-link-1",
       group_id: group,
-      trusted_origin: %{
-        "provider" => "slack",
-        "source_message_id" => "msg_1",
-        "principal_ref" => %{"connect_id" => "con_slack", "subject_id" => "U123"},
-        "provider_context" => %{"sender_name" => "Sam"}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "slack",
+           "source_message_id" => "msg_1",
+           "principal_ref" => %{"connect_id" => "con_slack", "subject_id" => "U123"},
+           "provider_context" => %{"sender_name" => "Sam"}
+         }, nil}
     }
 
     # Not linked yet: the link goes to the Slack user privately, never to the
@@ -680,7 +682,10 @@ defmodule CommaWeb.TaskRequestTest do
              |> expect_status(200)
 
     # Another chat user is not the linked one.
-    other = put_in(ctx, [:trusted_origin, "principal_ref", "subject_id"], "U999")
+    other =
+      update_in(ctx, [:acting], fn {kind, origin, source} ->
+        {kind, put_in(origin, ["principal_ref", "subject_id"], "U999"), source}
+      end)
 
     assert {:link_required, %{"link_id" => _}} =
              CommaWeb.TaskRequestTools.send_request(args, other)
@@ -690,7 +695,7 @@ defmodule CommaWeb.TaskRequestTest do
     # A Comma user is the requester only in their own Workspace.
     stranger = %{
       group_id: owner.workspace["default_group_id"],
-      trusted_origin: %{"principal_ref" => %{"subject_id" => sender.user["id"]}}
+      acting: {:person, %{"principal_ref" => %{"subject_id" => sender.user["id"]}}, nil}
     }
 
     assert {:error, :requester_unknown} = CommaWeb.TaskRequestTools.targets(stranger)
@@ -747,13 +752,15 @@ defmodule CommaWeb.TaskRequestTest do
     ctx = %{
       group_id: group,
       tenant_id: SalixStore.Ids.tenant_id_from_group!(group),
-      trusted_origin: %{
-        "provider" => "slack",
-        "agent_group_id" => group,
-        "source_message_id" => "msg_org_1",
-        "principal_ref" => %{"connect_id" => "con_org", "subject_id" => "U_ORG"},
-        "provider_context" => %{"connect_id" => "con_org", "channel_id" => "C_TEAM"}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "slack",
+           "agent_group_id" => group,
+           "source_message_id" => "msg_org_1",
+           "principal_ref" => %{"connect_id" => "con_org", "subject_id" => "U_ORG"},
+           "provider_context" => %{"connect_id" => "con_org", "channel_id" => "C_TEAM"}
+         }, nil}
     }
 
     # The organization is asked with the link marked unconfirmed, and wants
@@ -801,13 +808,15 @@ defmodule CommaWeb.TaskRequestTest do
       %{
         group_id: group,
         tenant_id: SalixStore.Ids.tenant_id_from_group!(group),
-        trusted_origin: %{
-          "provider" => provider,
-          "agent_group_id" => group,
-          "source_message_id" => "msg_" <> subject,
-          "principal_ref" => %{"connect_id" => connect, "subject_id" => subject},
-          "provider_context" => Map.put(context, "connect_id", connect)
-        }
+        acting:
+          {:person,
+           %{
+             "provider" => provider,
+             "agent_group_id" => group,
+             "source_message_id" => "msg_" <> subject,
+             "principal_ref" => %{"connect_id" => connect, "subject_id" => subject},
+             "provider_context" => Map.put(context, "connect_id", connect)
+           }, nil}
       }
     end
 
@@ -933,13 +942,15 @@ defmodule CommaWeb.TaskRequestTest do
     ctx = %{
       group_id: group,
       tenant_id: SalixStore.Ids.tenant_id_from_group!(group),
-      trusted_origin: %{
-        "provider" => "feishu",
-        "agent_group_id" => group,
-        "source_message_id" => "msg_before",
-        "principal_ref" => %{"connect_id" => "con_fs", "subject_id" => "ou_before"},
-        "provider_context" => %{"connect_id" => "con_fs", "chat_id" => "oc_team"}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "feishu",
+           "agent_group_id" => group,
+           "source_message_id" => "msg_before",
+           "principal_ref" => %{"connect_id" => "con_fs", "subject_id" => "ou_before"},
+           "provider_context" => %{"connect_id" => "con_fs", "chat_id" => "oc_team"}
+         }, nil}
     }
 
     assert {:error, :bft_subsystem_unavailable} = CommaWeb.TaskRequestTools.targets(ctx)
@@ -971,12 +982,14 @@ defmodule CommaWeb.TaskRequestTest do
 
     ctx = %{
       group_id: SalixStore.Ids.new_group_id(SalixAgent.TestSupport.new_tenant_id()),
-      trusted_origin: %{
-        "provider" => "slack",
-        "source_message_id" => "msg_self_1",
-        "principal_ref" => %{"connect_id" => "con_slack", "subject_id" => "U_SELF"},
-        "provider_context" => %{"sender_name" => "Me"}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "slack",
+           "source_message_id" => "msg_self_1",
+           "principal_ref" => %{"connect_id" => "con_slack", "subject_id" => "U_SELF"},
+           "provider_context" => %{"sender_name" => "Me"}
+         }, nil}
     }
 
     assert {:link_required, _waiting} = CommaWeb.TaskRequestTools.targets(ctx)
@@ -1023,7 +1036,7 @@ defmodule CommaWeb.TaskRequestTest do
     # A Comma user is in their own Workspace already: no own target there.
     own_router = %{
       group_id: me.workspace["default_group_id"],
-      trusted_origin: %{"principal_ref" => %{"subject_id" => me.user["id"]}}
+      acting: {:person, %{"principal_ref" => %{"subject_id" => me.user["id"]}}, nil}
     }
 
     assert {:ok, %{"targets" => []}} = CommaWeb.TaskRequestTools.targets(own_router)
@@ -1042,20 +1055,22 @@ defmodule CommaWeb.TaskRequestTest do
 
       ctx = %{
         group_id: router_group,
-        trusted_origin: %{
-          "provider" => provider,
-          "agent_group_id" => router_group,
-          "source_message_id" => "msg_#{provider}_1",
-          "principal_ref" => %{"connect_id" => connect, "subject_id" => "ou_me"},
-          "provider_context" => %{
-            "connect_id" => connect,
-            "chat_id" => "oc_team",
-            "chat_type" => "group",
-            "message_id" => "om_ask",
-            "root_message_id" => "om_root",
-            "tenant_key" => "tenant_1"
-          }
-        }
+        acting:
+          {:person,
+           %{
+             "provider" => provider,
+             "agent_group_id" => router_group,
+             "source_message_id" => "msg_#{provider}_1",
+             "principal_ref" => %{"connect_id" => connect, "subject_id" => "ou_me"},
+             "provider_context" => %{
+               "connect_id" => connect,
+               "chat_id" => "oc_team",
+               "chat_type" => "group",
+               "message_id" => "om_ask",
+               "root_message_id" => "om_root",
+               "tenant_key" => "tenant_1"
+             }
+           }, nil}
       }
 
       # With no connect to ask, the link still works; it only says less.
@@ -1156,19 +1171,21 @@ defmodule CommaWeb.TaskRequestTest do
 
       ctx = %{
         group_id: cft["default_group_id"],
-        trusted_origin: %{
-          "provider" => "lark",
-          "agent_group_id" => cft["default_group_id"],
-          "source_message_id" => "msg_report",
-          "principal_ref" => %{"connect_id" => "con_lark", "subject_id" => "ou_me"},
-          "provider_context" => %{
-            "connect_id" => "con_lark",
-            "chat_id" => "oc_team",
-            "chat_type" => "group",
-            "message_id" => "om_ask",
-            "tenant_key" => "tenant_1"
-          }
-        }
+        acting:
+          {:person,
+           %{
+             "provider" => "lark",
+             "agent_group_id" => cft["default_group_id"],
+             "source_message_id" => "msg_report",
+             "principal_ref" => %{"connect_id" => "con_lark", "subject_id" => "ou_me"},
+             "provider_context" => %{
+               "connect_id" => "con_lark",
+               "chat_id" => "oc_team",
+               "chat_type" => "group",
+               "message_id" => "om_ask",
+               "tenant_key" => "tenant_1"
+             }
+           }, nil}
       }
 
       {:link_required, _waiting} = CommaWeb.TaskRequestTools.targets(ctx)
@@ -1327,7 +1344,9 @@ defmodule CommaWeb.TaskRequestTest do
       assert {:ok, %{"status" => "sent"}} =
                CommaWeb.TaskRequestTools.send_request(
                  %{"workspace_id" => c.me.workspace["id"], "content" => "Book the room"},
-                 put_in(c.ctx.trusted_origin["source_message_id"], "msg_report_2").ctx
+                 update_in(c.ctx.acting, fn {kind, origin, _source} ->
+                   {kind, Map.put(origin, "source_message_id", "msg_report_2"), "msg_report_2"}
+                 end).ctx
                )
 
       %{"data" => incoming} = req(c.me, :get, c.incoming) |> expect_status(200)
@@ -1409,7 +1428,9 @@ defmodule CommaWeb.TaskRequestTest do
       assert {:ok, %{"status" => "sent"}} =
                CommaWeb.TaskRequestTools.send_request(
                  %{"workspace_id" => c.me.workspace["id"], "content" => "Book the room"},
-                 put_in(c.ctx.trusted_origin["source_message_id"], "msg_report_2").ctx
+                 update_in(c.ctx.acting, fn {kind, origin, _source} ->
+                   {kind, Map.put(origin, "source_message_id", "msg_report_2"), "msg_report_2"}
+                 end).ctx
                )
 
       %{"data" => incoming} = req(c.me, :get, c.incoming) |> expect_status(200)
@@ -1623,21 +1644,23 @@ defmodule CommaWeb.TaskRequestTest do
 
     ctx = %{
       group_id: router_group,
-      trusted_origin: %{
-        "provider" => "slack",
-        "agent_group_id" => router_group,
-        "source_message_id" => "msg_source_1",
-        "principal_ref" => %{"connect_id" => "con_slack", "subject_id" => "U_SOURCE"},
-        "provider_context" => %{
-          "connect_id" => "con_slack",
-          "workspace_id" => "T1",
-          "channel_id" => "C1",
-          "thread_ts" => "1793340585.511769",
-          "message_ts" => "1793340666.765819",
-          "user_id" => "U_SOURCE",
-          "sender_name" => "Me"
-        }
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "slack",
+           "agent_group_id" => router_group,
+           "source_message_id" => "msg_source_1",
+           "principal_ref" => %{"connect_id" => "con_slack", "subject_id" => "U_SOURCE"},
+           "provider_context" => %{
+             "connect_id" => "con_slack",
+             "workspace_id" => "T1",
+             "channel_id" => "C1",
+             "thread_ts" => "1793340585.511769",
+             "message_ts" => "1793340666.765819",
+             "user_id" => "U_SOURCE",
+             "sender_name" => "Me"
+           }
+         }, nil}
     }
 
     assert {:link_required, _waiting} = CommaWeb.TaskRequestTools.targets(ctx)
@@ -1767,11 +1790,13 @@ defmodule CommaWeb.TaskRequestTest do
 
     ctx = %{
       group_id: SalixStore.Ids.new_group_id(SalixAgent.TestSupport.new_tenant_id()),
-      trusted_origin: %{
-        "provider" => "slack",
-        "source_message_id" => "msg_auto_1",
-        "principal_ref" => %{"connect_id" => "con_slack", "subject_id" => "U_AUTO"}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "slack",
+           "source_message_id" => "msg_auto_1",
+           "principal_ref" => %{"connect_id" => "con_slack", "subject_id" => "U_AUTO"}
+         }, nil}
     }
 
     args = %{"workspace_id" => me.workspace["id"], "content" => "List my todos for today"}
@@ -2702,13 +2727,15 @@ defmodule CommaWeb.TaskRequestTest do
         %{
           group_id: group,
           tenant_id: SalixStore.Ids.tenant_id_from_group!(group),
-          trusted_origin: %{
-            "provider" => provider,
-            "agent_group_id" => group,
-            "source_message_id" => "msg_" <> subject,
-            "principal_ref" => %{"connect_id" => connect, "subject_id" => subject},
-            "provider_context" => Map.put(context, "connect_id", connect)
-          }
+          acting:
+            {:person,
+             %{
+               "provider" => provider,
+               "agent_group_id" => group,
+               "source_message_id" => "msg_" <> subject,
+               "principal_ref" => %{"connect_id" => connect, "subject_id" => subject},
+               "provider_context" => Map.put(context, "connect_id", connect)
+             }, nil}
         }
       end
 

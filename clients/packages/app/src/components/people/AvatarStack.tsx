@@ -111,17 +111,21 @@ export function AvatarStack({
   people,
   size = "xs",
   surface = "panel",
+  total,
 }: {
   /** Faces added or taken out after it first shows grow in or shrink away. */
   animate?: boolean;
   /** Past this many, the last face is a count of the rest. */
   max?: number;
   people: readonly Face[];
+  /** How many there are when `people` names only some of them (a Task's first faces): the count says the rest. */
+  total?: number | undefined;
   size?: StackSize;
   surface?: Surface;
 }) {
-  const shownPeople = people.length > max ? people.slice(0, max - 1) : people;
-  const rest = people.length - shownPeople.length;
+  const count = Math.max(total ?? 0, people.length);
+  const shownPeople = count > max ? people.slice(0, max - 1) : people;
+  const rest = count - shownPeople.length;
   const { items, settle } = usePresence(shownPeople, animate);
   // Every face overlaps the one before it, the first one the stack's own inset: none changes its overlap when a
   // face beside it comes or goes, so nothing jumps.

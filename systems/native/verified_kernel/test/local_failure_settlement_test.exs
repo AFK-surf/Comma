@@ -32,26 +32,37 @@ defmodule SalixVerifiedKernel.LocalFailureSettlementTest do
     assert fact["event"]["outcome"] == "blocked"
   end
 
-  test "non-runaway fallback cannot abandon blocking cards or pending visible commits" do
-    for patch <- [
-          %{
-            provider_reply_obligations: %{
-              "card" => %{
-                "kind" => "task_card",
-                "provider" => "slack",
-                "conversation_id" => "task"
-              }
-            }
-          },
-          %{visible_reply_intent: %{"idempotency_key" => "pending", "scope" => %{}}}
-        ] do
-      assert Session.query(stopped(patch), :guard_failure_local_settlement) == nil
-    end
+  test "a stopped activation abandons its owed Task cards, but waits for a pending visible commit" do
+    card = %{
+      activation_sources: %{
+        "card" => %{
+          "key" => "card",
+          "kind" => "task_card",
+          "provider" => "slack",
+          "conversation_id" => "task"
+        }
+      }
+    }
+
+    events = Session.query(stopped(card), :guard_failure_local_settlement)
+
+    assert [%{"obligation_key" => "card", "outcome" => "abandoned"}] =
+             Enum.filter(events, &(&1["type"] == "provider_reply_obligation_resolved"))
+
+    pending = %{visible_reply_intent: %{"idempotency_key" => "pending", "scope" => %{}}}
+    assert Session.query(stopped(pending), :guard_failure_local_settlement) == nil
   end
 
-  test "runaway uses its existing stronger retirement path, never the local fallback" do
-    state = stopped(%{runaway_unsettled_streak: %{"count" => 2}})
-    assert Session.query(state, :guard_failure_local_settlement) == nil
-    assert is_list(Session.query(state, :runaway_retirement))
+  test "runaway settles through the same disposition and also abandons a pending visible commit" do
+    state =
+      stopped(%{
+        runaway_unsettled_streak: %{"count" => 2},
+        repeated_tool_result_streak: nil,
+        visible_reply_intent: %{"idempotency_key" => "pending", "scope" => %{}}
+      })
+
+    events = Session.query(state, :guard_failure_local_settlement)
+    assert Enum.any?(events, &(&1["type"] == "visible_reply_aborted"))
+    assert Enum.any?(events, &(&1["kind"] == "runtime_runaway_retired"))
   end
 end

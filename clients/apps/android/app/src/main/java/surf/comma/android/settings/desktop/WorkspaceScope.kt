@@ -76,8 +76,16 @@ internal class WorkspaceScope(
         return value
     }
 
-    /** One command at a time, its failure said as the page's error. Null when it did not go through. */
-    suspend fun perform(name: String, params: JSONObject = JSONObject(), workspaceParameter: Boolean = true): Done? {
+    /**
+     * One command at a time, its failure said as the page's error. Null when it did not go through. [refusal] words a
+     * refusal this page knows better than the shared wording (null keeps that).
+     */
+    suspend fun perform(
+        name: String,
+        params: JSONObject = JSONObject(),
+        workspaceParameter: Boolean = true,
+        refusal: (CoreError) -> PageError? = { null },
+    ): Done? {
         if (!current || busy) return null
         busy = true
         error = null
@@ -86,7 +94,7 @@ internal class WorkspaceScope(
         } catch (e: CancellationException) {
             return null
         } catch (e: Exception) {
-            if (current) error = describe(e)
+            if (current) error = (e as? CoreError)?.let(refusal) ?: describe(e)
             return null
         } finally {
             busy = false

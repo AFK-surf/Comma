@@ -715,11 +715,16 @@ defmodule CommaWeb.RecommendationSourceCollector do
 
   # Only the member can fix these, by reconnecting the source in Plugins: the
   # grant lacks a scope, or the provider rejects or revoked the token.
+  defp failure_class(:reauthorization_required), do: "reconnect"
+
   defp failure_class({:member_provider_error, code}) when code in @reconnect_codes,
     do: "reconnect"
 
   defp failure_class({kind, 401}) when kind in [:member_provider_http, :oauth_provider_http],
     do: "reconnect"
+
+  defp failure_class({:missing_oauth, reason}) when is_binary(reason),
+    do: failure_class(reason)
 
   defp failure_class(reason) when is_binary(reason) do
     if String.contains?(reason, @reconnect_credential_errors), do: "reconnect", else: "read"

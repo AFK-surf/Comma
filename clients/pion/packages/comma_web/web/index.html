@@ -1,0 +1,106 @@
+<!doctype html>
+<!--
+  Comma in the browser: Invar's Web host page (AFK-surf/invar web/index.html) with Comma's faces. scripts/build-web.sh
+  puts it beside comma_web.wasm, Invar's host.js, pion_host_bridge.mjs and pion_wasm_rt_web.min.mjs, and fonts/.
+  Inter is face 1 (hostapi::face_ui), Geist Mono face 3 (hostapi::face_code); both load before the first frame.
+  For automation: window.__invarReady (true after the first frame), window.__bootError, window.__perf.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" href="data:,">
+<title>Comma</title>
+<link rel="preload" href="./comma_web.wasm" as="fetch" crossorigin>
+<link rel="preload" href="./fonts/InterVariable.woff2" as="fetch" crossorigin>
+<link rel="preload" href="./fonts/GeistMono-Variable.woff2" as="fetch" crossorigin>
+<link rel="modulepreload" href="./pion_wasm_rt_web.min.mjs">
+<style>
+:root{--b:#141414;--f:#fff8}
+@media(prefers-color-scheme:light){:root:not(.d){--b:#fff;--f:#0007}}
+:root.l{--b:#fff;--f:#0007}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--b);overscroll-behavior:none;-webkit-tap-highlight-color:transparent}
+#c,#boot,#ime{position:fixed}
+#c,#boot{inset:0}
+#boot{display:grid;place-items:center;font:14px system-ui;color:var(--f);pointer-events:none}
+#c{width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+#ime{left:0;top:0;width:2px;height:20px;opacity:0;padding:0;border:0;resize:none;white-space:pre;overflow-wrap:normal;overflow:hidden;font-size:16px;color:#0000;background:0;outline:0;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<textarea id="ime"></textarea>
+<div id="boot">Comma</div>
+<noscript>Comma needs JavaScript and WebGL2.</noscript>
+<script src="./host.js"></script>
+<script type="module">
+import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
+import { attachHostBridge } from "./pion_host_bridge.mjs";
+
+const q = new URLSearchParams(location.search);
+const boot = document.getElementById("boot");
+const now = () => performance.now();
+const since = (t) => +(now() - t).toFixed(2);
+const dark = q.get("dark");
+if (dark === "0" || dark === "1") document.documentElement.className = dark === "1" ? "d" : "l";
+
+const perf = (window.__perf = { wasmFetchMs: 0, compileInstantiateMs: 0, fontsMs: 0, firstFrameMs: 0, navToFirstFrameMs: 0, wasmBytes: 0, memoryMB: 0, frameCount: 0, frameTimesMs: [] });
+window.__invarReady = false;
+const rt = (window.__pionRt = createPionRuntime({ print: console.log, println: console.log, eprintln: console.error }));
+const memoryMB = () => +((rt.getMemory()?.buffer.byteLength || 0) / (1 << 20)).toFixed(2);
+const bridge = (window.__hostBridge = attachHostBridge(rt, {
+  onFirstFrame(ms) {
+    perf.firstFrameMs = ms;
+    perf.navToFirstFrameMs = since(0);
+    perf.memoryMB = memoryMB();
+    window.__invarReady = true;
+    boot?.remove();
+  },
+  onFrame() {
+    perf.frameCount++;
+    perf.frameTimesMs = bridge.frameTimes;
+    perf.memoryMB = memoryMB();
+  },
+}));
+
+// A face's file, added before the first frame so no word is first drawn in another face.
+const face = (id, url) =>
+  fetch(url)
+    .then((r) => (r.ok ? r.arrayBuffer() : null))
+    .then((a) => a && window.__mbhost?.faceAddAsync?.(id, a, 0))
+    .catch(() => false);
+
+(async () => {
+  const t0 = now();
+  let t = t0;
+  const fonts = Promise.all([face(1, "./fonts/InterVariable.woff2"), face(3, "./fonts/GeistMono-Variable.woff2")]).then((ok) => {
+    perf.fontsMs = since(t0);
+    return ok;
+  });
+  const res = await fetch("./comma_web.wasm");
+  if (!res.ok) throw Error("comma_web.wasm: " + res.status);
+  perf.wasmFetchMs = since(t0);
+  perf.wasmBytes = +res.headers.get("content-length") || 0;
+  let inst;
+  try {
+    t = now();
+    inst = (await WebAssembly.instantiateStreaming(res.clone(), rt.imports)).instance;
+  } catch {
+    const bytes = await res.arrayBuffer();
+    perf.wasmBytes = bytes.byteLength;
+    t = now();
+    inst = (await WebAssembly.instantiate(bytes, rt.imports)).instance;
+  }
+  perf.compileInstantiateMs = since(t);
+  await fonts;
+  rt.bindExports(inst.exports);
+  perf.memoryMB = memoryMB();
+  window.__pionInstance = inst;
+  inst.exports.main ? inst.exports.main(0, 0n) : inst.exports._start?.();
+})().catch((e) => {
+  window.__bootError = String(e?.stack || e);
+  if (boot) boot.textContent = "Error: " + (e?.message || e);
+});
+</script>
+</body>
+</html>

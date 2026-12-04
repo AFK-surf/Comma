@@ -423,3 +423,148 @@ it("preserves an isolated collaborative task groupId from the projected list", a
   );
   unmount();
 });
+
+it("docks workspace needs_review and escalated Station/Code tasks on Home without leaking non-review or other-workspace tasks", async () => {
+  const stationReviewId = "station:gt1:42";
+  const stationEscalatedId = "station:gt1:43";
+  let currentList: ProductInboxListResult = {
+    activeWorkspaceId: "wsp_home",
+    source: "live-sync",
+    items: [
+      {
+        id: stationReviewId,
+        conversationId: stationReviewId,
+        groupId: "group",
+        kind: "agent_task",
+        workspaceId: "wsp_home",
+        workspaceName: "Home",
+        source: "station.chat",
+        status: "ready_for_review",
+        title: "Optimize Code task modal repo loading",
+        updatedAt: 100,
+        archiveVersion: 100,
+        unsupported: ["comma"],
+      },
+      {
+        id: stationEscalatedId,
+        conversationId: stationEscalatedId,
+        groupId: "group",
+        kind: "agent_task",
+        workspaceId: "wsp_home",
+        workspaceName: "Home",
+        source: "station.chat",
+        status: "escalated",
+        title: "Need approval for schema cutover",
+        updatedAt: 105,
+        archiveVersion: 105,
+        unsupported: ["comma"],
+      },
+      {
+        id: "cnv_running_other",
+        conversationId: "cnv_running_other",
+        groupId: "group",
+        kind: "agent_task",
+        workspaceId: "wsp_home",
+        workspaceName: "Home",
+        source: "salix.conversation",
+        status: "in_progress",
+        title: "Background build",
+        updatedAt: 110,
+      },
+      {
+        id: "cnv_done_other",
+        conversationId: "cnv_done_other",
+        groupId: "group",
+        kind: "agent_task",
+        workspaceId: "wsp_home",
+        workspaceName: "Home",
+        source: "salix.conversation",
+        status: "completed",
+        title: "Finished cleanup",
+        updatedAt: 115,
+      },
+    ],
+  };
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "tasks" && topic.hosted === "1" ? currentList : undefined,
+  });
+
+  const { result, rerender, unmount } = renderHook(
+    ({ enabled, workspaceId }: { enabled: boolean; workspaceId: string }) =>
+      useChatCreatedTasks({
+        groupId: "group",
+        messages: [],
+        workspaceReview: { enabled, workspaceId },
+      }),
+    {
+      initialProps: { enabled: true, workspaceId: "wsp_home" },
+      wrapper: ({ children }) => core.wrap(children),
+    }
+  );
+
+  await waitFor(() => expect(result.current).toHaveLength(2));
+  expect(result.current[0]).toMatchObject({
+    conversationId: stationReviewId,
+    statusBucket: "needs_review",
+    needsInput: false,
+    title: "Optimize Code task modal repo loading",
+    archiveVersion: 100,
+    version: 100,
+    turnKey: undefined,
+  });
+  expect(result.current[1]).toMatchObject({
+    conversationId: stationEscalatedId,
+    statusBucket: "needs_review",
+    needsInput: true,
+    title: "Need approval for schema cutover",
+    archiveVersion: 105,
+    version: 105,
+  });
+
+  // Switching to another workspace before the core's list catches up leaks none.
+  rerender({ enabled: true, workspaceId: "wsp_other" });
+  expect(result.current).toEqual([]);
+
+  // Returning and hiding Home holds the current list without dropping rows.
+  rerender({ enabled: true, workspaceId: "wsp_home" });
+  await waitFor(() => expect(result.current).toHaveLength(2));
+  const beforeHide = result.current;
+  rerender({ enabled: false, workspaceId: "wsp_home" });
+  expect(result.current).toBe(beforeHide);
+
+  // Re-enabling after the station task finishes removes it cleanly.
+  currentList = { ...currentList, items: [currentList.items[1]!] };
+  rerender({ enabled: true, workspaceId: "wsp_home" });
+  act(() => core.emit("tasks", currentList));
+  await waitFor(() => expect(result.current).toHaveLength(1));
+  expect(result.current[0]?.conversationId).toBe(stationEscalatedId);
+  unmount();
+});
+
+it("deduplicates transcript-created tasks against workspace review tasks and does not resurrect dismissed ones", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "tasks"
+        ? list
+        : topic.topic === "taskSummaries"
+          ? { summaries: [summary] }
+          : topic.topic === "marks"
+            ? { marks: topic.kind === "panel_dismissed" ? { task: 1 } : {} }
+            : undefined,
+  });
+  const { result, unmount } = renderHook(
+    () =>
+      useChatCreatedTasks({
+        groupId: "group",
+        messages,
+        workspaceReview: { enabled: true, workspaceId: "workspace" },
+      }),
+    { wrapper: ({ children }) => core.wrap(children) }
+  );
+
+  // `task` was announced in `messages` and dismissed at version 1 (run_started_at 0 <= 1),
+  // so it must not leak back through the workspace review projection.
+  await waitFor(() => expect(result.current).toEqual([]));
+  unmount();
+});

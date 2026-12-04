@@ -1,3 +1,4 @@
+import { setHomeDeskEnabled } from "../components/home/homeDeskPreference";
 import userEvent from "@testing-library/user-event";
 import {
   chordKeybinding,
@@ -287,6 +288,7 @@ describe("authenticated session layout", () => {
   });
 
   afterEach(() => {
+    setHomeDeskEnabled(true);
     localStorage.removeItem(commaClientSettingsStorageKey);
     vi.unstubAllGlobals();
     initializeCommaI18n(["en"]);
@@ -325,9 +327,9 @@ describe("authenticated session layout", () => {
 
     screen.getByText("First device");
     const identities = Array.from(
-      document.querySelectorAll('[data-slot="device-card"]')
+      document.querySelectorAll('[data-slot="device-row"] .comma-devices__row-name')
     );
-    expect(identities.map((row) => row.querySelector("h3")?.textContent)).toEqual([
+    expect(identities.map((name) => name.textContent)).toEqual([
       "This device",
       "First device",
     ]);
@@ -337,6 +339,8 @@ describe("authenticated session layout", () => {
       "aria-busy",
       "true"
     );
+    await user().click(screen.getByRole("button", { name: "Open This device" }));
+    await flush();
     expect(screen.getByRole("button", { name: /This device Access/ })).toBeDisabled();
   });
 
@@ -605,6 +609,8 @@ describe("authenticated session layout", () => {
   });
 
   it("keeps Home rail folding live after a same-session lease remount", async () => {
+    // This test exercises the legacy 3-column Home rail folding opt-out.
+    setHomeDeskEnabled(false);
     const observers = new Set<ResizeObserverProbe>();
     class ResizeObserverProbe {
       targets = new Set<Element>();

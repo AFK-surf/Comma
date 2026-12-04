@@ -1,0 +1,110 @@
+// Comma in the browser (Pion on Invar, wasm32 + WebGL2): comma_app's pages over the headless core (comma_core) on
+// Invar's Web host (host_web: web/host.js draws the instances with WebGL2, web/pion_host_bridge.mjs carries the input).
+// No DOM widgets.
+//
+// Without `?api=` the page runs the demo (comma_bridge's): the core on comma_core's `FakeHost` with a scripted API,
+// every value made up, no network. With `?api=<origin>` it runs on that API through the browser's network host
+// (net.pion), signed out at the start.
+//
+// The page's address says where it starts (scripts/build-web.sh serves it):
+//   ?api=https://…                                                            the API (default: the demo)
+//   ?page=login|home|chat|tasks|inbox|drive|plugins|apps|people|settings   (default: login; the demo only)
+//   ?dark=1 | ?dark=0                                                          (default: the system's scheme)
+//   ?palette=1                                                                 the command palette open
+//   ?platform=mac                                                              Cmd shortcuts (default: Ctrl)
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "hostapi"
+import "ui"
+import "view"
+
+pub fn host_info(channel : comma_protocol::CommaChannel, seed : Int64) -> comma_core::HostInfo {
+  comma_core::HostInfo::{
+    channel,
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "web", version: Some("0.1.0-pion") },
+    // (comma_protocol has no Web kind yet: the desktop's sign-in flows are the ones the demo answers)
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed,
+    google: true,
+    timezone: None,
+  }
+}
+
+// The browser's platform (`?platform=mac` for Cmd shortcuts; else Ctrl, as on Windows and Linux).
+pub fn platform_now() -> comma_app_state::Platform {
+  if ui::env("platform") == "mac" { comma_app_state::Platform::MacOS } else { comma_app_state::Platform::Linux }
+}
+
+// A rail place, no Settings tab over it. (A named function, not a closure: with pionc 8831d5dd9b a closure's
+// `Some((route, None))` comes back with the `None` read as `Some` of no tab.)
+fn place(n : comma_app_state::Nav) -> Option[(comma_app_state::Route, Option[comma_app_state::SettingsTab])] {
+  let no_tab : Option[comma_app_state::SettingsTab] = None
+  Some((comma_app_state::Route::Place(n), no_tab))
+}
+
+// Where `?page=` starts: the route, and the Settings tab open over it.
+pub fn start_of(page : String) -> Option[(comma_app_state::Route, Option[comma_app_state::SettingsTab])] {
+  if page == "home" {
+    Some((comma_app_state::Route::Home, None))
+  } else if page == "chat" {
+    // (the demo's task with the Worker's report and its command: Markdown and a highlighted code block)
+    Some((comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), None))
+  } else if page == "tasks" {
+    Some((comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), None))
+  } else if page == "inbox" {
+    place(comma_app_state::Nav::Inbox)
+  } else if page == "drive" {
+    place(comma_app_state::Nav::Drive)
+  } else if page == "plugins" {
+    place(comma_app_state::Nav::Plugins)
+  } else if page == "apps" {
+    place(comma_app_state::Nav::Apps)
+  } else if page == "people" {
+    place(comma_app_state::Nav::People)
+  } else if page == "settings" {
+    Some((comma_app_state::Route::Home, Some(comma_app_state::SettingsTab::Appearance)))
+  } else {
+    None
+  }
+}
+
+// The demo app signed in (the email and the code typed, as a person signs in) and taken to `page`; at the sign-in page
+// for "login" or an unknown page.
+pub fn start_app(page : String, dark : Option[Bool], palette : Bool) -> comma_bridge::Bridge {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  match dark {
+    Some(d) => app.dispatch(comma_core::CoreCmd::SetTheme(if d { comma_core::Theme::Dark } else { comma_core::Theme::Light }))
+    None => ()
+  }
+  match start_of(page) {
+    None => ()
+    Some((route, tab)) => {
+      b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+      b.act(comma_app_state::AppAction::SubmitEmail)
+      b.act(comma_app_state::AppAction::TypeCode("424242"))
+      match route {
+        comma_app_state::Route::Tasks(_, _, Some(id)) => {
+          b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+          b.act(comma_app_state::AppAction::SelectTask(Some(id)))
+        }
+        comma_app_state::Route::Home => ()
+        r => b.act(comma_app_state::AppAction::Navigate(r))
+      }
+      match tab {
+        Some(t) => b.act(comma_app_state::AppAction::OpenSettings(t))
+        None => ()
+      }
+      if palette {
+        b.act(comma_app_state::AppAction::OpenPalette)
+      }
+    }
+  }
+  b
+}

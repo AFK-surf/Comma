@@ -148,13 +148,13 @@ theorem addObligation_auxiliary_frame_step {s raw t : Term} {j r : List Term} :
     addObligation s raw j = .ok (t, r) ↔ Except.ok (t, r) = addObligation s raw j ∧ AuxiliaryFrame s t :=
   step_iff addObligation_auxiliary_frame
 
-theorem obligationResolve_auxiliary_frame {s key t : Term} {j r : List Term}
-    (h : obligationResolve s key j = .ok (t, r)) : AuxiliaryFrame s t := by
+theorem obligationResolve_auxiliary_frame {s key event t : Term} {j r : List Term}
+    (h : obligationResolve s key event j = .ok (t, r)) : AuxiliaryFrame s t := by
   unfold obligationResolve at h
   auxiliary_frame_walk h
 
-theorem obligationResolve_auxiliary_frame_step {s key t : Term} {j r : List Term} :
-    obligationResolve s key j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key j ∧ AuxiliaryFrame s t :=
+theorem obligationResolve_auxiliary_frame_step {s key event t : Term} {j r : List Term} :
+    obligationResolve s key event j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key event j ∧ AuxiliaryFrame s t :=
   step_iff obligationResolve_auxiliary_frame
 
 theorem obligationCard_auxiliary_frame {s conversation limit t : Term} {j r : List Term}

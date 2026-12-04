@@ -70,8 +70,9 @@ defmodule BridgeForTeams.Conversations do
            arguments ++
              [%{request_id: opts[:swarm_task_request_id], bft_user_id: opts[:actor_user_id]}]}
 
-        match?(%{"kind" => "runtime"}, attrs["model"]) and is_nil(attrs["runs_on"]) and
-            is_binary(opts[:actor_user_id]) ->
+        # The signed-in member who asks is the Task's requester, whatever
+        # place and model it names: a sandbox's keepalive is theirs to grant.
+        is_binary(opts[:actor_user_id]) ->
           {:create_placed_task_conversation,
            arguments ++ [%{requester_user_id: opts[:actor_user_id]}]}
 

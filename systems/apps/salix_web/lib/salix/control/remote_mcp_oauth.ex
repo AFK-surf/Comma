@@ -1470,10 +1470,24 @@ defmodule Salix.Control.RemoteMCPOAuth do
 
       true ->
         status = if error_message, do: 400, else: 200
-        service = (auth && auth["alias"]) || "remote MCP"
         server_url = auth && get_in(auth, ["oauth_metadata", "resource_server_url"])
 
-        {:page, status, SalixWeb.OAuthCallbackPage.render_mcp(service, error_message, server_url)}
+        {:page, status,
+         SalixWeb.OAuthCallbackPage.render_mcp(service_name(auth), error_message, server_url)}
+    end
+  end
+
+  # The page names the MCP as its definition does (the name people see in the
+  # plugin list); the binding alias is a lowercase slug of that name.
+  defp service_name(nil), do: ""
+
+  defp service_name(auth) do
+    with mcp_id when mcp_id != "" <- string(auth["mcp_definition_id"]),
+         {:ok, %{"name" => name}} when is_binary(name) and name != "" <-
+           SalixMCP.Store.get_definition(mcp_id, auth["tenant"]) do
+      name
+    else
+      _ -> string(auth["alias"])
     end
   end
 

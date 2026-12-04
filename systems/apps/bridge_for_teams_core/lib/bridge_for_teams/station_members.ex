@@ -142,6 +142,35 @@ defmodule BridgeForTeams.StationMembers do
     end
   end
 
+  # A `standard` or `cxo` Swarm takes its Organization's quotas; a `privacy`
+  # Swarm keeps no sandbox running, nor does one that is archived or not
+  # active, or whose Organization is not.
+  @impl true
+  def canonical_quota_tenant(tenant_id, group_id) do
+    Repo.all(
+      from(p in Project,
+        join: o in Organization,
+        on: o.id == p.org_id,
+        where: p.salix_group_id == ^group_id and o.salix_tenant_id == ^tenant_id,
+        select: {p.kind, p.status == "active" and is_nil(p.archived_at) and o.status == "active"}
+      )
+    )
+    |> case do
+      [] ->
+        :none
+
+      projects ->
+        case Enum.find(projects, fn {_kind, active?} -> active? end) do
+          {kind, true} when kind in ["standard", "cxo"] -> {:ok, tenant_id}
+          {"privacy", true} -> {:denied, :keepalive_disallowed_in_privacy_swarm}
+          {_kind, true} -> {:denied, :keepalive_unknown_workspace}
+          nil -> {:denied, :keepalive_workspace_inactive}
+        end
+    end
+  rescue
+    DBConnection.OwnershipError -> :none
+  end
+
   @doc "The Group of a Project, as `[{tenant_id, group_id}]`; empty when it has none."
   def project_groups(project_id) do
     Repo.all(from([p, o] in groups(), where: p.id == ^project_id))

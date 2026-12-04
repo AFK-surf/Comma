@@ -172,15 +172,72 @@ defmodule BillingCore.FeeControl do
         sql,
         account_id,
         explicit_checked_at,
-        attrs[:resource_kind]
+        attrs[:resource_kind],
+        estimated_credits(attrs)
       )
     else
       checked_at = checked_at(attrs)
-      standard_repo_availability(repo, sql, account_id, checked_at, attrs[:resource_kind])
+
+      standard_repo_availability(
+        repo,
+        sql,
+        account_id,
+        checked_at,
+        attrs[:resource_kind],
+        estimated_credits(attrs)
+      )
     end
   end
 
-  defp team_workspace_availability(repo, sql, account_id, checked_at, resource_kind) do
+  defp estimated_credits(attrs) do
+    case Map.get(attrs, :estimated_credits, 0) do
+      credits when is_number(credits) -> credits
+      _ -> 0
+    end
+  end
+
+  # An org pool that cannot pay `estimated` while its window's planned grant
+  # is due and not yet given (the 60 s until `CycleScheduler` grants it at a
+  # month's start) is not decided: the charge waits for the grant
+  # (`BillingCore.RepoCharges.pool_window_grant_pending?/4`). Answers the
+  # pool's balance and whether it waits. A pool that can pay asks nothing
+  # more. One whose grant is no longer planned is read again: a grant given
+  # between the first read and the planned read shows in the second, so an
+  # empty pool is decided only on a balance read after its grant was not
+  # planned.
+  defp pool_turn(repo, sql, org_id, pool_id, pool_remaining, estimated, at, resource_kind) do
+    cond do
+      pool_remaining >= max(estimated, 1) ->
+        {pool_remaining, false}
+
+      BillingCore.RepoCharges.pool_window_grant_pending?(repo, sql, org_id, at) ->
+        {pool_remaining, true}
+
+      true ->
+        {pool_balance(repo, sql, pool_id, at, resource_kind), false}
+    end
+  end
+
+  defp pool_balance(repo, sql, pool_id, at, resource_kind) do
+    [[pool_balance]] =
+      sql.query!(
+        repo,
+        """
+        SELECT COALESCE(SUM(GREATEST(g.remaining_credits, 0)), 0)
+        FROM credit_grants g
+        WHERE g.billing_account_id = $1
+          AND g.status = 'active'
+          AND g.valid_from <= $2
+          AND (g.expires_at IS NULL OR g.expires_at > $2)
+          AND #{Credits.pays_for_sql("$3")}
+        """,
+        [pool_id, at, to_string(resource_kind)]
+      ).rows
+
+    to_int(pool_balance)
+  end
+
+  defp team_workspace_availability(repo, sql, account_id, checked_at, resource_kind, estimated) do
     account_status =
       sql.query!(
         repo,
@@ -323,8 +380,39 @@ defmodule BillingCore.FeeControl do
 
               cap_i = to_int(cap_credits)
               used_i = to_int(used_credits)
-              pool_rem = to_int(pool_balance)
               member_rem = max(cap_i - used_i, 0)
+
+              # A member's own cap is decided whatever the pool waits for:
+              # when both are short and the pool's grant is only planned, the
+              # cap is what blocks.
+              {pool_rem, pool_grant_pending, member_cap_blocks} =
+                if member_rem >= max(estimated, 1) do
+                  {pool_rem, pending} =
+                    pool_turn(
+                      repo,
+                      sql,
+                      org_id,
+                      pool_id,
+                      to_int(pool_balance),
+                      estimated,
+                      effective_checked_at,
+                      resource_kind
+                    )
+
+                  {pool_rem, pending, false}
+                else
+                  pool_rem = to_int(pool_balance)
+
+                  {pool_rem, false,
+                   pool_rem < max(estimated, 1) and
+                     BillingCore.RepoCharges.pool_window_grant_pending?(
+                       repo,
+                       sql,
+                       org_id,
+                       effective_checked_at
+                     )}
+                end
+
               effective_rem = min(pool_rem, member_rem)
 
               %{
@@ -336,6 +424,8 @@ defmodule BillingCore.FeeControl do
                 org_spend_caps:
                   TeamWorkspacePools.org_spend_caps(repo, sql, org_id, effective_checked_at),
                 pool_remaining: pool_rem,
+                pool_grant_pending: pool_grant_pending,
+                member_cap_blocks: member_cap_blocks,
                 member_remaining: member_rem,
                 binding_version: to_int(binding_version),
                 checked_at: effective_checked_at
@@ -353,7 +443,7 @@ defmodule BillingCore.FeeControl do
     end
   end
 
-  defp standard_repo_availability(repo, sql, account_id, checked_at, resource_kind) do
+  defp standard_repo_availability(repo, sql, account_id, checked_at, resource_kind, estimated) do
     account_status =
       sql.query!(
         repo,
@@ -409,7 +499,15 @@ defmodule BillingCore.FeeControl do
          TeamWorkspacePools.org_account?(account_id) do
       case TeamWorkspacePools.find_shared_org_pool(repo, sql, account_id) do
         {:ok, %{org_id: org_id, pool_billing_account_id: pool_id}} ->
-          shared_org_pool_availability(repo, sql, org_id, pool_id, checked_at, resource_kind)
+          shared_org_pool_availability(
+            repo,
+            sql,
+            org_id,
+            pool_id,
+            checked_at,
+            resource_kind,
+            estimated
+          )
 
         :not_shared ->
           %{
@@ -429,7 +527,15 @@ defmodule BillingCore.FeeControl do
     end
   end
 
-  defp shared_org_pool_availability(repo, sql, org_id, pool_id, checked_at, resource_kind) do
+  defp shared_org_pool_availability(
+         repo,
+         sql,
+         org_id,
+         pool_id,
+         checked_at,
+         resource_kind,
+         estimated
+       ) do
     pool_status =
       sql.query!(
         repo,
@@ -452,22 +558,17 @@ defmodule BillingCore.FeeControl do
         checked_at: checked_at
       }
     else
-      [[pool_balance]] =
-        sql.query!(
+      {pool_rem, pool_grant_pending} =
+        pool_turn(
           repo,
-          """
-          SELECT COALESCE(SUM(GREATEST(g.remaining_credits, 0)), 0)
-          FROM credit_grants g
-          WHERE g.billing_account_id = $1
-            AND g.status = 'active'
-            AND g.valid_from <= $2
-            AND (g.expires_at IS NULL OR g.expires_at > $2)
-            AND #{Credits.pays_for_sql("$3")}
-          """,
-          [pool_id, checked_at, to_string(resource_kind)]
-        ).rows
-
-      pool_rem = to_int(pool_balance)
+          sql,
+          org_id,
+          pool_id,
+          pool_balance(repo, sql, pool_id, checked_at, resource_kind),
+          estimated,
+          checked_at,
+          resource_kind
+        )
 
       %{
         balance_snapshot: pool_rem,
@@ -477,6 +578,7 @@ defmodule BillingCore.FeeControl do
         shared_team_pool: true,
         org_spend_caps: TeamWorkspacePools.org_spend_caps(repo, sql, org_id, checked_at),
         pool_remaining: pool_rem,
+        pool_grant_pending: pool_grant_pending,
         checked_at: checked_at
       }
     end
@@ -539,7 +641,7 @@ defmodule BillingCore.FeeControl do
         reason == "insufficient_credits" and team_workspace? ->
           pool_remaining = Map.get(snapshot, :pool_remaining, 0)
 
-          if estimated_credits > pool_remaining do
+          if estimated_credits > pool_remaining and Map.get(snapshot, :member_cap_blocks) != true do
             :team_pool_exhausted
           else
             :team_member_cap
@@ -577,7 +679,11 @@ defmodule BillingCore.FeeControl do
       cap_remaining_credits: cap_exceeded && elem(cap_exceeded, 1),
       authorized_at: if(allowed? and team_workspace?, do: checked_at_val, else: nil),
       binding_version: if(team_workspace?, do: Map.get(snapshot, :binding_version), else: nil),
-      settlement: settlement(attrs)
+      settlement: settlement(attrs),
+      # Only an empty pool waits for its grant; a member cap or spend cap is decided.
+      grant_pending:
+        exhaustion_scope == :team_pool_exhausted and
+          Map.get(snapshot, :pool_grant_pending) == true
     }
   end
 

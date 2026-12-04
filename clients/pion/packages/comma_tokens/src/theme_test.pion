@@ -1,0 +1,41 @@
+// The Pion retint against the browser's values the generator worked out (tokens_made.pion's defaults).
+
+fn near(a : Int64, b : Int64) -> Bool {
+  let mut i = 0
+  while i < 4 {
+    let s = i * 8
+    let d = ((a >> s) & 0xFFL) - ((b >> s) & 0xFFL)
+    if d > 1L || d < -1L {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+test "default theme remakes the generated light and dark colours" {
+  let l = colors_for(false, default_theme)
+  let d = colors_for(true, default_theme)
+  debug_assert(near(l.text_primary, light.text_primary), "light text_primary")
+  debug_assert(near(l.bg_primary, light.bg_primary), "light bg_primary")
+  debug_assert(near(l.border_primary, light.border_primary), "light border_primary")
+  debug_assert(near(d.text_primary, dark.text_primary), "dark text_primary")
+  debug_assert(near(d.bg_window, dark.bg_window), "dark bg_window")
+  debug_assert(near(d.fg_quaternary, dark.fg_quaternary), "dark fg_quaternary")
+}
+
+test "a sample's hue tints the neutrals and leaves brand colours" {
+  let warm = Theme::{ h: 40.0, c: 0.1, l: 0.5 }
+  let l = colors_for(false, warm)
+  debug_assert(l.button_primary_bg == light.button_primary_bg, "brand colour unchanged")
+  let r = (l.bg_secondary >> 24) & 0xFFL
+  let b = (l.bg_secondary >> 8) & 0xFFL
+  debug_assert(r > b, "a warm hue makes a grey redder than blue")
+}
+
+test "oklch round trip" {
+  let (l, c, h) = rgb_oklch(0x7F8286FFL)
+  debug_assert(oklch_rgb(l, c, h) == 0x7F828600L, "grey 500 round trip")
+  let t = theme_from(0x7F8286FFL)
+  debug_assert((t.l - l).abs() < 0.000001, "theme lightness is the sample's")
+}

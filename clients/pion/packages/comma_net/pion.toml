@@ -1,0 +1,36 @@
+[package]
+name = "comma_net"
+version = "0.1.0"
+
+[dependencies]
+comma_protocol = { path = "../comma_protocol" }
+comma_core = { path = "../comma_core" }
+comma_store = { path = "../comma_store" }
+json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.2", subdir = "packages/url" }
+http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.1.0", subdir = "packages/http1" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.1", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.6.2", subdir = "packages/crypto" }
+comma_tls = { path = "../comma_tls" }
+
+[link.macos]
+c_sources = ["native/secret_posix.c", "native/secret_apple.c"]
+frameworks = ["Security", "CoreFoundation"]
+
+[link.linux]
+c_sources = ["native/secret_posix.c"]
+
+# iOS: the Keychain (the item device-only, readable after the first unlock), as the Mac's login Keychain.
+[link.ios]
+c_sources = ["native/secret_posix.c", "native/secret_apple.c"]
+frameworks = ["Security", "CoreFoundation"]
+
+# Android: the session in a 0600 file in the app's own files, sealed with AES-256-GCM under a key of the Android
+# Keystore (Java's, through JNI on Invar's Java VM; secret_android.c builds secret_posix.c in itself).
+[link.android]
+c_sources = ["native/secret_android.c"]
+
+# DPAPI (crypt32) seals the secret file; BCryptGenRandom (bcrypt) is the randomness.
+[link.windows]
+c_sources = ["native/secret_win.c"]
+libs = ["crypt32", "bcrypt"]

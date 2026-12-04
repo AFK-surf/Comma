@@ -1,0 +1,59 @@
+// The system this build is for: macOS, Windows or Linux. Fixed when the program is linked, not guessed at run time:
+// comma_net links one native secret store per system (native/secret_apple.c on macOS, the DPAPI-sealed file of
+// native/secret_win.c on Windows, native/secret_posix.c elsewhere), and each says which it is.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+
+pub enum DesktopOs {
+  MacOS
+  Windows
+  Linux
+}
+
+pub fn DesktopOs::name(self : DesktopOs) -> String {
+  match self {
+    DesktopOs::MacOS => "macos"
+    DesktopOs::Windows => "windows"
+    DesktopOs::Linux => "linux"
+  }
+}
+
+// The platform comma_app's model is for (its keys and the window's buttons).
+pub fn platform_now() -> comma_app_state::Platform {
+  match desktop_os() {
+    DesktopOs::MacOS => comma_app_state::Platform::MacOS
+    DesktopOs::Windows => comma_app_state::Platform::Windows
+    DesktopOs::Linux => comma_app_state::Platform::Linux
+  }
+}
+
+pub fn desktop_os() -> DesktopOs {
+  // (Windows first: its store is a sealed file, never the Keychain)
+  if comma_net::on_windows() {
+    DesktopOs::Windows
+  } else if comma_net::keychain_available() {
+    DesktopOs::MacOS
+  } else {
+    DesktopOs::Linux
+  }
+}
+
+// What the desktop app is, for the core: the Electron client's kind (its sign-in flows), on this system.
+pub fn host_info(channel : comma_protocol::CommaChannel, seed : Int64) -> comma_core::HostInfo {
+  comma_core::HostInfo::{
+    channel,
+    client: comma_protocol::ClientIdentity::{
+      kind: "electron",
+      platform: desktop_os().name(),
+      version: Some("0.1.0-pion"),
+    },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed,
+    google: true,
+    timezone: None,
+  }
+}
+

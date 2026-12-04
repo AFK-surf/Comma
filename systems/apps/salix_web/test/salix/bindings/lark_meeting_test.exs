@@ -258,22 +258,25 @@ defmodule Salix.Bindings.LarkMeetingTest do
       "agent_id" => ctx.router_id,
       "group_id" => ctx.group_id,
       "role" => "router",
-      "source_message_id" => source_message_id,
-      "trusted_origin" => %{
-        "provider" => "lark",
-        "agent_group_id" => ctx.group_id,
-        "source_actor_type" => "provider_user",
-        "source_message_id" => source_message_id,
-        "source_text" => "join https://meet.google.com/abc-defg-hij",
-        "provider_context" => %{
-          "connect_id" => connect_id,
-          "chat_id" => "oc_direct",
-          "chat_type" => "group",
-          "message_id" => "om_direct",
-          "sender_type" => sender_type,
-          "sender_open_id" => sender_open_id
-        }
-      }
+      "acting" =>
+        SalixStore.ActingPerson.encode(
+          {:person,
+           %{
+             "provider" => "lark",
+             "agent_group_id" => ctx.group_id,
+             "source_actor_type" => "provider_user",
+             "source_message_id" => source_message_id,
+             "source_text" => "join https://meet.google.com/abc-defg-hij",
+             "provider_context" => %{
+               "connect_id" => connect_id,
+               "chat_id" => "oc_direct",
+               "chat_type" => "group",
+               "message_id" => "om_direct",
+               "sender_type" => sender_type,
+               "sender_open_id" => sender_open_id
+             }
+           }, source_message_id}
+        )
     }
   end
 

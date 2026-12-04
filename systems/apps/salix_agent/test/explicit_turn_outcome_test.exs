@@ -461,50 +461,72 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
       end
 
       {first_pid, messages, _, started} = await_recovery_request!(agent_id)
-      assert SalixAgent.InternalSession.last_ack_message_id(started) == 2
 
-      if unquote(recovery) == :foreign_sweep do
-        assert Enum.any?(SalixAgent.InternalSession.get(started, :events), fn event ->
-                 event["kind"] == "runtime_runaway_retired" and
-                   event["event"]["outcome"] == "blocked"
-               end)
-      end
+      stopped_entry =
+        if unquote(recovery) == :foreign_sweep do
+          # The stopped activation's Telegram person can be told, so nothing
+          # retires them locally: their entry stays open and fences the ACK
+          # while the queued requests join the same activation.
+          assert SalixAgent.InternalSession.last_ack_message_id(started) == 0
 
+          assert [entry] =
+                   started
+                   |> SalixAgent.ProviderReplyObligation.pending()
+                   |> Enum.filter(&("stopped-bot" in (&1["source_message_ids"] || [])))
+
+          entry
+        else
+          # Nobody of the stopped activation can be told: it settles locally.
+          assert SalixAgent.InternalSession.last_ack_message_id(started) == 2
+          nil
+        end
+
+      # Every queued input joins the recovered activation.
       text = Enum.map_join(messages, "\n", &to_string(&1[:content] || &1["content"] || ""))
       assert text =~ "FIRST_QUEUED_REQUEST"
-      refute text =~ "SECOND_QUEUED_REQUEST"
+      assert text =~ "SECOND_QUEUED_REQUEST"
       refute text =~ "force-recovered by an operator"
       refute_receive {:explicit_turn_llm_request, _, _, _}, 100
 
+      # Both people wait in it: a deliberate silence names each of them.
       SystemsRuntime.Proc.send(
         first_pid,
-        {:explicit_turn_llm_response, end_turn("recover-first")}
+        {:explicit_turn_llm_response,
+         {:assistant, "",
+          [
+            %{
+              id: "recover-both",
+              name: "end_turn",
+              args: %{
+                "outcome" => "done",
+                "no_reply" => true,
+                "declined_source_message_ids" => ["queued-1", "queued-2"]
+              }
+            }
+          ]}}
       )
 
-      {second_pid, messages, _} = await_request!()
+      if stopped_entry do
+        # The foreign call keeps its own lifecycle. The stopped person is never
+        # dropped: their entry is still open or holds a reserved notice.
+        observed = read_session!(agent_id)
+        attempt = SalixAgent.InternalSession.get(observed, :runtime_failure_reply) || %{}
+        noticed = Enum.map(attempt["notices"] || [], & &1["key"])
 
-      assert Enum.map_join(messages, "\n", &to_string(&1[:content] || &1["content"] || "")) =~
-               "SECOND_QUEUED_REQUEST"
+        open =
+          observed
+          |> SalixAgent.ProviderReplyObligation.pending()
+          |> Enum.map(& &1["key"])
 
-      SystemsRuntime.Proc.send(
-        second_pid,
-        {:explicit_turn_llm_response, end_turn("recover-second")}
-      )
+        assert stopped_entry["key"] in (open ++ noticed)
+      else
+        observed = await_settled!(agent_id)
 
-      observed =
-        if unquote(recovery) == :foreign_sweep do
-          # Both queued requests have actually entered the provider above.
-          # The foreign call can still contribute recovery work; this test
-          # does not require that independent lifecycle to be finished.
-          read_session!(agent_id)
-        else
-          await_settled!(agent_id)
-        end
-
-      assert Enum.any?(
-               SalixAgent.InternalSession.get(observed, :events),
-               &(&1["kind"] == "runtime_runaway_retired")
-             )
+        assert Enum.any?(
+                 SalixAgent.InternalSession.get(observed, :events),
+                 &(&1["kind"] == "runtime_runaway_retired")
+               )
+      end
     end
   end
 
@@ -562,10 +584,6 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
 
     {next_pid, messages, _tools} = await_request!()
     assert inspect(messages) =~ "process this after the failed turn"
-    # The next activation is told which request ended, so the model does not
-    # carry its work into the queued request.
-    assert inspect(messages) =~ "The runtime ended an earlier request as failed"
-    assert inspect(messages) =~ "turn-outcome:runaway"
     state = read_session!(agent_id)
 
     assert Enum.any?(SalixAgent.InternalSession.get(state, :events), fn event ->

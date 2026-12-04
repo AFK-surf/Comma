@@ -60,6 +60,48 @@ defmodule SalixAgent.InternalSessionStoreTest do
     assert [%{"dedupe_key" => "source"}] = InternalSession.get(loaded.state, :input_queue)
   end
 
+  test "a scheduled fire keeps the organization billing context but names no member", %{
+    agent: agent
+  } do
+    own(agent)
+    assert {:ok, fresh} = InternalSessionStore.read_or_new_revision(agent, @session)
+
+    request = %{
+      source_message_id: "swarm-request",
+      payload: %{
+        content: "member request",
+        billing_context: %{"billing_account_id" => "ba_org", "bft_user_id" => "member-1"}
+      }
+    }
+
+    fire = %{source_message_id: "schedule:1:0", payload: %{content: "daily", kind: "schedule"}}
+
+    assert {{:ok, :committed}, accepted, nil} =
+             InternalSession.Command.run(agent, @session, fresh, :input, {request, true})
+
+    requested = materialize!(agent, accepted)
+
+    assert InternalSession.get(requested.state, :billing_context) ==
+             %{"billing_account_id" => "ba_org", "bft_user_id" => "member-1"}
+
+    assert {{:ok, :committed}, fired, nil} =
+             InternalSession.Command.run(agent, @session, requested, :input, {fire, false})
+
+    _ = materialize!(agent, fired)
+
+    assert {:ok, reloaded} = InternalSessionStore.read(agent, @session)
+    assert InternalSession.get(reloaded, :billing_context) == %{"billing_account_id" => "ba_org"}
+  end
+
+  defp materialize!(agent, revision) do
+    {events, true, hwm} = InternalSession.materialize_pending_input_events(revision.state)
+
+    {:ok, committed} =
+      InternalSessionStore.commit_revision(agent, @session, revision, events, hwm: hwm)
+
+    committed
+  end
+
   test "a stale materialization cannot discard accepted work or acknowledge its candidate", %{
     agent: agent
   } do

@@ -186,10 +186,12 @@ defmodule CommaWeb.IMessageIntegrationTest do
       session_id: SalixStore.Ids.new_session_id(),
       tool_call_id: "call-imessage-1",
       group_id: c.workspace["default_group_id"],
-      trusted_origin: %{
-        "provider" => "internal",
-        "principal_ref" => %{"namespace" => "comma_user", "subject_id" => c.user["id"]}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "principal_ref" => %{"namespace" => "comma_user", "subject_id" => c.user["id"]}
+         }, nil}
     }
 
     assert {content, [%{"type" => "async_tool_call_started", "status" => "running"} | _]} =

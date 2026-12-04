@@ -22,8 +22,8 @@ Each model cycle value is one cycle/payment allocation. For Team Comma Workspace
 shared credit pools (`ba_team_pool_<org_id>`), each `team_workspace_pool_allocations`
 row maps to one cycle/payment allocation (`planned` before `window.period_start <= now`,
 `active` once issued with `grant.valid_from = window.period_start`, `suspended` while
-any dispute is open, and terminal `revoked` on full refund, M2Square reversal, or lost
-dispute), preserving `issued \subseteq due` via `CycleScheduler`'s
+any dispute is open, and terminal `revoked` on full refund, M2Square reversal, lost
+dispute, or an operator void of a `planned` manual allocation without a grant), preserving `issued \subseteq due` via `CycleScheduler`'s
 `run_due_team_pool_allocations/1`. Runtime tests cover Invoice-to-Grant attribution,
 order-independent seat-delta proration, and upgrade arithmetic.
 

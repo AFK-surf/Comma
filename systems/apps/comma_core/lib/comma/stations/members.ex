@@ -168,6 +168,30 @@ defmodule Comma.Stations.Members do
     DBConnection.OwnershipError -> false
   end
 
+  # A Team Workspace's quotas are its organization's, also for one made
+  # before Team Workspaces lived in the organization's tenant (its own
+  # tenant then, `org_salix_tenant_id` still names the organization's). A
+  # personal or guest Workspace keeps no sandbox running; one not active
+  # answers nothing.
+  @impl true
+  def canonical_quota_tenant(tenant_id, group_id) do
+    Repo.one(
+      from(w in Workspace,
+        where: w.salix_tenant_id == ^tenant_id and w.salix_group_id == ^group_id,
+        select: {w.kind, w.status, w.org_salix_tenant_id}
+      )
+    )
+    |> case do
+      nil -> :none
+      {_kind, status, _org} when status != "active" -> {:denied, :keepalive_workspace_inactive}
+      {"team", _status, org} when is_binary(org) and org != "" -> {:ok, org}
+      {"team", _status, _org} -> {:ok, tenant_id}
+      {_kind, _status, _org} -> {:denied, :keepalive_enterprise_only}
+    end
+  rescue
+    DBConnection.OwnershipError -> :none
+  end
+
   @impl true
   def member(tenant_id, group_id, user_id) do
     with {:ok, _role} <- role(tenant_id, group_id, user_id),

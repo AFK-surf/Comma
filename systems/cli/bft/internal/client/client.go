@@ -46,6 +46,10 @@ func (c Client) Delete(ctx context.Context, path string, query map[string]string
 	return c.request(ctx, http.MethodDelete, path, query, nil, c.Token)
 }
 
+func (c Client) Put(ctx context.Context, path string, body map[string]any) (map[string]any, output.Error) {
+	return c.request(ctx, http.MethodPut, path, nil, body, c.Token)
+}
+
 func (c Client) AuthDeviceStart(ctx context.Context, clientName string) (map[string]any, output.Error) {
 	body := map[string]any{}
 	if strings.TrimSpace(clientName) != "" {

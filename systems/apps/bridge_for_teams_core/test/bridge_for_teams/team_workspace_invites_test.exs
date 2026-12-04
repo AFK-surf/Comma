@@ -50,9 +50,10 @@ defmodule BridgeForTeams.TeamWorkspaceInvitesTest do
 
   defp invite_rows(binding_id) do
     Repo.all(
-      from r in ReconcileOutbox,
+      from(r in ReconcileOutbox,
         where: r.aggregate_id == ^binding_id and r.op == "send_binding_invite",
         order_by: [asc: r.created_at, asc: r.id]
+      )
     )
   end
 
@@ -81,15 +82,72 @@ defmodule BridgeForTeams.TeamWorkspaceInvitesTest do
     assert {:ok, _} = Reconciler.drain_once()
     assert Repo.get!(ReconcileOutbox, row.id).status == "done"
 
-    assert [%{email: "mia@example.com", subject: subject, body: body}] = Fake.deliveries()
+    assert [%{email: "mia@example.com", subject: subject, body: body, html: html}] =
+             Fake.deliveries()
+
     assert subject =~ "Acme Invites"
     assert body =~ "Olivia Owner (#{owner.email})"
     assert body =~ "separate from your personal workspace"
-    assert body =~ "Accept"
+    assert body =~ "Join Acme Invites"
+
+    # The button opens Comma, and both parts say where the invitation is (the menu is at the bottom left).
+    url = BridgeForTeams.TeamWorkspaceInvites.open_url()
+    assert url =~ ~r{^https?://[^/]+/$}
+    assert body =~ url
+    assert body =~ "account menu at the bottom left, choose Switch workspace › Invitations"
+    refute body =~ "top left"
+    assert html =~ ~s(href="#{url}")
+    assert html =~ "Join Acme Invites</a>"
+
+    # The HTML says only who, what, the button, the address to sign in with and that it can be ignored;
+    # the menu path and the separation note stay in the text part.
+    assert html =~ "Sign in as mia@example.com to join."
+    refute html =~ "Switch workspace"
+    refute html =~ "separate from your personal workspace"
+    # The button is the design system's brand fill under white text, in dark mode too.
+    assert html =~ "background-color:#205bff;color:#ffffff"
+    assert html =~ "Olivia Owner"
 
     # Sent once: a later drain sends nothing more.
     assert {:ok, _} = Reconciler.drain_once()
     assert length(Fake.deliveries()) == 1
+  end
+
+  test "the email shows the team workspace's icon inline, else its initial", %{org: org} do
+    png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+    binding = %OrgMemberCommaBinding{
+      id: SystemsRuntime.Proc.uuid(),
+      comma_email: "mia@example.com"
+    }
+
+    render = &BridgeForTeams.TeamWorkspaceInvites.render(binding, %{org | icon: &1}, nil, nil)
+
+    # An uploaded icon goes as an inline attachment the HTML names by cid: mail clients block data: images.
+    with_icon = render.("data:image/png;base64," <> png)
+
+    assert [
+             %{
+               "Content" => ^png,
+               "ContentType" => "image/png",
+               "ContentID" => "cid:team-icon",
+               "Name" => "team-icon.png"
+             }
+           ] = with_icon.attachments
+
+    assert with_icon.html =~
+             ~s(<img src="cid:team-icon" alt="Acme Invites" width="40" height="40")
+
+    refute with_icon.html =~ "data:image"
+
+    # Without one, or with one mail clients may not show (WebP), the initial on a tile.
+    for icon <- [nil, "data:image/webp;base64," <> png] do
+      plain = render.(icon)
+      assert plain.attachments == []
+      refute plain.html =~ "cid:"
+      assert plain.html =~ ~s(class="avatar")
+    end
   end
 
   test "the email follows the member's locale, then the org default", %{
@@ -106,8 +164,9 @@ defmodule BridgeForTeams.TeamWorkspaceInvitesTest do
 
     assert {:ok, _} = Reconciler.drain_once()
     assert [%{subject: subject, body: body}] = Fake.deliveries()
-    assert subject =~ "邀请你加入「Acme Invites」"
+    assert subject =~ "「Acme Invites」"
     assert body =~ "相互隔离"
+    assert body =~ "左下角账号菜单「切换工作空间 › 邀请」"
   end
 
   test "a rejected send fails the row; rows of a withdrawn binding send nothing",
@@ -162,8 +221,9 @@ defmodule BridgeForTeams.TeamWorkspaceInvitesTest do
     assert [_invite, %ReconcileOutbox{payload: %{"kind" => "resend"}}] = invite_rows(binding.id)
 
     assert Repo.exists?(
-             from a in AuditLog,
+             from(a in AuditLog,
                where: a.org_id == ^org.id and a.action == "org_member.comma_invite_resent"
+             )
            )
 
     assert {:error, :invite_cooldown} =
@@ -198,8 +258,9 @@ defmodule BridgeForTeams.TeamWorkspaceInvitesTest do
     assert revoked.binding_version == binding.binding_version + 1
 
     assert Repo.exists?(
-             from a in AuditLog,
+             from(a in AuditLog,
                where: a.org_id == ^org.id and a.action == "org_member.comma_invite_revoked"
+             )
            )
 
     assert {:error, _} =

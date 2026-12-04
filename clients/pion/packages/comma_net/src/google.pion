@@ -1,0 +1,53 @@
+// The desktop's Google authorization request, as Electron Main makes it (`apps/electron/src/main/google-desktop-auth.ts`):
+// authorization code + PKCE S256, the server's nonce, `prompt=select_account`, the loopback redirect
+// `http://127.0.0.1:<port>/oauth2/callback`, a random `state` checked on return. Main discovers the authorization
+// endpoint through OpenID discovery; Google's published one is used here (discovery is a follow-up if it changes).
+
+import "base64"
+import "crypto"
+import "url"
+
+pub let GOOGLE_AUTHORIZATION_ENDPOINT : String = "https://accounts.google.com/o/oauth2/v2/auth"
+pub let GOOGLE_CALLBACK_PATH : String = "/oauth2/callback"
+
+// `calculatePKCECodeChallenge`: BASE64URL(SHA-256(verifier)) without padding.
+pub fn pkce_challenge(verifier : String) -> String {
+  base64::url_encode_no_pad(crypto::sha256(verifier.to_bytes()))
+}
+
+// 32 random bytes as base64url: a PKCE verifier (43 characters) or a state.
+pub fn random_token(random : Bytes) -> String {
+  base64::url_encode_no_pad(random)
+}
+
+pub fn google_redirect_uri(port : Int) -> String {
+  "http://127.0.0.1:" + port.to_string() + GOOGLE_CALLBACK_PATH
+}
+
+pub fn google_authorization_url(
+  client_id : String,
+  nonce : String,
+  redirect_uri : String,
+  verifier : String,
+  state : String,
+) -> String {
+  let enc = fn(s : String) -> String { url::percent_encode(s, url::EncodeSet::Component) }
+  GOOGLE_AUTHORIZATION_ENDPOINT + "?client_id=" + enc(client_id) + "&code_challenge=" + enc(pkce_challenge(verifier)) +
+  "&code_challenge_method=S256&nonce=" + enc(nonce) + "&prompt=select_account&redirect_uri=" + enc(redirect_uri) +
+  "&response_type=code&scope=" + enc("openid email profile") + "&state=" + enc(state)
+}
+
+// What the browser came back with: the code (state checked), or why not (`cancelled` when the person declined).
+pub fn google_return(target : String, state : String) -> Result[String, String] {
+  match query_param(target, "error") {
+    Some(e) => return Err(if e == "access_denied" { "cancelled" } else { e })
+    None => ()
+  }
+  if query_param(target, "state") != Some(state) {
+    return Err("state mismatch")
+  }
+  match query_param(target, "code") {
+    Some(c) => if c == "" { Err("no code") } else { Ok(c) }
+    None => Err("no code")
+  }
+}

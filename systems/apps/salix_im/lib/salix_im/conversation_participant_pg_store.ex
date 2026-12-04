@@ -76,6 +76,33 @@ defmodule SalixIM.ConversationParticipantPGStore do
     end
   end
 
+  def active_agents_by_ids(group, conversation, agent_ids, limit \\ 16)
+      when is_list(agent_ids) and limit in 1..100 do
+    ids = Enum.uniq(Enum.filter(agent_ids, &(is_binary(&1) and &1 != "")))
+
+    if ids == [] do
+      {:ok, []}
+    else
+      case query(
+             "SELECT payload FROM salix_conversation_participants WHERE group_id = $1 AND conversation_id = $2 AND actor_type = 'agent' AND agent_id = ANY($3) AND deleted_at IS NULL AND (state IS NULL OR state != 'inactive') ORDER BY participant_id COLLATE \"C\" LIMIT $4",
+             [group, conversation, ids, limit]
+           ) do
+        {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, fn [body] -> decode(body) end)}
+        _ -> {:error, :unavailable}
+      end
+    end
+  end
+
+  def active_agents(group, conversation, limit \\ 16) when limit in 1..100 do
+    case query(
+           "SELECT payload FROM salix_conversation_participants WHERE group_id = $1 AND conversation_id = $2 AND actor_type = 'agent' AND deleted_at IS NULL AND (state IS NULL OR state != 'inactive') ORDER BY participant_id COLLATE \"C\" LIMIT $3",
+           [group, conversation, limit]
+         ) do
+      {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, fn [body] -> decode(body) end)}
+      _ -> {:error, :unavailable}
+    end
+  end
+
   def prepare(scope, expected, record, result, delivery_id \\ nil),
     do: %Pending{
       kind: if(is_nil(delivery_id), do: :participant, else: :receipt),

@@ -221,7 +221,20 @@ function OAuthDialog({
   const providerValues = setup ? (
     <>
       <p className="bft-step-body">{signIn ? signIn.setup : t.oauth.xSetupNote}</p>
-      {signIn ? null : <p className="bft-step-body">{t.oauth.xAppType}</p>}
+      {signIn ? (
+        // A Team Workspace member's own sign-in uses this app by a device code and is
+        // matched by email: what the app needs beyond the redirect URL.
+        <div className="bft-step-body">
+          <p className="bft-step-body">{t.oauth.memberSignInTitle(app.label)}</p>
+          <ul className="bft-step-bullets">
+            <li>{t.oauth.memberSignInDevice(app.label)}</li>
+            <li>{t.oauth.memberSignInContact}</li>
+            <li>{t.oauth.memberSignInUserScopes}</li>
+          </ul>
+        </div>
+      ) : (
+        <p className="bft-step-body">{t.oauth.xAppType}</p>
+      )}
       {consoleLink}
       {(
         [

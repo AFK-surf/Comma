@@ -11,6 +11,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1536,6 +1537,72 @@ describe("LocalFileSnapshotStore", () => {
     await expect(
       store.readPart(snapshot.localFileRef, 300_001, 1)
     ).rejects.toMatchObject({ errorClass: "local_file_unavailable" });
+  });
+
+  it("snapshots, reads, and transitions a video when directory fsync returns EPERM", async () => {
+    const cjsRequire = createRequire(import.meta.url);
+    const fsPromisesCjs = cjsRequire(
+      "node:fs/promises"
+    ) as typeof import("node:fs/promises") & {
+      open: typeof import("node:fs/promises").open;
+    };
+    const originalOpen = fsPromisesCjs.open;
+    let directorySyncEpermCount = 0;
+    fsPromisesCjs.open = (async (...args: Parameters<typeof originalOpen>) => {
+      const handle = await originalOpen(...args);
+      const info = await handle.stat();
+      if (!info.isDirectory()) return handle;
+      const eperm = Object.assign(new Error("EPERM: operation not permitted, fsync"), {
+        code: "EPERM",
+      });
+      return new Proxy(handle, {
+        get(target, prop, receiver) {
+          if (prop === "sync") {
+            return () => {
+              directorySyncEpermCount += 1;
+              return Promise.reject(eperm);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }) as typeof originalOpen;
+    syncBuiltinESMExports();
+
+    try {
+      const root = tempDirectory();
+      const videoPath = join(root, "recording.mp4");
+      const videoBytes = Buffer.from("fake-mp4-payload-bytes");
+      await writeFile(videoPath, videoBytes);
+
+      let now = 1_786_700_000_000;
+      const store = await LocalFileSnapshotStore.open({
+        clock: { ...realMainClock, now: () => now },
+        rootDir: join(root, "index"),
+      });
+
+      const snapshot = await store.snapshot(videoPath, TEST_OWNER_USER_ID);
+      expect(snapshot.name).toBe("recording.mp4");
+      expect(snapshot.size).toBe(videoBytes.byteLength);
+
+      const part = await store.readPart(
+        snapshot.localFileRef,
+        0,
+        videoBytes.byteLength
+      );
+      expect(Buffer.from(part).equals(videoBytes)).toBe(true);
+
+      expect(await store.markRegistered(snapshot.localFileRef)).toBe(true);
+      now += 1_000;
+      expect(await store.markBound(snapshot.localFileRef, now)).toBe(true);
+      if (process.platform !== "win32") {
+        expect(directorySyncEpermCount).toBeGreaterThanOrEqual(4);
+      }
+    } finally {
+      fsPromisesCjs.open = originalOpen;
+      syncBuiltinESMExports();
+    }
   });
 
   it("releases and expires only draft snapshots with a bounded scan", async () => {

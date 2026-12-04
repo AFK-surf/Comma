@@ -3,7 +3,15 @@ import type { CommaTaskLabelCatalog } from "@comma/core/api-schemas";
 import type { ChatMessage } from "@comma/core/chat";
 import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock } from "@comma/ui/clock";
-import { memo, useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { useTaskArchive } from "../../tasks/useTaskArchive";
 import type { InlineTaskLinkAdapter } from "../thread/inline/MessageInlineElements";
 import { ChatTaskPanel, type ChatTaskOpenTarget } from "./ChatTaskPanel";
@@ -46,6 +54,7 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   closeReplyThread,
   conversationId,
   groupId,
+  includeWorkspaceReviewTasks = false,
   labelCatalog,
   messages,
   openReplyThread,
@@ -53,12 +62,15 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   replyTouched,
   requests,
   revealTurnHandle,
+  surfaceActive = true,
   taskLinkAdapter,
   workspaceId,
 }: {
   closeReplyThread: () => void;
   conversationId?: string | undefined;
   groupId: string;
+  /** On Home Router Chat, also dock workspace-wide `needs_review` Tasks (including Station/Code Tasks). */
+  includeWorkspaceReviewTasks?: boolean | undefined;
   labelCatalog?: CommaTaskLabelCatalog | undefined;
   messages: readonly ChatMessage[];
   /** Opens the reply thread of a message in this conversation; returns its root. */
@@ -74,12 +86,18 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   revealTurnHandle: RefObject<
     ((turnKey: string, highlightMessageId?: string) => void) | null
   >;
+  surfaceActive?: boolean | undefined;
   /** How this surface opens a Task; shared with the transcript's Task chips. */
   taskLinkAdapter: InlineTaskLinkAdapter;
   workspaceId: string;
 }) {
   const copy = useCommaMessages();
-  const items = useChatCreatedTasks({ groupId, messages });
+  const workspaceReview = useMemo(
+    () =>
+      includeWorkspaceReviewTasks ? { enabled: surfaceActive, workspaceId } : undefined,
+    [includeWorkspaceReviewTasks, surfaceActive, workspaceId]
+  );
+  const items = useChatCreatedTasks({ groupId, messages, workspaceReview });
   const attentionCards = useChatAttentionCards({
     conversationId,
     labelCatalog,

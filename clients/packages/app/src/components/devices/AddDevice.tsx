@@ -11,6 +11,8 @@ import {
   DeviceSetupStatus,
   deviceSettingsButtonClassName,
 } from "@comma/ui/components/settings";
+import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
+import { AddDeviceOption } from "./AddDeviceOption";
 
 /** The Add dialog's way to set up a Comma device over Bluetooth, where this app can. */
 export function AddCommaDeviceOption({ onSetUp }: { onSetUp: () => void }) {
@@ -18,12 +20,20 @@ export function AddCommaDeviceOption({ onSetUp }: { onSetUp: () => void }) {
   const { value } = useTopic({ topic: "deviceSetup" });
   if (!value?.supported) return null;
   return (
-    <div className="flex flex-col gap-sm">
-      <p className="m-0 text-sm text-secondary">{m.devices_add_scan_description()}</p>
-      <Button hierarchy="secondary-gray" onPress={onSetUp}>
-        {m.devices_add_comma()}
-      </Button>
-    </div>
+    <AddDeviceOption
+      title={m.settings_devices_option_comma_title()}
+      description={m.devices_add_scan_description()}
+      action={
+        <Button
+          className={settingsCompactButtonClassName}
+          hierarchy="secondary-gray"
+          size="sm"
+          onPress={onSetUp}
+        >
+          {m.devices_add_comma()}
+        </Button>
+      }
+    />
   );
 }
 

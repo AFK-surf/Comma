@@ -25,7 +25,7 @@ def forkFinish (source sessionId attrs : Term) (copy : Bool)
      ("provider_compaction", ← if copy then field source "provider_compaction" else pure nil),
      ("visible_reply_repair", nil), ("visible_reply_activation_scope", nil),
      ("visible_reply_intent", nil), ("visible_reply_egress_facts", empty),
-     ("provider_reply_obligations", empty), ("messages", list messages), ("events", list facts),
+     ("activation_sources", empty), ("messages", list messages), ("events", list facts),
      ("async_results", list results), ("wait", nil), ("async_tool_calls", empty),
      ("work_index_token", nil), ("work_index_reasons", list []),
      ("platform", ← field source "platform"),

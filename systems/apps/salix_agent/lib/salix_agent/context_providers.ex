@@ -63,16 +63,6 @@ defmodule SalixAgent.ContextProviders do
 
     current = Map.put(current, "time_context", time_state)
 
-    {queue_messages, queue_state} =
-      SalixAgent.QueuePressure.prepare(session, session_config, known)
-
-    # Absent until the first message, so sessions that never saw queue
-    # pressure keep comparing equal to their adopted state.
-    current =
-      if empty_map?(queue_state),
-        do: current,
-        else: Map.put(current, "queue_pressure", queue_state)
-
     {budget_messages, budget_state} = SalixAgent.RoundBudgetNotice.prepare(session, known)
 
     # Present only while the warning stands; fresh input clears it so the
@@ -81,15 +71,6 @@ defmodule SalixAgent.ContextProviders do
       if empty_map?(budget_state),
         do: current,
         else: Map.put(current, "round_budget", budget_state)
-
-    {retirement_messages, retirement_state} =
-      SalixAgent.RunawayRetirementNotice.prepare(session, known)
-
-    # Absent until the first runaway retirement.
-    current =
-      if empty_map?(retirement_state),
-        do: current,
-        else: Map.put(current, "runaway_retirement", retirement_state)
 
     {workspace_messages, workspace_state} =
       SalixAgent.CondensedWorkspace.prepare(session, session_config, known)
@@ -109,6 +90,15 @@ defmodule SalixAgent.ContextProviders do
         do: current,
         else: Map.put(current, SalixAgent.PluginCatalogContext.provider(), catalog_state)
 
+    {schedule_messages, schedule_state} =
+      SalixAgent.ScheduleContext.prepare(session, session_config, known)
+
+    # Present only for a Router.
+    current =
+      if empty_map?(schedule_state),
+        do: current,
+        else: Map.put(current, SalixAgent.ScheduleContext.provider(), schedule_state)
+
     messages =
       cond do
         get_in(known, ["model_context", "version"]) != 1 and
@@ -122,11 +112,10 @@ defmodule SalixAgent.ContextProviders do
     messages =
       messages ++
         time_messages ++
-        queue_messages ++
-        retirement_messages ++
         budget_messages ++
         workspace_messages ++
-        catalog_messages ++ SalixAgent.UnsettledReplyNotice.prepare(session)
+        catalog_messages ++
+        schedule_messages ++ SalixAgent.UnsettledReplyNotice.prepare(session)
 
     if messages == [] and current == known do
       :none
@@ -142,8 +131,10 @@ defmodule SalixAgent.ContextProviders do
   recorded set as it is. The reminder is an ordinary activation message, so
   response acceptance stores it and later requests read it from history.
   """
-  def with_interaction_reminder(delta, session, disclosure, origin) do
-    if (origin || %{})["provider"] in [nil, "internal"] do
+  # An activation can hold several people: the reminder applies when any of
+  # them came through an external provider (the disclosure is their union).
+  def with_interaction_reminder(delta, session, disclosure, origins) do
+    if Enum.all?(List.wrap(origins), &((&1 || %{})["provider"] in [nil, "internal"])) do
       delta
     else
       known = provider_states(session)

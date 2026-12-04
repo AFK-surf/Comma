@@ -305,55 +305,31 @@ defmodule SalixAgent.SessionKernelRoundQueryTest do
 
   ## Terminal reply ---------------------------------------------------------
 
-  test "terminal_reply_source_scope for every carrier shape" do
-    assert ask(fixture("telegram request"), :terminal_reply_source_scope) == %{
-             "source_message_id" => "tg-1",
-             "context_source_message_ids" => ["tg-1"],
-             "trusted_origin" => telegram_origin()
-           }
-
-    assert ask(fixture("two human requests"), :terminal_reply_source_scope) == nil
-    assert ask(fixture("mismatched origin source id"), :terminal_reply_source_scope) == nil
-    assert ask(fixture("channel onboarding bad event id"), :terminal_reply_source_scope) == nil
+  test "onboarding_scope names only a channel welcome" do
+    for label <- ["telegram request", "two human requests", "channel onboarding bad event id"] do
+      assert ask(fixture(label), :onboarding_scope) == nil
+    end
 
     assert %{"source_message_id" => "im_provider:slack:c-1:channel_joined:C9:E7"} =
-             ask(fixture("channel onboarding"), :terminal_reply_source_scope)
+             ask(fixture("channel onboarding"), :onboarding_scope)
   end
 
-  test "runtime provenance changes execution sources without changing the human reply identity" do
+  test "runtime provenance changes execution sources; a binding holds only its own round" do
     state = fixture("runtime continuation")
-    scope = ask(state, :terminal_reply_source_scope)
-    assert scope["source_message_id"] == "tg-1"
-    assert scope["trusted_origin"] == telegram_origin()
-    assert scope["context_source_message_ids"] == ["tg-1", "other"]
     assert ask(state, :current_source_ids) == ["tg-1", "other"]
 
     binding = %{
-      "kind" => "telegram",
+      "kind" => "ledger",
       "agent_id" => "agent-1",
       "session_id" => "session-1",
       "last_ack_message_id" => 0,
-      "source_message_id" => "tg-1",
-      "trusted_origin" => telegram_origin(),
-      "connect_id" => "c-1",
-      "chat_id" => "42",
-      "message_thread_id" => "",
-      "context_source_message_ids" => ["tg-1", "other"],
       "assistant_id" => 5,
       "tool_call_id" => "reply-1"
     }
 
     assert ask(state, :terminal_reply_matches?, binding)
-    refute ask(state, :terminal_reply_matches?, Map.put(binding, "chat_id", "other"))
     refute ask(state, :terminal_reply_matches?, Map.put(binding, "assistant_id", 3))
-
-    refute ask(
-             state,
-             :terminal_reply_matches?,
-             Map.put(binding, "context_source_message_ids", ["tg-1"])
-           )
-
-    refute ask(fixture("two human requests"), :terminal_reply_matches?, binding)
+    refute ask(state, :terminal_reply_matches?, Map.put(binding, "last_ack_message_id", 1))
   end
 
   test "terminal_reply_matches? accepts a held binding and rejects another agent" do

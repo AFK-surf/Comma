@@ -374,4 +374,101 @@ describe("LinkCardPerson", () => {
       appName: "still.fail",
     });
   });
+
+  it("omits the duplicate site row when web_page siteName matches the link host", () => {
+    const host = "demo-redesign-abc123.sites.example.com";
+    render(
+      <LinkPreviewCard
+        preview={{
+          kind: "web_page",
+          href: `https://${host}/`,
+          title: "Demo Design Overview",
+          description: null,
+          siteName: host,
+          image: "data:image/png;base64,aGVsbG8=",
+          icon: null,
+        }}
+      />
+    );
+
+    const card = screen.getByTestId("recommendation-link-card");
+    expect(card).toHaveAttribute("data-kind", "web_page");
+    expect(card.querySelector(".comma-recommendation-link-card-meta")).toBeNull();
+    expect(card).toHaveTextContent("Demo Design Overview");
+    expect(
+      card.querySelectorAll(".comma-recommendation-link-preview-url")
+    ).toHaveLength(1);
+    expect(card.textContent?.split(host)).toHaveLength(2);
+  });
+
+  it("moves the favicon beside the destination URL when siteName duplicates a subpage host", () => {
+    render(
+      <LinkPreviewCard
+        preview={{
+          kind: "web_page",
+          href: "https://www.docs.example.com/guide/setup",
+          title: "Setup Guide",
+          description: "Setup Guide",
+          siteName: "docs.example.com",
+          image: null,
+          icon: "data:image/png;base64,aWNvbg==",
+        }}
+      />
+    );
+
+    const card = screen.getByTestId("recommendation-link-card");
+    expect(card.querySelector(".comma-recommendation-link-card-meta")).toBeNull();
+    expect(card.querySelector(".comma-web-link-preview-description")).toBeNull();
+    const destinationRow = card.querySelector(".comma-web-link-preview-destination");
+    expect(destinationRow).not.toBeNull();
+    expect(destinationRow?.querySelector("img")).toHaveAttribute(
+      "src",
+      "data:image/png;base64,aWNvbg=="
+    );
+    expect(destinationRow).toHaveTextContent("www.docs.example.com/guide/setup");
+  });
+
+  it("keeps both brand siteName and destination URL when they differ, and skips siteName when it matches title", () => {
+    const { rerender } = render(
+      <LinkPreviewCard
+        preview={{
+          kind: "web_page",
+          href: "https://www.exxactcorp.com/server",
+          title: "Exxact B300 Server",
+          description: "Eight GPUs with liquid cooling",
+          siteName: "Exxact",
+          image: null,
+          icon: "data:image/png;base64,aWNvbg==",
+        }}
+      />
+    );
+
+    const card = screen.getByTestId("recommendation-link-card");
+    expect(
+      card.querySelector(".comma-recommendation-link-card-meta")
+    ).toHaveTextContent("Exxact");
+    expect(
+      card.querySelector(".comma-recommendation-link-preview-url")
+    ).toHaveTextContent("www.exxactcorp.com/server");
+
+    rerender(
+      <LinkPreviewCard
+        preview={{
+          kind: "web_page",
+          href: "https://linear.app/",
+          title: "Linear",
+          description: null,
+          siteName: "Linear",
+          image: null,
+          icon: "data:image/png;base64,aWNvbg==",
+        }}
+      />
+    );
+
+    const updated = screen.getByTestId("recommendation-link-card");
+    expect(updated.querySelector(".comma-recommendation-link-card-meta")).toBeNull();
+    expect(
+      updated.querySelector(".comma-web-link-preview-destination")
+    ).toHaveTextContent("linear.app");
+  });
 });

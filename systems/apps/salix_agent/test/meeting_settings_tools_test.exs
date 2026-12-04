@@ -51,7 +51,7 @@ defmodule SalixAgent.MeetingSettingsToolsTest do
 
   test "the Router reads and sets the destination with the signed origin" do
     origin = %{"provider" => "lark", "provider_context" => %{"sender_open_id" => "ou_admin"}}
-    ctx = %{agent_id: "router", trusted_origin: origin}
+    ctx = %{agent_id: "router", acting: {:person, origin, nil}}
 
     assert MeetingSettings.get_destination(%{}, ctx) =~ ~s("status":"choice_needed")
     assert_received {:get_destination, "group", ^origin}
@@ -68,7 +68,7 @@ defmodule SalixAgent.MeetingSettingsToolsTest do
     assert_raise RuntimeError, ~r/admin_required.*Meetings page/, fn ->
       MeetingSettings.set_destination(%{"platform" => "slack"}, %{
         agent_id: "router",
-        trusted_origin: origin
+        acting: {:person, origin, nil}
       })
     end
   end
@@ -80,7 +80,7 @@ defmodule SalixAgent.MeetingSettingsToolsTest do
     assert_raise RuntimeError, ~r/requester_ambiguous/, fn ->
       MeetingSettings.set_destination(%{"platform" => "lark"}, %{
         agent_id: "router",
-        trusted_origin: alice,
+        acting: :unnamed,
         trusted_origins: [bob, alice]
       })
     end

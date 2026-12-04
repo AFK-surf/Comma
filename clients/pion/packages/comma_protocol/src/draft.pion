@@ -1,0 +1,289 @@
+// The transient Participant draft of a streaming reply, 1:1 with
+// `clients/packages/core/src/chat/model/visibleReplyPresentation.ts` (`reduceVisibleReplyDraft`,
+// `beginVisibleReplyStream`, `reconcileVisibleReplySnapshot`, `mergeCumulativeFrame`). Pure, no closures, so the
+// core runs it on every SSE frame and tests drive it directly.
+
+pub enum DraftFrameKind {
+  Started
+  Delta
+  Completed
+  Cancelled
+}
+
+pub fn draft_frame_kind(suffix : String) -> Option[DraftFrameKind] {
+  if suffix == "started" {
+    Some(DraftFrameKind::Started)
+  } else if suffix == "delta" {
+    Some(DraftFrameKind::Delta)
+  } else if suffix == "completed" {
+    Some(DraftFrameKind::Completed)
+  } else if suffix == "cancelled" {
+    Some(DraftFrameKind::Cancelled)
+  } else {
+    None
+  }
+}
+
+pub struct DraftFrame {
+  pub conversation_id : String
+  pub delta : Option[String]
+  pub draft_id : String
+  pub kind : DraftFrameKind
+  pub response_key : String
+  pub revision : Option[Int64]
+  pub source_message_ids : Array[String]
+  pub text : String
+}
+
+pub enum DraftStatus {
+  Streaming
+  Completed
+}
+
+// `ChatAssistantDraft`.
+pub struct AssistantDraft {
+  pub conversation_id : String
+  pub draft_id : String
+  pub response_key : String
+  pub revision : Option[Int64]
+  pub source_message_ids : Array[String]
+  pub status : DraftStatus
+  pub text : String
+}
+
+pub struct CancelledFence {
+  pub response_key : String
+  pub source_message_ids : Array[String]
+  pub valid_through : Int
+}
+
+pub struct DraftPresentation {
+  pub active : Option[AssistantDraft]
+  pub active_incarnation : Option[Int]
+  pub cancelled_fence : Option[CancelledFence]
+  pub incarnation : Int
+  pub snapshot_ready : Bool
+}
+
+pub struct DraftReduction {
+  pub presentation : DraftPresentation
+  pub restart_stream : Bool
+}
+
+pub fn idle_draft_presentation() -> DraftPresentation {
+  DraftPresentation::{
+    active: None,
+    active_incarnation: None,
+    cancelled_fence: None,
+    incarnation: 0,
+    snapshot_ready: false,
+  }
+}
+
+pub fn same_ordered_ids(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i, x in a {
+    if x != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn fence_matches(f : Option[CancelledFence], key : String, ids : Array[String]) -> Bool {
+  match f {
+    Some(c) => c.response_key == key && same_ordered_ids(c.source_message_ids, ids)
+    None => false
+  }
+}
+
+fn opt_i64_eq(a : Option[Int64], b : Option[Int64]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => x == y
+    _ => false
+  }
+}
+
+fn status_eq(a : DraftStatus, b : DraftStatus) -> Bool {
+  match (a, b) {
+    (DraftStatus::Streaming, DraftStatus::Streaming) => true
+    (DraftStatus::Completed, DraftStatus::Completed) => true
+    _ => false
+  }
+}
+
+fn same_draft(a : AssistantDraft, b : AssistantDraft) -> Bool {
+  a.conversation_id == b.conversation_id && a.draft_id == b.draft_id && a.response_key == b.response_key &&
+  opt_i64_eq(a.revision, b.revision) &&
+  status_eq(a.status, b.status) &&
+  a.text == b.text &&
+  same_ordered_ids(a.source_message_ids, b.source_message_ids)
+}
+
+fn to_draft(frame : DraftFrame, text : String, status : DraftStatus, revision : Option[Int64]) -> AssistantDraft {
+  AssistantDraft::{
+    conversation_id: frame.conversation_id,
+    draft_id: frame.draft_id,
+    response_key: frame.response_key,
+    revision,
+    source_message_ids: frame.source_message_ids.copy(),
+    status,
+    text,
+  }
+}
+
+fn unchanged(state : DraftPresentation) -> DraftReduction {
+  DraftReduction::{ presentation: state, restart_stream: false }
+}
+
+fn changed(state : DraftPresentation, draft : AssistantDraft, incarnation : Int) -> DraftReduction {
+  DraftReduction::{
+    presentation: DraftPresentation::{ ..state, active: Some(draft), active_incarnation: Some(incarnation) },
+    restart_stream: false,
+  }
+}
+
+// `beginVisibleReplyStream`.
+pub fn begin_draft_stream(state : DraftPresentation, incarnation : Int) -> DraftPresentation {
+  if incarnation <= state.incarnation {
+    return state
+  }
+  let fence = match state.cancelled_fence {
+    Some(f) => if incarnation <= f.valid_through { Some(f) } else { None }
+    None => None
+  }
+  DraftPresentation::{ ..state, cancelled_fence: fence, incarnation, snapshot_ready: false }
+}
+
+// `mergeCumulativeFrame`: (revision, text).
+fn merge_cumulative(current : AssistantDraft, same_incarnation : Bool, next : DraftFrame) -> (Option[Int64], String) {
+  match (current.revision, next.revision, next.delta) {
+    (Some(cr), Some(nr), Some(d)) =>
+    if same_incarnation && nr == cr + 1L && next.text.length() == current.text.length() + d.length() {
+      return (Some(nr), current.text + d)
+    }
+    _ => ()
+  }
+  if next.text.starts_with(current.text) {
+    return (next.revision, next.text)
+  }
+  if current.text.starts_with(next.text) {
+    let rev = if current.text == next.text { next.revision } else { None }
+    return (rev, current.text)
+  }
+  (None, current.text)
+}
+
+// `reduceVisibleReplyDraft`.
+pub fn reduce_draft(state : DraftPresentation, incarnation : Int, frame : DraftFrame) -> DraftReduction {
+  if incarnation != state.incarnation || !state.snapshot_ready {
+    return unchanged(state)
+  }
+  if fence_matches(state.cancelled_fence, frame.response_key, frame.source_message_ids) {
+    return unchanged(state)
+  }
+  let is_cancel = match frame.kind {
+    DraftFrameKind::Cancelled => true
+    _ => false
+  }
+  let is_started = match frame.kind {
+    DraftFrameKind::Started => true
+    _ => false
+  }
+  match state.active {
+    Some(active) =>
+    if active.response_key == frame.response_key {
+      if !same_ordered_ids(active.source_message_ids, frame.source_message_ids) {
+        return unchanged(state)
+      }
+      if is_cancel {
+        return DraftReduction::{
+          presentation: DraftPresentation::{
+            ..state,
+            cancelled_fence: Some(CancelledFence::{
+              response_key: frame.response_key,
+              source_message_ids: frame.source_message_ids.copy(),
+              valid_through: incarnation + 1,
+            }),
+          },
+          restart_stream: true,
+        }
+      }
+      match active.status {
+        DraftStatus::Completed => return unchanged(state)
+        DraftStatus::Streaming => ()
+      }
+      let same_inc = match state.active_incarnation {
+        Some(i) => i == incarnation
+        None => false
+      }
+      let (rev, text) = merge_cumulative(active, same_inc, frame)
+      let status = match frame.kind {
+        DraftFrameKind::Completed => DraftStatus::Completed
+        _ => DraftStatus::Streaming
+      }
+      let next = to_draft(frame, text, status, rev)
+      if same_draft(active, next) {
+        return unchanged(state)
+      }
+      return changed(state, next, incarnation)
+    } else {
+      if is_cancel {
+        return unchanged(state)
+      }
+      match active.status {
+        DraftStatus::Completed => return unchanged(state)
+        DraftStatus::Streaming => ()
+      }
+      if !is_started {
+        return unchanged(state)
+      }
+      changed(state, to_draft(frame, frame.text, DraftStatus::Streaming, frame.revision), incarnation)
+    }
+    None => {
+      if is_cancel || !is_started {
+        return unchanged(state)
+      }
+      changed(state, to_draft(frame, frame.text, DraftStatus::Streaming, frame.revision), incarnation)
+    }
+  }
+}
+
+// `reconcileVisibleReplySnapshot`: the stream's authoritative snapshot arrived.
+pub fn reconcile_draft_snapshot(
+  state : DraftPresentation,
+  incarnation : Int,
+  participant_draft : Option[DraftFrame],
+) -> DraftPresentation {
+  if incarnation != state.incarnation {
+    return state
+  }
+  let ready = DraftPresentation::{
+    ..state,
+    active: None,
+    active_incarnation: None,
+    incarnation,
+    snapshot_ready: true,
+  }
+  match participant_draft {
+    None => ready
+    Some(d) => {
+      if fence_matches(state.cancelled_fence, d.response_key, d.source_message_ids) {
+        return ready
+      }
+      let same = match state.active {
+        Some(a) => a.response_key == d.response_key && same_ordered_ids(a.source_message_ids, d.source_message_ids)
+        None => false
+      }
+      let base = if same {
+        DraftPresentation::{ ..ready, active: state.active, active_incarnation: state.active_incarnation }
+      } else {
+        ready
+      }
+      reduce_draft(base, incarnation, d).presentation
+    }
+  }
+}

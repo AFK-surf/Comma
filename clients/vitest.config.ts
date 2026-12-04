@@ -46,6 +46,10 @@ const testTransform = {
         import.meta.dirname,
         "packages/chat-contract/src/dynamic-ui/cardFixtures.ts"
       ),
+      "@comma/chat-contract/html-preview-runtime": resolve(
+        import.meta.dirname,
+        "packages/chat-contract/src/html-preview/runtime.ts"
+      ),
       "@comma/chat-contract/mini-app-runtime": resolve(
         import.meta.dirname,
         "packages/chat-contract/src/mini-app/runtime.ts"

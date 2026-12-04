@@ -47,11 +47,41 @@ defmodule CommaWeb.RecommendationSourceQuote do
     %{
       "title" => plain(opts[:title]),
       "author" => plain(opts[:author]),
+      "authorAvatarRef" => author_avatar_ref(opts),
       "facts" => Enum.flat_map(opts[:facts] || [], &fact/1),
       "lines" => opts[:body] |> body() |> bound(@line_bytes)
     }
     |> Map.reject(fn {_key, value} -> value in [nil, "", []] end)
   end
+
+  defp author_avatar_ref(opts) do
+    cond do
+      is_binary(opts[:author_avatar_ref]) and String.trim(opts[:author_avatar_ref]) != "" ->
+        String.trim(opts[:author_avatar_ref])
+
+      is_binary(opts[:author_avatar_url]) and String.trim(opts[:author_avatar_url]) != "" ->
+        CommaWeb.LinkPreviewAvatar.ref(String.trim(opts[:author_avatar_url]))
+
+      is_binary(opts[:author_email]) ->
+        opts[:author_email]
+        |> gravatar_url()
+        |> CommaWeb.LinkPreviewAvatar.ref()
+
+      true ->
+        nil
+    end
+  end
+
+  defp gravatar_url(email) when is_binary(email) do
+    normalized = email |> String.trim() |> String.downcase()
+
+    if Regex.match?(~r/^[^\s@]+@[^\s@]+\.[^\s@]+$/u, normalized) do
+      hash = :crypto.hash(:sha256, normalized) |> Base.encode16(case: :lower)
+      "https://secure.gravatar.com/avatar/#{hash}?d=404&s=96"
+    end
+  end
+
+  defp gravatar_url(_email), do: nil
 
   @doc """
   Moves every record's "quote" out of `data` and keys it by the record URL,

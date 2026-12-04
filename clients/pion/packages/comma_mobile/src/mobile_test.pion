@@ -1,0 +1,370 @@
+// comma_mobile on iPhone screens (393 × 852 with a 59 status bar, 402 × 874 with 62; a 34 home indicator under both),
+// light and dark: each page lays out with what it must show, inside the screen, clear of the status bar, with no
+// desktop chrome and no scroll faults; the tab bar floats where the iOS app's does; taps move between tabs, open and
+// close the router chat and a Task's sheet, and push and pop Settings' pages.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (an iPhone: its screen, its status bar's room and the home indicator's)
+struct Phone {
+  w : Double
+  h : Double
+  top : Double
+}
+
+fn phones() -> Array[Phone] {
+  [Phone::{ w: 393.0, h: 852.0, top: 59.0 }, Phone::{ w: 402.0, h: 874.0, top: 62.0 }]
+}
+
+let home_indicator : Double = 34.0
+
+fn carousel_words() -> Array[String] {
+  let out : Array[String] = []
+  for p in fixture_platforms() {
+    out.push(p.name)
+    out.push(p.account)
+    out.push("\{p.count}")
+  }
+  out
+}
+
+fn on_phone(ph : Phone, dark : Bool, m : comma_app_state::AppModel, nav : MobileNav) -> ui::Tester {
+  comma_ui::set_dark(Some(dark))
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_root(root, m, nav) }, w=ph.w, h=ph.h, dark~, theme=comma_ui::ui_theme)
+  // (the time of day the greeting reads: the fixture's morning)
+  t.set_wall(comma_app_state::fixture_now_ms.to_double())
+  ui::set_system_bars(ph.top, home_indicator, 0.0, 0.0)
+  t.run_shown(800.0)
+  t
+}
+
+fn words(t : ui::Tester) -> Array[view::Drawn] {
+  let out : Array[view::Drawn] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d)
+    }
+  }
+  out
+}
+
+fn joined(t : ui::Tester) -> String {
+  let mut s = ""
+  for d in words(t) {
+    s = s + d.words + " | "
+  }
+  s
+}
+
+fn shows(t : ui::Tester, w : String) -> Bool {
+  for d in words(t) {
+    if d.words == w {
+      return true
+    }
+  }
+  false
+}
+
+// (each of `ws` drawn, else the first missing named)
+fn need(t : ui::Tester, ws : Array[String], label : String) -> Unit {
+  for w in ws {
+    debug_assert(shows(t, w), "\{label}: no '\{w}' among: \{joined(t)}")
+  }
+}
+
+// (a text field named `name`)
+fn field_named(t : ui::Tester, name : String) -> Bool {
+  match t.try_get(view::Role::TextField, label=name) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+// (what every page must hold to: no scroll faults; every word inside the screen across, below the status bar and above
+// the home indicator; nothing of the desktop's window bar)
+fn holds(t : ui::Tester, ph : Phone, label : String) -> Unit {
+  let faults = t.scroll_faults()
+  debug_assert(faults.length() == 0, "\{label}: scroll faults \{faults.length()}")
+  for d in words(t) {
+    // (the platform cards scroll across under the screen's edge, as on iOS)
+    if !carousel_words().contains(d.words) {
+      debug_assert(d.x >= -0.5 && d.x + d.w <= ph.w + 0.5, "\{label}: '\{d.words}' runs off the screen across (x \{d.x}, w \{d.w})")
+    }
+    // (scrollers start under the bars, so nothing at rest is drawn under the status bar)
+    if d.y + d.h > 0.0 && d.y < ph.top {
+      debug_assert(false, "\{label}: '\{d.words}' under the status bar (y \{d.y})")
+    }
+    debug_assert(!d.words.contains("Ctrl+K") && !d.words.contains("⌘K") && !d.words.contains("for search"), "\{label}: desktop chrome '\{d.words}'")
+  }
+}
+
+// (a composer named `name` stands over the home indicator, 8 clear of it)
+fn composer_in_place(t : ui::Tester, ph : Phone, name : String, label : String) -> Unit {
+  let f = t.get(view::Role::TextField, label=name)
+  let (_, y, _, h) = f.rect
+  debug_assert(y + h <= ph.h - home_indicator - comma_tokens::space_md + 0.5, "\{label}: the composer's foot \{y + h} over the home indicator")
+}
+
+// (the tab bar floats 21 from the sides and the foot, 62 high, with the router's circle 8 after it)
+fn bar_in_place(t : ui::Tester, ph : Phone, label : String) -> Unit {
+  let bar = t.get(view::Role::TabList, label="Tab bar")
+  let (x, y, w, h) = bar.rect
+  debug_assert((x - tab_bar_margin).abs() < 0.5, "\{label}: the bar's start \{x}")
+  debug_assert((y + h - (ph.h - tab_bar_margin)).abs() < 0.5, "\{label}: the bar's foot \{y + h}")
+  debug_assert((h - tab_bar_height).abs() < 0.5, "\{label}: the bar's height \{h}")
+  debug_assert((x + w + tab_accessory_gap + tab_bar_height - (ph.w - tab_bar_margin)).abs() < 0.5, "\{label}: the bar and the circle span the screen less its margins (\{x + w})")
+}
+
+test "the bar's slots stand where GlassTabBar puts them" {
+  // (281 wide on a 393 screen, four slots: 76 wide, their centres 65.67 apart from 42)
+  let c = slot_centres(281.0, 4)
+  debug_assert((c[0] - 42.0).abs() < 0.01 && (c[1] - 107.667).abs() < 0.01 && (c[3] - 239.0).abs() < 0.01, "centres \{c[0]} \{c[1]} \{c[3]}")
+  // (a wide bar: no further apart than 76, the run centred)
+  let w = slot_centres(400.0, 4)
+  debug_assert((w[1] - w[0] - tab_max_stride).abs() < 0.01 && ((w[0] + w[3]) / 2.0 - 200.0).abs() < 0.01, "wide \{w[0]} \{w[1]}")
+}
+
+test "Login: the address step, then the code step, on both phones, light and dark" {
+  for ph in phones() {
+    for dark in [false, true] {
+      let m = mobile_model(route=comma_app_state::Route::Login, w=ph.w, h=ph.h)
+      let t = on_phone(ph, dark, m, MobileNav::new())
+      let label = "login \{ph.w} dark=\{dark}"
+      debug_assert(shows(t, comma_app::msg("auth_welcome_title")) && shows(t, comma_app::msg("auth_sign_in_google")) && shows(t, comma_app::msg("auth_continue_email")) && shows(t, "Sign in with Apple"), "\{label}: \{joined(t)}")
+      holds(t, ph, label)
+      m.act(comma_app_state::AppAction::CodeSent("lin@example.com"))
+      m.act(comma_app_state::AppAction::TypeCode("4821"))
+      t.run_shown(800.0)
+      debug_assert(shows(t, comma_app::msg("auth_check_email_title")) && shows(t, "Enter the code sent to lin@example.com") && shows(t, "4") && shows(t, "1"), "\{label} code: \{joined(t)}")
+      holds(t, ph, label + " code")
+      t.dispose()
+    }
+  }
+}
+
+test "Home: greeting, connected apps, the status's Tasks and the switcher over the floating bar" {
+  for ph in phones() {
+    for dark in [false, true] {
+      let m = mobile_model(w=ph.w, h=ph.h)
+      let nav = MobileNav::new()
+      let t = on_phone(ph, dark, m, nav)
+      let label = "home \{ph.w} dark=\{dark}"
+      debug_assert(shows(t, "Good morning, Lin.") && shows(t, "Slack") && shows(t, "In progress") && shows(t, "整理 Q4 季度报告") && shows(t, "预订下周上海出差行程"), "\{label}: \{joined(t)}")
+      holds(t, ph, label)
+      bar_in_place(t, ph, label)
+      // (the switcher floats 12 over the bar, 48 high)
+      let sw = t.get(view::Role::TabList, label="Status")
+      let (_, sy, _, sh) = sw.rect
+      debug_assert((sy + sh - (ph.h - tab_bar_room() - switcher_gap)).abs() < 0.5 && (sh - switcher_height).abs() < 0.5, "\{label}: the switcher at \{sy} \{sh}")
+      t.dispose()
+    }
+  }
+}
+
+test "Tasks: the switcher chooses a status and Home lists its Tasks" {
+  let ph = phones()[0]
+  let m = mobile_model()
+  let nav = MobileNav::new()
+  let t = on_phone(ph, false, m, nav)
+  t.tap_text("In progress")
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label="Needs review")
+  t.run_shown(600.0)
+  debug_assert(nav.bucket.get() == comma_app_state::TaskState::NeedsReview, "Needs review chosen")
+  debug_assert(shows(t, "冒烟任务") && shows(t, "整理周会纪要并发给 Kai 和 Mia") && !shows(t, "整理 Q4 季度报告"), "its Tasks: \{joined(t)}")
+  t.click(view::Role::Button, label="Done")
+  t.run_shown(600.0)
+  debug_assert(shows(t, "Draft the launch deck for Smoke Workspace") && shows(t, "核对 11 月发票"), "Done: \{joined(t)}")
+  holds(t, ph, "tasks done")
+  t.dispose()
+}
+
+test "Chat: the router circle opens Comma's chat with its code highlighted; its chevron closes it" {
+  for ph in phones() {
+    for dark in [false, true] {
+      let m = mobile_model(w=ph.w, h=ph.h)
+      let nav = MobileNav::new()
+      let t = on_phone(ph, dark, m, nav)
+      let label = "chat \{ph.w} dark=\{dark}"
+      t.click(view::Role::Button, label="Comma")
+      t.run_shown(800.0)
+      debug_assert(nav.router_open.get(), "\{label}: opened")
+      need(t, ["帮我整理本周的发布计划，并创建一个跟进任务。", "ts", "模块"], label)
+      debug_assert(field_named(t, "Message Comma"), "\{label}: the composer")
+      composer_in_place(t, ph, "Message Comma", label)
+      holds(t, ph, label)
+      t.click(view::Role::Button, label="Close chat")
+      t.run_shown(600.0)
+      debug_assert(!nav.router_open.get(), "\{label}: closed")
+      t.dispose()
+    }
+  }
+}
+
+test "Task: a row opens its sheet with the conversation and status; close returns to Home" {
+  let ph = phones()[1]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let nav = MobileNav::new()
+  let t = on_phone(ph, false, m, nav)
+  nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
+  t.run_shown(400.0)
+  t.tap_text("冒烟任务")
+  t.run_shown(800.0)
+  debug_assert(nav.task.get() == Some("t-smoke"), "the row opened its Task")
+  need(t, ["帮我把冒烟任务的结果整理成一份简报。", "bash", "Needs review"], "its sheet")
+  debug_assert(field_named(t, "Reply to this task"), "its composer")
+  composer_in_place(t, ph, "Reply to this task", "task sheet")
+  holds(t, ph, "task sheet")
+  t.click(view::Role::Button, label="Close task")
+  t.run_shown(600.0)
+  debug_assert(nav.task.get() == None, "closed")
+  t.dispose()
+}
+
+test "Inbox: by day with unread dots and ages; a row reads and opens its Task" {
+  for ph in phones() {
+    for dark in [false, true] {
+      let m = mobile_model(w=ph.w, h=ph.h)
+      let nav = MobileNav::new()
+      let t = on_phone(ph, dark, m, nav)
+      let label = "inbox \{ph.w} dark=\{dark}"
+      t.click(view::Role::Button, label="Inbox")
+      t.run_shown(800.0)
+      debug_assert(nav.tab.get() == Tab::Inbox, "\{label}: the tab")
+      debug_assert(shows(t, "Inbox") && shows(t, comma_app::msg("inbox_today")) && shows(t, "冒烟任务"), "\{label}: \{joined(t)}")
+      holds(t, ph, label)
+      bar_in_place(t, ph, label)
+      debug_assert(m.unread("t-smoke"), "\{label}: unread before")
+      t.tap_text("冒烟任务")
+      t.run_shown(600.0)
+      debug_assert(!m.unread("t-smoke") && nav.task.get() == Some("t-smoke"), "\{label}: read and opened")
+      t.dispose()
+    }
+  }
+}
+
+test "Settings: from the bar's menu; grouped sections; the account row pushes the profile and back pops it" {
+  for ph in phones() {
+    for dark in [false, true] {
+      let m = mobile_model(w=ph.w, h=ph.h)
+      let nav = MobileNav::new()
+      let t = on_phone(ph, dark, m, nav)
+      let label = "settings \{ph.w} dark=\{dark}"
+      t.click(view::Role::Button, label="More")
+      t.run_shown(400.0)
+      debug_assert(nav.menu_open.get(), "\{label}: the menu opened")
+      need(t, ["Apps", "Drive", "Plugins", "Settings"], label + " menu")
+      t.click(view::Role::Button, label="Settings")
+      t.run_shown(800.0)
+      debug_assert(nav.tab.get() == Tab::Settings && !nav.menu_open.get(), "\{label}: Settings chosen")
+      debug_assert(shows(t, "lin@example.com") && shows(t, "Smoke Workspace") && shows(t, comma_app::msg("settings_group_preferences")) && shows(t, "Notifications"), "\{label}: \{joined(t)}")
+      holds(t, ph, label)
+      bar_in_place(t, ph, label)
+      t.tap_text("lin@example.com")
+      t.run_shown(600.0)
+      debug_assert(nav.settings_path.get() == [SettingsPage::Profile] && shows(t, "Profile"), "\{label}: pushed: \{joined(t)}")
+      t.click(view::Role::Button, label="Back")
+      t.run_shown(600.0)
+      debug_assert(nav.settings_path.get().length() == 0 && shows(t, "Notifications"), "\{label}: popped")
+      t.dispose()
+    }
+  }
+}
+
+test "navigation: reselecting a tab returns it to its root; a menu tab takes the menu's slot" {
+  let nav = MobileNav::new()
+  nav.select(Tab::Settings)
+  nav.push(SettingsPage::Profile)
+  nav.select(Tab::Settings)
+  debug_assert(nav.settings_path.get().length() == 0 && nav.reselect.get() == 1, "reselect pops Settings")
+  nav.select(Tab::Drive)
+  debug_assert(nav.menu_tab.get() == Tab::Drive && nav.tab.get().in_menu(), "Drive in the menu's slot")
+  nav.open_router()
+  nav.open_task("t-q4")
+  nav.close_task()
+  debug_assert(nav.router_open.get() && nav.task.get() == None, "the sheet closes over the chat")
+  debug_assert(!nav.pop(), "nothing to pop")
+}
+
+test "Home: the greeting follows the time of day the host reads (a Tester's as it is set)" {
+  let ph = phones()[0]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let t = on_phone(ph, false, m, MobileNav::new())
+  debug_assert(shows(t, "Good morning, Lin."), "09:46: \{joined(t)}")
+  t.set_wall(comma_app_state::fixture_now_ms.to_double() + 5.0 * 3600000.0)
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Good afternoon, Lin."), "14:46: \{joined(t)}")
+  t.set_wall(comma_app_state::fixture_now_ms.to_double() + 10.0 * 3600000.0)
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Good evening, Lin."), "19:46: \{joined(t)}")
+  t.dispose()
+}
+
+test "Inbox W9: Filters chooses All, Unread or Needs review" {
+  let ph = phones()[1]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let nav = MobileNav::new()
+  let t = on_phone(ph, false, m, nav)
+  t.click(view::Role::Button, label="Inbox")
+  t.run_shown(600.0)
+  let all = m.inbox_shown().length()
+  t.click(view::Role::Button, label="Filters")
+  t.run_shown(300.0)
+  need(t, ["All", "Unread", "Needs review"], "the filter menu")
+  t.click(view::Role::Button, label="Unread")
+  t.run_shown(400.0)
+  debug_assert(m.inbox_unread_only.get() && m.inbox_shown().length() < all, "unread only")
+  for r in m.inbox_shown() {
+    debug_assert(m.unread(r.id), "unread row " + r.id)
+  }
+  t.click(view::Role::Button, label="Filters")
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Needs review")
+  t.run_shown(400.0)
+  debug_assert(!m.inbox_unread_only.get() && m.inbox_filter.get() == Some(comma_app_state::TaskState::NeedsReview), "needs review")
+  holds(t, ph, "inbox filtered")
+  t.dispose()
+}
+
+test "Home W9: a platform card opens the router chat with a question about it ready to send" {
+  let ph = phones()[1]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let nav = MobileNav::new()
+  let t = on_phone(ph, false, m, nav)
+  t.tap_text("Slack")
+  t.run_shown(800.0)
+  debug_assert(nav.router_open.get(), "the router chat")
+  debug_assert(m.ui.draft.get().1 == "", "the draft taken into the composer")
+  t.click(view::Role::TextField, label="Message Comma")
+  t.run_shown(200.0)
+  debug_assert(t.field_words() == "What needs my attention in Slack?", "in the field: " + t.field_words())
+  t.dispose()
+}
+
+test "Settings W9: every row opens what it names; a category is comma_app's page, its commands the model's" {
+  let ph = phones()[1]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let nav = MobileNav::new(tab=Tab::Settings)
+  let t = on_phone(ph, false, m, nav)
+  t.click(view::Role::Button, label="Notifications")
+  t.run_shown(800.0)
+  debug_assert(nav.settings_path.get() == [SettingsPage::Category(comma_app_state::SettingsTab::Notifications)], "pushed")
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Notifications), "the model's category, for the bridge to read its area")
+  need(t, [comma_app::msg("settings_system_notifications"), comma_app::msg("settings_router_notifications")], "the category's rows")
+  t.click(view::Role::Switch, label=comma_app::msg("settings_system_notifications"))
+  t.run_shown(300.0)
+  debug_assert(!m.pref_on("systemNotifications", true), "turned off")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref("systemNotifications", "false"))), "kept on this device")
+  t.click(view::Role::Button, label="Back")
+  t.run_shown(600.0)
+  debug_assert(nav.settings_path.get().length() == 0 && m.settings.get() == None, "popped, the model's Settings closed")
+  debug_assert(shows(t, "Off"), "the row says it is off")
+  t.dispose()
+}

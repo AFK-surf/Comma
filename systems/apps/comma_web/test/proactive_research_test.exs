@@ -1133,6 +1133,30 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert MemberPortrait.web_radar_terms(fullwidth_statements) == ["Medalsmith"]
     assert MemberPortrait.targets(fullwidth_statements)["terms"] == ["Medalsmith"]
 
+    # Web Radar drops filenames, date/numeric tokens, sentence-length phrases, and
+    # ubiquitous third-party tools even when they appear before valid product names,
+    # while keeping distinctive product names and domain-style names like still.fail.
+    noisy_statements = [
+      %{
+        "text" =>
+          "About you · duty: Maintains launch-plan.md and 2026-12-04 checklist in Notion with Codex · 2026-12-04 · watch: term:launch-plan.md, term:2026-12-04, term:Notion, term:Codex"
+      },
+      %{
+        "text" =>
+          "About you · ongoing: Bộ skill phân tích thị trường cho bot AI · 2026-12-04 · watch: term:Bộ skill phân tích thị trường cho bot AI, term:Figma"
+      },
+      %{
+        "text" =>
+          "About you · duty: Ships Medalsmith, still.fail, and Comma AI · 2026-12-04 · watch: term:Medalsmith, term:still.fail, term:Comma AI"
+      }
+    ]
+
+    assert MemberPortrait.web_radar_terms(noisy_statements) == [
+             "Medalsmith",
+             "still.fail",
+             "Comma AI"
+           ]
+
     # Interest entries persist past the 60-day expiration window like exclusions and preferences.
     later_input = MemberPortrait.input([], [], statements, "kai")
 
@@ -1354,5 +1378,379 @@ defmodule CommaWeb.ProactiveResearchTest do
 
     feishu = Enum.find(entries, &String.contains?(&1["text"], "ScreenReplay"))
     assert feishu["watch"] == ["term:ScreenReplay", "#eng"]
+  end
+
+  test "MemberPortrait.feedback_signals/5 aggregates dismissals, closed cards, and repeated ignored/quiet automatic reminders, grounding exclusion/preference only" do
+    now_ms = 10 * 24 * 60 * 60 * 1000
+    hour_ms = 60 * 60 * 1000
+    dismissed_url = "https://mail.google.com/mail/#inbox/promo-1"
+
+    dismissed_key =
+      :crypto.hash(:sha256, ["ca-gmail", 0, dismissed_url]) |> Base.url_encode64(padding: false)
+
+    profile = %Comma.Data.RecommendationProfile{
+      dismissed_items: %{dismissed_key => now_ms - hour_ms}
+    }
+
+    pool_items = [
+      %Comma.Data.MemberSourceItem{
+        source_id: "ca-gmail",
+        toolkit: "gmail",
+        app: "Gmail",
+        title: "Daily Crypto Roundup Newsletter",
+        relationship: "awaiting_your_reply",
+        url: dismissed_url,
+        facts: %{}
+      },
+      %Comma.Data.MemberSourceItem{
+        source_id: "ca-gmail",
+        toolkit: "gmail",
+        app: "Gmail",
+        title: "Unrelated active mail",
+        relationship: "awaiting_your_reply",
+        url: "https://mail.google.com/mail/#inbox/other",
+        facts: %{}
+      }
+    ]
+
+    mail_interactions = %{
+      "k1" => %{
+        "automatic" => true,
+        "account_id" => "ca-slack",
+        "state" => "active",
+        "subject" => "Staging deploy finished #101",
+        "channel" => "#deploy-bot",
+        "source_url" => "https://acme.slack.com/archives/C1/p1",
+        "decision" => %{"decision" => "notify"},
+        "task_id" => nil,
+        "schedule_id" => nil,
+        "changed_at" => now_ms - 60 * hour_ms
+      },
+      "k2" => %{
+        "automatic" => true,
+        "account_id" => "ca-slack",
+        "state" => "active",
+        "subject" => "Staging deploy finished #102",
+        "channel" => "#deploy-bot",
+        "source_url" => "https://acme.slack.com/archives/C1/p2",
+        "decision" => %{"decision" => "notify"},
+        "task_id" => nil,
+        "schedule_id" => nil,
+        "changed_at" => now_ms - 50 * hour_ms
+      },
+      # Isolated single ignored mention must NOT appear in feedbackSignals.
+      "k3" => %{
+        "automatic" => true,
+        "account_id" => "ca-slack",
+        "state" => "active",
+        "subject" => "Can you check PR #42?",
+        "channel" => "#core-eng",
+        "source_url" => "https://acme.slack.com/archives/C2/p3",
+        "decision" => %{"decision" => "notify"},
+        "task_id" => nil,
+        "schedule_id" => nil,
+        "changed_at" => now_ms - 72 * hour_ms
+      },
+      # Closed proactive question card attributed via home_message_id.
+      "k4" => %{
+        "automatic" => true,
+        "account_id" => "ca-slack",
+        "state" => "active",
+        "subject" => "Casual lunch poll",
+        "channel" => "#random",
+        "source_url" => "https://acme.slack.com/archives/C3/p4",
+        "home_message_id" => "msg_agent_4",
+        "decision" => %{"decision" => "notify"},
+        "task_id" => nil,
+        "schedule_id" => nil,
+        "changed_at" => now_ms - 10 * hour_ms
+      },
+      # Agent tasks and OTP codes are excluded.
+      "k5" => %{
+        "automatic" => true,
+        "account_id" => "task",
+        "state" => "active",
+        "subject" => "Task escalated",
+        "decision" => %{"decision" => "notify"},
+        "changed_at" => now_ms - 72 * hour_ms
+      }
+    }
+
+    home_messages = [
+      %{"id" => "msg_agent_4", "kind" => "message", "actor_type" => "agent", "content" => []},
+      %{
+        "id" => "msg_user_4",
+        "kind" => "message",
+        "actor_type" => "user",
+        "reply_to_message_id" => "msg_agent_4",
+        "metadata" => %{"message_type" => "text"},
+        "content" => [%{"type" => "question_answer", "action" => "close"}]
+      }
+    ]
+
+    signals =
+      MemberPortrait.feedback_signals(
+        profile,
+        pool_items,
+        mail_interactions,
+        home_messages,
+        now_ms
+      )
+
+    assert Enum.any?(signals, &(&1["signal"] == "dismissed" and &1["title"] =~ "Crypto Roundup"))
+    assert Enum.any?(signals, &(&1["signal"] == "dismissed_card" and &1["channel"] == "#random"))
+
+    assert Enum.any?(
+             signals,
+             &(&1["signal"] == "ignored_automatic" and &1["channel"] == "#deploy-bot" and
+                 &1["count"] == 2)
+           )
+
+    refute Enum.any?(signals, &(&1["channel"] == "#core-eng"))
+    refute Enum.any?(signals, &(&1["subject"] == "Task escalated"))
+
+    # Server boundary: feedbackSignals grounds exclusion/preference (+ exclusion watches),
+    # never duty/ongoing/place/alias/interest.
+    input = MemberPortrait.input([], [], [], "kai", [], %{"feedbackSignals" => signals})
+
+    {:ok, built} =
+      MemberPortrait.build(
+        %{
+          "entries" => [
+            %{
+              "kind" => "exclusion",
+              "text" => "Automated deploy bot posts in #deploy-bot",
+              "evidence" => ["feedbackSignals"],
+              "watch" => ["#deploy-bot"]
+            },
+            %{
+              "kind" => "preference",
+              "text" => "Skip Daily Crypto Roundup digests",
+              "evidence" => [dismissed_url]
+            },
+            %{
+              "kind" => "duty",
+              "text" => "Must NOT become a duty from feedback",
+              "evidence" => ["feedbackSignals"],
+              "watch" => ["#deploy-bot"]
+            },
+            %{
+              "kind" => "interest",
+              "text" => "Must NOT become an interest from feedback",
+              "evidence" => ["feedbackSignals"]
+            }
+          ]
+        },
+        input,
+        ~D[2026-12-04]
+      )
+
+    assert Enum.map(built, &{&1["kind"], &1["watch"]}) == [
+             {"exclusion", ["#deploy-bot"]},
+             {"preference", nil}
+           ]
+
+    refute MemberPortrait.has_evidence?(%{})
+    refute MemberPortrait.has_evidence?(%{"member" => "kai"})
+    assert MemberPortrait.has_evidence?(%{"member" => "kai", "tasks" => [%{"title" => "Fix CI"}]})
+    assert MemberPortrait.has_evidence?(input)
+  end
+
+  test "MemberPortrait aggregates activeChannels before truncation, prevents DM flooding, and grounds channel watches" do
+    alias CommaWeb.MemberPortrait
+
+    mpim_msgs =
+      for i <- 1..70 do
+        %{
+          "text" => "mpim chatter #{i}",
+          "ts" => "#{1_796_360_000 - i}.000100",
+          "permalink" => "",
+          "channel" => "mpdm-owner--alice--bob-1",
+          "direct" => true
+        }
+      end
+
+    comma_app_msgs =
+      for i <- 1..14 do
+        %{
+          "text" => "shipping comma-app fix #{i}",
+          "ts" => "#{1_796_350_000 - i}.000100",
+          "permalink" => "",
+          "channel" => "comma-app",
+          "direct" => false
+        }
+      end
+
+    still_fail_msgs =
+      for i <- 1..5 do
+        %{
+          "text" => "station sync #{i}",
+          "ts" => "#{1_796_340_000 - i}.000100",
+          "permalink" => "",
+          "channel" => "still-fail",
+          "direct" => false
+        }
+      end
+
+    general_msgs =
+      for i <- 1..2 do
+        %{
+          "text" => "team announcement #{i}",
+          "ts" => "#{1_796_330_000 - i}.000100",
+          "permalink" => "",
+          "channel" => "general",
+          "direct" => false
+        }
+      end
+
+    feishu_msgs =
+      for i <- 1..3 do
+        %{
+          "source" => "feishu",
+          "text" => "feishu ops update #{i}",
+          "ts" => "#{1_796_320_000 - i}.000100",
+          "permalink" => "https://applink.feishu.cn/client/message/open?id=om_#{i}",
+          "channel" => "ops",
+          "direct" => false
+        }
+      end
+
+    # 70 MPIM messages arrive newest-first ahead of all public channels.
+    all_own = mpim_msgs ++ comma_app_msgs ++ still_fail_msgs ++ general_msgs ++ feishu_msgs
+    input = MemberPortrait.input(all_own, [], [], "pengxiao")
+
+    assert input["activeChannels"] == [
+             %{"channel" => "#comma-app", "count" => 14},
+             %{"channel" => "#still-fail", "count" => 5},
+             %{"channel" => "#general", "count" => 2}
+           ]
+
+    # Single MPIM is capped during primary selection so all non-DM channels survive inside
+    # the 60-message budget before remaining slots backfill from overflow DM messages.
+    own_channels = Enum.map(input["ownMessages"], & &1["channel"])
+    assert length(own_channels) == 60
+    assert Enum.count(own_channels, &(&1 == "comma-app")) == 14
+    assert Enum.count(own_channels, &(&1 == "still-fail")) == 5
+    assert Enum.count(own_channels, &(&1 == "general")) == 2
+    assert Enum.count(own_channels, &(&1 == "mpdm-owner--alice--bob-1")) == 36
+
+    # Pure-DM users still backfill up to 60 messages without dropping data.
+    dm_only_input = MemberPortrait.input(mpim_msgs, [], [], "pengxiao")
+    assert length(dm_only_input["ownMessages"]) == 60
+    refute Map.has_key?(dm_only_input, "activeChannels")
+
+    # activeChannels grounds work-channel place watches while empty "" permalink is rejected.
+    {:ok, built} =
+      MemberPortrait.build(
+        %{
+          "entries" => [
+            %{
+              "kind" => "place",
+              "text" =>
+                "Active in #comma-app, #still-fail, and #general for product and release work",
+              "evidence" => ["activeChannels"],
+              "watch" => ["#comma-app", "#still-fail", "#general", "#ops"]
+            },
+            %{
+              "kind" => "duty",
+              "text" => "Fabricated entry citing empty permalink",
+              "evidence" => [""]
+            }
+          ]
+        },
+        input,
+        ~D[2026-12-04]
+      )
+
+    assert [place] = built
+    assert place["kind"] == "place"
+    assert place["watch"] == ["#comma-app", "#still-fail", "#general"]
+  end
+
+  test "RecommendationSlackMemberSource captures unpunctuated Chinese asks and resolves cold-cache @bot mentions before audience filtering" do
+    now = ~U[2026-12-04 04:05:00Z]
+    team = "T0COLD#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    matches = [
+      %{
+        "user" => "U_PEER1",
+        "ts" => "1796356001.000100",
+        "channel" => %{"id" => "C_APP", "name" => "comma-app"},
+        "text" => "windows 的 computer use 权限都可以用了吗",
+        "permalink" => "https://example.slack.com/archives/C_APP/p1796356001000100"
+      },
+      %{
+        "user" => "U_PEER2",
+        "ts" => "1796356002.000100",
+        "channel" => %{"id" => "C_APP", "name" => "comma-app"},
+        "text" => "<@U0BOT0099> imessage 接入后 没有头像和 名字吗",
+        "permalink" => "https://example.slack.com/archives/C_APP/p1796356002000100"
+      },
+      %{
+        "user" => "U_PEER3",
+        "ts" => "1796356003.000100",
+        "channel" => %{"id" => "C_APP", "name" => "comma-app"},
+        "text" => "啥时候发版 <@U0HUMAN99>",
+        "permalink" => "https://example.slack.com/archives/C_APP/p1796356003000100"
+      },
+      %{
+        "user" => "U_PEER4",
+        "ts" => "1796356004.000100",
+        "channel" => %{"id" => "C_APP", "name" => "comma-app"},
+        "text" => "今天午饭吃拉面真香",
+        "permalink" => "https://example.slack.com/archives/C_APP/p1796356004000100"
+      }
+    ]
+
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      params = URI.decode_query(uri.query || "")
+
+      case uri.path do
+        "/api/auth.test" ->
+          {:ok, %{"ok" => true, "user_id" => "U0OWNER01", "team_id" => team}}
+
+        "/api/search.messages" ->
+          if String.starts_with?(params["query"] || "", "in:#comma-app") do
+            {:ok, %{"ok" => true, "messages" => %{"matches" => matches}}}
+          else
+            {:ok, %{"ok" => true, "messages" => %{"matches" => []}}}
+          end
+
+        "/api/users.info" ->
+          case params["user"] do
+            "U0BOT0099" ->
+              {:ok,
+               %{
+                 "ok" => true,
+                 "user" => %{"id" => "U0BOT0099", "name" => "claudeember", "is_bot" => true}
+               }}
+
+            "U0HUMAN99" ->
+              {:ok,
+               %{
+                 "ok" => true,
+                 "user" => %{"id" => "U0HUMAN99", "name" => "haowen", "is_bot" => false}
+               }}
+
+            _ ->
+              {:ok, %{"ok" => false}}
+          end
+
+        _ ->
+          {:ok, %{"ok" => false}}
+      end
+    end
+
+    {:ok, data, _subject} =
+      CommaWeb.RecommendationSlackMemberSource.read(request, now, nil,
+        targets: %{"channels" => ["comma-app"]}
+      )
+
+    urls = Enum.map(data["messages"]["matches"], & &1["permalink"])
+    assert "https://example.slack.com/archives/C_APP/p1796356001000100" in urls
+    assert "https://example.slack.com/archives/C_APP/p1796356002000100" in urls
+    refute "https://example.slack.com/archives/C_APP/p1796356003000100" in urls
+    refute "https://example.slack.com/archives/C_APP/p1796356004000100" in urls
   end
 end

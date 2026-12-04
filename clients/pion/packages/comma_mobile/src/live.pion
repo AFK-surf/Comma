@@ -1,0 +1,92 @@
+// The phone app over the headless core (comma_core), kept in step with its model by the bridge the desktop and
+// browser apps share (comma_bridge): sign-in, Home's Tasks by status and its Router chat, a Task's sheet with its
+// conversation and cards, the Inbox and its marks, Settings' account and Sign out all come from the core and go back
+// to it as its commands. The phone gives only where it is (`MobileNav`, which `mobile_root` turns into the model's
+// route) and its push token (`comma_bridge::Bridge::set_push_device`).
+//
+// Two ways to run: the demo (the core on comma_core's `FakeHost` with comma_bridge's scripted API, every value made
+// up, no network: tests and the simulator's pictures), and live (the app entry gives the bridge a core whose host is
+// the network: app/src/main.pion).
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "view"
+
+///|
+/// The phone app in `root` over `b`'s model, `nav` its navigation; `platforms` the connected apps Home shows (none
+/// where the host knows of none).
+pub fn mobile_app(root : view::View, b : comma_bridge::Bridge, nav : MobileNav, platforms~ : Array[Platform] = []) -> Unit {
+  mobile_root(root, b.model, nav, platforms~)
+  b.follow_model(root)
+  // (what the phone's place already moved in the model while the root was made crosses now)
+  b.sync()
+}
+
+///|
+/// What the phone's host is, for the core: iOS or Android (`android`), the channel, a seed for its ids.
+pub fn phone_info(channel : comma_protocol::CommaChannel, seed : Int64, android~ : Bool = false) -> comma_core::HostInfo {
+  comma_core::HostInfo::{
+    channel,
+    client: comma_protocol::ClientIdentity::{ kind: if android { "android" } else { "ios" }, platform: if android { "android" } else { "ios" }, version: Some("0.1.0-pion") },
+    client_kind: if android { comma_protocol::ClientKind::Android } else { comma_protocol::ClientKind::Ios },
+    seed,
+    google: true,
+    timezone: None,
+  }
+}
+
+///|
+/// The Tasks the phone's demo lists beside comma_bridge's own (`mobile_tasks`' made-up rows: another one to review,
+/// two done, one cancelled, and more under way, so Home's list runs under its floating glass as the iOS app's does),
+/// so Home's status switcher has a row in each status.
+pub fn demo_more_tasks() -> Array[String] {
+  let busy = [
+    "Summarize this week's support tickets", "对比三家供应商的报价", "Prepare the Q1 hiring plan", "更新桌面端安装文档",
+    "Collect feedback on the beta", "整理 Smoke Workspace 的权限清单", "Draft the release notes for 1.4",
+    "安排下周和 Kai、Mia 的评审会", "Check the onboarding emails", "Tidy the shared Drive folders",
+  ]
+  let out : Array[String] = []
+  for i, title in busy {
+    out.push(comma_bridge::demo_task("t-busy-" + i.to_string(), title, "active", 1719999800L - (i * 600).to_int64()))
+  }
+  for t in [
+    comma_bridge::demo_task("t-notes", "整理周会纪要并发给 Kai 和 Mia", "needs_review", 1719996400L),
+    comma_bridge::demo_task("t-deck", "Draft the launch deck for Smoke Workspace", "completed", 1719992800L),
+    comma_bridge::demo_task("t-invoice", "核对 11 月发票", "completed", 1719910000L),
+    comma_bridge::demo_task("t-venue", "Book a venue for the team offsite", "cancelled", 1719900000L),
+  ] {
+    out.push(t)
+  }
+  out
+}
+
+///|
+/// The Router chat the phone's demo holds (comma_app_state's fixture: the person's ask, Comma's plan with its list,
+/// code and table).
+pub fn demo_router_history() -> Array[(String, String)] {
+  [
+    ("user", "帮我整理本周的发布计划，并创建一个跟进任务。"),
+    ("agent", comma_app_state::plan_reply + "\n" + comma_app_state::plan_code + "\n" + comma_app_state::plan_table),
+  ]
+}
+
+///|
+/// The phone's demo: the core on comma_bridge's scripted API, its bridge started (signed out); `open_url` opens a
+/// link (a card's page). Sign in with `demo_sign_in`.
+pub fn mobile_demo(open_url~ : (String) -> Unit = fn(_u : String) { () }, android~ : Bool = false) -> (comma_bridge::DemoApp, comma_bridge::Bridge) {
+  let app = comma_bridge::DemoApp::new(phone_info(comma_protocol::CommaChannel::Staging, 7L, android~), comma_bridge::apply_settings, more_tasks=demo_more_tasks(), router_history=demo_router_history())
+  let b = comma_bridge::Bridge::new(app.ports(open_url, comma_app_state::Platform::MacOS, false), w=402.0, h=874.0)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  (app, b)
+}
+
+///|
+/// Signs the demo in as a person does: the address, then the code the scripted API takes.
+pub fn demo_sign_in(b : comma_bridge::Bridge) -> Unit {
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+}

@@ -119,3 +119,28 @@ test("an outside source's standing is a row of its own; a source giving only tha
   const live = index.since(0, 10).filter((r) => !r.removed);
   assert.deepEqual(live.map((r) => [r.kind, JSON.parse(r.json).state ?? JSON.parse(r.json).calls]).sort(), [["source", "revoked"], ["usage", 2]]);
 });
+
+test("usage rows of one day that differ only in chat or speed are rows of their own", () => {
+  const store = storeAt(tempdir());
+  const index = new StatsIndex(store.db);
+  const day = usage("2026-10-29", 1);
+  const rows = [day, { ...usage("2026-10-29", 2), thread: 2 }, { ...usage("2026-10-29", 4), fast: true }];
+  assert.equal(index.apply("self", { usage: rows, tasks: [] }, NOW - DAY), 3);
+  const live = index.since(0, 10).filter((r) => !r.removed).map((r) => JSON.parse(r.json).calls);
+  assert.deepEqual(live.sort(), [1, 2, 4]);
+});
+
+test("a build reads the first of its days whole", async () => {
+  const dir = tempdir();
+  const store = storeAt(dir);
+  const index = new StatsIndex(store.db);
+  store.insertSession({ key: "a", connect: "ember", runtime: "claude", profile: "cc", workspace: "/w/a", token: "a", createdAt: 1, lastActiveAt: 1, createdBy: "ann@x" } as never);
+  // NOW is 12:00 UTC, so the first day built starts 12 hours before NOW - BUILD_DAYS days.
+  const first = Date.UTC(2026, 8, 28);
+  const call = (id: string, at: number) => ({ id, at, model: "claude-opus-5-5", subagent: false, fast: false, input: 100, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0, output: 5 });
+  const meta = { turn: null, person: "ann@x", thread: null, profile: "cc" };
+  store.recordUsage("/a.jsonl", { session: "a", offset: 1, model: null }, "claude", [[call("c1", first + 6 * 3_600_000), meta], [call("c2", first + 18 * 3_600_000), meta]] as never);
+  await index.build([{ id: "self", rows: async (from) => selfRows(store.db, dir, from) }], NOW);
+  const rows = index.since(0, 10).map((r) => JSON.parse(r.json));
+  assert.deepEqual(rows.map((u) => [u.day, u.calls]), [["2026-09-28", 2]]);
+});

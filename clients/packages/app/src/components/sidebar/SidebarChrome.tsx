@@ -161,9 +161,8 @@ export function SidebarChrome() {
   const openCreateTeam = useCallback(() => setCreatingTeam(true), []);
   const teamCreated = useCallback(
     (created: CreatedTeamWorkspace) => {
-      // The core already works in the new workspace: a page of the one before goes Home.
-      if (isWorkspaceDetailPath(router.state.location.pathname))
-        void router.navigate({ to: "/" });
+      // The core already works in the new workspace.
+      dropWorkspaceSearch(router);
       toast.success(
         messages.workspace_create_done({
           name: created.workspace.orgName ?? created.organization.name,
@@ -291,13 +290,15 @@ function WorkspaceAvatar({
   );
 }
 
-function isWorkspaceDetailPath(pathname: string): boolean {
-  return (
-    pathname.startsWith("/tasks/") ||
-    pathname.startsWith("/chat/") ||
-    pathname.startsWith("/apps/") ||
-    pathname.startsWith("/drive/")
-  );
+/**
+ * Before the app works in another workspace, Home drops the workspace its address names (`?workspace=`), which would
+ * keep it on that workspace's chat. A page whose path names one (`$workspaceId`) leaves by itself once the switch is
+ * made (`useFollowWorkspace`).
+ */
+function dropWorkspaceSearch(router: ReturnType<typeof useRouter>): void {
+  const { location } = router.state;
+  if ((location.search as Record<string, unknown> | undefined)?.["workspace"])
+    void router.navigate({ to: location.pathname, search: {}, replace: true });
 }
 
 const menuSectionHeaderClassName =
@@ -317,7 +318,6 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
   const router = useRouter();
   const selectWorkspace = useSelectWorkspace();
   const { open, openSettings } = useCommaSettingsOverlay();
-  const iconRef = useRef<HTMLSpanElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [busyBindingId, setBusyBindingId] = useState<string | null>(null);
   /** The invitation whose details are open, chosen from the menu. */
@@ -332,6 +332,9 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
   ).value;
   const workspaces = teamCapable ? (workspacesValue?.workspaces ?? []) : [];
   const invitations = teamCapable ? (invitationsValue?.invitations ?? []) : [];
+  // The Team Workspace feature flag: the server says whether this account may create one (and lists only the team
+  // workspaces and invitations it may see).
+  const canCreateTeam = teamCapable && workspacesValue?.canCreateTeamWorkspace === true;
   const others = auth.otherAccounts;
   const label = messages.nav_account_menu();
   // Settings' own shortcut, as the person bound it: a chord reads as one run of keys, a sequence key by key.
@@ -362,31 +365,12 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
     current !== null &&
     getWorkspaceCapabilities(current).has("orgSettings") &&
     current.orgRole !== "member";
-  // The tooltip names the workspace the app works in once there is more than one to tell apart.
-  const tooltip =
-    current && (workspaces.length >= 2 || current.kind === "team")
-      ? messages.workspace_labeled({
-          workspace: workspaceLabel(current, personal),
-          text: label,
-        })
-      : label;
 
   const handleSelectWorkspace = (target: WorkspaceSummary) => {
     setMenuOpen(false);
     if (target.id === current?.id) return;
     // Read when chosen, so a page switch does not render the menu again.
-    const location = router.state.location;
-    const detail = isWorkspaceDetailPath(location.pathname);
-    if (
-      detail ||
-      Boolean((location.search as Record<string, unknown> | undefined)?.workspace)
-    ) {
-      void router.navigate({
-        to: detail ? "/" : location.pathname,
-        search: {},
-        replace: true,
-      });
-    }
+    dropWorkspaceSearch(router);
     selectWorkspace(target.id);
   };
 
@@ -406,9 +390,7 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
           messages.workspace_invitation_accepted({ orgName: invitation.orgName })
         );
         if (result.workspace?.id) {
-          if (isWorkspaceDetailPath(router.state.location.pathname)) {
-            void router.navigate({ to: "/" });
-          }
+          dropWorkspaceSearch(router);
           selectWorkspace(result.workspace.id);
         }
       } else {
@@ -434,27 +416,24 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
   return (
     <>
       <MenuTrigger isOpen={menuOpen} onOpenChange={setMenuOpen}>
-        <SidebarItemTooltip isDisabled={menuOpen} label={tooltip} triggerRef={iconRef}>
-          <LeftRailItemControl
-            item={{
-              badge: invitations.length > 0,
-              className: cx(
-                "comma-sidebar-link",
-                (open || menuOpen) && "comma-sidebar-link-active"
-              ),
-              hideLabel: true,
-              icon: (
-                <span aria-hidden="true" className="flex">
-                  <WorkspaceAvatar size="sm" workspace={current} />
-                </span>
-              ),
-              iconRef,
-              id: "settings",
-              label,
-              selected: open || menuOpen,
-            }}
-          />
-        </SidebarItemTooltip>
+        <LeftRailItemControl
+          item={{
+            badge: invitations.length > 0,
+            className: cx(
+              "comma-sidebar-link",
+              (open || menuOpen) && "comma-sidebar-link-active"
+            ),
+            hideLabel: true,
+            icon: (
+              <span aria-hidden="true" className="flex">
+                <WorkspaceAvatar size="sm" workspace={current} />
+              </span>
+            ),
+            id: "settings",
+            label,
+            selected: open || menuOpen,
+          }}
+        />
         <MenuPopover placement="right bottom">
           <Menu aria-label={label} className={cx(menuCompactClasses, "min-w-56")}>
             <MenuItem
@@ -583,52 +562,54 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
                         })}
                       </MenuSection>
                     ) : null}
-                    <MenuSection aria-label={label}>
-                      <Header className={menuSectionHeaderClassName}>{label}</Header>
-                      {(others?.list ?? []).map((account) => (
-                        <MenuItem
-                          contentClassName={menuFaceRowClasses}
-                          icon={<UserAvatar email={account.email} size="compact" />}
-                          id={`account-${account.userId}`}
-                          key={account.userId}
-                          onAction={() =>
-                            void others
-                              ?.switchTo(account.userId)
-                              .catch(() =>
-                                toast.error(messages.settings_switch_account_failed())
-                              )
-                          }
-                          textValue={account.email}
-                        >
-                          {account.email}
-                        </MenuItem>
-                      ))}
-                      {onCreateTeam ? (
-                        <MenuItem
-                          id="create-team-workspace"
-                          onAction={() => {
-                            setMenuOpen(false);
-                            onCreateTeam();
-                          }}
-                        >
-                          {messages.workspace_create_team()}
-                        </MenuItem>
-                      ) : null}
-                      {others ? (
-                        <MenuItem
-                          id="add-account"
-                          onAction={() =>
-                            void others
-                              .add()
-                              .catch(() =>
-                                toast.error(messages.settings_add_account_failed())
-                              )
-                          }
-                        >
-                          {messages.nav_add_account()}
-                        </MenuItem>
-                      ) : null}
-                    </MenuSection>
+                    {others || canCreateTeam ? (
+                      <MenuSection aria-label={label}>
+                        <Header className={menuSectionHeaderClassName}>{label}</Header>
+                        {(others?.list ?? []).map((account) => (
+                          <MenuItem
+                            contentClassName={menuFaceRowClasses}
+                            icon={<UserAvatar email={account.email} size="compact" />}
+                            id={`account-${account.userId}`}
+                            key={account.userId}
+                            onAction={() =>
+                              void others
+                                ?.switchTo(account.userId)
+                                .catch(() =>
+                                  toast.error(messages.settings_switch_account_failed())
+                                )
+                            }
+                            textValue={account.email}
+                          >
+                            {account.email}
+                          </MenuItem>
+                        ))}
+                        {canCreateTeam && onCreateTeam ? (
+                          <MenuItem
+                            id="create-team-workspace"
+                            onAction={() => {
+                              setMenuOpen(false);
+                              onCreateTeam();
+                            }}
+                          >
+                            {messages.workspace_create_team()}
+                          </MenuItem>
+                        ) : null}
+                        {others ? (
+                          <MenuItem
+                            id="add-account"
+                            onAction={() =>
+                              void others
+                                .add()
+                                .catch(() =>
+                                  toast.error(messages.settings_add_account_failed())
+                                )
+                            }
+                          >
+                            {messages.nav_add_account()}
+                          </MenuItem>
+                        ) : null}
+                      </MenuSection>
+                    ) : null}
                   </Menu>
                 </MenuPopover>
               </SubmenuTrigger>

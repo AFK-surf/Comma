@@ -44,10 +44,7 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
       grants_by_subj = Enum.group_by(grants, &{&1.subject_kind, &1.subject_id})
 
       %{
-        "viewer" => %{
-          "can_create" => Projects.can_create_project?(org.id, user.id),
-          "can_manage_departments" => true
-        },
+        "viewer" => viewer(org, user, org_role, true),
         "departments" =>
           Enum.map(departments, fn dept ->
             targets =
@@ -86,10 +83,7 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
       visible_dept_ids = page.department_counts |> Map.keys() |> MapSet.new()
 
       %{
-        "viewer" => %{
-          "can_create" => Projects.can_create_project?(org.id, user.id),
-          "can_manage_departments" => false
-        },
+        "viewer" => viewer(org, user, org_role, false),
         "departments" =>
           departments
           |> Enum.filter(&MapSet.member?(visible_dept_ids, &1.id))
@@ -102,14 +96,42 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
     end
   end
 
-  @doc "Create an Agent Swarm from `name`, `slug` and optional `department_id`."
+  # What the caller may do on the page. `can_request`: strict Swarm governance
+  # is on and the caller is no owner, so they ask for a Swarm
+  # (`DashboardProjectCreationRequests`). `existing_restricted_kinds` (owners
+  # only): the `"cxo"` and `"privacy"` kinds the organization already holds,
+  # at most one active Project each.
+  defp viewer(org, user, org_role, can_manage) do
+    strict = SwarmGovernance.strict?(org.id)
+
+    viewer = %{
+      "can_create" => Projects.can_create_project?(org.id, user.id),
+      "can_manage_departments" => can_manage,
+      "strict_swarm_governance" => strict,
+      "can_request" => strict and org_role != "owner"
+    }
+
+    if org_role == "owner" do
+      Map.put(viewer, "existing_restricted_kinds", Projects.restricted_kinds_in_use(org.id))
+    else
+      viewer
+    end
+  end
+
+  @doc """
+  Create an Agent Swarm from `name`, `slug`, optional `department_id` and
+  optional `kind` (`"standard"` when absent; `"cxo"` and `"privacy"` for an
+  org owner only, without a department, one active each per organization).
+  """
   def create(org, user, params) do
     attrs = Map.take(params, ~w(name slug department_id))
 
-    if Projects.can_create_project?(org.id, user.id) do
+    with {:ok, kind} <- project_kind(params["kind"]),
+         true <- Projects.can_create_project?(org.id, user.id) || :cannot_create do
       case Projects.create_project(org.id, attrs,
              creator_user_id: user.id,
-             actor_label: actor_label(user)
+             actor_label: actor_label(user),
+             kind: kind
            ) do
         {:ok, project} ->
           dept_by_id =
@@ -120,11 +142,7 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
           {:ok, public_project(project, dept_by_id, [])}
 
         {:error, %Ecto.Changeset{} = changeset} ->
-          {:error, 422, "invalid_project", gettext("Couldn't create the Agent Swarm."),
-           %{
-             "fields" =>
-               Ecto.Changeset.traverse_errors(changeset, &CoreComponents.translate_error/1)
-           }}
+          invalid_project(changeset)
 
         {:error, :department_forbidden} ->
           {:error, 403, "forbidden",
@@ -143,36 +161,74 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
         {:error, :swarm_creation_approval_required} ->
           approval_required()
 
+        {:error, :restricted_project_forbidden} ->
+          {:error, 403, "forbidden",
+           gettext("Only organization owners can create this type of Agent Swarm."), %{}}
+
+        {:error, :restricted_project_department} ->
+          {:error, 422, "invalid_department",
+           gettext("This type of Agent Swarm cannot belong to a department."),
+           %{"fields" => %{"department_id" => [gettext("is invalid")]}}}
+
         {:error, _reason} ->
           {:error, 500, "write_failed",
            gettext("Could not create the Agent Swarm. Please try again."), %{}}
       end
     else
-      # Under strict Swarm governance someone who is not an owner asks for a
-      # Swarm (`BridgeForTeams.ProjectCreationRequests`).
-      reason =
-        if BridgeForTeams.SwarmGovernance.strict?(org.id),
-          do: :swarm_creation_approval_required,
-          else: :project_quota_reached
+      :invalid_kind ->
+        {:error, 422, "invalid_kind", gettext("Choose an Agent Swarm type."),
+         %{"fields" => %{"kind" => [gettext("is invalid")]}}}
 
-      _ =
-        Projects.record_project_write_attempt(
-          {:org, org.id},
-          "project.created",
-          "denied",
-          reason,
-          [actor_user_id: user.id, actor_label: actor_label(user)],
-          metadata: %{
-            "attempted_name_configured" => present?(attrs["name"]),
-            "attempted_slug_configured" => present?(attrs["slug"]),
-            "surface" => "project_index"
-          }
-        )
-
-      if reason == :swarm_creation_approval_required,
-        do: approval_required(),
-        else: quota_reached()
+      :cannot_create ->
+        denied_create(org, user, attrs)
     end
+  end
+
+  # The only `kind` error a valid kind can meet: the organization already holds
+  # an active Project of that restricted kind.
+  defp invalid_project(%Ecto.Changeset{errors: errors} = changeset) do
+    if Keyword.has_key?(errors, :kind) do
+      {:error, 409, "swarm_kind_taken",
+       gettext("This organization already has an Agent Swarm of this type."), %{}}
+    else
+      {:error, 422, "invalid_project", gettext("Couldn't create the Agent Swarm."),
+       %{
+         "fields" => Ecto.Changeset.traverse_errors(changeset, &CoreComponents.translate_error/1)
+       }}
+    end
+  end
+
+  defp project_kind(kind) when kind in [nil, ""], do: {:ok, "standard"}
+
+  defp project_kind(kind) do
+    if kind in BridgeForTeams.Schema.Project.kinds(), do: {:ok, kind}, else: :invalid_kind
+  end
+
+  defp denied_create(org, user, attrs) do
+    # Under strict Swarm governance someone who is not an owner asks for a
+    # Swarm (`BridgeForTeams.ProjectCreationRequests`).
+    reason =
+      if SwarmGovernance.strict?(org.id),
+        do: :swarm_creation_approval_required,
+        else: :project_quota_reached
+
+    _ =
+      Projects.record_project_write_attempt(
+        {:org, org.id},
+        "project.created",
+        "denied",
+        reason,
+        [actor_user_id: user.id, actor_label: actor_label(user)],
+        metadata: %{
+          "attempted_name_configured" => present?(attrs["name"]),
+          "attempted_slug_configured" => present?(attrs["slug"]),
+          "surface" => "project_index"
+        }
+      )
+
+    if reason == :swarm_creation_approval_required,
+      do: approval_required(),
+      else: quota_reached()
   end
 
   defp approval_required,
@@ -380,6 +436,7 @@ defmodule BridgeForTeamsWeb.DashboardProjects do
       "created_at" => project.created_at,
       "department_id" => project.department_id,
       "department_name" => dept_name,
+      "kind" => project.kind,
       "extra_targets" => extra_targets
     }
   end

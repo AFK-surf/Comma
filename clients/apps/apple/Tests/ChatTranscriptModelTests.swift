@@ -177,7 +177,7 @@ final class ChatTranscriptModelTests: XCTestCase {
 
     /// Off-window reply uses the server-supplied `replyPreview` excerpt when its target is not loaded.
     func testOffWindowReplyUsesServerReplyPreviewExcerpt() {
-        let rows = rows([
+        let shown = rows([
             message("a1", user: false, root: "q_old", reply: "q_old", text: "截图已生成",
                     replyPreview: ["messageId": "q_old", "role": "user", "actorType": "user",
                                    "text": "帮我生成两张 App 浅色模式对比截图"]),
@@ -189,7 +189,7 @@ final class ChatTranscriptModelTests: XCTestCase {
             message("a4", user: false, root: "q_mismatch", reply: "q_mismatch", text: "降级文案",
                     replyPreview: ["messageId": "q_other", "role": "user", "actorType": "user", "text": "Ignored"]),
         ])
-        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        let byID = Dictionary(uniqueKeysWithValues: shown.map { ($0.id, $0) })
         XCTAssertEqual(byID["a1"]?.reply?.targetText, "帮我生成两张 App 浅色模式对比截图")
         XCTAssertEqual(byID["a2"]?.reply?.targetText, "spec.pdf")
         XCTAssertEqual(byID["a3"]?.reply?.targetText, "")

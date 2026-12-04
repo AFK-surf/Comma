@@ -159,7 +159,7 @@ defmodule SalixAgent.InspectorPolicy do
   defp allowed?(_name, _args, _policy, _ctx), do: false
 
   defp current_task?(args, ctx) do
-    case value(ctx, :trusted_origin) do
+    case SalixStore.ActingPerson.origin(ctx) do
       %{"provider" => "internal", "conversation_kind" => "agent_task", "conversation_id" => id}
       when is_binary(id) and id != "" ->
         args["connect_id"] == "internal" and args["conversation_id"] == id

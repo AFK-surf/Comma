@@ -11,7 +11,15 @@ defmodule BridgeForTeams.TeamWorkspaceInvites.Delivery.Fake do
   @result_key {__MODULE__, :result}
 
   @doc "Deliveries recorded in the current process, oldest first."
-  @spec deliveries() :: [%{email: String.t(), subject: String.t(), body: String.t()}]
+  @spec deliveries() :: [
+          %{
+            email: String.t(),
+            subject: String.t(),
+            body: String.t(),
+            html: String.t(),
+            attachments: [map()]
+          }
+        ]
   def deliveries, do: Enum.reverse(Process.get(@deliveries_key, []))
 
   @doc "Override what later sends in the current process return."
@@ -30,13 +38,20 @@ defmodule BridgeForTeams.TeamWorkspaceInvites.Delivery.Fake do
   def configured?, do: true
 
   @impl true
-  def deliver_invite(email, subject, body) do
+  def deliver_invite(email, %{subject: subject, text: body, html: html} = message) do
     case Process.get(@result_key) do
       {:error, _reason} = error ->
         error
 
       _ ->
-        entry = %{email: email, subject: subject, body: body}
+        entry = %{
+          email: email,
+          subject: subject,
+          body: body,
+          html: html,
+          attachments: Map.get(message, :attachments, [])
+        }
+
         Process.put(@deliveries_key, [entry | Process.get(@deliveries_key, [])])
         {:ok, %{provider_message_id: "fake-invite-#{length(deliveries())}"}}
     end

@@ -32,6 +32,70 @@ defmodule Salix.Control.OAuthBindings do
   def get(group_id, binding_id),
     do: Store.get_record(Keys.ctl_oauth_group_binding(group_id, binding_id))
 
+  @doc """
+  One binding as `list/1` gives it, read by its id: `{:ok, detail}`,
+  `{:error, :not_found}` when the binding or its connection is missing, or
+  another error. Reads two records and lists nothing.
+  """
+  def get_detail(group_id, binding_id) do
+    with {:ok, binding} <- get(group_id, binding_id),
+         {:ok, conn} <- SalixStore.OAuth.get(binding["connection_id"] || "") do
+      {:ok, oauth_binding_detail(binding, conn)}
+    end
+  end
+
+  @doc """
+  Points the binding `binding_id`, whose id its caller derives from what it
+  binds, at `connection_id`: creates it, or repoints it. Lists nothing.
+  Answers the connection it pointed at before, if another one.
+  """
+  def put_fixed(tenant_id, group_id, provider, alias_name, connection_id, binding_id) do
+    key = Keys.ctl_oauth_group_binding(group_id, binding_id)
+    now = Store.now()
+
+    result =
+      SalixStore.CasRecord.update(
+        key,
+        fn
+          nil ->
+            %{
+              "binding_id" => binding_id,
+              "tenant_id" => tenant_id,
+              "group_id" => group_id,
+              "connection_id" => connection_id,
+              "provider" => provider,
+              "alias" => alias_name,
+              "env_hints" => %{},
+              "enabled" => true,
+              "created_at" => now,
+              "updated_at" => now
+            }
+
+          %{"provider" => ^provider, "alias" => ^alias_name, "group_id" => ^group_id} = rec ->
+            rec
+            |> Map.put("connection_id", connection_id)
+            |> Map.put("enabled", true)
+            |> Map.put("updated_at", now)
+
+          _other ->
+            {:error, {:conflict, "OAuth binding id is held by another provider or alias"}}
+        end,
+        return_previous: true
+      )
+
+    SalixStore.ReadScope.invalidate({:record, key})
+
+    case result do
+      {:ok, {previous, binding}} ->
+        Salix.Bindings.MCPCredentials.oauth_binding_changed(binding)
+        before = previous && previous["connection_id"]
+        {:ok, binding, if(before && before != connection_id, do: before)}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
   # Only a complete lookup can establish absence or a unique account.
   # The conventional alias is an explicit choice and can return immediately.
   def select_provider_record(group_id, provider, preferred_alias) do

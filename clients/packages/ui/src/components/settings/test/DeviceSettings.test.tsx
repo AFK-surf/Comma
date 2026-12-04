@@ -8,6 +8,10 @@ import {
   type DeviceSettingsItem,
   type DeviceSettingsProps,
 } from "../DeviceSettings";
+import { hasModelIcon } from "../../model-icons/ModelIcon";
+
+// Settings › Devices: a compact list, a row per device and Shell, each opening its own page, where everything it can
+// do is.
 
 const accessLevels = {
   off: { label: "Off", description: "No access" },
@@ -19,7 +23,7 @@ const item = (id: string, name: string): DeviceSettingsItem => ({
   id,
   name,
   connected: true,
-  status: "Connected",
+  status: "Online",
   agents: [],
   metadata: [["Device ID", id]],
   access: { level: "read" as const, disabled: true, onChange: vi.fn() },
@@ -27,10 +31,13 @@ const item = (id: string, name: string): DeviceSettingsItem => ({
 
 const labels = {
   title: "Devices",
-  detailsLabel: "Details",
-  deviceLabel: "Device",
-  moreLabel: (name: string) => `More for ${name}`,
-  offlineLabel: (count: number) => `Offline (${count})`,
+  deviceLabel: "Device details",
+  connectionLabel: "Connection",
+  moreOptionsLabel: "More options",
+  attentionLabel: "Needs attention",
+  manageLabel: "Manage",
+  backLabel: "Devices",
+  openLabel: (name: string) => `Open ${name}`,
   accessLevels,
   closeLabel: "Done",
   guidedLabel: "Ask Comma",
@@ -38,274 +45,254 @@ const labels = {
   localLabel: "This device",
   loadingLabel: "Loading",
   emptyLabel: "No devices",
-  agentsLabel: "Agents",
+  agentsLabel: "Coding agents",
   emptyAgentsLabel: "No agents",
   accessLabel: "Access",
+  onGuided: vi.fn(),
   onLoadMore: vi.fn(),
 } satisfies Partial<DeviceSettingsProps>;
 
-/** `b` comes after `a` in the document. */
-const follows = (a: Node, b: Node) =>
-  Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+/** The list as a page holds it: the device whose page is open, or none. */
+function Harness(props: Omit<DeviceSettingsProps, keyof typeof labels | "onOpen">) {
+  const [openId, setOpenId] = useState<string>();
+  return <DeviceSettings {...labels} {...props} openId={openId} onOpen={setOpenId} />;
+}
 
 describe("Device settings", () => {
-  it("shows each agent once with only what keeps it from working, and folds offline computers", async () => {
-    const guided = vi.fn();
-    const signIn = vi.fn();
-    function Harness() {
+  it("lists devices and Shells as compact rows: this one first, offline ones last, attention in place of status", async () => {
+    const shell = vi.fn();
+    render(
+      <Harness
+        devices={[
+          { ...item("old", "Old MacBook"), connected: false, status: "Offline" },
+          {
+            ...item("local", "Studio Mac"),
+            local: true,
+            detail: "This device · macOS",
+            attention: "Set Access to Full to run Tasks here",
+          },
+          { ...item("linux", "Work Linux"), detail: "Linux · Through a relay" },
+        ]}
+        cloud={{ ...item("cloud", "Cloud VM"), cloud: true, detail: "Cloud" }}
+        workloads={[
+          {
+            id: "w1",
+            name: "Release checks",
+            detail: "Shell · Studio Mac",
+            status: "Ready",
+            tone: "good",
+            onOpen: shell,
+          },
+        ]}
+      />
+    );
+    const rows = screen.getAllByRole("button", { name: /^Open / });
+    expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
+      "Open Studio Mac",
+      "Open Work Linux",
+      "Open Cloud VM",
+      "Open Release checks",
+      "Open Old MacBook",
+    ]);
+    expect(rows[0]).toHaveTextContent("Set Access to Full to run Tasks here");
+    expect(rows[0]).not.toHaveTextContent("Online");
+    expect(rows[1]).toHaveTextContent("Linux · Through a relay");
+    expect(rows[3]).toHaveTextContent("Shell · Studio Mac");
+    expect(rows[4]).toHaveTextContent("Offline");
+    // Nothing on the list is a control of its own.
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Coding agents" })).toBeNull();
+    await userEvent.click(rows[3]!);
+    expect(shell).toHaveBeenCalledOnce();
+  });
+
+  it("opens a device's page with its access, agents, check, actions and management, and goes back", async () => {
+    const check = vi.fn();
+    const rename = vi.fn();
+    const view = vi.fn();
+    function Page() {
       const [level, setLevel] = useState<DeviceAccessLevel>("read");
       return (
-        <DeviceSettings
-          {...labels}
-          addContent={<code>curl install</code>}
-          onGuided={guided}
+        <Harness
           devices={[
             {
-              id: "local",
-              name: "My Mac",
+              ...item("local", "Studio Mac"),
               local: true,
-              connected: true,
-              status: "Connected",
+              detail: "This device · macOS",
+              link: "Direct",
+              notice: "Set Access to Full to run Tasks here",
+              access: { level, disabled: false, onChange: setLevel },
+              runtimeCheck: {
+                label: "Check again",
+                pending: false,
+                disabled: false,
+                onCheck: check,
+              },
+              actions: [{ id: "view", label: "View simulators", onAction: view }],
+              manage: [{ id: "rename", label: "Rename device", onAction: rename }],
+              content: <section aria-label="Sandbox host">Sandbox</section>,
               agents: [
                 {
                   id: "codex",
                   provider: "codex",
                   name: "Codex",
-                  status: "",
+                  status: "Available",
                   ready: true,
                   details: [["Version", "1.0"]],
                 },
+                // A second install of the same agent shows once, with the better state.
                 {
                   id: "codex-other",
                   provider: "codex",
                   name: "Codex",
-                  status: "Sign in required",
+                  status: "Not ready",
                   ready: false,
-                  details: [["Version", "2.0"]],
                 },
                 {
                   id: "claude",
                   provider: "claude",
                   name: "Claude Code",
-                  status: "",
-                  ready: false,
-                  signIn: {
-                    label: "Sign in for me",
-                    pending: false,
-                    busy: false,
-                    onPress: signIn,
-                  },
+                  status: "Available",
+                  ready: true,
+                  details: [["Version", "2.1.3"]],
                 },
-              ],
-              access: { level, disabled: false, onChange: setLevel },
-            },
-            {
-              ...item("remote", "Office"),
-              connected: false,
-              status: "Offline",
-              menu: [
-                { id: "remove", label: "Remove", destructive: true, onAction: vi.fn() },
               ],
             },
           ]}
         />
       );
     }
-    render(<Harness />);
-    const local = within(screen.getByRole("article", { name: "My Mac" }));
-    // Two Codex installs show as one row, which says nothing while it works; versions are in the details only.
-    expect(local.getAllByText("Codex")).toHaveLength(1);
-    expect(local.queryByText("1.0")).toBeNull();
-    expect(local.queryByText("Sign in required")).toBeNull();
-    // Claude Code is not signed in: the button that signs it in.
-    await userEvent.click(local.getByRole("button", { name: "Sign in for me" }));
-    expect(signIn).toHaveBeenCalledOnce();
-
-    // An offline computer is one line in its own section, without agents or access.
-    const offline = within(screen.getByRole("region", { name: "Offline (1)" }));
-    const remote = within(offline.getByRole("article", { name: "Office" }));
-    expect(remote.queryByText("Access")).toBeNull();
-
-    // The access level is chosen on the card; each level says what it allows in the menu.
-    await userEvent.click(local.getByRole("button", { name: /My Mac Access/ }));
+    render(<Page />);
+    await userEvent.click(screen.getByRole("button", { name: "Open Studio Mac" }));
+    expect(screen.getByRole("heading", { name: "Studio Mac" })).toHaveFocus();
+    // Its state beside its name; what keeps it from Tasks first, as a banner.
+    expect(
+      screen.getByRole("heading", { name: "Studio Mac" }).parentElement
+    ).toHaveTextContent("Online");
+    // What keeps it from Tasks opens the page, as a standing banner.
+    expect(
+      screen
+        .getByText("Set Access to Full to run Tasks here")
+        .closest('[data-slot="settings-banner"]')
+    ).toHaveAttribute("role", "status");
+    // How this app reaches it is one of its folded facts, open on request.
+    expect(screen.queryByText("Direct")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Device details" }));
+    expect(screen.getByText("Direct")).toBeVisible();
+    const agents = within(screen.getByRole("region", { name: "Coding agents" }));
+    expect(agents.getAllByText("Codex")).toHaveLength(1);
+    expect(agents.getAllByText("Available")).toHaveLength(2);
+    expect(agents.getByText("2.1.3")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(check).toHaveBeenCalledOnce();
+    // Access is a dropdown of the three levels.
+    const access = within(screen.getByRole("region", { name: "Access" }));
+    await userEvent.click(access.getByRole("button", { name: /Studio Mac Access/ }));
     await userEvent.click(screen.getByRole("option", { name: /Full/ }));
-    expect(local.getByRole("button", { name: /My Mac Access/ })).toHaveTextContent(
-      "Full"
-    );
-
-    // Details open from the computer's menu.
-    await userEvent.click(local.getByRole("button", { name: "More for My Mac" }));
-    await userEvent.click(screen.getByRole("menuitem", { name: "Details" }));
-    const details = screen.getByRole("dialog", { name: "My Mac" });
-    expect(details).toHaveTextContent("Version1.0");
-    expect(details).toHaveTextContent("Version2.0");
-    await userEvent.keyboard("{Escape}");
-
-    await userEvent.click(screen.getByRole("button", { name: "Add device" }));
-    expect(screen.getByRole("dialog", { name: "Add device" })).toHaveTextContent(
-      "curl install"
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Ask Comma" }));
-    expect(guided).toHaveBeenCalledOnce();
-  });
-
-  it("shows the Cloud VM in its own section", async () => {
-    render(
-      <DeviceSettings
-        {...labels}
-        onGuided={vi.fn()}
-        devices={[item("mac", "Office")]}
-        cloud={item("vm", "Cloud Workspace")}
-        cloudLabel="Cloud VM"
-      />
-    );
-    const section = within(screen.getByRole("region", { name: "Cloud VM" }));
-    expect(section.getByRole("heading", { name: "Cloud VM" })).toBeVisible();
-    expect(section.getByRole("article", { name: "Cloud Workspace" })).toBeVisible();
-    expect(section.queryByRole("article", { name: "Office" })).toBeNull();
+    expect(access.getByText("Can execute")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Sandbox host" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "View simulators" }));
+    expect(view).toHaveBeenCalledOnce();
     await userEvent.click(
-      section.getByRole("button", { name: "More for Cloud Workspace" })
+      within(screen.getByRole("region", { name: "Manage" })).getByRole("button", {
+        name: "Rename device Studio Mac",
+      })
     );
-    await userEvent.click(screen.getByRole("menuitem", { name: "Details" }));
-    expect(screen.getByRole("dialog", { name: "Cloud Workspace" })).toHaveTextContent(
-      "Device IDvm"
-    );
+    expect(rename).toHaveBeenCalledOnce();
+    await userEvent.click(screen.getByRole("button", { name: "Devices" }));
+    expect(screen.getByRole("button", { name: "Open Studio Mac" })).toBeVisible();
   });
 
-  it("puts the agents, then access, then the sandbox after a divider", () => {
+  it("shows a still.fail station's models with no access to set", async () => {
     render(
-      <DeviceSettings
-        {...labels}
-        onGuided={vi.fn()}
+      <Harness
         devices={[
           {
-            ...item("local", "My Mac"),
-            local: true,
-            content: <section aria-label="Sandbox">Sandbox</section>,
+            ...item("station", "Lab station"),
+            access: undefined,
+            badge: "still.fail station",
+            detail: "still.fail station",
+            emptyAgentsLabel: null,
             agents: [
               {
-                id: "codex",
+                id: "models_codex",
                 provider: "codex",
                 name: "Codex",
                 status: "",
                 ready: true,
+                models: "gpt-5.5, gpt-5.4-mini",
               },
             ],
           },
         ]}
       />
     );
-    const local = screen.getByRole("article", { name: "My Mac" });
-    const agents = within(local).getByRole("region", { name: "Agents" });
-    const access = within(local).getByRole("button", { name: /My Mac Access/ });
-    const sandbox = within(local).getByRole("region", { name: "Sandbox" });
-    expect(follows(agents, access)).toBe(true);
-    expect(follows(access, sandbox)).toBe(true);
-    // The sandbox is the VMM's: its own part of the card, not inside the agents or with access.
-    expect(agents).not.toContainElement(sandbox);
-    expect(sandbox.parentElement).toHaveClass("comma-device__sandbox");
+    await userEvent.click(screen.getByRole("button", { name: "Open Lab station" }));
+    expect(screen.queryByRole("region", { name: "Access" })).toBeNull();
+    expect(screen.getByText("gpt-5.5, gpt-5.4-mini")).toBeVisible();
+    // Its badge and its line say the same: once.
+    expect(screen.getByText("still.fail station")).toBeVisible();
   });
 
-  it("chooses an agent's source in a dropdown that chooses nothing by itself, and says when it cannot read it", async () => {
-    const chose = vi.fn();
-    const link = vi.fn();
-    const retry = vi.fn();
-    const source = (value?: string) => ({
-      label: "Codex Account",
-      placeholder: "Choose",
-      value,
-      disabled: false,
-      items: [
-        { id: "workspace", label: "Workspace account" },
-        { id: "local", label: "This device’s login" },
-        { id: "none", label: "Do not use" },
-      ],
-      onChange: chose,
-    });
-    const { rerender } = render(
-      <DeviceSettings
-        {...labels}
-        onGuided={vi.fn()}
-        devices={[
-          {
-            ...item("local", "My Mac"),
-            local: true,
-            agents: [
-              {
-                id: "codex",
-                provider: "codex",
-                name: "Codex",
-                status: "Choose the account this device uses for this agent",
-                ready: false,
-                source: source(),
-              },
-            ],
-          },
-        ]}
-      />
-    );
-    const local = within(screen.getByRole("article", { name: "My Mac" }));
-    // Both sources available and none chosen: the placeholder, not a default; the line says what to do.
-    const dropdown = local.getByRole("button", { name: /Codex Account/ });
-    expect(dropdown).toHaveTextContent("Choose");
-    expect(
-      local.getByText("Choose the account this device uses for this agent")
-    ).toBeVisible();
-    await userEvent.click(dropdown);
-    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-      "Workspace account",
-      "This device’s login",
-      "Do not use",
-    ]);
-    await userEvent.click(screen.getByRole("option", { name: "Workspace account" }));
-    expect(chose).toHaveBeenCalledExactlyOnceWith("workspace");
+  it("renders dedicated brand marks for all 11 station runtimes", async () => {
+    const providers = [
+      ["codex", "Codex"],
+      ["claude", "Claude Code"],
+      ["agy", "Antigravity CLI"],
+      ["grok", "Grok Build"],
+      ["devin", "Devin"],
+      ["hermes", "Hermes Agent"],
+      ["kiro", "Kiro"],
+      ["dsh", "DeepSeek Harness"],
+      ["pi", "Pi"],
+      ["cursor", "Cursor"],
+      ["copilot", "GitHub Copilot"],
+    ] as const;
 
-    // A failed read: a row of the agents section, before the agents, with its retry button; no alert at the card's top;
-    // the link on a row.
-    rerender(
-      <DeviceSettings
-        {...labels}
-        onGuided={vi.fn()}
+    const { container } = render(
+      <Harness
         devices={[
           {
-            ...item("local", "My Mac"),
+            ...item("local", "Studio Mac"),
             local: true,
-            agentsProblem: {
-              label: "Cannot read the agent settings of this device.",
-              retryLabel: "Try again",
-              onRetry: retry,
-            },
-            agents: [
-              {
-                id: "codex",
-                provider: "codex",
-                name: "Codex",
-                status: "The workspace has no shared account yet",
-                ready: false,
-                link: { label: "Add workspace account", onPress: link },
-                source: source("none"),
-              },
-            ],
+            agents: providers.map(([provider, name]) => ({
+              id: provider,
+              provider,
+              name,
+              status: "Available",
+              ready: true,
+            })),
           },
         ]}
       />
     );
-    const agents = within(local.getByRole("region", { name: "Agents" }));
-    const note = agents.getByRole("alert");
-    expect(note).toHaveClass("comma-device__agent", "comma-device__problem");
-    expect(note).toHaveTextContent("Cannot read the agent settings of this device.");
-    // (laid out as the agents' rows are, above them)
-    expect(note.nextElementSibling).toHaveClass("comma-device__agent");
-    expect(within(note).getByRole("button", { name: "Try again" })).toHaveTextContent(
-      "Try again"
-    );
-    expect(screen.getAllByRole("alert")).toHaveLength(1);
-    await userEvent.click(within(note).getByRole("button", { name: "Try again" }));
-    expect(retry).toHaveBeenCalledOnce();
-    expect(local.getByRole("button", { name: /Codex Account/ })).toHaveTextContent(
-      "Do not use"
-    );
-    await userEvent.click(local.getByRole("button", { name: "Add workspace account" }));
-    expect(link).toHaveBeenCalledOnce();
+    await userEvent.click(screen.getByRole("button", { name: "Open Studio Mac" }));
+    const agentsRegion = within(container).getByRole("region", {
+      name: "Coding agents",
+    });
+    const rows = [...agentsRegion.querySelectorAll(".comma-device__agent")];
+    expect(rows).toHaveLength(11);
+    for (const rowEl of rows) {
+      expect(rowEl.querySelector("svg")).not.toBeNull();
+    }
+    for (const logo of ["cursor", "devin", "hermes", "kiro", "pi"]) {
+      expect(container.querySelector(`[data-provider-logo="${logo}"]`)).not.toBeNull();
+    }
+    for (const vendor of [
+      "openai",
+      "anthropic",
+      "google",
+      "xai",
+      "cognition",
+      "devin",
+      "hermes",
+      "kiro",
+      "deepseek",
+      "pi",
+      "cursor",
+      "github-copilot",
+    ]) {
+      expect(hasModelIcon(vendor)).toBe(true);
+    }
   });
 });

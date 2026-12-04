@@ -1,0 +1,120 @@
+// The desktop's cache on the system SQLite (native/comma_kv.c). Opened on the IO worker thread only.
+
+extern "C" fn comma_kv_open(path : Ptr) -> Int64
+extern "C" fn comma_kv_close(h : Int64) -> Int
+extern "C" fn comma_kv_put(h : Int64, k : Ptr, v : Ptr) -> Int
+extern "C" fn comma_kv_delete(h : Int64, k : Ptr) -> Int
+extern "C" fn comma_kv_delete_prefix(h : Int64, p : Ptr) -> Int
+extern "C" fn comma_kv_get(h : Int64, k : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_kv_dump(h : Int64, out_len : Ptr) -> Ptr
+extern "C" fn comma_kv_free(p : Ptr) -> Unit
+
+pub struct SqliteStore {
+  handle : Int64
+}
+
+pub fn SqliteStore::open(path : String) -> Result[SqliteStore, String] {
+  let h = comma_kv_open(path.as_cstr())
+  let _ = path.length()
+  if h <= 0L {
+    return Err("cannot open the cache at " + path + " (" + h.to_string() + ")")
+  }
+  Ok(SqliteStore::{ handle: h })
+}
+
+pub fn SqliteStore::close(self : SqliteStore) -> Unit {
+  let _ = comma_kv_close(self.handle)
+}
+
+fn take_bytes(p : Ptr, len_buf : Ptr) -> Option[Bytes] {
+  let n = ptr_read_i64(len_buf, 0L)
+  comma_kv_free(len_buf)
+  if ptr_is_null(p) || n < 0L {
+    if !ptr_is_null(p) {
+      comma_kv_free(p)
+    }
+    return None
+  }
+  let out = if n == 0L { Bytes::new(0) } else { bytes_from_ptr(p, n.to_int()) }
+  comma_kv_free(p)
+  Some(out)
+}
+
+fn len_buf() -> Ptr {
+  let b = ptr_alloc(8L)
+  ptr_write_i64(b, 0L, 0L)
+  b
+}
+
+fn rc_result(rc : Int, what : String) -> Result[Unit, String] {
+  if rc == 0 { Ok(()) } else { Err(what + " failed (" + rc.to_string() + ")") }
+}
+
+fn read_u32(b : Bytes, at : Int) -> Int {
+  b[at].to_int() | (b[at + 1].to_int() << 8) | (b[at + 2].to_int() << 16) | (b[at + 3].to_int() << 24)
+}
+
+impl KvStore for SqliteStore {
+  fn get(self : SqliteStore, key : String) -> Option[String] {
+    let lb = len_buf()
+    let p = comma_kv_get(self.handle, key.as_cstr(), lb)
+    let _ = key.length()
+    match take_bytes(p, lb) {
+      Some(b) => Some(b.to_string())
+      None => None
+    }
+  }
+
+  fn put(self : SqliteStore, key : String, value : String) -> Result[Unit, String] {
+    let rc = comma_kv_put(self.handle, key.as_cstr(), value.as_cstr())
+    let _ = key.length() + value.length()
+    rc_result(rc, "put")
+  }
+
+  fn delete(self : SqliteStore, key : String) -> Result[Unit, String] {
+    let rc = comma_kv_delete(self.handle, key.as_cstr())
+    let _ = key.length()
+    rc_result(rc, "delete")
+  }
+
+  fn delete_prefix(self : SqliteStore, prefix : String) -> Result[Unit, String] {
+    let rc = comma_kv_delete_prefix(self.handle, prefix.as_cstr())
+    let _ = prefix.length()
+    rc_result(rc, "delete_prefix")
+  }
+
+  fn entries(self : SqliteStore) -> Array[(String, String)] {
+    let out : Array[(String, String)] = []
+    let lb = len_buf()
+    let p = comma_kv_dump(self.handle, lb)
+    match take_bytes(p, lb) {
+      None => out
+      Some(b) => {
+        let mut at = 0
+        while at + 4 <= b.length() {
+          let kn = read_u32(b, at)
+          let k = b.slice(at + 4, at + 4 + kn).to_string()
+          at = at + 4 + kn
+          let vn = read_u32(b, at)
+          let v = b.slice(at + 4, at + 4 + vn).to_string()
+          at = at + 4 + vn
+          out.push((k, v))
+        }
+        out
+      }
+    }
+  }
+}
+
+extern "C" fn comma_kv_temp_dir(out_len : Ptr) -> Ptr
+
+// The directory for scratch files: Windows' temp folder, Android's app cache directory (java.io.tmpdir), else $TMPDIR
+// or /tmp; `/`-separated, no trailing `/`.
+pub fn temp_dir() -> String {
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, 0L)
+  match take_bytes(comma_kv_temp_dir(lb), lb) {
+    Some(b) => b.to_string()
+    None => "/tmp"
+  }
+}

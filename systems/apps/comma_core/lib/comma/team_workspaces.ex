@@ -43,6 +43,7 @@ defmodule Comma.TeamWorkspaces do
   }
 
   alias Comma.Ports.CftBridge
+  alias Comma.TeamWorkspaces.Availability
   alias Comma.{Operations, Repo, Workspaces}
   alias Comma.Workers.TeamWorkspaceSuspension
   alias Ecto.Multi
@@ -323,6 +324,37 @@ defmodule Comma.TeamWorkspaces do
   end
 
   defp validate_projection_member(_member), do: :error
+
+  @doc """
+  The pending invitations of `user` (a public User map) that the Team
+  Workspace flag shows them (`Comma.TeamWorkspaces.Availability`).
+  """
+  def list_visible_invitations(%{"id" => user_id} = user) when is_binary(user_id) do
+    {:ok, payload} = list_pending_invitations(user_id)
+
+    {:ok,
+     Map.update!(payload, "invitations", fn invitations ->
+       Enum.filter(invitations, &Availability.invitation_visible?(user, &1))
+     end)}
+  end
+
+  @doc """
+  `accept_invitation/3` for `user`, when the Team Workspace flag shows them the
+  invitation's Organization. Otherwise `{:error, :not_found}`.
+  """
+  def accept_visible_invitation(%{"id" => user_id} = user, binding_id, binding_version)
+      when is_binary(user_id) do
+    if Availability.enabled_for?(user) or visible_invitation?(user, binding_id) do
+      accept_invitation(user_id, binding_id, binding_version)
+    else
+      {:error, :not_found}
+    end
+  end
+
+  defp visible_invitation?(user, binding_id) do
+    {:ok, %{"invitations" => invitations}} = list_visible_invitations(user)
+    Enum.any?(invitations, &(&1["binding_id"] == binding_id))
+  end
 
   @doc "Lists pending Team Workspace invitations for a Comma user via CftBridge."
   def list_pending_invitations(comma_user_id) when is_binary(comma_user_id) do
@@ -674,6 +706,41 @@ defmodule Comma.TeamWorkspaces do
 
   def colleague_avatar(_user, _session, _workspace_id, _colleague_workspace_id, _avatar_id),
     do: {:error, :not_found}
+
+  @doc """
+  The avatars of the org members `bft_user_ids` (one Settings › Members page)
+  whose Team Workspace in `org_id` is active: `%{bft_user_id => %{"workspace_id"
+  => ..., "avatar_id" => ...}}`. One indexed read for the page. The viewer reads
+  a colleague's avatar at `colleague_avatar/5` (the same active-workspace rows)
+  and their own as their profile avatar.
+  """
+  def member_avatars(org_id, bft_user_ids)
+      when is_binary(org_id) and is_list(bft_user_ids) do
+    ids = Enum.filter(bft_user_ids, &is_binary/1)
+
+    if ids == [] do
+      %{}
+    else
+      from(w in Workspace,
+        join: u in User,
+        on: u.id == w.owner_user_id,
+        join: m in WorkspaceMembership,
+        on:
+          m.workspace_id == w.id and m.user_id == w.owner_user_id and m.role == "owner" and
+            m.status == "active",
+        where:
+          w.kind == "team" and w.org_id == ^org_id and w.status == "active" and
+            w.bft_user_id in ^ids and u.status == "active" and not is_nil(u.avatar_id),
+        select: {w.bft_user_id, w.id, u.avatar_id}
+      )
+      |> Repo.all()
+      |> Map.new(fn {bft_user_id, workspace_id, avatar_id} ->
+        {bft_user_id, %{"workspace_id" => workspace_id, "avatar_id" => avatar_id}}
+      end)
+    end
+  end
+
+  def member_avatars(_org_id, _bft_user_ids), do: %{}
 
   # ---- Internal provisioning & suspension ----
 

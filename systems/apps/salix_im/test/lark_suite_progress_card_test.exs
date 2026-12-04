@@ -64,6 +64,12 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
       :ok
     end
 
+    @impl true
+    def delete(_target, card_id) do
+      SystemsRuntime.Proc.send(test_pid(), {:delete, card_id})
+      :ok
+    end
+
     defp test_pid, do: SystemsRuntime.get_env(:salix_im, :lark_suite_progress_card_test_pid)
   end
 
@@ -120,17 +126,7 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     %{pid: pid, source: source}
   end
 
-  test "a quick answer leaves no card", c do
-    Activity.put(working([@source], tool("web.search", "call-1", "季度营收")))
-    LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
-    SystemsClock.run_for(4_000)
-    Activity.put(%{"state" => "stopped"})
-
-    settle_refute_receive({:post, _, _, _, _}, 30_000)
-  end
-
-  test "long work posts one card, follows the steps and collapses with the total time", c do
-    Activity.put(working([@source], tool("web.search", "call-1", "季度营收")))
+  test "the card goes out as the Router takes the message, before any step", c do
     LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
 
     settle_receive(
@@ -138,7 +134,45 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     )
 
     assert String.starts_with?(uuid, "pc-") and String.length(uuid) <= 50
-    assert body(card) =~ ~r/正在处理 · 已用 \d+秒/
+    assert body(card) =~ "正在处理…"
+
+    # A quick answer in the chat collapses the card to the total time.
+    Activity.put(working([@source], tool("web.search", "call-1", "季度营收")))
+    SystemsClock.run_for(2_000)
+    SystemsRuntime.Server.cast(c.pid, :answered)
+    Activity.put(%{"state" => "stopped"})
+
+    card = last_patch()
+    assert body(card) =~ ~r/^<font color='grey'>已完成 · 用时 \d+秒 · 共 1 步<\/font>$/
+    settle_refute_receive({:delete, _}, 30_000)
+  end
+
+  test "a Router that stays silent in the chat takes its card back", c do
+    LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+    settle_receive({:post, _, _, _, _})
+
+    Activity.put(working([@source], tool("web.search", "call-1", "q")))
+    SystemsClock.run_for(2_000)
+    Activity.put(%{"state" => "stopped"})
+
+    settle_receive({:delete, "om_card"})
+  end
+
+  test "a run too short to read still settles its card", c do
+    LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+    settle_receive({:post, _, _, _, _})
+    SystemsRuntime.Server.cast(c.pid, :answered)
+
+    card = last_patch()
+    assert body(card) =~ "已完成"
+  end
+
+  test "long work follows the steps and collapses with the total time", c do
+    Activity.put(working([@source], tool("web.search", "call-1", "季度营收")))
+    LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+
+    settle_receive({:post, _, _, card, _})
+    assert body(card) =~ "正在处理…"
     assert body(card) =~ "搜索网页：季度营收"
     refute body(card) =~ "web.search"
 
@@ -147,6 +181,7 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     assert body(card) =~ "读取文件：report.md"
     assert body(card) =~ "- 搜索网页：季度营收"
 
+    SystemsRuntime.Server.cast(c.pid, :answered)
     Activity.put(%{"state" => "stopped"})
     settle_receive({:patch, "om_card", card})
     assert body(card) =~ ~r/^<font color='grey'>已完成 · 用时 \d+秒 · 共 2 步<\/font>$/
@@ -165,12 +200,53 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
       SystemsClock.run_for(6_000)
     end
 
+    SystemsRuntime.Server.cast(c.pid, :answered)
     Activity.put(%{"state" => "stopped"})
     SystemsClock.run_for(10_000)
 
     patches = drain_patches([])
     assert length(patches) <= 17
     assert List.last(patches) =~ "已完成"
+  end
+
+  test "a turn longer than an hour stays live while the Router reports it", c do
+    Activity.put(working([@source], tool("env.exec", "call-0", "")))
+    LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+    settle_receive({:post, _, _, _, _})
+
+    # Over an hour of work, past the 30 minutes a source used to be kept:
+    # the Router reports a step every 5 minutes.
+    for step <- 1..13 do
+      SystemsClock.run_for(5 * 60_000)
+      Activity.put(working([@source], tool("env.exec", "call-#{step}", "")))
+    end
+
+    patches = drain_patches([])
+    refute Enum.any?(patches, &(&1 =~ "已停止刷新"))
+
+    SystemsRuntime.Server.cast(c.pid, :answered)
+    Activity.put(%{"state" => "stopped"})
+    card = last_patch()
+    assert body(card) =~ ~r/已完成 · 用时 1小时5分/
+  end
+
+  test "a turn whose Router stops reporting ends after the live window", c do
+    Activity.put(working([@source], tool("env.exec", "call-0", "")))
+    LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+    settle_receive({:post, _, _, _, _})
+    SystemsClock.run_for(5 * 60_000)
+
+    # From here on no read shows the Router live.
+    Activity.put(%{"state" => "starting"})
+    SystemsClock.run_for(29 * 60_000)
+    refute Enum.any?(drain_patches([]), &(&1 =~ "已停止刷新"))
+
+    SystemsClock.run_for(2 * 60_000)
+    patches = drain_patches([])
+    assert List.last(patches) =~ "已停止刷新"
+    assert List.last(patches) =~ "一段时间没有收到进度"
+
+    settle_refute_receive({:patch, _, _}, 10 * 60_000)
   end
 
   test "an error shows its reason", c do
@@ -194,28 +270,50 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
 
     settle_receive({:post, _, _, card, _})
-    assert body(card) =~ "处理中"
-    refute body(card) =~ "对方的问题"
+    assert body(card) == "<font color='grey'>正在处理…</font>"
   end
 
   test "a step stops showing once another chat's message joins the activation", c do
     Activity.put(working([@source], tool("web.search", "call-1", "我们的问题")))
     LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
     settle_receive({:post, _, _, card, _})
-    assert body(card) =~ "正在处理 · 已用"
+    assert body(card) =~ "正在处理…"
     assert body(card) =~ "搜索网页：我们的问题"
 
     Activity.put(working([@source, @other_chat_source], tool("web.search", "call-2", "对方的问题")))
     settle_receive({:patch, "om_card", card})
-    assert body(card) =~ "\n处理中"
+    assert body(card) =~ "正在处理"
     refute body(card) =~ "对方的问题"
+    refute body(card) =~ "搜索网页：对方"
   end
 
-  test "a message the Router has not reached yet gets no card", c do
+  test "a message the Router has not reached yet waits on its card without another chat's step",
+       c do
     Activity.put(working([@other_chat_source], tool("web.search", "call-1", "q")))
     LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
 
-    settle_refute_receive({:post, _, _, _, _}, 30_000)
+    settle_receive({:post, _, _, card, _})
+    assert body(card) =~ "正在处理…"
+    refute body(card) =~ "搜索网页"
+    settle_refute_receive({:delete, _}, 30_000)
+  end
+
+  test "a CMFT machine's steps show in words, its own tools and Comma's alike", c do
+    Activity.put(working([@source], tool("env.exec", "toolu_1", nil)))
+    LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+    settle_receive({:post, _, _, card, _})
+    assert body(card) =~ "\n执行命令"
+
+    Activity.put(working([@source], tool("im_api.slack.get_thread_replies", "http-tool:1", nil)))
+    settle_receive({:patch, "om_card", card})
+    assert body(card) =~ "\n读Slack线程"
+
+    Activity.put(working([@source], tool("im_api.internal.task.create", "http-tool:2", "整理周报")))
+    settle_receive({:patch, "om_card", card})
+    assert body(card) =~ "\n派出任务：整理周报"
+    assert body(card) =~ "- 执行命令"
+    assert body(card) =~ "- 读Slack线程"
+    refute body(card) =~ ~r/im_api|env\.exec|toolu_|http-tool/
   end
 
   test "the card speaks the language of the message" do
@@ -245,6 +343,16 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
       "tool_call_id" => call_id,
       "target" => target
     }
+  end
+
+  # The last card written once the actor settles.
+  defp last_patch do
+    SystemsClock.run_for(30_000)
+
+    case drain_patches([]) do
+      [] -> flunk("no card was written")
+      patches -> %{"body" => %{"elements" => [%{"content" => List.last(patches)}]}}
+    end
   end
 
   defp drain_patches(acc) do

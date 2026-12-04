@@ -72,7 +72,9 @@ defmodule SalixAgent.OAuthCredentials do
   Options: `:acting_for` — the encoded person a tool call acts for, or nil for
   none; a binding with an `"owner"` then resolves only for that person. Salix's
   own reads (a Lark connect reading as a signed-in member) pass no `:acting_for`
-  and label what they read. `:now` — clock in ms (default
+  and label what they read. `:bindings` — the bindings to resolve from, read
+  by the caller one by one, in place of listing the Agent's Group; only those
+  of that Group count. `:now` — clock in ms (default
   `SystemsClock.system_time/1`).
   """
   @spec resolve(String.t(), term(), keyword()) ::
@@ -98,7 +100,7 @@ defmodule SalixAgent.OAuthCredentials do
   defp resolve_entries(agent_id, entries, opts) do
     with {:ok, refs} <- normalize_entries(entries),
          {:ok, %{tenant: tenant, group_id: group_id}} <- agent_context(agent_id),
-         {:ok, bindings} <- group_bindings(group_id),
+         {:ok, bindings} <- group_bindings(group_id, opts[:bindings]),
          {:ok, governance} <- governance(refs, group_id, tenant) do
       opts = opts |> Keyword.put(:group_id, group_id) |> Keyword.put(:governance, governance)
 
@@ -157,14 +159,37 @@ defmodule SalixAgent.OAuthCredentials do
   def note_response(agent_id, entries, secrets, host, status, body) do
     with true <- map_size(secrets) > 0,
          {:ok, refs} <- normalize_entries(entries),
-         {:ok, %{group_id: group_id}} <- agent_context(agent_id),
-         {:ok, bindings} <- group_bindings(group_id) do
+         {:ok, %{tenant: tenant, group_id: group_id}} <- agent_context(agent_id),
+         {:ok, bindings} <- refused_bindings(refs, group_id, tenant) do
       Enum.each(refs, &note_refused(&1, bindings, secrets, host, status, body))
     end
 
     :ok
   rescue
     _ -> :ok
+  end
+
+  # A `privacy` Group's sign-ins are read one by one, by the id their alias
+  # gives (`SalixStore.PrivacyCftBindings.sign_in_binding_id/2`): its bindings
+  # are never listed.
+  defp refused_bindings(refs, group_id, tenant) do
+    case SalixAgent.SwarmGovernance.group(group_id, tenant) do
+      {:ok, %{"project_kind" => "privacy"}} ->
+        bindings =
+          for %{provider: provider, alias: alias_name} <- refs,
+              provider in ["feishu", "lark"],
+              binding_id = SalixStore.PrivacyCftBindings.sign_in_binding_id(provider, alias_name),
+              {:ok, binding} <- [OAuthStore.binding(group_id, binding_id)],
+              do: binding
+
+        {:ok, bindings}
+
+      {:ok, _group} ->
+        group_bindings(group_id, nil)
+
+      {:error, _reason} = error ->
+        error
+    end
   end
 
   defp note_refused(ref, bindings, secrets, host, status, body) do
@@ -187,9 +212,11 @@ defmodule SalixAgent.OAuthCredentials do
   nil: an agent, or a delivery no person authored, is nobody's person.
   """
   @spec acting_for(map()) :: String.t() | nil
-  def acting_for(ctx) do
-    ctx[:trusted_origin] |> Principal.from_origin() |> person_ref()
-  end
+  def acting_for(ctx), do: ctx |> SalixStore.ActingPerson.person!() |> origin_person()
+
+  @doc "As `acting_for/1`, for a sealed origin a caller already holds."
+  @spec origin_person(map() | nil) :: String.t() | nil
+  def origin_person(origin), do: origin |> Principal.from_origin() |> person_ref()
 
   defp person_ref({:provider_user, _, _} = person), do: Principal.encode!(person)
   defp person_ref({:comma_user, _} = person), do: Principal.encode!(person)
@@ -290,7 +317,13 @@ defmodule SalixAgent.OAuthCredentials do
     end
   end
 
-  defp group_bindings(group_id) do
+  # A caller that already read the one binding it resolves hands it over: the
+  # Group's bindings are then not listed. Only a binding of the Agent's own
+  # Group counts.
+  defp group_bindings(group_id, bindings) when is_list(bindings),
+    do: {:ok, Enum.filter(bindings, &(is_map(&1) and &1["group_id"] == group_id))}
+
+  defp group_bindings(group_id, nil) do
     case OAuthStore.bindings_for_group(group_id) do
       {:ok, bindings} -> {:ok, bindings}
       {:error, reason} -> {:error, "list oauth bindings: #{format_reason(reason)}"}
@@ -341,9 +374,10 @@ defmodule SalixAgent.OAuthCredentials do
     do: {:error, "remote_mcp: unsupported credential value #{inspect(value)}"}
 
   # The app's public id: a CLI that takes a token from its environment asks
-  # which app the token is for.
-  defp resolve_value(%{value: "client_id"} = ref, _adapter, tenant, _conn_id, _conn, _opts) do
-    with {:ok, %{"client_id" => client_id}} <- refresh_app(tenant, ref.provider),
+  # which app the token is for, so it is the app the grant was made with
+  # (`connection_app/3`), the same one its refresh uses.
+  defp resolve_value(%{value: "client_id"} = ref, _adapter, tenant, _conn_id, conn, _opts) do
+    with {:ok, %{"client_id" => client_id}} <- connection_app(tenant, ref.provider, conn),
          do: {:ok, client_id}
   end
 

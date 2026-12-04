@@ -31,8 +31,8 @@ def Held (s k : Term) : Prop := (obligationMap s).has k = true
 /-- The reducer keeps the ack watermark and both obligation fields. -/
 def ReplyFrame (s t : Term) : Prop :=
   t.get (a "last_ack_message_id") = s.get (a "last_ack_message_id") ∧
-  t.get (a "provider_reply_obligations") = s.get (a "provider_reply_obligations") ∧
-  t.get (b "provider_reply_obligations") = s.get (b "provider_reply_obligations")
+  t.get (a "activation_sources") = s.get (a "activation_sources") ∧
+  t.get (b "activation_sources") = s.get (b "activation_sources")
 
 /-- The reducer keeps the ack watermark and every held binary obligation key.
 The kernel builds every obligation key as a binary digest. -/
@@ -85,14 +85,14 @@ theorem write_binary_frame {s t : Term} {entries : List (String × Term)} {k : B
 theorem write_reply_frame {s t : Term} {entries : List (String × Term)} {j r : List Term}
     (h : write s entries j = .ok (t, r))
     (ack : entries.all (fun entry => entry.1 != "last_ack_message_id") = true)
-    (obligations : entries.all (fun entry => entry.1 != "provider_reply_obligations") = true) :
+    (obligations : entries.all (fun entry => entry.1 != "activation_sources") = true) :
     ReplyFrame s t :=
   ⟨write_field_frame h ack, write_field_frame h obligations, write_binary_frame h⟩
 
 theorem write_reply_frame_step {s t : Term} {entries : List (String × Term)} {j r : List Term} :
     write s entries j = .ok (t, r) ↔ Except.ok (t, r) = write s entries j ∧
       (entries.all (fun entry => entry.1 != "last_ack_message_id") = true →
-       entries.all (fun entry => entry.1 != "provider_reply_obligations") = true → ReplyFrame s t) :=
+       entries.all (fun entry => entry.1 != "activation_sources") = true → ReplyFrame s t) :=
   step_iff write_reply_frame
 
 syntax "reply_frame_step" ident : tactic
@@ -319,7 +319,7 @@ walk over every branch of `sessionEvent`. -/
 theorem sessionEvent_reply_frame {state event next : Term} {journal rest : List Term}
     (call : sessionEvent state event journal = .ok (next, rest)) : ReplyFrame state next :=
   have kept := (sessionEvent_fields call).2
-  ⟨kept "last_ack_message_id" rfl, kept "provider_reply_obligations" rfl, sessionEvent_binary_kept call⟩
+  ⟨kept "last_ack_message_id" rfl, kept "activation_sources" rfl, sessionEvent_binary_kept call⟩
 
 theorem sessionEvent_reply_frame_step {state event next : Term} {journal rest : List Term} :
     sessionEvent state event journal = .ok (next, rest) ↔
@@ -387,24 +387,24 @@ theorem obligationMap_isMap (s : Term) : (obligationMap s).isMap = true := by
 
 /-- A write of the obligation field to a map `v`: the table is `v` unless a binary field overrides it. -/
 theorem write_obligations {s t v : Term} {j r : List Term}
-    (h : write s [("provider_reply_obligations", v)] j = .ok (t, r)) (map : v.isMap = true) :
+    (h : write s [("activation_sources", v)] j = .ok (t, r)) (map : v.isMap = true) :
     ackOf t = ackOf s ∧
       (obligationMap t = obligationMap s ∨ obligationMap t = v) := by
   have ack : ackOf t = ackOf s := write_field_frame h (by keys_absent)
-  have binary : t.get (b "provider_reply_obligations") = s.get (b "provider_reply_obligations") :=
+  have binary : t.get (b "activation_sources") = s.get (b "activation_sources") :=
     write_binary_frame h
   obtain ⟨j', h'⟩ := write_cons h
   have final := pure_ok h'
-  have field : t.get (a "provider_reply_obligations") = v := by rw [final]; exact get_put_same _ _ _
+  have field : t.get (a "activation_sources") = v := by rw [final]; exact get_put_same _ _ _
   refine ⟨ack, ?_⟩
   unfold obligationMap obligationValue
   rw [binary, field]
-  by_cases truthy : (s.get (b "provider_reply_obligations")).truthy = true
+  by_cases truthy : (s.get (b "activation_sources")).truthy = true
   · left; simp only [Term.default, truthy, if_true]
   · right; simp only [Term.default, truthy, if_false, map, Bool.false_eq_true, if_true]
 
 theorem write_obligations_put {s t key target : Term} {j r : List Term}
-    (h : write s [("provider_reply_obligations", (obligationMap s).put key target)] j = .ok (t, r)) :
+    (h : write s [("activation_sources", (obligationMap s).put key target)] j = .ok (t, r)) :
     KeysKept s t := by
   obtain ⟨ack, map⟩ := write_obligations h (put_isMap _ _ _)
   refine ⟨ack, fun k held => ?_⟩
@@ -416,7 +416,7 @@ theorem write_obligations_put {s t key target : Term} {j r : List Term}
 theorem write_keys_kept_step {s t : Term} {entries : List (String × Term)} {j r : List Term} :
     write s entries j = .ok (t, r) ↔ Except.ok (t, r) = write s entries j ∧
       (entries.all (fun entry => entry.1 != "last_ack_message_id") = true →
-       entries.all (fun entry => entry.1 != "provider_reply_obligations") = true → KeysKept s t) :=
+       entries.all (fun entry => entry.1 != "activation_sources") = true → KeysKept s t) :=
   step_iff fun h ack obligations => (write_reply_frame h ack obligations).kept
 
 syntax "keys_kept_step" ident : tactic
@@ -513,9 +513,25 @@ theorem remove_isMap {m key rest : Term} {j r : List Term} (call : remove m key 
     rest.isMap = true := by
   cases m <;> unfold remove at call <;> first | (rw [pure_ok call]; rfl) | exact (fail_ok call).elim
 
+/-- What a resolution writes back after removing its key: the rest, or the
+rest with that key's remaining entry. It keeps every other key. -/
+theorem reopen_keeps {rest key left out : Term} {j r : List Term}
+    (map : rest.isMap = true) (call : reopenEntry rest key left j = .ok (out, r)) :
+    out.isMap = true ∧ ∀ k : ByteArray, rest.has (.binary k) = true → out.has (.binary k) = true := by
+  unfold reopenEntry at call
+  split at call
+  · unfold Data.put at call
+    rw [if_pos map] at call
+    have := pure_ok call
+    subst out
+    exact ⟨put_isMap _ _ _, fun _ held => has_put_binary held⟩
+  · have := pure_ok call
+    subst out
+    exact ⟨map, fun _ held => held⟩
+
 /-- A resolution keeps the ack and every key except its own. -/
-theorem obligationResolve_keeps {s key t : Term} {j r : List Term}
-    (h : obligationResolve s key j = .ok (t, r)) :
+theorem obligationResolve_keeps {s key event t : Term} {j r : List Term}
+    (h : obligationResolve s key event j = .ok (t, r)) :
     ackOf t = ackOf s ∧ ∀ k : ByteArray, Held s (.binary k) → Held t (.binary k) ∨ key = .binary k := by
   unfold obligationResolve at h
   split at h
@@ -523,26 +539,32 @@ theorem obligationResolve_keeps {s key t : Term} {j r : List Term}
     subst t
     exact ⟨rfl, fun _ held => Or.inl held⟩
   · obtain ⟨rest, _, removed, h⟩ := bind_ok h
-    have map : rest.isMap = true := remove_isMap removed
+    obtain ⟨_, _, _, h⟩ := bind_ok h
+    obtain ⟨out, _, reopened, h⟩ := bind_ok h
+    obtain ⟨map, kept⟩ := reopen_keeps (remove_isMap removed) reopened
     obtain ⟨ack, table⟩ := write_obligations h map
     refine ⟨ack, fun k held => ?_⟩
     unfold Held at held ⊢
     rcases table with same | same <;> rw [same]
     · exact Or.inl held
-    · exact remove_keeps removed held
+    · rcases remove_keeps removed held with present | same
+      · exact Or.inl (kept k present)
+      · exact Or.inr same
 
 /-- An `ack` event, as the reducer dispatch reads it. -/
 def AckEvent (e : Term) : Prop := (e.get (b "type") == b "ack") = true
 
-/-- A `provider_reply_obligation_resolved` event, as the reducer dispatch reads it. -/
+/-- A `provider_reply_obligation_resolved` event, as the reducer dispatch reads it.
+It names its entry, or the send or Task that `resolvedKey` matches to one. -/
 def ResolveEvent (e : Term) : Prop :=
-  (e.get (b "type") == b "provider_reply_obligation_resolved") = true ∧ e.has (b "obligation_key") = true
+  (e.get (b "type") == b "provider_reply_obligation_resolved") = true
 
-/-- What one reducer step can do to the reply state. -/
+/-- What one reducer step can do to the reply state: an ack, or a resolution
+that removes at most one key. -/
 def ReplyStep (e s t : Term) : Prop :=
   AckEvent e ∨
-  (ResolveEvent e ∧ ackOf t = ackOf s ∧
-    ∀ k : ByteArray, Held s (.binary k) → Held t (.binary k) ∨ e.get (b "obligation_key") = .binary k) ∨
+  (ResolveEvent e ∧ ackOf t = ackOf s ∧ ∃ key : Term,
+    ∀ k : ByteArray, Held s (.binary k) → Held t (.binary k) ∨ key = .binary k) ∨
   KeysKept s t
 
 theorem inner_reply {s e t : Term} {j r : List Term} (h : inner s e j = .ok (t, r)) : ReplyStep e s t := by
@@ -551,18 +573,19 @@ theorem inner_reply {s e t : Term} {j r : List Term} (h : inner s e j = .ok (t, 
   repeat' (obtain ⟨_, h⟩ | ⟨_, h⟩ := (h : _ ∨ _))
   all_goals first
     | exact Or.inl ‹_›
-    | (head_is h [obligationResolve]
-       obtain ⟨ack, keys⟩ := obligationResolve_keeps h
-       refine Or.inr (Or.inl ⟨?_, ack, keys⟩)
-       unfold ResolveEvent
-       exact Bool.and_eq_true_iff.mp (by assumption))
+    | (head_is h [Bind.bind]
+       obtain ⟨key, _, _, resolve⟩ := bind_ok h
+       head_is resolve [obligationResolve]
+       obtain ⟨ack, keys⟩ := obligationResolve_keeps resolve
+       exact Or.inr (Or.inl ⟨‹_›, ack, key, keys⟩))
     | (right; right; keys_kept_walk h)
 
 
 theorem ReplyStep.frame {e s t u : Term} (step : ReplyStep e s t) (frame : ReplyFrame t u) : ReplyStep e s u := by
   rcases step with ack | ⟨resolve, ack, keys⟩ | kept
   · exact Or.inl ack
-  · refine Or.inr (Or.inl ⟨resolve, frame.1.trans ack, fun k held => ?_⟩)
+  · obtain ⟨key, keys⟩ := keys
+    refine Or.inr (Or.inl ⟨resolve, frame.1.trans ack, key, fun k held => ?_⟩)
     rcases keys k held with present | same
     · left; unfold Held at present ⊢; rw [obligationMap_frame frame]; exact present
     · exact Or.inr same
@@ -599,7 +622,7 @@ def TraceGood (state raw : Term) : Term → Prop
   | _ => True
 
 theorem put_activity_frame (s x : Term) {key : String} (status : key ≠ "last_ack_message_id")
-    (table : key ≠ "provider_reply_obligations") : ReplyFrame s (s.put (a key) x) :=
+    (table : key ≠ "activation_sources") : ReplyFrame s (s.put (a key) x) :=
   ⟨get_put_other _ _ status, get_put_other _ _ table, get_put_atom_binary _ _ _ _⟩
 
 theorem runActivityTrusted_good {state raw original next event : Term} {observations : List Term}
@@ -720,20 +743,17 @@ theorem chain_ack_source {s t : Term} {events : List Term} (chain : ReplyChain s
 
 theorem chain_key_source {s t : Term} {events : List Term} {k : ByteArray} (chain : ReplyChain s events t)
     (held : Held s (.binary k)) (lost : ¬Held t (.binary k)) :
-    ∃ raw ∈ events, NormalizesTo raw (fun event =>
-      AckEvent event ∨ (ResolveEvent event ∧ event.get (b "obligation_key") = .binary k)) := by
+    ∃ raw ∈ events, NormalizesTo raw (fun event => AckEvent event ∨ ResolveEvent event) := by
   induction chain with
   | nil => exact absurd held lost
   | @cons s next t raw events head tail ih =>
     by_cases kept : Held next (.binary k)
     · obtain ⟨found, member, normal⟩ := ih kept lost
       exact ⟨found, List.mem_cons_of_mem _ member, normal⟩
-    · rcases head with keys | ⟨event, j, r, read, ack | ⟨resolve, _, keys⟩ | keys⟩
+    · rcases head with keys | ⟨event, j, r, read, ack | ⟨resolve, _, _⟩ | keys⟩
       · exact absurd (keys.2 k held) kept
       · exact ⟨raw, List.mem_cons_self, event, j, r, read, Or.inl ack⟩
-      · rcases keys k held with present | same
-        · exact absurd present kept
-        · exact ⟨raw, List.mem_cons_self, event, j, r, read, Or.inr ⟨resolve, same⟩⟩
+      · exact ⟨raw, List.mem_cons_self, event, j, r, read, Or.inr resolve⟩
       · exact absurd (keys.2 k held) kept
 
 /-- Frame lemma for property A: a discharge needs an ack event or a resolution of the lost key. -/
@@ -743,9 +763,7 @@ theorem chain_discharge_source {s t : Term} {events : List Term} (chain : ReplyC
   · obtain ⟨raw, member, event, j, r, read, ack⟩ := chain_ack_source chain changed
     exact ⟨raw, member, event, j, r, read, Or.inl ack⟩
   · obtain ⟨raw, member, event, j, r, read, found⟩ := chain_key_source chain held lost
-    rcases found with ack | ⟨resolve, _⟩
-    · exact ⟨raw, member, event, j, r, read, Or.inl ack⟩
-    · exact ⟨raw, member, event, j, r, read, Or.inr resolve⟩
+    exact ⟨raw, member, event, j, r, read, found⟩
 
 theorem resident_batch_discharge_source {s t : Term} {events : List Term}
     (execution : ResidentBatch s events t) (discharges : Discharges s t) :

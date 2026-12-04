@@ -2,17 +2,20 @@ import { Fragment, useEffect, useRef, type ReactNode } from "react";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { InputField } from "@comma/ui/components/input";
-import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/menu";
-import { CubeIcon, MoreHorizontalIcon, ReloadIcon } from "@comma/ui/components/icons";
+import { SettingsControlView } from "@comma/ui/components/settings-panel";
+import { CodeIcon, CubeIcon, ReloadIcon } from "@comma/ui/components/icons";
+import { LoadingIndicator } from "@comma/ui/components/LoadingIndicator";
 import {
   DeviceSettingsSection as Section,
   DeviceSettingsRow as Row,
   DeviceSettingsFacts as Facts,
   DeviceSettingsStatus as Status,
-  DeviceSettingsResource,
   DeviceSettingsDetail,
+  DeviceSettingsRows,
+  SettingsBanner,
+  SettingsDisclosure,
   deviceSettingsButtonClassName,
-  deviceSettingsMenuClassName,
+  type DeviceSettingsWorkload,
 } from "@comma/ui/components/settings";
 import {
   ComputeDiskUsage,
@@ -69,8 +72,12 @@ const workTone = (item: CommaComputeWorkload) =>
         : "neutral";
 
 export interface ComputeHomeContent {
-  localNode: ReactNode;
-  workloads: ReactNode;
+  /** This Mac's sandbox as a part of its device page: its state, storage, its actions and a new Shell. */
+  host: ReactNode;
+  /** The workspace's Shells, a row each in the devices list. */
+  workloads: DeviceSettingsWorkload[];
+  /** Under the list: a Shell being created, a failed read, more pages, a paused check. */
+  workloadsFooter: ReactNode;
 }
 export function ComputeSettingsView({
   controller: c,
@@ -93,6 +100,7 @@ export function ComputeSettingsView({
   };
   const home = () => go(c.localOnly ? "settings" : undefined);
   const back = home;
+  // What it is, in words; a kind this app does not know yet says nothing rather than its internal name.
   const kindLabel = (kind: string) =>
     kind === "shell"
       ? "Shell"
@@ -100,7 +108,7 @@ export function ComputeSettingsView({
         ? m.settings_meeting()
         : kind === "service"
           ? m.compute_use_service()
-          : kind;
+          : undefined;
   const card = c.card;
   const cardActions = (actions = card.actions) =>
     actions.map((action, index) => (
@@ -126,6 +134,15 @@ export function ComputeSettingsView({
             : item.deletion
               ? m.compute_deleting()
               : w.stateLabel(item);
+  // A Shell's network as a person reads it; a mode this app does not know yet shows as the Shell reports it.
+  const networkLabel = (item?: CommaComputeWorkload) => {
+    const mode = item?.runtime_policy?.egress_mode;
+    if (!item || ["none", "deny_all"].includes(mode ?? ""))
+      return m.compute_ui_no_network();
+    if (mode === "public_internet") return m.compute_network_internet();
+    if (mode === "allow_all") return m.compute_network_allowed();
+    return mode ?? "—";
+  };
   const policy = (item?: CommaComputeWorkload) => (
     <Section title={m.compute_shell_policy()}>
       <div className="compute-panel compute-inset">
@@ -151,61 +168,13 @@ export function ComputeSettingsView({
                   ? "—"
                   : "512",
             ],
-            [
-              m.compute_ui_network(),
-              ["none", "deny_all"].includes(item?.runtime_policy?.egress_mode ?? "") ||
-              !item
-                ? m.compute_ui_no_network()
-                : item.runtime_policy?.egress_mode === "public_internet"
-                  ? m.compute_network_internet()
-                  : item.runtime_policy?.egress_mode === "allow_all"
-                    ? m.compute_network_allowed()
-                    : "—",
-            ],
+            [m.compute_ui_network(), networkLabel(item)],
           ]}
         />
       </div>
     </Section>
   );
   const maintenance = c.startMaintenance;
-  const menu = (item: CommaComputeWorkload) => (
-    <MenuTrigger>
-      <Button
-        className={`compute-menu ${deviceSettingsMenuClassName}`}
-        hierarchy="tertiary-gray"
-        size="xs"
-        iconOnly
-        iconLeading={<MoreHorizontalIcon />}
-        aria-label={`${w.workloadLabel(item)} ${m.compute_more()}`}
-      />
-      <MenuPopover>
-        <Menu>
-          <MenuItem id="details" onAction={() => w.openWorkload(item)}>
-            {m.compute_details()}
-          </MenuItem>
-          {item.actions?.rename && w.deleteUncertainId !== item.id && (
-            <MenuItem
-              id="rename"
-              isDisabled={w.pending}
-              onAction={() => w.openDialog("rename", item)}
-            >
-              {m.compute_rename()}
-            </MenuItem>
-          )}
-          {item.actions?.delete && w.deleteUncertainId !== item.id && (
-            <MenuItem
-              id="delete"
-              tone="destructive"
-              isDisabled={w.pending}
-              onAction={() => w.openDialog("delete", item)}
-            >
-              {w.deleteLabel(item)}
-            </MenuItem>
-          )}
-        </Menu>
-      </MenuPopover>
-    </MenuTrigger>
-  );
   const title =
     screen === "home"
       ? m.settings_compute_node()
@@ -233,34 +202,51 @@ export function ComputeSettingsView({
       ? m.compute_disk_read_at({ time })
       : m.compute_disk_old_at({ time })
     : m.compute_disk_unavailable();
+  // What support asks for, folded at the end of the page like a device's details.
   const diagnostics = (
-    <details className="compute-diagnostics">
-      <summary>{m.compute_diagnostics()}</summary>
-      <Facts
-        rows={[
-          [m.compute_bound_workspace(), c.binding ?? m.compute_no_workspace()],
-          [
-            m.compute_maintenance_version(),
-            h.state?.installedReleaseId ?? m.compute_maintenance_unknown(),
-          ],
-          [
-            m.compute_maintenance_target_version(),
-            h.state?.selectedReleaseId ?? m.compute_maintenance_version_unknown(),
-          ],
-          [m.compute_last_check(), s?.observedAt ?? m.compute_activity_unknown()],
-          [
-            m.settings_compute_node_status(),
-            s
-              ? `${s.facets.connection}, ${s.facets.admission}, ${s.facets.runtimeReadiness}, work: ${s.facets.workActivity}`
-              : m.compute_activity_unknown(),
-          ],
-        ]}
-      />
-      {s?.problemDetail && <p>{s.problemDetail}</p>}
-      {s?.preparation?.error && <p>{s.preparation.error}</p>}
-      {h.state?.operation?.problem && <p>{h.state.operation.problem}</p>}
-      {act(m.compute_check_status(), c.checkWorkspace)}
-    </details>
+    <div className="compute-section">
+      <SettingsDisclosure title={m.compute_diagnostics()}>
+        <Row
+          title={m.compute_last_check()}
+          description={
+            s?.observedAt
+              ? new Date(s.observedAt).toLocaleString()
+              : m.compute_activity_unknown()
+          }
+          action={act(m.compute_check_status(), c.checkWorkspace)}
+        />
+        <div className="compute-inset compute-advanced-facts">
+          <Facts
+            rows={[
+              [m.compute_bound_workspace(), c.binding ?? m.compute_no_workspace()],
+              [
+                m.compute_maintenance_version(),
+                h.state?.installedReleaseId ?? m.compute_maintenance_unknown(),
+              ],
+              [
+                m.compute_maintenance_target_version(),
+                h.state?.selectedReleaseId ?? m.compute_maintenance_version_unknown(),
+              ],
+              [
+                m.settings_compute_node_status(),
+                s
+                  ? `${s.facets.connection}, ${s.facets.admission}, ${s.facets.runtimeReadiness}, work: ${s.facets.workActivity}`
+                  : m.compute_activity_unknown(),
+              ],
+            ]}
+          />
+          {s?.problemDetail && (
+            <p className="compute-muted compute-note">{s.problemDetail}</p>
+          )}
+          {s?.preparation?.error && (
+            <p className="compute-muted compute-note">{s.preparation.error}</p>
+          )}
+          {h.state?.operation?.problem && (
+            <p className="compute-muted compute-note">{h.state.operation.problem}</p>
+          )}
+        </div>
+      </SettingsDisclosure>
+    </div>
   );
   // In the desktop app on a computer that cannot host one (Windows, an Intel Mac) there is nothing to show of it:
   // a person who never heard of compute environments is not told about one they cannot have.
@@ -349,7 +335,7 @@ export function ComputeSettingsView({
     );
   const deletionAction = (
     item: CommaComputeWorkload,
-    hierarchy: "link-gray" | "tertiary-gray"
+    hierarchy: "link-gray" | "tertiary-gray" | "secondary-gray"
   ) => {
     const reconfirm =
       w.legacyDeleteTargetId === item.id &&
@@ -370,94 +356,31 @@ export function ComputeSettingsView({
       hierarchy
     );
   };
-  const resource = (item: CommaComputeWorkload) => (
-    <DeviceSettingsResource
-      key={item.id}
-      name={w.workloadLabel(item)}
-      description={w.location(item)}
-      onOpen={() => w.openWorkload(item)}
-      actions={
-        <>
-          {w.deleteUncertainId === item.id
-            ? deletionAction(item, "link-gray")
-            : w.rowActionError?.id === item.id
-              ? act(m.compute_ui_check_result(), w.refresh, w.pending, "link-gray")
-              : w.needsRetry(item) &&
-                act(
-                  m.compute_retry(),
-                  () => void w.retry(item),
-                  w.pending,
-                  "link-gray"
-                )}
-          {menu(item)}
-        </>
-      }
-      statusNote={
-        w.deleteUncertainId === item.id
-          ? undefined
-          : w.rowActionError?.id === item.id
-            ? w.rowActionError.message
-            : item.phase === "action_required"
-              ? w.problemReason(item)
-              : undefined
-      }
-      status={
-        <Status
-          tone={w.deleteUncertainId === item.id ? "warning" : workTone(item)}
-          pending={
-            !w.observationPaused &&
-            w.deleteUncertainId !== item.id &&
-            ["allocating", "starting"].includes(item.phase ?? "")
-          }
-        >
-          {workloadStatus(item)}
-        </Status>
-      }
-    />
-  );
-  const workloads = (
-    <Section
-      title={m.compute_workspace_workloads()}
-      action={
-        <div className="compute-actions">
-          <Button
-            hierarchy="tertiary-gray"
-            size={w.observationPaused ? "sm" : "xs"}
-            className={
-              w.observationPaused
-                ? deviceSettingsButtonClassName
-                : deviceSettingsMenuClassName
-            }
-            iconOnly={!w.observationPaused}
-            iconLeading={<ReloadIcon />}
-            aria-label={
-              w.observationPaused
-                ? m.compute_continue_checking()
-                : m.compute_workloads_refresh()
-            }
-            onPress={w.refresh}
-          >
-            {w.observationPaused ? m.compute_continue_checking() : null}
-          </Button>
-          {w.canManage &&
-            act(m.compute_new_shell(), w.openCreate, w.pending || !!w.creation)}
-        </div>
-      }
-    >
-      <div className="compute-panel">
-        {!w.projection ? (
-          <div className="compute-empty">
-            <p>{w.error || m.compute_loading()}</p>
-          </div>
-        ) : !w.rows.length ? (
-          <div className="compute-empty">
-            <p className="compute-row-title">{m.compute_ui_empty()}</p>
-            <p className="compute-muted">{m.compute_ui_empty_help()}</p>
-          </div>
-        ) : (
-          w.rows.map(resource)
-        )}
-      </div>
+  // Each Shell as a row of the devices list: what it is and where it runs, how it stands, and its page.
+  const workloadRows: DeviceSettingsWorkload[] = w.rows.map((item) => {
+    const uncertain = w.deleteUncertainId === item.id;
+    return {
+      id: item.id,
+      name: w.workloadLabel(item),
+      detail: [kindLabel(item.kind), w.location(item)].filter(Boolean).join(" · "),
+      status: workloadStatus(item),
+      tone: uncertain ? "warning" : workTone(item),
+      pending:
+        !w.observationPaused &&
+        !uncertain &&
+        ["allocating", "starting"].includes(item.phase ?? ""),
+      attention: uncertain
+        ? undefined
+        : w.rowActionError?.id === item.id
+          ? w.rowActionError.message
+          : item.phase === "action_required"
+            ? (w.problemReason(item) ?? workloadStatus(item))
+            : undefined,
+      onOpen: () => w.openWorkload(item),
+    };
+  });
+  const workloadsFooter = (
+    <>
       {(w.creation || w.createError) && (
         <div className="compute-notice">
           <p role={w.createError ? "alert" : undefined}>
@@ -473,17 +396,68 @@ export function ComputeSettingsView({
           )}
         </div>
       )}
-      {w.error && w.projection && (
+      {w.error && (
         <p role="alert" className="compute-error">
           {w.error}
         </p>
       )}
-      {(w.hasPreviousPage || w.projection?.next_workload_cursor) && (
+      {(w.observationPaused ||
+        w.hasPreviousPage ||
+        w.projection?.next_workload_cursor) && (
         <div className="compute-actions">
+          {w.observationPaused && act(m.compute_continue_checking(), w.refresh)}
           {w.hasPreviousPage && act(m.compute_first_page(), w.firstPage)}
           {w.projection?.next_workload_cursor && act(m.compute_next_page(), w.nextPage)}
         </div>
       )}
+    </>
+  );
+  // On this Mac's device page: its sandbox's row, its storage, and what to do with it, a new Shell first.
+  const host = unavailable ? null : (
+    <Section
+      title={m.compute_capability_title()}
+      action={
+        w.canManage && available
+          ? act(
+              m.compute_new_shell(),
+              w.openCreate,
+              w.pending || !!w.creation,
+              "primary"
+            )
+          : undefined
+      }
+    >
+      <div className="compute-panel">
+        {localNode}
+        {!h.needsInstall && (
+          <Row
+            title={m.compute_sandbox_storage_title()}
+            description={time || disk ? `${diskSummary} · ${storageTime}` : diskSummary}
+          />
+        )}
+        <div className="compute-foot">
+          <div className="compute-actions">
+            {act(m.compute_sandbox_settings_title(), () => go("settings"))}
+            {c.binding &&
+              c.canManage &&
+              act(
+                m.compute_ui_stop(),
+                () => c.openConfirm("drain"),
+                false,
+                "tertiary-gray"
+              )}
+            {c.binding &&
+              c.canManage &&
+              !card.actions.some((action) => action.id === "remove") &&
+              act(
+                m.compute_ui_disconnect(),
+                () => c.openConfirm("remove"),
+                false,
+                "destructive"
+              )}
+          </div>
+        </div>
+      </div>
     </Section>
   );
   const resetAndUninstall = (
@@ -534,7 +508,16 @@ export function ComputeSettingsView({
     body = (
       <>
         <div className="compute-panel">{localNode}</div>
-        {workloads}
+        <div className="comma-devices__list">
+          {workloadRows.length > 0 && (
+            <DeviceSettingsRows
+              workloads={workloadRows}
+              openLabel={(name) => m.settings_devices_open({ name })}
+              attentionLabel={m.settings_devices_needs_attention()}
+            />
+          )}
+          {workloadsFooter}
+        </div>
       </>
     );
   else if (screen === "settings")
@@ -706,6 +689,33 @@ export function ComputeSettingsView({
             disabled={w.pending || !!w.creation}
           />
         </div>
+        {w.environments.length > 1 && (
+          <Section title="">
+            <div className="compute-panel">
+              <Row
+                title={m.compute_host_environment()}
+                action={
+                  <SettingsControlView
+                    label={m.compute_host_environment()}
+                    control={{
+                      type: "dropdown",
+                      ariaLabel: m.compute_host_environment(),
+                      value: w.environmentId,
+                      disabled: w.pending || !!w.creation,
+                      items: w.environments.map((environment) => ({
+                        id: environment.id,
+                        label: m.compute_host_environment_option({
+                          id: environment.id.slice(-8),
+                        }),
+                      })),
+                      onChange: w.setEnvironment,
+                    }}
+                  />
+                }
+              />
+            </div>
+          </Section>
+        )}
         <Section title="">
           <div className="compute-panel compute-inset">
             <Facts
@@ -735,6 +745,7 @@ export function ComputeSettingsView({
       <Section title={m.compute_ui_node_available()}>
         <div className="compute-panel compute-empty">
           <p className="compute-muted">{w.createUnavailable()}</p>
+          <p className="compute-muted compute-note">{m.compute_create_needs_host()}</p>
           <div className="compute-actions compute-note">
             {act(m.compute_workloads_refresh(), w.refresh)}
           </div>
@@ -743,78 +754,20 @@ export function ComputeSettingsView({
     );
   else if (screen === "workload" && w.current) {
     const item = w.current;
+    const uncertain = w.deleteUncertainId === item.id;
+    const actionError =
+      w.detailError ||
+      (w.rowActionError?.id === item.id && !uncertain && w.rowActionError.message);
+    const canRename = !item.owner && !uncertain && item.actions?.rename;
+    const canDelete = item.actions?.delete && !uncertain;
+    const checkedAt = item.phase_observed_at ?? item.updated_at;
     body = (
       <>
-        <Section
-          title=""
-          action={
-            w.deleteUncertainId !== item.id &&
-            w.needsRetry(item) &&
-            act(
-              m.compute_retry_workload(),
-              () => void w.retry(item),
-              w.pending,
-              "primary"
-            )
-          }
-        >
-          <div className="compute-panel">
-            <Row
-              title={m.compute_ui_current_status()}
-              description={
-                w.deleteUncertainId !== item.id && item.phase === "action_required"
-                  ? w.problemReason(item)
-                  : undefined
-              }
-              action={
-                <Status
-                  tone={w.deleteUncertainId === item.id ? "warning" : workTone(item)}
-                >
-                  {workloadStatus(item)}
-                </Status>
-              }
-            >
-              {(w.detailError ||
-                (w.rowActionError?.id === item.id &&
-                  w.deleteUncertainId !== item.id &&
-                  w.rowActionError.message)) && (
-                <p role="alert" className="compute-error">
-                  {w.detailError || w.rowActionError?.message}
-                </p>
-              )}
-            </Row>
-            <Row title={m.compute_location()} description={w.location(item)}>
-              {(item.phase_observed_at || item.updated_at) && (
-                <p className="compute-muted">
-                  {m.compute_confirmed_at({
-                    time: new Date(
-                      item.phase_observed_at ?? item.updated_at!
-                    ).toLocaleString(),
-                  })}
-                </p>
-              )}
-            </Row>
-            <div className="compute-foot">
-              {w.deleteUncertainId === item.id
-                ? deletionAction(item, "tertiary-gray")
-                : act(
-                    m.compute_check_status(),
-                    w.refreshDetail,
-                    w.pending,
-                    "tertiary-gray"
-                  )}
-              {!item.owner &&
-                w.deleteUncertainId !== item.id &&
-                item.actions?.rename &&
-                act(
-                  m.compute_rename(),
-                  () => w.openDialog("rename", item),
-                  w.pending,
-                  "tertiary-gray"
-                )}
-            </div>
-          </div>
-        </Section>
+        {actionError && (
+          <p role="alert" className="compute-error">
+            {actionError}
+          </p>
+        )}
         {item.phase === "cloud_retired" && (
           <output className="compute-notice">
             {m.compute_cloud_retired_local_data()}
@@ -848,72 +801,192 @@ export function ComputeSettingsView({
             {item.uses_truncated && <p>{m.compute_more_uses()}</p>}
           </Section>
         ) : null}
-        <details className="compute-diagnostics">
-          <summary>{m.compute_shell_policy()}</summary>
-          {policy(item)}
-        </details>
-        {item.actions?.delete && w.deleteUncertainId !== item.id && (
-          <Section title={m.compute_ui_delete_section()}>
-            <p className="compute-muted">
-              {item.kind === "shell"
-                ? m.compute_ui_delete_note()
-                : m.compute_ui_delete_workload_note()}
-            </p>
-            <div className="compute-actions compute-note">
-              {act(
-                w.deleteLabel(item),
-                () => w.openDialog("delete", item),
-                w.pending,
-                "destructive"
+        {/* Its name and its removal, as a device's page has them. */}
+        {canRename || canDelete ? (
+          <Section title={m.settings_devices_manage()} labelled>
+            <div className="compute-panel">
+              {canRename && (
+                <Row
+                  title={m.compute_rename()}
+                  description={m.settings_devices_rename_description()}
+                  action={
+                    <SettingsControlView
+                      label={m.compute_rename()}
+                      control={{
+                        type: "button",
+                        label: m.compute_rename(),
+                        disabled: w.pending,
+                        onPress: () => w.openDialog("rename", item),
+                      }}
+                    />
+                  }
+                />
+              )}
+              {canDelete && (
+                <Row
+                  title={w.deleteLabel(item)}
+                  description={m.compute_ui_delete_note()}
+                  action={
+                    <SettingsControlView
+                      label={w.deleteLabel(item)}
+                      control={{
+                        type: "button",
+                        label: w.deleteLabel(item),
+                        tone: "danger",
+                        disabled: w.pending,
+                        onPress: () => w.openDialog("delete", item),
+                      }}
+                    />
+                  }
+                />
               )}
             </div>
           </Section>
-        )}
-        <details className="compute-diagnostics">
-          <summary>{m.compute_diagnostics()}</summary>
-          <Facts
-            rows={[
-              [m.compute_identifier(), item.id],
-              [m.compute_ui_network(), item.runtime_policy?.egress_mode ?? "—"],
-              [
-                m.compute_last_check(),
-                item.phase_observed_at ??
-                  item.updated_at ??
-                  m.compute_activity_unknown(),
-              ],
-              [
-                m.compute_runtime_image(),
-                item.runtime_policy?.image ?? m.compute_activity_unknown(),
-              ],
-              [
-                m.compute_runtime_command(),
-                JSON.stringify([
-                  ...(item.runtime_policy?.entrypoint ?? []),
-                  ...(item.runtime_policy?.command ?? []),
-                ]),
-              ],
-            ]}
-          />
-        </details>
+        ) : null}
+        {/* What few readers need: when it was last confirmed, its limits, and what support asks for. */}
+        <div className="compute-section">
+          <SettingsDisclosure title={m.compute_advanced()}>
+            <div className="compute-inset">
+              <Facts
+                rows={[
+                  [
+                    m.compute_last_check(),
+                    checkedAt ? new Date(checkedAt).toLocaleString() : "—",
+                  ],
+                  [
+                    m.compute_ui_disk_limit(),
+                    item.runtime_policy?.resources.writable_quota_bytes === undefined
+                      ? "—"
+                      : formatComputeBytes(
+                          String(item.runtime_policy.resources.writable_quota_bytes)
+                        ),
+                  ],
+                  [
+                    m.compute_ui_pid_limit(),
+                    item.runtime_policy?.resources.pid_max ?? "—",
+                  ],
+                  [
+                    m.compute_ui_network(),
+                    // In words, with the mode as the Shell reports it where support needs to tell modes apart.
+                    item.runtime_policy?.egress_mode &&
+                    item.runtime_policy.egress_mode !== networkLabel(item)
+                      ? `${networkLabel(item)} (${item.runtime_policy.egress_mode})`
+                      : networkLabel(item),
+                  ],
+                  [m.compute_identifier(), item.id],
+                  [m.compute_runtime_image(), item.runtime_policy?.image || "—"],
+                  [
+                    m.compute_runtime_command(),
+                    // Each argument exactly: one that is empty or holds a space, a quote, a backslash or
+                    // a `$` is quoted and escaped, so no two commands read the same.
+                    [
+                      ...(item.runtime_policy?.entrypoint ?? []),
+                      ...(item.runtime_policy?.command ?? []),
+                    ]
+                      .map((arg) =>
+                        arg === "" || /[\s"'\\$`]/.test(arg) ? JSON.stringify(arg) : arg
+                      )
+                      .join(" ") || "—",
+                  ],
+                ]}
+              />
+            </div>
+          </SettingsDisclosure>
+        </div>
       </>
     );
   } else body = null;
   if (screen === "home" && renderHome)
     return (
       <div className="compute-home" data-compute-screen="home">
-        {renderHome({ localNode, workloads })}
+        {renderHome({ host, workloads: workloadRows, workloadsFooter })}
       </div>
     );
+  // A Shell's page heads like a device's: its mark, its name and how it stands, and what it is and where it runs.
+  const shown = screen === "workload" ? w.current : undefined;
+  const shownUncertain = shown !== undefined && w.deleteUncertainId === shown.id;
+  const shownProblem =
+    shown && !shownUncertain && shown.phase === "action_required"
+      ? w.problemReason(shown)
+      : undefined;
+  const shownRetry = shown && !shownUncertain && w.needsRetry(shown);
   return (
     <DeviceSettingsDetail
       title={title}
       headingRef={heading}
       screen={screen}
-      backLabel={m.compute_back()}
+      // A Shell opened from the devices list goes back to it, and says so.
+      backLabel={
+        renderHome && screen === "workload" ? m.settings_devices() : m.compute_back()
+      }
       onBack={
         screen !== "home" && !(c.localOnly && screen === "settings") ? back : undefined
       }
-      subtitle={`${screen === "workload" && w.current ? `${kindLabel(w.current.kind)}, ` : ""}${screen === "settings" ? m.compute_this_mac() : (w.workspaceName ?? c.workspaceLabel(c.workspaceId))}`}
+      subtitle={
+        shown
+          ? [kindLabel(shown.kind), w.location(shown)].filter(Boolean).join(" · ")
+          : screen === "settings"
+            ? m.compute_this_mac()
+            : (w.workspaceName ?? c.workspaceLabel(c.workspaceId))
+      }
+      {...(shown
+        ? {
+            icon: shown.kind === "shell" ? <CodeIcon /> : <CubeIcon />,
+            // Reading it again is the page's one action on the Shell as a whole, as Check now is a profile's.
+            titleAction: shownUncertain ? (
+              deletionAction(shown, "secondary-gray")
+            ) : (
+              <Button
+                className={deviceSettingsButtonClassName}
+                hierarchy="secondary-gray"
+                iconLeading={
+                  w.pending ? (
+                    <LoadingIndicator label={m.compute_check_status()} />
+                  ) : (
+                    <ReloadIcon className="size-3.5" />
+                  )
+                }
+                isDisabled={w.pending}
+                onPress={w.refreshDetail}
+                size="sm"
+              >
+                {m.compute_check_status()}
+              </Button>
+            ),
+            // How it stands beside its name; what needs the person is the banner instead, said once.
+            ...(shownProblem || shownRetry
+              ? {}
+              : {
+                  status: {
+                    label: workloadStatus(shown),
+                    tone: shownUncertain ? "warning" : workTone(shown),
+                    loading:
+                      !w.observationPaused &&
+                      !shownUncertain &&
+                      ["allocating", "starting"].includes(shown.phase ?? ""),
+                  },
+                }),
+            ...(shownProblem || shownRetry
+              ? {
+                  banner: (
+                    <SettingsBanner
+                      title={workloadStatus(shown)}
+                      description={shownProblem}
+                      action={
+                        shownRetry
+                          ? act(
+                              m.compute_retry_workload(),
+                              () => void w.retry(shown),
+                              w.pending
+                            )
+                          : undefined
+                      }
+                    />
+                  ),
+                }
+              : {}),
+          }
+        : {})}
     >
       {body}
     </DeviceSettingsDetail>

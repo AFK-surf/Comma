@@ -322,4 +322,53 @@ describe("selected file preview ownership", () => {
       screen.queryByRole("img", { name: "phone-24mp.jpg" })
     ).not.toBeInTheDocument();
   });
+
+  it("reads full HTML attachments via ranged spans into the offline sandbox runtime", async () => {
+    const html = "<!doctype html><html><body><h1>Full HTML</h1></body></html>";
+    const read = vi.fn(() => text(html, "text/html"));
+    render(
+      panel(coreWith(read), {
+        ...file,
+        fileName: "index.html",
+        mimeType: "text/html",
+      })
+    );
+
+    const frame = await screen.findByTestId("file-preview-html");
+    expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+    expect(new URL(frame.getAttribute("src")!).pathname).toBe("/html-preview-runtime/");
+    expect(read).toHaveBeenCalledWith(
+      expect.objectContaining({
+        offset: 0,
+        length: 8 * 1024 * 1024,
+      })
+    );
+  });
+
+  it("reports HTML attachments larger than 10 MB as too large without rendering a frame", async () => {
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "fileStream" ? { status: "unsupported" } : undefined,
+      calls: (name) =>
+        name === "files.readRange"
+          ? {
+              bytes: new Uint8Array(16),
+              type: "text/html",
+              size: 11 * 1024 * 1024,
+            }
+          : null,
+    });
+    render(
+      panel(core, {
+        ...file,
+        fileName: "huge.html",
+        mimeType: "text/html",
+      })
+    );
+
+    expect(
+      await screen.findByText("This file exceeds the 10 MB preview limit.")
+    ).toBeVisible();
+    expect(screen.queryByTestId("file-preview-html")).not.toBeInTheDocument();
+  });
 });

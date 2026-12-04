@@ -126,6 +126,8 @@ export class Coding {
   private readonly cloneLocks = new Map<string, Promise<unknown>>();
   /// Pushes, by worktree.
   private readonly pushing = new Map<string, Promise<boolean>>();
+  /// Canonical clones whose `.git/info/exclude` already ignores Station's `/uploads/` directory.
+  private readonly uploadsExcluded = new Set<string>();
 
   constructor(options: CodingOptions) {
     this.options = options;
@@ -207,11 +209,17 @@ export class Coding {
 
   private async make(session: string, workspace: string, repo: Repo): Promise<Checkout> {
     const kept = this.get(workspace);
-    if (kept !== null && existsSync(join(kept.worktree, ".git"))) return kept;
+    if (kept !== null && existsSync(join(kept.worktree, ".git"))) {
+      await this.excludeUploads(kept.clone);
+      return kept;
+    }
     const clone = join(this.options.reposDir, "github.com", repo.owner, repo.name);
     return this.withCloneLock(clone, async () => {
       const keptAgain = this.get(workspace);
-      if (keptAgain !== null && existsSync(join(keptAgain.worktree, ".git"))) return keptAgain;
+      if (keptAgain !== null && existsSync(join(keptAgain.worktree, ".git"))) {
+        this.excludeUploadsLocked(keptAgain.clone);
+        return keptAgain;
+      }
       // Crash-safe recovery: if `<workspace>/.git` already exists (even if a crash occurred before `coding.json`
       // was written), verify ownership via HEAD branch and recover `coding.json` without force-resetting commits.
       if (existsSync(join(workspace, ".git"))) {
@@ -220,6 +228,7 @@ export class Coding {
           () => "",
         );
         if (current === repo.branch) {
+          this.excludeUploadsLocked(clone);
           const recovered: Checkout = { ...repo, worktree: workspace, clone };
           mkdirSync(dirname(workspace), { recursive: true });
           writeFileSync(join(dirname(workspace), "coding.json"), JSON.stringify(recovered));
@@ -268,6 +277,7 @@ export class Coding {
         }
         if (pushed) await this.git(workspace, ["branch", "--set-upstream-to", `origin/${repo.branch}`]);
       }
+      this.excludeUploadsLocked(clone);
       const checkout: Checkout = { ...repo, worktree: workspace, clone };
       mkdirSync(dirname(workspace), { recursive: true });
       writeFileSync(join(dirname(workspace), "coding.json"), JSON.stringify(checkout));
@@ -372,10 +382,37 @@ export class Coding {
     }
   }
 
+  /// Keeps Station's `<workspace>/uploads/` attachments and `<workspace>/.comma-station-instructions.md`
+  /// out of `git status`, `git add`, and `task.diff` without modifying repository files.
+  /// Tracked files matching those paths remain tracked by git.
+  private async excludeUploads(clone: string): Promise<void> {
+    if (this.uploadsExcluded.has(clone)) return;
+    await this.withCloneLock(clone, async () => {
+      this.excludeUploadsLocked(clone);
+    });
+  }
+
+  private excludeUploadsLocked(clone: string): void {
+    if (this.uploadsExcluded.has(clone)) return;
+    const gitDir = join(clone, ".git");
+    if (!existsSync(gitDir) || !statSync(gitDir).isDirectory()) return;
+    const exclude = join(gitDir, "info", "exclude");
+    const existing = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+    const existingLines = new Set(existing.split(/\r?\n/).map((line) => line.trim()));
+    const missing = ["/uploads/", "/.comma-station-instructions.md"].filter((entry) => !existingLines.has(entry));
+    if (missing.length > 0) {
+      mkdirSync(dirname(exclude), { recursive: true });
+      const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+      writeFileSync(exclude, `${existing}${prefix}${missing.join("\n")}\n`);
+    }
+    this.uploadsExcluded.add(clone);
+  }
+
   /// Where the worktree stands. Not a coding Session: null.
   async standing(workspace: string): Promise<Standing | null> {
     const c = this.get(workspace);
     if (c === null) return null;
+    await this.excludeUploads(c.clone);
     const status = await this.git(c.worktree, ["status", "--porcelain"], QUICK_TIMEOUT_MS);
     const dirty = status.stdout.trim() !== "";
     if (c.isolated === true) {
@@ -451,6 +488,7 @@ export class Coding {
   async packApp(workspace: string, out: string, message: string): Promise<{ commit: string; files: PackedFile[]; cover: boolean }> {
     const c = this.get(workspace);
     if (c === null) throw new CodingRefused("this Session works in no repository");
+    await this.excludeUploads(c.clone);
     const status = await this.git(c.worktree, ["status", "--porcelain"], QUICK_TIMEOUT_MS);
     if (status.stdout.trim() !== "") {
       await this.git(c.worktree, ["add", "--all"]);
@@ -505,6 +543,7 @@ export class Coding {
   ): Promise<{ base: string; branch: string; files: FileChange[]; truncated: boolean; commits: Commit[]; uncommitted: boolean }> {
     const c = this.get(workspace);
     if (c === null) throw new CodingRefused("this Session works in no repository");
+    await this.excludeUploads(c.clone);
     const base = await this.mergeBase(c);
     const log = await this.git(
       c.worktree,

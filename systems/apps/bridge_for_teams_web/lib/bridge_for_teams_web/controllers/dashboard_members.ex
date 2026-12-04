@@ -42,6 +42,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
     team_workspace_pool =
       %{
         "exists" => pool.exists,
+        "team_workspaces_enabled" => org_team_workspaces_enabled?(org.id),
         "pool_billing_account_id" => pool.pool_billing_account_id,
         "purchased_seats" => purchased_seats,
         "member_count" => member_count,
@@ -72,6 +73,16 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
           public_member(m, binding, usage, can_view_credits?)
         end)
     }
+  end
+
+  # Whether this org's members can see Team Workspaces, by the deployment-wide
+  # and per-org parts of `Comma.TeamWorkspaces.Availability` (the Comma-admin
+  # part is about the invitee, not the org). `runtime.exs` writes both keys
+  # into `:comma_core` on every node, so this reads the app env instead of
+  # depending on `comma_core` at compile time.
+  defp org_team_workspaces_enabled?(org_id) do
+    SystemsRuntime.get_env(:comma_core, :team_workspaces_enabled, false) == true or
+      org_id in List.wrap(SystemsRuntime.get_env(:comma_core, :team_workspaces_org_ids, []))
   end
 
   @doc "Add a user (found or created by email) to the org with `role`."

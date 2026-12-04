@@ -22,6 +22,7 @@
 @import "./components/chat-panel/chat-panel-image-filmstrip.css";
 @import "./components/comma-mascot/comma-mascot.css";
 @import "./components/comma-mascot/comma-logo-animation.css";
+@import "./components/settings-panel/settings-row-overflow.css";
 @import "./components/settings-shortcut/settings-shortcut.css";
 @import "./components/settings/DeviceSettings.css";
 @import "./components/settings/DeviceSettingsContent.css";
@@ -808,6 +809,9 @@
     font-synthesis: none;
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
+    /* A space between Han and Latin text the source wrote without one.
+       Chromium's initial value is no-autospace. */
+    text-autospace: normal;
   }
 
   /* A window app region stays on the box that declares it. Electron gives
@@ -961,6 +965,11 @@
       var(--color-warning-500) 11%,
       transparent
     );
+    --comma-badge-warning-border: color-mix(
+      in srgb,
+      var(--color-utility-warning-700) 22%,
+      var(--color-border-primary)
+    );
     --comma-badge-success-bg: color-mix(
       in srgb,
       var(--color-utility-success-700) 9%,
@@ -1012,6 +1021,11 @@
       in srgb,
       var(--color-utility-warning-700) 13%,
       transparent
+    );
+    --comma-badge-warning-border: color-mix(
+      in srgb,
+      var(--color-utility-warning-700) 28%,
+      var(--color-border-primary)
     );
     --comma-badge-success-bg: color-mix(
       in srgb,
@@ -1877,6 +1891,19 @@
     border-radius: var(--radius-xl);
   }
 
+  .markdown-stream .markdown-stream-table {
+    width: fit-content;
+    max-width: 100%;
+    overflow-wrap: break-word;
+  }
+
+  .markdown-stream
+    .markdown-stream-table
+    > .comma-scroll-area__viewport
+    > .comma-scroll-area__content {
+    min-width: 100%;
+  }
+
   .markdown-stream :where(table, code, pre) {
     font-variant-numeric: tabular-nums slashed-zero;
   }
@@ -2664,4 +2691,14 @@
     opacity: 1;
     pointer-events: auto;
   }
+}
+
+/* Override Tailwind's whitespace-pre-wrap / break-words utilities on text spans
+   and inline code inside compact table cells and short headers so short columns
+   stay single-line instead of wrapping into vertical stacks. */
+.markdown-stream .markdown-stream-table [data-nowrap="true"],
+.markdown-stream .markdown-stream-table [data-nowrap="true"] * {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
 }

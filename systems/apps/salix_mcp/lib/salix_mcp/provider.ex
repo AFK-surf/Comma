@@ -240,7 +240,7 @@ defmodule SalixMCP.Provider do
   end
 
   defp person_key(origin) do
-    case SalixAgent.OAuthCredentials.acting_for(%{trusted_origin: origin}) do
+    case SalixAgent.OAuthCredentials.origin_person(origin) do
       key when is_binary(key) and key != "" -> {:ok, key}
       _ -> {:error, "the person who asked is not known"}
     end
@@ -254,7 +254,7 @@ defmodule SalixMCP.Provider do
     if unattended?(ctx) do
       {:error, refusal}
     else
-      origin = ctx[:trusted_origin] || ctx["trusted_origin"]
+      origin = SalixStore.ActingPerson.origin(ctx)
 
       case SalixAgent.Principal.from_origin(origin) do
         {:comma_user, _} -> person_key(origin)
@@ -332,7 +332,7 @@ defmodule SalixMCP.Provider do
   # A schedule fire or a Loop wake carries the principal sealed when it was
   # created (SalixAgent.Principal.from_origin/1), but no person asks for it when it runs.
   defp unattended?(ctx) do
-    origin = ctx[:trusted_origin] || ctx["trusted_origin"] || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
     to_string(origin["provider"] || origin[:provider] || "") in ["schedule", "loop"]
   end
 
@@ -364,7 +364,7 @@ defmodule SalixMCP.Provider do
   defp requester(ctx) do
     case SystemsRuntime.get_env(:salix_mcp, :requester_mod) do
       nil ->
-        case SalixAgent.Principal.from_origin(ctx[:trusted_origin]) do
+        case SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(ctx)) do
           {:comma_user, user_id} -> {:ok, user_id}
           _ -> {:error, :requester_required}
         end

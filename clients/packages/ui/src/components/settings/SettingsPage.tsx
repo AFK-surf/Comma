@@ -80,6 +80,9 @@ const renderDetail = (detail?: SettingsCategoryDetail) =>
       backLabel={detail.backLabel}
       onBack={detail.onBack}
       {...(detail.description !== undefined ? { description: detail.description } : {})}
+      {...(detail.icon !== undefined ? { icon: detail.icon } : {})}
+      {...(detail.status !== undefined ? { status: detail.status } : {})}
+      {...(detail.banner !== undefined ? { banner: detail.banner } : {})}
       {...(detail.actions !== undefined ? { actions: detail.actions } : {})}
       {...(detail.titleAction !== undefined ? { titleAction: detail.titleAction } : {})}
       {...(detail.sections !== undefined ? { sections: detail.sections } : {})}
@@ -327,6 +330,7 @@ export const SettingsPage = ({
               surface="embedded"
               compact={activeCategory?.compact ?? false}
               title={activeCategory ? categoryTitle(activeCategory) : ""}
+              description={activeCategory?.description}
               {...(activeCategory?.titleAction !== undefined
                 ? { titleAction: activeCategory.titleAction }
                 : {})}

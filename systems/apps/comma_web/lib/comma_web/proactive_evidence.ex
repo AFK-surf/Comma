@@ -33,6 +33,10 @@ defmodule CommaWeb.ProactiveEvidence do
   # People answer a channel message in the channel as often as in its thread;
   # the hour after it holds the answer.
   @channel_window 3600
+  @channel_narrow_window 600
+  @channel_tight_window 120
+  @channel_mid_window 1800
+  @channel_before_limit 5
   @channel_limit 100
 
   @excluded_web_hosts ~w(
@@ -208,6 +212,9 @@ defmodule CommaWeb.ProactiveEvidence do
               ctx = %{
                 channel_id: channel,
                 channel_name: channel_name,
+                ts: ts,
+                seconds: seconds,
+                need_before: missing_search_previous?(item),
                 user_names: user_names,
                 channel_names: channel_names
               }
@@ -274,16 +281,167 @@ defmodule CommaWeb.ProactiveEvidence do
   defp endpoint("pull"), do: "pulls"
   defp endpoint("issues"), do: "issues"
 
+  defp missing_search_previous?(%{
+         "context" => %{"kind" => "search_neighbors", "text" => text}
+       })
+       when is_binary(text) do
+    not String.contains?(text, "previous:") and not String.contains?(text, "previous_2:")
+  end
+
+  defp missing_search_previous?(_item), do: false
+
   @doc """
   Reads `targets` with `get`, a function from provider and URL to
   `{:ok, body}`. Returns one summary per link that could be read.
   """
   def read(targets, get) do
     for {provider, url, kind} <- targets,
-        {:ok, body} <- [get.(provider, url)],
-        summary = summarize(kind, body),
+        summary = read_target(provider, url, kind, get),
         summary != nil,
         do: summary
+  end
+
+  defp read_target(:slack, url, {:channel_after, owner, %{} = ctx} = kind, get) do
+    case get.(:slack, url) do
+      {:ok, %{"ok" => true, "messages" => messages} = body} when is_list(messages) ->
+        {immediate_msgs, all_msgs, truncated?} = resolve_channel_after(ctx, body, get)
+        before_msgs = fetch_channel_before(ctx, get)
+        summarize_channel_after(owner, ctx, immediate_msgs, all_msgs, truncated?, before_msgs)
+
+      {:ok, body} ->
+        summarize(kind, body)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp read_target(provider, url, kind, get) do
+    case get.(provider, url) do
+      {:ok, body} -> summarize(kind, body)
+      _ -> nil
+    end
+  end
+
+  # Slack `conversations.history` returns the newest `limit` messages closest to
+  # `latest`, so when a channel has more than `@channel_limit` messages in the
+  # hour (`has_more: true`), the replies immediately after `ts` are truncated.
+  # Narrow `latest` closer to `ts` to recover the immediate replies without
+  # losing owner replies already seen in the later slice.
+  defp resolve_channel_after(
+         %{channel_id: channel, ts: ts, seconds: seconds},
+         %{"messages" => messages, "has_more" => true},
+         get
+       )
+       when is_binary(channel) and is_binary(ts) and is_integer(seconds) do
+    tail = Enum.reverse(messages)
+
+    case fetch_channel_window(channel, ts, seconds + @channel_narrow_window, get) do
+      {:ok, narrow_msgs, true} ->
+        narrow_chron = Enum.reverse(narrow_msgs)
+
+        case fetch_channel_window(channel, ts, seconds + @channel_tight_window, get) do
+          {:ok, [_ | _] = tight_msgs, tight_more?} ->
+            immediate = Enum.reverse(tight_msgs)
+            all = merge_chronological([immediate, narrow_chron, tail])
+
+            truncated? =
+              tight_more? or gap_after?(seconds + @channel_tight_window, narrow_msgs) or
+                gap_after?(seconds + @channel_narrow_window, messages)
+
+            {immediate, all, truncated?}
+
+          _ ->
+            {narrow_chron, merge_chronological([narrow_chron, tail]), true}
+        end
+
+      {:ok, [_ | _] = narrow_msgs, false} ->
+        immediate = Enum.reverse(narrow_msgs)
+        all = merge_chronological([immediate, tail])
+        {immediate, all, gap_after?(seconds + @channel_narrow_window, messages)}
+
+      {:ok, [], false} ->
+        case fetch_channel_window(channel, ts, seconds + @channel_mid_window, get) do
+          {:ok, [_ | _] = mid_msgs, mid_more?} ->
+            immediate = Enum.reverse(mid_msgs)
+            all = merge_chronological([immediate, tail])
+            {immediate, all, mid_more? or gap_after?(seconds + @channel_mid_window, messages)}
+
+          _ ->
+            {tail, tail, true}
+        end
+
+      _ ->
+        {tail, tail, true}
+    end
+  end
+
+  defp resolve_channel_after(_ctx, %{"messages" => messages} = body, _get) do
+    chron = Enum.reverse(messages)
+    {chron, chron, body["has_more"] == true}
+  end
+
+  defp fetch_channel_window(channel, oldest_ts, latest_seconds, get) do
+    url =
+      CommaWeb.SlackWebAPI.url("conversations.history", %{
+        "channel" => channel,
+        "oldest" => oldest_ts,
+        "latest" => Integer.to_string(latest_seconds),
+        "limit" => @channel_limit
+      })
+
+    case get.(:slack, url) do
+      {:ok, %{"ok" => true, "messages" => messages} = body} when is_list(messages) ->
+        {:ok, messages, body["has_more"] == true}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp fetch_channel_before(%{need_before: true, channel_id: channel, ts: ts}, get)
+       when is_binary(channel) and is_binary(ts) do
+    url =
+      CommaWeb.SlackWebAPI.url("conversations.history", %{
+        "channel" => channel,
+        "latest" => ts,
+        "inclusive" => "false",
+        "limit" => @channel_before_limit
+      })
+
+    case get.(:slack, url) do
+      {:ok, %{"ok" => true, "messages" => messages}} when is_list(messages) ->
+        target_ts = ts_value(ts)
+
+        messages
+        |> Enum.filter(&(ts_value(&1["ts"]) > 0.0 and ts_value(&1["ts"]) < target_ts))
+        |> Enum.sort_by(&ts_value(&1["ts"]))
+        |> Enum.take(-@channel_before_limit)
+
+      _ ->
+        []
+    end
+  end
+
+  defp fetch_channel_before(_ctx, _get), do: []
+
+  defp gap_after?(window_end_seconds, tail_messages) when is_list(tail_messages) do
+    valid_ts =
+      tail_messages
+      |> Enum.map(&ts_value(&1["ts"]))
+      |> Enum.filter(&(&1 > 0.0))
+
+    case valid_ts do
+      [] -> true
+      values -> Enum.min(values) > window_end_seconds
+    end
+  end
+
+  defp merge_chronological(lists) do
+    lists
+    |> List.flatten()
+    |> Enum.uniq_by(&(&1["ts"] || &1))
+    |> Enum.sort_by(&ts_value(&1["ts"]))
   end
 
   @doc "Reads the matter's links with the owner's managed grants and bounded Exa web contents."
@@ -397,30 +555,13 @@ defmodule CommaWeb.ProactiveEvidence do
 
   # The channel's messages after a message posted straight in it, newest
   # first as Slack returns them. Its thread replies stay in the thread.
-  defp summarize({:channel_after, owner, %{} = ctx}, %{"ok" => true, "messages" => messages})
+  defp summarize(
+         {:channel_after, owner, %{} = ctx},
+         %{"ok" => true, "messages" => messages} = body
+       )
        when is_list(messages) do
     after_it = Enum.reverse(messages)
-    owner = owner || Map.get(ctx, :user_id)
-    first_raw = Enum.take(after_it, @channel_after_tail)
-    owner_replied? = owner_spoke?(after_it, owner)
-
-    owner_reply =
-      if owner_replied? and not owner_has_text_in?(first_raw, owner) do
-        case find_owner_reply(after_it, first_raw, owner) do
-          nil -> nil
-          msg -> brief(msg, ctx)
-        end
-      end
-
-    %{
-      "kind" => "slack_channel_after",
-      "window_seconds" => @channel_window,
-      "messages" => length(after_it),
-      "owner_replied" => owner_replied?,
-      "first" => Enum.map(first_raw, &brief(&1, ctx))
-    }
-    |> maybe_put("owner_reply", owner_reply)
-    |> maybe_put_channel(resolve_channel_name(ctx))
+    summarize_channel_after(owner, ctx, after_it, after_it, body["has_more"] == true, [])
   end
 
   defp summarize(:web_page, %{"url" => url} = page) when is_binary(url) do
@@ -441,6 +582,38 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   defp summarize(_kind, _body), do: nil
+
+  defp summarize_channel_after(owner, ctx, immediate_msgs, all_msgs, truncated?, before_msgs) do
+    owner = owner || Map.get(ctx, :user_id)
+    first_raw = Enum.take(immediate_msgs, @channel_after_tail)
+    owner_replied? = owner_spoke?(all_msgs, owner)
+
+    owner_reply =
+      if owner_replied? and not owner_has_text_in?(first_raw, owner) do
+        case find_owner_reply(all_msgs, first_raw, owner) do
+          nil -> nil
+          msg -> brief(msg, ctx)
+        end
+      end
+
+    before =
+      case before_msgs do
+        [_ | _] = msgs -> Enum.map(msgs, &brief(&1, ctx))
+        _ -> nil
+      end
+
+    %{
+      "kind" => "slack_channel_after",
+      "window_seconds" => @channel_window,
+      "messages" => length(all_msgs),
+      "owner_replied" => owner_replied?,
+      "first" => Enum.map(first_raw, &brief(&1, ctx))
+    }
+    |> maybe_put("before", before)
+    |> maybe_put("owner_reply", owner_reply)
+    |> maybe_put("truncated", if(truncated?, do: true))
+    |> maybe_put_channel(resolve_channel_name(ctx))
+  end
 
   defp issue_author(%{"user" => %{"login" => login}}) when is_binary(login) and login != "",
     do: login

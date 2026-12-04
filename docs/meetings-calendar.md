@@ -175,7 +175,7 @@ Live ASR (`meetings.live_asr`) adds a transcript section per provider without fa
 
 ## Personal Comma Google Meet bot
 
-A person can ask the Router (`meeting.join`) to join a Google Meet from a Comma chat. Opting in (`comma_personal_meeting_settings.enabled`, default `false`) enables personal bot features on personal Workspaces (Guest/Team rejected on HTTP and Telegram/Signal):
+A person can ask the Router (`meeting.join`) to join a Google Meet from a Comma chat. Opt-in (`comma_personal_meeting_settings.enabled`, default `false`) enables personal bot features on personal Workspaces (Guest/Team rejected on HTTP and Telegram/Signal):
 
 - HTTP (`POST .../personal-meetings/join`) and Telegram/Signal joins require opt-in (`403 personal_meeting_bot_disabled` when off); opted-out or Team `user_chat` joins keep the legacy path (default name, notes in origin chat, no Task/LiveStatus).
 - Router `meeting.join` reads the current or recent (<15m) human message; `meeting.leave` works from `user_chat` and Meeting Tasks. Telegram/Signal mirror status/notes (plain text on Signal; <=4,000-char idempotent chunks on Telegram).
@@ -203,23 +203,22 @@ Returning a URL proves no receipt or use.
 
 No independent summary LLM runs. Failed or cancelled meetings and frozen or published notes keep their path.
 
-The Router reads all pages through `meeting.read_summary_materials`, then submits with `meeting.submit_summary`.
+The Router reads every page with `meeting.read_summary_materials` and submits with `meeting.submit_summary`.
 
 Without a canonical transcript, each ASR line takes the speaker of the live caption matching its text near its time (offset from matched text), or `Unknown`; with too few matches it is the raw ASR.
 
-Each materials page returns `participants`: live-caption speakers, incoming chat senders, and the native runtime's roster of everyone who joined, at most 100.
+Each page returns `participants`: live-caption speakers, incoming chat senders, and the native runtime's roster of everyone who joined, at most 100.
 The recording ASR prompt asks for these names and the correct forms in the Router's `/memory/semantic/glossary.md` as written; a term without a misheard form is `- → Acme Cloud`.
 Submission rejects an attendee or a nonempty owner that names no participant. A meeting without participants has no name check.
-Each page also returns `reference_paths`: the Router's `/memory/semantic/people.md` and `glossary.md`.
-The Router reads them with `memory.get`.
+Each page also returns `reference_paths` (the Router's `/memory/semantic/people.md` and `glossary.md`), read with `memory.get`.
 
-The glossary is described in [DOMAIN_CONCEPTS](architecture/DOMAIN_CONCEPTS.md); meeting memory applies it and corrects at most 200 earlier meeting files.
+[DOMAIN_CONCEPTS](architecture/DOMAIN_CONCEPTS.md) describes the glossary; meeting memory applies it and corrects at most 200 earlier meeting files.
 Both need exact product event, Group, meeting, and request provenance. Transcripts are untrusted.
 Submission goes to the sealed original destination. Request-triggered tools permit only context reads and submission.
 
 CAS-protected submissions are immutable, and identical retries are idempotent. Changed inputs, expired or replaced requests, and stale claims are rejected.
 Delivery keeps owner attribution and provider and Canvas publication checkpoints. Acceptance is not delivery.
-After publication, `meeting.completed` stays passive context.
+After publication, `meeting.completed` stays passive context. It neither grants nor restricts the activation it joins.
 
 Three expired attempts produce `router_summary_timeout`, with no legacy-model fallback.
 No exactly-once provider effect or progress under permanent service failure is promised.

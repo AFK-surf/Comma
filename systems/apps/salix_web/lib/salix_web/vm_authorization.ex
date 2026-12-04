@@ -1,6 +1,29 @@
 defmodule SalixWeb.VMAuthorization do
-  @moduledoc false
+  @moduledoc """
+  The fee control of VM time. `authorize_vm/1` answers `:ok`,
+  `{:error, {:billing_unavailable, decision}}` for a refusal that asking
+  again does not change, or `{:error, reason}` for one that is not decided
+  now. A month's organization pool whose next grant is planned but not yet
+  given (`grant_pending`) is not decided: what runs keeps running until the
+  grant lands.
+
+  With `require_metered: true` (a keepalive's grant and its 15-minute
+  checks, `SalixWeb.CodingSandboxes.Keepalive`) the time must be charged to
+  credits: an account whose usage is recorded at no charge
+  (`allowed_unlimited`) is refused as `keepalive_requires_metered_billing`.
+  """
   @callback authorize_vm(map()) :: :ok | {:error, term()}
+
+  @doc "The refusal of time that must be charged to credits and would not be."
+  def metered_refusal(decision \\ %{}) do
+    {:error,
+     {:billing_unavailable,
+      Map.merge(decision, %{
+        allowed?: false,
+        would_block: true,
+        reason: "keepalive_requires_metered_billing"
+      })}}
+  end
 
   defmodule Noop do
     @moduledoc false
@@ -53,9 +76,22 @@ defmodule SalixWeb.VMAuthorization do
       fee_control = Module.concat([:BillingCore, :FeeControl])
 
       case apply(fee_control, :authorize, [request]) do
-        {:ok, %{allowed?: true}} -> :ok
-        {:ok, decision} -> {:error, {:billing_unavailable, decision}}
-        {:error, _} = err -> err
+        {:ok, %{allowed?: true, reason: "allowed_unlimited"} = decision} ->
+          if attrs[:require_metered] == true,
+            do: SalixWeb.VMAuthorization.metered_refusal(decision),
+            else: :ok
+
+        {:ok, %{allowed?: true}} ->
+          :ok
+
+        {:ok, %{grant_pending: true}} ->
+          {:error, :pool_grant_pending}
+
+        {:ok, decision} ->
+          {:error, {:billing_unavailable, decision}}
+
+        {:error, _} = err ->
+          err
       end
     end
   end

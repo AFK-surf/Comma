@@ -43,14 +43,20 @@ defmodule SalixAgent.Tools.Stations do
                     "Monoid/still.fail workspace, connected through Comma's Monoid plugin. It is not " <>
                     "a Station: it runs no command and serves no file, so do not address it with " <>
                     "env.*, station.fs, station.process or station.session, and do not hand that to " <>
-                    "a Worker. See what its workspace is doing (its chats, who each waits for and " <>
-                    "why) with im_api.internal.station_task.list, source stillfail and its device_id " <>
-                    "(query finds a chat by words of its title or note), and its usage with " <>
-                    "im_api.internal.usage.query, source stillfail and its device_id. Read a chat " <>
-                    "with im_api.internal.read_conversation and its task_id as conversation_id; the " <>
-                    "Router writes in one with im_api.internal.send_message. To run or delegate a " <>
-                    "Task on Monoid/still.fail (when the user asks to use Monoid or for work on its " <>
-                    "projects or files), create a Task with im_api.internal.task.create and explicit " <>
+                    "a Worker. Links on app.still.fail, app.youdid.wtf, app.monoid.build, " <>
+                    "app.monoid.zone or ember.3720.org with /o/<workspace_id>/... or " <>
+                    "/w/<workspace_id>/... belong to the stillfail_stations entry with that " <>
+                    "workspace_id (never curl or open them in a sandbox/cloud browser). See what " <>
+                    "its workspace is doing (its chats, who each waits for and why) with " <>
+                    "im_api.internal.station_task.list, source stillfail and its device_id " <>
+                    "(query finds a chat by words of its title, note or chat link across Monoid/" <>
+                    "still.fail app origins), and its usage with im_api.internal.usage.query, " <>
+                    "source stillfail and its device_id. Read a chat with " <>
+                    "im_api.internal.read_conversation and its task_id as conversation_id; the " <>
+                    "Router writes in one with im_api.internal.send_message. If a linked chat is " <>
+                    "not in that index yet, or to run or delegate a Task on Monoid/still.fail " <>
+                    "(when the user asks to use Monoid or for work on its projects or files), " <>
+                    "create a Task with im_api.internal.task.create and explicit " <>
                     "runs_on {\"kind\":\"station\",\"device_id\":<its device_id>} (omitting runs_on " <>
                     "runs it in the cloud instead), and omit model: an agent of that workspace does " <>
                     "the work there on the workspace's own default model. " <>

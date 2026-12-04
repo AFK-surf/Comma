@@ -3,6 +3,11 @@ import {
   dynamicUiCsp,
 } from "@comma/chat-contract/dynamic-ui-runtime";
 import {
+  htmlPreviewRuntimeCsp,
+  htmlPreviewRuntimeDocument,
+  htmlPreviewRuntimeUrl,
+} from "@comma/chat-contract/html-preview-runtime";
+import {
   miniAppRuntimeCsp,
   miniAppRuntimeDocument,
   miniAppRuntimeUrl,
@@ -165,6 +170,21 @@ export function registerAppProtocol(
     });
   });
 
+  // The offline HTML file preview runtime: only its exact URL.
+  // File bytes reach it over the frame's port, never through this scheme.
+  protocol.handle("comma-preview", (request) => {
+    if (request.url !== htmlPreviewRuntimeUrl || request.method !== "GET")
+      return new Response("Not found", { status: 404 });
+    return new Response(htmlPreviewRuntimeDocument(), {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": htmlPreviewRuntimeCsp,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  });
+
   protocol.handle(driveStreamScheme, async (request) => {
     const streams = options.getDriveStreams?.();
     if (!streams) return new Response(null, { status: 503 });
@@ -279,6 +299,10 @@ export function registerPrivilegedSchemes() {
     },
     {
       scheme: "comma-app",
+      privileges: { standard: true, secure: true },
+    },
+    {
+      scheme: "comma-preview",
       privileges: { standard: true, secure: true },
     },
     {

@@ -7,7 +7,7 @@ import {
 } from "../../product-inbox";
 import { useSelectWorkspace, useWorkspacePreference } from "../activeWorkspace";
 import { TaskSequenceSourceProvider } from "../tasks/taskSequence";
-import { useInboxFilters } from "./filters/InboxFiltersState";
+import { useResetInboxLoopRuleOnWorkspaceChange } from "./filters/InboxFiltersState";
 import { InboxState, InboxView } from "./InboxView";
 import { InboxLaunchProvider, useInboxLaunch } from "./TaskRequestInbox";
 
@@ -23,44 +23,26 @@ export function InboxRoute() {
     error?: string;
     pending: boolean;
   }>({ pending: false });
-  // The inbox opens on the workspace the app works in, once the core has read it.
-  const activeWorkspaceId = useWorkspacePreference();
+  // The inbox follows the workspace the app works in, once the core has read it.
+  const preference = useWorkspacePreference();
+  const activeWorkspaceId = preference || undefined;
   const selectWorkspace = useSelectWorkspace();
-  const [chosenWorkspaceId, setSelectedWorkspaceId] = useState<string | undefined>();
-  const selectedWorkspaceId = chosenWorkspaceId ?? (activeWorkspaceId || undefined);
-  const [, setFilters] = useInboxFilters();
-  const requestedWorkspaceId = useRef<string | undefined>(undefined);
   const { refresh, result } = useProductInboxProjection({
-    enabled: activeWorkspaceId !== undefined,
-    ...(selectedWorkspaceId ? { workspaceId: selectedWorkspaceId } : {}),
+    enabled: preference !== undefined,
+    ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
   });
 
-  const handleSelectWorkspace = useCallback(
-    (workspaceId: string) => {
-      requestedWorkspaceId.current = workspaceId;
-      selectWorkspace(workspaceId);
-      setLoadMoreState({ pending: false });
-      setSelectedWorkspaceId(workspaceId);
-      // A trigger rule belongs to the workspace's Loops. The other filters
-      // choose by kind, platform, schedule or status, which every workspace has.
-      setFilters((current) => ({ ...current, loopRule: undefined }));
-    },
-    [selectWorkspace, setFilters]
-  );
-
   useEffect(() => {
-    if (result?.activeWorkspaceId === requestedWorkspaceId.current) {
-      requestedWorkspaceId.current = undefined;
-    }
-    if (
-      result?.activeWorkspaceId &&
-      result.activeWorkspaceId !== selectedWorkspaceId &&
-      requestedWorkspaceId.current === undefined
-    ) {
+    if (!activeWorkspaceId && result?.activeWorkspaceId) {
       selectWorkspace(result.activeWorkspaceId);
-      setSelectedWorkspaceId(result.activeWorkspaceId);
     }
-  }, [result?.activeWorkspaceId, selectedWorkspaceId, selectWorkspace]);
+  }, [activeWorkspaceId, result?.activeWorkspaceId, selectWorkspace]);
+
+  const workspaceId = activeWorkspaceId ?? result?.activeWorkspaceId;
+  useResetInboxLoopRuleOnWorkspaceChange(workspaceId);
+  useEffect(() => {
+    setLoadMoreState({ pending: false });
+  }, [workspaceId]);
 
   const handleLoadMore = useCallback(async () => {
     if (
@@ -114,15 +96,6 @@ export function InboxRoute() {
       selectedConversationId={params.conversationId}
       selectedInvitationId={params.invitationId}
       selectedRequestId={params.requestId}
-      workspaceSelector={
-        result.activeWorkspaceId && result.workspaces && result.workspaces.length > 1
-          ? {
-              activeWorkspaceId: result.activeWorkspaceId,
-              onChange: handleSelectWorkspace,
-              workspaces: result.workspaces,
-            }
-          : undefined
-      }
     />
   );
 }

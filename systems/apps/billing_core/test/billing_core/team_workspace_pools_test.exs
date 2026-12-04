@@ -20,6 +20,19 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     def insert(_rows), do: {:ok, 1}
   end
 
+  # A `sql_runner` that implements only `query!/3` and finds nothing.
+  defmodule ThreeArgSQL do
+    def query!(_repo, _statement, _params), do: %{rows: []}
+  end
+
+  # Reports the options of each query to the test process.
+  defmodule OptsSQL do
+    def query!(_repo, statement, _params, opts) do
+      send(self(), {:query_opts, statement, opts})
+      %{rows: []}
+    end
+  end
+
   setup_all do
     unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
     Ecto.Migrator.run(BillingCore.Repo, :up, all: true)
@@ -32,6 +45,26 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, {:shared, self()})
     seed_test_pricing!()
     :ok
+  end
+
+  test "resolve_org_billing_account_id/2 runs on a three-argument sql_runner and passes :timeout to both queries" do
+    assert {:ok, "ba_teams_org_sql"} =
+             TeamWorkspacePools.resolve_org_billing_account_id("org_sql",
+               repo: :unused,
+               sql_runner: ThreeArgSQL
+             )
+
+    assert {:ok, "ba_teams_org_sql"} =
+             TeamWorkspacePools.resolve_org_billing_account_id("org_sql",
+               repo: :unused,
+               sql_runner: OptsSQL,
+               timeout: 1_000
+             )
+
+    assert_received {:query_opts, "SELECT id FROM billing_accounts" <> _, [timeout: 1_000]}
+
+    assert_received {:query_opts, "SELECT org_billing_account_id FROM team_workspace_pools" <> _,
+                     [timeout: 1_000]}
   end
 
   test "Accounts.ensure_account/1 read-only fast path skips DO UPDATE when consistent and initializes missing balance" do
@@ -2400,6 +2433,230 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
       """,
       [account, source_key]
     ).rows
+  end
+
+  test "an empty org pool whose month grant is planned but not yet given is not decided; a member cap is" do
+    now = SystemsClock.utc_now() |> DateTime.truncate(:second)
+    # The month turned 30 s ago: the old grant expired and the new one waits for the scheduler.
+    m1_start = DateTime.add(now, -30 * 86_400 - 30, :second)
+    m2_start = DateTime.add(now, -30, :second)
+    m2_end = DateTime.add(m2_start, 30 * 86_400, :second)
+    org_id = "org_turn_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+    org_ba = "ba_teams_" <> org_id
+    pool_ba = "ba_team_pool_" <> org_id
+    member_ba = "ba_team_ws_ws_turn_" <> org_id
+
+    :ok =
+      Accounts.ensure_account(%{
+        repo: BillingCore.Repo,
+        billing_account_id: org_ba,
+        surface: "bridge",
+        product_owner_type: "organization",
+        product_owner_id: org_id
+      })
+
+    assert {:ok, _} = TeamWorkspacePools.ensure_pool(org_id, org_ba, repo: BillingCore.Repo)
+    _w1 = insert_window!(org_id, pool_ba, m1_start, m2_start)
+    insert_pool_grant!(pool_ba, 1_000, m1_start, m2_start, "grant_turn_m1_" <> org_id)
+    w2 = insert_window!(org_id, pool_ba, m2_start, m2_end)
+
+    assert {:ok, _} =
+             TeamWorkspacePools.upsert_member_cap(%{
+               repo: BillingCore.Repo,
+               member_billing_account_id: member_ba,
+               pool_billing_account_id: pool_ba,
+               org_id: org_id,
+               bft_user_id: "bft_turn_u1",
+               comma_user_id: "usr_turn_1",
+               workspace_id: "ws_turn_" <> org_id,
+               binding_id: "bind_turn_1",
+               binding_version: 1,
+               cap_credits: 400,
+               actor_user_id: "admin_1",
+               at: m1_start
+             })
+
+    authorize = fn account ->
+      {:ok, decision} =
+        FeeControl.authorize(%{
+          repo: BillingCore.Repo,
+          billing_account_id: account,
+          resource_kind: :vm,
+          action: :start,
+          estimated_credits: 1,
+          checked_at: now
+        })
+
+      decision
+    end
+
+    # Without a planned grant an empty pool is refused, decided.
+    for account <- [org_ba, member_ba] do
+      assert %{allowed?: false, reason: "insufficient_credits", grant_pending: false} =
+               authorize.(account)
+    end
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      """
+      INSERT INTO team_workspace_pool_allocations (
+        id, org_id, pool_billing_account_id, window_id, provider, payment_key,
+        target_seats, delta_credits, status, inserted_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'manual', $5, 10, 1000, 'planned', now(), now())
+      """,
+      ["tpa_turn_" <> org_id, org_id, pool_ba, w2, "manual_turn_" <> org_id]
+    )
+
+    # A member whose own cap is used up waits for nothing.
+    assert {:ok, _} =
+             TeamWorkspacePools.upsert_member_cap(%{
+               repo: BillingCore.Repo,
+               member_billing_account_id: member_ba,
+               pool_billing_account_id: pool_ba,
+               org_id: org_id,
+               bft_user_id: "bft_turn_u1",
+               comma_user_id: "usr_turn_1",
+               workspace_id: "ws_turn_" <> org_id,
+               binding_id: "bind_turn_1",
+               binding_version: 2,
+               cap_credits: 0,
+               actor_user_id: "admin_1",
+               at: now
+             })
+
+    assert %{allowed?: false, grant_pending: false, exhaustion_scope: :team_member_cap} =
+             authorize.(member_ba)
+
+    assert {:ok, _} =
+             TeamWorkspacePools.upsert_member_cap(%{
+               repo: BillingCore.Repo,
+               member_billing_account_id: member_ba,
+               pool_billing_account_id: pool_ba,
+               org_id: org_id,
+               bft_user_id: "bft_turn_u1",
+               comma_user_id: "usr_turn_1",
+               workspace_id: "ws_turn_" <> org_id,
+               binding_id: "bind_turn_1",
+               binding_version: 3,
+               cap_credits: 400,
+               actor_user_id: "admin_1",
+               at: now
+             })
+
+    # Other callers still read a refusal; the grant waits.
+    for account <- [org_ba, member_ba] do
+      assert %{
+               allowed?: false,
+               reason: "insufficient_credits",
+               exhaustion_scope: :team_pool_exhausted,
+               grant_pending: true
+             } = authorize.(account)
+    end
+
+    # Once granted, the pool pays again.
+    insert_pool_grant!(pool_ba, 1_000, m2_start, m2_end, "grant_turn_m2_" <> org_id)
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "UPDATE team_workspace_pool_allocations SET status = 'active' WHERE id = $1",
+      ["tpa_turn_" <> org_id]
+    )
+
+    for account <- [org_ba, member_ba] do
+      assert %{allowed?: true, grant_pending: false} = authorize.(account)
+    end
+
+    # A member's own cap is decided whatever the pool waits for.
+    assert {:ok, _} =
+             TeamWorkspacePools.upsert_member_cap(%{
+               repo: BillingCore.Repo,
+               member_billing_account_id: member_ba,
+               pool_billing_account_id: pool_ba,
+               org_id: org_id,
+               bft_user_id: "bft_turn_u1",
+               comma_user_id: "usr_turn_1",
+               workspace_id: "ws_turn_" <> org_id,
+               binding_id: "bind_turn_1",
+               binding_version: 4,
+               cap_credits: 0,
+               actor_user_id: "admin_1",
+               at: now
+             })
+
+    assert %{allowed?: false, exhaustion_scope: :team_member_cap, grant_pending: false} =
+             authorize.(member_ba)
+  end
+
+  defmodule GrantBetweenReads do
+    @moduledoc """
+    The SQL runner of a fee check during which the month grant lands: just
+    before the check reads whether a grant is planned, the scheduler gives it.
+    """
+    def query!(repo, sql, params) do
+      grant = SystemsRuntime.get_env(:billing_core, :test_grant_between_reads)
+
+      if String.contains?(sql, "a.status = 'planned'") and is_function(grant, 0) do
+        SystemsRuntime.delete_env(:billing_core, :test_grant_between_reads)
+        grant.()
+      end
+
+      Ecto.Adapters.SQL.query!(repo, sql, params)
+    end
+  end
+
+  test "a month grant given between the balance read and the planned read is paid from, not refused" do
+    now = SystemsClock.utc_now() |> DateTime.truncate(:second)
+    start = DateTime.add(now, -30, :second)
+    finish = DateTime.add(start, 30 * 86_400, :second)
+    org_id = "org_race_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+    org_ba = "ba_teams_" <> org_id
+    pool_ba = "ba_team_pool_" <> org_id
+
+    :ok =
+      Accounts.ensure_account(%{
+        repo: BillingCore.Repo,
+        billing_account_id: org_ba,
+        surface: "bridge",
+        product_owner_type: "organization",
+        product_owner_id: org_id
+      })
+
+    assert {:ok, _} = TeamWorkspacePools.ensure_pool(org_id, org_ba, repo: BillingCore.Repo)
+    window = insert_window!(org_id, pool_ba, start, finish)
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      """
+      INSERT INTO team_workspace_pool_allocations (
+        id, org_id, pool_billing_account_id, window_id, provider, payment_key,
+        target_seats, delta_credits, status, inserted_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'manual', $1, 10, 1000, 'planned', now(), now())
+      """,
+      ["tpa_race_" <> org_id, org_id, pool_ba, window]
+    )
+
+    SystemsRuntime.put_env(:billing_core, :test_grant_between_reads, fn ->
+      insert_pool_grant!(pool_ba, 1_000, start, finish, "grant_race_" <> org_id)
+
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "UPDATE team_workspace_pool_allocations SET status = 'active' WHERE id = $1",
+        ["tpa_race_" <> org_id]
+      )
+    end)
+
+    on_exit(fn -> SystemsRuntime.delete_env(:billing_core, :test_grant_between_reads) end)
+
+    assert {:ok, %{allowed?: true, grant_pending: false, balance_snapshot: 1_000}} =
+             FeeControl.authorize(%{
+               repo: BillingCore.Repo,
+               sql_runner: GrantBetweenReads,
+               billing_account_id: org_ba,
+               resource_kind: :vm,
+               action: :start,
+               estimated_credits: 1,
+               checked_at: now
+             })
   end
 
   defp seed_test_pricing! do

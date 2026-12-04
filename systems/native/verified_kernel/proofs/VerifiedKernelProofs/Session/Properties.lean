@@ -15,14 +15,17 @@ theorem terminal_start_preserved (state event : Term)
     asyncStart state event = pure state := by
   simp [asyncStart, closed]
 
-theorem blocked_ack_preserved (state event previous requested next : Term)
+theorem blocked_ack_preserved (state event previous requested next : Term) (advanced : Bool)
+    (pairs : List (Term × Term))
     (readPrevious : field state "last_ack_message_id" = pure previous)
     (readRequested : Data.event event "last_ack_message_id" = pure requested)
     (selected : maximum previous (requested.default (i 0)) = pure next)
-    (advanced : greater next previous = pure true)
-    (blocked : obligationBlocking state = true) :
+    (compared : greater next previous = pure advanced)
+    (moved : (next != previous) = true)
+    (readPairs : entries (obligationMap state) = pure pairs)
+    (blocked : pairs.any (fun pair => fences (integerValue next) pair.2) = true) :
     sessionAck state event = pure state := by
-  simp [sessionAck, readPrevious, readRequested, selected, advanced, blocked]
+  simp [sessionAck, readPrevious, readRequested, selected, compared, moved, readPairs, blocked]
 
 theorem stale_compaction_preserved (state event baseline previous : Term) (provider : Bool)
     (readBaseline : Data.event event "summary_sequence" = pure baseline)

@@ -1,0 +1,42 @@
+fn exercise(s : dyn KvStore) -> Unit {
+  let failed = apply_writes(s, [
+    StoreWrite::Put("comma.client-settings", "{\"theme\":\"dark\"}"),
+    StoreWrite::Put("acct:u_1:workspaces", "{\"data\":[]}"),
+    StoreWrite::Put("acct:u_1:chat:c", "[\"你好\"]"),
+    StoreWrite::Put("acct:u_2:workspaces", "{}"),
+    StoreWrite::Put("acct:u_1:workspaces", "{\"data\":[1]}"),
+  ])
+  debug_assert(failed == 0, "writes applied")
+  debug_assert(s.get("acct:u_1:workspaces") == Some("{\"data\":[1]}"), "last write wins")
+  debug_assert(s.get("acct:u_1:chat:c") == Some("[\"你好\"]"), "UTF-8 kept")
+  debug_assert(s.get("missing").is_none(), "absent")
+  let _ = apply_writes(s, [StoreWrite::DeletePrefix("acct:u_1:"), StoreWrite::Delete("acct:u_2:workspaces")])
+  let es = s.entries()
+  debug_assert(es.length() == 1 && es[0].0 == "comma.client-settings", "a signed-out account's keys are gone; settings stay")
+}
+
+test "store: memory store applies the core's writes in order" {
+  exercise(MemoryStore::new())
+}
+
+test "store: SQLite store applies the same writes and survives reopening" {
+  let path = temp_dir() + "/comma_store_test_" + clock_monotonic_us().to_string() + ".sqlite"
+  match SqliteStore::open(path) {
+    Ok(s) => {
+      exercise(s)
+      let _ = s.put("acct:u_3:profile", "{\"id\":\"u_3\"}")
+      s.close()
+      match SqliteStore::open(path) {
+        Ok(s2) => {
+          debug_assert(s2.get("acct:u_3:profile") == Some("{\"id\":\"u_3\"}"), "cold start reads what was written")
+          debug_assert(s2.entries().length() == 2, "two entries kept")
+          s2.close()
+          // A closed handle is refused, never a freed database.
+          debug_assert(s2.get("acct:u_3:profile").is_none(), "stale handle refused")
+        }
+        Err(e) => debug_assert(false, e)
+      }
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}

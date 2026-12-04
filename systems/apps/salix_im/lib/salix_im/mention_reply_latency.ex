@@ -245,7 +245,10 @@ defmodule SalixIM.MentionReplyLatency do
     context = SalixIM.Provider.current_tool_context()
 
     source_keys(
-      [context["source_message_id"] | List.wrap(context["source_message_ids"])] ++
+      [
+        SalixStore.ActingPerson.source_message_id(context)
+        | List.wrap(context["source_message_ids"])
+      ] ++
         List.wrap(context["activation_source_message_ids"])
     )
   end

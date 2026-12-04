@@ -237,7 +237,7 @@ defmodule SalixAgent.Tools.MeetingPreparation do
            :meeting_preparation_mod,
            :meeting_preparation_not_configured,
            :set_personal_reminders,
-           [ctx[:trusted_origin], value(args, "enabled")]
+           [SalixStore.ActingPerson.origin(ctx), value(args, "enabled")]
          ) do
       {:ok, result} ->
         Jason.encode!(result)

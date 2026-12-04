@@ -1,0 +1,156 @@
+// The whole phone app (iOS CommaApp → AppShellView → ShellTabs): sign-in while signed out; signed in, the selected
+// tab's page under the floating tab bar and its menu, the router chat over the tabs while it is open, and an open
+// Task's sheet over everything.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_icons"
+import "signals"
+import "view"
+
+///|
+/// A model of the phone app on the made-up data (Lin in Smoke Workspace): the phone's Tasks, Home's chat with Comma,
+/// two unread Inbox rows; at `route` (Login or Home) in a screen `w` × `h`.
+pub fn mobile_model(route~ : comma_app_state::Route = comma_app_state::Route::Home, w~ : Double = 393.0, h~ : Double = 852.0) -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(route~, w~, h~, tasks=mobile_tasks(), chat=comma_app_state::fixture_home_chat(), unread=["t-smoke", "t-notes"])
+}
+
+///|
+/// The phone app in `root` for `m`, `nav` its navigation.
+/// `platforms` the connected apps Home's carousel shows.
+pub fn mobile_root(root : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms~ : Array[Platform] = fixture_platforms()) -> Unit {
+  let _ = root.fill().ground(view::Live::By(page))
+  comma_app::follow_device_prefs(root, m)
+  // (where the phone is becomes the model's route; signed out, the phone goes back to how it opens; signed in, while
+  // the model still lands (this device's default Home view, `AppModel::landing`), the phone goes where it landed)
+  let mut was_login = true
+  let mut last_want : Option[comma_app_state::Route] = None
+  root.reacts(fn() { (nav.route_wanted(), m.route.get()) }, fn(t : (Option[comma_app_state::Route], comma_app_state::Route)) {
+    let (want, now) = t
+    if now == comma_app_state::Route::Login {
+      nav.reset()
+      was_login = true
+      last_want = None
+      return
+    }
+    let adopt = m.landing && (was_login || want == last_want)
+    was_login = false
+    if adopt {
+      match tab_for_route(now) {
+        Some(tab) => if tab != signals::untracked(fn() { nav.tab.get() }) { nav.select(tab) }
+        None => ()
+      }
+      let after = signals::untracked(fn() { nav.route_wanted() })
+      last_want = after
+      match after {
+        Some(r) => if r != now { m.act(comma_app_state::AppAction::Navigate(r)) }
+        None => ()
+      }
+      return
+    }
+    last_want = want
+    match want {
+      Some(r) => if r != now { m.act(comma_app_state::AppAction::Navigate(r)) }
+      None => ()
+    }
+  })
+  root.show(fn() { m.route.get() == comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
+    let _ = v.fill()
+    login_page(v, m)
+  })
+  root.show(fn() { m.route.get() != comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
+    let _ = v.fill()
+    signed_in(v, m, nav, platforms)
+  })
+  // (the model's notices over everything, signed in or not)
+  notice_toast(root, m)
+}
+
+///|
+/// The tab that shows the model's route `r` (a Task's list is Home's), None for one no tab shows.
+pub fn tab_for_route(r : comma_app_state::Route) -> Option[Tab] {
+  match r {
+    comma_app_state::Route::Home | comma_app_state::Route::Tasks(_, _, _) => Some(Tab::Home)
+    comma_app_state::Route::Place(comma_app_state::Nav::Inbox) => Some(Tab::Inbox)
+    comma_app_state::Route::Place(comma_app_state::Nav::People) => Some(Tab::People)
+    comma_app_state::Route::Place(comma_app_state::Nav::Apps) => Some(Tab::Apps)
+    comma_app_state::Route::Place(comma_app_state::Nav::Drive) => Some(Tab::Drive)
+    comma_app_state::Route::Place(comma_app_state::Nav::Plugins) => Some(Tab::Plugins)
+    comma_app_state::Route::Place(comma_app_state::Nav::Home) => Some(Tab::Home)
+    comma_app_state::Route::Place(comma_app_state::Nav::Tasks) => Some(Tab::Home)
+    _ => None
+  }
+}
+
+fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms : Array[Platform]) -> Unit {
+  let name = fn() { m.account.get().name }
+  // (covered by the router chat or a Task's sheet, the tabs and their bar are not drawn)
+  let covered = fn() { nav.router_open.get() || (match nav.task.get() { Some(_) => true; None => false }) || app_sheet_open(m) }
+  // (an archive the server refused: said, as the row comes back)
+  v.reacts(fn() { match m.settings_feed.get().failed { Some((k, _)) => if k.starts_with("archive:") { k } else { "" }; None => "" } }, fn(k : String) {
+    if k != "" {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Couldn't archive the task", "未能归档该任务"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    }
+  }, at_start=false)
+  let _ = v.box(fn(tabs : view::View) -> Unit {
+    let _ = tabs.fill().alpha(view::Live::By(fn() { if covered() { 0.0 } else { 1.0 } }))
+    tabs.switch_by(fn() { nav.tab.get() }, fn(pg : view::View, t : Tab) -> Unit {
+      let _ = pg.fill()
+      match t {
+        Tab::Home => home_page(pg, m, nav, platforms)
+        Tab::Inbox => inbox_page(pg, m, nav)
+        Tab::Settings => settings_page(pg, m, nav)
+        Tab::People =>
+          list_page(pg, fn() { comma_app::msg("nav_people") }, fn() {
+            let out : Array[(comma_icons::Icon, String, String)] = []
+            for p in comma_app_state::fixture_people() {
+              out.push((comma_icons::outlined_people_circle, p.name, p.email))
+            }
+            out
+          })
+        Tab::Apps => apps_page(pg, m)
+        Tab::Drive =>
+          list_page(pg, fn() { tab_title(Tab::Drive) }, fn() {
+            let out : Array[(comma_icons::Icon, String, String)] = []
+            for f in m.files.get() {
+              if f.path.length() == 0 {
+                out.push((if f.folder { comma_icons::outlined_folder_1 } else { comma_icons::outlined_file_text }, f.name, ""))
+              }
+            }
+            out
+          })
+        Tab::Plugins =>
+          list_page(pg, fn() { tab_title(Tab::Plugins) }, fn() {
+            let out : Array[(comma_icons::Icon, String, String)] = []
+            for p in m.plugins.get() {
+              let state = match p.status {
+                comma_app_state::PluginStatus::Connected => comma_app::en_zh("Connected", "已连接")
+                comma_app_state::PluginStatus::NeedsSetup => comma_app::en_zh("Needs setup", "待设置")
+                comma_app_state::PluginStatus::Available => ""
+              }
+              out.push((comma_app::ic(p.icon), p.name, state))
+            }
+            out
+          })
+      }
+    })
+  })
+  // (the menu's backdrop under the bar, so the bar's slots still answer while it is open; the panel over the page)
+  tab_menu_backdrop(v, nav)
+  let _ = tab_bar(v, nav, name, fn() { inbox_has_unread(m) })
+  tab_menu(v, nav, name)
+  v.show(fn() { nav.router_open.get() }, fn(r : view::View) -> Unit {
+    let _ = r.over(view::Live::Is(true))
+    router_chat(r, m, nav)
+  })
+  new_task_sheet(v, m, nav)
+  v.show(fn() { match nav.task.get() { Some(_) => true; None => false } }, fn(s : view::View) -> Unit {
+    let _ = s.over(view::Live::Is(true))
+    s.switch_by(fn() { nav.task.get().unwrap_or("") }, fn(sh : view::View, id : String) -> Unit {
+      let _ = sh.fill()
+      task_sheet(sh, m, nav, id)
+    })
+  })
+  // (a Mini App run over everything, MiniAppRunView's full-screen cover)
+  app_sheet(v, m)
+}

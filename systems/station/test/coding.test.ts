@@ -444,7 +444,60 @@ test("a file given with a coding Task's first Message is put in its workspace af
   const [said] = b.said(b.store.sessionThreads(session)[0]!.thread.id);
   assert.deepEqual(readFileSync(said!.attachments[0]!.path), bytes);
   assert.equal(b.claude.last().options.cwd, workspace);
+  // Station's `<workspace>/uploads/` copy must not mark the worktree dirty or leak into `task.diff`.
+  assert.deepEqual(await c.standing(workspace), { dirty: false, unpushed: false });
+  const diff = await tasks.handle("salix", { method: "task.diff", task: "cnv_f" });
+  assert.equal(diff.uncommitted, false);
+  assert.deepEqual(diff.files, []);
   await b.close();
+});
+
+test("standing and diff exclude Station uploads on existing worktrees while keeping tracked uploads and real edits", async () => {
+  const { root, bare } = origin();
+  // Add a tracked file under `uploads/` to verify `/uploads/` in info/exclude still tracks repo-owned files.
+  const seed = join(root, "seed-uploads");
+  git(root, "clone", bare, seed);
+  mkdirSync(join(seed, "uploads"), { recursive: true });
+  writeFileSync(join(seed, "uploads", "tracked.txt"), "repo-owned\n");
+  git(seed, "add", "uploads/tracked.txt");
+  git(seed, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "track uploads file");
+  git(seed, "push", "origin", "HEAD:main");
+
+  const rig = new Rig();
+  const c1 = coding(rig, root);
+  const workspace = join(rig.dir, "sessions", "kept", "workspace");
+  mkdirSync(workspace, { recursive: true });
+  const checkout = await c1.checkout("s-kept", workspace, repoOf(start("comma/kept"))!);
+
+  // Simulate a kept-disk worktree created by an older Station that only had `/uploads/` or legacy exclude.
+  const exclude = join(checkout.clone, ".git", "info", "exclude");
+  writeFileSync(exclude, "# legacy exclude without trailing newline");
+  writeFileSync(join(workspace, "uploads", "task-1-0-screenshot.png"), "png");
+  writeFileSync(join(workspace, ".comma-station-instructions.md"), "# instructions\n");
+
+  const c2 = new Coding({
+    reposDir: join(rig.dir, "repos"),
+    remote: (owner, name) => "file://" + join(root, owner, `${name}.git`),
+    givenToken: join(rig.dir, "token"),
+    ghConfigDir: join(rig.dir, "gh"),
+  });
+  assert.deepEqual(await c2.standing(workspace), { dirty: false, unpushed: false });
+  const cleanDiff = await c2.diff(workspace);
+  assert.equal(cleanDiff.uncommitted, false);
+  assert.deepEqual(cleanDiff.files, []);
+
+  // Idempotent on repeat calls (no duplicate `/uploads/` or `/.comma-station-instructions.md` entries).
+  const excludeLines = readFileSync(exclude, "utf8").split(/\r?\n/).map((l) => l.trim());
+  assert.equal(excludeLines.filter((l) => l === "/uploads/").length, 1);
+  assert.equal(excludeLines.filter((l) => l === "/.comma-station-instructions.md").length, 1);
+
+  // Modifying a tracked file inside `uploads/` is still detected as dirty and shown in diff.
+  writeFileSync(join(workspace, "uploads", "tracked.txt"), "edited\n");
+  assert.deepEqual(await c2.standing(workspace), { dirty: true, unpushed: false });
+  const editedDiff = await c2.diff(workspace);
+  assert.equal(editedDiff.uncommitted, true);
+  assert.deepEqual(editedDiff.files.map((f) => f.path), ["uploads/tracked.txt"]);
+  await rig.close();
 });
 
 test("a new sandbox of the Task goes on from the branch the last one pushed", async () => {

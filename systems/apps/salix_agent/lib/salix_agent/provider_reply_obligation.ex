@@ -3,7 +3,7 @@ defmodule SalixAgent.ProviderReplyObligation do
   Durable, provider-owned obligations for canonical Router sessions.
 
   Two target kinds share one map, but only Task cards fence ACKs:
-  a plain reply target (retired by exact successful egress or settlement) and a
+  a plain reply target (retired by a confirmed egress to its place, or settlement) and a
   `task_card` target (one successful `im_api.slack.post_task_card` for the
   exact Task conversation created from a Slack-sourced activation).
 
@@ -71,14 +71,15 @@ defmodule SalixAgent.ProviderReplyObligation do
     do: session_query(session, :obligation_admission_full?, {payload, limit}, false)
 
   @doc """
-  Build resolution events for a successful Slack egress.
-
-  A visible-response operation to an exact reply target resolves that target;
-  a successful `im_api.slack.post_task_card` additionally resolves the
-  `task_card` obligation for its exact conversation_id. `fallback` supports
-  durable/process-local async call records whose terminal result does not
-  repeat the original tool name or input. The kernel derives the events
-  (`LoopHost.resolutionEvents`).
+  Build the resolution events of a settled result: a Task carries its source's
+  request, a delivered interactive prompt leaves its person waiting, and a
+  successful `im_api.slack.post_task_card` resolves the `task_card` obligation
+  of its exact conversation_id. A send answers nobody here: the provider seam
+  records its egress once the provider confirmed it
+  (`InternalSession.provider_egress_event/5`, `SalixAgent.Tools.ImRouter`).
+  `fallback` supports durable/process-local async call records whose terminal
+  result does not repeat the original tool name or input. The kernel derives
+  the events (`LoopHost.resolutionEvents`).
   """
   def resolution_events(session_id, result, fallback \\ nil)
 
@@ -122,16 +123,45 @@ defmodule SalixAgent.ProviderReplyObligation do
   # Only the fields the derivation reads cross the kernel boundary: a pending
   # async record also carries process identities.
   @source_fields [:name, :tool_name, :input, :args, "name", "tool_name", "input", "args"]
-  @result_fields [:error, :status, :guidance_reason, :content | @source_fields] ++
-                   ["error", "status", "guidance_reason", "content"]
+  # `id` names the call a reply answers from; `terminal_reply` carries an
+  # interactive prompt's binding to its person.
+  @result_fields [
+                   :id,
+                   :terminal_reply,
+                   :error,
+                   :status,
+                   :guidance_reason,
+                   :content | @source_fields
+                 ] ++
+                   ["id", "terminal_reply", "error", "status", "guidance_reason", "content"]
 
   defp obligation_events(session_id, result, fallback),
     do:
       InternalSession.result_obligation_events(
         session_id,
-        Map.take(result, @result_fields),
+        result |> Map.take(@result_fields) |> with_call(fallback),
         obligation_source(fallback)
       )
+
+  # An async completion names its call and its prompt binding only in the
+  # durable call record. The resolution needs the call to tell which inputs the
+  # reply's round saw and which runtime notice it is, and the binding to leave
+  # a prompt's person awaiting their answer.
+  defp with_call(result, fallback) when is_map(fallback) do
+    result
+    |> put_missing("id", fallback["tool_call_id"] || fallback[:tool_call_id])
+    |> put_missing("terminal_reply", fallback["terminal_reply"] || fallback[:terminal_reply])
+  end
+
+  defp with_call(result, _fallback), do: result
+
+  defp put_missing(result, key, value) do
+    current = result[key] || result[String.to_existing_atom(key)]
+
+    if current in [nil, ""] and value not in [nil, ""],
+      do: Map.put(result, key, value),
+      else: result
+  end
 
   defp obligation_source(source) when is_map(source) do
     base = Map.take(source, @source_fields)

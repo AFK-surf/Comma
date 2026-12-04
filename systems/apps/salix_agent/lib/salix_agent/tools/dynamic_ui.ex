@@ -839,7 +839,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   defp https_resource?(_), do: false
 
   defp persist(payload, ctx) do
-    origin = Map.get(ctx, :trusted_origin) || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     task_id =
       if origin["conversation_kind"] == "agent_task", do: origin["conversation_id"], else: nil

@@ -966,9 +966,12 @@ defmodule SalixWeb.GroupConversationSearchTest do
                        %{
                          "runtime_kind" => "internal",
                          "session_id" => session_id,
-                         "trusted_origin" => origin
+                         "acting" =>
+                           SalixStore.ActingPerson.encode(
+                             {:person, origin, context["source_message_id"]}
+                           )
                        },
-                       context
+                       Map.delete(context, "source_message_id")
                      )
                  }
                )
@@ -1333,8 +1336,8 @@ defmodule SalixWeb.GroupConversationSearchTest do
             visible_reply_phase: :clean,
             llm_tool_envelope: true,
             source_message_ids: [id],
-            trusted_origin: List.last(origins),
-            trusted_origins: origins
+            trusted_origins: origins,
+            acting: {:person, List.last(origins), nil}
           })
         )
 
@@ -1385,7 +1388,7 @@ defmodule SalixWeb.GroupConversationSearchTest do
             agent_id: agent_id,
             session_id: SalixStore.Ids.new_session_id(),
             role: "router",
-            trusted_origin: person_origin(creator)
+            acting: {:person, person_origin(creator), nil}
           },
           %{"path" => "/loops/main.elf"}
         )
@@ -1448,8 +1451,8 @@ defmodule SalixWeb.GroupConversationSearchTest do
       tenant_id: tenant_id,
       group_id: group_id,
       source_message_ids: ["msg_one"],
-      trusted_origin: Map.put(origin, "source_message_id", "msg_one"),
-      trusted_origins: [Map.put(origin, "source_message_id", "msg_one")]
+      trusted_origins: [Map.put(origin, "source_message_id", "msg_one")],
+      acting: {:person, Map.put(origin, "source_message_id", "msg_one"), nil}
     }
   end
 
@@ -1499,9 +1502,9 @@ defmodule SalixWeb.GroupConversationSearchTest do
     %{
       source_message_ids: ids,
       trusted_origins: origins,
-      trusted_origin: List.last(origins),
       context_only_source_message_ids:
-        SalixAgent.InternalSession.query(session, :context_only_source_ids, ids)
+        SalixAgent.InternalSession.query(session, :context_only_source_ids, ids),
+      acting: {:person, List.last(origins), nil}
     }
   end
 

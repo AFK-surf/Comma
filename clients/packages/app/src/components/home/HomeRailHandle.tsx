@@ -34,7 +34,8 @@ function preventResizeSelection(event: Event) {
  * A collapsed rail reveals its indicator on collapse and window-wide mouse
  * movement, then hides it after one second of idle time. An expanded rail
  * shows a short hint for three seconds when the mouse enters its content.
- * Movement inside the content does not restart the hint. Direct handle
+ * Movement inside the content does not restart the hint, and a press there (a
+ * tab, a row) ends it: the reader found what they came for. Direct handle
  * hover, keyboard focus, and resizing retain their existing feedback.
  *
  * A rail the route itself folded has nothing to expand into, so no handle is
@@ -155,14 +156,19 @@ export function HomeRailCollapseHandle({
       visiting = false;
       hide();
     };
+    // The visit goes on (no new hint until the mouse leaves), but the hint is
+    // not left standing beside what the reader is using.
+    const press = () => hide();
     rail.addEventListener("pointerenter", enter);
     rail.addEventListener("pointerleave", leave);
+    rail.addEventListener("pointerdown", press);
     // An opening rail can arrive underneath a stationary mouse.
     if (rail.matches(":hover")) reveal();
     return () => {
       hintTimer?.();
       rail.removeEventListener("pointerenter", enter);
       rail.removeEventListener("pointerleave", leave);
+      rail.removeEventListener("pointerdown", press);
       delete handle.dataset.regionHint;
     };
   }, [autoFolded, collapsed, controls]);

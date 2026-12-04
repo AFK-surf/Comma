@@ -37,7 +37,7 @@ def inner (state event : Term) : KernelM Term := do
   else if kind == b "visible_reply_committed" || kind == b "visible_reply_aborted" then retireIntent state event
   else if kind == b "visible_reply_activation_started" && event.has (b "scope") then activationStarted state (event.get (b "scope"))
   else if kind == b "visible_reply_activation_finished" && event.has (b "response_identity") then activationFinished state (event.get (b "response_identity"))
-  else if kind == b "provider_reply_obligation_resolved" && event.has (b "obligation_key") then obligationResolve state (event.get (b "obligation_key"))
+  else if kind == b "provider_reply_obligation_resolved" then obligationResolve state (← resolvedKey state event) event
   else if kind == b "provider_card_obligation_added" && event.has (b "conversation_id") && event.has (b "limit") then
     obligationCard state (event.get (b "conversation_id")) (event.get (b "limit"))
   else if kind == b "ack" then sessionAck state event

@@ -1,0 +1,556 @@
+// The app with no network (the desktop's `--demo` and `--shots`, the browser page without `?api=`). The core runs on
+// comma_core's `FakeHost` (the test host: its own vault and gate, a test clock), and a small scripted API here answers
+// what the core asks: an email sign-in, one workspace, the fixture's tasks (comma_app_state fixture.pion: "Smoke
+// Workspace", the same titles and buckets), a task's conversation and a reply streaming in after a send, Home's Router
+// chat, a chat with a question card, generated UI and an Agent's request, Drive's files, and the Plugins catalog.
+// Every value is made up (lin@example.com).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+let DEMO_GROUP : String = "g_demo"
+
+let DEMO_WORKSPACE : String = "ws_demo"
+
+let DEMO_ROUTER : String = "r-demo"
+
+let DEMO_CONVS : Array[String] = ["t-q4", "t-trip", "t-smoke", "r-demo", "t-new"]
+
+fn demo_content(text : String, more : String) -> String {
+  "[{\"type\":\"text\",\"text\":" + comma_protocol::encode(comma_protocol::jstr(text)) + "}" + more + "]"
+}
+
+fn demo_msg(id : String, seq : Int, actor : String, text : String, crid : String, role~ : String = "", more~ : String = "") -> String {
+  let cr = if crid == "" { "" } else { ",\"client_request_id\":\"" + crid + "\"" }
+  let rl = if role == "" { "" } else { ",\"role_label\":\"" + role + "\"" }
+  let ag = if actor == "agent" { ",\"agent_id\":\"ag_demo\"" } else { "" }
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"" + actor +
+  "\",\"created_at\":1720000000,\"content\":" + demo_content(text, more) + cr + rl + ag + "}"
+}
+
+///|
+/// A Task as the demo's API lists it (a conversation of kind agent_task in the demo's group): its id, title, wire
+/// status (`active`, `needs_review`, `completed`, `cancelled`) and when it changed, in seconds since the epoch.
+pub fn demo_task(id : String, title : String, status : String, updated_at : Int64) -> String {
+  "{\"group_id\":\"g_demo\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":" +
+  comma_protocol::encode(comma_protocol::jstr(title)) + ",\"updated_at\":" + updated_at.to_string() + "}"
+}
+
+// (fixture.pion's tasks, their moments in seconds as the wire carries them: fixture_now_ms less 30 s, 60 s, 120 s),
+// then the ones an app adds (`DemoApp::new(more_tasks=…)`)
+fn demo_tasks(more : Array[String]) -> String {
+  let rows = [
+    demo_task("t-q4", "整理 Q4 季度报告", "active", 1719999940L),
+    demo_task("t-trip", "预订下周上海出差行程", "active", 1719999880L),
+    demo_task("t-smoke", "冒烟任务", "needs_review", 1719999970L),
+  ]
+  for r in more {
+    rows.push(r)
+  }
+  let mut out = "{\"data\":["
+  for i, r in rows {
+    out = out + (if i > 0 { "," } else { "" }) + r
+  }
+  out + "]}"
+}
+
+// The trip's question card and its generated hotel options (block 2 of its message).
+let DEMO_QUESTION : String = ",{\"type\":\"question\",\"prompt\":\"酒店要订哪一家？\",\"choices\":[{\"id\":\"h1\",\"label\":\"外滩智选假日酒店\",\"description\":\"距会场 1.2 km · 含早\",\"recommended\":true},{\"id\":\"h2\",\"label\":\"静安全季酒店\",\"description\":\"距会场 3.5 km\"}]}" +
+",{\"type\":\"dynamic_ui\",\"title\":\"上海出差 · 酒店\",\"summary\":\"3 家酒店\",\"ui_ref\":\"ui_hotels\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":10}}"
+
+let DEMO_HOTELS : String = "{\"kind\":\"options\",\"data\":{\"title\":\"上海出差 · 酒店\",\"items\":[" +
+"{\"id\":\"h1\",\"primary\":\"外滩智选假日酒店\",\"meta\":\"距会场 1.2 km · 含早\",\"price\":\"¥688\",\"tags\":[\"免费取消\"],\"reason\":\"离会场最近\",\"recommended\":true}," +
+"{\"id\":\"h2\",\"primary\":\"静安全季酒店\",\"meta\":\"距会场 3.5 km\",\"price\":\"¥529\",\"tags\":[]}]}}"
+
+// The trip's Agent request: adding Linear to the workspace, allowed or denied.
+fn demo_request(status : String, outcome : String) -> String {
+  let oc = if outcome == "" { "" } else { ",\"outcome\":\"" + outcome + "\"" }
+  "{\"id\":\"rq-linear\",\"type\":\"plugin_install\",\"status\":\"" + status + "\"" + oc +
+  ",\"source_message_id\":\"m-q\",\"plugin\":{\"id\":\"linear\",\"name\":\"Linear\",\"reason\":\"建跟进 issue\",\"workspace_id\":\"ws_demo\"}}"
+}
+
+// (fixture_task_chat: the person's ask, the Worker's report and its command)
+fn demo_history(conv : String) -> String {
+  if conv == "t-smoke" {
+    "{\"data\":[" + demo_msg("m-t1", 1, "user", "帮我把冒烟任务的结果整理成一份简报。", "") + "," +
+    demo_msg("m-t2", 2, "agent", "简报已完成：\n\n- 共检查 **12** 个页面\n- 发现 2 个样式问题，已修复\n- 全部截图已上传到 Drive\n", "", role="Worker") + "," +
+    demo_msg("m-t3", 3, "agent", "```bash\npnpm --dir clients typecheck\n```\n", "", role="Worker") + "]}"
+  } else if conv == "t-trip" {
+    "{\"data\":[" + demo_msg("m-p1", 1, "user", "帮我订下周上海出差的酒店。", "") + "," +
+    demo_msg("m-q", 2, "agent", "我找了几家酒店：", "", more=DEMO_QUESTION) + "]}"
+  } else {
+    "{\"data\":[]}"
+  }
+}
+
+// The Router chat's history as the API pages it ("" none given).
+fn router_json(history : Array[(String, String)]) -> String {
+  if history.length() == 0 {
+    return ""
+  }
+  let mut out = "{\"data\":["
+  for i, m in history {
+    let (actor, text) = m
+    out = out + (if i > 0 { "," } else { "" }) + demo_msg("m-r" + i.to_string(), i + 1, actor, text, "")
+  }
+  out + "]}"
+}
+
+// Drive's hosted files (`drive/tree`) and what each holds.
+let DEMO_TREE : String = "{\"entries\":[" +
+"{\"path\":\"smoke-brief.md\",\"name\":\"smoke-brief.md\",\"kind\":\"file\",\"size\":96,\"modified_at\":1719999970}," +
+"{\"path\":\"greet.ts\",\"name\":\"greet.ts\",\"kind\":\"file\",\"size\":110,\"modified_at\":1719999880}," +
+"{\"path\":\"home-1440x900.png\",\"name\":\"home-1440x900.png\",\"kind\":\"file\",\"size\":286720,\"modified_at\":1719999400}," +
+"{\"path\":\"release-plan.pdf\",\"name\":\"release-plan.pdf\",\"kind\":\"file\",\"size\":1048576,\"modified_at\":1719992800}," +
+"{\"path\":\"reports\",\"name\":\"reports\",\"kind\":\"directory\"}," +
+"{\"path\":\"reports/Q4-report.docx\",\"name\":\"Q4-report.docx\",\"kind\":\"file\",\"size\":53248,\"modified_at\":1719913600}," +
+"{\"path\":\"reports/revenue.xlsx\",\"name\":\"revenue.xlsx\",\"kind\":\"file\",\"size\":8192,\"modified_at\":1719913000}," +
+"{\"path\":\"reports/release-plan.pptx\",\"name\":\"release-plan.pptx\",\"kind\":\"file\",\"size\":24576,\"modified_at\":1719912400}" +
+"]}"
+
+// (the demo's files that are bytes: comma_app's made-up samples)
+fn demo_bytes(path : String) -> Option[Bytes] {
+  if path == "home-1440x900.png" {
+    Some(comma_app::sample_png())
+  } else if path.ends_with("Q4-report.docx") {
+    Some(comma_app::sample_docx())
+  } else if path.ends_with("revenue.xlsx") {
+    Some(comma_app::sample_xlsx())
+  } else if path.ends_with("release-plan.pptx") {
+    Some(comma_app::sample_pptx())
+  } else {
+    None
+  }
+}
+
+fn demo_file(path : String) -> String {
+  if path == "smoke-brief.md" {
+    "# 冒烟简报\n\n- 共检查 **12** 个页面\n- 发现 2 个样式问题，已修复\n"
+  } else if path == "greet.ts" {
+    "export function greet(name: string): string {\n  return `Hello, ${name}`;\n}\n"
+  } else {
+    ""
+  }
+}
+
+fn demo_plugin(id : String, name : String, summary : String, brand : String, installed : Bool, mcp : Bool) -> String {
+  let mcps = if mcp { "[{\"id\":\"" + id + "-mcp\",\"name\":\"" + name + " MCP\"}]" } else { "[]" }
+  "{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"summary\":\"" + summary + "\",\"brand\":\"" + brand +
+  "\",\"category\":\"plugins_category_integrations\",\"installed\":" + (if installed { "true" } else { "false" }) +
+  ",\"locked\":false,\"mcps\":" + mcps + ",\"skills\":[]}"
+}
+
+// A catalog plugin, added or not.
+fn demo_plugin_of(id : String, installed : Bool) -> String {
+  if id == "linear" {
+    demo_plugin("linear", "Linear", "Issues, projects and cycles", "linear", installed, true)
+  } else if id == "github" {
+    demo_plugin("github", "GitHub", "Repositories, pull requests and issues", "github", installed, false)
+  } else {
+    demo_plugin("notion", "Notion", "Pages and databases", "notion", installed, true)
+  }
+}
+
+fn demo_catalog(installed : Map[String, Bool]) -> String {
+  let on = fn(id : String, dflt : Bool) { installed.get(id).unwrap_or(dflt) }
+  "{\"data\":[" + demo_plugin_of("linear", on("linear", true)) + "," + demo_plugin_of("github", on("github", false)) + "," +
+  demo_plugin_of("notion", on("notion", false)) + "]}"
+}
+
+// The conversation a path under the group names (`…/conversations/<id>/…`).
+fn conv_in(path : String) -> String {
+  let key = "/conversations/"
+  let at = path.index_of(key)
+  if at < 0 {
+    return ""
+  }
+  let rest = path.slice(at + key.length(), path.length())
+  let end = rest.index_of("/")
+  if end < 0 { rest } else { rest.slice(0, end) }
+}
+
+// The JSON string after `"key":"` in `body` ("" none).
+fn body_str(body : String, key : String) -> String {
+  let mark = "\"" + key + "\":\""
+  let at = body.index_of(mark)
+  if at < 0 {
+    return ""
+  }
+  let rest = body.slice(at + mark.length(), body.length())
+  rest.slice(0, rest.index_of("\""))
+}
+
+pub struct DemoApp {
+  pub host : comma_core::FakeHost
+  pub signals : comma_core::CoreSignals
+  on_settings : (comma_core::Settings) -> Unit
+  mut seen_settings : Int
+  mut sent : Int
+  // The plugins added or taken out since the start.
+  installed : Map[String, Bool]
+  // The provider's page an install waits on ("" none: installs finish at once).
+  pub mut auth_page : String
+  // After each settle (the bridge to comma_app's model).
+  mut after_step : () -> Unit
+  // The Tasks the API lists (`demo_tasks`), and the Router chat's history (`DemoApp::new(router_history=…)`).
+  tasks_json : String
+  router_json : String
+  // Mini Apps' app storage: app/key -> (value JSON, version).
+  mini_store : Map[String, (String, Int64)]
+  // Settings' and People's scripted answers (workspace_extra.pion).
+  extra : DemoExtra
+}
+
+///|
+/// `more_tasks` Tasks the API lists beside the demo's own (`demo_task`); `router_history` the Router chat's messages,
+/// each who said it (`user` or `agent`) and its Markdown (none: the chat starts empty).
+pub fn DemoApp::new(info : comma_core::HostInfo, on_settings : (comma_core::Settings) -> Unit, more_tasks~ : Array[String] = [], router_history~ : Array[(String, String)] = []) -> DemoApp {
+  let h = comma_core::FakeHost::new(info)
+  DemoApp::{
+    host: h,
+    signals: comma_core::CoreSignals::new(h.core),
+    on_settings,
+    seen_settings: -1,
+    sent: 0,
+    installed: Map::new(),
+    auth_page: "",
+    after_step: fn() { () },
+    tasks_json: demo_tasks(more_tasks),
+    router_json: router_json(router_history),
+    mini_store: Map([("a-standup/notes", ("[{\"by\":\"Kai\",\"text\":\"Shipped the Inbox's next page\"},{\"by\":\"Mia\",\"text\":\"Checked release/1.4 on staging\"}]", 1L))]),
+    extra: DemoExtra::new(),
+  }
+}
+
+pub fn DemoApp::on_step(self : DemoApp, f : () -> Unit) -> Unit {
+  self.after_step = f
+}
+
+pub fn DemoApp::start(self : DemoApp) -> Unit {
+  self.host.start()
+  self.settle()
+}
+
+pub fn DemoApp::dispatch(self : DemoApp, c : comma_core::CoreCmd) -> Unit {
+  self.host.cmd(c)
+  self.settle()
+}
+
+// The demo's ports for the bridge.
+pub fn DemoApp::ports(self : DemoApp, open_url : (String) -> Unit, platform : comma_app_state::Platform, traffic_lights : Bool) -> BridgePorts {
+  BridgePorts::{
+    core: self.host.core,
+    signals: self.signals,
+    dispatch: fn(c : comma_core::CoreCmd) { self.dispatch(c) },
+    open_url,
+    platform,
+    traffic_lights,
+  }
+}
+
+// The scripted API answers everything it can, then the signals catch up.
+pub fn DemoApp::settle(self : DemoApp) -> Unit {
+  let h = self.host
+  let g = "/v1/comma/groups/" + DEMO_GROUP
+  let ws = "/v1/comma/workspaces/" + DEMO_WORKSPACE
+  let router = "{\"group_id\":\"g_demo\",\"id\":\"" + DEMO_ROUTER + "\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"
+  let unread = "{\"conversation_id\":\"" + DEMO_ROUTER + "\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}"
+  let mut moved = true
+  let mut rounds = 0
+  while moved && rounds < 64 {
+    rounds = rounds + 1
+    moved = false
+    // (Mini Apps first: the workspaces' list below answers any path under it)
+    if self.settle_mini() {
+      moved = true
+    }
+    if self.extra.settle(h, g, ws) {
+      moved = true
+    }
+    let answers : Array[(String, String, String)] = [
+      ("POST", "/v1/comma/auth/email/login", "{\"challenge_id\":\"ch_demo\",\"expires_in\":600}"),
+      ("POST", "/v1/comma/auth/email/verify", "{\"expires_at\":2000000000,\"session_id\":\"s_demo\",\"token\":\"demo-bearer\",\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"),
+      ("POST", "/v1/comma/auth/logout", "{\"signed_out\":true}"),
+      ("GET", "/v1/comma/auth/session", "{\"expires_at\":2000000000,\"session_id\":\"s_demo\",\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\"}}"),
+      // The phone's push token registered and its registration ended (comma_core push.pion).
+      ("POST", "/v1/comma/notifications/devices", "{\"id\":\"reg_demo\",\"status\":\"active\"}"),
+      ("DELETE", "/v1/comma/notifications/devices", "null"),
+      ("GET", "/v1/comma/me/profile", "{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"),
+      ("POST", "/v1/comma/me/bootstrap", "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\"}}"),
+      ("GET", g + "/conversations?archive=include", self.tasks_json),
+      // Home's Router chat, nothing unread.
+      ("POST", g + "/assistant-chat", router),
+      ("GET", g + "/router-notifications", unread),
+      ("POST", g + "/router-notifications/read", unread),
+      // Drive: the hosted files, no Task files.
+      ("GET", g + "/drive/tree", DEMO_TREE),
+      ("GET", g + "/task-files", "{\"data\":[],\"next_cursor\":null}"),
+      ("GET", g + "/conversations/t-trip/messages/m-q/attachments/2", DEMO_HOTELS),
+      // Plugins' catalog, MCP servers and channels (none connected); then the workspaces' list, whose path every
+      // workspace's own begins with (answered last: a prefix answers the oldest request it matches).
+      ("GET", ws + "/plugins", demo_catalog(self.installed)),
+      ("GET", ws + "/mcp-servers", "{\"servers\":[]}"),
+      ("GET", ws + "/integrations/wechat", "{\"connection\":null,\"pending\":null}"),
+      ("GET", ws + "/integrations/signal", "{\"bindings\":[],\"pending_claims\":[]}"),
+      // A file sent into the workspace's files (an attachment).
+      ("POST", g + "/files", "{\"path\":\"/uploads/demo-plan.txt\",\"name\":\"plan.txt\",\"size\":6}"),
+      // A new Task (the New task panel's Create).
+      ("POST", ws + "/tasks", "{\"task_id\":\"t-new\",\"group_id\":\"g_demo\"}"),
+      ("GET", "/v1/comma/workspaces", "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"}]}"),
+    ]
+    for a in answers {
+      if h.respond(a.0, a.1, 200, a.2) {
+        moved = true
+      }
+    }
+    // A Drive file read.
+    match h.find("GET", g + "/drive/file?path=") {
+      Some(r) => {
+        let p = r.req.path.slice(r.req.path.index_of("path=") + 5, r.req.path.length())
+        // (the made-up picture and documents as their bytes; the rest as text)
+        match demo_bytes(p) {
+          Some(b) => { let _ = h.respond_bytes("GET", r.req.path, 200, b) }
+          None => { let _ = h.respond("GET", r.req.path, 200, demo_file(p)) }
+        }
+        moved = true
+      }
+      None => ()
+    }
+    // A plugin installed or uninstalled.
+    match h.find("POST", ws + "/plugins/") {
+      Some(r) => {
+        let id = r.req.path.slice(ws.length() + 9, r.req.path.length() - 8)
+        self.installed.set(id, true)
+        let page = if self.auth_page == "" { ",\"authorization\":null" } else { ",\"authorization\":{\"authorizationUrl\":\"" + self.auth_page + "\",\"state\":\"st\"}" }
+        let _ = h.respond("POST", r.req.path, 200, "{\"plugin\":" + demo_plugin_of(id, true) + page + "}")
+        moved = true
+      }
+      None => ()
+    }
+    match h.find("DELETE", ws + "/plugins/") {
+      Some(r) => {
+        let id = r.req.path.slice(ws.length() + 9, r.req.path.length())
+        self.installed.set(id, false)
+        let _ = h.respond("DELETE", r.req.path, 200, demo_plugin_of(id, false))
+        moved = true
+      }
+      None => ()
+    }
+    // Each conversation's history, its stream, its Agent's requests and a message sent to it.
+    for conv in DEMO_CONVS {
+      let base = g + "/conversations/" + conv
+      if h.respond("GET", base + "/messages", 200, if conv == DEMO_ROUTER && self.router_json != "" { self.router_json } else { demo_history(conv) }) {
+        moved = true
+      }
+      if h.find("GET", base + "/events").is_some() && h.stream_accept(base + "/events", 200, "") {
+        let _ = h.stream_push(base + "/events", "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+        moved = true
+      }
+      let reqs = base + "/requests/events"
+      if h.find("GET", reqs).is_some() && h.stream_accept(reqs, 200, "") {
+        let rows = if conv == "t-trip" { demo_request("pending", "") } else { "" }
+        let _ = h.stream_push(reqs, "event: snapshot\ndata: {\"data\":[" + rows + "]}\n\n")
+        moved = true
+      }
+      match h.find("POST", base + "/requests/") {
+        Some(r) => {
+          let decided = if r.req.path.ends_with("/decision") && r.req.body.unwrap_or("").contains("true") { ("completed", "installed") } else { ("cancelled", "declined") }
+          let _ = h.respond("POST", r.req.path, 200, demo_request(decided.0, decided.1))
+          moved = true
+        }
+        None => ()
+      }
+      // A message sent: accepted, then the agent answers on the conversation's stream (a card's answer is the
+      // canonical message that answers it).
+      match h.find("POST", base + "/messages") {
+        Some(r) => {
+          let body = r.req.body.unwrap_or("")
+          let crid = body_str(body, "client_request_id")
+          let text = body_str(body, "text")
+          let question = body_str(body, "question_message_id")
+          let more = if question == "" { "" } else {
+            let pick = body.slice(body.index_of("\"choice_ids\":"), body.length())
+            ",{\"type\":\"question_answer\",\"question_message_id\":\"" + question + "\"," + pick.slice(0, pick.index_of("]") + 1) + "}"
+          }
+          self.sent = self.sent + 1
+          let seq = 10 + self.sent * 2
+          let _ = h.respond("POST", r.req.path, 200, "{\"group_id\":\"g_demo\",\"id\":\"" + conv + "\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"u" + seq.to_string() + "\",\"messages\":[" + demo_msg("u" + seq.to_string(), seq - 1, "user", text, crid, more~) + "]}")
+          let _ = h.stream_push(base + "/events", "data: {\"type\":\"snapshot\",\"messages\":[" + demo_msg("a" + seq.to_string(), seq, "agent", "Done. I updated the plan and flagged two open questions for review.", "") + "]}\n\n")
+          moved = true
+        }
+        None => ()
+      }
+    }
+    // The group's stream.
+    let group_events = g + "/conversations/events"
+    if h.find("GET", group_events).is_some() && h.stream_accept(group_events, 200, "") {
+      moved = true
+    }
+  }
+  let _ = self.signals.apply(h.core)
+  if h.core.version_settings() != self.seen_settings {
+    self.seen_settings = h.core.version_settings()
+    (self.on_settings)(h.core.settings())
+  }
+  (self.after_step)()
+}
+
+// --- Mini Apps ---------------------------------------------------------------------------------------------------------
+
+// The demo's apps (fixture.pion's names): Standup Board (live, its bundle a real ustar of HTML, CSS and JS that reads
+// and writes the app's storage through `window.comma`), Release Checklist (live) and Expense Tracker (a draft, no live
+// Version).
+fn demo_mini_app(id : String, grants~ : String = "[\"identity.basic\"]") -> String {
+  let (name, about, live, caps, storage) = if id == "a-standup" {
+    ("Standup Board", "Kai, Mia and Lin's daily notes", "3", "[\"identity.basic\",\"notifications\",\"links.open\"]", "[\"app\",\"device\"]")
+  } else if id == "a-release" {
+    ("Release Checklist", "Steps before tagging release/1.4", "1", "[\"identity.basic\"]", "[\"device\"]")
+  } else {
+    ("Expense Tracker", "Trip costs for Shanghai", "null", "[\"identity.basic\",\"ai.chat\"]", "[\"user\"]")
+  }
+  "{\"id\":\"" + id + "\",\"slug\":\"" + id + "\",\"workspace_id\":\"ws_demo\",\"name\":\"" + name + "\",\"description\":\"" + about +
+  "\",\"visibility\":\"workspace\",\"status\":\"active\",\"live_version\":" + live + ",\"latest_version\":" + (if live == "null" { "1" } else { live }) +
+  ",\"author\":{\"name\":\"Lin\"},\"capabilities\":" + caps + ",\"grants\":" + grants + ",\"storage\":" + storage + ",\"has_backend\":false}"
+}
+
+let DEMO_MINI_APPS : Array[String] = ["a-standup", "a-expense", "a-release"]
+
+let STANDUP_HTML : String = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Standup Board</title><link rel=\"stylesheet\" href=\"style.css\"></head><body><main><header><h1>Standup Board</h1><p id=\"who\">Loading…</p></header><form id=\"add\"><input id=\"text\" placeholder=\"What did you ship today?\" maxlength=\"200\" autocomplete=\"off\"><button>Post</button></form><ul id=\"notes\"></ul><p id=\"status\"></p></main><script src=\"app.js\"></script></body></html>"
+
+let STANDUP_CSS : String = ":root{color-scheme:light dark;--bg:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#e5e5ea;--accent:#4f46e5}\n" +
+"[data-theme=dark]{--bg:#161618;--fg:#f5f5f7;--muted:#a1a1a6;--line:#2c2c2e;--accent:#818cf8}\n" +
+"body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,system-ui,sans-serif}\n" +
+"main{max-width:560px;margin:0 auto;padding:28px 20px}h1{font-size:20px;margin:0 0 4px}#who,#status{color:var(--muted);margin:0}\n" +
+"form{display:flex;gap:8px;margin:20px 0}input{flex:1;padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:transparent;color:inherit;font:inherit}\n" +
+"button{padding:9px 16px;border:0;border-radius:10px;background:var(--accent);color:#fff;font:inherit;font-weight:600}\n" +
+"ul{list-style:none;margin:0 0 12px;padding:0}li{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}li b{min-width:44px}\n"
+
+let STANDUP_JS : String = "const $=(id)=>document.getElementById(id);const state={notes:[],version:undefined};\n" +
+"document.documentElement.dataset.theme=comma.theme;comma.onTheme((c)=>{document.documentElement.dataset.theme=c.theme;});\n" +
+"function render(){const ul=$('notes');ul.textContent='';for(const n of state.notes){const li=document.createElement('li');const b=document.createElement('b');b.textContent=n.by;const s=document.createElement('span');s.textContent=n.text;li.append(b,s);ul.append(li);}$('status').textContent=state.notes.length+(state.notes.length===1?' note':' notes')+' today';}\n" +
+"async function load(){const me=await comma.viewer();$('who').textContent='Today with '+me.name;const got=await comma.storage.app.get('notes');state.notes=got?got.value:[];state.version=got?got.version:undefined;render();}\n" +
+"$('add').addEventListener('submit',async(e)=>{e.preventDefault();const text=$('text').value.trim();if(!text)return;const me=await comma.viewer();const next=[...state.notes,{by:me.name,text}];" +
+"try{const r=await comma.storage.app.put('notes',next,state.version===undefined?undefined:{ifVersion:state.version});state.notes=next;state.version=r.version;$('text').value='';render();}" +
+"catch(err){$('status').textContent=err.code==='conflict'?'Someone else just posted: reloading.':err.message;await load();}});\n" +
+"load().catch((err)=>{$('status').textContent=err.message;});\n"
+
+let RELEASE_HTML : String = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Release Checklist</title></head><body style=\"font:14px system-ui;padding:24px\"><h1 style=\"font-size:20px\">release/1.4</h1><label><input type=\"checkbox\"> Tag the build</label><br><label><input type=\"checkbox\"> Write the notes</label><br><label><input type=\"checkbox\"> Tell the team</label></body></html>"
+
+///|
+/// The demo's bundle of app `id`: an uncompressed ustar archive, as the server serves one.
+pub fn demo_mini_app_bundle(id : String) -> Bytes {
+  if id == "a-standup" {
+    comma_protocol::mini_app_pack([("index.html", STANDUP_HTML), ("style.css", STANDUP_CSS), ("app.js", STANDUP_JS)])
+  } else {
+    comma_protocol::mini_app_pack([("index.html", RELEASE_HTML)])
+  }
+}
+
+// The id after `/v1/comma/apps/` (or a Workspace's `…/apps/`) in `path`, up to the next `/` or `?`.
+fn app_in(path : String, after : String) -> String {
+  let at = path.index_of(after)
+  if at < 0 {
+    return ""
+  }
+  let rest = path.slice(at + after.length(), path.length())
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 {
+      end = i
+      break
+    }
+  }
+  rest.slice(0, end)
+}
+
+// What the demo's API answers of Mini Apps: whether it answered something.
+fn DemoApp::settle_mini(self : DemoApp) -> Bool {
+  let h = self.host
+  let ws_apps = "/v1/comma/workspaces/" + DEMO_WORKSPACE + "/apps"
+  let hits : Array[Int] = []
+  for r in h.waiting() {
+    let p = r.req.path
+    let m = r.req.method
+    let answer = fn(status : Int, body : String) {
+      h.answer_id(r.id, status, [("content-type", "application/json")], body.to_bytes())
+      hits.push(r.id)
+    }
+    if m == "GET" && p == ws_apps {
+      let rows : Array[String] = []
+      for id in DEMO_MINI_APPS {
+        rows.push(demo_mini_app(id))
+      }
+      let mut out = "{\"data\":["
+      for i, x in rows {
+        out = out + (if i > 0 { "," } else { "" }) + x
+      }
+      answer(200, out + "]}")
+    } else if p.starts_with(ws_apps + "/") {
+      let id = app_in(p, ws_apps + "/")
+      if !DEMO_MINI_APPS.contains(id) {
+        answer(404, "{\"error\":\"not_found\"}")
+      } else if p.contains("/bundle") {
+        h.answer_id(r.id, 200, [("content-type", "application/x-tar")], demo_mini_app_bundle(id))
+        hits.push(r.id)
+      } else if p.ends_with("/link") {
+        answer(200, "{\"link\":null}")
+      } else if m == "GET" {
+        let app = demo_mini_app(id)
+        answer(200, app.slice(0, app.length() - 1) + ",\"versions\":[{\"number\":1,\"state\":\"ready\",\"live\":true}]}")
+      } else if p.ends_with("/grants") {
+        // (the viewer's grants kept as asked)
+        let body = comma_protocol::parse_body(r.req.body.unwrap_or("").to_bytes()).unwrap_or(comma_protocol::jobj([]))
+        answer(200, demo_mini_app(id, grants=comma_protocol::encode(body.get("grants").unwrap_or(json::Json::Array([])))))
+      } else {
+        answer(200, demo_mini_app(id))
+      }
+    } else if p.starts_with("/v1/comma/apps/links/") {
+      answer(404, "{\"error\":\"not_found\"}")
+    } else if p.starts_with("/v1/comma/apps/") {
+      let id = app_in(p, "/v1/comma/apps/")
+      if p.ends_with("/open") && m == "POST" {
+        if id == "a-standup" || id == "a-release" {
+          let version = if id == "a-standup" { "3" } else { "1" }
+          answer(200, "{\"app\":" + demo_mini_app(id) + ",\"version\":" + version + ",\"digest\":\"sha256:demo-" + id + "-" + version + "\",\"viewer\":{\"id\":\"u_demo\",\"name\":\"Lin\"}}")
+        } else {
+          answer(404, "{\"error\":\"not_found\"}")
+        }
+      } else if p.contains("/storage/app/") {
+        let key = app_in(p, "/storage/app/")
+        let k = id + "/" + key
+        if m == "GET" {
+          match self.mini_store.get(k) {
+            Some((v, n)) => answer(200, "{\"key\":\"" + key + "\",\"value\":" + v + ",\"version\":" + n.to_string() + "}")
+            None => answer(404, "{\"error\":\"not_found\"}")
+          }
+        } else if m == "PUT" {
+          let body = comma_protocol::parse_body(r.req.body.unwrap_or("").to_bytes()).unwrap_or(comma_protocol::jobj([]))
+          let was = match self.mini_store.get(k) {
+            Some((_, n)) => n
+            None => 0L
+          }
+          match body.get_i64("if_version") {
+            Some(want) =>
+            if want != was {
+              answer(409, "{\"error\":\"version_conflict\"}")
+              continue
+            }
+            None => ()
+          }
+          let v = comma_protocol::encode(body.get("value").unwrap_or(comma_protocol::jobj([])))
+          self.mini_store.set(k, (v, was + 1L))
+          answer(200, "{\"key\":\"" + key + "\",\"value\":" + v + ",\"version\":" + (was + 1L).to_string() + "}")
+        } else {
+          self.mini_store.remove(k)
+          answer(200, "null")
+        }
+      } else {
+        answer(404, "{\"error\":\"not_found\"}")
+      }
+    }
+  }
+  hits.length() > 0
+}

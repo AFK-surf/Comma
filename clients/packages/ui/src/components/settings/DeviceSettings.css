@@ -1,12 +1,13 @@
 /*
- * Devices follows the settings panel geometry: a 640px column with a
- * --spacing-xl gutter, cards on the gutter, and every line of text one more
- * --spacing-xl in. The page title, the list headings and the content of each
- * card therefore share one left edge, and every trailing control one right edge.
+ * Devices follows the settings panel geometry (SettingsPanel): a 640px column
+ * with a --spacing-xl gutter, one card on the gutter, and every line of text
+ * one more --spacing-xl in. The page title, the list's text and each row's
+ * content therefore share one left edge with every other settings page, and
+ * every trailing state one right edge.
  *
- * Inside a card, a hairline has --spacing-xl of space on both sides and a row
- * has --spacing-lg above and below its content. A section heading sits
- * --spacing-lg above its first row, closer than the hairline above it.
+ * The list is compact: a row per device or Shell, with its mark, its name and
+ * what it is, how it stands, and a chevron into its own page. Nothing on a row
+ * is a control of its own; everything it can do is on its page.
  */
 .comma-devices {
   --device-ink: var(--color-text-primary);
@@ -14,7 +15,6 @@
   --device-line: var(--color-border-primary);
   --device-hairline: var(--border-width-0-5) solid var(--device-line);
   --device-wash: var(--color-bg-secondary);
-  --device-green: var(--color-text-success-primary);
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -30,14 +30,16 @@
   width: 100%;
   max-width: 640px;
   margin: 0 auto;
-  /* Match the other settings pages' gutter so the title’s inset lines up. */
-  padding: var(--spacing-3xl) var(--spacing-4xl);
+  /* The settings panel's own column: its gutter, so cards and title line up with every page. */
+  padding: var(--spacing-3xl) var(--spacing-xl);
 }
+/* The title and Add device share a line; what the page is for sits under the title, as on
+   Model & API (SettingsPanel). */
 .comma-devices__header {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: var(--spacing-xs) var(--spacing-xl);
+  gap: var(--spacing-xxs) var(--spacing-xl);
   padding-inline: var(--spacing-xl);
 }
 .comma-devices__header h1 {
@@ -48,12 +50,13 @@
   letter-spacing: var(--text-xl--letter-spacing);
   overflow-wrap: anywhere;
 }
-.comma-devices__header p {
+.comma-devices__description {
   grid-column: 1 / -1;
   margin: 0;
   color: var(--device-muted);
   font-size: var(--text-sm);
   line-height: var(--text-sm--line-height);
+  text-wrap: pretty;
 }
 @container (max-width: 340px) {
   .comma-devices__header {
@@ -61,16 +64,14 @@
     flex-wrap: wrap;
     justify-content: space-between;
   }
-  .comma-devices__header p {
+  .comma-devices__description {
     flex-basis: 100%;
   }
 }
 .comma-devices__list {
   margin-top: var(--spacing-3xl);
 }
-.comma-devices__summary,
-.comma-devices__notice,
-.comma-devices__explanation {
+.comma-devices__notice {
   display: block;
   margin: 0 0 var(--spacing-md);
   padding-inline: var(--spacing-xl);
@@ -81,260 +82,210 @@
 .comma-devices__notice[role="alert"] {
   color: var(--color-text-error-primary);
 }
-.comma-devices__explanation {
-  margin: var(--spacing-3xl) 0 0;
-}
 .comma-devices__pagination {
   display: flex;
   justify-content: space-between;
   margin-top: var(--spacing-xl);
   padding-inline: var(--spacing-xl);
 }
-.comma-devices__grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: start;
-  gap: var(--spacing-xl);
+
+/* A panel the page adds after the list sits on the list's gap. */
+.comma-devices__column > .compute-panel,
+.comma-devices__list > .compute-notice,
+.comma-devices__list > .compute-actions {
+  margin: var(--spacing-xl) 0 0;
+}
+.comma-devices__list > .compute-actions {
+  padding-inline: var(--spacing-xl);
 }
 
-/* A panel the page adds after the cards (the sandbox on the web) sits on their gap. */
-.comma-devices__column > .compute-panel {
-  margin-top: var(--spacing-xl);
-}
-
-.comma-device {
-  min-width: 0;
+/*
+ * The list: one card, a row per device or Shell. Each row is a native
+ * settings row in height, padding and rule (SettingsPanel): 76px, --spacing-xl
+ * in and between, parted from the next by a full-width hairline.
+ */
+.comma-devices__rows {
+  display: flex;
+  flex-direction: column;
   border: var(--device-hairline);
   border-radius: var(--radius-2xl);
   background: var(--color-main-panel-item-bg);
   overflow: hidden;
 }
-.comma-device__header {
+.comma-devices__row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: var(--spacing-lg);
+  gap: var(--spacing-xl);
+  width: 100%;
+  min-width: 0;
+  min-height: calc(var(--spacing-7xl) + var(--spacing-lg));
   padding: var(--spacing-xl);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--motion-duration-state-change) ease-out;
 }
-.comma-device__icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: var(--spacing-5xl);
-  height: var(--spacing-5xl);
+.comma-devices__row + .comma-devices__row {
+  border-top: var(--device-hairline);
+}
+.comma-devices__row:hover {
+  background: var(--device-wash);
+}
+/* The card's rounded edge clips the ring of its first and last rows. */
+.comma-devices__row:focus-visible {
+  outline: 2px solid var(--color-border-brand);
+  outline-offset: -2px;
+}
+/* The settings list tile (settingsListIconClassName): 32px, hairline, a wash, a 16px mark. */
+.comma-devices__row-icon {
+  display: grid;
+  place-items: center;
+  width: var(--spacing-4xl);
+  height: var(--spacing-4xl);
   flex-shrink: 0;
-  border-radius: var(--radius-lg);
+  border: var(--device-hairline);
+  border-radius: var(--radius-md);
   background: var(--device-wash);
   color: var(--color-fg-secondary);
 }
-.comma-device__identity {
+.comma-devices__row-icon svg {
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
+}
+.comma-devices__row-identity {
   display: flex;
   flex: 1;
   flex-direction: column;
   gap: var(--spacing-xxs);
   min-width: 0;
 }
-.comma-device__name {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--spacing-xs) var(--spacing-md);
-}
-.comma-device__name h3 {
-  margin: 0;
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-  font-weight: 500;
-  letter-spacing: normal;
+/* A name and its line read as a settings row's title and description; on a narrow card they wrap rather than cut. */
+.comma-devices__row-name {
+  font-weight: var(--font-weight-medium);
   overflow-wrap: anywhere;
 }
-.comma-device__identity p {
-  margin: 0;
-  color: var(--device-muted);
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
+.comma-devices__row-detail {
+  color: var(--color-text-quaternary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  overflow-wrap: anywhere;
 }
-.comma-device__local {
-  padding-inline: var(--spacing-sm);
-  border-radius: var(--radius-xs);
-  background: var(--device-wash);
-  color: var(--device-muted);
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
+/* What needs the person, whole, one step stronger than a plain line. */
+.comma-devices__row-detail[data-attention="true"] {
+  color: var(--color-text-tertiary);
 }
-.comma-device__trailing {
+.comma-devices__row[data-dim="true"] .comma-devices__row-icon {
+  color: var(--color-fg-quaternary);
+}
+.comma-devices__row[data-dim="true"] .comma-devices__row-name {
+  color: var(--device-muted);
+}
+.comma-devices__row-state {
   display: flex;
-  align-items: center;
   flex-shrink: 0;
-  gap: var(--spacing-xs);
-}
-/* The icon button's own padding hangs past the edge, so the icon sits on it. */
-.comma-device__menu {
-  display: flex;
-  margin-right: calc(-1 * var(--spacing-sm));
-}
-.comma-device__connection {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-sm);
-  color: var(--device-green);
+  justify-content: flex-end;
+  max-width: 40%;
+  min-width: 0;
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
+  text-align: right;
 }
-.comma-device__dot {
+/*
+ * A state as the settings rows report it (SettingsStatusText): a dot in the
+ * state's colour and a quiet word, so a list of healthy things is not a list
+ * of green. Only what asks something of the person takes the warning colour.
+ */
+.comma-devices__row-status {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+  color: var(--device-muted);
+}
+/* The dot sits on the word's first line, should a long state wrap. */
+.comma-devices__row-status[data-tone]::before {
+  content: "";
   width: var(--spacing-sm);
   height: var(--spacing-sm);
+  flex-shrink: 0;
+  margin-top: calc((var(--text-xs--line-height) - var(--spacing-sm)) / 2);
   border-radius: var(--radius-full);
-  background: currentColor;
+  background: var(--color-fg-quaternary);
 }
-/* On a narrow page each card keeps the name its width and reports the
-   connection under it. */
-@container (max-width: 480px) {
-  .comma-device__header {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: start;
-    row-gap: var(--spacing-xxs);
+.comma-devices__row-status[data-tone="good"]::before {
+  background: var(--color-fg-success-primary);
+}
+.comma-devices__row-status[data-tone="warning"]::before {
+  background: var(--color-fg-warning-secondary);
+}
+/* The warning badge's text: readable at 12px in both themes, where the bright warning is not. */
+.comma-devices__row-status[data-tone="warning"] {
+  color: var(--color-utility-warning-700);
+}
+/*
+ * On a narrow card a row keeps its mark, name and chevron on one line and
+ * moves how it stands under its name, as the settings list rows do
+ * (sidebar.css, [data-opens]).
+ */
+@container (max-width: 420px) {
+  .comma-devices__row {
+    flex-wrap: wrap;
+    row-gap: var(--spacing-xs);
   }
-  .comma-device__icon {
-    grid-row: 1 / span 2;
+  .comma-devices__row-identity {
+    flex-basis: calc(
+      100% - var(--spacing-4xl) - var(--spacing-xl) * 2 - var(--spacing-xl)
+    );
   }
-  .comma-device__trailing {
-    display: contents;
+  .comma-devices__row-chevron {
+    order: 2;
   }
-  .comma-device__connection {
-    grid-column: 2;
-    grid-row: 2;
-  }
-  .comma-device__menu {
-    grid-column: 3;
-    grid-row: 1;
-    /* Centred on the name's line. */
-    margin-top: calc(-1 * var(--spacing-xs));
+  .comma-devices__row-state {
+    order: 3;
+    flex-basis: 100%;
+    max-width: none;
+    justify-content: flex-start;
+    padding-inline-start: calc(var(--spacing-4xl) + var(--spacing-xl));
+    text-align: left;
   }
 }
-.comma-device__connection[data-tone="warning"] {
-  color: var(--color-text-warning-primary);
+.comma-devices__row-chevron {
+  flex-shrink: 0;
+  color: var(--color-fg-quaternary);
 }
-.comma-device__connection[data-tone="neutral"] {
-  color: var(--device-muted);
+
+/*
+ * A device's page: its agents, one panel, a row each, as the devices list's
+ * rows are: native height and padding, a full-width rule between them.
+ */
+.comma-device__agents > .comma-device__agent {
+  min-height: calc(var(--spacing-7xl) + var(--spacing-lg));
+  padding: var(--spacing-xl) var(--compute-inset);
 }
-/* The details dialog: groups of label | value rows, each group one panel. */
-.comma-device-details {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-2xl);
-  color: var(--color-text-primary);
+.comma-device__agents > .comma-device__agent .comma-device__agent-facts {
+  color: var(--color-text-quaternary);
   font-size: var(--text-sm);
   line-height: var(--text-sm--line-height);
 }
-.comma-device-details h3 {
-  margin: 0 0 var(--spacing-md);
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
-  font-weight: 500;
-}
-.comma-device-details__group:not(:first-of-type) {
-  margin-top: var(--spacing-md);
-}
-.comma-device-details__group {
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-xl);
-  padding-inline: var(--spacing-lg);
-}
-.comma-device-details__head {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--spacing-xl);
-  padding-block: var(--spacing-md);
-  font-weight: 500;
-}
-.comma-device-details__status {
-  color: var(--color-text-tertiary);
-  font-weight: 400;
-}
-.comma-device-details__note {
-  margin: 0 0 var(--spacing-md);
-  color: var(--color-text-tertiary);
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
-}
-.comma-device-details__list {
+.comma-device__empty {
   margin: 0;
-}
-.comma-device-details__facts {
-  border: var(--border-width-0-5) solid var(--color-border-primary);
-  border-radius: var(--radius-xl);
-  padding-inline: var(--spacing-lg);
-}
-.comma-device-details__row {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--spacing-xl);
-  padding-block: var(--spacing-md);
-}
-/* Rows part with a hairline; selectors keep a class subject (no sibling combinator over plain elements). */
-.comma-device-details__row:not(:first-child),
-.comma-device-details__group .comma-device-details__list {
-  border-top: var(--border-width-0-5) solid var(--color-border-primary);
-}
-.comma-device-details__row dt {
-  flex-shrink: 0;
-  color: var(--color-text-tertiary);
-}
-.comma-device-details__row dd {
-  min-width: 0;
-  margin: 0;
-  text-align: right;
-  overflow-wrap: anywhere;
-}
-
-/* A card section: a hairline, a heading and its rows. */
-.comma-device__section {
-  margin-inline: var(--spacing-xl);
-  padding-block: var(--spacing-xs);
-  border-top: var(--device-hairline);
-}
-.comma-device__section-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-md);
-  min-height: var(--spacing-2xl);
-  padding-top: var(--spacing-lg);
-  box-sizing: content-box;
+  padding: var(--spacing-xl) var(--compute-inset);
   color: var(--device-muted);
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
 }
-.comma-device__section-title h4 {
-  margin: 0;
-  font: inherit;
-}
-.comma-device__section-meta {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-lg);
-}
-/* A button overhangs the heading's line, so the heading keeps one height. */
-.comma-device__note {
-  margin: 0;
-  padding-top: var(--spacing-xs);
-  color: var(--device-muted);
+.comma-device__notice {
+  margin-top: var(--spacing-xs) !important;
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
-  overflow-wrap: anywhere;
 }
-.comma-device__note:last-child {
-  padding-bottom: var(--spacing-lg);
-}
-.comma-device__note[data-attention="true"] {
+.comma-device__notice[data-attention="true"] {
   color: var(--color-text-warning-primary);
 }
-.comma-device__note[role="alert"] {
-  color: var(--color-text-error-primary);
-}
-/* A failed read or check: an agent row's padding and columns, in the error's colors. */
+/* A failed check: an agent row's padding and columns, in the error's colors. */
 .comma-device__problem .comma-device__agent-mark {
   border-color: var(--color-utility-error-200);
   background: var(--color-utility-error-50);
@@ -348,15 +299,14 @@
   line-height: var(--text-sm--line-height);
   overflow-wrap: anywhere;
 }
-
 .comma-device__agent {
   display: flex;
   align-items: center;
-  gap: var(--spacing-lg);
+  gap: var(--spacing-xl);
   padding-block: var(--spacing-lg);
 }
 .comma-device__agent + .comma-device__agent {
-  border-top: var(--device-hairline);
+  border-top: var(--device-hairline, var(--compute-hairline));
 }
 .comma-device__agent-mark {
   display: grid;
@@ -364,9 +314,9 @@
   width: var(--spacing-4xl);
   height: var(--spacing-4xl);
   flex-shrink: 0;
-  border: var(--device-hairline);
+  border: var(--compute-hairline);
   border-radius: var(--radius-md);
-  background: var(--device-wash);
+  background: var(--color-bg-secondary);
   color: var(--color-text-secondary);
 }
 .comma-device__agent-identity {
@@ -376,40 +326,68 @@
   gap: var(--spacing-xxs);
   min-width: 0;
 }
-.comma-device__agent-identity .comma-device__agent-status {
-  max-width: none;
-  text-align: left;
-}
 .comma-device__agent-name {
-  flex: 1;
-  min-width: 0;
-}
-.comma-device__agent-identity {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: var(--spacing-xxs);
-  min-width: 0;
-}
-.comma-device__agent-identity .comma-device__agent-status {
-  max-width: none;
-  text-align: left;
-}
-.comma-device__agent-name {
-  flex: 1;
   min-width: 0;
   font-size: var(--text-sm);
   line-height: var(--text-sm--line-height);
   font-weight: 500;
   overflow-wrap: anywhere;
 }
+.comma-device__agent-facts {
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  overflow-wrap: anywhere;
+}
 .comma-device__agent-status {
+  display: flex;
   flex-shrink: 0;
+  flex-direction: column;
+  align-items: flex-end;
   max-width: 45%;
-  color: var(--device-muted);
+  color: var(--color-text-tertiary);
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
   text-align: right;
+}
+/* Under a name (the sandbox's row), a status reads as a line of the name's column. */
+.comma-device__agent-identity .comma-device__agent-status {
+  align-items: flex-start;
+  max-width: none;
+  text-align: left;
+}
+.comma-device__agent-status[data-ready="true"] {
+  color: var(--color-text-success-primary);
+}
+.comma-device__agent-status[data-attention="true"] {
+  color: var(--color-utility-warning-700);
+}
+/*
+ * At a row's trailing edge a status reads as every settings status does: a dot
+ * in its colour and a quiet word (SettingsStatusText).
+ */
+.comma-device__agent > .comma-device__agent-status {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--spacing-sm);
+  white-space: nowrap;
+}
+.comma-device__agent > .comma-device__agent-status::before {
+  content: "";
+  width: var(--spacing-sm);
+  height: var(--spacing-sm);
+  flex-shrink: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-fg-quaternary);
+}
+.comma-device__agent > .comma-device__agent-status[data-ready="true"] {
+  color: var(--color-text-tertiary);
+}
+.comma-device__agent > .comma-device__agent-status[data-ready="true"]::before {
+  background: var(--color-fg-success-primary);
+}
+.comma-device__agent > .comma-device__agent-status[data-attention="true"]::before {
+  background: var(--color-fg-warning-secondary);
 }
 @container (max-width: 420px) {
   .comma-device__agent {
@@ -418,52 +396,15 @@
     row-gap: var(--spacing-sm);
   }
   .comma-device__agent > .comma-device__agent-identity {
-    flex-basis: calc(100% - var(--spacing-4xl) - var(--spacing-lg));
+    flex-basis: calc(100% - var(--spacing-4xl) - var(--spacing-xl));
+  }
+  .comma-device__agent > .comma-device__agent-status,
+  .comma-device__agent > .compute-actions {
+    max-width: none;
+    margin-inline-start: calc(var(--spacing-4xl) + var(--spacing-xl));
+    text-align: left;
   }
   .comma-device__agent > .compute-actions {
-    margin-inline-start: calc(var(--spacing-4xl) + var(--spacing-lg));
+    align-items: flex-start;
   }
-}
-.comma-device__agent-status[data-ready="true"] {
-  color: var(--device-green);
-}
-.comma-device__agent-status[data-attention="true"] {
-  color: var(--color-text-warning-primary);
-}
-
-/* Access: a row like an agent's under the agents, its choice at the trailing edge. */
-.comma-device__access {
-  margin-inline: var(--spacing-xl);
-  border-top: var(--device-hairline);
-}
-/*
- * The sandbox belongs to the VMM, not the station: a divider across the whole
- * card parts it from the agents and access above, in place of its own inset
- * hairline.
- */
-.comma-device__sandbox {
-  border-top: var(--device-hairline);
-}
-.comma-device__sandbox > .compute-node-summary {
-  border-top: 0;
-}
-/* Offline computers: one panel, one line each. */
-.comma-devices__offline {
-  border: var(--device-hairline);
-  border-radius: var(--radius-2xl);
-  background: var(--color-main-panel-item-bg);
-  overflow: hidden;
-}
-.comma-device__row + .comma-device__row {
-  border-top: var(--device-hairline);
-}
-.comma-device__row .comma-device__header {
-  padding-block: var(--spacing-lg);
-}
-.comma-device__row .comma-device__icon,
-.comma-device__row .comma-device__name {
-  color: var(--device-muted);
-}
-h2.comma-devices__summary {
-  font-weight: 500;
 }

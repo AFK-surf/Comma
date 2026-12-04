@@ -185,7 +185,7 @@ defmodule SalixAgent.LoopsTest do
        agent_id: agent_id,
        session_id: session_id,
        role: "worker",
-       trusted_origin: person_origin("u1")
+       acting: {:person, person_origin("u1"), nil}
      }}
   end
 
@@ -216,12 +216,14 @@ defmodule SalixAgent.LoopsTest do
   defp in_task(ctx, task_id) do
     Map.merge(ctx, %{
       session_id: SalixStore.Ids.new_session_id(),
-      trusted_origin: %{
-        "provider" => "internal",
-        "conversation_kind" => "agent_task",
-        "conversation_id" => task_id,
-        "agent_group_id" => group_id(ctx)
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "conversation_kind" => "agent_task",
+           "conversation_id" => task_id,
+           "agent_group_id" => group_id(ctx)
+         }, nil}
     })
   end
 
@@ -265,11 +267,11 @@ defmodule SalixAgent.LoopsTest do
     woken = %{
       task_a
       | session_id: SalixStore.Ids.new_session_id(),
-        trusted_origin: SalixAgent.Principal.loop_origin(a_id, "comma_user|u1")
+        acting: {:source, SalixAgent.Principal.loop_origin(a_id, "comma_user|u1"), nil}
     }
 
     assert {:ok, "cnv_a"} = Loops.round_task(woken)
-    assert {:ok, "cnv_a"} = Loops.round_task(Map.delete(task_a, :trusted_origin))
+    assert {:ok, "cnv_a"} = Loops.round_task(Map.put(task_a, :acting, :none))
 
     # Another Task's round binds its own Loop.
     assert create!(in_task(ctx, "cnv_b"), sha)["task_conversation_id"] == "cnv_b"
@@ -694,7 +696,7 @@ defmodule SalixAgent.LoopsTest do
   end
 
   test "a Loop acts for the person whose message created it", %{ctx: ctx, sha: sha} do
-    loop = create!(%{ctx | trusted_origin: person_origin("u2")}, sha)
+    loop = create!(%{ctx | acting: {:person, person_origin("u2"), nil}}, sha)
 
     {:ok, record} = Store.get(loop["loop_id"])
     assert SalixAgent.Loops.creator(record) == "comma_user|u2"
@@ -1349,7 +1351,7 @@ defmodule SalixAgent.LoopsTest do
         assert args["params"] == %{"thread_id" => "omt_1", "compact" => true}
         # The read acts for the person who created the Loop, so an `account`
         # it names must be theirs.
-        assert args["tool_context"]["trusted_origin"] ==
+        assert args["tool_context"]["acting"]["origin"] ==
                  SalixAgent.Principal.loop_origin(ref.loop_id, ref.creator)
       end
     end
@@ -1531,6 +1533,7 @@ defmodule SalixAgent.LoopsTest do
         end)
 
       assert {:error, :budget_paused} = Loops.admit_im_read(id, 1)
+
       # Stop any Server started by the budget-pause lifecycle notice so adopt/1 does not race the resumed incarnation.
       SalixAgent.TestSupport.stop_all_agents()
       assert {:ok, %{"incarnation" => incarnation}} = Loops.resume(ctx.agent_id, id)

@@ -208,6 +208,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
           author:
             get_in(m, ["from", "emailAddress", "name"]) ||
               get_in(m, ["from", "emailAddress", "address"]),
+          author_email: get_in(m, ["from", "emailAddress", "address"]),
           body: mail_quote(m)
         )
       end)

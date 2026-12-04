@@ -762,7 +762,7 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
 
     tool_context = %{
       "session_id" => command.session_id,
-      "trusted_origin" => command.trusted_origin
+      "acting" => SalixStore.ActingPerson.encode({:person, command.trusted_origin, nil})
     }
 
     call = fn tool, params ->

@@ -72,6 +72,49 @@ defmodule CommaWeb.CmftV2ParityTest do
     end
   end
 
+  # The IM seam for Task creation: records what a Task create and its card
+  # would send.
+  defmodule TaskIM do
+    @moduledoc false
+    @apis %{
+      "internal" => [%{"name" => "internal.task.create", "connect_required" => false}],
+      "slack" => [%{"name" => "slack.post_task_card"}, %{"name" => "slack.reply_message"}]
+    }
+
+    def provider_manual(provider) do
+      case @apis[provider] do
+        nil -> {:error, :unsupported}
+        apis -> {:ok, %{"provider" => provider, "apis" => apis}}
+      end
+    end
+
+    def provider_manual(provider, _agent_id), do: provider_manual(provider)
+    def list_connects(agent_id, _context), do: list_connects(agent_id)
+
+    def list_connects(_agent_id),
+      do:
+        {:ok,
+         [
+           %{"connect_id" => "internal", "provider" => "internal"},
+           %{"connect_id" => "sl_1", "provider" => "slack"}
+         ]}
+
+    def call_api(_agent_id, _provider, api, args) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.get_env(:comma_web, :cmft_v2_test_pid),
+        {:task_im, api, args}
+      )
+
+      case api do
+        "internal.task.create" ->
+          {:ok, %{"created" => true, "conversation_id" => "cnv_task_1", "status" => "active"}}
+
+        _ ->
+          {:ok, %{"delivery_status" => "queued", "conversation_id" => "cnv_task_1"}}
+      end
+    end
+  end
+
   # Fails loudly if the cloud LLM loop ever runs on a CMFT-managed session.
   defmodule NoCloudLlm do
     @moduledoc false
@@ -127,7 +170,8 @@ defmodule CommaWeb.CmftV2ParityTest do
     {:salix_agent, :oauth_store_mod},
     {:salix_agent, :llm},
     {:salix_im, :slack_req_options},
-    {:comma_web, :cmft_agent_control}
+    {:comma_web, :cmft_agent_control},
+    {:salix_agent, :im_provider_mod}
   ]
 
   setup do
@@ -802,9 +846,29 @@ defmodule CommaWeb.CmftV2ParityTest do
                online_station_ids: []
              )
 
+    # The group runs on CMFT, but its Router does not: a delivery to it
+    # still builds its cloud round configuration ahead (`SalixAgent.deliver/3`),
+    # decided from this node's cache alone.
+    refute CommaWeb.ChannelBridge.runs_on_cmft?(router_id, router_session)
+    queries = :counters.new(1, [])
+    handler = {__MODULE__, :prewarm_queries}
+
+    :telemetry.attach_many(
+      handler,
+      [[:salix_store, :repo, :query], [:bridge_for_teams, :repo, :query]],
+      fn _event, _measurements, _metadata, counter -> :counters.add(counter, 1, 1) end,
+      queries
+    )
+
+    refute CommaWeb.ChannelBridge.runs_on_cmft_cached?(project.salix_group_id, "router")
+    assert CommaWeb.ChannelBridge.runs_on_cmft_cached?(project.salix_group_id, "worker")
+    :telemetry.detach(handler)
+    assert :counters.get(queries, 1) == 0
+
     # Worker: on the workspace.
     worker_id = insert_worker!(org, project, "Triage")
     worker_session = "ses1_0000000000000073101"
+    assert CommaWeb.ChannelBridge.runs_on_cmft?(worker_id, worker_session)
 
     assert {:cmft_forward, forward} =
              CommaWeb.ChannelBridge.maybe_dispatch_staged_delivery(
@@ -1538,7 +1602,7 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert SalixAgent.DraftSurface.get(router_id, router_session) == nil
   end
 
-  test "a CMFT input becomes the Session's current turn: its trusted origin reaches the real tool path, and the cloud loop has nothing to run",
+  test "a CMFT input's trusted origin reaches the real tool path from its dedupe row, and its Session keeps no state",
        %{org: org, project: project} do
     {station, sock} = setup_cmft_station!(project, "turn")
     worker_id = insert_worker!(org, project, "MeetingPrep")
@@ -1571,14 +1635,9 @@ defmodule CommaWeb.CmftV2ParityTest do
     {_sock, frame} = accept_inbound_frame!(sock)
     assert {:ok, :committed, []} = Task.await(task, :infinity)
 
-    {:ok, session} = SalixAgent.InternalSessionStore.read(worker_id, session_id)
-    assert SalixAgent.InternalSession.query(session, :input_queue_length) == 0
-    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+    assert_no_session_state!(worker_id, session_id)
 
-    assert [%{"meeting_preparation" => %{}}] =
-             SalixAgent.InternalSession.current_turn_trusted_origins(session, ["meet_src_9"])
-
-    assert %{trusted_origins: [%{"meeting_preparation" => %{}}]} =
+    assert {:ok, %{trusted_origins: [%{"meeting_preparation" => %{}}]}} =
              CommaWeb.StationMcp.session_context(
                %{agent_id: worker_id, session_id: session_id},
                ["meet_src_9"]
@@ -1709,7 +1768,7 @@ defmodule CommaWeb.CmftV2ParityTest do
       end
 
     owner = fn subject ->
-      SalixAgent.OAuthCredentials.acting_for(%{trusted_origin: person.(subject, "x")})
+      SalixAgent.OAuthCredentials.origin_person(person.(subject, "x"))
     end
 
     binding = fn subject ->
@@ -2050,11 +2109,229 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert %{"text" => "drafting an answer"} =
              SalixAgent.DraftSurface.get(router_id, router_session)
 
+    # A tool the machine runs on its own is the turn's step, named as a
+    # Comma tool.
+    step =
+      Jason.encode!(%{
+        "type" => "cmft_draft",
+        "thread_key" => "cmft:router:" <> project.id,
+        "project_id" => project.id,
+        "agent_id" => router_id,
+        "status" => "working",
+        "preview" => "",
+        "step" => %{"name" => "Bash", "id" => "toolu_1"}
+      })
+
+    assert {:ok, sock} = StationSocket.handle_in({step, opcode: :text}, sock)
+
+    assert %{
+             "phase" => "execution",
+             "tool_name" => "env.exec",
+             "tool_call_id" => "toolu_1",
+             "runtime_kind" => "external"
+           } = SalixAgent.ActivitySurface.get_session(router_id, router_session)
+
     assert {:ok, _sock} = StationSocket.handle_in({draft.("idle"), opcode: :text}, sock)
+    assert SalixAgent.DraftSurface.get(router_id, router_session) == nil
+    assert SalixAgent.ActivitySurface.get_session(router_id, router_session) == nil
+  end
+
+  test "a refused input never moves a draft into its Conversation",
+       %{project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "draft-refused")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+
+    participant = %{
+      "actor_type" => "agent",
+      "agent_id" => router_id,
+      "payload" => %{"session_id" => router_session},
+      "role_label" => "router",
+      "state" => "active"
+    }
+
+    [conv_a, conv_b] =
+      for title <- ["Chat A", "Chat B"] do
+        {:ok, conv} =
+          SalixIM.ConversationServer.create_group_conversation(project.salix_group_id, %{
+            "title" => title,
+            "kind" => "user_chat",
+            "participants" => [participant]
+          })
+
+        conv["conversation_id"]
+      end
+
+    stage = fn conversation_id, source ->
+      Task.async(fn ->
+        SessionDelivery.stage(
+          router_id,
+          %{
+            source_message_id: source,
+            payload: %{
+              session_id: router_session,
+              kind: "user",
+              text: "hello " <> source,
+              trusted_origin: %{
+                "provider" => "internal",
+                "conversation_kind" => "user_chat",
+                "source_actor_type" => "user",
+                "agent_group_id" => project.salix_group_id,
+                "conversation_id" => conversation_id,
+                "participant_id" => "part_" <> source,
+                "message_id" => "msg_" <> source,
+                "source_message_id" => source
+              }
+            }
+          },
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+    end
+
+    # The station takes Chat A's input, then refuses Chat B's.
+    task_a = stage.(conv_a, "src_chat_a")
+    {sock, _frame} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task_a, :infinity)
+
+    task_b = stage.(conv_b, "src_chat_b")
+    sock = refuse_inbound_frame!(sock)
+    assert {:error, {:cmft_inbound_rejected, _}} = Task.await(task_b, :infinity)
+
+    draft = fn conversation_id ->
+      Jason.encode!(%{
+        "type" => "cmft_draft",
+        "thread_key" => "cmft:router:" <> project.id,
+        "project_id" => project.id,
+        "agent_id" => router_id,
+        "conversation_id" => conversation_id,
+        "status" => "working",
+        "preview" => "answering A"
+      })
+    end
+
+    # A's draft stays in Chat A.
+    assert {:ok, sock} = StationSocket.handle_in({draft.(conv_a), opcode: :text}, sock)
+
+    assert %{
+             "text" => "answering A",
+             "conversation_id" => ^conv_a,
+             "participant_id" => "part_src_chat_a",
+             "source_message_ids" => ["src_chat_a"]
+           } = SalixAgent.DraftSurface.get(router_id, router_session)
+
+    # A report for Chat B, whose input no machine took, shows no draft text
+    # there.
+    SalixAgent.DraftSurface.clear(router_id, router_session, %{
+      "response_identity" =>
+        SalixAgent.DraftSurface.get(router_id, router_session)["response_key"]
+    })
+
+    assert {:ok, _sock} = StationSocket.handle_in({draft.(conv_b), opcode: :text}, sock)
     assert SalixAgent.DraftSurface.get(router_id, router_session) == nil
   end
 
-  test "a Router on CMFT never fills its Session's input queue",
+  test "a Router draft that names no Conversation shows no draft text",
+       %{project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "draft-unnamed")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+
+    participant = %{
+      "actor_type" => "agent",
+      "agent_id" => router_id,
+      "payload" => %{"session_id" => router_session},
+      "role_label" => "router",
+      "state" => "active"
+    }
+
+    [conv_a, conv_b] =
+      for title <- ["Chat C", "Chat D"] do
+        {:ok, conv} =
+          SalixIM.ConversationServer.create_group_conversation(project.salix_group_id, %{
+            "title" => title,
+            "kind" => "user_chat",
+            "participants" => [participant]
+          })
+
+        conv["conversation_id"]
+      end
+
+    stage = fn conversation_id, source ->
+      Task.async(fn ->
+        SessionDelivery.stage(
+          router_id,
+          %{
+            source_message_id: source,
+            payload: %{
+              session_id: router_session,
+              kind: "user",
+              text: "hello " <> source,
+              trusted_origin: %{
+                "provider" => "internal",
+                "conversation_kind" => "user_chat",
+                "source_actor_type" => "user",
+                "agent_group_id" => project.salix_group_id,
+                "conversation_id" => conversation_id,
+                "participant_id" => "part_" <> source,
+                "message_id" => "msg_" <> source,
+                "source_message_id" => source
+              }
+            }
+          },
+          cmft_check: true,
+          online_station_ids: [station.id]
+        )
+      end)
+    end
+
+    # The station takes Chat A's input, then Chat B's.
+    task_a = stage.(conv_a, "src_chat_c")
+    {sock, _frame} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task_a, :infinity)
+
+    task_b = stage.(conv_b, "src_chat_d")
+    {sock, _frame} = accept_inbound_frame!(sock)
+    assert {:ok, :committed, []} = Task.await(task_b, :infinity)
+
+    draft = fn fields ->
+      Jason.encode!(
+        Map.merge(
+          %{
+            "type" => "cmft_draft",
+            "thread_key" => "cmft:router:" <> project.id,
+            "project_id" => project.id,
+            "agent_id" => router_id,
+            "status" => "working",
+            "preview" => "answering"
+          },
+          fields
+        )
+      )
+    end
+
+    # A late draft of Chat A's turn that names no Conversation writes no
+    # text into Chat B, the thread's latest input; the activity line still
+    # shows the Router composing.
+    assert {:ok, sock} = StationSocket.handle_in({draft.(%{}), opcode: :text}, sock)
+    assert SalixAgent.DraftSurface.get(router_id, router_session) == nil
+
+    assert %{"status" => "running"} =
+             SalixAgent.ActivitySurface.get_session(router_id, router_session)
+
+    # Named, Chat B's draft shows there.
+    assert {:ok, _sock} =
+             StationSocket.handle_in(
+               {draft.(%{"conversation_id" => conv_b}), opcode: :text},
+               sock
+             )
+
+    assert %{"conversation_id" => ^conv_b, "source_message_ids" => ["src_chat_d"]} =
+             SalixAgent.DraftSurface.get(router_id, router_session)
+  end
+
+  test "a Router on CMFT never queues an input in its Session",
        %{project: project, router: router} do
     {station, sock} = setup_cmft_station!(project, "queue")
     previous = SystemsRuntime.get_env(:salix_agent, :session_input_queue_limit)
@@ -2088,9 +2365,7 @@ defmodule CommaWeb.CmftV2ParityTest do
       sock
     end)
 
-    {:ok, session} = SalixAgent.InternalSessionStore.read(router_id, router_session)
-    assert SalixAgent.InternalSession.query(session, :input_queue_length) == 0
-    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+    assert_no_session_state!(router_id, router_session)
   end
 
   test "CMFT-forwarded delivery drops provider_reply_obligation so the cloud Router is never woken",
@@ -2138,13 +2413,11 @@ defmodule CommaWeb.CmftV2ParityTest do
     {_sock, _frame} = accept_inbound_frame!(sock)
     assert {:ok, :committed, []} = Task.await(task, :infinity)
 
-    {:ok, session} = SalixAgent.InternalSessionStore.read(router_id, router_session)
-    refute SalixAgent.InternalSession.pending_obligations?(session)
-    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
-    assert SalixAgent.InternalSession.work_reasons(session) == []
+    # The Session holds no obligation, input or work for the cloud loop.
+    assert_no_session_state!(router_id, router_session)
   end
 
-  test "StationMcp awaits zero-wait async_running tool completion and never arms cloud auto_wait",
+  test "a StationMcp tool call answers with its settled result and never arms cloud auto_wait",
        %{project: project, router: router} do
     {station, sock} = setup_cmft_station!(project, "mcp-await")
     router_id = router.salix_agent_id
@@ -2224,9 +2497,7 @@ defmodule CommaWeb.CmftV2ParityTest do
     err_text = err_result |> Map.fetch!("content") |> hd() |> Map.fetch!("text")
     refute String.contains?(err_text, "async_running"), inspect(err_result)
 
-    {:ok, session} = SalixAgent.InternalSessionStore.read(router_id, router_session)
-    assert SalixAgent.InternalSession.get(session, :wait) == nil
-    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+    assert_no_session_state!(router_id, router_session)
   end
 
   test "Slack inbound with provider_reply_obligation + real im_api.slack.reply_message via StationMcp sends exactly 1 reply and 0 cloud rounds past 20s auto_wait",
@@ -2373,103 +2644,407 @@ defmodule CommaWeb.CmftV2ParityTest do
     refute_received {:unexpected_cloud_llm_call, _, _}
     refute_received {:slack_http_post, _, _}
 
-    {:ok, session} = SalixAgent.InternalSessionStore.read(router_id, router_session)
-    refute SalixAgent.InternalSession.pending_obligations?(session)
-    assert SalixAgent.InternalSession.get(session, :wait) == nil
-    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+    assert_no_session_state!(router_id, router_session)
   end
 
-  test "StationMcp tool call against a cold passivated session actor starts it with process_on_init: false and runs 0 cloud rounds",
-       %{project: project, router: router} do
-    {station, sock} = setup_cmft_station!(project, "cold-actor")
+  test "a dispatch token's MCP calls read no Session and start no Session actor: sends, workspace writes and batches resolve from the token and the inputs' provenance",
+       %{org: org, project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "direct")
     router_id = router.salix_agent_id
     router_session = router_session!(router_id)
 
     SystemsRuntime.put_env(:salix_agent, :llm, NoCloudLlm)
     SystemsRuntime.delete_env(:comma_web, :station_mcp_executor)
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_tools_fn)
 
-    SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn _ctx ->
-      [%{"name" => "fs.list_files", "description" => "List files", "input_schema" => %{}}]
-    end)
+    connect_id =
+      "sl_cmft_direct_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
 
-    task =
-      Task.async(fn ->
-        SessionDelivery.stage(
-          router_id,
-          %{
-            source_message_id: "src_cold_actor_1",
-            payload: %{
-              session_id: router_session,
-              kind: "user",
-              text: "cold actor check",
-              trusted_origin: %{
-                "provider" => "internal",
-                "source_message_id" => "src_cold_actor_1"
-              }
-            }
-          },
-          cmft_check: true,
-          online_station_ids: [station.id]
-        )
-      end)
+    now_ms = SystemsClock.system_time(:millisecond)
 
-    {_sock, frame} = accept_inbound_frame!(sock)
-    assert {:ok, :committed, []} = Task.await(task, :infinity)
-    token = frame["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
-
-    # Passivate the session actor so execute_bound_tool must start it cold.
-    actor_key = SalixAgent.InternalSessionActor.key(router_id, router_session)
-
-    stopped_pid =
-      case SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key) do
-        [{pid, _}] ->
-          :ok = GenServer.stop(pid, :normal)
-          pid
-
-        [] ->
-          nil
-      end
-
-    Enum.reduce_while(1..200, :ok, fn _, _ ->
-      if SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key) == [] do
-        {:halt, :ok}
-      else
-        :erlang.yield()
-        {:cont, :ok}
-      end
-    end)
-
-    assert [] == SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key)
-
-    resp =
-      mcp_req(
-        station,
+    {:ok, _} =
+      SalixStore.CasRecord.create(
+        SalixStore.Keys.ctl_im_connect(project.salix_group_id, connect_id),
         %{
-          "jsonrpc" => "2.0",
-          "id" => 1,
-          "method" => "tools/call",
-          "params" => %{"name" => "fs__list_files", "arguments" => %{"prefix" => "/"}}
-        },
-        token: token
+          "tenant_id" => org.salix_tenant_id,
+          "group_id" => project.salix_group_id,
+          "connect_id" => connect_id,
+          "provider" => "slack",
+          "workspace_id" => "T_CMFT_DIRECT",
+          "workspace_name" => "CMFT direct",
+          "bot_token" => "xoxb-cmft-direct",
+          "granted_bot_scopes" => ["chat:write"],
+          "oauth_completed_at" => now_ms,
+          "created_at" => now_ms,
+          "updated_at" => now_ms
+        }
       )
 
-    assert resp.status == 200
-    result = Jason.decode!(resp.resp_body)["result"]
-    refute result["isError"], inspect(result)
-    text = result |> Map.fetch!("content") |> hd() |> Map.fetch!("text")
-    refute String.contains?(text, "async_running"), inspect(result)
+    test_pid = SystemsRuntime.Proc.self()
 
-    assert [{started_pid, _}] = SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key)
-    assert started_pid != stopped_pid
-    _ = :sys.get_state(started_pid)
+    # The provider call runs in the tool's process: it sees the tool context
+    # the send was made with (reply sources, `reply_origin`, the person).
+    Req.Test.stub(:cmft_slack_direct_stub, fn conn ->
+      {:ok, raw_body, conn} = Plug.Conn.read_body(conn)
+      form = URI.decode_query(raw_body)
+      context = SalixIM.Provider.current_tool_context()
+      SystemsRuntime.Proc.send(test_pid, {:slack_post, form, context})
+      Req.Test.json(conn, %{"ok" => true, "channel" => form["channel"], "ts" => "1700000001.1"})
+    end)
 
+    Req.Test.set_req_test_to_shared()
+
+    SystemsRuntime.put_env(:salix_im, :slack_req_options,
+      plug: {Req.Test, :cmft_slack_direct_stub}
+    )
+
+    origin = fn source, thread ->
+      %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "source_message_id" => source,
+        "provider_context" => %{
+          "connect_id" => connect_id,
+          "channel_id" => "C_DIRECT",
+          "thread_ts" => thread
+        }
+      }
+    end
+
+    # Two inputs in one thread, one in another; each frame's token signs its own.
+    [_token_a, token_b, _token_c] =
+      for {source, thread} <- [{"src_da", "T1"}, {"src_db", "T1"}, {"src_dc", "T2"}] do
+        task =
+          Task.async(fn ->
+            SessionDelivery.stage(
+              router_id,
+              %{
+                source_message_id: source,
+                payload: %{
+                  session_id: router_session,
+                  kind: "user",
+                  text: "hello " <> source,
+                  trusted_origin: origin.(source, thread)
+                }
+              },
+              cmft_check: true,
+              online_station_ids: [station.id]
+            )
+          end)
+
+        {_sock, frame} = accept_inbound_frame!(sock)
+        assert {:ok, :committed, []} = Task.await(task, :infinity)
+        frame["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+      end
+
+    {:ok, %{origin: signed_origin}} = CmftMcpToken.verify(token_b)
+    assert signed_origin == origin.("src_db", "T1")
+
+    # No Session actor runs: none may start for the calls below.
+    actor_key = SalixAgent.InternalSessionActor.key(router_id, router_session)
+
+    case SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key) do
+      [{pid, _}] -> :ok = GenServer.stop(pid, :normal)
+      [] -> :ok
+    end
+
+    Enum.reduce_while(1..200, :ok, fn _, _ ->
+      if SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key) == [],
+        do: {:halt, :ok},
+        else: {:cont, :erlang.yield()}
+    end)
+
+    session_reads = :counters.new(1, [])
+    handler = {__MODULE__, :session_reads}
+
+    :telemetry.attach(
+      handler,
+      [:salix_store, :repo, :query],
+      fn _event, _measurements, metadata, counter ->
+        if (metadata.query || "") =~ ~r/\bsalix_session(s|_records)\b/ and
+             router_session in List.wrap(metadata[:params]),
+           do: :counters.add(counter, 1, 1)
+      end,
+      session_reads
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    rpc = fn token, id, method, params ->
+      resp =
+        mcp_req(
+          station,
+          %{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params},
+          token: token
+        )
+
+      assert resp.status == 200, resp.resp_body
+      Jason.decode!(resp.resp_body)["result"]
+    end
+
+    call_ok = fn token, name, args, meta ->
+      result =
+        rpc.(token, 1, "tools/call", %{"name" => name, "arguments" => args, "_meta" => meta})
+
+      refute result["isError"], inspect(result)
+      [%{"text" => text}] = result["content"]
+      text
+    end
+
+    listed = rpc.(token_b, 1, "tools/list", %{})
+    names = Enum.map(listed["tools"], & &1["name"])
+    assert "im_api__slack__reply_message" in names and "cft_vfs_write" in names
+
+    # A call whose `_meta` names no input answers the one its token signs:
+    # it acts for that input's sender, and a send without a destination goes
+    # to that input's thread (`reply_origin`), whatever else waits in the
+    # Router's Session (`src_dc`, another thread).
+    reply = %{
+      "connect_id" => connect_id,
+      "channel" => "C_DIRECT",
+      "thread_ts" => "T1",
+      "text" => "answer"
+    }
+
+    assert call_ok.(token_b, "im_api__slack__reply_message", reply, %{}) =~ "1700000001.1"
+    assert_received {:slack_post, %{"text" => "answer"}, context}
+    assert SalixStore.ActingPerson.origin(context) == origin.("src_db", "T1")
+
+    assert "src_db" in [
+             SalixStore.ActingPerson.source_message_id(context)
+             | List.wrap(context["source_message_ids"])
+           ]
+
+    assert context["reply_origin"] == origin.("src_db", "T1")
+
+    # A workspace write commits through the tool path; the file reads back.
+    write = %{"path" => "/notes/direct.md", "content" => "kept"}
+    _ = call_ok.(token_b, "fs__write_file", write, %{})
+    read = call_ok.(token_b, "cft_vfs_read", %{"path" => "/notes/direct.md"}, %{})
+    assert %{"content" => "kept"} = Jason.decode!(read)
+
+    # A batch the token signs one input of: the others' origins come from
+    # their stored provenance. One thread places the reply in it, with the
+    # latest origin; two threads place none; a foreign id adds nothing.
+    for {meta_ids, expected} <- [
+          {["src_da", "src_db"], origin.("src_db", "T1")},
+          {["src_da", "src_db", "src_dc"], nil},
+          {["src_db", "src_forged"], origin.("src_db", "T1")}
+        ] do
+      _ =
+        call_ok.(token_b, "im_api__slack__reply_message", reply, %{
+          "source_message_ids" => meta_ids
+        })
+
+      assert_received {:slack_post, _form, context}
+      assert context["reply_origin"] == expected, inspect(meta_ids)
+      assert SalixStore.ActingPerson.origin(context) == origin.("src_db", "T1")
+    end
+
+    assert :counters.get(session_reads, 1) == 0
+    assert [] == SystemsRuntime.Registry.lookup(SalixAgent.Registry, actor_key)
     refute_received {:unexpected_cloud_llm_call, _, _}
 
-    {:ok, session} = SalixAgent.InternalSessionStore.read(router_id, router_session)
-    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+    # A token signed without the origin (before it existed) for an input
+    # whose row kept no provenance (accepted before it was kept): the
+    # Session's current turn answers it, and this Session's is empty, so the
+    # call acts for nobody.
+    SalixStore.Repo.query!(
+      "UPDATE salix_session_input_dedupe SET provenance = NULL WHERE agent_id = $1 AND session_id = $2",
+      [router_id, router_session]
+    )
+
+    {:ok, v1_token, _} =
+      CmftMcpToken.sign(%{
+        tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        project_id: project.id,
+        agent_id: router_id,
+        cft_session_id: router_session,
+        role: "router",
+        station_id: station.id,
+        source_message_ids: ["src_dc"]
+      })
+
+    assert {:ok, %{origin: nil, source_message_ids: ["src_dc"]}} = CmftMcpToken.verify(v1_token)
+    _ = call_ok.(v1_token, "im_api__slack__reply_message", reply, %{})
+    assert_received {:slack_post, _form, context}
+    assert SalixStore.ActingPerson.origin(context) == nil
+    assert_no_session_state!(router_id, router_session)
+  end
+
+  test "a call whose provenance cannot be read is refused with provenance_unavailable and runs nothing",
+       %{org: org, project: project} do
+    {station, _sock} = setup_cmft_station!(project, "no-provenance")
+    worker_id = insert_worker!(org, project, "NoSession")
+
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_executor)
+
+    SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn _ctx ->
+      [%{"name" => "fs.write_file", "description" => "Write", "input_schema" => %{}}]
+    end)
+
+    # A station call without a token names no input: the Session's current
+    # turn answers it, and this Session does not exist.
+    resp =
+      mcp_req(station, %{
+        "jsonrpc" => "2.0",
+        "id" => 7,
+        "method" => "tools/call",
+        "params" => %{
+          "name" => "fs__write_file",
+          "arguments" => %{"path" => "/refused.md", "content" => "x"},
+          "_meta" => %{
+            "metadata" => %{
+              "agent_id" => worker_id,
+              "cft_session_id" => "ses1_0000000000000093001"
+            }
+          }
+        }
+      })
+
+    assert resp.status == 200
+
+    assert %{"id" => 7, "error" => %{"code" => -32_603, "message" => message}} =
+             Jason.decode!(resp.resp_body)
+
+    assert message =~ "provenance_unavailable"
+    assert {:error, _} = SalixAgent.FileBackend.stat(%{agent_id: worker_id}, "/refused.md")
   end
 
   # ── helpers ──────────────────────────────────────────────────────────
+
+  # A CMFT-run Session holds no state beyond its empty shell (stored once at
+  # its first accepted input): no message, queued input, wait, obligation or
+  # work, no record, input or archive row, and no Session actor runs for it.
+  test "a Router Task created while several people wait names its person; the card goes to that person's thread",
+       %{project: project, router: router} do
+    {station, sock} = setup_cmft_station!(project, "task-people")
+    router_id = router.salix_agent_id
+    router_session = router_session!(router_id)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, TaskIM)
+
+    origin = fn source, user, channel, thread ->
+      %{
+        "provider" => "slack",
+        "source_message_id" => source,
+        "source_actor_type" => "provider_user",
+        "agent_group_id" => project.salix_group_id,
+        "provider_context" => %{
+          "connect_id" => "sl_1",
+          "channel_id" => channel,
+          "thread_ts" => thread,
+          "message_ts" => thread,
+          "user_id" => user,
+          "event_type" => "app_mention"
+        }
+      }
+    end
+
+    # Two people mention the Router in different channels; the second input's
+    # frame refreshes the station's token, which signs only that input.
+    inputs = [
+      {"src_a", origin.("src_a", "U_A", "C_A", "1700000100.000100")},
+      {"src_b", origin.("src_b", "U_B", "C_B", "1700000200.000200")}
+    ]
+
+    {_sock, frames} =
+      Enum.reduce(inputs, {sock, []}, fn {source, trusted}, {sock, acc} ->
+        task =
+          Task.async(fn ->
+            SessionDelivery.stage(
+              router_id,
+              %{
+                source_message_id: source,
+                payload: %{
+                  session_id: router_session,
+                  kind: "user",
+                  text: "please look at " <> source,
+                  trusted_origin: trusted
+                }
+              },
+              cmft_check: true,
+              online_station_ids: [station.id]
+            )
+          end)
+
+        {sock, frame} = accept_inbound_frame!(sock)
+        assert {:ok, :committed, []} = Task.await(task, :infinity)
+        {sock, acc ++ [frame]}
+      end)
+
+    token = List.last(frames)["session_mcp"]["cft"]["headers"]["x-cmft-session-token"]
+
+    create = fn args ->
+      resp =
+        mcp_req(
+          station,
+          %{
+            "jsonrpc" => "2.0",
+            "id" => 1,
+            "method" => "tools/call",
+            "params" => %{
+              "name" => "cft_tool_call",
+              "arguments" => %{
+                "name" => "im_api.internal.task.create",
+                "arguments" =>
+                  Map.merge(%{"connect_id" => "internal", "title" => "t", "content" => "c"}, args)
+              },
+              # The station names every input of its turn.
+              "_meta" => %{"source_message_ids" => ["src_a", "src_b"]}
+            }
+          },
+          token: token
+        )
+
+      Jason.decode!(resp.resp_body)["result"]
+    end
+
+    no_effect = fn ->
+      refute_received {:task_im, "internal.task.create", _}
+      refute_received {:task_im, "slack.post_task_card", _}
+    end
+
+    # Named for nobody while two people wait: refused, no Task, no card.
+    assert %{"isError" => true, "content" => [%{"text" => refused}]} = create.(%{})
+    assert refused =~ "acting_source_required"
+    no_effect.()
+
+    # The person the token does not sign, and an id the Session never got:
+    # refused, nothing created or posted.
+    for source <- ["src_a", "src_forged"] do
+      assert %{"isError" => true} = create.(%{"source_message_id" => source}), source
+      no_effect.()
+    end
+
+    # Named for the signed person: the Task is created and its card goes to
+    # that person's thread, never to the other person's.
+    assert %{"isError" => false} = create.(%{"source_message_id" => "src_b"})
+    assert_received {:task_im, "internal.task.create", _}
+    assert_received {:task_im, "slack.post_task_card", card}
+    assert %{"channel" => "C_B", "thread_ts" => "1700000200.000200"} = card["params"]
+    no_effect.()
+  end
+
+  defp assert_no_session_state!(agent_id, session_id) do
+    {:ok, session} = SalixAgent.InternalSessionStore.read(agent_id, session_id)
+    assert SalixAgent.InternalSession.get(session, :messages) == []
+    assert SalixAgent.InternalSession.query(session, :input_queue_length) == 0
+    assert SalixAgent.InternalSession.get(session, :wait) == nil
+    refute SalixAgent.InternalSession.pending_obligations?(session)
+    refute SalixAgent.InternalSession.has_unprocessed_stable_work?(session)
+    assert SalixAgent.InternalSession.work_reasons(session) == []
+
+    for table <- ~w(salix_session_records salix_session_archives salix_session_inputs) do
+      assert %{rows: [[0]]} =
+               SalixStore.Repo.query!(
+                 "SELECT count(*) FROM #{table} WHERE agent_id = $1 AND session_id = $2",
+                 [agent_id, session_id]
+               )
+    end
+
+    refute SalixAgent.InternalSessionActor.running?(agent_id, session_id)
+  end
 
   defp setup_cmft_station!(project, label) do
     {:ok, sbx} = Cmft.create_sandbox(project.id, %{"cloud_origin" => @origin})
@@ -2524,6 +3099,29 @@ defmodule CommaWeb.CmftV2ParityTest do
       )
 
     {sock, frame}
+  end
+
+  defp refuse_inbound_frame!(sock) do
+    {ref, pid, frame} =
+      SystemsRuntime.Proc.receive do
+        {:comma_station_channel_inbound, r, p, f} -> {r, p, f}
+      end
+
+    {:push, {:text, _}, sock} =
+      StationSocket.handle_info({:comma_station_channel_inbound, ref, pid, frame}, sock)
+
+    {:ok, sock} =
+      StationSocket.handle_in(
+        {Jason.encode!(%{
+           "type" => "channel_inbound_ack",
+           "id" => frame["id"],
+           "ok" => false,
+           "error" => "busy"
+         }), opcode: :text},
+        sock
+      )
+
+    sock
   end
 
   defp call(station, name, args) do

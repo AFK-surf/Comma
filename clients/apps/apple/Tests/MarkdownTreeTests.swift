@@ -92,21 +92,38 @@ final class MarkdownTreeTests: XCTestCase {
     /// `CommaTheme.bgPrimary` in dark mode.
     private static let background = (red: 0x0F, green: 0x0F, blue: 0x10)
 
-    /// Scrolled to its start, middle or end, the table's view stays inside the bubble's rounded corners.
-    func testAWideTableStaysInsideTheBubbleCornersWhileItScrolls() async throws {
-        let page = try TablePage(tree: Self.wideTable)
+    /// Scrolled to its start, middle or end, the table spans full width (ignoring the bubble trailing inset) and
+    /// stays inside its own 12pt rounded border without an outer bubble shell.
+    func testAWideTableStaysInsideItsRoundedCornersWhileItScrolls() async throws {
+        let page = try TablePage(tree: Self.wideTable, trailingBubbleInset: 42)
         defer { page.close() }
-        let scroll = try XCTUnwrap(page.horizontalScroll, "A table wider than the bubble scrolls")
+        let scroll = try XCTUnwrap(page.horizontalScroll, "A table wider than the row scrolls")
         let end = scroll.contentSize.width - scroll.bounds.width
         XCTAssertGreaterThan(end, 100)
         for offset in [0, end / 2, end] {
             scroll.contentOffset.x = offset
             let bitmap = try await page.capture()
-            let bubble = page.frame(of: scroll).insetBy(dx: -4, dy: -4)
-            XCTAssertEqual(bubble.width, 340, accuracy: 0.5)
-            let stray = bitmap.strayPixels(around: bubble, radius: CommaTheme.bubbleRadius, background: Self.background)
-            XCTAssertEqual(stray.count, 0, "Pixels outside the bubble's corners at offset \(offset): \(stray.prefix(4))")
+            let table = page.frame(of: scroll)
+            XCTAssertEqual(table.width, 340, accuracy: 0.5)
+            let stray = bitmap.strayPixels(around: table, radius: 12, background: Self.background)
+            XCTAssertEqual(stray.count, 0, "Pixels outside the table's corners at offset \(offset): \(stray.prefix(4))")
         }
+    }
+
+    /// A small table stays compact at its natural width instead of stretching empty gaps across the row.
+    func testACompactTableSizesNaturallyWithoutStretching() async throws {
+        let compactTree = #"""
+        [["table",[["tr",[["td",["A"],{"header":true,"align":"left"}],["td",["B"],{"header":true,"align":"left"}]]],
+        ["tr",[["td",["1"],{"align":"left"}],["td",["2"],{"align":"left"}]]]]]]
+        """#
+        let page = try TablePage(tree: compactTree, trailingBubbleInset: 42)
+        defer { page.close() }
+        XCTAssertNil(page.horizontalScroll, "A compact table should not scroll horizontally")
+        let bitmap = try await page.capture()
+        // Columns stay near their 60pt + 24pt natural width (~168pt), leaving only background pixels on the trailing third
+        // (neither text nor table border/header fill stretches across the 340pt row).
+        let trailingInk = bitmap.nonBackgroundPixels(x: 240 ... 355, y: 20 ... 160, background: Self.background)
+        XCTAssertTrue(trailingInk.isEmpty, "Compact table card should not stretch into the trailing third of a 340pt row")
     }
 
     /// A cell longer than the widest column wraps onto more lines instead of ending in an ellipsis, and a short cell in
@@ -132,7 +149,7 @@ final class MarkdownTreeTests: XCTestCase {
     let window: UIWindow
     let original: UIWindow?
 
-    init(tree json: String, dark: Bool = true) throws {
+    init(tree json: String, dark: Bool = true, trailingBubbleInset: CGFloat = 0) throws {
         let tree = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? NSArray)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         original = scene.windows.first(where: \.isKeyWindow)
@@ -140,7 +157,8 @@ final class MarkdownTreeTests: XCTestCase {
         window.frame = scene.coordinateSpace.bounds
         window.overrideUserInterfaceStyle = dark ? .dark : .light
         window.rootViewController = UIHostingController(rootView: VStack(alignment: .leading) {
-            MarkdownBubbles(tree: tree, parts: [], tail: false).frame(width: 340, alignment: .leading)
+            MarkdownBubbles(tree: tree, parts: [], tail: false, trailingBubbleInset: trailingBubbleInset)
+                .frame(width: 340, alignment: .leading)
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -242,5 +260,21 @@ private struct Bitmap {
             if let last = lines.last, row - last.upperBound <= 2 { lines[lines.count - 1] = last.lowerBound ... row } else { lines.append(row ... row) }
         }
         return lines.map { CGFloat($0.lowerBound) / scale ... CGFloat($0.upperBound + 1) / scale }
+    }
+
+    /// Pixels in a region that differ from `background` (catches stretched table borders and header fills, not only text).
+    func nonBackgroundPixels(x: ClosedRange<CGFloat>, y: ClosedRange<CGFloat>,
+                             background: (red: Int, green: Int, blue: Int)) -> [CGPoint] {
+        var found: [CGPoint] = []
+        for row in Int(y.lowerBound * scale) ..< Int(y.upperBound * scale) {
+            for column in Int(x.lowerBound * scale) ..< Int(x.upperBound * scale) {
+                let (red, green, blue) = pixel(column, row)
+                if abs(red - background.red) > 3 || abs(green - background.green) > 3 || abs(blue - background.blue) > 3 {
+                    found.append(CGPoint(x: (CGFloat(column) + 0.5) / scale, y: (CGFloat(row) + 0.5) / scale))
+                    if found.count >= 8 { return found }
+                }
+            }
+        }
+        return found
     }
 }

@@ -90,8 +90,19 @@ def acceptable (result : Term) : KernelM Bool := do
   if ← userReportable result then return true
   return !(← modelOnly result) && !(← failureResult result)
 
+/-- A runtime failure notice's own result: the notice is the runtime's send,
+settled with its stopped activation (`guardSettlement`), and never repaired by
+the model, so it neither opens nor uses a repair. -/
+def runtimeNoticeResult (result : Term) : KernelM Bool := do
+  if !result.isMap then return false
+  let prefix_ := "runtime-failure-reply:".toUTF8.toList
+  let starts := fun (value : Term) => match value with
+    | .binary raw => prefix_.isPrefixOf raw.toList
+    | _ => false
+  return starts (← stringValue result "id") || starts (← stringValue result "tool_call_id")
+
 def transition (phase : Term) (all : List Term) : KernelM Term := do
-  let results ← all.filterM (fun result => return !(← runtimeMessageCall result))
+  let results ← all.filterM (fun result => return !(← runtimeMessageCall result) && !(← runtimeNoticeResult result))
   if phase == a "clean" then
     let privateResults ← results.mapM privateResult
     return if privateResults.any id then .tuple [a "required", i 0] else a "none"
@@ -323,20 +334,89 @@ def silentBackgroundSettle (state : Term) (silent : Bool) : KernelM Bool := do
   if integerValue count > 0 then return false
   backgroundOnlyActivation state
 
+/-- The person entries of an open ledger (not owed Task cards). -/
+def peopleOf (open_ : List Term) : List Term :=
+  open_.filter (fun entry => obligationValue entry "kind" != b "task_card")
+
+/-- The people a deliberate silence declines: those it names by a source, or
+the only one when it names none. With several people and no names it declines
+nobody, so each of them is still decided on. -/
+def silencedEntries (people named : List Term) : List Term :=
+  if named.isEmpty then (if people.length == 1 then people else [])
+  else people.filter (fun entry => (wrap (obligationValue entry "source_message_ids")).any (named.contains ·))
+
+/-- A deliberate silence that names some of an entry's requests declines only
+those: the entry stays open for the rest (`remainingEntry`). -/
+def declinedAs (sid key ids : Term) : Term :=
+  .map [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", sid),
+    (b "obligation_key", key), (b "outcome", b "declined"), (b "source_message_ids", ids)]
+
+/-- The entries a silence closes whole: every request it names is theirs. -/
+def fullyDeclined (named : List Term) (silenced : List Term) : List Term :=
+  if named.isEmpty then silenced
+  else silenced.filter (fun entry => (wrap (obligationValue entry "source_message_ids")).all (named.contains ·))
+
+/-- The requests of `entry` a silence declines: those it names; all of them
+when it names none. -/
+def declinedIds (named : List Term) (entry : Term) : Term :=
+  let sources := wrap (obligationValue entry "source_message_ids")
+  list (if named.isEmpty then sources else sources.filter (named.contains ·))
+
+/-- The outcome `declined` of each request a silence names (the rest of its
+entry stays open), then the fact that records the decision: which people the
+model deliberately left without a reply. -/
+def declinedEvents (sessionId : Term) (named open_ : List Term) : List Term :=
+  open_.map (fun entry => declinedAs sessionId (entry.get (b "key")) (declinedIds named entry)) ++
+  (if open_.isEmpty then [] else [Term.map [(b "type", b "session_event"), (b "session_id", sessionId),
+    (b "kind", b "activation_sources_declined"), (b "source", b "internal_runtime"),
+    (b "event", .map [(b "obligation_keys", list (open_.map (fun entry => entry.get (b "key")))),
+      (b "source_message_ids", list (open_.flatMap (fun entry => wrap (obligationValue entry "source_message_ids"))))])]])
+
+/-- The model ended the turn `blocked` at `hwm` while people waited. -/
+def blockedFact (sessionId hwm : Term) : Term :=
+  .map [(b "type", b "session_event"), (b "session_id", sessionId),
+    (b "kind", b "turn_blocked"), (b "event", .map [(b "assistant_id", hwm)])]
+
+/-- The guidance an `end_turn` gets while visible-reply repair is still open. -/
+def repairGuidance : String :=
+  "A private tool failure occurred in this activation, so end_turn cannot settle yet. " ++
+  "Do not call end_turn again immediately: first run a clean tool call (retry, inspect, " ++
+  "or send a clean user-facing reply without exposing internal diagnostics), then call end_turn once it succeeds."
+
+/-- The guidance an `end_turn` gets while people of the activation still wait. -/
+def waitingGuidance : String :=
+  "These people in this activation have no reply yet, and no Task carries their request (`waiting`). " ++
+  "Ending the turn does not continue their requests later. Reply to each of them (end_turn's reply answers one), " ++
+  "or create a Task for a request with im_api.internal.task.create naming its source_message_id. " ++
+  "To leave someone deliberately without a reply, end with no_reply: true and name each such person's " ++
+  "source_message_id in declined_source_message_ids; a bare no_reply declines only the single person waiting. " ++
+  "Use outcome=blocked with a reason when nothing can progress: each of them then gets a runtime notice. " ++
+  "A Task card that is owed must be posted."
+
 def outputPreparation (state args : Term) : KernelM Term := do
-  let (phase, terminal, silent) ← match args with
-    | .tuple [phase, terminal] => pure (phase, terminal, false)
-    | .tuple [phase, terminal, silent] => pure (phase, terminal, silent.truthy)
+  let (phase, terminal, silent, named) ← match args with
+    | .tuple [phase, terminal] => pure (phase, terminal, false, [])
+    | .tuple [phase, terminal, silent] => pure (phase, terminal, silent.truthy, [])
+    | .tuple [phase, terminal, silent, named] => pure (phase, terminal, silent.truthy, wrap named)
     | _ => fail "function_clause"
   let repair := required phase
   let silentSettle ← if repair && terminal == b "done" then silentBackgroundSettle state silent
     else pure false
   let blockedByRepair := repair && !silentSettle
-  let count ← ReplyQuery.blockingObligationCount state
+  let cards := Int.ofNat (← cardCount state)
+  let people := peopleOf (← ledgerOpen state)
+  let silenced := if silent then silencedEntries people named else []
+  let count := if terminal == b "blocked" then cards
+    else cards + Int.ofNat people.length - Int.ofNat (fullyDeclined named silenced).length
+  let waiting ← ledgerWaiting state
   let body := if terminal == nil then nil
-    else if blockedByRepair then .map [(b "status", b "not_settled"), (b "reason", b "repair_required")]
-    else if integerValue count > 0 then .map [(b "status", b "not_settled"),
-      (b "reason", b "provider_reply_required"), (b "pending_count", count)]
+    else if blockedByRepair then .map [(b "status", b "not_settled"),
+      (b "reason", b "repair_required"), (b "guidance", b repairGuidance)]
+    else if count > 0 then .map [(b "status", b "not_settled"),
+      (b "reason", b "provider_reply_required"), (b "pending_count", i count),
+      (b "waiting", waiting), (b "guidance", b waitingGuidance)]
+    else if terminal == b "blocked" && !people.isEmpty then .map [(b "status", b "accepted"), (b "outcome", terminal),
+      (b "notice", b "Each person still waiting gets a runtime notice that this request could not be completed.")]
     else .map [(b "status", b "accepted"), (b "outcome", terminal)]
   return .tuple [body, list (if blockedByRepair then [] else [a "draft_clear"])]
 
@@ -349,13 +429,26 @@ def finishOutput (state args : Term) : KernelM Term := do
     list [.tuple [a "hwm", hwm]], .map [(a "outcome", outcome), (a "effects", list effects),
       (a "onboarding?", Term.bool onboarding)]]
   if !required phase then
-    let rejected := terminal.truthy && integerValue (← ReplyQuery.blockingObligationCount state) > 0
+    let silent := terminal == a "silent" || (match terminal with | .tuple [.atom "silent", _] => true | _ => false)
+    let named := match terminal with | .tuple [_, ids] => wrap ids | _ => []
+    let cards := Int.ofNat (← cardCount state)
+    let open_ ← ledgerOpen state
+    let people := peopleOf open_
+    let silenced := if silent then silencedEntries people named else []
+    let declined := declinedEvents sessionId named silenced
+    -- A blocked turn leaves its people to the runtime notice, one per person.
+    if terminal == a "blocked" && !people.isEmpty && cards == 0 then
+      return result (base ++ [blockedFact sessionId hwm, idle]) (a "dispose") [] false
+    let pending := if terminal == a "blocked" then cards
+      else cards + Int.ofNat people.length - Int.ofNat (fullyDeclined named silenced).length
+    let rejected := terminal.truthy && pending > 0
     let settled := terminal.truthy && !rejected
     let settlement := if settled then .map [(b "type", b "ack"), (b "session_id", sessionId),
       (b "last_ack_message_id", hwm)] else unsettled
-    return result (base ++ [settlement, idle]) (if settled then a "completed" else a "check_progress")
+    return result (base ++ declined ++ [settlement, idle]) (if settled then a "completed" else a "check_progress")
       (if rejected then [.tuple [a "report", a "provider_reply_obligation_rejection"]] else []) (!settled)
-  if ← silentBackgroundSettle state (terminal == a "silent") then
+  if ← silentBackgroundSettle state (terminal == a "silent" ||
+      (match terminal with | .tuple [.atom "silent", _] => true | _ => false)) then
     let ack := Term.map [(b "type", b "ack"), (b "session_id", sessionId), (b "last_ack_message_id", hwm)]
     let events := base ++ (← transitionEvents (a "completed") sessionId hwm) ++ [ack, idle]
     return result events (a "completed") [] false

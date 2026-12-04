@@ -180,6 +180,70 @@ describe("useUsageBillingCategory in a team workspace", () => {
   });
 });
 
+describe("useUsageBillingCategory in a team workspace funded without seats", () => {
+  it("shows no seat count when the org bought no seats", async () => {
+    const { container } = renderBilling([], {
+      managed_by_org: true,
+      org_name: "Acme",
+      team_pool: {
+        org_name: "Acme",
+        purchased_seats: 0,
+        pool_total_credits: 100_000_000,
+        pool_used_credits: 40_000_000,
+        pool_remaining_credits: 60_000_000,
+        member_cap_credits: 20_000_000,
+        member_used_credits: 5_000_000,
+        member_remaining_credits: 15_000_000,
+        period_end: "2026-12-31T00:00:00Z",
+      },
+    });
+    expect(await screen.findByText("Managed by Acme")).toBeVisible();
+    const facts = [...container.querySelectorAll('[data-slot="team-usage-facts"]')].map(
+      (row) => [...row.children].map((fact) => fact.textContent)
+    );
+    expect(facts[1]).toEqual([
+      "$60 remaining in pool",
+      expect.stringMatching(/^Resets /u),
+    ]);
+  });
+});
+
+describe("useUsageBillingCategory in a team workspace past the member's soft cap", () => {
+  it("says how far past the cap, the period's dates and the pool's prepaid credits", async () => {
+    const { container } = renderBilling([], {
+      managed_by_org: true,
+      org_name: "Acme",
+      current_credits: 0,
+      team_pool: {
+        org_name: "Acme",
+        pool_total_credits: 100_000_000,
+        pool_used_credits: 40_000_000,
+        pool_remaining_credits: 60_000_000,
+        pool_prepaid_credits: 25_000_000,
+        member_cap_credits: 50_000_000,
+        member_used_credits: 65_000_000,
+        member_remaining_credits: 0,
+        period_start: "2026-11-18T00:00:00Z",
+        period_end: "2026-12-18T00:00:00Z",
+      },
+    });
+    expect(await screen.findByText("Managed by Acme")).toBeVisible();
+    // The real amount used, not a clamped one.
+    expect(screen.getAllByText("$65 / $50").length).toBeGreaterThan(0);
+    const facts = [...container.querySelectorAll('[data-slot="team-usage-facts"]')].map(
+      (row) => [...row.children].map((fact) => fact.textContent)
+    );
+    expect(facts).toEqual([
+      ["$15 over cap", "Period Nov 18, 2026 – Dec 18, 2026"],
+      [
+        "$60 remaining in pool",
+        "Includes $25 prepaid",
+        expect.stringMatching(/^Resets /u),
+      ],
+    ]);
+  });
+});
+
 describe("useUsageBillingCategory in a team workspace with an empty pool", () => {
   it("says the shared pool has no credits instead of leaving the section out", async () => {
     renderBilling([], {

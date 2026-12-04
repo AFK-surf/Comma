@@ -321,7 +321,10 @@ defmodule CommaWeb.CollaborationTest do
     end
 
     origin = fn id ->
-      %{group_id: group_id, trusted_origin: %{"conversation_id" => task_id, "message_id" => id}}
+      %{
+        group_id: group_id,
+        acting: {:person, %{"conversation_id" => task_id, "message_id" => id}, nil}
+      }
     end
 
     assert SalixIM.CollaborationCommand.host_command?(
@@ -636,8 +639,7 @@ defmodule CommaWeb.CollaborationTest do
     )
     |> expect_status(200)
 
-    for job <- all_enqueued(worker: CommaWeb.CollaborationNotice),
-        do: assert(:ok = perform_job(CommaWeb.CollaborationNotice, job.args))
+    drain_notices!()
 
     {:ok, home_messages} =
       SalixIM.Conversations.list_group_conversation_messages(
@@ -672,8 +674,7 @@ defmodule CommaWeb.CollaborationTest do
     req(member, :post, "/v1/comma/collaborations/#{member_invite}/leave") |> expect_status(200)
     req(other, :post, "/v1/comma/collaborations/#{invites.(other)}/decline") |> expect_status(200)
 
-    for job <- all_enqueued(worker: CommaWeb.CollaborationNotice),
-        do: assert(:ok = perform_job(CommaWeb.CollaborationNotice, job.args))
+    drain_notices!()
 
     {:ok, said} =
       SalixIM.Conversations.list_group_conversation_messages(
@@ -700,8 +701,7 @@ defmodule CommaWeb.CollaborationTest do
     assert inspect(said) =~ "This is its status only"
 
     # A retried notice is the same one.
-    for job <- all_enqueued(worker: CommaWeb.CollaborationNotice),
-        do: assert(:ok = perform_job(CommaWeb.CollaborationNotice, job.args))
+    drain_notices!()
 
     {:ok, again} =
       SalixIM.Conversations.list_group_conversation_messages(
@@ -1148,6 +1148,22 @@ defmodule CommaWeb.CollaborationTest do
     }
 
   # Who left or was taken out, as the Task's product events say.
+  # Runs every queued notice job, then the jobs those queued (a status change
+  # queues one job per person to tell), until none is new.
+  defp drain_notices!(done \\ MapSet.new()) do
+    case Enum.reject(
+           all_enqueued(worker: CommaWeb.CollaborationNotice),
+           &MapSet.member?(done, &1.id)
+         ) do
+      [] ->
+        :ok
+
+      jobs ->
+        for job <- jobs, do: assert(:ok = perform_job(CommaWeb.CollaborationNotice, job.args))
+        drain_notices!(Enum.reduce(jobs, done, &MapSet.put(&2, &1.id)))
+    end
+  end
+
   defp member_changes(group_id, task_id) do
     {:ok, messages} = SalixIM.Conversations.list_group_conversation_messages(group_id, task_id)
 

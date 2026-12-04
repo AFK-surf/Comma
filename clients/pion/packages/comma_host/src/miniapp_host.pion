@@ -1,0 +1,501 @@
+// A Mini App in the native app's own system web view (`ui::NativeView::site`: WKWebView on the Mac and the iPhone,
+// WebView2, WebKitGTK, Android's WebView), the same host for the desktop app and the phone app: the
+// app's bundle, read by the core and kept by digest, served from memory under a host of the view's own, each file
+// with its type and a Content-Security-Policy that lets the page reach nothing but that host (no network of its own:
+// what it needs goes through the broker). The page's `window.comma` (the SDK the web runtime gives a frame,
+// `/__comma/sdk.js`, put first in its `index.html`) calls the broker through the host's bridge (`mbuiHost.post`, said
+// to the app) and gets its answers back by a script the app runs in the page; the session is the host's, bound to the
+// view, never the frame's to name. A link out of the app is not followed. What the core answers as the host's
+// (`host`) is done here: an outside link opened (after the viewer confirmed), the clipboard written, a notification
+// shown, words put in the composer; the rest this host does not run is not offered to the frame.
+//
+// Reload loads the page again over a new session (a newer Version if one went live); "Open in window" (the desktop:
+// `windows`) moves the app into a window of this run's own (`ui::window_open_spec`), its place here saying so until
+// that window closes. The phone runs the app in its run sheet only.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "json"
+import "ui"
+import "view"
+
+let SDK_JS : String = "(()=>{\"use strict\";\n" +
+"const init=__INIT__;\n" +
+"const pending=new Map();let seq=0;\n" +
+"const post=(m)=>{if(window.mbuiHost)window.mbuiHost.post(JSON.stringify(m));};\n" +
+"class CommaError extends Error{constructor(code,message){super(message);this.name=\"CommaError\";Object.defineProperty(this,\"code\",{value:code,enumerable:true});}}\n" +
+"const bytes=(v)=>{if(v&&typeof v===\"object\"&&typeof v.$bytes===\"string\"){const s=atob(v.$bytes);const u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u.buffer;}return v;};\n" +
+"Object.defineProperty(window,\"__commaAnswer\",{value:(id,a)=>{const p=pending.get(id);if(!p)return;pending.delete(id);if(a&&a.status===\"done\")p.ok(a.value);else p.no(new CommaError((a&&a.code)||\"failed\",(a&&a.message)||\"The call failed.\"));}});\n" +
+"const OPS={\"identity.basic\":[\"viewer\"],\"ai.chat\":[\"ai.chat\",\"ai.decide\"],\"web.search\":[\"web.search\"],\"chat.draft\":[\"chat.draft\"],\"tasks.create\":[\"tasks.propose\"],\"files.pick\":[\"files.pick\"],\"drive.app_folder\":[\"drive.list\",\"drive.read\",\"drive.write\",\"drive.delete\"],\"calendar.read\":[\"calendar.events\"],\"notifications\":[\"notify\"],\"clipboard.write\":[\"clipboard.write\"],\"links.open\":[\"links.open\"],\"clipboard.read\":[\"clipboard.read\"]};\n" +
+"const caps=new Set(Array.isArray(init.capabilities)?init.capabilities:[]);const scopes=new Set(Array.isArray(init.storage)?init.storage:[]);\n" +
+"const supports=(op)=>{if(typeof op!==\"string\")return false;if(op===\"backend.fetch\")return init.backend===true;const m=/^storage\\.(device|user|app)\\.(get|put|delete|list)$/.exec(op);if(m)return scopes.has(m[1]);for(const c in OPS)if(OPS[c].includes(op))return caps.has(c);return false;};\n" +
+"const call=(op,args)=>{if(!supports(op))return Promise.reject(new CommaError(\"unsupported\",\"This app cannot use \"+op+\" here.\"));const id=String(++seq);return new Promise((ok,no)=>{pending.set(id,{ok,no});post({t:\"call\",id,op,args:args||{}});});};\n" +
+"const text=(n,v)=>{if(typeof v!==\"string\")throw new CommaError(\"invalid\",n+\" must be a string.\");return v;};\n" +
+"const store=(s)=>Object.freeze({get:async(key)=>call(\"storage.\"+s+\".get\",{key:text(\"key\",key)}),put:async(key,value,o)=>call(\"storage.\"+s+\".put\",o&&o.ifVersion!==undefined?{key:text(\"key\",key),value,ifVersion:o.ifVersion}:{key:text(\"key\",key),value}),delete:async(key)=>{await call(\"storage.\"+s+\".delete\",{key:text(\"key\",key)});},list:async(o)=>{const a={};if(o&&o.prefix!==undefined)a.prefix=o.prefix;if(o&&o.after!==undefined)a.after=o.after;if(o&&o.limit!==undefined)a.limit=o.limit;return call(\"storage.\"+s+\".list\",a);}});\n" +
+"let theme=init.theme===\"dark\"?\"dark\":\"light\";const themed=new Set();\n" +
+"Object.defineProperty(window,\"__commaTheme\",{value:(t)=>{theme=t===\"dark\"?\"dark\":\"light\";document.documentElement.dataset.theme=theme;for(const l of themed){try{l({theme})}catch(e){queueMicrotask(()=>{throw e})}}}});\n" +
+"const comma={app:Object.freeze(init.app||{}),get theme(){return theme},locale:init.locale||\"en\",timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,supports,\n" +
+"viewer:()=>call(\"viewer\",{}),\n" +
+"ai:Object.freeze({chat:(messages)=>call(\"ai.chat\",{messages}),decide:(r)=>call(\"ai.decide\",r)}),\n" +
+"web:Object.freeze({search:(query)=>call(\"web.search\",{query})}),\n" +
+"chat:Object.freeze({draft:async(t)=>{await call(\"chat.draft\",{text:t});}}),\n" +
+"tasks:Object.freeze({propose:(t)=>call(\"tasks.propose\",{text:t})}),\n" +
+"files:Object.freeze({pick:(o)=>call(\"files.pick\",o||{})}),\n" +
+"drive:Object.freeze({list:(path=\"\")=>call(\"drive.list\",{path}),read:async(path)=>{const v=await call(\"drive.read\",{path});return{data:bytes(v.data),mime:v.mime};},write:async(path,data)=>{if(typeof data!==\"string\")data=new TextDecoder().decode(data);await call(\"drive.write\",{path,data});},delete:async(path)=>{await call(\"drive.delete\",{path});}}),\n" +
+"calendar:Object.freeze({events:(r)=>call(\"calendar.events\",{from:new Date(r.from).toISOString(),to:new Date(r.to).toISOString()})}),\n" +
+"notify:async(title,body)=>{await call(\"notify\",body===undefined?{title}:{title,body});},\n" +
+"clipboard:Object.freeze({write:async(t)=>{await call(\"clipboard.write\",{text:t});},read:async()=>(await call(\"clipboard.read\",{})).text}),\n" +
+"open:(url)=>call(\"links.open\",{url}),\n" +
+"storage:Object.freeze({app:store(\"app\"),user:store(\"user\"),device:store(\"device\")}),\n" +
+"backend:Object.freeze({fetch:async(path,i={})=>{const headers={};new Headers(i.headers).forEach((v,k)=>{headers[k]=v;});let body=i.body;if(body instanceof URLSearchParams){if(!headers[\"content-type\"])headers[\"content-type\"]=\"application/x-www-form-urlencoded;charset=UTF-8\";body=body.toString();}else if(body!==undefined&&body!==null&&typeof body!==\"string\"){throw new CommaError(\"invalid\",\"Use a string or URLSearchParams body.\");}const r=await call(\"backend.fetch\",{path,method:(i.method||\"GET\").toUpperCase(),headers,body});const empty=r.status===204||r.status===205||r.status===304;return new Response(empty?null:bytes(r.body),{status:r.status,headers:r.headers||{}});}}),\n" +
+"asset:(p)=>\"/\"+String(p).replace(/^\\.?\\/+/,\"\"),\n" +
+"onTheme:(l)=>{themed.add(l);return()=>{themed.delete(l);};}};\n" +
+"Object.defineProperty(window,\"comma\",{value:Object.freeze(comma),enumerable:true});\n" +
+"document.documentElement.dataset.theme=theme;\n" +
+"addEventListener(\"DOMContentLoaded\",()=>post({t:\"ready\"}));\n" +
+"})();\n"
+
+///|
+/// What a Mini App's page may load: its own host's files and inline styles and scripts, nothing from anywhere else.
+pub let MINI_APP_CSP : String = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'"
+
+///|
+/// The capabilities this host carries out (the device's own, a file picker and the calendar it does not: those are
+/// not offered to the frame), the same on the desktop and the phone.
+pub fn host_runs(capability : String) -> Bool {
+  ["identity.basic", "ai.chat", "web.search", "chat.draft", "tasks.create", "drive.app_folder", "notifications", "clipboard.write", "links.open"].contains(capability)
+}
+
+// A page mounted: the app it runs, its view, the requests waiting for the bundle, the calls it waits on.
+struct MiniPage {
+  app : String
+  view : ui::NativeView
+  waiting : Array[(String, ui::SiteReply)]
+  mut calls : Int
+  mut dark : Bool
+}
+
+///|
+/// The native apps' Mini App host.
+pub struct MiniAppHost {
+  bridge : comma_bridge::Bridge
+  pages : Array[MiniPage]
+  // Window id -> the app it runs.
+  windows : Map[Int, String]
+  log : (String) -> Unit
+  // Apps whose page said `window.comma` is ready.
+  ready : Array[String]
+}
+
+///|
+/// The host installed for `bridge` before `ui::run`: its pages answered before each frame, and, with `windows` (the
+/// desktop), a window of its own for an app where this run opens one.
+pub fn install_mini_app_host(bridge : comma_bridge::Bridge, log~ : (String) -> Unit = fn(_s : String) { () }, windows~ : Bool = true) -> MiniAppHost {
+  let h = MiniAppHost::{ bridge, pages: [], windows: Map::new(), log, ready: [] }
+  let _ = ui::on_before_frame(fn() { h.pump() })
+  if windows && hostapi::windows_in_process() {
+    ui::set_window_tree(fn(_wid : Int, what : String) -> (view::View) -> Unit {
+      fn(root : view::View) { h.window_tree(root, what) }
+    })
+    ui::when_window_closed(fn(wid : Int) {
+      match h.windows.get(wid) {
+        Some(app) => {
+          h.windows.remove(wid)
+          h.drop_pages(app)
+          bridge.set_app_windowed(app, false)
+        }
+        None => ()
+      }
+    })
+    bridge.on_app_window(Some(fn(id : String) { h.open_window(id) }))
+  }
+  h
+}
+
+let WINDOW_PREFIX : String = "mini-app:"
+
+fn MiniAppHost::open_window(self : MiniAppHost, id : String) -> Unit {
+  for w in self.windows.keys() {
+    if self.windows.get(w) == Some(id) {
+      let _ = hostapi::window_front_id(w)
+      return
+    }
+  }
+  let name = match comma_app_state::find_app(self.bridge.model.apps.untracked(), id) {
+    Some(a) => a.name
+    None => id
+  }
+  // (the page here lets go first: one page per app)
+  self.drop_pages(id)
+  self.bridge.set_app_windowed(id, true)
+  let wid = ui::window_open_spec(ui::WindowSpec::new(what=WINDOW_PREFIX + id, role="mini-app", title=name, w=960.0, h=720.0, min_w=420.0, min_h=360.0))
+  if wid <= 0 {
+    self.bridge.set_app_windowed(id, false)
+    (self.log)("mini app: no window of its own here")
+    return
+  }
+  self.windows.set(wid, id)
+}
+
+// The tree of an app's own window: its container, as on the Apps page.
+fn MiniAppHost::window_tree(self : MiniAppHost, root : view::View, what : String) -> Unit {
+  if !what.starts_with(WINDOW_PREFIX) {
+    return
+  }
+  let id = what.slice(WINDOW_PREFIX.length(), what.length())
+  let m = self.bridge.model
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+  match comma_app_state::find_app(m.apps.untracked(), id) {
+    Some(a) => comma_app::app_container(root, m, a)
+    None => ()
+  }
+}
+
+fn MiniAppHost::drop_pages(self : MiniAppHost, app : String) -> Unit {
+  let keep : Array[MiniPage] = []
+  for p in self.pages {
+    if p.app == app {
+      for w in p.waiting {
+        w.1.end(error="closed")
+      }
+      p.view.close()
+    } else {
+      keep.push(p)
+    }
+  }
+  self.pages.clear()
+  for p in keep {
+    self.pages.push(p)
+  }
+  let rest : Array[String] = []
+  for a in self.ready {
+    if a != app {
+      rest.push(a)
+    }
+  }
+  self.ready.clear()
+  for a in rest {
+    self.ready.push(a)
+  }
+}
+
+///|
+/// The app `id`'s page in `slot` (comma_app's `WebSlot::MiniAppSlot`): whether it mounted one. None where this system
+/// has no web view, or where the app runs in a window of its own and this is not it.
+pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) -> Bool {
+  let in_window = ui::current_window_id() != 0
+  if self.bridge.app_windowed(id) && !in_window {
+    return false
+  }
+  self.drop_pages(id)
+  let page = ui::NativeView::site("/", fn(req : ui::SiteRequest, reply : ui::SiteReply) { self.serve(id, req, reply) }, leave=fn(_u : String) {
+    (self.log)("mini app " + id + ": a link out of the app was not followed")
+  }, said=fn(text : String) { self.said(id, text) })
+  if !page.here() {
+    page.close()
+    return false
+  }
+  self.pages.push(MiniPage::{ app: id, view: page, waiting: [], calls: 0, dark: comma_ui::is_dark() })
+  let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_xl, comma_tokens::radius_xl, comma_tokens::radius_xl, comma_tokens::radius_xl) }).fill()
+  true
+}
+
+fn MiniAppHost::page_of(self : MiniAppHost, app : String) -> Option[MiniPage] {
+  for p in self.pages {
+    if p.app == app {
+      return Some(p)
+    }
+  }
+  None
+}
+
+// A request the page made of its host: answered once the app's session is open with its bundle.
+fn MiniAppHost::serve(self : MiniAppHost, app : String, req : ui::SiteRequest, reply : ui::SiteReply) -> Unit {
+  let mut path = req.path
+  let q = path.index_of("?")
+  if q >= 0 {
+    path = path.slice(0, q)
+  }
+  match self.page_of(app) {
+    Some(p) => {
+      p.waiting.push((path, reply))
+      self.answer_waiting(p)
+    }
+    None => {
+      reply.head(410, [("content-type", "text/plain")])
+      reply.end()
+    }
+  }
+}
+
+fn text_type(mime : String) -> String {
+  if mime.starts_with("text/") || mime == "application/json" || mime == "image/svg+xml" {
+    mime + "; charset=utf-8"
+  } else {
+    mime
+  }
+}
+
+fn page_headers(content_type : String) -> Array[(String, String)] {
+  [
+    ("content-type", content_type),
+    ("content-security-policy", MINI_APP_CSP),
+    ("cache-control", "no-store"),
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+  ]
+}
+
+///|
+/// `index.html` with the SDK first in its head, before any script of the app's.
+pub fn with_sdk(html : String) -> String {
+  let tag = "<script src=\"/__comma/sdk.js\"></script>"
+  let lower = comma_protocol::ascii_lower(html)
+  let at = lower.index_of("<head>")
+  if at >= 0 {
+    html.slice(0, at + 6) + tag + html.slice(at + 6, html.length())
+  } else {
+    tag + html
+  }
+}
+
+///|
+/// The SDK for a frame of `init` (its JSON).
+pub fn sdk_for(init : String) -> String {
+  SDK_JS.replace("__INIT__", init)
+}
+
+fn MiniAppHost::answer_waiting(self : MiniAppHost, p : MiniPage) -> Unit {
+  if p.waiting.length() == 0 {
+    return
+  }
+  let session = match self.bridge.mini_app_session(p.app) {
+    Some(s) => s
+    None => return
+  }
+  let key = self.bridge.mini_app_key(p.app).unwrap_or("")
+  let files = match session.bundle {
+    comma_core::MiniAppBundleStatus::BundleReady => self.bridge.mini_app_files(key)
+    comma_core::MiniAppBundleStatus::BundleFailed(why) => {
+      for w in p.waiting {
+        w.1.head(502, [("content-type", "text/plain; charset=utf-8")])
+        w.1.chunk(("The app could not start: " + why).to_bytes())
+        w.1.end()
+      }
+      p.waiting.clear()
+      return
+    }
+    _ =>
+    match session.status {
+      comma_core::MiniAppSessionStatus::SessionFailed(why) => {
+        for w in p.waiting {
+          w.1.head(502, [("content-type", "text/plain; charset=utf-8")])
+          w.1.chunk(("The app could not open: " + why).to_bytes())
+          w.1.end()
+        }
+        p.waiting.clear()
+        return
+      }
+      _ => None
+    }
+  }
+  let files = match files {
+    Some(f) => f
+    None => return
+  }
+  for w in p.waiting {
+    let (path, reply) = w
+    if reply.gone() {
+      continue
+    }
+    if path == "/__comma/sdk.js" {
+      reply.head(200, page_headers("text/javascript; charset=utf-8"))
+      reply.chunk(sdk_for(self.bridge.mini_app_init(key, comma_ui::is_dark(), host_runs)).to_bytes())
+      reply.end()
+      continue
+    }
+    let want = if path == "/" || path == "" { "index.html" } else { path }
+    match comma_protocol::mini_app_bundle_file(files, want) {
+      Some(f) => {
+        reply.head(200, page_headers(text_type(f.mime)))
+        if f.path == "index.html" {
+          reply.chunk(with_sdk(f.data.to_string()).to_bytes())
+          (self.log)("mini app " + p.app + ": index.html served (" + files.length().to_string() + " files)")
+        } else {
+          reply.chunk(f.data)
+        }
+        reply.end()
+      }
+      None => {
+        reply.head(404, page_headers("text/plain; charset=utf-8"))
+        reply.chunk("Not in the app's bundle".to_bytes())
+        reply.end()
+      }
+    }
+  }
+  p.waiting.clear()
+}
+
+// What the page said: a call to the broker, or that it is ready.
+fn MiniAppHost::said(self : MiniAppHost, app : String, text : String) -> Unit {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return
+  }
+  let key = match self.bridge.mini_app_key(app) {
+    Some(k) => k
+    None => return
+  }
+  match v.get_str("t") {
+    Some("call") => {
+      let call = v.get_str("id").unwrap_or("")
+      let op = v.get_str("op").unwrap_or("")
+      let args = comma_protocol::encode(v.get("args").unwrap_or(comma_protocol::jobj([])))
+      match self.page_of(app) {
+        Some(p) => p.calls = p.calls + 1
+        None => ()
+      }
+      (self.log)("mini app " + app + ": call " + call + " " + op)
+      self.bridge.mini_app_invoke(key, call, op, args)
+      ui::wake_after(16.0)
+    }
+    Some("ready") => {
+      if !self.ready.contains(app) {
+        self.ready.push(app)
+      }
+      (self.log)("mini app " + app + ": window.comma ready in the page")
+    }
+    _ => ()
+  }
+}
+
+// Pages whose app stopped running (closed, signed out) or whose view is gone: their requests ended, their view
+// closed, let go of.
+fn MiniAppHost::sweep(self : MiniAppHost) -> Unit {
+  let keep : Array[MiniPage] = []
+  for p in self.pages {
+    if self.bridge.mini_app_key(p.app).is_none() || !p.view.here() {
+      for w in p.waiting {
+        w.1.end(error="closed")
+      }
+      p.view.close()
+      let rest : Array[String] = []
+      for a in self.ready {
+        if a != p.app {
+          rest.push(a)
+        }
+      }
+      self.ready.clear()
+      for a in rest {
+        self.ready.push(a)
+      }
+    } else {
+      keep.push(p)
+    }
+  }
+  if keep.length() != self.pages.length() {
+    self.pages.clear()
+    for p in keep {
+      self.pages.push(p)
+    }
+  }
+}
+
+///|
+/// How many pages this host holds (each a system web view).
+pub fn MiniAppHost::pages_held(self : MiniAppHost) -> Int {
+  self.pages.length()
+}
+
+// Before each frame: the pages that ended let go of; the rest's requests and answers, a reload, the theme.
+fn MiniAppHost::pump(self : MiniAppHost) -> Unit {
+  self.sweep()
+  let mut busy = false
+  for p in self.pages {
+    self.answer_waiting(p)
+    if self.bridge.mini_app_reloaded(p.app) {
+      p.calls = 0
+      p.view.reload()
+    }
+    let dark = comma_ui::is_dark()
+    if dark != p.dark {
+      p.dark = dark
+      p.view.script("window.__commaTheme&&window.__commaTheme(" + (if dark { "'dark'" } else { "'light'" }) + ")")
+    }
+    match self.bridge.mini_app_key(p.app) {
+      Some(key) => {
+        for a in self.bridge.mini_app_take(key) {
+          let (call, answer) = a
+          let out = if answer.get_str("status") == Some("host") {
+            self.host_op(p.app, answer.get_str("op").unwrap_or(""), answer.get("args").unwrap_or(comma_protocol::jobj([])))
+          } else {
+            answer
+          }
+          p.view.script("window.__commaAnswer&&window.__commaAnswer(" + comma_protocol::encode(comma_protocol::jstr(call)) + "," + comma_protocol::encode(out) + ")")
+        (self.log)("mini app " + p.app + ": answer " + call + " " + out.get_str("status").unwrap_or("") + " " + out.get_str("code").unwrap_or(""))
+          if p.calls > 0 {
+            p.calls = p.calls - 1
+          }
+        }
+      }
+      None => ()
+    }
+    if p.calls > 0 || p.waiting.length() > 0 {
+      busy = true
+    }
+  }
+  if busy {
+    ui::wake_after(50.0)
+  }
+}
+
+///|
+/// What the page of app `id` shows now, as a PNG at its view's size in device pixels, once its `window.comma` is
+/// ready: None while it is grabbed (the first call asks for it), Some(empty) where the system grabs none.
+pub fn MiniAppHost::grab_page(self : MiniAppHost, app : String) -> Option[Bytes] {
+  match self.page_of(app) {
+    None => None
+    Some(p) =>
+    if p.view.grabbing() {
+      p.view.grabbed()
+    } else {
+      if self.ready.contains(app) {
+        p.view.grab_frame(0.0)
+      }
+      None
+    }
+  }
+}
+
+fn done(v : json::Json) -> json::Json {
+  comma_protocol::jobj([("status", comma_protocol::jstr("done")), ("value", v)])
+}
+
+// What the core allowed as the host's to do (`host`), done.
+fn MiniAppHost::host_op(self : MiniAppHost, app : String, op : String, args : json::Json) -> json::Json {
+  if op == "links.open" {
+    done(comma_protocol::jobj([("opened", json::Json::Bool(hostapi::open_url(args.get_str("url").unwrap_or(""))))]))
+  } else if op == "clipboard.write" {
+    hostapi::clipboard_set(args.get_str("text").unwrap_or(""))
+    done(json::Json::Null)
+  } else if op == "notify" {
+    let name = match comma_app_state::find_app(self.bridge.model.apps.untracked(), app) {
+      Some(a) => a.name
+      None => comma_app::msg("mini_apps_title")
+    }
+    hostapi::notice_show(channel=comma_app::msg("mini_apps_title"), tag="mini-app:" + app, title=args.get_str("title").unwrap_or(name), body=args.get_str("body").unwrap_or(""), opens="")
+    done(json::Json::Null)
+  } else if op == "chat.draft" {
+    // (the words in Router Chat's composer, as a plugin's "Try in Chat" leaves them)
+    self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(args.get_str("text").unwrap_or(""))))
+    done(json::Json::Null)
+  } else {
+    comma_protocol::mini_app_answer_json(comma_protocol::MiniAppAnswer::Refused("unsupported", op + " is not available in this app here."))
+  }
+}

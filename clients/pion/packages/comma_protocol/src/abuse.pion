@@ -1,0 +1,239 @@
+// The abuse-protection challenge of a protected auth request (`clients/packages/core/src/session/abuse.ts`): a 428
+// answer `captcha_required` / `native_proof_required` names a one-time challenge, and the request is sent again with
+// evidence for it (`abuse` in the body). The challenge's own credential (`id` + `secret`) is its only authority.
+
+import "json"
+
+pub let ABUSE_REQUIRED_STATUS : Int = 428
+pub let REGISTRATION_COMPLETE_PATH : String = "/v1/comma/auth/registration/complete"
+pub let CAPTCHA_PATH : String = "/v1/comma/auth/captcha"
+pub let MAX_CAPTCHA_TOKEN : Int = 2048
+pub let MAX_CAPTCHA_WAIT_MS : Int64 = 300000L
+
+// `abuseChallenge`.
+pub struct AbuseChallenge {
+  pub id : String
+  pub secret : String
+  // Seconds since the epoch.
+  pub expires_at : Int64
+  // native | captcha
+  pub method : String
+  pub enforce : Bool
+  // email_login | registration
+  pub action : String
+  pub email : String
+  pub pow_difficulty : Option[Int64]
+  pub captcha_url : Option[String]
+  pub apple_environment : Option[String]
+  pub google_cloud_project_number : Option[String]
+}
+
+// `abuseRequired`.
+pub struct AbuseRequired {
+  // captcha_required | native_proof_required
+  pub error : String
+  pub challenge : AbuseChallenge
+  pub registration_continuation : Option[String]
+}
+
+fn credential_char(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+}
+
+// `/^[A-Za-z0-9_-]+$/` of length 1..200.
+fn req_credential(v : json::Json, key : String, path : String) -> Result[String, DecodeError] {
+  let s = req_str_bounded(v, key, path, 1, 200)?
+  for i in 0..<s.length() {
+    if !credential_char(s.code_unit_at(i)) {
+      return Err(DecodeError::new(path + "." + key, "unexpected character"))
+    }
+  }
+  Ok(s)
+}
+
+fn digits_only(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+// `Number.MAX_SAFE_INTEGER`.
+let MAX_SAFE_INTEGER : Int64 = 9007199254740991L
+
+pub fn decode_abuse_challenge(v : json::Json, path : String) -> Result[AbuseChallenge, DecodeError] {
+  let _ = obj_of(v, path)?
+  let expires_at = req_int(v, "expires_at", path)?
+  if expires_at <= 0L || expires_at > MAX_SAFE_INTEGER {
+    return Err(DecodeError::new(path + ".expires_at", "out of range"))
+  }
+  let email = req_str_bounded(v, "email", path, 3, 320)?
+  let at = email.index_of("@")
+  if at <= 0 || at == email.length() - 1 {
+    return Err(DecodeError::new(path + ".email", "not an email"))
+  }
+  let pow = opt_int(v, "pow_difficulty", path)?
+  match pow {
+    Some(d) => if d < 1L || d > 24L { return Err(DecodeError::new(path + ".pow_difficulty", "out of range")) }
+    None => ()
+  }
+  let captcha_url = opt_str(v, "captcha_url", path)?
+  match captcha_url {
+    Some(u) =>
+    if u.length() > 2048 || !(u.starts_with("https://") || u.starts_with("http://")) {
+      return Err(DecodeError::new(path + ".captcha_url", "not a URL"))
+    }
+    None => ()
+  }
+  let project = opt_str(v, "google_cloud_project_number", path)?
+  match project {
+    Some(p) =>
+    if p.length() < 1 || p.length() > 20 || !digits_only(p) {
+      return Err(DecodeError::new(path + ".google_cloud_project_number", "not a project number"))
+    }
+    None => ()
+  }
+  Ok(AbuseChallenge::{
+    id: req_credential(v, "id", path)?,
+    secret: req_credential(v, "secret", path)?,
+    expires_at,
+    method: req_enum(v, "method", path, ["native", "captcha"])?,
+    enforce: req_bool(v, "enforce", path)?,
+    action: req_enum(v, "action", path, ["email_login", "registration"])?,
+    email,
+    pow_difficulty: pow,
+    captcha_url,
+    apple_environment: opt_enum(v, "apple_environment", path, ["development", "production"])?,
+    google_cloud_project_number: project,
+  })
+}
+
+pub fn decode_abuse_required(v : json::Json, path : String) -> Result[AbuseRequired, DecodeError] {
+  let _ = obj_of(v, path)?
+  let continuation = opt_str(v, "registration_continuation", path)?
+  match continuation {
+    Some(c) => if c.length() < 1 || c.length() > 512 { return Err(DecodeError::new(path + ".registration_continuation", "string out of bounds")) }
+    None => ()
+  }
+  let challenge = match opt_obj(v, "challenge", path)? {
+    Some(c) => decode_abuse_challenge(c, path + ".challenge")?
+    None => return Err(DecodeError::new(path + ".challenge", "expected object"))
+  }
+  Ok(AbuseRequired::{
+    error: req_enum(v, "error", path, ["captcha_required", "native_proof_required"])?,
+    challenge,
+    registration_continuation: continuation,
+  })
+}
+
+// Whether an answer is a challenge at all (lifecycle.ts:946): a 428 whose `error` names one. Its payload may still
+// be malformed (then `decode_abuse_required` fails: `protocol_mismatch`).
+pub fn is_abuse_refusal(status : Int, body : Option[json::Json]) -> Bool {
+  if status != ABUSE_REQUIRED_STATUS {
+    return false
+  }
+  match body {
+    Some(b) =>
+    match b.get_str("error") {
+      Some("captcha_required") => true
+      Some("native_proof_required") => true
+      _ => false
+    }
+    None => false
+  }
+}
+
+// `abuseProofInput`: UTF-8 before hashing. Neither credential alphabet contains the delimiter.
+pub fn abuse_proof_input(c : AbuseChallenge) -> String {
+  "comma-abuse:" + c.id + ":" + c.secret
+}
+
+// `captchaPage`: the page a hosted CAPTCHA is shown from, only when it is this API's own captcha page for exactly this
+// challenge and action (no credentials, no other parameter, no fragment); None otherwise. `origin` is the API base
+// (`https://salix.comma.surf`, no trailing slash).
+pub fn captcha_page(c : AbuseChallenge, origin : String) -> Option[String] {
+  let u = match c.captcha_url {
+    Some(u) => u
+    None => return None
+  }
+  let prefix = origin + CAPTCHA_PATH + "?"
+  if !u.starts_with(prefix) || u.contains("#") {
+    return None
+  }
+  let query = u.slice(prefix.length(), u.length())
+  let mut id_seen = false
+  let mut action_seen = false
+  for part in query.split("&") {
+    let eq = part.index_of("=")
+    if eq <= 0 {
+      return None
+    }
+    let k = part.slice(0, eq)
+    let value = part.slice(eq + 1, part.length())
+    if k == "challenge_id" && !id_seen && value == c.id {
+      id_seen = true
+    } else if k == "action" && !action_seen && value == c.action {
+      action_seen = true
+    } else {
+      return None
+    }
+  }
+  if id_seen && action_seen { Some(u) } else { None }
+}
+
+// The evidence a protected request is sent again with (`AbuseEvidence`), for the challenge's own credential.
+pub enum AbuseEvidence {
+  // No platform proof here (the desktop has none; a challenge not enforced is answered so too).
+  Unavailable
+  Turnstile(String)
+}
+
+pub fn abuse_evidence_json(c : AbuseChallenge, e : AbuseEvidence) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("challenge_id", jstr(c.id)), ("challenge_secret", jstr(c.secret))]
+  match e {
+    AbuseEvidence::Unavailable => pairs.push(("provider", jstr("unavailable")))
+    AbuseEvidence::Turnstile(token) => {
+      pairs.push(("provider", jstr("turnstile")))
+      pairs.push(("captcha_token", jstr(token)))
+    }
+  }
+  jobj(pairs)
+}
+
+// The body the request goes out with next (lifecycle.ts:974): a registration goes on at its own route with the
+// continuation; any other request is the same body with `abuse` set.
+pub fn abuse_retry(
+  route : String,
+  body : json::Json,
+  required : AbuseRequired,
+  evidence : json::Json,
+  native_intent : Bool,
+) -> (String, json::Json) {
+  match required.registration_continuation {
+    Some(cont) => {
+      let pairs : Array[(String, json::Json)] = [("registration_continuation", jstr(cont)), ("abuse", evidence)]
+      if native_intent {
+        pairs.push(("native_proof", json::Json::Bool(true)))
+      }
+      (REGISTRATION_COMPLETE_PATH, jobj(pairs))
+    }
+    None => {
+      let pairs : Array[(String, json::Json)] = []
+      match body.as_obj() {
+        Some(o) => {
+          for kv in o.entries() {
+            if kv.0 != "abuse" {
+              pairs.push(kv)
+            }
+          }
+        }
+        None => ()
+      }
+      pairs.push(("abuse", evidence))
+      (route, jobj(pairs))
+    }
+  }
+}

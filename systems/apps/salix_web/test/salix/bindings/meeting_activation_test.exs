@@ -213,12 +213,12 @@ defmodule Salix.Bindings.MeetingActivationTest do
 
     assert :ok =
              Salix.Bindings.RouterMeetingSummary.authorize(state["group_id"], params, %{
-               trusted_origin: origin
+               acting: {:person, origin, nil}
              })
 
     assert {:error, :meeting_summary_request_required} =
              Salix.Bindings.RouterMeetingSummary.authorize("another-group", params, %{
-               trusted_origin: origin
+               acting: {:person, origin, nil}
              })
 
     assert {:error, :router_current_human_request_required} =
@@ -563,7 +563,7 @@ defmodule Salix.Bindings.MeetingActivationTest do
 
     assert :ok =
              Salix.Bindings.RouterMeetingSummary.authorize(state["group_id"], params, %{
-               trusted_origin: origin
+               acting: {:person, origin, nil}
              })
   end
 

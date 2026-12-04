@@ -8,15 +8,18 @@ struct MarkdownBubbles: View {
     let slots: [MarkdownSlot]
     let tail: Bool
     var compact = false
+    /// Trailing inset reserved for prose, code, and screen cards; tables span the full available width.
+    var trailingBubbleInset: CGFloat = 0
     @Environment(\.assistantBubbleFill) private var fill
     /// Set while this message's text is selected in: each bubble then shows its words as one selectable text.
     @Environment(\.messageSelection) private var selection
 
     /// The bubbles of a message's tree; `parts` are the message's, which the tree's Task chips name.
-    init(tree: NSArray, parts: [ChatPart], tail: Bool, compact: Bool = false) {
+    init(tree: NSArray, parts: [ChatPart], tail: Bool, compact: Bool = false, trailingBubbleInset: CGFloat = 0) {
         slots = Self.slots(tree: tree, parts: parts, style: MarkdownStyle(compact: compact))
         self.tail = tail
         self.compact = compact
+        self.trailingBubbleInset = trailingBubbleInset
     }
 
     /// The slots of a message's tree, each Task chip as the part of `parts` it names.
@@ -36,10 +39,11 @@ struct MarkdownBubbles: View {
     }
 
     /// Plain words in one bubble, for a message the core gave no tree.
-    init(text: String, tail: Bool, compact: Bool = false) {
+    init(text: String, tail: Bool, compact: Bool = false, trailingBubbleInset: CGFloat = 0) {
         slots = text.isEmpty ? [] : [.prose([.paragraph(AttributedString(text))])]
         self.tail = tail
         self.compact = compact
+        self.trailingBubbleInset = trailingBubbleInset
     }
 
     var body: some View {
@@ -64,6 +68,7 @@ struct MarkdownBubbles: View {
                         .padding(padding)
                         .fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(.trailing, trailingBubbleInset)
                 case .code(let language, let text):
                     ChatBubbleSurface(fill: CommaTheme.markdownTable, tail: tail && last ? .leading : .none, radius: radius) {
                         if let selection {
@@ -84,29 +89,29 @@ struct MarkdownBubbles: View {
                                 .selectableMessageText()
                         }
                     }
+                    .padding(.trailing, trailingBubbleInset)
                 case .table(let table):
-                    ChatBubbleSurface(fill: CommaTheme.markdownTable, tail: tail && last ? .leading : .none, radius: radius) {
-                        if let selection, SelectableMessageText.liesOnGrid(table) {
-                            MarkdownTableView(table: table, style: style, cornerRadius: radius - 4,
-                                              selection: selection, takesSelection: index == 0).padding(4)
-                        } else if let selection {
-                            // The cells of a row on one line, a tab between them: a selection runs across cells and rows.
-                            let rows = SelectableMessageText.table(table)
-                            let shape = RoundedRectangle(cornerRadius: radius - 4, style: .continuous)
-                            SelectableBubbleText(text: rows.text, first: index == 0, breaks: .lines, controller: selection)
-                                .frame(minWidth: rows.width, alignment: .leading)
-                                .padding(.horizontal, 12).padding(.vertical, 8)
-                                .background(CommaTheme.markdownSurface, in: shape)
-                                .overlay(shape.strokeBorder(CommaTheme.markdownBorder, lineWidth: 0.5))
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(4)
-                        } else {
-                            MarkdownTableView(table: table, style: style, cornerRadius: radius - 4).padding(4)
-                                .selectableMessageText()
-                        }
+                    // Tables span full conversation width with their own border, without a bubble shell or tail.
+                    if let selection, SelectableMessageText.liesOnGrid(table) {
+                        MarkdownTableView(table: table, style: style, cornerRadius: 12,
+                                          selection: selection, takesSelection: index == 0)
+                    } else if let selection {
+                        // The cells of a row on one line, a tab between them: a selection runs across cells and rows.
+                        let rows = SelectableMessageText.table(table)
+                        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        SelectableBubbleText(text: rows.text, first: index == 0, breaks: .lines, controller: selection)
+                            .frame(minWidth: rows.width, alignment: .leading)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(CommaTheme.markdownSurface, in: shape)
+                            .overlay(shape.strokeBorder(CommaTheme.markdownBorder, lineWidth: 0.5))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        MarkdownTableView(table: table, style: style, cornerRadius: 12)
+                            .selectableMessageText()
                     }
                 case .screen(let link):
                     ScreenLinkCard(link: link)
+                        .padding(.trailing, trailingBubbleInset)
                 }
             }
         }
@@ -295,8 +300,8 @@ struct MarkdownCodeView: View {
 struct MarkdownTableView: View {
     let table: MarkdownTable
     let style: MarkdownStyle
-    /// Concentric with what holds it: a bubble's radius less the 4pt between them, or 12pt inside prose.
-    var cornerRadius: CGFloat = 16
+    /// Standalone surface radius, matching desktop `--radius-xl`.
+    var cornerRadius: CGFloat = 12
     /// Set while the table's message is selected in and its rows lie on the grid as lines
     /// (`SelectableMessageText.liesOnGrid`): the grid then holds the rows as one selectable text in place of its cells'.
     var selection: MessageSelectionController? = nil
@@ -305,12 +310,12 @@ struct MarkdownTableView: View {
     /// The columns' spans in the grid, which place the selectable text's cells.
     @State private var columns: [Int: ClosedRange<CGFloat>] = [:]
 
-    /// As wide as its columns: a scroll view of its own only when they are wider than the bubble, so the bubble
-    /// around it ends where the table does. The outline is on what shows, so a scrolled table keeps its corners.
+    /// Sizes naturally to its columns when they fit, and expands to full width with horizontal scrolling when wider.
+    /// The outline is on what shows, so a scrolled table keeps its corners.
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         ViewThatFits(in: .horizontal) {
-            grid
+            grid.fixedSize(horizontal: true, vertical: false)
             ScrollView(.horizontal, showsIndicators: false) { grid }
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }
@@ -334,7 +339,9 @@ struct MarkdownTableView: View {
             }
             .background(CommaTheme.markdownTable)
             ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
-                Divider().overlay(CommaTheme.markdownBorder)
+                Divider()
+                    .overlay(CommaTheme.markdownBorder)
+                    .gridCellUnsizedAxes(.horizontal)
                 GridRow {
                     ForEach(Array(row.enumerated()), id: \.offset) { column, cell in
                         cellView(cell, bold: false, alignment: alignment(column))

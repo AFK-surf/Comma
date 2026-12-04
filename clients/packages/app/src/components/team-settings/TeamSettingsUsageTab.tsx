@@ -106,6 +106,18 @@ export function useTeamSettingsUsageTab(
   const { me } = usage;
   const usd = (credits: number) => formatCredits(locale, credits);
   const meItems: SettingsPanelItem[] = [];
+  // The month a cap counts in: when it started and when it resets, so a member knows when the cap frees up.
+  const periodStart = formatDay(locale, usage.pool?.period_start ?? null);
+  const periodEnd = formatDay(locale, usage.pool?.period_end ?? null);
+  if (periodStart && periodEnd) {
+    meItems.push(
+      factItem(
+        "team.usage.me.period",
+        m.team_settings_period(),
+        m.team_settings_period_range({ start: periodStart, end: periodEnd })
+      )
+    );
+  }
   if (!me) {
     meItems.push({
       id: "team.usage.me.unavailable",
@@ -129,6 +141,16 @@ export function useTeamSettingsUsageTab(
         }
       )
     );
+    // The cap is soft: use past it is said as an amount, while the bar stops at full.
+    if (me.monthly_used_credits > me.cap_credits) {
+      meItems.push(
+        factItem(
+          "team.usage.me.over",
+          m.team_settings_my_over(),
+          usd(me.monthly_used_credits - me.cap_credits)
+        )
+      );
+    }
   } else {
     meItems.push(
       factItem(

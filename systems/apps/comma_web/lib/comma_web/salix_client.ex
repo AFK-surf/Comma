@@ -2126,6 +2126,52 @@ defmodule CommaWeb.SalixClient do
     end
   end
 
+  # The largest file a person puts in a Task together, as its upload route.
+  @task_file_max_bytes 25 * 1024 * 1024
+
+  @impl true
+  def link_task_file(
+        workspace,
+        conversation_id,
+        %{source: {source_scope, agent_id, %{} = ref}, file_name: name},
+        key
+      )
+      when is_map(workspace) and is_binary(key) and key != "" do
+    path =
+      "/task/" <> conversation_id <> "/uploads/" <> key <> "-" <> task_file_name(name)
+
+    size = ref["size"]
+
+    with true <- (is_integer(size) and size <= @task_file_max_bytes) || {:error, :file_too_large},
+         :ok <- authorize_agent_blob(source_scope, agent_id),
+         {:ok, worker} <- task_worker(workspace, conversation_id),
+         :ok <- link_new_task_file(worker, path, ref) do
+      {:ok, %{"path" => path, "name" => task_file_name(name), "size" => size}}
+    end
+  end
+
+  def link_task_file(_workspace, _conversation_id, _attachment, _key), do: {:error, :not_found}
+
+  # A file already there is never replaced: a retry finds the same blob there
+  # and takes no more room, and any other blob is refused.
+  defp link_new_task_file(worker, path, %{"hash" => hash} = ref) do
+    case SalixAgent.AgentWorkspace.entry(worker, path) do
+      {:ok, %{"ref" => %{"hash" => ^hash}}} ->
+        :ok
+
+      {:ok, _other} ->
+        {:error, {:conflict, "file_exists"}}
+
+      {:error, :not_found} ->
+        with :ok <- task_folder_room(worker, Path.dirname(path) <> "/"),
+             {:ok, _file} <- SalixAgent.Workspace.put_ref(worker, path, ref),
+             do: :ok
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
   @impl true
   def read_task_file(workspace, conversation_id, path) when is_map(workspace) do
     with :ok <- valid_task_file_path(path),
@@ -2310,19 +2356,7 @@ defmodule CommaWeb.SalixClient do
   defp refusal_reason(reason) when is_atom(reason), do: reason
   defp refusal_reason(_reason), do: :refused
 
-  defp station_refusal(:station_outdated),
-    do: SalixStore.StationReadiness.instructions(:station_outdated)
-
-  defp station_refusal(:device_offline), do: "that station is not connected now"
-
-  defp station_refusal(:sandbox_not_running),
-    do: "the Task's sandbox is not running now; send the Task a message to start it, then switch"
-
-  defp station_refusal(:task_running),
-    do: "the Task's model is in the middle of a turn; switch once it ends"
-
-  defp station_refusal({:station_refused, why}) when is_binary(why), do: why
-  defp station_refusal(reason), do: "the station did not take the Task: #{inspect(reason)}"
+  defp station_refusal(reason), do: SalixIM.TaskRun.refusal_message({:station, reason})
 
   @impl true
   def accept_task_review(workspace, conversation_id, review_version)
@@ -2912,6 +2946,22 @@ defmodule CommaWeb.SalixClient do
       {:ok, device} -> Comma.Devices.display_name(device)
       {:error, _reason} -> nil
     end
+  end
+
+  @impl true
+  def suggestion_target(workspace, conversation_id, opts)
+      when is_map(workspace) and is_binary(conversation_id) and is_list(opts) do
+    observe_salix(:salix_boundary, fn ->
+      with {:ok, resolved} <- resolve_workspace_scope(workspace) do
+        resolve_opts = Keyword.put_new(opts, :router_agent_id, resolved["router_agent_id"])
+
+        SalixIM.SuggestionTarget.resolve(
+          resolved["default_group_id"],
+          conversation_id,
+          resolve_opts
+        )
+      end
+    end)
   end
 
   @impl true

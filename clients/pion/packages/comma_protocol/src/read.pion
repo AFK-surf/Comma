@@ -1,0 +1,252 @@
+// Field readers over `json::Json` with the zod semantics the TypeScript schemas use: a required field that is
+// missing or of another type fails with its path; `.optional()` accepts absence (and here also `null` only where the
+// schema says `.nullable()`/`.nullish()`); unknown fields are ignored (`.strip()`/`.passthrough()`).
+
+import "json"
+
+pub struct DecodeError {
+  pub path : String
+  pub message : String
+}
+
+pub fn DecodeError::new(path : String, message : String) -> DecodeError {
+  DecodeError::{ path, message }
+}
+
+pub fn DecodeError::to_string(self : DecodeError) -> String {
+  self.path + ": " + self.message
+}
+
+pub fn obj_of(v : json::Json, path : String) -> Result[json::Json, DecodeError] {
+  match v {
+    json::Json::Object(_) => Ok(v)
+    _ => Err(DecodeError::new(path, "expected object"))
+  }
+}
+
+fn field(v : json::Json, key : String) -> Option[json::Json] {
+  v.get(key)
+}
+
+pub fn req_str(v : json::Json, key : String, path : String) -> Result[String, DecodeError] {
+  match field(v, key) {
+    Some(json::Json::Str(s)) => Ok(s)
+    _ => Err(DecodeError::new(path + "." + key, "expected string"))
+  }
+}
+
+// `z.string().min(lo).max(hi)` counted in UTF-16 units approximated by bytes for ASCII ids.
+pub fn req_str_bounded(
+  v : json::Json,
+  key : String,
+  path : String,
+  min : Int,
+  max : Int,
+) -> Result[String, DecodeError] {
+  let s = req_str(v, key, path)?
+  if s.length() < min || s.length() > max {
+    return Err(DecodeError::new(path + "." + key, "string out of bounds"))
+  }
+  Ok(s)
+}
+
+pub fn opt_str(v : json::Json, key : String, path : String) -> Result[Option[String], DecodeError] {
+  match field(v, key) {
+    None => Ok(None)
+    Some(json::Json::Str(s)) => Ok(Some(s))
+    Some(_) => Err(DecodeError::new(path + "." + key, "expected string"))
+  }
+}
+
+// `.nullish()` / `.nullable().optional()`: null and absence are both None.
+pub fn nullish_str(v : json::Json, key : String, path : String) -> Result[Option[String], DecodeError] {
+  match field(v, key) {
+    None => Ok(None)
+    Some(json::Json::Null) => Ok(None)
+    Some(json::Json::Str(s)) => Ok(Some(s))
+    Some(_) => Err(DecodeError::new(path + "." + key, "expected string or null"))
+  }
+}
+
+fn as_number(j : json::Json) -> Option[Double] {
+  match j {
+    json::Json::Int(i) => Some(i.to_double())
+    json::Json::Float(f) => Some(f)
+    _ => None
+  }
+}
+
+pub fn req_num(v : json::Json, key : String, path : String) -> Result[Double, DecodeError] {
+  match field(v, key) {
+    Some(j) =>
+    match as_number(j) {
+      Some(d) => Ok(d)
+      None => Err(DecodeError::new(path + "." + key, "expected number"))
+    }
+    None => Err(DecodeError::new(path + "." + key, "expected number"))
+  }
+}
+
+pub fn opt_num(v : json::Json, key : String, path : String) -> Result[Option[Double], DecodeError] {
+  match field(v, key) {
+    None => Ok(None)
+    Some(j) =>
+    match as_number(j) {
+      Some(d) => Ok(Some(d))
+      None => Err(DecodeError::new(path + "." + key, "expected number"))
+    }
+  }
+}
+
+pub fn nullish_num(v : json::Json, key : String, path : String) -> Result[Option[Double], DecodeError] {
+  match field(v, key) {
+    Some(json::Json::Null) => Ok(None)
+    _ => opt_num(v, key, path)
+  }
+}
+
+pub fn req_int(v : json::Json, key : String, path : String) -> Result[Int64, DecodeError] {
+  match field(v, key) {
+    Some(json::Json::Int(i)) => Ok(i)
+    _ => Err(DecodeError::new(path + "." + key, "expected integer"))
+  }
+}
+
+pub fn opt_int(v : json::Json, key : String, path : String) -> Result[Option[Int64], DecodeError] {
+  match field(v, key) {
+    None => Ok(None)
+    Some(json::Json::Int(i)) => Ok(Some(i))
+    Some(_) => Err(DecodeError::new(path + "." + key, "expected integer"))
+  }
+}
+
+pub fn opt_bool(v : json::Json, key : String, path : String) -> Result[Option[Bool], DecodeError] {
+  match field(v, key) {
+    None => Ok(None)
+    Some(json::Json::Bool(b)) => Ok(Some(b))
+    Some(_) => Err(DecodeError::new(path + "." + key, "expected boolean"))
+  }
+}
+
+pub fn req_bool(v : json::Json, key : String, path : String) -> Result[Bool, DecodeError] {
+  match field(v, key) {
+    Some(json::Json::Bool(b)) => Ok(b)
+    _ => Err(DecodeError::new(path + "." + key, "expected boolean"))
+  }
+}
+
+pub fn req_array(v : json::Json, key : String, path : String) -> Result[Array[json::Json], DecodeError] {
+  match field(v, key) {
+    Some(json::Json::Array(xs)) => Ok(xs)
+    _ => Err(DecodeError::new(path + "." + key, "expected array"))
+  }
+}
+
+pub fn opt_array(v : json::Json, key : String, path : String) -> Result[Option[Array[json::Json]], DecodeError] {
+  match field(v, key) {
+    None => Ok(None)
+    Some(json::Json::Array(xs)) => Ok(Some(xs))
+    Some(_) => Err(DecodeError::new(path + "." + key, "expected array"))
+  }
+}
+
+pub fn opt_str_array(v : json::Json, key : String, path : String) -> Result[Option[Array[String]], DecodeError] {
+  match opt_array(v, key, path)? {
+    None => Ok(None)
+    Some(xs) => {
+      let out : Array[String] = []
+      for i, x in xs {
+        match x {
+          json::Json::Str(s) => out.push(s)
+          _ => return Err(DecodeError::new(path + "." + key + "[" + i.to_string() + "]", "expected string"))
+        }
+      }
+      Ok(Some(out))
+    }
+  }
+}
+
+pub fn opt_obj(v : json::Json, key : String, path : String) -> Result[Option[json::Json], DecodeError] {
+  match field(v, key) {
+    None => Ok(None)
+    Some(j) =>
+    match j {
+      json::Json::Object(_) => Ok(Some(j))
+      _ => Err(DecodeError::new(path + "." + key, "expected object"))
+    }
+  }
+}
+
+// One of the strings `allowed`.
+pub fn req_enum(v : json::Json, key : String, path : String, allowed : Array[String]) -> Result[String, DecodeError] {
+  let s = req_str(v, key, path)?
+  for a in allowed {
+    if a == s {
+      return Ok(s)
+    }
+  }
+  Err(DecodeError::new(path + "." + key, "unexpected value \"" + s + "\""))
+}
+
+pub fn opt_enum(
+  v : json::Json,
+  key : String,
+  path : String,
+  allowed : Array[String],
+) -> Result[Option[String], DecodeError] {
+  match field(v, key) {
+    None => Ok(None)
+    Some(_) => Ok(Some(req_enum(v, key, path, allowed)?))
+  }
+}
+
+// The body's JSON, or None when it is empty or not JSON (`parseBody` in api.ts).
+pub fn parse_body(body : Bytes) -> Option[json::Json] {
+  if body.length() == 0 {
+    return None
+  }
+  match json::parse_bytes(body) {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
+}
+
+pub fn encode(v : json::Json) -> String {
+  match json::stringify(v) {
+    Ok(s) => s
+    Err(_) => "null"
+  }
+}
+
+pub fn jstr(s : String) -> json::Json {
+  json::Json::Str(s)
+}
+
+pub fn jint(i : Int64) -> json::Json {
+  json::Json::Int(i)
+}
+
+pub fn jobj(pairs : Array[(String, json::Json)]) -> json::Json {
+  json::Json::obj(pairs)
+}
+
+pub fn nullish_int(v : json::Json, key : String, path : String) -> Result[Option[Int64], DecodeError] {
+  match field(v, key) {
+    Some(json::Json::Null) => Ok(None)
+    _ => opt_int(v, key, path)
+  }
+}
+
+// `toLowerCase` for the ASCII letters (emails, statuses and header names the core compares are ASCII).
+pub fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}

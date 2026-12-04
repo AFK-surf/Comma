@@ -78,9 +78,13 @@ defmodule Comma.Conversations do
                  kind: "agent_task",
                  archive: archive,
                  limit: limit,
-                 cursor: Keyword.get(opts, :cursor)
+                 cursor: Keyword.get(opts, :cursor),
+                 exclude_parent_reported_children: true
                ),
-             {:ok, conversations} <- present_tasks(workspace, page["data"] || [], user, archive) do
+             visible_conversations =
+               Enum.reject(page["data"] || [], &parent_reported_child_task?/1),
+             {:ok, conversations} <-
+               present_tasks(workspace, visible_conversations, user, archive) do
           cursor = Keyword.get(opts, :cursor)
 
           {conversations, has_more, next_cursor} =
@@ -1270,6 +1274,7 @@ defmodule Comma.Conversations do
          # Restricted bearer scopes remain exact; Group activity never widens one.
          {:ok, data} <-
            conversations
+           |> Enum.reject(&parent_reported_child_task?/1)
            |> Enum.filter(fn conversation ->
              Workspaces.group_session_scope(session, group_id, conversation["conversation_id"]) ==
                :ok and
@@ -1730,6 +1735,63 @@ defmodule Comma.Conversations do
     end
   end
 
+  @doc """
+  One Message of its owner's Router chat or Task, read for a copy taken out of
+  it (`Comma.CollaborationForwards`), with the Group scope it was read under.
+  Only a Workspace's own Group: never a Task together's. `:not_found` for a
+  Group, Conversation or Message the caller may not read, or a Message that is
+  not in that Conversation.
+  """
+  def owner_message(user, session, group_id, conversation_id, message_id)
+      when is_binary(group_id) and is_binary(conversation_id) and is_binary(message_id) do
+    with {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),
+         true <- is_nil(workspace["home_group_id"]),
+         :ok <- Workspaces.group_session_scope(session, group_id, conversation_id),
+         {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
+         {:ok, binding} <- authorized_binding(user, workspace, conversation_id),
+         true <- SalixStore.Ids.valid_message_id?(message_id),
+         {:ok, %{"message_id" => ^message_id} = message} <-
+           Comma.Salix.Client.impl().get_group_conversation_message(
+             workspace,
+             salix_conversation_id(binding),
+             message_id
+           ) do
+      {:ok, workspace, message}
+    else
+      {:error, reason} when reason in [:unavailable, :timeout, :temporarily_unavailable] ->
+        {:error, reason}
+
+      _unreadable ->
+        {:error, :not_found}
+    end
+  end
+
+  def owner_message(_user, _session, _group_id, _conversation_id, _message_id),
+    do: {:error, :not_found}
+
+  @doc """
+  `text` written in a Task together by `user`, its host or an active member,
+  as `member_send_message/6` writes it: words alone, as themselves. `scope`
+  is the Task's host Workspace that `Comma.Collaborations.task_scope/4` gave
+  the caller.
+  """
+  def task_together_post(user, session, scope, task_id, text, request_id)
+      when is_map(scope) and is_binary(task_id) and is_binary(text) and is_binary(request_id) do
+    attrs = %{
+      "message" => %{"content" => [%{"type" => "text", "text" => text}]},
+      "client_request_id" => request_id
+    }
+
+    with {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(scope),
+         {:ok, %{"kind" => "agent_task"} = binding} <-
+           authorized_binding(user, workspace, task_id) do
+      send_salix_message(user, session, workspace, binding, attrs, request_id, [])
+    else
+      {:ok, _other_kind} -> {:error, :not_found}
+      {:error, _reason} = error -> error
+    end
+  end
+
   defp page_view(nil), do: {:ok, nil}
   defp page_view("activity"), do: {:ok, &Comma.TaskActivityMessages.slim/1}
   defp page_view(_view), do: {:error, {:bad_request, "view must be activity"}}
@@ -1758,47 +1820,160 @@ defmodule Comma.Conversations do
   Group Router's model and attribute its own cost. Those facts do not belong in
   the canonical Message resource returned to the client.
   """
-  @spec suggestion_source(map(), map(), String.t(), String.t()) ::
-          {:ok, %{agent_id: String.t() | nil, billing_context: map(), messages: [map()]}}
+  @spec suggestion_source(map(), map(), String.t(), String.t(), keyword()) ::
+          {:ok,
+           %{
+             required(:agent_id) => String.t() | nil,
+             required(:billing_context) => map(),
+             required(:messages) => [map()],
+             optional(:status) => :ready | :deferred | :unchanged,
+             optional(:target_message_id) => String.t() | nil
+           }}
           | {:error, term()}
-  def suggestion_source(user, session, group_id, conversation_id) do
+  def suggestion_source(user, session, group_id, conversation_id, opts \\ []) do
     with {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),
          :ok <- Workspaces.group_session_scope(session, group_id, conversation_id),
          {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
          {:ok, binding} <- authorized_binding(user, workspace, conversation_id),
-         {:ok, messages} <- read_suggestion_messages(workspace, binding) do
+         {:ok, target} <- resolve_suggestion_target(workspace, binding, opts),
+         {:ok, messages} <- maybe_read_suggestion_messages(workspace, binding, target, opts) do
+      base = %{
+        agent_id: workspace["router_agent_id"],
+        billing_context: billing_context(workspace, binding["id"], user["id"]),
+        messages: messages
+      }
+
+      {:ok, attach_suggestion_target(base, target, opts)}
+    end
+  end
+
+  defp resolve_suggestion_target(workspace, %{"kind" => kind} = binding, opts)
+       when kind in ["user_chat", "agent_task"] do
+    client = Comma.Salix.Client.impl()
+
+    if callback_exported?(client, :suggestion_target, 3) do
+      target_opts =
+        case normalize_suggestion_message_id(opts[:message_id]) do
+          nil -> []
+          message_id -> [message_id: message_id]
+        end
+
+      client.suggestion_target(workspace, salix_conversation_id(binding), target_opts)
+    else
       {:ok,
        %{
-         agent_id: workspace["router_agent_id"],
-         billing_context: billing_context(workspace, binding["id"], user["id"]),
-         messages: messages
+         status: :ready,
+         target_message_id: nil,
+         target_seq: nil,
+         messages: [],
+         first_seq: nil,
+         has_older: false
        }}
     end
   end
 
-  defp read_suggestion_messages(workspace, %{"kind" => kind} = binding)
-       when kind in ["user_chat", "agent_task"] do
-    client = Comma.Salix.Client.impl()
+  defp resolve_suggestion_target(_workspace, _binding, _opts), do: {:error, :not_found}
 
-    if callback_exported?(client, :list_group_conversation_message_page, 3) do
-      collect_suggestion_pages(
-        client,
-        workspace,
-        salix_conversation_id(binding),
-        nil,
-        [],
-        @suggestion_max_pages
-      )
-    else
-      read_opts = [message_limit: @suggestion_page_limit, reply_previews: false]
+  defp maybe_read_suggestion_messages(_workspace, _binding, %{status: :deferred}, _opts),
+    do: {:ok, []}
 
-      with {:ok, conversation} <- read_conversation(workspace, binding, read_opts) do
-        {:ok, conversation["messages"] || []}
-      end
+  defp maybe_read_suggestion_messages(
+         _workspace,
+         _binding,
+         %{target_message_id: target_id},
+         _opts
+       )
+       when not is_binary(target_id),
+       do: {:ok, []}
+
+  defp maybe_read_suggestion_messages(
+         workspace,
+         binding,
+         %{status: :ready, target_message_id: target_id} = target,
+         opts
+       ) do
+    requested_id = normalize_suggestion_message_id(opts[:message_id])
+    known_id = normalize_suggestion_message_id(opts[:known_target_message_id])
+
+    cond do
+      is_binary(requested_id) and requested_id != target_id ->
+        {:ok, []}
+
+      is_binary(known_id) and known_id == target_id ->
+        {:ok, []}
+
+      true ->
+        read_snapshot_suggestion_messages(workspace, binding, target)
     end
   end
 
-  defp read_suggestion_messages(_workspace, _binding), do: {:error, :not_found}
+  defp read_snapshot_suggestion_messages(
+         workspace,
+         binding,
+         %{messages: window_messages} = target
+       )
+       when is_list(window_messages) do
+    first_seq = target[:first_seq]
+    has_older = target[:has_older] == true
+    client = Comma.Salix.Client.impl()
+
+    cond do
+      Comma.ChatSuggestions.sufficient_context?(window_messages) ->
+        {:ok, window_messages}
+
+      not has_older ->
+        {:ok, window_messages}
+
+      not is_integer(first_seq) or first_seq <= 1 ->
+        {:ok, window_messages}
+
+      not callback_exported?(client, :list_group_conversation_message_page, 3) ->
+        {:ok, window_messages}
+
+      true ->
+        collect_suggestion_pages(
+          client,
+          workspace,
+          salix_conversation_id(binding),
+          first_seq,
+          window_messages,
+          @suggestion_max_pages - 1
+        )
+    end
+  end
+
+  defp read_snapshot_suggestion_messages(_workspace, _binding, _target), do: {:ok, []}
+
+  defp attach_suggestion_target(source, %{status: status, target_message_id: target_id}, opts) do
+    requested_id = normalize_suggestion_message_id(opts[:message_id])
+    known_id = normalize_suggestion_message_id(opts[:known_target_message_id])
+
+    effective_status =
+      cond do
+        is_binary(requested_id) and is_binary(target_id) and requested_id != target_id ->
+          :ready
+
+        status == :ready and is_binary(target_id) and is_binary(known_id) and
+            known_id == target_id ->
+          :unchanged
+
+        true ->
+          status
+      end
+
+    source
+    |> Map.put(:status, effective_status)
+    |> Map.put(:target_message_id, target_id)
+  end
+
+  defp normalize_suggestion_message_id(id) when is_binary(id) do
+    case String.trim(id) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_suggestion_message_id(_other), do: nil
 
   defp collect_suggestion_pages(_client, _workspace, _salix_id, _before, acc, 0), do: {:ok, acc}
 
@@ -1930,6 +2105,18 @@ defmodule Comma.Conversations do
        end)}
     end
   end
+
+  defp parent_reported_child_task?(%{
+         "conversation_id" => conversation_id,
+         "worker_child_task" => %{
+           "report_to" => "parent_task",
+           "origin_task_conversation_id" => origin
+         }
+       })
+       when is_binary(origin) and origin != "" and origin != conversation_id,
+       do: SalixStore.Ids.valid_conversation_id?(origin)
+
+  defp parent_reported_child_task?(_conversation), do: false
 
   defp present_binding(binding, salix_conversation) do
     summary = binding |> projected_summary() |> public_summary()
@@ -3183,9 +3370,9 @@ defmodule Comma.Conversations do
     # (`Comma.TaskRequests.sender_avatar/5`): the request and the revision
     # the Task was made with.
     |> put_optional("requested_by_avatar", requested_by_avatar(salix_conversation))
-    # A Task together: the User ids of the people it was started with
-    # (`Comma.Collaborations`), fixed then. A card shows their faces; it
-    # grants nothing.
+    # A Task together: its host and the people it was started with
+    # (`Comma.Collaborations`), as Salix keeps them from its start. A Task
+    # list replaces it with its people as they are now (`put_together/2`).
     |> put_optional("together", together(salix_conversation))
     # The Message the Task was created from, such as the person's Home request
     # that the Router answered with this Task. A client reads it to show that
@@ -3258,6 +3445,7 @@ defmodule Comma.Conversations do
       "requested_by_id",
       "requested_by_avatar",
       "together",
+      "together_count",
       "parent_message_id",
       "latest_agent_text",
       "loop",
@@ -3718,15 +3906,51 @@ defmodule Comma.Conversations do
 
     with {:ok, loops} <- task_loops(workspace, ids) do
       pull_requests = task_pull_requests(workspace, ids)
+      people = together_people(bindings)
 
       {:ok,
        Enum.map(bindings, fn binding ->
          binding
          |> put_public_task_loop(loops[binding["id"]])
          |> put_optional("pull_request", pull_requests[binding["id"]])
+         |> put_together(people)
        end)}
     end
   end
+
+  # A Task together's people as they are now: its host, then the people
+  # invited to or in it, in the order they were invited (`Comma.Collaborations`).
+  # One read for the page. A card shows the first 8 faces (`together`) and how
+  # many there are (`together_count`); it grants nothing.
+  defp together_people(bindings) do
+    import Ecto.Query
+
+    case for(%{"kind" => "agent_task", "together" => [_ | _], "id" => id} <- bindings, do: id) do
+      [] ->
+        %{}
+
+      ids ->
+        from(c in Comma.Data.TaskCollaborator,
+          where:
+            c.conversation_id in ^Enum.uniq(ids) and c.status in ["invited", "active"] and
+              not is_nil(c.user_id),
+          order_by: [asc: c.inserted_at, asc: c.id],
+          select: {c.conversation_id, c.user_id}
+        )
+        |> Comma.Repo.all()
+        |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    end
+  end
+
+  defp put_together(%{"together" => [host | _], "id" => id} = binding, people) do
+    everyone = Enum.uniq([host | Map.get(people, id, [])])
+
+    binding
+    |> Map.put("together", Enum.take(everyone, 8))
+    |> Map.put("together_count", length(everyone))
+  end
+
+  defp put_together(binding, _people), do: binding
 
   defp task_pull_requests(workspace, ids) do
     ids

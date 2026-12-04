@@ -9,6 +9,7 @@ import {
 } from "react";
 import { ChevronRightSmallIcon } from "../../icons";
 import { ScrollArea } from "../../scroll-area";
+import { AiInputMenuItemTooltip } from "./AiInputMenuItemTooltip";
 import { useAiInputMenuNavigation } from "./useAiInputMenuNavigation";
 import { AiInputMenuBrowsePanel } from "./AiInputMenuBrowsePanel";
 import { AiInputMenuSearchingRow } from "./AiInputMenuSearchingText";
@@ -222,69 +223,70 @@ export const AiInputMenuPanel = ({
                   {visible.map((item, index) => {
                     const itemIndex = startIndex + index;
                     return (
-                      <button
-                        aria-selected={itemIndex === activeIndex}
-                        className={aiInputMenuItem}
-                        data-no-press-feedback=""
-                        id={optionId(item.id)}
-                        key={item.id}
-                        onMouseDown={(event) => {
-                          event.preventDefault();
-                          onSelectItem(item);
-                        }}
-                        onPointerMove={(event) => handlePointerMove(event, itemIndex)}
-                        role="option"
-                        type="button"
-                      >
-                        {item.icon ? (
-                          <span
-                            aria-hidden
-                            className={aiInputMenuItemIcon}
-                            data-slot="ai-input-menu-item-icon"
-                          >
-                            {item.icon}
-                          </span>
-                        ) : null}
-                        <span
-                          className={
-                            item.descriptionPlacement === "inline"
-                              ? aiInputMenuItemInlineLabel
-                              : aiInputMenuItemLabel
-                          }
+                      <AiInputMenuItemTooltip key={item.id} tooltip={item.tooltip}>
+                        <button
+                          aria-selected={itemIndex === activeIndex}
+                          className={aiInputMenuItem}
+                          data-no-press-feedback=""
+                          id={optionId(item.id)}
+                          onMouseDown={(event) => {
+                            event.preventDefault();
+                            onSelectItem(item);
+                          }}
+                          onPointerMove={(event) => handlePointerMove(event, itemIndex)}
+                          role="option"
+                          type="button"
                         >
-                          {item.label}
-                        </span>
-                        {item.description ? (
+                          {item.icon ? (
+                            <span
+                              aria-hidden
+                              className={aiInputMenuItemIcon}
+                              data-slot="ai-input-menu-item-icon"
+                            >
+                              {item.icon}
+                            </span>
+                          ) : null}
                           <span
                             className={
                               item.descriptionPlacement === "inline"
-                                ? aiInputMenuItemInlineDescription
-                                : aiInputMenuItemDescription
+                                ? aiInputMenuItemInlineLabel
+                                : aiInputMenuItemLabel
                             }
                           >
-                            {item.description}
+                            {item.label}
                           </span>
-                        ) : null}
-                        {item.browseGroupId ? (
-                          <span aria-hidden className={aiInputMenuItemChevron}>
-                            <ChevronRightSmallIcon />
-                          </span>
-                        ) : item.browse ? (
-                          // The row picks itself; its chevron steps into its choices.
-                          <span
-                            aria-hidden
-                            className={aiInputMenuItemChevron}
-                            data-testid="ai-input-menu-item-browse"
-                            onMouseDown={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              onOpenItemBrowse?.(item);
-                            }}
-                          >
-                            <ChevronRightSmallIcon />
-                          </span>
-                        ) : null}
-                      </button>
+                          {item.description ? (
+                            <span
+                              className={
+                                item.descriptionPlacement === "inline"
+                                  ? aiInputMenuItemInlineDescription
+                                  : aiInputMenuItemDescription
+                              }
+                            >
+                              {item.description}
+                            </span>
+                          ) : null}
+                          {item.browseGroupId ? (
+                            <span aria-hidden className={aiInputMenuItemChevron}>
+                              <ChevronRightSmallIcon />
+                            </span>
+                          ) : item.browse ? (
+                            // The row picks itself; its chevron steps into its choices.
+                            <span
+                              aria-hidden
+                              className={aiInputMenuItemChevron}
+                              data-testid="ai-input-menu-item-browse"
+                              onMouseDown={(event) => {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                onOpenItemBrowse?.(item);
+                              }}
+                            >
+                              <ChevronRightSmallIcon />
+                            </span>
+                          ) : null}
+                        </button>
+                      </AiInputMenuItemTooltip>
                     );
                   })}
                 </div>

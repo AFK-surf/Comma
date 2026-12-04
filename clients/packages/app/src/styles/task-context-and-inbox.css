@@ -116,7 +116,8 @@
   min-width: 0;
   margin-block: var(--spacing-md);
 }
-.comma-chat-assistant-response-body[data-widget] .markdown-stream-bubble {
+.comma-chat-assistant-response-body[data-widget]
+  .markdown-stream-bubble:not([data-kind="table"]) {
   max-width: min(var(--comma-chat-agent-bubble-max-width), 100%);
 }
 

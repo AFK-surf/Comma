@@ -16,6 +16,9 @@ const exactClientFiles = new Set([
 
 // A standalone Gradle project: no JS package, Electron build or other client uses it.
 const androidRoot = "clients/apps/android/";
+// A standalone Pion + Invar workspace: no JS package, Electron build or other client uses it;
+// checked by .github/workflows/comma-pion-ci.yml.
+const pionRoot = "clients/pion/";
 // Both phone apps carry the client core as Hermes bytecode, bundled from these packages' sources.
 const mobileCoreSources = [
   "clients/packages/core/",
@@ -30,7 +33,9 @@ const mobileCoreSources = [
 export function isClientCiPath(path) {
   return (
     exactClientFiles.has(path) ||
-    (path.startsWith("clients/") && !path.startsWith(androidRoot)) ||
+    (path.startsWith("clients/") &&
+      !path.startsWith(androidRoot) &&
+      !path.startsWith(pionRoot)) ||
     path.startsWith("systems/station/computer-use/") ||
     // How every macOS client job installs its dependencies and caches.
     path.startsWith(".github/actions/setup-macos-cache/")

@@ -22,6 +22,10 @@ defmodule SalixWeb.OAuthCallbackPage do
   # host (the domain or any subdomain), never by the user-chosen alias.
   # Logos are the vendors' published brand marks.
   @mcp_brands %{"posthog.com" => "posthog", "stripe.com" => "stripe"}
+  @mcp_brand_names %{"posthog" => "PostHog", "stripe" => "Stripe"}
+
+  # Second-level labels under a country code (`example.co.uk`).
+  @second_level_labels ~w(ac co com edu gov net or org)
 
   @svgs (for name <-
                ["comma", "arrow", "failed", "mcp" | Map.keys(@providers)] ++
@@ -63,16 +67,19 @@ defmodule SalixWeb.OAuthCallbackPage do
   end
 
   @doc """
-  Renders an MCP connection without treating its user-chosen alias as a provider key.
+  Renders an MCP connection without treating its user-chosen name as a provider key.
+  A name that only repeats the server's host (`api.mobbin.com`, or its alias
+  `api-mobbin-com`) shows the host's brand name (`Mobbin`) instead.
   A `resource_server_url` on a branded host (`@mcp_brands`) shows that vendor's
   logo; any other server shows the generic MCP asset, the supplied export from
   Figma node `1620:14762`.
   """
   @spec render_mcp(String.t(), String.t() | nil, String.t() | nil) :: String.t()
   def render_mcp(service, error_message \\ nil, resource_server_url \\ nil) do
-    name = service |> to_string() |> String.trim()
-    name = if name == "", do: "remote MCP", else: name
-    render_page(name, {:mcp, mcp_brand(resource_server_url)}, error_message)
+    host = mcp_host(resource_server_url)
+    brand = mcp_brand(host)
+    name = mcp_name(service |> to_string() |> String.trim(), host, brand)
+    render_page(name, {:mcp, brand}, error_message)
   end
 
   @doc """
@@ -140,21 +147,56 @@ defmodule SalixWeb.OAuthCallbackPage do
       if(index == 0, do: " autofocus", else: "") <> "></label>"
   end
 
-  defp mcp_brand(url) when is_binary(url) do
+  defp mcp_host(url) when is_binary(url) do
     case URI.parse(url) do
-      %URI{host: host} when is_binary(host) ->
-        host = String.downcase(host)
-
-        Enum.find_value(@mcp_brands, fn {domain, logo} ->
-          if host == domain or String.ends_with?(host, "." <> domain), do: logo
-        end)
-
-      _ ->
-        nil
+      %URI{host: host} when is_binary(host) and host != "" -> String.downcase(host)
+      _ -> nil
     end
   end
 
-  defp mcp_brand(_url), do: nil
+  defp mcp_host(_url), do: nil
+
+  defp mcp_brand(nil), do: nil
+
+  defp mcp_brand(host) do
+    Enum.find_value(@mcp_brands, fn {domain, logo} ->
+      if host == domain or String.ends_with?(host, "." <> domain), do: logo
+    end)
+  end
+
+  defp mcp_name("", nil, _brand), do: "remote MCP"
+  defp mcp_name(name, nil, _brand), do: name
+
+  defp mcp_name(name, host, brand) do
+    if name == "" or String.downcase(name) == host or slug(name) == slug(host),
+      do: Map.get(@mcp_brand_names, brand) || host_name(host),
+      else: name
+  end
+
+  # `api.mobbin.com` => `Mobbin`; an IP address or a single label stays as it is.
+  defp host_name(host) do
+    labels = String.split(host, ".", trim: true)
+
+    label =
+      case Enum.reverse(labels) do
+        [tld, second, third | _] when byte_size(tld) == 2 and second in @second_level_labels ->
+          third
+
+        [tld, second | _] ->
+          if String.match?(tld, ~r/^[a-z]{2,}$/), do: second
+
+        _ ->
+          nil
+      end
+
+    case label do
+      <<first::utf8, rest::binary>> -> String.upcase(<<first::utf8>>) <> rest
+      _ -> host
+    end
+  end
+
+  defp slug(value),
+    do: value |> String.downcase() |> String.replace(~r/[^a-z0-9]+/, "-") |> String.trim("-")
 
   defp render_page(name, key, error_message, success \\ "Successfully connected to ") do
     {heading, body} =

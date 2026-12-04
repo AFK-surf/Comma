@@ -13,35 +13,35 @@ defmodule SalixVerifiedKernel.LoopHostTest do
     "source_message_id" => "m1"
   }
 
+  # One Comma user's delivered message: it opens their ledger entry.
   defp session(patch \\ %{}) do
     Session.new("agent", "ses1_0000000000000000001")
     |> Session.export()
-    |> Map.merge(%{
-      status: :active,
-      next_message_id: 2,
-      last_seq: 1,
-      messages: [
-        %{
-          id: 1,
-          seq: 1,
-          role: "user",
-          content: "hi",
-          source_message_id: "m1",
-          trusted_origin: @origin
-        }
-      ]
-    })
+    |> Map.merge(%{status: :active})
+    |> Session.open()
+    |> Session.apply_batch([
+      %{
+        "type" => "delivery",
+        "from_queue" => true,
+        "message_id" => 1,
+        "role" => "user",
+        "content" => "hi",
+        "source_message_id" => "m1",
+        "trusted_origin" => @origin
+      }
+    ])
+    |> Session.export()
     |> Map.merge(patch)
     |> Session.open()
   end
 
-  defp slack_reply(status \\ "completed") do
+  defp comma_send do
     %{
       id: "c1",
-      name: "im_api.slack.reply_message",
-      status: status,
+      name: "im_api.internal.send_message",
+      status: "completed",
       content: "ok",
-      input: ~s({"connect_id":"conn","channel":"C1","thread_ts":"1.0","text":"x"})
+      input: ~s({"connect_id":"internal","conversation_id":"alice","content":"x"})
     }
   end
 
@@ -83,26 +83,46 @@ defmodule SalixVerifiedKernel.LoopHostTest do
                Session.query(session(), :tool_batch_events, {%{}, [result], %{}})
     end
 
-    test "a successful Slack reply resolves its exact obligation target" do
+    test "a send answers its place by the egress fact its provider seam recorded" do
+      params = %{"connect_id" => "internal", "conversation_id" => "alice", "content" => "x"}
+
+      egress =
+        Session.query(
+          session(),
+          :provider_egress_event,
+          {"ses1_0000000000000000001", "im_api.internal.send_message", params, nil, "c1"}
+        )
+
+      assert egress["egress"]["chat"] == "alice"
+      assert egress["tool_call_id"] == "c1"
+      # Content stays out of the fact.
+      refute inspect(egress) =~ "\"x\""
+
+      # The provider confirmed the send: its fact rides with the result and the
+      # reducer closes the entry at that place.
       {:ok, events, _hwm} =
-        Session.query(session(), :tool_batch_events, {%{}, [slack_reply()], %{}})
+        Session.query(
+          session(),
+          :tool_batch_events,
+          {%{}, [Map.put(comma_send(), :events, [egress])], %{}}
+        )
 
-      [resolved] = Enum.filter(events, &(&1["type"] == "provider_reply_obligation_resolved"))
+      assert 0 ==
+               session()
+               |> Session.apply_batch(events)
+               |> Session.query(:pending_obligation_count, nil)
 
-      target = %{
-        "provider" => "slack",
-        "connect_id" => "conn",
-        "channel" => "C1",
-        "thread_ts" => "1.0"
-      }
+      # A send result without its egress fact answers nobody.
+      {:ok, bare, _hwm} = Session.query(session(), :tool_batch_events, {%{}, [comma_send()], %{}})
+      refute Enum.any?(bare, &(&1["type"] == "provider_reply_obligation_resolved"))
 
-      assert resolved["obligation_key"] ==
-               Session.query(session(), :normalize_obligation, target)["key"]
-
-      {:ok, failed, _hwm} =
-        Session.query(session(), :tool_batch_events, {%{}, [slack_reply("error")], %{}})
-
-      refute Enum.any?(failed, &(&1["type"] == "provider_reply_obligation_resolved"))
+      # An operation that sends nothing records no egress.
+      assert nil ==
+               Session.query(
+                 session(),
+                 :provider_egress_event,
+                 {"ses1_0000000000000000001", "im_api.slack.list_channels", %{}, nil, "c2"}
+               )
     end
 
     test "a Task creation adds a card candidate unless it is a Triage delegation or has no card" do

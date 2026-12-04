@@ -203,6 +203,24 @@ class WorkspacePagesModelTest {
         "brand" to "google-colab", "installed" to installed, "credentialSetup" to null))!!
 
     @Test
+    fun aSwarmRequestRefusalIsSaidInWordsNotAsTheServersCode() {
+        val params = json("org" to "org_test", "swarm" to "swarm_test", "title" to "Sample", "content" to "Review it", "key" to "k1")
+        h.core.on("taskRequests.sendSwarm") { throw CoreError("inbound_whitelist_denied", "inbound_whitelist_denied", 403) }
+        assertNull(runBlocking { h.scope.perform("taskRequests.sendSwarm", params, refusal = ::swarmRefusal) })
+        assertEquals(PageError.Text(surf.comma.android.R.string.cft_swarm_request_whitelist_denied), h.scope.error)
+
+        // A Swarm the server no longer offers: the send page's own words.
+        h.core.on("taskRequests.sendSwarm") { throw CoreError("forbidden", "forbidden", 403) }
+        assertNull(runBlocking { h.scope.perform("taskRequests.sendSwarm", params, refusal = ::swarmRefusal) })
+        assertEquals(PageError.Text(surf.comma.android.R.string.cft_swarm_request_forbidden), h.scope.error)
+
+        // Elsewhere a refusal it does not know keeps the core's message.
+        h.core.on("taskRequests.sendSwarm") { throw CoreError("forbidden", "forbidden", 403) }
+        assertNull(runBlocking { h.scope.perform("taskRequests.sendSwarm", params) })
+        assertEquals(PageError.Message("forbidden"), h.scope.error)
+    }
+
+    @Test
     fun aGoogleSignInFormComesFromTheConfigureNoticeAndARejectedCodeKeepsItsAttempt() {
         val model = PluginsModel(h.scope)
         h.core.on("plugin.notice.claim") { true }

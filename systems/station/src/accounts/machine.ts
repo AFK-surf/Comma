@@ -273,7 +273,7 @@ async function kiroLogin(env: Env, lang: Lang): Promise<MachineLogin> {
   const parsed = kiroWhoami(ran.stdout);
   if (!parsed.loggedIn) {
     const text = `${ran.stdout}${ran.stderr}`;
-    if (ran.ok || /not logged in|not authenticated|sign in/i.test(text)) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
+    if (parsed.recognized || ran.ok || /not logged in|not authenticated|sign in/i.test(text)) return login(rt, true, false, tr(lang, "station.machine.signedOut", { name }));
     return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
   }
   return { runtime: rt, installed: true, loggedIn: true, email: parsed.email, plan: null, usable: true, quota: null, text: said(name, parsed.email, null, lang) };

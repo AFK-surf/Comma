@@ -1,0 +1,52 @@
+// Comma's Surface (components/Surface.tsx: `rounded-2xl border border-primary bg-primary shadow-xs`), Text
+// (components/Text.tsx: a type-scale role at a weight) and the divider Comma draws between groups (menu/styles.ts
+// menuSeparatorClasses: a `border-width-0-5` hairline in `border-primary`).
+
+import "comma_tokens"
+import "view"
+
+///|
+/// Comma's surface in `parent`, holding what `body` makes. The node.
+pub fn surface_node(parent : view::View, body : (view::View) -> Unit) -> view::View {
+  parent.box(fn(s : view::View) -> Unit {
+    face(
+      s,
+      fn() { comma_tokens::radius_2xl },
+      fn() { colors().bg_primary },
+      edge=fn() { (comma_tokens::border_width_default, colors().border_primary) },
+      shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+    )
+    body(s)
+  })
+}
+
+///|
+/// Comma's text in `parent`: `words` in `role` (Text.tsx: textMd by default) at `weight` in `ink` (text-primary),
+/// wrapping unless `one_line`. The node.
+pub fn text_node(
+  parent : view::View,
+  words : () -> String,
+  role~ : comma_tokens::TypeRole = comma_tokens::type_regular,
+  weight~ : Int = comma_tokens::weight_regular,
+  ink~ : () -> Int64 = fn() { colors().text_primary },
+  one_line~ : Bool = false,
+) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    let _ = w.words(view::Live::By(words), look=words_in(role, weight=weight, wrap=!one_line)).ink(view::Live::By(ink))
+  })
+}
+
+///|
+/// Comma's divider in `parent`: a `border-width-0-5` hairline in `border-primary` across it (`vertical`: down it), with
+/// `inset` before and after it along the other axis (menu separators: `my-xs`). The node.
+pub fn divider_node(parent : view::View, vertical~ : Bool = false, inset~ : Double = 0.0) -> view::View {
+  parent.box(fn(d : view::View) -> Unit {
+    let w = comma_tokens::border_width_0_5
+    if vertical {
+      let _ = d.width(view::Live::Is(Some(w))).margin(view::Live::Is((inset, 0.0, inset, 0.0)))
+    } else {
+      let _ = d.height(view::Live::Is(Some(w))).margin(view::Live::Is((0.0, inset, 0.0, inset)))
+    }
+    let _ = d.shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { colors().border_primary })).says(view::Live::Is(Some(view::said(view::Role::Separator))))
+  })
+}

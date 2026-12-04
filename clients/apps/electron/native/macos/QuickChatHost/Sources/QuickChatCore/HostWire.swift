@@ -14,14 +14,9 @@ public enum HostCommand: Decodable, Equatable, Sendable {
     case dictationTicket(requestId: String, ticket: DictationTicket?)
     /// The menu-bar item or Quick Chat's global shortcut: listen, as a double tap does.
     case listen
-    /// The workspaces a send can go to, by name, and the one it goes to unless
-    /// the person chooses another (nil: none can take it now). `lost`: the team
-    /// workspace the app worked in is gone, and nothing is sent until the person
-    /// chooses one.
-    case workspaces([QuickChatTarget], target: String?, lost: QuickChatLost? = nil)
 
     private enum CodingKeys: String, CodingKey {
-        case type, strings, tap, requestId, ok, message, clipId, text, url, ticket, items, target, lost
+        case type, strings, tap, requestId, ok, message, clipId, text, url, ticket
     }
 
     public init(from decoder: Decoder) throws {
@@ -41,12 +36,6 @@ public enum HostCommand: Decodable, Equatable, Sendable {
             )
         case "listen":
             self = .listen
-        case "workspaces":
-            self = .workspaces(
-                try container.decode([QuickChatTarget].self, forKey: .items),
-                target: try container.decodeIfPresent(String.self, forKey: .target),
-                lost: try container.decodeIfPresent(QuickChatLost.self, forKey: .lost)
-            )
         case "transcript":
             self = .transcript(
                 clipId: try container.decode(String.self, forKey: .clipId),
@@ -64,29 +53,6 @@ public enum HostCommand: Decodable, Equatable, Sendable {
                 forKey: .type, in: container, debugDescription: "Unknown command \(type)"
             )
         }
-    }
-}
-
-/// A workspace a send can go to, by the name Main gives it.
-public struct QuickChatTarget: Decodable, Equatable, Sendable {
-    public var id: String
-    public var label: String
-
-    public init(id: String, label: String) {
-        self.id = id
-        self.label = label
-    }
-}
-
-/// The team workspace the app worked in, gone: the target's name for it, and
-/// what Quick Chat says when Return finds no other chosen.
-public struct QuickChatLost: Decodable, Equatable, Sendable {
-    public var label: String
-    public var message: String
-
-    public init(label: String, message: String) {
-        self.label = label
-        self.message = message
     }
 }
 
@@ -152,15 +118,13 @@ public struct QuickChatStrings: Codable, Equatable, Sendable {
 public enum HostEvent: Encodable, Equatable, Sendable {
     case ready
     /// Enter was pressed. Main shows the pending send while its clips finish.
-    /// `workspace`: the target chosen in Quick Chat, where the send goes.
-    case preparing(requestId: String, text: String, update: Bool = false, workspace: String? = nil)
+    case preparing(requestId: String, text: String, update: Bool = false)
     /// Enter was pressed on this text; Main sends the Message and answers `result`.
     /// `audio` (M4A, base64 on the wire) is what the microphone heard after
     /// `draft`, for the server to transcribe; `text` is sent when it cannot.
     /// A prepared submit is valid only while Main still holds its pending send.
     case submit(
-        requestId: String, text: String, draft: String, audio: Data?, prepared: Bool = false,
-        workspace: String? = nil
+        requestId: String, text: String, draft: String, audio: Data?, prepared: Bool = false
     )
     /// One audio clip (M4A, base64). Send-time clips wait for transcription admission.
     case transcribe(clipId: String, audio: Data, waitForSlot: Bool = false)
@@ -168,7 +132,7 @@ public enum HostEvent: Encodable, Equatable, Sendable {
     case dictationTicket(requestId: String)
 
     private enum CodingKeys: String, CodingKey {
-        case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot, workspace
+        case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -176,20 +140,18 @@ public enum HostEvent: Encodable, Equatable, Sendable {
         switch self {
         case .ready:
             try container.encode("ready", forKey: .type)
-        case let .preparing(requestId, text, update, workspace):
+        case let .preparing(requestId, text, update):
             try container.encode("preparing", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(text, forKey: .text)
             if update { try container.encode(true, forKey: .update) }
-            try container.encodeIfPresent(workspace, forKey: .workspace)
-        case let .submit(requestId, text, draft, audio, prepared, workspace):
+        case let .submit(requestId, text, draft, audio, prepared):
             try container.encode("submit", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(text, forKey: .text)
             try container.encode(draft, forKey: .draft)
             try container.encodeIfPresent(audio, forKey: .audio)
             if prepared { try container.encode(true, forKey: .prepared) }
-            try container.encodeIfPresent(workspace, forKey: .workspace)
         case let .transcribe(clipId, audio, waitForSlot):
             try container.encode("transcribe", forKey: .type)
             try container.encode(clipId, forKey: .clipId)

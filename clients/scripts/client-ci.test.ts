@@ -337,6 +337,22 @@ describe("client CI CLI", () => {
     expect(validateClientGate(jobs)).toEqual([]);
   });
 
+  it("skips JS/Electron/Storybook/mobile checks for standalone Pion workspace changes", () => {
+    const pionInputs = [
+      "clients/pion/pion.toml",
+      "clients/pion/packages/comma_ui/src/button.pion",
+      "clients/pion/packages/comma_core/src/core.pion",
+      "clients/pion/scripts/gen-tokens.mjs",
+    ];
+    expect(clientCiChanged(pionInputs)).toBe(false);
+    expect(electronCiChanged(pionInputs)).toBe(false);
+    expect(clientBuildChanged(pionInputs)).toBe(false);
+    expect(storybookChanged(pionInputs)).toBe(false);
+    expect(websiteChanged(pionInputs)).toBe(false);
+    expect(androidCiChanged(pionInputs)).toBe(false);
+    expect(appleCiChanged(pionInputs)).toBe(false);
+  });
+
   it("does not rebuild deliverables for test-only or documentation changes", () => {
     expect(clientBuildChanged(["clients/packages/ui/src/button.test.tsx"])).toBe(false);
     expect(clientBuildChanged(["clients/apps/electron/e2e/startup.spec.ts"])).toBe(

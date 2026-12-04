@@ -280,7 +280,197 @@ export const AdminAuditEventPage = Schema.Struct({
   next_cursor: Schema.NullOr(Schema.String),
 });
 
+/** A Comma for Teams Organization as CFT names it (`Comma.Admin.Organizations`). */
+const AdminOrganizationIdentity = {
+  id: Schema.String,
+  slug: Schema.String,
+  name: Schema.String,
+  status: Schema.String,
+  salix_tenant_id: nullish(Schema.String),
+  billing_account_id: nullish(Schema.String),
+  inserted_at: nullish(Schema.String),
+};
+
+export const AdminOrganizationRef = Schema.Struct(AdminOrganizationIdentity);
+
+/** Who may see Team Workspaces of the Organization; `config.json` owns it, Admin only reads it. */
+export const AdminTeamWorkspacesVisibility = Schema.Struct({
+  enabled: Schema.Boolean,
+  source: Schema.String,
+  config_managed: Schema.Boolean,
+});
+
+/** How the Organization pays for Team Workspaces; null when billing could not be read. */
+export const AdminOrganizationBillingMode = Schema.NullOr(Schema.String);
+
+const AdminOrganizationCounts = Schema.Struct({
+  members: WholeNonNegative,
+  active_bindings: WholeNonNegative,
+  pending_bindings: WholeNonNegative,
+  swarms: Schema.optional(WholeNonNegative),
+});
+
+export const AdminOrganizationListItem = Schema.Struct({
+  ...AdminOrganizationIdentity,
+  counts: AdminOrganizationCounts,
+  team_workspaces_visibility: AdminTeamWorkspacesVisibility,
+  billing: Schema.Struct({
+    billing_unavailable: Schema.Boolean,
+    org_billing_account_id: nullish(Schema.String),
+    account_error: nullish(Schema.String),
+    mode: AdminOrganizationBillingMode,
+    managed: nullish(Schema.Boolean),
+    purchased_seats: nullish(WholeNonNegative),
+    legacy_unlimited: nullish(Schema.Boolean),
+  }),
+  pool: Schema.NullOr(
+    Schema.Struct({
+      exists: Schema.Boolean,
+      pool_billing_account_id: nullish(Schema.String),
+      granted_credits: Whole,
+      used_credits: Whole,
+      remaining_credits: Whole,
+      period_start: nullish(Schema.String),
+      period_end: nullish(Schema.String),
+    })
+  ),
+});
+
+export const AdminOrganizationPage = Schema.Struct({
+  data: Schema.Array(AdminOrganizationListItem),
+  has_more: Schema.Boolean,
+  next_cursor: Schema.NullOr(Schema.String),
+});
+
+const AdminPoolAllocation = Schema.Struct({
+  id: Schema.String,
+  provider: Schema.String,
+  payment_key: nullish(Schema.String),
+  command_id: nullish(Schema.String),
+  status: Schema.String,
+  delta_credits: Whole,
+  target_seats: nullish(WholeNonNegative),
+  grant_id: nullish(Schema.String),
+  voidable: Schema.Boolean,
+  inserted_at: nullish(Schema.String),
+});
+
+export const AdminOrganizationDetail = Schema.Struct({
+  organization: Schema.Struct({
+    ...AdminOrganizationIdentity,
+    updated_at: nullish(Schema.String),
+    cft_console_url: nullish(Schema.String),
+  }),
+  counts: AdminOrganizationCounts,
+  team_workspaces_visibility: AdminTeamWorkspacesVisibility,
+  billing: Schema.Struct({
+    billing_unavailable: Schema.Boolean,
+    org_billing_account_id: nullish(Schema.String),
+    account_error: nullish(Schema.String),
+    mode: AdminOrganizationBillingMode,
+    legacy_unlimited: nullish(Schema.Boolean),
+    coverage: nullish(
+      Schema.Struct({
+        managed: Schema.Boolean,
+        account_active: nullish(Schema.Boolean),
+        active: Schema.Boolean,
+        purchased_seats: nullish(WholeNonNegative),
+        expires_at: nullish(Schema.String),
+        current_period_end: nullish(Schema.String),
+        next_period_end: nullish(Schema.String),
+        has_future_paid_cycle: nullish(Schema.Boolean),
+        has_active_stripe_subscription: nullish(Schema.Boolean),
+        provider: nullish(Schema.String),
+      })
+    ),
+  }),
+  pool: Schema.NullOr(
+    Schema.Struct({
+      exists: Schema.Boolean,
+      pool_billing_account_id: nullish(Schema.String),
+      org_billing_account_id: nullish(Schema.String),
+      credits_per_seat: nullish(Whole),
+      default_member_cap_credits: nullish(Whole),
+      granted_credits: Whole,
+      used_credits: Whole,
+      window_used_credits: nullish(Whole),
+      remaining_credits: Whole,
+      period_start: nullish(Schema.String),
+      period_end: nullish(Schema.String),
+    })
+  ),
+  pool_windows: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      cycle_id: nullish(Schema.String),
+      window_index: nullish(WholeNonNegative),
+      period_start: Schema.String,
+      period_end: Schema.String,
+      allocations: Schema.Array(AdminPoolAllocation),
+    })
+  ),
+  pool_grant_batches: Schema.Array(
+    Schema.Struct({
+      command_id: Schema.String,
+      manual_ref_prefix: nullish(Schema.String),
+      seats: WholeNonNegative,
+      months_count: WholeNonNegative,
+      first_month: nullish(Schema.String),
+      last_month: nullish(Schema.String),
+      status_counts: Schema.Record(Schema.String, WholeNonNegative),
+      voidable_months_count: WholeNonNegative,
+      audit: Schema.NullOr(
+        Schema.Struct({
+          reason: nullish(Schema.String),
+          actor_email: nullish(Schema.String),
+          outcome: Schema.String,
+          issued_at: nullish(Schema.String),
+        })
+      ),
+    })
+  ),
+  monthly_pool_grant_eligibility: Schema.Struct({
+    allowed: Schema.Boolean,
+    blocked_reason: nullish(Schema.String),
+  }),
+});
+
+const AdminPoolGrantAllocation = Schema.Struct({
+  allocation_id: nullish(Schema.String),
+  window_id: nullish(Schema.String),
+  month: nullish(Schema.String),
+  period_start: nullish(Schema.String),
+  period_end: nullish(Schema.String),
+  credits: nullish(Whole),
+  status: nullish(Schema.String),
+  grant_id: nullish(Schema.String),
+});
+
+export const AdminOrganizationPoolGrant = Schema.Struct({
+  command_id: Schema.String,
+  org_id: Schema.String,
+  seats: WholeNonNegative,
+  credits_per_month: Whole,
+  start_month: Schema.String,
+  months: WholeNonNegative,
+  idempotent: nullish(Schema.Boolean),
+  allocations: Schema.Array(AdminPoolGrantAllocation),
+});
+
+export const AdminOrganizationPoolVoid = Schema.Struct({
+  command_id: Schema.String,
+  grant_command_id: Schema.String,
+  org_id: Schema.String,
+  newly_voided: WholeNonNegative,
+  voided: Schema.Array(AdminPoolGrantAllocation),
+  preserved_active: Schema.Array(AdminPoolGrantAllocation),
+});
+
 export const AdminLookup = Schema.Struct({
+  organizations: Schema.optional(
+    Schema.Array(AdminOrganizationRef).check(Schema.isMaxLength(20))
+  ),
+  organizations_unavailable: Schema.optional(Schema.Boolean),
   data: Schema.Array(
     Schema.Struct({
       match: Schema.Literals([

@@ -258,8 +258,14 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
 
   defp accounts(connect, region) do
     case region.user_accounts.list(connect["group_id"], acting(connect)) do
+      # A member connect knows only its own member.
       {:ok, accounts} ->
-        {:ok, accounts}
+        if connect["member_only"] == true do
+          member = connect["member_alias"] || "#{region.provider}-member"
+          {:ok, Enum.filter(accounts, &(&1["alias"] == member))}
+        else
+          {:ok, accounts}
+        end
 
       {:error, reason} ->
         {:error, "could not read the signed-in #{region.product} accounts: #{inspect(reason)}"}
@@ -272,18 +278,26 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
   # the read acts for nobody.
   defp acting(connect),
     do: %{
-      "trusted_origin" => SalixIM.Provider.current_tool_context()["trusted_origin"],
+      "trusted_origin" => SalixStore.ActingPerson.origin(SalixIM.Provider.current_tool_context()),
       "connect_id" => connect["connect_id"],
       "group_id" => connect["group_id"]
     }
 
   # How a person signs in again. A member's own bot, made by a scan in Comma,
-  # has no OAuth app of the tenant: the person reconnects the plugin there.
+  # has no OAuth app of the tenant, and a member connect's sign-in is made in
+  # Comma: the person reconnects the plugin there. A privacy bot's person
+  # signs in again in their chat with the bot (`privacy_im.sign_in`).
   defp sign_in_again(connect, alias_name, region) do
-    if DocAccess.own_bot?(connect),
-      do: "ask that person to " <> DocAccess.reconnect("#{region.provider}"),
-      else:
+    cond do
+      DocAccess.privacy_sign_in?(connect) ->
+        "call privacy_im.sign_in with action start and ask that person to confirm the link in #{region.product}"
+
+      DocAccess.reconnects_in_comma?(connect) ->
+        "ask that person to " <> DocAccess.reconnect("#{region.provider}")
+
+      true ->
         "ask that person to sign in again: call oauth.request_authorization with provider #{region.provider} and alias #{alias_name}, and send its authorization_url in the chat the request came from"
+    end
   end
 
   # Who a read runs as: the app itself and then every active signed-in

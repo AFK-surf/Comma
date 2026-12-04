@@ -777,7 +777,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   [data-bubble-tail="left"]
   .node-slot
   > .node-content
-  > .markdown-stream-bubble[data-last-slot] {
+  > .markdown-stream-bubble[data-last-slot]:not([data-kind="table"]) {
   position: relative;
   isolation: isolate;
   overflow: visible;
@@ -795,7 +795,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   [data-bubble-tail="left"]
   .node-slot
   > .node-content
-  > .markdown-stream-bubble[data-last-slot]::before,
+  > .markdown-stream-bubble[data-last-slot]:not([data-kind="table"])::before,
 .comma-chat-thinking-bubble::before {
   position: absolute;
   z-index: -1;
@@ -827,13 +827,13 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   [data-bubble-tail="left"]
   .node-slot
   > .node-content
-  > .markdown-stream-bubble[data-last-slot]::before {
+  > .markdown-stream-bubble[data-last-slot]:not([data-kind="table"])::before {
   transform: scaleX(-1);
 }
 
 :is(.comma-chat-thread, .comma-chat-reply-thread)
   [data-bubble-tail="left"]
-  .markdown-stream-bubble:is([data-kind="code_block"], [data-kind="table"]) {
+  .markdown-stream-bubble[data-kind="code_block"] {
   --comma-chat-tail-background: var(--color-markdown-bg-table);
 }
 
@@ -849,10 +849,32 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   width: 100%;
 }
 
+/* Tables size to their content up to the full conversation width and keep
+   their own table border without a chat bubble shell or tail. */
+.comma-chat-message-assistant[data-table],
+.comma-chat-assistant-response-body[data-table] {
+  max-width: 100%;
+}
+
+.comma-chat-assistant-response-body[data-table]
+  .markdown-stream-bubble:not([data-kind="table"]) {
+  max-width: min(var(--comma-chat-agent-bubble-max-width), 100%);
+}
+
 :is(.comma-chat-thread, .comma-chat-reply-thread)
-  .markdown-stream-bubble:is([data-kind="code_block"], [data-kind="table"]) {
+  .markdown-stream-bubble[data-kind="code_block"] {
   width: 100%;
   padding: 0;
+}
+
+:is(.comma-chat-thread, .comma-chat-reply-thread)
+  .markdown-stream-bubble[data-kind="table"] {
+  width: fit-content;
+  max-width: 100%;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  overflow-wrap: break-word;
 }
 
 :is(.comma-chat-thread, .comma-chat-reply-thread)
@@ -872,14 +894,14 @@ button.comma-chat-user-bubble-toggle:focus-visible {
  * hover/press.
  */
 :is(.comma-chat-thread, .comma-chat-reply-thread)
-  .markdown-stream-bubble
+  .markdown-stream-bubble:not([data-kind="table"])
   .comma-inline-task {
   background-color: var(--color-fg-senary);
 }
 
 @media (hover: hover) and (pointer: fine) {
   :is(.comma-chat-thread, .comma-chat-reply-thread)
-    .markdown-stream-bubble
+    .markdown-stream-bubble:not([data-kind="table"])
     .comma-inline-task:not(.comma-inline-task--unavailable):not(
       .comma-inline-task--archived
     ):not(.comma-inline-task--passive):hover {
@@ -888,7 +910,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 }
 
 :is(.comma-chat-thread, .comma-chat-reply-thread)
-  .markdown-stream-bubble
+  .markdown-stream-bubble:not([data-kind="table"])
   .comma-inline-task:not(.comma-inline-task--unavailable):not(
     .comma-inline-task--archived
   ):not(.comma-inline-task--passive):active {
@@ -900,14 +922,14 @@ button.comma-chat-user-bubble-toggle:focus-visible {
  * utility-gray-300; dark mode uses the darker shared inline-code background.
  */
 :is(.comma-chat-thread, .comma-chat-reply-thread)
-  .markdown-stream-bubble
+  .markdown-stream-bubble:not([data-kind="table"])
   .markdown-stream-inline-code {
   background-color: var(--color-utility-gray-300);
 }
 
 :is(.dark, [data-theme="Dark mode"])
   :is(.comma-chat-thread, .comma-chat-reply-thread)
-  .markdown-stream-bubble
+  .markdown-stream-bubble:not([data-kind="table"])
   .markdown-stream-inline-code {
   background-color: var(--color-markdown-bg-inline-code);
 }
@@ -925,7 +947,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 }
 
 :is(.comma-chat-thread, .comma-chat-reply-thread)
-  .markdown-stream-bubble
+  .markdown-stream-bubble:not([data-kind="table"])
   > .markdown-stream-bubble-block
   > .markdown-stream-surface {
   border-radius: 20px;
@@ -1442,6 +1464,15 @@ button.comma-chat-attachment-pill:hover {
     .comma-chat-message-action-button
   ) {
   --comma-chat-user-bubble-actions-width: 70px;
+}
+
+/* Send to collaboration beside Copy widens the actions by its 28 and their gap. */
+.comma-chat-user-bubble-row[data-forward] {
+  --comma-chat-user-bubble-actions-width: 70px;
+}
+
+.comma-chat-user-bubble-row[data-forward]:has(.comma-chat-platform-badge) {
+  --comma-chat-user-bubble-actions-width: 98px;
 }
 
 .comma-chat-message-actions {

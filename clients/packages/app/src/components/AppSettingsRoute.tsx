@@ -1,5 +1,6 @@
 import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { useBrowserSettingsCategory } from "./chat/useBrowserSettingsCategory";
+import { setHomeDeskEnabled, useHomeDeskEnabled } from "./home/homeDeskPreference";
 import { useAirDropNameSetting } from "./useAirDropNameSetting";
 import { useProactiveSetting } from "./recommendations/useProactiveSetting";
 import {
@@ -361,10 +362,7 @@ export function AppSettingsRoute({
       openLinkedProfile.current(linkedProfileId);
     }
   }, [linkedCategoryId, linkedProfileId]);
-  const devicesCategory = useDeviceSettingsCategory(
-    activeCategoryId === "devices",
-    setActiveCategoryId
-  );
+  const devicesCategory = useDeviceSettingsCategory(activeCategoryId === "devices");
   const archivedTasksCategory = useArchivedTasksCategory(
     activeCategoryId === "archived-tasks"
   );
@@ -416,6 +414,7 @@ export function AppSettingsRoute({
   const proactive = useProactiveSetting(
     activeCategoryId === "recommendations" && personalRecommendations
   );
+  const homeDeskEnabled = useHomeDeskEnabled();
   const locationSharing = useLocationSharing(activeCategoryId === "privacy" && !guest);
   // The account's profile as the core keeps it, read while Profile shows.
   const { value: profileShown } = useTopic(
@@ -2764,6 +2763,22 @@ export function AppSettingsRoute({
                 ],
               },
               {
+                id: "debug.home-desk",
+                title: m.settings_debug_home_desk_title(),
+                items: [
+                  {
+                    id: "debug.home-desk.enabled",
+                    title: m.settings_debug_home_desk(),
+                    description: m.settings_debug_home_desk_description(),
+                    control: {
+                      type: "toggle",
+                      checked: homeDeskEnabled,
+                      onChange: (event) => setHomeDeskEnabled(event.target.checked),
+                    },
+                  },
+                ],
+              },
+              {
                 id: "debug.people",
                 title: m.settings_debug_people_title(),
                 items: [
@@ -2902,7 +2917,7 @@ export function AppSettingsRoute({
     "devices",
     "tailscale",
   ]);
-  const accountRegistry = hasMultipleWorkspaces
+  const accountRegistry = isTeamWorkspace
     ? (() => {
         const all = visibleBaseGroups.flatMap((group) => group.categories);
         return createSettingsRegistry({
@@ -2920,11 +2935,7 @@ export function AppSettingsRoute({
             ...(teamSettingsGroup ? [teamSettingsGroup] : []),
             {
               id: "work",
-              label: isTeamWorkspace
-                ? m.settings_group_your_workspace()
-                : m.settings_group_current_workspace({
-                    name: workspaceScopeName,
-                  }),
+              label: m.settings_group_your_workspace(),
               categories: all.filter((category) =>
                 workspaceScopedCategoryIds.has(category.id)
               ),
@@ -2932,21 +2943,7 @@ export function AppSettingsRoute({
           ],
         });
       })()
-    : isTeamWorkspace
-      ? createSettingsRegistry({
-          // The organization's pages follow the member's own preferences.
-          groups:
-            teamSettingsGroup &&
-            visibleBaseGroups.some((group) => group.id === "preferences")
-              ? visibleBaseGroups.flatMap((group) =>
-                  group.id === "preferences" ? [group, teamSettingsGroup] : [group]
-                )
-              : [
-                  ...(teamSettingsGroup ? [teamSettingsGroup] : []),
-                  ...visibleBaseGroups,
-                ],
-        })
-      : baseRegistry;
+    : baseRegistry;
   // A guest account has no profile to edit: it can sign up or be discarded.
   const guestAccountItems: SettingsPanelItem[] = [
     {

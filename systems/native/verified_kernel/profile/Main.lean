@@ -97,7 +97,7 @@ def main (args : List String) : IO Unit := do
        ("input_queue", list queue),
        ("input_dedupe", ← Lifecycle.normalizeDedupe (← field state "input_dedupe")),
        ("visible_reply_activation_scope", ← Lifecycle.activationScope (← field state "visible_reply_activation_scope")),
-       ("provider_reply_obligations", ← Lifecycle.obligationTable (← field state "provider_reply_obligations")),
+       ("activation_sources", ← Lifecycle.obligationTable (← field state "activation_sources")),
        ("work_index_reasons", ← Lifecycle.workReasons (← field state "work_index_reasons")),
        ("archive_chunks", ← Lifecycle.archiveChunks ((← field state "archive_chunks").default (list []))),
        ("segment_catalog", ← Lifecycle.segmentCatalog ((← field state "segment_catalog").default (list [])))]))

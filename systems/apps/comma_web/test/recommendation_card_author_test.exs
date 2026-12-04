@@ -1,0 +1,265 @@
+defmodule CommaWeb.RecommendationCardAuthorTest do
+  use ExUnit.Case, async: true
+
+  alias Comma.{RecommendationContract, RecommendationDraft}
+  alias CommaWeb.{ProactiveRoutine, RecommendationCardAuthor}
+
+  describe "delivery_mode_for_source/3" do
+    test "maps verified OAuth scopes honestly across Slack, Gmail, Outlook, Feishu, and unverified sources" do
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "managed_oauth", "toolkit" => "slack"},
+               ["search:read", "chat:write"],
+               %{"authed_user_id" => "U1"}
+             ) == "send"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "managed_oauth", "toolkit" => "slack"},
+               ["chat:write"],
+               %{"bot_user_id" => "B1"}
+             ) == "send_as_bot"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "im_connect", "toolkit" => "slack"},
+               ["chat:write"]
+             ) == "send_as_bot"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "managed_oauth", "toolkit" => "slack"},
+               ["search:read"]
+             ) == "prepare"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "managed_oauth", "toolkit" => "gmail"},
+               ["https://www.googleapis.com/auth/gmail.send"]
+             ) == "send"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "managed_oauth", "toolkit" => "gmail"},
+               ["https://www.googleapis.com/auth/gmail.drafts.create"]
+             ) == "draft"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "managed_oauth", "toolkit" => "gmail"},
+               ["https://www.googleapis.com/auth/gmail.readonly"]
+             ) == "prepare"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "composio", "toolkit" => "gmail"},
+               []
+             ) == "prepare"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "managed_oauth", "toolkit" => "outlook"},
+               ["Mail.ReadWrite"]
+             ) == "draft"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "managed_oauth", "toolkit" => "outlook"},
+               ["Mail.Send"]
+             ) == "send"
+
+      assert RecommendationCardAuthor.delivery_mode_for_source(
+               %{"kind" => "managed_oauth", "toolkit" => "feishu"},
+               ["im:message:send_as_bot"]
+             ) == "send_as_bot"
+    end
+  end
+
+  describe "parse_response/5" do
+    test "parses valid briefs, suppresses explicit non-decision items, and drops only invalid or un-evidenced items" do
+      slack_url = "https://acme.slack.com/archives/C1/p1796376540000100"
+      fyi_url = "https://acme.slack.com/archives/C2/p1796376540000200"
+      mail_url = "https://mail.google.com/mail/u/0/#inbox/msg-9"
+      bad_url_item = "https://github.com/acme/app/pull/42"
+
+      facts = [
+        %{
+          "sourceId" => "slack-1",
+          "toolkit" => "slack",
+          "appName" => "Slack",
+          "data" => %{
+            "messages" => %{
+              "matches" => [
+                %{
+                  "text" => "Ship today or wait?",
+                  "permalink" => slack_url,
+                  "channelName" => "app",
+                  "ts" => "1796376540.000100"
+                },
+                %{
+                  "text" => "FYI deploy finished",
+                  "permalink" => fyi_url,
+                  "channelName" => "ops",
+                  "ts" => "1796376540.000200"
+                }
+              ]
+            }
+          }
+        },
+        %{
+          "sourceId" => "gmail-1",
+          "toolkit" => "gmail",
+          "appName" => "Gmail",
+          "data" => %{
+            "messages" => [
+              %{"subject" => "Schedule", "text" => "Confirm Friday?", "webUrl" => mail_url}
+            ]
+          }
+        },
+        %{
+          "sourceId" => "gh-1",
+          "toolkit" => "github",
+          "appName" => "GitHub",
+          "data" => %{
+            "issues" => [
+              %{"title" => "CI red on #42", "url" => bad_url_item}
+            ]
+          }
+        }
+      ]
+
+      evidence = %{
+        "slack-1" => [slack_url, fyi_url],
+        "gmail-1" => [mail_url],
+        "gh-1" => [bad_url_item]
+      }
+
+      context = RecommendationDraft.prepare(facts, evidence, "member")
+      selected_ids = MapSet.new(["s1r1", "s1r2", "s2r1", "s3r1"])
+
+      delivery_modes = %{
+        "slack-1" => "send",
+        "gmail-1" => "draft",
+        "gh-1" => "prepare"
+      }
+
+      response =
+        Jason.encode!(%{
+          "briefs" => [
+            %{
+              "id" => "s1r1",
+              "decisionNeeded" => true,
+              "deliveryMode" => "send_as_bot",
+              "understanding" => "Lin asked whether to ship v0.4 today or wait for the fix.",
+              "options" => [
+                %{"label" => "Ship today", "effect" => "reply", "draft" => "Ship v0.4 today."},
+                %{"label" => "Wait for fix", "effect" => "reply", "draft" => "Wait for the fix."}
+              ]
+            },
+            %{
+              "id" => "s1r2",
+              "decisionNeeded" => false,
+              "options" => []
+            },
+            %{
+              "id" => "s2r1",
+              "decisionNeeded" => true,
+              "understanding" => "Alex asked to confirm the Friday slot.",
+              "options" => [
+                %{
+                  "label" => "Confirm Friday",
+                  "effect" => "reply",
+                  "draft" => "Friday works for me."
+                }
+              ]
+            },
+            %{
+              "id" => "s3r1",
+              "decisionNeeded" => true,
+              "understanding" => "Check https://unverified.example/build before merging.",
+              "options" => [%{"label" => "Inspect CI", "effect" => "task"}]
+            }
+          ]
+        })
+
+      assert {:ok, %{briefs: briefs, suppressed_ids: suppressed}} =
+               RecommendationCardAuthor.parse_response(
+                 response,
+                 selected_ids,
+                 context,
+                 delivery_modes,
+                 evidence
+               )
+
+      # Server stamps verified deliveryMode ("send"), overriding model attempt ("send_as_bot").
+      assert briefs["s1r1"]["deliveryMode"] == "send"
+      assert length(briefs["s1r1"]["options"]) == 2
+      assert briefs["s2r1"]["deliveryMode"] == "draft"
+
+      # Pure FYI item is explicitly suppressed.
+      assert MapSet.member?(suppressed, "s1r2")
+      refute Map.has_key?(briefs, "s1r2")
+
+      # Item with hallucinated URL drops ONLY its brief and is NOT suppressed (fails open to PR1 card).
+      refute Map.has_key?(briefs, "s3r1")
+      refute MapSet.member?(suppressed, "s3r1")
+    end
+
+    test "returns error on malformed top-level JSON so caller falls back cleanly" do
+      assert {:error, :invalid_brief_response} =
+               RecommendationCardAuthor.parse_response(
+                 "not json",
+                 MapSet.new(["s1r1"]),
+                 %{references: %{}},
+                 %{},
+                 %{}
+               )
+    end
+  end
+
+  describe "ProactiveRoutine.items/1 alignment" do
+    test "exposes understanding, delivery_mode, and options from snapshot briefs on attention items" do
+      slack_url = "https://acme.slack.com/archives/C1/p1796376540000100"
+
+      facts = [
+        %{
+          "sourceId" => "slack-1",
+          "toolkit" => "slack",
+          "appName" => "Slack",
+          "data" => %{
+            "messages" => %{
+              "matches" => [
+                %{
+                  "text" => "Ship today or wait?",
+                  "permalink" => slack_url,
+                  "channelName" => "app",
+                  "ts" => "1796376540.000100"
+                }
+              ]
+            }
+          }
+        }
+      ]
+
+      evidence = %{"slack-1" => [slack_url]}
+      context = RecommendationDraft.prepare(facts, evidence, "member")
+
+      briefs = %{
+        "s1r1" => %{
+          "understanding" => "Decide whether to ship today or wait for the fix.",
+          "deliveryMode" => "send",
+          "options" => [
+            %{"label" => "Ship today", "effect" => "reply", "draft" => "Ship today."}
+          ]
+        }
+      }
+
+      {:ok, snapshot} =
+        RecommendationDraft.compile(
+          %{"selected" => [%{"id" => "s1r1", "recommendation" => "Decide release timing"}]},
+          context,
+          %{generation: 1, source_revision: 1, relevance_mode: "member"},
+          [],
+          briefs: briefs
+        )
+
+      snapshot = ProactiveRoutine.attach(snapshot, facts)
+      assert :ok = RecommendationContract.validate(snapshot, evidence, [])
+
+      [item] = ProactiveRoutine.items(snapshot)
+      assert item["understanding"] == "Decide whether to ship today or wait for the fix."
+      assert item["delivery_mode"] == "send"
+      assert item["options"] == briefs["s1r1"]["options"]
+    end
+  end
+end

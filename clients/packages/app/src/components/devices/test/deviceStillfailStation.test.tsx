@@ -62,40 +62,54 @@ async function open(devices: ShownDevice[]) {
   return core;
 }
 
+/** The page of the device named `name`, opened from its row. */
+async function page(name: string) {
+  fireEvent.click(screen.getByRole("button", { name: `Open ${name}` }));
+  await flush();
+  return within(document.querySelector<HTMLElement>('[data-compute-screen="device"]')!);
+}
+const back = async () => {
+  fireEvent.click(
+    document.querySelector<HTMLElement>('[data-slot="settings-detail-back"] button')!
+  );
+  await flush();
+};
+
 it("shows its brand, that it is a still.fail station, its connection and models, with no access and no agent check", async () => {
   await open([computer, station()]);
-  const card = screen.getByRole("article", { name: "Acme · studio" });
-  expect(card.querySelector('[data-plugin-brand="stillfail"]')).not.toBeNull();
-  expect(within(card).getByText("Monoid station")).toBeInTheDocument();
-  expect(within(card).getByText("Connected")).toBeInTheDocument();
-  expect(within(card).getByText("Codex")).toBeInTheDocument();
-  expect(within(card).getByText("gpt-5.5, gpt-5.4-mini")).toBeInTheDocument();
-  expect(within(card).queryByRole("button", { name: /Access/ })).toBeNull();
-  expect(within(card).queryByText("No coding agents found")).toBeNull();
+  const row = screen.getByRole("button", { name: "Open Acme · studio" });
+  expect(row.querySelector('[data-plugin-brand="stillfail"]')).not.toBeNull();
+  expect(within(row).getByText("Monoid station")).toBeInTheDocument();
+  expect(within(row).getByText("Online")).toBeInTheDocument();
+  const card = await page("Acme · studio");
+  expect(card.getByText("Codex")).toBeInTheDocument();
+  expect(card.getByText("gpt-5.5, gpt-5.4-mini")).toBeInTheDocument();
+  expect(card.queryByRole("button", { name: /Access/ })).toBeNull();
+  expect(card.queryByRole("button", { name: "Check again" })).toBeNull();
+  expect(card.queryByText("No coding agents found")).toBeNull();
   // The computer beside it keeps its own.
-  const mac = screen.getByRole("article", { name: "Work Mac" });
-  expect(
-    within(mac).getByRole("button", { name: /Work Mac Access/ })
-  ).toBeInTheDocument();
-  expect(within(mac).getByText("No coding agents found")).toBeInTheDocument();
+  await back();
+  const mac = await page("Work Mac");
+  expect(mac.getByRole("button", { name: /Work Mac Access/ })).toBeInTheDocument();
+  expect(mac.getByText("No coding agents found")).toBeInTheDocument();
 });
 
 it("says nothing of its models when it reports none", async () => {
   await open([station({ task_models: {} })]);
-  const card = screen.getByRole("article", { name: "Acme · studio" });
-  expect(within(card).queryByText("No coding agents found")).toBeNull();
-  expect(within(card).queryByRole("region", { name: "Agents" })).toBeNull();
+  const card = await page("Acme · studio");
+  expect(card.queryByText("No coding agents found")).toBeNull();
+  expect(card.queryByRole("region", { name: "Coding agents" })).toBeNull();
 });
 
 it("offers only Disconnect, which removes the device as the plugin's Disconnect does", async () => {
   const core = await open([station()]);
-  fireEvent.click(screen.getByLabelText("More actions for Acme · studio"));
-  await flush();
-  expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
-    "Details",
-    "Disconnect",
-  ]);
-  fireEvent.click(screen.getByRole("menuitem", { name: "Disconnect" }));
+  const card = await page("Acme · studio");
+  expect(
+    within(card.getByRole("region", { name: "Manage" }))
+      .getAllByRole("button")
+      .map((button) => button.textContent)
+  ).toEqual(["Disconnect"]);
+  fireEvent.click(card.getByRole("button", { name: "Disconnect Acme · studio" }));
   await flush();
   const dialog = screen.getByRole("dialog");
   expect(within(dialog).getByText("Disconnect Acme · studio?")).toBeInTheDocument();

@@ -8,6 +8,7 @@ import {
 import { useCommaMessages } from "@comma/i18n/react";
 import { toast } from "@comma/ui/components/toast";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { inlineMediaKindOf } from "../../../runtime-files/inlineMedia";
 import type { IntakeUpload } from "../../chat/composer/fileIntake";
 import { readAsBase64, stationUploadMaxBytes } from "./stationUpload";
 
@@ -17,9 +18,10 @@ export type TaskUpload = { name: string; path: string; size: number };
 /** A file staged for the new Task, and its upload to the place it was last chosen for. */
 export type TaskAttachment = IntakeUpload & {
   file: AttachmentUploadInput;
-  isImage: boolean;
-  /** The image's own bytes as a blob URL, for its tile. */
-  thumbnail?: string | undefined;
+  /** What its tile shows: an image's picture, a video's first frame (and the video, to play), or the file's name. */
+  kind: "image" | "video" | "file";
+  /** An image's or a video's own bytes as a blob URL, for its tile. */
+  localUrl?: string | undefined;
   /** Where its upload goes: the cloud (`cloud`) or a station's id; none until the window knows where the Task runs. */
   place: string | undefined;
   /** Counts its uploads, so an answer for one started before is not taken as the one under way. */
@@ -122,13 +124,18 @@ export function useTaskAttachments({
         });
       const staged = attachmentsRef.current.length;
       const added = admitted.map((file, index): TaskAttachment => {
-        const isImage = isImageAttachment(file.name);
+        // A video goes as the composer would paint it in a message: only the formats every renderer plays.
+        const kind = isImageAttachment(file.name)
+          ? "image"
+          : inlineMediaKindOf({ fileName: file.name }) === "video"
+            ? "video"
+            : "file";
         const refused = staged + index >= MAX_ATTACHMENTS_PER_MESSAGE;
         return {
           attempt: 0,
           file,
           id: `task-file-${nextAttachmentId++}`,
-          isImage,
+          kind,
           name: file.name,
           place,
           size: file.size,
@@ -139,7 +146,7 @@ export function useTaskAttachments({
                 status: "failed" as const,
               }
             : { status: "uploading" as const }),
-          ...(isImage ? { thumbnail: URL.createObjectURL(file.data) } : {}),
+          ...(kind === "file" ? {} : { localUrl: URL.createObjectURL(file.data) }),
         };
       });
       if (added.length === 0) return;
@@ -175,7 +182,7 @@ export function useTaskAttachments({
 
   const remove = useCallback((id: string) => {
     const gone = attachmentsRef.current.find((a) => a.id === id);
-    if (gone?.thumbnail) URL.revokeObjectURL(gone.thumbnail);
+    if (gone?.localUrl) URL.revokeObjectURL(gone.localUrl);
     inFlight.current.delete(id);
     setAttachments((current) => current.filter((a) => a.id !== id));
   }, []);
@@ -196,11 +203,11 @@ export function useTaskAttachments({
     [start]
   );
 
-  // The thumbnails go with the window.
+  // The tiles' blob URLs go with the window.
   useEffect(
     () => () => {
       for (const a of attachmentsRef.current)
-        if (a.thumbnail) URL.revokeObjectURL(a.thumbnail);
+        if (a.localUrl) URL.revokeObjectURL(a.localUrl);
     },
     []
   );

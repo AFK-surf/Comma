@@ -166,10 +166,14 @@ export function MembersPage({
   const pool = data?.team_workspace_pool;
   const defaultCapCredits =
     pool?.default_member_cap_credits ?? DEFAULT_MEMBER_CAP_CREDITS;
+  // Admins also see the column when the org has Team Workspaces but nothing
+  // bound yet, so they can bind the first member. Members only see it once
+  // the org has a pool, seats or a binding they can see.
   const showTeamWorkspaceColumns = Boolean(
     pool?.exists ||
     (pool?.purchased_seats ?? 0) > 0 ||
-    data?.members.some((member) => member.team_workspace != null)
+    data?.members.some((member) => member.team_workspace != null) ||
+    (data?.viewer.can_manage && pool?.team_workspaces_enabled)
   );
 
   return (
@@ -362,6 +366,11 @@ function TeamPoolStrip({ pool }: { pool: BftTeamPoolSummary }) {
   const overSeats =
     pool.over_purchased_seats ||
     (pool.purchased_seats > 0 && pool.member_count > pool.purchased_seats);
+  // Show the seat formula only when it adds up: a pool funded directly, or
+  // seats plus a prepaid pack or manual grant, shows its total instead.
+  const seatBased =
+    pool.purchased_seats > 0 && total === pool.purchased_seats * pool.credits_per_seat;
+  const hasSeats = pool.purchased_seats > 0;
 
   return (
     <section
@@ -375,11 +384,13 @@ function TeamPoolStrip({ pool }: { pool: BftTeamPoolSummary }) {
           {hasAdminTotals ? (
             <>
               <span className="bft-pool-strip-total">
-                {t.poolFormula(
-                  perSeatLabel,
-                  pool.purchased_seats,
-                  formatCreditsUsd(total)
-                )}
+                {seatBased
+                  ? t.poolFormula(
+                      perSeatLabel,
+                      pool.purchased_seats,
+                      formatCreditsUsd(total)
+                    )
+                  : t.poolTotal(formatCreditsUsd(total))}
               </span>
               <span aria-hidden="true" className="bft-pool-strip-sep">
                 ·
@@ -391,11 +402,11 @@ function TeamPoolStrip({ pool }: { pool: BftTeamPoolSummary }) {
                 )}
               </span>
             </>
-          ) : (
+          ) : hasSeats ? (
             <span className="bft-pool-strip-total">
               {t.poolSeatsSummary(pool.purchased_seats, perSeatLabel)}
             </span>
-          )}
+          ) : null}
         </div>
         {resetDate ? (
           <span className="bft-member-ws-email">{t.poolResets(resetDate)}</span>

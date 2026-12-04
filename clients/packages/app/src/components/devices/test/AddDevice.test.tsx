@@ -49,9 +49,7 @@ it("offers Bluetooth setup in the Add dialog only where the app supports it", as
       </CommaI18nProvider>
     );
     await flush();
-    expect(!!screen.queryByRole("button", { name: "Set up a Comma device" })).toBe(
-      supported
-    );
+    expect(!!screen.queryByRole("button", { name: "Set up" })).toBe(supported);
     view.unmount();
   }
   render(
@@ -72,7 +70,7 @@ it("offers Bluetooth setup in the Add dialog only where the app supports it", as
     </CommaI18nProvider>
   );
   await flush();
-  fireEvent.click(screen.getByRole("button", { name: "Set up a Comma device" }));
+  fireEvent.click(screen.getByRole("button", { name: "Set up" }));
   expect(onSetUp).toHaveBeenCalledOnce();
 });
 

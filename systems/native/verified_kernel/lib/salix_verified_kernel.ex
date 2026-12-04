@@ -341,7 +341,7 @@ defmodule SalixVerifiedKernel do
     :next_queue_id,
     :platform,
     :provider_compaction,
-    :provider_reply_obligations,
+    :activation_sources,
     :queue_ack_id,
     :redactions,
     :repeated_tool_result_streak,

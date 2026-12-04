@@ -1,0 +1,20 @@
+test "registry names resolve to drawn glyphs" {
+  let all = registry()
+  debug_assert(all.length() > 200, "the registry is there")
+  for e in all {
+    let (n, i) = e
+    debug_assert(i.layers.length() > 0, "\{n} draws something")
+  }
+  let unknown = match icon_named("NoSuchIcon") {
+    Some(_) => false
+    None => true
+  }
+  debug_assert(unknown, "unknown name")
+}
+
+test "glyph data is Central's" {
+  let c = outlined_checkmark_1
+  debug_assert(c.view == 24.0 && c.layers.length() == 1, "one layer in a 24 box")
+  debug_assert(c.layers[0].d == "M5 12.75L10 19L19 5" && !c.layers[0].fill && c.layers[0].width == 2.0, "the tick")
+  debug_assert(comma_product_mark.view == 20.0 && comma_product_mark.layers[0].fill, "product mark")
+}

@@ -422,7 +422,7 @@ defmodule SalixAgent.Loops do
   defp station_task(_ctx), do: {:ok, nil}
 
   defp origin_task(ctx) do
-    [Map.get(ctx, :trusted_origin) | List.wrap(Map.get(ctx, :trusted_origins))]
+    [SalixStore.ActingPerson.origin(ctx) | List.wrap(Map.get(ctx, :trusted_origins))]
     |> Enum.filter(&is_map/1)
     |> Enum.uniq()
     |> Enum.reduce_while({:ok, nil}, fn origin, acc ->
@@ -2134,7 +2134,7 @@ defmodule SalixAgent.Loops do
   end
 
   defp source_timezone(ctx) do
-    [Map.get(ctx, :trusted_origin) | List.wrap(Map.get(ctx, :trusted_origins))]
+    [SalixStore.ActingPerson.origin(ctx) | List.wrap(Map.get(ctx, :trusted_origins))]
     |> Enum.find_value("UTC", fn
       %{"source_timezone" => zone} when is_binary(zone) and zone != "" -> zone
       _ -> nil

@@ -169,6 +169,74 @@ defmodule SalixAgent.MemoryToolsTest do
       assert length(out["matches"]) == 2
       assert out["truncated"] == true
     end
+
+    # Each body read used to read the whole workspace state again: a search
+    # over N files made N + 1 state reads and timed out at 144 files in prod.
+    test "reads the workspace state once, and a repeat search reads no body again",
+         %{agent: a} do
+      notes = for i <- 1..12, do: {"/memory/scoped/note-#{i}.md", "note #{i} about comma"}
+      state = state_with(a, notes)
+      state_key = SalixStore.Keys.agent_workspace_state(a)
+
+      SalixStore.S3.Fake.reset_read_log()
+      {out, _} = run_json("memory.search", %{"query" => "comma", "limit" => 50}, ctx(a, state))
+
+      gets = for {:get, key} <- SalixStore.S3.Fake.read_log(), do: key
+      assert Enum.count(gets, &(&1 == state_key)) == 1
+      assert Enum.count(gets, &String.starts_with?(&1, "blobs/")) == 14
+      assert length(out["matches"]) == 14
+      assert out["complete"] == true
+
+      SalixStore.S3.Fake.reset_read_log()
+      {again, _} = run_json("memory.search", %{"query" => "comma", "limit" => 50}, ctx(a, state))
+
+      assert again["matches"] == out["matches"]
+      gets = for {:get, key} <- SalixStore.S3.Fake.read_log(), do: key
+      assert Enum.count(gets, &(&1 == state_key)) == 1
+      refute Enum.any?(gets, &String.starts_with?(&1, "blobs/"))
+    end
+
+    test "a file that cannot be read makes the answer incomplete, not empty",
+         %{agent: a, state: state} do
+      SalixStore.S3.Fake.set_fault({:fail, 503, :get, {:prefix, "blobs/"}})
+
+      {out, _} = run_json("memory.search", %{"query" => "comma"}, ctx(a, state))
+
+      assert out["complete"] == false
+      assert out["unread_files"] == 1
+      assert [_one] = out["matches"]
+    end
+
+    test "an entry without a blob body is skipped, not counted as unread",
+         %{agent: a, state: state} do
+      commit_workspace!(a, "no-body", [
+        %{"type" => "vfs_write", "path" => "/memory/no-body.md", "ref" => nil}
+      ])
+
+      {out, _} = run_json("memory.search", %{"query" => "comma"}, ctx(a, state))
+
+      assert out["complete"] == true
+      refute Map.has_key?(out, "unread_files")
+      assert length(out["matches"]) == 2
+    end
+
+    test "past its deadline a search answers with what it read and says so",
+         %{agent: a, state: state} do
+      previous = SystemsRuntime.get_env(:salix_agent, :memory_search_deadline_ms)
+      SystemsRuntime.put_env(:salix_agent, :memory_search_deadline_ms, 0)
+
+      on_exit(fn ->
+        if previous,
+          do: SystemsRuntime.put_env(:salix_agent, :memory_search_deadline_ms, previous),
+          else: SystemsRuntime.delete_env(:salix_agent, :memory_search_deadline_ms)
+      end)
+
+      {out, _} = run_json("memory.search", %{"query" => "comma"}, ctx(a, state))
+
+      assert out["complete"] == false
+      assert out["unread_files"] == 2
+      assert out["matches"] == []
+    end
   end
 
   describe "memory.write — write mode" do
@@ -321,7 +389,12 @@ defmodule SalixAgent.MemoryToolsTest do
         })
 
     defp sent_by(ctx, origin),
-      do: Map.merge(ctx, %{group_id: "grp-mem", tenant_id: "ten-mem", trusted_origin: origin})
+      do:
+        Map.merge(ctx, %{
+          group_id: "grp-mem",
+          tenant_id: "ten-mem",
+          acting: {:person, origin, nil}
+        })
 
     defp person(user),
       do: %{"principal_ref" => %{"connect_id" => "imc-lark", "subject_id" => user}}

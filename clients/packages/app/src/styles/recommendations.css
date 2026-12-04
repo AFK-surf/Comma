@@ -82,6 +82,14 @@
   text-wrap: balance;
 }
 
+.comma-routines-cleared-detail {
+  max-width: 260px;
+  margin: calc(-1 * var(--spacing-xs)) 0 0;
+  color: var(--color-text-quaternary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
 /* Celebrated, the mark pops in from half its size, never seen at that size
    (its opacity follows its scale), and the line fades in with it. */
 .comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-mark {
@@ -89,7 +97,8 @@
     var(--motion-easing-press-recoil) backwards;
 }
 
-.comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-title {
+.comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-title,
+.comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-detail {
   animation: comma-routines-cleared-fade var(--motion-duration-routine-cleared-enter)
     var(--motion-easing-smooth-out) backwards;
 }
@@ -172,7 +181,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-mark,
-  .comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-title {
+  .comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-title,
+  .comma-routines-cleared[data-celebrating="true"] .comma-routines-cleared-detail {
     animation: none;
   }
 }
@@ -404,7 +414,20 @@ button.comma-recommendation-task-card {
 .comma-web-link-preview-icon {
   width: var(--spacing-xl);
   height: var(--spacing-xl);
+  flex: 0 0 auto;
   object-fit: contain;
+}
+
+.comma-web-link-preview-destination {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-sm);
+}
+
+.comma-web-link-preview-destination .comma-web-link-preview-icon {
+  width: calc(var(--spacing-lg) + var(--spacing-xxs));
+  height: calc(var(--spacing-lg) + var(--spacing-xxs));
 }
 
 .comma-web-link-preview-description {

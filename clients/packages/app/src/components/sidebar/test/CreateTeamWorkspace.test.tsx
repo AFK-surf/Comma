@@ -10,9 +10,11 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  useParams,
 } from "@tanstack/react-router";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createTestCommaAuthValue } from "../../../test/productInboxProjectionHarness";
+import { useWorkspacePage } from "../../activeWorkspace";
 import { CommaAuthContext } from "../../auth-context";
 import { CommaWebClientSettingsProvider } from "../../commaClientSettings";
 import {
@@ -47,6 +49,13 @@ function SettingsProbe() {
   );
 }
 
+/** A page that names its workspace in its address, and works in it as Task and Inbox conversations do. */
+function WorkspacePage() {
+  const { workspaceId } = useParams({ strict: false }) as { workspaceId?: string };
+  useWorkspacePage(workspaceId);
+  return null;
+}
+
 const acme = {
   id: "ws_acme",
   groupId: "grp_acme",
@@ -63,6 +72,7 @@ function renderRail({
   isGuest = false,
   initialEntry = "/",
   calls = () => null,
+  canCreateTeamWorkspace = true,
 }: {
   workspaces?: object[];
   active?: object;
@@ -70,21 +80,46 @@ function renderRail({
   isGuest?: boolean;
   initialEntry?: string;
   calls?: (name: string, params: unknown) => unknown;
+  canCreateTeamWorkspace?: boolean;
 } = {}) {
+  // The workspace the app works in, as `workspace.select` leaves it; `prefer` resolves to a listed workspace.
+  let current = active as { id: string };
+  let listed = workspaces as { id: string }[];
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "workspaces"
         ? {
             status: "ready",
-            activeWorkspaceId: (active as { id: string }).id,
-            workspaces,
+            activeWorkspaceId: current.id,
+            workspaces: listed,
+            canCreateTeamWorkspace,
           }
         : topic.topic === "workspace"
-          ? { status: "ready", workspace: active, selected: true }
+          ? {
+              status: "ready",
+              workspace: listed.find((w) => w.id === topic.prefer) ?? current,
+              selected: true,
+            }
           : topic.topic === "teamWorkspaceInvitations"
             ? { status: "ready", degraded: false, invitations }
             : undefined,
-    calls,
+    calls: (name, params) => {
+      if (name === "workspace.select") {
+        const id = (params as { workspace: string }).workspace;
+        current = listed.find((w) => w.id === id) ?? current;
+        core.changed("workspace");
+        core.changed("workspaces");
+      }
+      const answer = calls(name, params) as { workspace?: { id: string } } | null;
+      // As the core does: a new team workspace is listed and worked in before its answer.
+      if (name === "teamWorkspaces.create" && answer?.workspace) {
+        listed = [...listed, answer.workspace];
+        current = answer.workspace;
+        core.changed("workspace");
+        core.changed("workspaces");
+      }
+      return answer;
+    },
   });
   const auth = { ...createTestCommaAuthValue(), isGuest };
   const rootRoute = createRootRoute({
@@ -104,11 +139,17 @@ function renderRail({
       </CommaWebClientSettingsProvider>
     ),
   });
-  const pages = ["/", "/tasks/$id"].map((path) =>
+  const pages = ["/", "/tasks", "/inbox"].map((path) =>
     createRoute({ getParentRoute: () => rootRoute, path, component: () => null })
   );
+  const workspacePages = [
+    "/tasks/$workspaceId/$groupId/$conversationId",
+    "/inbox/$workspaceId/$groupId/$conversationId",
+  ].map((path) =>
+    createRoute({ getParentRoute: () => rootRoute, path, component: WorkspacePage })
+  );
   const router = createRouter({
-    routeTree: rootRoute.addChildren(pages),
+    routeTree: rootRoute.addChildren([...pages, ...workspacePages]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
   render(core.wrap(<RouterProvider router={router} />));
@@ -157,10 +198,10 @@ describe("workspaces in the account menu", () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
-  it("lists the account's workspaces under its email and switches from a Task to Home", async () => {
+  it("lists the account's workspaces under its email and switches from a Task to the Tasks list", async () => {
     const { core, router } = renderRail({
       workspaces: [personal, globex],
-      initialEntry: "/tasks/t1",
+      initialEntry: "/tasks/ws_personal/grp_p/t1",
     });
     // One menu: there is no second switcher on the rail.
     expect(screen.queryByRole("button", { name: "Switch workspace" })).toBeNull();
@@ -176,14 +217,28 @@ describe("workspaces in the account menu", () => {
 
     await userEvent.click(within(mine).getByRole("menuitem", { name: "Globex" }));
     expect(core.sentTo("workspace.select")).toEqual([{ workspace: "ws_globex" }]);
-    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/tasks"));
+  });
+
+  it("switches from an Inbox conversation of a team workspace to the person's own", async () => {
+    const { core, router } = renderRail({
+      workspaces: [personal, globex],
+      active: globex,
+      initialEntry: "/inbox/ws_globex/grp_g/c1",
+    });
+    const list = await openWorkspaces();
+    await userEvent.click(within(list).getByRole("menuitem", { name: "Personal" }));
+
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/inbox"));
+    // The conversation of the team workspace does not select it again on its way out.
+    expect(core.sentTo("workspace.select")).toEqual([{ workspace: "ws_personal" }]);
   });
 
   it("opens Settings on the team's Members over the page, from a team workspace", async () => {
     const { router } = renderRail({
       workspaces: [personal, globex],
       active: globex,
-      initialEntry: "/tasks/t1",
+      initialEntry: "/tasks/ws_globex/grp_g/t1",
     });
     await userEvent.click(await screen.findByRole("button", { name: "Account" }));
     await userEvent.click(
@@ -191,7 +246,7 @@ describe("workspaces in the account menu", () => {
     );
     expect(screen.getByTestId("settings-overlay")).toHaveTextContent("team-members");
     // A modal, not a place: the Task the person was on stays.
-    expect(router.state.location.pathname).toBe("/tasks/t1");
+    expect(router.state.location.pathname).toBe("/tasks/ws_globex/grp_g/t1");
   });
 
   it("does not offer a team member to invite and manage members", async () => {
@@ -236,6 +291,15 @@ describe("creating a team workspace", () => {
     expect(screen.queryByRole("menuitem", { name: "Switch workspace" })).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: "Create team workspace…" })
+    ).toBeNull();
+  });
+
+  it("is not offered while the server keeps Team Workspaces off for the account", async () => {
+    renderRail({ canCreateTeamWorkspace: false });
+    const list = await openWorkspaces();
+    expect(within(list).getByRole("menuitem", { name: "Personal" })).toBeVisible();
+    expect(
+      within(list).queryByRole("menuitem", { name: "Create team workspace…" })
     ).toBeNull();
   });
 
@@ -284,10 +348,10 @@ describe("creating a team workspace", () => {
     expect(core.sentTo("teamWorkspaces.checkSlug")).not.toContainEqual({ slug: "a-" });
   });
 
-  it("creates the workspace, goes Home from a page of the one before and says it switched", async () => {
+  it("creates the workspace, leaves a page of the one before and says it switched", async () => {
     const success = vi.spyOn(toast, "success");
     const { core, router } = renderRail({
-      initialEntry: "/tasks/t1",
+      initialEntry: "/tasks/ws_personal/grp_p/t1",
       calls: (name, params) =>
         name === "teamWorkspaces.create"
           ? {
@@ -310,7 +374,7 @@ describe("creating a team workspace", () => {
     expect(core.sentTo("teamWorkspaces.create")).toEqual([
       { name: "Acme", slug: "acme" },
     ]);
-    expect(router.state.location.pathname).toBe("/");
+    expect(router.state.location.pathname).toBe("/tasks");
     expect(success).toHaveBeenCalledWith("Created Acme.");
   });
 

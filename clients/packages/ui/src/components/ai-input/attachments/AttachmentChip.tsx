@@ -36,6 +36,7 @@ import {
 } from "./AttachmentRemoveButton";
 import { ImageAttachment, type ImageAttachmentProps } from "./ImageAttachment";
 import { MiddleEllipsis } from "./MiddleEllipsis";
+import { VideoAttachment } from "./VideoAttachment";
 
 /**
  * A file staged for the next message: its name, and under it what it is (its size, or the folder it is in). One
@@ -212,6 +213,13 @@ export const AttachmentChip = ({
   ) : attachment.type === "image" ? (
     <ImageAttachment
       attachment={attachment}
+      onPreview={onPreview}
+      onRemove={onRemove}
+    />
+  ) : attachment.type === "video" ? (
+    <VideoAttachment
+      attachment={attachment}
+      fallback={<FileAttachment attachment={attachment} onRemove={onRemove} />}
       onPreview={onPreview}
       onRemove={onRemove}
     />

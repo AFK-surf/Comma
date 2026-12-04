@@ -1,0 +1,466 @@
+// End to end over real loopback sockets: a scripted Comma API on 127.0.0.1, and the real core run by the real
+// native driver (its threads, Main's vault and gate, HTTP/1.1 framing, chunked SSE). The script signs in by email
+// code, waits for the workspace and Home, opens a chat, sends, watches the reply stream in, and signs out (the
+// credential revoked at the server). Prints each step and exits 0 only if every check held.
+
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "comma_store"
+import "comma_tls"
+
+let BEARER : String = "bearer-e2e-7f3a"
+
+struct Server {
+  fd : Int
+  port : Int
+  // What the server saw, for the checks: one line per request.
+  log : Mutex[Array[String]]
+  sent : AtomicInt
+  stop : AtomicInt
+  // When the server saw the client end the held stream (ms; empty until it did).
+  hang_closed : Mutex[Array[Int64]]
+}
+
+fn header_of(head : String, name : String) -> String {
+  for line in head.split("\r\n") {
+    let c = line.index_of(":")
+    if c > 0 && comma_protocol::ascii_lower(line.slice(0, c)) == name {
+      return line.slice(c + 1, line.length()).trim()
+    }
+  }
+  ""
+}
+
+fn respond(w : World, fd : Int, status : String, body : String) -> Unit {
+  let _ = tcp_write(w, fd, "HTTP/1.1 " + status + "\r\ncontent-type: application/json\r\ncontent-length: " + body.length().to_string() + "\r\nconnection: close\r\n\r\n" + body)
+}
+
+fn chunk(w : World, fd : Int, data : String) -> Unit {
+  let n = data.length()
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut v = n
+  let hex = StringBuilder::new()
+  if v == 0 {
+    hex.write_string("0")
+  }
+  let rev : Array[Byte] = []
+  while v > 0 {
+    rev.push(digits.code_unit_at(v % 16).to_byte())
+    v = v / 16
+  }
+  let mut i = rev.length() - 1
+  while i >= 0 {
+    hex.write_byte(rev[i])
+    i = i - 1
+  }
+  sb.write_string(hex.to_string())
+  sb.write_string("\r\n")
+  sb.write_string(data)
+  sb.write_string("\r\n")
+  let _ = tcp_write(w, fd, sb.to_string())
+}
+
+fn msg(id : String, seq : Int, actor : String, text : String, crid : String) -> String {
+  let cr = if crid == "" { "" } else { ",\"client_request_id\":\"" + crid + "\"" }
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"" + actor +
+  "\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + cr + "}"
+}
+
+fn serve(w : World, srv : Server, fd : Int) -> Unit {
+  let sb = StringBuilder::new()
+  let mut head = ""
+  let mut body = ""
+  while true {
+    let got = tcp_read(w, fd, 65536)
+    if got.length() == 0 {
+      break
+    }
+    sb.write_string(got)
+    let all = sb.to_string()
+    let end = all.index_of("\r\n\r\n")
+    if end >= 0 {
+      head = all.slice(0, end)
+      let want = header_of(head, "content-length").to_int().unwrap_or(0)
+      if all.length() - end - 4 >= want {
+        body = all.slice(end + 4, end + 4 + want)
+        break
+      }
+    }
+  }
+  let first = head.split("\r\n")[0]
+  let parts = first.split(" ")
+  if parts.length() < 2 {
+    tcp_close(w, fd)
+    return
+  }
+  let method = parts[0]
+  let target = parts[1]
+  let auth = header_of(head, "authorization")
+  let line = method + " " + target + " auth=" + (if auth == "" { "-" } else { auth })
+  srv.log.with_lock(fn(l : Array[String]) -> Unit { l.push(line) })
+  io_println("   [server] " + line)
+  let product = target.starts_with("/v1/comma/") && !target.starts_with("/v1/comma/auth/")
+  if product && auth != "Bearer " + BEARER {
+    respond(w, fd, "401 Unauthorized", "{\"error\":\"unauthorized\"}")
+  } else if target == "/v1/comma/auth/email/login" {
+    respond(w, fd, "200 OK", "{\"challenge_id\":\"ch_e2e\",\"expires_in\":600}")
+  } else if target == "/v1/comma/auth/email/verify" {
+    if body.contains("\"code\":\"424242\"") {
+      respond(w, fd, "200 OK", "{\"expires_at\":2000000000,\"session_id\":\"s_e2e\",\"token\":\"" + BEARER + "\",\"user\":{\"id\":\"u_e2e\",\"email\":\"lin@example.com\"}}")
+    } else {
+      respond(w, fd, "400 Bad Request", "{\"error\":\"invalid_verification_code\"}")
+    }
+  } else if target == "/v1/comma/auth/google/attempt" {
+    respond(w, fd, "200 OK", "{\"attempt_id\":\"ga_1\",\"client_id\":\"cid.apps\",\"nonce\":\"n-1\",\"platform\":\"electron\"}")
+  } else if target == "/v1/comma/auth/logout" {
+    respond(w, fd, "200 OK", "{\"signed_out\":true}")
+  } else if target == "/v1/comma/me/profile" {
+    respond(w, fd, "200 OK", "{\"id\":\"u_e2e\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  } else if target == "/v1/comma/workspaces" {
+    respond(w, fd, "200 OK", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\"}]}")
+  } else if target == "/v1/comma/me/bootstrap" {
+    respond(w, fd, "200 OK", "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\"}}")
+  } else if target.starts_with("/v1/comma/groups/g_1/conversations?archive=include") {
+    respond(w, fd, "200 OK", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"needs_review\",\"title\":\"Review\",\"updated_at\":5}]}")
+  } else if target.starts_with("/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=") {
+    respond(w, fd, "200 OK", "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "]}")
+  } else if method == "POST" && target.starts_with("/v1/comma/groups/g_1/conversations/cnv_1/messages") {
+    let at = body.index_of("\"client_request_id\":\"") + 21
+    let rest = body.slice(at, body.length())
+    let crid = rest.slice(0, rest.index_of("\""))
+    srv.sent.store(1)
+    respond(w, fd, "200 OK", "{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"title\":\"Chat\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m2\",\"messages\":[" + msg("m2", 2, "user", "hello there", crid) + "]}")
+  } else if target.starts_with("/v1/comma/groups/g_1/conversations/cnv_2/messages?limit=") {
+    respond(w, fd, "200 OK", "{\"data\":[" + msg("m9", 1, "user", "hold", "") + "]}")
+  } else if target.starts_with("/v1/comma/groups/g_1/conversations/cnv_2/events") {
+    // A stream the server holds open and never ends: only the client can end it. The server reads until the client's
+    // side is gone and notes when.
+    let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+    chunk(w, fd, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+    chunk(w, fd, "event: message_draft_started\ndata: {\"type\":\"message_draft_started\",\"draft_id\":\"d9\",\"response_key\":\"k9\",\"revision\":0,\"source_message_ids\":[\"m9\"],\"text\":\"Thinking\"}\n\n")
+    while tcp_read(w, fd, 4096).length() > 0 {
+      ()
+    }
+    let at = clock_now_ms(w)
+    srv.hang_closed.with_lock(fn(l : Array[Int64]) -> Unit { l.push(at) })
+  } else if target.starts_with("/v1/comma/groups/g_1/conversations/events") || target.starts_with("/v1/comma/groups/g_1/conversations/cnv_1/events") {
+    let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+    if target.contains("cnv_1") {
+      if target.contains("after_seq=2") && srv.sent.load() == 1 {
+        srv.sent.store(2)
+        chunk(w, fd, "event: snapshot\ndata: {\"type\":\"snapshot\",\"after_seq\":2,\"messages\":[]}\n\n")
+        // Split frames across chunks, as a proxy may.
+        chunk(w, fd, "event: message_draft_started\ndata: {\"type\":\"message_draft_started\",\"draft_id\":\"d1\",\"response_key\":\"k1\",\"revision\":0,\"source_message_ids\":[\"m2\"],\"text\":\"Hel\"}\n")
+        chunk(w, fd, "\nevent: message_draft_delta\ndata: {\"type\":\"message_draft_delta\",\"draft_id\":\"d1\",\"response_key\":\"k1\",\"revision\":1,\"delta\":\"lo!\",\"source_message_ids\":[\"m2\"],\"text\":\"Hello!\"}\n\n")
+        sleep_ms(w, 150)
+        chunk(w, fd, "event: message_created\ndata: {\"type\":\"message_created\",\"role\":\"assistant\",\"message_id\":\"m3\"}\n\n")
+      } else if srv.sent.load() == 2 {
+        chunk(w, fd, "data: {\"type\":\"snapshot\",\"messages\":[" + msg("m3", 3, "agent", "Hello!", "") + "]}\n\n")
+        sleep_ms(w, 200)
+      } else {
+        chunk(w, fd, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+        sleep_ms(w, 200)
+      }
+    } else {
+      sleep_ms(w, 200)
+    }
+    let _ = tcp_write(w, fd, "0\r\n\r\n")
+  } else {
+    respond(w, fd, "404 Not Found", "{\"error\":\"not_found\"}")
+  }
+  tcp_close(w, fd)
+}
+
+// The loopback port in a Google authorization URL's `redirect_uri` (`127.0.0.1%3A<port>%2F`).
+fn redirect_port(u : String) -> Int {
+  let at = u.index_of("127.0.0.1%3A")
+  if at < 0 {
+    return 0
+  }
+  let rest = u.slice(at + 12, u.length())
+  let end = rest.index_of("%2F")
+  rest.slice(0, if end < 0 { rest.length() } else { end }).to_int().unwrap_or(0)
+}
+
+// Whether nothing listens on the port any more (the listener thread closes it right after it is woken).
+fn port_closed(world : World, port : Int) -> Bool {
+  let mut i = 0
+  while i < 100 {
+    let c = tcp_connect(world, "127.0.0.1", port)
+    if c < 0 {
+      return true
+    }
+    tcp_close(world, c)
+    sleep_ms(world, 10)
+    i = i + 1
+  }
+  false
+}
+
+fn check(world : World, ok : Bool, what : String, failures : Array[String]) -> Unit {
+  if ok {
+    io_println("  ok   " + what)
+  } else {
+    io_println("  FAIL " + what)
+    failures.push(what)
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  let empty : Array[String] = []
+  let no_times : Array[Int64] = []
+  let srv = Server::{
+    fd: lfd,
+    port: tcp_local_port(world, lfd),
+    log: Mutex::new(empty),
+    sent: AtomicInt::new(0),
+    stop: AtomicInt::new(0),
+    hang_closed: Mutex::new(no_times),
+  }
+  let api = "http://127.0.0.1:" + srv.port.to_string()
+  io_println("mock Comma API on " + api)
+  let info = comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Dev,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("e2e") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: comma_net::os_random_i64(),
+    google: true,
+    timezone: Some("UTC"),
+  }
+  let store = comma_store::MemoryStore::new()
+  let _ = store.put("comma.client-settings", "{\"devApi\":\"" + api + "\"}")
+  let secrets = comma_net::MemorySecretStore::new()
+  let driver = comma_net::NetDriver::new(comma_core::Core::new(info), secrets, store)
+  let tx = driver.sender()
+  let failures : Array[String] = []
+  let started = clock_now_ms(world)
+  let mut stage = 0
+  let mut max_draft = ""
+  let mut last_seen = ""
+  let mut last_url = ""
+  let mut google_port = 0
+  let mut cancel_freed = false
+  let mut cancel_at = 0L
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while srv.stop.load() == 0 {
+        let c = tcp_accept(world, srv.fd)
+        if c < 0 || srv.stop.load() != 0 {
+          if c >= 0 {
+            tcp_close(world, c)
+          }
+          break
+        }
+        io_println("   [server] accepted " + c.to_string())
+        spawn(s, fn() -> Unit { serve(world, srv, c) })
+      }
+    })
+    // A direct exchange first: the transport alone against the mock.
+    match comma_net::parse_origin(api) {
+      Ok(o) =>
+      match comma_net::encode_request(o, "POST", "/v1/comma/auth/email/login", [("accept", "application/json")], None, Some("{}")) {
+        Ok(b) => {
+          let got : Array[String] = []
+          let r = comma_net::exchange(world, o, b.to_string(), comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+            match ev {
+              comma_net::ResponseEvent::Head(st, _) => got.push("head " + st.to_string())
+              comma_net::ResponseEvent::Body(x) => got.push("body " + x.to_string())
+              comma_net::ResponseEvent::End => got.push("end")
+            }
+            true
+          })
+          let rs = match r {
+            Ok(_) => "ok"
+            Err(e) => "err " + e
+          }
+          io_println("0. direct exchange: " + rs + " " + got.length().to_string() + " events")
+          for g in got {
+            io_println("   " + g)
+          }
+        }
+        Err(e) => io_println("encode failed " + e)
+      }
+      Err(e) => io_println("origin failed " + e)
+    }
+    driver.run(world, fn(u : String) -> Unit { last_url = u }, fn(core : comma_core::Core) -> Bool {
+      if clock_now_ms(world) - started > 20000L {
+        io_println("timed out at stage " + stage.to_string())
+        failures.push("timeout")
+        return false
+      }
+      let phase = core.session().phase_name()
+      let mut keep = true
+      let seen = phase + "|" + core.auth().error.unwrap_or("-") + "|" + core.auth().awaiting_code.to_string()
+      if seen != last_seen {
+        io_println("   [core] " + seen)
+        last_seen = seen
+      }
+      match core.chat_view("cnv_1") {
+        Some(v) => {
+          for r in v.rows {
+            match r {
+              comma_core::ChatRow::Draft(d) => if d.text.length() > max_draft.length() { max_draft = d.text }
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+      if stage == 0 && phase == "signed_out" {
+        io_println("1. signed out at start; asking for an email code")
+        stage = 1
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::RequestEmailCode("lin@example.com")))
+      } else if stage == 1 && core.auth().awaiting_code {
+        io_println("2. code asked; verifying")
+        stage = 2
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::VerifyEmailCode("424242")))
+      } else if stage == 2 && phase == "signed_in" && core.current_workspace() == Some("ws_1") && core.home().attention.length() == 1 {
+        io_println("3. signed in, workspace and Home loaded; opening the chat")
+        stage = 3
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::OpenChat("g_1", "cnv_1")))
+      } else if stage == 3 {
+        match core.chat_view("cnv_1") {
+          Some(v) =>
+          if v.rows.length() >= 1 && v.live {
+            io_println("4. history shown, stream live; sending")
+            stage = 4
+            let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SetComposer("cnv_1", "hello there")))
+            let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::Send("cnv_1")))
+          }
+          None => ()
+        }
+      } else if stage == 4 {
+        match core.chat_view("cnv_1") {
+          Some(v) => {
+            let mut replied = false
+            for r in v.rows {
+              match r {
+                comma_core::ChatRow::Message(m) => if m.message_id == "m3" && m.text() == "Hello!" { replied = true }
+                _ => ()
+              }
+            }
+            if replied {
+              io_println("5. reply streamed and landed (" + v.rows.length().to_string() + " rows); opening a chat whose stream the server holds")
+              stage = 40
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::OpenChat("g_1", "cnv_2")))
+            }
+          }
+          None => ()
+        }
+      } else if stage == 40 {
+        match core.chat_view("cnv_2") {
+          Some(v) => {
+            let mut thinking = false
+            for r in v.rows {
+              match r {
+                comma_core::ChatRow::Draft(d) => if d.text == "Thinking" { thinking = true }
+                _ => ()
+              }
+            }
+            if v.live && thinking {
+              io_println("5a. held stream mid-reply (draft shown); closing the chat")
+              stage = 41
+              cancel_at = clock_now_ms(world)
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::CloseChat("cnv_2")))
+            }
+          }
+          None => ()
+        }
+      } else if stage == 41 {
+        let mut seen = false
+        srv.hang_closed.with_lock(fn(l : Array[Int64]) -> Unit { seen = l.length() > 0 })
+        if seen {
+          io_println("5b. the server saw the stream end; signing out")
+          stage = 5
+          let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SignOut))
+        }
+      } else if stage == 5 && phase == "signed_out" && core.session().cleanup is comma_protocol::Cleanup::Idle {
+        io_println("6. signed out, credential revoked; starting a Google sign-in to cancel")
+        stage = 6
+        last_url = ""
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SignInWithGoogle))
+      } else if stage == 6 && last_url != "" {
+        google_port = redirect_port(last_url)
+        io_println("7. browser asked for Google (loopback port " + google_port.to_string() + "); cancelling")
+        stage = 7
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::CancelSignIn))
+      } else if stage == 7 && phase == "signed_out" && core.auth().kind == "none" {
+        cancel_freed = port_closed(world, google_port)
+        io_println("8. cancelled; listener closed: " + cancel_freed.to_string() + "; starting another and quitting while it waits")
+        stage = 8
+        last_url = ""
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SignInWithGoogle))
+      } else if stage == 8 && last_url != "" {
+        google_port = redirect_port(last_url)
+        stage = 9
+        keep = false
+      }
+      keep
+    })
+    srv.stop.store(1)
+    // Wake the accept loop so the scope can end.
+    let wake = tcp_connect(world, "127.0.0.1", srv.port)
+    if wake >= 0 {
+      tcp_close(world, wake)
+    }
+  })
+  tcp_close(world, lfd)
+  let log : Array[String] = []
+  srv.log.with_lock(fn(l : Array[String]) -> Unit {
+    for x in l {
+      log.push(x)
+    }
+  })
+  io_println("server saw " + log.length().to_string() + " requests:")
+  for x in log {
+    io_println("  " + x)
+  }
+  let mut product_ok = true
+  let mut product_n = 0
+  let mut logout_ok = false
+  for x in log {
+    if x.contains(" /v1/comma/") && !x.contains("/v1/comma/auth/") {
+      product_n = product_n + 1
+      if !x.ends_with("auth=Bearer " + BEARER) {
+        product_ok = false
+      }
+    }
+    if x.starts_with("POST /v1/comma/auth/logout") && x.ends_with("auth=Bearer " + BEARER) {
+      logout_ok = true
+    }
+    if x.starts_with("POST /v1/comma/auth/email") && !x.ends_with("auth=-") {
+      product_ok = false
+    }
+  }
+  io_println("checks:")
+  check(world, stage == 9, "the script reached sign-out and both Google sign-ins", failures)
+  check(world, cancel_freed, "a cancelled Google sign-in freed its loopback port", failures)
+  check(world, port_closed(world, google_port), "quitting during a Google sign-in ended (no hang) and freed its port", failures)
+  check(world, product_n > 0 && product_ok, "every product request carried the vault's bearer; sign-in requests carried none", failures)
+  check(world, logout_ok, "sign-out revoked the credential at the server by reference", failures)
+  let mut closed_at = 0L
+  srv.hang_closed.with_lock(fn(l : Array[Int64]) -> Unit {
+    if l.length() > 0 {
+      closed_at = l[0]
+    }
+  })
+  let cancel_ms = closed_at - cancel_at
+  io_println("stream cancel: the server saw the end " + cancel_ms.to_string() + " ms after the chat closed")
+  check(world, closed_at > 0L && cancel_ms >= 0L && cancel_ms < 200L, "a stream held open mid-reply ended within 200 ms of the chat closing (" + cancel_ms.to_string() + " ms)", failures)
+  check(world, max_draft == "Hello!", "the reply streamed as a draft (\"" + max_draft + "\") before landing", failures)
+  match secrets.get(comma_net::VAULT_KEY) {
+    Ok(Some(doc)) => check(world, !doc.contains(BEARER), "the bearer left the secret store after revocation", failures)
+    _ => check(world, false, "vault document present", failures)
+  }
+  io_println("tls backend: " + comma_net::tls_backend())
+  if failures.length() == 0 {
+    io_println("E2E PASS")
+    0
+  } else {
+    io_println("E2E FAIL (" + failures.length().to_string() + ")")
+    1
+  }
+}

@@ -409,3 +409,7 @@ export const aiInputImageAttachmentLoading = `${aiInputImageAttachmentTile} bg-p
 export const aiInputImageAttachmentError = `${aiInputImageAttachmentTile} cursor-default flex-col pt-xs bg-error-primary text-error-primary outline-none focus-visible:shadow-focus-gray`;
 
 export const aiInputImageAttachmentErrorLabel = "text-xs font-normal leading-[18px]";
+
+/** A video tile's mark over its first frame: the play glyph, and the video's length once known. */
+export const aiInputVideoAttachmentBadge =
+  "pointer-events-none absolute bottom-sm left-sm inline-flex items-center gap-xxs rounded-full bg-overlay-scrim px-xs text-xs font-medium leading-[18px] text-white tabular-nums";

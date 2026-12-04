@@ -1,0 +1,77 @@
+import "json"
+
+fn collect(chunks : Array[String]) -> Result[Array[(String, String, String)], SseError] {
+  let r = SseReader::new()
+  let out : Array[(String, String, String)] = []
+  for c in chunks {
+    r.feed(
+      c.to_bytes(),
+      fn(e : SseEvent) -> Unit {
+        let name = match e.event {
+          Some(n) => n
+          None => "-"
+        }
+        let text = match json::stringify(e.value) {
+          Ok(s) => s
+          Err(_) => "?"
+        }
+        out.push(("event", name, text))
+      },
+      fn(id : String) -> Unit { out.push(("id", id, "")) },
+    )?
+  }
+  r.finish()
+  Ok(out)
+}
+
+test "sse: frames split across chunks, CRLF and multi-line data join like sse.ts" {
+  match collect(["event: snap", "shot\r\nid: 7\r\ndata: {\"a\":\r\ndata:   1}\r", "\n\r\n", "data: 2\n\n"]) {
+    Ok(xs) => {
+      debug_assert(xs.length() == 3, "three outputs")
+      debug_assert(xs[0].1 == "snapshot", "event name joined across chunks")
+      debug_assert(xs[0].2 == "{\"a\":1}", "data lines joined with \\n then parsed")
+      debug_assert(xs[1].0 == "id" && xs[1].1 == "7", "id reported after the event")
+      debug_assert(xs[2].1 == "-" && xs[2].2 == "2", "no event name")
+    }
+    Err(_) => debug_assert(false, "no error")
+  }
+}
+
+test "sse: id-only frame reports the id; trailing bytes without boundary are dropped" {
+  match collect(["id: 42\n\n", "data: 1"]) {
+    Ok(xs) => {
+      debug_assert(xs.length() == 1, "one output")
+      debug_assert(xs[0].0 == "id" && xs[0].1 == "42", "id only")
+    }
+    Err(_) => debug_assert(false, "no error")
+  }
+}
+
+test "sse: a frame that is not JSON fails the stream" {
+  match collect(["data: {nope\n\n"]) {
+    Ok(_) => debug_assert(false, "must fail")
+    Err(e) => debug_assert(e.message() == "an event was not JSON", "bad_response text")
+  }
+}
+
+test "sse: data value keeps no leading whitespace, unlike WHATWG" {
+  let f = parse_frame("data:\t  \"x\"")
+  match f.data {
+    Some(d) => debug_assert(d == "\"x\"", "trimStart")
+    None => debug_assert(false, "has data")
+  }
+}
+
+test "config: channels and strict parse" {
+  debug_assert(config_for(parse_channel("prod")).api_base_url == "https://salix.comma.surf", "prod api")
+  debug_assert(config_for(parse_channel("bogus")).url_scheme == "comma-dev", "unknown is dev")
+  debug_assert(parse_channel_strict("nightly").is_err(), "strict refuses")
+  debug_assert(
+    config_with_api_override(CommaChannel::Dev, " http://127.0.0.1:9000 ").api_base_url == "http://127.0.0.1:9000",
+    "dev override",
+  )
+  debug_assert(
+    config_with_api_override(CommaChannel::Prod, "http://evil").api_base_url == "https://salix.comma.surf",
+    "prod ignores override",
+  )
+}

@@ -1,8 +1,8 @@
-import { useCommaMessages } from "@comma/i18n/react";
+import { formatNumber } from "@comma/i18n";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
   InfinityIcon,
   ChevronRightSmallIcon,
-  CircleCheckIcon,
   Filter2Icon,
   InviteIcon,
   SquareGridCircleIcon,
@@ -26,11 +26,6 @@ import {
 import { cx } from "@comma/ui/components/utils";
 import { motionDuration, spacing } from "@comma/ui/tokens";
 import { Button as AriaButton } from "react-aria-components";
-import {
-  InboxNotificationCount,
-  InboxWorkspaceFilterPanel,
-  type InboxWorkspaceSelector,
-} from "./InboxFilterPanels";
 import {
   TASK_ORIGIN_KEYS,
   TaskOriginIcon,
@@ -56,7 +51,6 @@ export interface InboxFilterMenuProps {
   requestCounts: InboxRequestCounts;
   scheduleCounts: InboxScheduleCounts;
   ruleSection?: TaskFilterSection | undefined;
-  workspaceSelector?: InboxWorkspaceSelector | undefined;
 }
 
 // Every first-level row opens its options panel to the right; the rows share
@@ -77,11 +71,8 @@ export function InboxFilterMenu({
   scheduleCounts,
   ruleSection,
   statusCounts,
-  workspaceSelector,
 }: InboxFilterMenuProps) {
   const messages = useCommaMessages();
-  const hasWorkspaceFilter =
-    workspaceSelector !== undefined && workspaceSelector.workspaces.length > 1;
   const isFiltered = isInboxFiltered(filters);
   // Requests have a filter of their own, not a platform.
   const platformOptions: TaskFilterOption[] = TASK_ORIGIN_KEYS.filter(
@@ -278,18 +269,22 @@ export function InboxFilterMenu({
               </MenuPopover>
             </SubmenuTrigger>
           ) : null}
-          {hasWorkspaceFilter ? (
-            <SubmenuTrigger delay={motionDuration.submenuOpenDelay}>
-              <MenuItem {...submenuRowProps} icon={<CircleCheckIcon />} id="workspace">
-                {messages.inbox_workspace()}
-              </MenuItem>
-              <MenuPopover offset={0} placement="right top">
-                <InboxWorkspaceFilterPanel workspaceSelector={workspaceSelector} />
-              </MenuPopover>
-            </SubmenuTrigger>
-          ) : null}
         </Menu>
       </MenuPopover>
     </MenuTrigger>
+  );
+}
+
+/** The "{n} notifications" count beside every Inbox filter option. */
+function InboxNotificationCount({ count }: { count: number }) {
+  const locale = useCommaLocale();
+  const messages = useCommaMessages();
+  return (
+    <span className="tabular-nums">
+      {messages.inbox_filter_notification_count({
+        count,
+        formattedCount: formatNumber(count, locale),
+      })}
+    </span>
   );
 }

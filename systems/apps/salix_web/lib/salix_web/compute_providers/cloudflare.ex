@@ -3283,6 +3283,11 @@ defmodule SalixWeb.ComputeProviders.Cloudflare do
           {:error, {:billing_unavailable, decision}} ->
             _ = mark_billing_suspended(group_id, decision)
             acc
+
+          # Not decided now (a fee control outage, an org pool waiting for its
+          # month's grant): asked again at the next sweep.
+          {:error, _reason} ->
+            acc
         end
 
       {{:ok, _group}, "eligible_for_resume"} ->

@@ -1071,6 +1071,7 @@ const TaskWorkspaceListRow = memo(function TaskWorkspaceListRow({
     <TaskArchiveMenu
       action={task.archiveAction}
       openExternalAction={task.openExternalAction}
+      overlay="task-list-item"
     >
       <TaskListItem
         aria-label={task.title}

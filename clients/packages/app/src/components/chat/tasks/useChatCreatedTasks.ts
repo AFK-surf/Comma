@@ -18,6 +18,7 @@ import {
   taskReviewNeedsAttention,
   useTaskReviewSeenMarksOf,
 } from "../../tasks/taskReviewAttention";
+import { useHeldWhileDisabled } from "../../useHeldWhileDisabled";
 import { useDismissedPanelTasks } from "./chatTaskPanelDismissals";
 import type { ChatMessage } from "@comma/core/chat";
 import {
@@ -103,9 +104,20 @@ type CreatedTaskRef = {
 export function useChatCreatedTasks({
   groupId,
   messages,
+  workspaceReview,
 }: {
   groupId: string;
   messages: readonly ChatMessage[];
+  /**
+   * When set (Home Router Chat), also dock workspace-wide `needs_review` Tasks
+   * (including Station/Code Tasks) not announced in this chat's transcript.
+   */
+  workspaceReview?:
+    | {
+        enabled: boolean;
+        workspaceId: string;
+      }
+    | undefined;
 }): readonly ChatCreatedTask[] {
   const createdRefs = useMemo(() => {
     const seen = new Set<string>();
@@ -135,12 +147,25 @@ export function useChatCreatedTasks({
     () => createdRefs.map((ref) => ref.conversationId),
     [createdRefs]
   );
+  const createdIdSet = useMemo(() => new Set(createdIds), [createdIds]);
   // The rows and marks of the Tasks this conversation created, from the live
   // projection and the reader's marks: a change to any other Task renders
   // nothing here.
   const projectedTasks = useProjectedTasks(groupId, createdRefs);
-  const seenReviewMarks = useTaskReviewSeenMarksOf(createdIds);
-  const dismissed = useDismissedPanelTasks(createdIds);
+  const workspaceReviewItems = useWorkspaceReviewItems(
+    workspaceReview?.workspaceId ?? "",
+    workspaceReview?.enabled ?? false,
+    createdIdSet
+  );
+  const reviewTrackIds = useMemo(
+    () =>
+      workspaceReviewItems.length === 0
+        ? createdIds
+        : [...createdIds, ...workspaceReviewItems.map((item) => item.conversationId)],
+    [createdIds, workspaceReviewItems]
+  );
+  const seenReviewMarks = useTaskReviewSeenMarksOf(reviewTrackIds);
+  const dismissed = useDismissedPanelTasks(reviewTrackIds);
 
   // The core asks the summary lane for the Tasks the list has no version of,
   // and says which facts are newer: the list's or the summary's.
@@ -150,11 +175,39 @@ export function useChatCreatedTasks({
 
   const previousRef = useRef(NO_TASKS);
   const visible = useMemo(() => {
-    if (createdRefs.length === 0) return NO_TASKS;
+    if (createdRefs.length === 0 && workspaceReviewItems.length === 0) return NO_TASKS;
     const previous = previousRef.current;
     let previousById: Map<string, ChatCreatedTask> | undefined;
     const loopClock = taskLoopZoneClock();
     const next: ChatCreatedTask[] = [];
+    const reuseOrMake = (candidate: ChatCreatedTask) => {
+      let before = previous[next.length];
+      if (before?.conversationId !== candidate.conversationId) {
+        previousById ??= new Map(previous.map((task) => [task.conversationId, task]));
+        before = previousById.get(candidate.conversationId);
+      }
+      next.push(
+        before &&
+          before.archiveVersion === candidate.archiveVersion &&
+          before.groupId === candidate.groupId &&
+          before.messageId === candidate.messageId &&
+          before.needsAttention === candidate.needsAttention &&
+          before.loopStop?.text === candidate.loopStop?.text &&
+          before.loopStop?.failed === candidate.loopStop?.failed &&
+          before.loopStanding?.kind === candidate.loopStanding?.kind &&
+          before.loopStanding?.text === candidate.loopStanding?.text &&
+          before.loopStanding?.title === candidate.loopStanding?.title &&
+          before.loopStanding?.nextRunText === candidate.loopStanding?.nextRunText &&
+          before.requestTurnKey === candidate.requestTurnKey &&
+          before.statusBucket === candidate.statusBucket &&
+          before.needsInput === candidate.needsInput &&
+          before.title === candidate.title &&
+          before.turnKey === candidate.turnKey &&
+          before.version === candidate.version
+          ? before
+          : candidate
+      );
+    };
     for (const ref of createdRefs) {
       const projected = projectedTasks.get(ref.conversationId);
       const known = summaries.get(ref.conversationId);
@@ -213,47 +266,75 @@ export function useChatCreatedTasks({
         { ...ref, groupId: known?.group_id ?? projected?.groupId ?? ref.groupId },
         groupId
       );
-      // A task whose facts held keeps its object. Tasks rarely move, so the
-      // same slot is tried first and the index is only built when it misses.
-      let before = previous[next.length];
-      if (before?.conversationId !== ref.conversationId) {
-        previousById ??= new Map(previous.map((task) => [task.conversationId, task]));
-        before = previousById.get(ref.conversationId);
-      }
-      next.push(
-        before &&
-          before.archiveVersion === archiveVersion &&
-          before.groupId === taskRef.groupId &&
-          before.messageId === ref.messageId &&
-          before.needsAttention === needsAttention &&
-          before.loopStop?.text === loopStop?.text &&
-          before.loopStop?.failed === loopStop?.failed &&
-          before.loopStanding?.kind === loopStanding?.kind &&
-          before.loopStanding?.text === loopStanding?.text &&
-          before.loopStanding?.title === loopStanding?.title &&
-          before.loopStanding?.nextRunText === loopStanding?.nextRunText &&
-          before.requestTurnKey === ref.requestTurnKey &&
-          before.statusBucket === statusBucket &&
-          before.needsInput === needsInput &&
-          before.title === title &&
-          before.turnKey === ref.turnKey &&
-          before.version === version
-          ? before
-          : {
-              archiveVersion,
-              ...taskRef,
-              messageId: ref.messageId,
-              needsAttention,
-              loopStop,
-              ...(loopStanding === undefined ? {} : { loopStanding }),
-              requestTurnKey: ref.requestTurnKey,
-              statusBucket,
-              needsInput,
-              title,
-              turnKey: ref.turnKey,
-              version,
-            }
+      reuseOrMake({
+        archiveVersion,
+        ...taskRef,
+        messageId: ref.messageId,
+        needsAttention,
+        loopStop,
+        ...(loopStanding === undefined ? {} : { loopStanding }),
+        requestTurnKey: ref.requestTurnKey,
+        statusBucket,
+        needsInput,
+        title,
+        turnKey: ref.turnKey,
+        version,
+      });
+    }
+    for (const item of workspaceReviewItems) {
+      const status = item.status;
+      const loop = item.loop;
+      const statusBucket = taskStatusBucket(status, {
+        loopState: loop?.state,
+      });
+      if (statusBucket !== "needs_review") continue;
+      const needsInput = status === "escalated";
+      const loopStop = taskLoopStop(statusBucket, loop, commaMessages);
+      const loopStanding = taskLoopStanding(
+        statusBucket,
+        loop,
+        commaMessages,
+        locale,
+        loopClock
       );
+      const updatedAt = item.updatedAt ?? 0;
+      const version =
+        item.runStartedAt ?? (item.source === "station.chat" ? updatedAt : 0);
+      if ((dismissed.get(item.conversationId) ?? -1) >= version) {
+        continue;
+      }
+      const archiveVersion =
+        item.source === "station.chat"
+          ? !item.unsupported?.includes("archive")
+            ? item.archiveVersion
+            : undefined
+          : item.archiveAvailability?.allowed
+            ? item.archiveVersion
+            : undefined;
+      const needsAttention = taskReviewNeedsAttention(
+        seenReviewMarks,
+        item.conversationId,
+        updatedAt
+      );
+      const title = item.title ?? "";
+      const taskRef = resolveTaskRef(
+        { conversationId: item.conversationId, groupId: item.groupId },
+        groupId
+      );
+      reuseOrMake({
+        archiveVersion,
+        ...taskRef,
+        messageId: undefined,
+        needsAttention,
+        loopStop,
+        ...(loopStanding === undefined ? {} : { loopStanding }),
+        requestTurnKey: undefined,
+        statusBucket,
+        needsInput,
+        title,
+        turnKey: undefined,
+        version,
+      });
     }
     const unchanged =
       next.length === previous.length &&
@@ -268,6 +349,7 @@ export function useChatCreatedTasks({
     projectedTasks,
     seenReviewMarks,
     summaries,
+    workspaceReviewItems,
   ]);
   useEffect(() => {
     previousRef.current = visible;
@@ -278,6 +360,54 @@ export function useChatCreatedTasks({
 
 type ProjectedTask = ProductInboxListResult["items"][number];
 const NO_PROJECTED_TASKS: ReadonlyMap<string, ProjectedTask> = new Map();
+const NO_PROJECTED_LIST: readonly ProjectedTask[] = [];
+
+/**
+ * Workspace-wide `needs_review` Tasks (including Station/Code Tasks) not
+ * already announced in this chat's transcript. Held while Home is hidden so
+ * switching pages does not drop or rebuild the dock.
+ */
+function useWorkspaceReviewItems(
+  workspaceId: string,
+  enabled: boolean,
+  createdIdSet: ReadonlySet<string>
+): readonly ProjectedTask[] {
+  const last = useRef(NO_PROJECTED_LIST);
+  const selected = useTopicSelect(
+    enabled && workspaceId
+      ? ({ topic: "tasks", workspace: workspaceId, hosted: "1" } as const)
+      : null,
+    (value) => {
+      if (!enabled || !workspaceId || !value) return NO_PROJECTED_LIST;
+      if (value.activeWorkspaceId && value.activeWorkspaceId !== workspaceId) {
+        return NO_PROJECTED_LIST;
+      }
+      const seen = new Set<string>();
+      const rows: ProjectedTask[] = [];
+      for (const item of value.items) {
+        if (item.kind !== "agent_task") continue;
+        if (createdIdSet.has(item.conversationId) || seen.has(item.conversationId)) {
+          continue;
+        }
+        if (
+          taskStatusBucket(item.status, { loopState: item.loop?.state }) !==
+          "needs_review"
+        ) {
+          continue;
+        }
+        seen.add(item.conversationId);
+        rows.push(item);
+      }
+      const previous = last.current;
+      const same =
+        rows.length === previous.length &&
+        rows.every((row, index) => previous[index] === row);
+      if (!same) last.current = rows.length === 0 ? NO_PROJECTED_LIST : rows;
+      return last.current;
+    }
+  );
+  return useHeldWhileDisabled(enabled, selected);
+}
 
 /**
  * The focused list's row of each of `ids` in the Group, by id. The map stays the

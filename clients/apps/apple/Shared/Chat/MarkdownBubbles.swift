@@ -40,10 +40,8 @@ struct MarkdownBubbles: View {
                             .selectableMessageText()
                     }
                 case .table(let table):
-                    ChatBubbleSurface(fill: CommaTheme.markdownTable, tail: tail && last ? .leading : .none, radius: radius) {
-                        MarkdownTableView(table: table, style: style, cornerRadius: radius - 4).padding(4)
-                            .selectableMessageText()
-                    }
+                    MarkdownTableView(table: table, style: style, cornerRadius: 12)
+                        .selectableMessageText()
                 }
             }
         }

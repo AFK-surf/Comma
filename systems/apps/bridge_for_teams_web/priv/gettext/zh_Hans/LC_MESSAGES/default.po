@@ -442,6 +442,11 @@ msgstr "无法连接账号，请重试。"
 msgid "Only Agent Swarm admins can connect accounts."
 msgstr "只有 Agent Swarm 管理员才能连接账号。"
 
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex:1860
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex:674
+msgid "Only the lead of this Agent Swarm can connect a Feishu or Lark account."
+msgstr "只有该 Agent Swarm 的负责人才能连接飞书或 Lark 账号。"
+
 #: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1559
 #: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:1637
 #: lib/bridge_for_teams_web/dashboard/live/project_live/show.ex:2230
@@ -3142,3 +3147,19 @@ msgstr "无法保存申请，请重试。"
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
 msgid "Ask an organization owner to approve a new Agent Swarm."
 msgstr "请组织所有者批准新的 Agent Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+msgid "Only organization owners can create this type of Agent Swarm."
+msgstr "只有组织所有者可以创建此类型的 Agent Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+msgid "This type of Agent Swarm cannot belong to a department."
+msgstr "此类型的 Agent Swarm 不能归属部门。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+msgid "Choose an Agent Swarm type."
+msgstr "请选择 Agent Swarm 类型。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+msgid "This organization already has an Agent Swarm of this type."
+msgstr "本组织已有此类型的 Agent Swarm。"

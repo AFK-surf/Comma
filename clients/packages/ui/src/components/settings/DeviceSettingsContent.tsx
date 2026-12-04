@@ -1,8 +1,11 @@
 import type { ReactNode, Ref } from "react";
-import { Button } from "../Button";
 import { ScrollArea } from "../scroll-area";
 import { LoadingIndicator } from "../LoadingIndicator";
 import { ChevronRightSmallIcon, CubeIcon } from "../icons";
+import {
+  SettingsDetailHeader,
+  type SettingsDetailStatus,
+} from "./SettingsDetailHeader";
 
 /**
  * Every button on Devices: the 28px toolbar button with 12px text that Drive's
@@ -17,14 +20,21 @@ export const deviceSettingsMenuClassName = "h-7 w-7";
 export function DeviceSettingsSection({
   title,
   action,
+  labelled = false,
+  label,
   children,
 }: {
   title: string;
   action?: ReactNode;
+  /** Named by its title, as a region of the page. */
+  labelled?: boolean;
+  /** Names a region whose card says what it is itself, with no heading over it. */
+  label?: string;
   children: ReactNode;
 }) {
+  const name = label ?? (labelled ? title : undefined);
   return (
-    <section className="compute-section">
+    <section className="compute-section" {...(name ? { "aria-label": name } : {})}>
       {(title || action) && (
         <div className="compute-section-heading">
           {title && <h2>{title}</h2>}
@@ -50,7 +60,7 @@ export function DeviceSettingsRow({
     <div className="compute-row">
       <div>
         <p className="compute-row-title">{title}</p>
-        {description && <p className="compute-muted">{description}</p>}
+        {description && <p className="compute-row-description">{description}</p>}
         {children}
       </div>
       {action}
@@ -148,9 +158,18 @@ export function DeviceSettingsResource({
     </div>
   );
 }
+/**
+ * A device's, a Shell's or the sandbox's own page: the same head as every
+ * second-level settings page (SettingsDetailHeader), then what needs the
+ * reader (a banner), then its sections.
+ */
 export function DeviceSettingsDetail({
   title,
   subtitle,
+  icon,
+  status,
+  titleAction,
+  banner,
   backLabel,
   onBack,
   headingRef,
@@ -159,6 +178,10 @@ export function DeviceSettingsDetail({
 }: {
   title: string;
   subtitle: string;
+  icon?: ReactNode;
+  status?: SettingsDetailStatus | undefined;
+  titleAction?: ReactNode;
+  banner?: ReactNode;
   backLabel: string;
   onBack?: (() => void) | undefined;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -170,20 +193,23 @@ export function DeviceSettingsDetail({
       className="compute-scroll"
       orientation="vertical"
       edgeEffect="mask"
+      edgeMask={{ endSize: 96, startSize: 48 }}
       scrollbarVisibility="hover"
     >
       <main className="compute-settings" data-compute-screen={screen}>
-        {onBack && (
-          <div className="compute-back">
-            <Button hierarchy="link-gray" size="sm" onPress={onBack}>
-              {backLabel}
-            </Button>
-          </div>
-        )}
-        <h1 ref={headingRef} tabIndex={-1}>
-          {title}
-        </h1>
-        <p className="compute-muted compute-subtitle">{subtitle}</p>
+        <div className="compute-detail-head">
+          <SettingsDetailHeader
+            title={title}
+            description={subtitle || undefined}
+            icon={icon}
+            status={status}
+            backLabel={backLabel}
+            onBack={onBack}
+            titleAction={titleAction}
+            {...(headingRef ? { headingRef } : {})}
+          />
+        </div>
+        {banner ? <div className="compute-banner">{banner}</div> : null}
         {children}
       </main>
     </ScrollArea>

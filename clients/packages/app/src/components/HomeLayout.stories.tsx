@@ -14,8 +14,12 @@ import {
 import "../styles.css";
 import { RailStoryCore } from "./recommendations/RailStoryCore";
 import { RecommendationRail } from "./recommendations/RecommendationRail";
-import { HomeRail } from "./RouteScreens";
-import { HomeLayout, HomeRailFoldProvider, HomeRailFolds } from "./home/HomeRailFolds";
+import {
+  HomeLayout,
+  HomeRail,
+  HomeRailFoldProvider,
+  HomeRailFolds,
+} from "./home/HomeRailFolds";
 import { HomeRailCollapseHandle } from "./home/HomeRailHandle";
 import {
   commaHomeGreetPreferredMinWidth,

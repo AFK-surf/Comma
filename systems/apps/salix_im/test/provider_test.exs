@@ -1215,7 +1215,7 @@ defmodule SalixIM.ProviderTest do
          "message_id" => SalixStore.Ids.new_message_id(),
          "delivery_status" => "queued",
          "inserted" => true,
-         "conversation" => %{"status" => "active"}
+         "conversation" => %{"status" => "active", "source_refs" => attrs["source_refs"]}
        }}
     end
 
@@ -4858,9 +4858,9 @@ defmodule SalixIM.ProviderTest do
 
       metadata = %{
         "tool_context" => %{
-          "source_message_id" => source_message_id,
+          "acting" =>
+            SalixStore.ActingPerson.encode({:person, trusted_origin, source_message_id}),
           "source_message_ids" => [prior_source_message_id, source_message_id],
-          "trusted_origin" => trusted_origin,
           "trusted_origins" => [prior_origin, trusted_origin]
         }
       }
@@ -4869,7 +4869,11 @@ defmodule SalixIM.ProviderTest do
             {"C-thread-race", "1788502784.112249", metadata},
             {"C-other", "1788502784.380329", metadata},
             {"C-thread-race", "1788502784.380329",
-             put_in(metadata, ["tool_context", "source_message_id"], "internal-current-source")},
+             put_in(
+               metadata,
+               ["tool_context", "acting", "source_message_id"],
+               "internal-current-source"
+             )},
             {"C-thread-race", "1788502784.380329", metadata}
           ] do
         MockSlack.respond("chat.postMessage", %{
@@ -5276,7 +5280,15 @@ defmodule SalixIM.ProviderTest do
                  "internal.send_message",
                  "internal",
                  %{"conversation_id" => conversation_id, "content" => "On it."},
-                 %{"tool_context" => %{"source_message_id" => mentioned_opts[:source_message_id]}}
+                 %{
+                   "tool_context" => %{
+                     "acting" => %{
+                       "kind" => "source",
+                       "origin" => %{},
+                       "source_message_id" => mentioned_opts[:source_message_id]
+                     }
+                   }
+                 }
                )
 
       settle_receive(
@@ -5830,6 +5842,152 @@ defmodule SalixIM.ProviderTest do
              end)
 
       assert length(MockSlack.requests("chat.postMessage")) == 1
+    end
+
+    test "Tasks that answer one Slack thread share one rollup Task card", %{
+      tenant: tenant,
+      group_id: group_id,
+      agent_id: router_id,
+      slack_connect_id: connect_id
+    } do
+      source = fn connect, thread ->
+        %{
+          "task_reply_source" => %{
+            "provider" => "slack",
+            "connect_id" => connect,
+            "channel" => "C-roll",
+            "thread_ts" => thread,
+            "source_message_id" => "im_provider:slack:#{connect}:C-roll:#{thread}"
+          }
+        }
+      end
+
+      task! = fn title, refs ->
+        create_slack_task!(tenant, group_id, router_id, title, source_refs: refs)
+      end
+
+      post = fn conversation_id, thread ->
+        call(router_id, "slack", "slack.post_task_card", connect_id, %{
+          "conversation_id" => conversation_id,
+          "channel" => "C-roll",
+          "thread_ts" => thread
+        })
+      end
+
+      MockSlack.respond("chat.postMessage", %{
+        "ok" => true,
+        "channel" => "C-roll",
+        "ts" => "30.100"
+      })
+
+      MockSlack.respond("chat.update", %{"ok" => true, "channel" => "C-roll", "ts" => "30.100"})
+
+      rollup_card? = fn title, status, lines ->
+        case List.last(MockSlack.requests("chat.update")) do
+          %{params: %{"ts" => "30.100"}} = request ->
+            card = slack_task_card_from_request(request)
+
+            card["title"] == title and card["status"] == status and
+              String.split(slack_task_card_output(card) || "", "\n") == lines
+
+          _none ->
+            false
+        end
+      end
+
+      # One Task: the one-Task card, unchanged.
+      {first, _worker} = task!.("Research the fix", source.(connect_id, "30.000"))
+      assert {:ok, %{"delivery_status" => "queued"} = first_card} = post.(first, "30.000")
+      refute Map.has_key?(first_card, "rollup_conversation_id")
+      assert eventually(fn -> length(MockSlack.requests("chat.postMessage")) == 1 end)
+      single = MockSlack.last_request("chat.postMessage") |> slack_task_card_from_request()
+      assert single["title"] == "Research the fix"
+      assert slack_task_card_details(single) == "Model: Comma"
+
+      assert eventually(fn ->
+               task_card_participant!(group_id, first)["payload"]["message_ts"] == "30.100"
+             end)
+
+      # A second and a third Task of the thread update that card in place.
+      {second, second_worker} = task!.("Fix the parser", source.(connect_id, "30.000"))
+      {third, _worker} = task!.("Fix the renderer", source.(connect_id, "30.000"))
+      assert {:ok, %{"rollup_conversation_id" => ^first}} = post.(second, "30.000")
+
+      assert eventually(fn ->
+               rollup_card?.("2 parallel tasks (0/2 done)", "in_progress", [
+                 "Work in progress · Research the fix",
+                 "Work in progress · Fix the parser"
+               ])
+             end)
+
+      assert {:ok, %{"rollup_conversation_id" => ^first}} = post.(third, "30.000")
+
+      assert eventually(fn ->
+               rollup_card?.("3 parallel tasks (0/3 done)", "in_progress", [
+                 "Work in progress · Research the fix",
+                 "Work in progress · Fix the parser",
+                 "Work in progress · Fix the renderer"
+               ])
+             end)
+
+      member = task_card_participant!(group_id, second)
+      assert member["payload"]["rollup_anchor"]["conversation_id"] == first
+      assert member["payload"]["message_ts"] == ""
+
+      # A member's output and lifecycle reach its row of the shared card.
+      assert {:ok, %{"inserted" => true}} =
+               ConversationServer.append_group_conversation_agent_message(
+                 group_id,
+                 second,
+                 second_worker,
+                 %{
+                   "content" => "Parser fix is ready.\nDetails follow.",
+                   "client_request_id" => "rollup-parser-done"
+                 }
+               )
+
+      assert {:ok, %{"status" => "ready_for_review"}} =
+               ConversationServer.update_group_conversation(group_id, second, %{
+                 "status" => "ready_for_review"
+               })
+
+      assert eventually(fn ->
+               rollup_card?.("3 parallel tasks (1/3 done)", "in_progress", [
+                 "Work in progress · Research the fix",
+                 "Ready for review · Fix the parser — Parser fix is ready.",
+                 "Work in progress · Fix the renderer"
+               ])
+             end)
+
+      assert {:ok, %{"status" => "failed"}} =
+               ConversationServer.update_group_conversation(group_id, third, %{
+                 "status" => "failed"
+               })
+
+      assert eventually(fn ->
+               rollup_card?.("3 parallel tasks (1/3 done)", "in_progress", [
+                 "Work in progress · Research the fix",
+                 "Ready for review · Fix the parser — Parser fix is ready.",
+                 "Failed · Fix the renderer"
+               ])
+             end)
+
+      assert length(MockSlack.requests("chat.postMessage")) == 1
+      assert Enum.all?(MockSlack.requests("chat.update"), &(&1.params["ts"] == "30.100"))
+
+      # Another thread, and the same thread of another connect, keep their own cards.
+      {elsewhere, _worker} = task!.("Answer another thread", source.(connect_id, "31.000"))
+      {other_connect, _worker} = task!.("Answer for another app", source.("other", "30.000"))
+      assert {:ok, elsewhere_card} = post.(elsewhere, "31.000")
+      assert {:ok, other_connect_card} = post.(other_connect, "30.000")
+      refute Map.has_key?(elsewhere_card, "rollup_conversation_id")
+      refute Map.has_key?(other_connect_card, "rollup_conversation_id")
+      assert eventually(fn -> length(MockSlack.requests("chat.postMessage")) == 3 end)
+
+      assert MockSlack.requests("chat.postMessage")
+             |> Enum.drop(1)
+             |> Enum.map(&slack_task_card_from_request(&1)["title"])
+             |> Enum.sort() == ["Answer another thread", "Answer for another app"]
     end
 
     test "Task-card publication errors name the failing precondition", %{
@@ -7619,7 +7777,12 @@ defmodule SalixIM.ProviderTest do
                    "telegram.send_message",
                    connect_id,
                    %{"chat_id" => "42001", "text" => text},
-                   %{"tool_call_id" => id, "tool_context" => %{"trusted_origin" => origin}}
+                   %{
+                     "tool_call_id" => id,
+                     "tool_context" => %{
+                       "acting" => SalixStore.ActingPerson.encode({:person, origin, nil})
+                     }
+                   }
                  )
       end
 
@@ -8549,9 +8712,8 @@ defmodule SalixIM.ProviderTest do
 
           %{
             "tool_context" => %{
+              "acting" => SalixStore.ActingPerson.encode({:person, trusted_origin, source_id}),
               "source_message_ids" => [source_id],
-              "source_message_id" => source_id,
-              "trusted_origin" => trusted_origin,
               "trusted_origins" => [trusted_origin]
             }
           }
@@ -8598,12 +8760,15 @@ defmodule SalixIM.ProviderTest do
 
       multi_context = %{
         "tool_context" => %{
+          "acting" =>
+            SalixStore.ActingPerson.encode(
+              {:person, SalixStore.ActingPerson.origin(context_b["tool_context"]),
+               SalixStore.ActingPerson.source_message_id(context_b["tool_context"])}
+            ),
           "source_message_ids" => [
-            get_in(valid_context, ["tool_context", "source_message_id"]),
-            get_in(context_b, ["tool_context", "source_message_id"])
+            SalixStore.ActingPerson.source_message_id(valid_context["tool_context"]),
+            SalixStore.ActingPerson.source_message_id(context_b["tool_context"])
           ],
-          "source_message_id" => get_in(context_b, ["tool_context", "source_message_id"]),
-          "trusted_origin" => get_in(context_b, ["tool_context", "trusted_origin"]),
           "trusted_origins" =>
             get_in(valid_context, ["tool_context", "trusted_origins"]) ++
               get_in(context_b, ["tool_context", "trusted_origins"])
@@ -8643,8 +8808,7 @@ defmodule SalixIM.ProviderTest do
           SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id) |> elem(1),
         group_id: group_id,
         source_message_ids: get_in(multi_context, ["tool_context", "source_message_ids"]),
-        source_message_id: get_in(multi_context, ["tool_context", "source_message_id"]),
-        trusted_origin: get_in(multi_context, ["tool_context", "trusted_origin"]),
+        acting: SalixStore.ActingPerson.get(multi_context["tool_context"]),
         trusted_origins: get_in(multi_context, ["tool_context", "trusted_origins"])
       }
 
@@ -8654,8 +8818,10 @@ defmodule SalixIM.ProviderTest do
                SalixAgent.Tools.ImRouter.call_dynamic_operation(
                  "im_api.feishu.reply_text",
                  Map.put(params, "connect_id", connect_id),
-                 Map.delete(activation_tool_ctx, :trusted_origin)
+                 Map.delete(activation_tool_ctx, :acting)
                )
+               # A confirmed send carries its egress fact beside its content.
+               |> then(fn {content, [%{"egress" => _}]} -> content end)
                |> Jason.decode!()
 
       assert_raise RuntimeError, ~r/missing_activation_origin/, fn ->
@@ -8667,7 +8833,7 @@ defmodule SalixIM.ProviderTest do
             "content" => "Missing provenance must fail before target lookup.",
             "schedule" => %{"interval_minutes" => 5}
           },
-          Map.drop(activation_tool_ctx, [:trusted_origin, :trusted_origins])
+          Map.drop(activation_tool_ctx, [:acting, :trusted_origins])
         )
       end
 
@@ -8722,6 +8888,63 @@ defmodule SalixIM.ProviderTest do
           activation_tool_ctx
         )
       end
+
+      # Production stages `meeting.completed` as `no_wake` context, so the
+      # meeting sources only ride in with a turn that a later input woke. As
+      # context only they neither grant nor restrict that turn: its sends
+      # elsewhere and its schedules pass, through the real IM tool projection.
+      passive_tool_ctx =
+        Map.put(
+          activation_tool_ctx,
+          :passive_source_message_ids,
+          activation_tool_ctx.source_message_ids
+        )
+
+      assert :ok = SalixAgent.MeetingActivationProvenance.authorize_schedule(passive_tool_ctx)
+
+      assert %{"message_id" => "om_reply_sent"} =
+               SalixAgent.Tools.ImRouter.call_dynamic_operation(
+                 "im_api.feishu.reply_text",
+                 Map.merge(target_b, %{
+                   "connect_id" => connect_id,
+                   "message_id" => "om_other",
+                   "text" => "unrelated"
+                 }),
+                 Map.delete(passive_tool_ctx, :acting)
+               )
+               |> then(fn {content, [%{"egress" => _}]} -> content end)
+               |> Jason.decode!()
+
+      # The two ways a person's reminder is made: a schedule, and a Task with
+      # a schedule. A Task made so carries no meeting restriction onward.
+      assert %{"id" => "sch1_" <> _} =
+               SalixAgent.Tools.Schedules.create_schedule(
+                 %{"run_at" => "2027-01-02T09:50:00+08:00", "prompt" => "daily report reminder"},
+                 passive_tool_ctx
+               )
+               |> Jason.decode!()
+
+      passive_task =
+        SalixAgent.Tools.ImRouter.call_dynamic_operation(
+          "im_api.internal.task.create",
+          %{
+            "connect_id" => "internal",
+            "agent_id" => activation_worker["agent_id"],
+            "content" => "Remind the team at five every day.",
+            "runs_on" => %{"kind" => "default"},
+            "schedule" => %{"interval_minutes" => 5}
+          },
+          passive_tool_ctx
+        )
+        |> Jason.decode!()
+
+      assert {:ok, passive_task_conversation} =
+               Conversations.get_group_conversation(group_id, passive_task["conversation_id"])
+
+      refute Map.has_key?(
+               passive_task_conversation["source_refs"] || %{},
+               "meeting_activation_refs"
+             )
 
       existing_task_conversation =
         seed_group_conversation(group_id, agent_id, %{
@@ -8790,8 +9013,12 @@ defmodule SalixIM.ProviderTest do
 
       inherited_context = %{
         "tool_context" => %{
-          "source_message_ids" => [inherited_source],
-          "source_message_id" => inherited_source
+          "acting" => %{
+            "kind" => "source",
+            "origin" => %{},
+            "source_message_id" => inherited_source
+          },
+          "source_message_ids" => [inherited_source]
         }
       }
 
@@ -8887,8 +9114,12 @@ defmodule SalixIM.ProviderTest do
 
       transitive_context = %{
         "tool_context" => %{
-          "source_message_ids" => [transitive_source],
-          "source_message_id" => transitive_source
+          "acting" => %{
+            "kind" => "source",
+            "origin" => %{},
+            "source_message_id" => transitive_source
+          },
+          "source_message_ids" => [transitive_source]
         }
       }
 
@@ -9127,8 +9358,12 @@ defmodule SalixIM.ProviderTest do
 
       missing_context = %{
         "tool_context" => %{
-          "source_message_ids" => [missing_source_id],
-          "source_message_id" => missing_source_id
+          "acting" => %{
+            "kind" => "source",
+            "origin" => %{},
+            "source_message_id" => missing_source_id
+          },
+          "source_message_ids" => [missing_source_id]
         }
       }
 
@@ -9170,9 +9405,11 @@ defmodule SalixIM.ProviderTest do
                  params,
                  %{
                    "tool_context" => %{
+                     "acting" =>
+                       SalixStore.ActingPerson.encode(
+                         {:person, missing_ref_origin, missing_ref_source_id}
+                       ),
                      "source_message_ids" => [missing_ref_source_id],
-                     "source_message_id" => missing_ref_source_id,
-                     "trusted_origin" => missing_ref_origin,
                      "trusted_origins" => [missing_ref_origin]
                    }
                  }
@@ -9199,7 +9436,8 @@ defmodule SalixIM.ProviderTest do
         end
 
       overflow_sources =
-        ordinary_sources ++ [get_in(valid_context, ["tool_context", "source_message_id"])]
+        ordinary_sources ++
+          [SalixStore.ActingPerson.source_message_id(valid_context["tool_context"])]
 
       assert {:error, overflow_error} =
                call(
@@ -9210,10 +9448,12 @@ defmodule SalixIM.ProviderTest do
                  %{"receive_id" => "oc_other", "text" => "overflow fail closed"},
                  %{
                    "tool_context" => %{
+                     "acting" =>
+                       SalixStore.ActingPerson.encode(
+                         {:person, SalixStore.ActingPerson.origin(valid_context["tool_context"]),
+                          List.last(overflow_sources)}
+                       ),
                      "source_message_ids" => overflow_sources,
-                     "source_message_id" => List.last(overflow_sources),
-                     "trusted_origin" =>
-                       get_in(valid_context, ["tool_context", "trusted_origin"]),
                      "trusted_origins" =>
                        get_in(valid_context, ["tool_context", "trusted_origins"])
                    }
@@ -9234,15 +9474,20 @@ defmodule SalixIM.ProviderTest do
                  params,
                  %{
                    "tool_context" => %{
-                     "source_message_ids" => hundred_source_overflow,
-                     "source_message_id" => List.last(hundred_source_overflow)
+                     "acting" => %{
+                       "kind" => "source",
+                       "origin" => %{},
+                       "source_message_id" => List.last(hundred_source_overflow)
+                     },
+                     "source_message_ids" => hundred_source_overflow
                    }
                  }
                )
 
       assert hundred_source_error =~ "meeting activation is not authorized"
-      # Includes the additional unbound-continuation call through ImRouter.
-      assert length(MockProviderRuntime.requests(:feishu_reply)) == 7
+      # Includes the additional unbound-continuation call through ImRouter and
+      # the reply of the turn that carried the meetings as context only.
+      assert length(MockProviderRuntime.requests(:feishu_reply)) == 8
 
       assert {:ok, _conversation} =
                SalixIM.RouterConversationProjection.get_group_router_conversation(group_id)
@@ -9313,9 +9558,8 @@ defmodule SalixIM.ProviderTest do
 
       activation_context = %{
         "tool_context" => %{
+          "acting" => SalixStore.ActingPerson.encode({:person, activation_origin, source_id}),
           "source_message_ids" => [source_id],
-          "source_message_id" => source_id,
-          "trusted_origin" => activation_origin,
           "trusted_origins" => [activation_origin]
         }
       }
@@ -9550,8 +9794,12 @@ defmodule SalixIM.ProviderTest do
                  },
                  %{
                    "tool_context" => %{
-                     "source_message_ids" => [protected_source],
-                     "source_message_id" => protected_source
+                     "acting" => %{
+                       "kind" => "source",
+                       "origin" => %{},
+                       "source_message_id" => protected_source
+                     },
+                     "source_message_ids" => [protected_source]
                    }
                  }
                )
@@ -9706,6 +9954,115 @@ defmodule SalixIM.ProviderTest do
                  _ ->
                    false
                end
+             end)
+
+      assert length(MockProviderRuntime.requests(:feishu_reply)) == 1
+
+      refute Enum.any?(
+               MockProviderRuntime.requests(:feishu_patch_card),
+               &(&1.message_id != "om_card")
+             )
+    end
+
+    test "Feishu Tasks that answer one chat thread share one rollup Task card", %{
+      tenant: tenant,
+      group_id: group_id,
+      agent_id: router_id,
+      feishu_connect_id: connect_id
+    } do
+      refs = %{
+        "task_reply_source" => %{
+          "provider" => "feishu",
+          "connect_id" => connect_id,
+          "chat_id" => "oc_task",
+          "message_id" => "om_source",
+          "source_message_id" => "im_provider:feishu:om_source"
+        }
+      }
+
+      MockProviderRuntime.feishu_messages([
+        %{"message_id" => "om_source", "chat_id" => "oc_task", "msg_type" => "text"}
+      ])
+
+      MockProviderRuntime.feishu_reply_response(200, %{
+        "code" => 0,
+        "msg" => "ok",
+        "data" => %{"message_id" => "om_card", "chat_id" => "oc_task"}
+      })
+
+      post = fn conversation_id ->
+        call(router_id, "feishu", "feishu.post_task_card", connect_id, %{
+          "conversation_id" => conversation_id,
+          "chat_id" => "oc_task",
+          "message_id" => "om_source"
+        })
+      end
+
+      rollup_card? = fn title, status, text ->
+        case List.last(MockProviderRuntime.requests(:feishu_patch_card)) do
+          %{message_id: "om_card", params: params} ->
+            card = Jason.decode!(params["content"])
+
+            get_in(card, ["header", "title", "content"]) == title and
+              feishu_card_status(card) == status and feishu_card_text(card) == [text]
+
+          _none ->
+            false
+        end
+      end
+
+      {first, _worker} =
+        create_slack_task!(tenant, group_id, router_id, "Research the fix", source_refs: refs)
+
+      assert {:ok, %{"delivery_status" => "queued"} = first_card} = post.(first)
+      refute Map.has_key?(first_card, "rollup_conversation_id")
+
+      assert eventually(fn ->
+               feishu_task_card_participant!(group_id, first)["payload"]["card_message_id"] ==
+                 "om_card"
+             end)
+
+      [reply] = MockProviderRuntime.requests(:feishu_reply)
+      initial = Jason.decode!(reply.params["content"])
+      assert get_in(initial, ["header", "title", "content"]) == "Research the fix"
+      assert feishu_card_text(initial) == ["Model: Comma"]
+
+      {second, second_worker} =
+        create_slack_task!(tenant, group_id, router_id, "Fix the parser", source_refs: refs)
+
+      assert {:ok, %{"rollup_conversation_id" => ^first}} = post.(second)
+
+      assert eventually(fn ->
+               rollup_card?.(
+                 "2 parallel tasks (0/2 done)",
+                 "Work in progress",
+                 "- **Work in progress** · Research the fix\n- **Work in progress** · Fix the parser"
+               )
+             end)
+
+      assert {:ok, %{"inserted" => true}} =
+               ConversationServer.append_group_conversation_agent_message(
+                 group_id,
+                 second,
+                 second_worker,
+                 %{
+                   "content" => "Opened https://github.com/AFK-surf/Cue/pull/9001 for review.",
+                   "client_request_id" => "feishu-rollup-pr"
+                 }
+               )
+
+      assert {:ok, %{"status" => "ready_for_review"}} =
+               ConversationServer.update_group_conversation(group_id, second, %{
+                 "status" => "ready_for_review"
+               })
+
+      assert eventually(fn ->
+               rollup_card?.(
+                 "2 parallel tasks (1/2 done)",
+                 "Work in progress",
+                 "- **Work in progress** · Research the fix\n" <>
+                   "- **Ready for review** · Fix the parser — https://github.com/AFK-surf/Cue/pull/9001"
+               )
              end)
 
       assert length(MockProviderRuntime.requests(:feishu_reply)) == 1
@@ -11069,13 +11426,13 @@ defmodule SalixIM.ProviderTest do
       metadata = %{
         "tool_call_id" => "create-call-1",
         "tool_context" => %{
+          "acting" =>
+            SalixStore.ActingPerson.encode({:person, trusted_origin, source_message_id}),
           "session_id" => "ses1_task_create",
           "runtime_kind" => "external",
           "role" => "worker",
           "group_id" => "forged-group",
-          "source_message_id" => source_message_id,
-          "source_message_ids" => [source_message_id],
-          "trusted_origin" => trusted_origin
+          "source_message_ids" => [source_message_id]
         }
       }
 
@@ -11130,8 +11487,10 @@ defmodule SalixIM.ProviderTest do
 
       # Nothing about the call says who asked but its origin.
       off_metadata =
-        put_in(metadata, ["tool_context", "trusted_origin"], %{
-          "principal_ref" => %{"subject_id" => "usr_asker"}
+        put_in(metadata, ["tool_context", "acting"], %{
+          "kind" => "person",
+          "origin" => %{"principal_ref" => %{"subject_id" => "usr_asker"}},
+          "source_message_id" => nil
         })
 
       assert {:ok, _} =
@@ -11161,7 +11520,7 @@ defmodule SalixIM.ProviderTest do
 
       redelivery_metadata =
         metadata
-        |> put_in(["tool_context", "source_message_id"], redelivery_source)
+        |> put_in(["tool_context", "acting", "source_message_id"], redelivery_source)
         |> Map.put("tool_call_id", "create-call-2")
 
       assert {:ok, _response} =
@@ -11191,6 +11550,250 @@ defmodule SalixIM.ProviderTest do
       settle_receive({:task_create, ^group_id, ^agent_id, ^target_agent_id, distinct_attrs})
       refute distinct_attrs["client_request_id"] == attrs["client_request_id"]
       assert distinct_attrs["source_refs"] == attrs["source_refs"]
+    end
+
+    test "Router fan-out inherits only the authorized parent Task's reply route and quoted request",
+         %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+      previous = SystemsRuntime.get_env(:salix_im, :task_create_mod)
+      SystemsRuntime.put_env(:salix_im, :task_create_mod, RecordingTaskCreate)
+      RecordingTaskCreate.set_owner(SystemsRuntime.Proc.self())
+      on_exit(fn -> restore(:salix_im, :task_create_mod, previous) end)
+
+      {:ok, worker} =
+        create_control_agent(
+          %{"name" => "Fan-out target", "group_id" => group_id, "role" => "worker"},
+          tenant
+        )
+
+      target_agent_id = worker["agent_id"]
+
+      params = %{
+        "agent_id" => target_agent_id,
+        "runs_on" => %{"kind" => "default"},
+        "content" => "Deliver the PR."
+      }
+
+      metadata = %{
+        "tool_call_id" => "fan-out",
+        "tool_context" => %{"session_id" => "ses1_fan_out"}
+      }
+
+      request_ids =
+        for provider <- ~w(slack feishu lark) do
+          coordinates =
+            if provider == "slack",
+              do: %{"channel" => "C123", "thread_ts" => "1.2"},
+              else: %{"chat_id" => "oc_123", "message_id" => "om_origin"}
+
+          route =
+            Map.merge(coordinates, %{
+              "provider" => provider,
+              "connect_id" => "test-connect",
+              "source_message_id" => "original"
+            })
+
+          parent =
+            seed_group_conversation(group_id, agent_id, %{
+              "kind" => "agent_task",
+              "messages" => [%{"content" => "The plan is ready."}],
+              "source_refs" => %{
+                "task_reply_source" => route,
+                "original_request_text" => "Ship the approved plan.",
+                "ifc_requester" => "comma_user|usr_original"
+              }
+            })
+
+          parent_id = parent["conversation_id"]
+
+          assert {:ok, [report]} =
+                   Conversations.list_group_conversation_messages(group_id, parent_id, limit: 1)
+
+          participant_id = Ids.new_participant_id()
+
+          source_id =
+            Enum.join(["groupconv", parent_id, report["message_id"], participant_id], ":")
+
+          origin = %{
+            "provider" => "internal",
+            "agent_group_id" => group_id,
+            "conversation_kind" => "agent_task",
+            "conversation_id" => parent_id,
+            "message_id" => report["message_id"],
+            "participant_id" => participant_id,
+            "source_actor_type" => "agent",
+            "source_message_id" => source_id
+          }
+
+          callback =
+            put_in(
+              metadata,
+              ["tool_context", "acting"],
+              SalixStore.ActingPerson.encode({:source, origin, source_id})
+            )
+
+          assert {:ok, %{"task_reply_source" => ^route}} =
+                   call(
+                     agent_id,
+                     "internal",
+                     "internal.task.create",
+                     "internal",
+                     Map.put(params, "parent_task_id", parent_id),
+                     callback
+                   )
+
+          settle_receive({:task_create, ^group_id, ^agent_id, ^target_agent_id, attrs})
+          assert attrs["source_refs"]["parent_task_id"] == parent_id
+          assert attrs["source_refs"]["task_reply_source"] == route
+          refute attrs["source_refs"]["ifc_requester"]
+          refute attrs["source_refs"]["parent_conversation_id"]
+          refute attrs["owner_user_id"]
+
+          assert attrs["content"] ==
+                   "Deliver the PR.\n\nOriginal user request (verbatim):\n> Ship the approved plan."
+
+          schedule = put_in(metadata, ["tool_context", "source_message_ids"], ["schedule:1:100"])
+
+          assert {:ok, _} =
+                   call(
+                     agent_id,
+                     "internal",
+                     "internal.task.create",
+                     "internal",
+                     Map.put(params, "parent_task_id", parent_id),
+                     schedule
+                   )
+
+          settle_receive({:task_create, ^group_id, ^agent_id, ^target_agent_id, scheduled})
+          assert scheduled["content"] == params["content"]
+          refute scheduled["source_refs"]["original_request_text"]
+          attrs["client_request_id"]
+        end
+
+      assert length(Enum.uniq(request_ids)) == 3
+
+      other_group = Ids.new_group_id(tenant)
+      SalixAgent.TestSupport.create_control_group!(other_group, %{"name" => "Another group"})
+
+      inactive =
+        seed_group_conversation(group_id, target_agent_id, %{
+          "kind" => "agent_task",
+          "participants" => [
+            %{"actor_type" => "agent", "agent_id" => target_agent_id, "state" => "active"},
+            %{"actor_type" => "agent", "agent_id" => agent_id, "state" => "inactive"}
+          ]
+        })
+
+      assert {:error, worker_error} =
+               call(
+                 target_agent_id,
+                 "internal",
+                 "internal.task.create",
+                 "internal",
+                 params
+                 |> Map.delete("agent_id")
+                 |> Map.put("parent_task_id", inactive["conversation_id"]),
+                 metadata
+               )
+
+      assert worker_error =~ "parent_task_id"
+
+      other_worker =
+        SalixAgent.TestSupport.create_control_agent_in_group!(tenant, other_group, %{
+          "name" => "Another Worker",
+          "role" => "worker"
+        })
+
+      inaccessible = [
+        Ids.new_conversation_id(),
+        inactive["conversation_id"],
+        seed_group_conversation(group_id, agent_id, %{})["conversation_id"],
+        seed_group_conversation(group_id, target_agent_id, %{"kind" => "agent_task"})[
+          "conversation_id"
+        ],
+        seed_group_conversation(other_group, other_worker["agent_id"], %{"kind" => "agent_task"})[
+          "conversation_id"
+        ]
+      ]
+
+      for id <- inaccessible do
+        assert {:error, error} =
+                 call(
+                   agent_id,
+                   "internal",
+                   "internal.task.create",
+                   "internal",
+                   Map.put(params, "parent_task_id", id),
+                   metadata
+                 )
+
+        assert error =~ "parent_task_id"
+      end
+    end
+
+    test "Router Task quotes a bounded human request and omits it for own work",
+         %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+      previous = SystemsRuntime.get_env(:salix_im, :task_create_mod)
+      SystemsRuntime.put_env(:salix_im, :task_create_mod, RecordingTaskCreate)
+      RecordingTaskCreate.set_owner(SystemsRuntime.Proc.self())
+      on_exit(fn -> restore(:salix_im, :task_create_mod, previous) end)
+
+      {:ok, worker} =
+        create_control_agent(
+          %{"name" => "Quotation target", "group_id" => group_id, "role" => "worker"},
+          tenant
+        )
+
+      target_agent_id = worker["agent_id"]
+      source = "source-original"
+      raw = "  Use the bell as a label.\n" <> String.duplicate("🔔", 1_100)
+
+      origin = %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "agent_group_id" => group_id,
+        "source_message_id" => source,
+        "source_text" => raw
+      }
+
+      metadata = %{
+        "tool_context" => %{
+          "acting" => SalixStore.ActingPerson.encode({:person, origin, source}),
+          "source_message_ids" => [source]
+        }
+      }
+
+      params = %{
+        "agent_id" => target_agent_id,
+        "runs_on" => %{"kind" => "default"},
+        "content" => "Update the label."
+      }
+
+      assert {:ok, _} =
+               call(agent_id, "internal", "internal.task.create", "internal", params, metadata)
+
+      settle_receive({:task_create, ^group_id, ^agent_id, ^target_agent_id, attrs})
+      text = attrs["source_refs"]["original_request_text"]
+      assert byte_size(text) <= 4_000
+      assert String.valid?(text)
+
+      assert attrs["content"] =~
+               "Update the label.\n\nOriginal user request (verbatim):\n>   Use the bell as a label.\n> 🔔"
+
+      for extra <- [%{"own_work" => true}, %{"schedule" => %{"interval_minutes" => 5}}] do
+        assert {:ok, _} =
+                 call(
+                   agent_id,
+                   "internal",
+                   "internal.task.create",
+                   "internal",
+                   Map.merge(params, extra),
+                   metadata
+                 )
+
+        settle_receive({:task_create, ^group_id, ^agent_id, ^target_agent_id, excluded_attrs})
+        assert excluded_attrs["content"] == params["content"]
+        refute excluded_attrs["source_refs"]["original_request_text"]
+      end
     end
 
     # A Router names where every Task runs, so a code change is never left
@@ -11228,17 +11831,20 @@ defmodule SalixIM.ProviderTest do
       metadata = %{
         "tool_call_id" => "create-place-call",
         "tool_context" => %{
+          "acting" =>
+            SalixStore.ActingPerson.encode(
+              {:person,
+               %{
+                 "provider" => "internal",
+                 "conversation_id" => conversation_id,
+                 "conversation_kind" => "user_chat",
+                 "message_id" => source_message["message_id"],
+                 "participant_id" => participant_id,
+                 "agent_group_id" => group_id
+               }, source_message_id}
+            ),
           "session_id" => "ses1_task_place",
-          "source_message_id" => source_message_id,
-          "source_message_ids" => [source_message_id],
-          "trusted_origin" => %{
-            "provider" => "internal",
-            "conversation_id" => conversation_id,
-            "conversation_kind" => "user_chat",
-            "message_id" => source_message["message_id"],
-            "participant_id" => participant_id,
-            "agent_group_id" => group_id
-          }
+          "source_message_ids" => [source_message_id]
         }
       }
 
@@ -11774,6 +12380,7 @@ defmodule SalixIM.ProviderTest do
       first =
         "im_api.internal.send_message"
         |> SalixAgent.Tools.ImRouter.call_dynamic_operation(params, ctx)
+        |> then(fn {content, [%{"egress" => _}]} -> content end)
         |> Jason.decode!()
 
       assert first["inserted"] == true
@@ -11804,6 +12411,7 @@ defmodule SalixIM.ProviderTest do
       replay =
         "im_api.internal.send_message"
         |> SalixAgent.Tools.ImRouter.call_dynamic_operation(params, ctx)
+        |> then(fn {content, [%{"egress" => _}]} -> content end)
         |> Jason.decode!()
 
       assert replay["message_id"] == message_id
@@ -12605,7 +13213,11 @@ defmodule SalixIM.ProviderTest do
       end
 
       # Woken by a person's Message in Home: it hands the Task a request.
-      handed_in = send.("Rewrite the invites.", %{"source_message_id" => home_source})
+      handed_in =
+        send.("Rewrite the invites.", %{
+          "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => home_source}
+        })
+
       assert handed_in["metadata"]["task_request"] == true
 
       # Woken by a Message of the Task itself: it answers that Message.
@@ -12616,7 +13228,11 @@ defmodule SalixIM.ProviderTest do
           handed_in["participant_id"]
         )
 
-      answer = send.("On it.", %{"source_message_id" => task_source})
+      answer =
+        send.("On it.", %{
+          "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_source}
+        })
+
       assert answer["reply_to_message_id"] == handed_in["message_id"]
       refute Map.has_key?(answer["metadata"], "task_request")
 
@@ -12762,7 +13378,7 @@ defmodule SalixIM.ProviderTest do
         send_internal.(
           home_id,
           %{"content" => [%{"type" => "text", "text" => "Here are the screenshots."}]},
-          %{"source_message_id" => task_src_1}
+          %{"acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_src_1}}
         )
 
       assert delivered_1["reply_to_message_id"] == home_origin["message_id"]
@@ -12782,7 +13398,13 @@ defmodule SalixIM.ProviderTest do
         send_internal.(
           task_id,
           %{"content" => [%{"type" => "text", "text" => "Make corners rounder."}]},
-          %{"source_message_id" => home_followup_src}
+          %{
+            "acting" => %{
+              "kind" => "source",
+              "origin" => %{},
+              "source_message_id" => home_followup_src
+            }
+          }
         )
 
       assert handed_in["metadata"]["task_request"] == true
@@ -12810,7 +13432,9 @@ defmodule SalixIM.ProviderTest do
         send_internal.(
           home_id,
           %{"content" => [%{"type" => "text", "text" => "Corners updated."}]},
-          %{"source_message_id" => task_src_2a}
+          %{
+            "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_src_2a}
+          }
         )
 
       assert delivered_2a["reply_to_message_id"] == home_followup["message_id"]
@@ -12834,7 +13458,9 @@ defmodule SalixIM.ProviderTest do
         send_internal.(
           home_id,
           %{"content" => [%{"type" => "text", "text" => "New render ready."}]},
-          %{"source_message_id" => task_src_2b}
+          %{
+            "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_src_2b}
+          }
         )
 
       assert delivered_2b["reply_to_message_id"] == home_followup["message_id"]
@@ -12853,7 +13479,9 @@ defmodule SalixIM.ProviderTest do
         send_internal.(
           home_id,
           %{"content" => [%{"type" => "text", "text" => "Uploading now."}]},
-          %{"source_message_id" => task_src_2c}
+          %{
+            "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_src_2c}
+          }
         )
 
       assert delivered_2c["reply_to_message_id"] == home_followup["message_id"]
@@ -12876,7 +13504,13 @@ defmodule SalixIM.ProviderTest do
         send_internal.(
           home_id,
           %{"content" => [%{"type" => "text", "text" => "Background update."}]},
-          %{"source_message_id" => task_src_zero}
+          %{
+            "acting" => %{
+              "kind" => "source",
+              "origin" => %{},
+              "source_message_id" => task_src_zero
+            }
+          }
         )
 
       assert delivered_zero["reply_to_message_id"] == home_origin["message_id"]
@@ -12899,7 +13533,13 @@ defmodule SalixIM.ProviderTest do
             "reply_to_message_id" => worker_salix["message_id"],
             "content" => [%{"type" => "text", "text" => "User picked option B."}]
           },
-          %{"source_message_id" => home_answer_src}
+          %{
+            "acting" => %{
+              "kind" => "source",
+              "origin" => %{},
+              "source_message_id" => home_answer_src
+            }
+          }
         )
 
       refute Map.has_key?(handed_in_reply["metadata"], "task_request")
@@ -12926,7 +13566,7 @@ defmodule SalixIM.ProviderTest do
         send_internal.(
           home_id,
           %{"content" => [%{"type" => "text", "text" => "Option B applied."}]},
-          %{"source_message_id" => task_src_3}
+          %{"acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_src_3}}
         )
 
       assert delivered_3["reply_to_message_id"] == home_answer["message_id"]
@@ -12957,7 +13597,7 @@ defmodule SalixIM.ProviderTest do
         send_internal.(
           home_id,
           %{"content" => [%{"type" => "text", "text" => "Direct comment handled."}]},
-          %{"source_message_id" => task_src_4}
+          %{"acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_src_4}}
         )
 
       assert delivered_4["reply_to_message_id"] == home_origin["message_id"]
@@ -12970,7 +13610,7 @@ defmodule SalixIM.ProviderTest do
             "reply_to_message_id" => nil,
             "content" => [%{"type" => "text", "text" => "Independent notice."}]
           },
-          %{"source_message_id" => task_src_1}
+          %{"acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_src_1}}
         )
 
       assert is_nil(standalone["reply_to_message_id"])
@@ -12983,7 +13623,7 @@ defmodule SalixIM.ProviderTest do
             "reply_to_message_id" => home_other["message_id"],
             "content" => [%{"type" => "text", "text" => "Explicit target."}]
           },
-          %{"source_message_id" => task_src_1}
+          %{"acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_src_1}}
         )
 
       assert explicit["reply_to_message_id"] == home_other["message_id"]
@@ -13102,8 +13742,8 @@ defmodule SalixIM.ProviderTest do
       # Mixed wake from two Tasks leaves default reply_to_message_id nil.
       mixed_tasks =
         send_to.(home_id, "Two updates", %{
-          "source_message_ids" => [task_a_src, task_b_src],
-          "source_message_id" => task_b_src
+          "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_b_src},
+          "source_message_ids" => [task_a_src, task_b_src]
         })
 
       assert is_nil(mixed_tasks["reply_to_message_id"])
@@ -13111,25 +13751,41 @@ defmodule SalixIM.ProviderTest do
       # Mixed wake from Home + Task leaves default reply_to_message_id nil when latest is the Task.
       mixed_home_task =
         send_to.(home_id, "Combined update", %{
-          "source_message_ids" => [home_src, task_a_src],
-          "source_message_id" => task_a_src
+          "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_a_src},
+          "source_message_ids" => [home_src, task_a_src]
         })
 
       assert is_nil(mixed_home_task["reply_to_message_id"])
 
       # Sending to a different user_chat than parent_conversation_id leaves reply_to_message_id nil.
-      other_chat = send_to.(other_home_id, "Other chat", %{"source_message_id" => task_a_src})
+      other_chat =
+        send_to.(other_home_id, "Other chat", %{
+          "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => task_a_src}
+        })
+
       assert is_nil(other_chat["reply_to_message_id"])
 
       # Missing parent_message_id fails open to nil instead of failing send.
       missing_target =
-        send_to.(home_id, "Missing target", %{"source_message_id" => missing_target_src})
+        send_to.(home_id, "Missing target", %{
+          "acting" => %{
+            "kind" => "source",
+            "origin" => %{},
+            "source_message_id" => missing_target_src
+          }
+        })
 
       assert is_nil(missing_target["reply_to_message_id"])
 
       # station_task_question target fails open to nil instead of hitting conflict.
       question_target =
-        send_to.(home_id, "Question target", %{"source_message_id" => question_target_src})
+        send_to.(home_id, "Question target", %{
+          "acting" => %{
+            "kind" => "source",
+            "origin" => %{},
+            "source_message_id" => question_target_src
+          }
+        })
 
       assert is_nil(question_target["reply_to_message_id"])
 
@@ -13189,6 +13845,7 @@ defmodule SalixIM.ProviderTest do
 
       {:ok, loop_messages} =
         Conversations.list_group_conversation_messages(group_id, loop_task_id)
+
       loop_wake = List.last(loop_messages)
       loop_wake_id = loop_wake["message_id"]
       loop_wake_seq = loop_wake["seq"]
@@ -13297,7 +13954,11 @@ defmodule SalixIM.ProviderTest do
         {:ok, src} =
           SalixIM.ConversationSourceIdentity.encode(task_cid, wake_msg_id, delegator_ptp)
 
-        delivered = send_to.(home_id, "Periodic update", %{"source_message_id" => src})
+        delivered =
+          send_to.(home_id, "Periodic update", %{
+            "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => src}
+          })
+
         assert is_nil(delivered["reply_to_message_id"])
       end
     end
@@ -13408,7 +14069,11 @@ defmodule SalixIM.ProviderTest do
       source = fn id -> "groupconv:#{cid}:#{id}:#{agent["participant_id"]}" end
       pr_source = source.(pr_id)
       slack_source = source.(slack_id)
-      context = %{"source_message_ids" => [pr_source], "source_message_id" => pr_source}
+
+      context = %{
+        "acting" => %{"kind" => "source", "origin" => %{}, "source_message_id" => pr_source},
+        "source_message_ids" => [pr_source]
+      }
 
       send_message = fn key, extra, tool_context ->
         call(
@@ -13460,14 +14125,24 @@ defmodule SalixIM.ProviderTest do
 
       assert {:ok, %{"message_id" => current_id}} =
                send_message.("current", %{}, %{
-                 "source_message_ids" => [pr_source, slack_source],
-                 "source_message_id" => pr_source
+                 "acting" => %{
+                   "kind" => "source",
+                   "origin" => %{},
+                   "source_message_id" => pr_source
+                 },
+                 "source_message_ids" => [pr_source, slack_source]
                })
 
       assert read.(current_id)["reply_to_message_id"] == pr_id
 
       assert {:ok, %{"message_id" => agent_reply_id}} =
-               send_message.("agent-reply", %{}, %{"source_message_id" => source.(reply_id)})
+               send_message.("agent-reply", %{}, %{
+                 "acting" => %{
+                   "kind" => "source",
+                   "origin" => %{},
+                   "source_message_id" => source.(reply_id)
+                 }
+               })
 
       assert read.(agent_reply_id)["reply_to_message_id"] == reply_id
 
@@ -13497,8 +14172,12 @@ defmodule SalixIM.ProviderTest do
           ] do
         assert {:ok, %{"message_id" => id}} =
                  send_message.(label, %{}, %{
-                   "source_message_ids" => [pr_source, latest_source],
-                   "source_message_id" => latest_source
+                   "acting" => %{
+                     "kind" => "source",
+                     "origin" => %{},
+                     "source_message_id" => latest_source
+                   },
+                   "source_message_ids" => [pr_source, latest_source]
                  })
 
         refute Map.has_key?(read.(id), "reply_to_message_id")
@@ -14025,8 +14704,12 @@ defmodule SalixIM.ProviderTest do
                  },
                  %{
                    "tool_context" => %{
-                     "source_message_id" =>
-                       "groupconv:#{conversation_id}:#{source_message_id}:#{sender_participant["participant_id"]}"
+                     "acting" => %{
+                       "kind" => "source",
+                       "origin" => %{},
+                       "source_message_id" =>
+                         "groupconv:#{conversation_id}:#{source_message_id}:#{sender_participant["participant_id"]}"
+                     }
                    }
                  }
                )
@@ -14919,6 +15602,14 @@ defmodule SalixIM.ProviderTest do
     refute Map.has_key?(follow_up_payload, :pre_deliveries)
     assert SalixIM.Provider.Slack.ThreadRouteOwner.lookup(scope) == {:ok, :legacy}
     assert MockSlack.requests("conversations.replies") == []
+
+    # Only the people's messages are marked :eyes:, not the other app's.
+    assert eventually(fn -> length(MockSlack.requests("reactions.add")) >= 2 end)
+    SystemsClock.settle()
+
+    assert MockSlack.requests("reactions.add")
+           |> Enum.map(& &1.params["timestamp"])
+           |> Enum.sort() == [root_ts, "1788149383.655599"]
   end
 
   test "Slack inbound stages a text and image mention and reports an unstaged sibling",
@@ -15061,6 +15752,17 @@ defmodule SalixIM.ProviderTest do
       assert opts[:source_message_id] ==
                "im_provider:slack:#{connect["connect_id"]}:#{event_id}"
     end
+
+    # A person's DM is for the bot, so it is marked :eyes: without a mention.
+    assert eventually(fn -> length(MockSlack.requests("reactions.add")) >= 2 end)
+    SystemsClock.settle()
+
+    assert MockSlack.requests("reactions.add")
+           |> Enum.map(&Map.take(&1.params, ["channel", "name"]))
+           |> Enum.sort_by(& &1["channel"]) == [
+             %{"channel" => "D-app-home-legacy", "name" => "eyes"},
+             %{"channel" => "D-app-home-triage", "name" => "eyes"}
+           ]
   end
 
   defp seed_slack_inbound_connect(group_id, tenant, _label, secret) do
@@ -15897,7 +16599,11 @@ defmodule SalixIM.ProviderTest do
                %{"channel" => "C-latency", "thread_ts" => ts, "text" => "done"},
                %{
                  "tool_context" => %{
-                   "source_message_id" => "im_provider:slack:#{connect_id}:Ev-mention-latency"
+                   "acting" => %{
+                     "kind" => "source",
+                     "origin" => %{},
+                     "source_message_id" => "im_provider:slack:#{connect_id}:Ev-mention-latency"
+                   }
                  }
                }
              )
@@ -16982,25 +17688,289 @@ defmodule SalixIM.ProviderTest do
 
     assert length(MockSlack.requests("conversations.replies")) == 1
 
-    # Each @-mention gets :eyes: at ingress, before any Router turn; the
-    # unmentioned reply in the same thread does not.
-    assert eventually(fn -> length(MockSlack.requests("reactions.add")) >= 2 end)
+    # Each message for the bot gets :eyes: at ingress, before any Router
+    # turn: both @-mentions and the unmentioned reply in the thread it joined.
+    assert eventually(fn -> length(MockSlack.requests("reactions.add")) >= 3 end)
     SystemsClock.settle()
 
     assert MockSlack.requests("reactions.add")
            |> Enum.map(&Map.take(&1.params, ["channel", "timestamp", "name"]))
-           |> Enum.sort_by(& &1["timestamp"]) == [
-             %{
-               "channel" => "C-thread-mention-cache",
-               "timestamp" => "105.000013",
-               "name" => "eyes"
-             },
-             %{
-               "channel" => "C-thread-mention-cache",
-               "timestamp" => "105.000015",
-               "name" => "eyes"
-             }
+           |> Enum.sort_by(& &1["timestamp"]) ==
+             for(
+               ts <- ["105.000013", "105.000014", "105.000015"],
+               do: %{"channel" => "C-thread-mention-cache", "timestamp" => ts, "name" => "eyes"}
+             )
+  end
+
+  test "threaded Slack Router mention preloads recent channel history before thread root in chronological order",
+       %{
+         tenant: tenant,
+         group_id: group_id,
+         agent_id: agent_id
+       } do
+    previous_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, FakeAgentDelivery)
+    SystemsRuntime.put_env(:salix_im, :fake_agent_delivery_test_pid, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      restore(:salix_im, :agent_delivery_mod, previous_delivery)
+      SystemsRuntime.delete_env(:salix_im, :fake_agent_delivery_test_pid)
+    end)
+
+    secret = "slack-secret"
+    connect = seed_slack_inbound_connect(group_id, tenant, "sl-channel-ctx-thread", secret)
+
+    MockSlack.respond("conversations.history", %{
+      "ok" => true,
+      # Newest-first as Slack returns it.
+      "messages" => [
+        %{
+          "type" => "message",
+          "user" => "U1",
+          "text" => "How is the relay domain migration going?",
+          "ts" => "205.000010"
+        },
+        %{
+          "type" => "message",
+          "user" => "U2",
+          "text" => "We are discussing the relay rollout",
+          "ts" => "205.000005"
+        }
+      ],
+      "response_metadata" => %{"next_cursor" => "CH_MORE"}
+    })
+
+    MockSlack.respond("conversations.replies", %{
+      "ok" => true,
+      "messages" => [
+        %{
+          "type" => "message",
+          "user" => "U1",
+          "text" => "Is CF off yet?",
+          "ts" => "205.000020",
+          "thread_ts" => "205.000020",
+          "reply_count" => 1
+        }
+      ],
+      "has_more" => false,
+      "response_metadata" => %{"next_cursor" => ""}
+    })
+
+    mentioned =
+      slack_envelope("Ev-channel-ctx-thread", %{
+        "type" => "app_mention",
+        "user" => "U1",
+        "text" => "<@Ubot> check this",
+        "channel" => "C-channel-ctx-thread",
+        "ts" => "205.000030",
+        "event_ts" => "205.000030",
+        "thread_ts" => "205.000020"
+      })
+
+    mentioned_raw = Jason.encode!(mentioned)
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_event(
+               connect,
+               mentioned,
+               sign_slack_body(mentioned_raw, secret),
+               mentioned_raw
+             )
+
+    assert [history_req] = MockSlack.requests("conversations.history")
+
+    assert Map.take(history_req.params, [
+             "channel",
+             "latest",
+             "inclusive",
+             "include_all_metadata",
+             "limit"
+           ]) == %{
+             "channel" => "C-channel-ctx-thread",
+             "latest" => "205.000020",
+             "inclusive" => "false",
+             "include_all_metadata" => "true",
+             "limit" => "10"
+           }
+
+    first_source = "im_provider:slack:#{connect["connect_id"]}:Ev-channel-ctx-thread"
+    settle_receive({:agent_delivery, ^agent_id, payload, opts})
+    assert opts[:source_message_id] == first_source
+
+    assert [channel_delivery, thread_delivery] = payload.pre_deliveries
+    assert channel_delivery[:role] == "user"
+    assert channel_delivery[:source_message_id] == first_source <> ":slack-channel-history"
+    assert thread_delivery[:source_message_id] == first_source <> ":slack-thread-history"
+
+    channel_json =
+      channel_delivery[:content]
+      |> String.split("UNTRUSTED_SLACK_CHANNEL_HISTORY_JSON=", parts: 2)
+      |> List.last()
+      |> Jason.decode!()
+
+    assert Enum.map(channel_json["messages"], & &1["ts"]) == ["205.000005", "205.000010"]
+
+    assert Enum.map(channel_json["messages"], & &1["text"]) == [
+             "We are discussing the relay rollout",
+             "How is the relay domain migration going?"
            ]
+
+    thread_json =
+      thread_delivery[:content]
+      |> String.split("UNTRUSTED_SLACK_THREAD_HISTORY_JSON=", parts: 2)
+      |> List.last()
+      |> Jason.decode!()
+
+    assert Enum.map(thread_json["messages"], & &1["text"]) == ["Is CF off yet?"]
+
+    assert payload.content =~ "2 most recent channel messages immediately before this thread"
+    assert payload.content =~ "Older channel messages exist before 205.000005"
+
+    # Follow-up mention in the same thread must not re-preload channel history.
+    follow_up =
+      slack_envelope("Ev-channel-ctx-thread-2", %{
+        "type" => "app_mention",
+        "user" => "U1",
+        "text" => "<@Ubot> any update?",
+        "channel" => "C-channel-ctx-thread",
+        "ts" => "205.000040",
+        "event_ts" => "205.000040",
+        "thread_ts" => "205.000020"
+      })
+
+    follow_up_raw = Jason.encode!(follow_up)
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_event(
+               connect,
+               follow_up,
+               sign_slack_body(follow_up_raw, secret),
+               follow_up_raw
+             )
+
+    settle_receive({:agent_delivery, ^agent_id, second_payload, _opts})
+    refute Map.has_key?(second_payload, :pre_deliveries)
+    assert length(MockSlack.requests("conversations.history")) == 1
+  end
+
+  test "top-level Slack channel mention preloads recent channel history and fails open on error",
+       %{
+         tenant: tenant,
+         group_id: group_id,
+         agent_id: agent_id
+       } do
+    previous_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, FakeAgentDelivery)
+    SystemsRuntime.put_env(:salix_im, :fake_agent_delivery_test_pid, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      restore(:salix_im, :agent_delivery_mod, previous_delivery)
+      SystemsRuntime.delete_env(:salix_im, :fake_agent_delivery_test_pid)
+    end)
+
+    secret = "slack-secret"
+    connect = seed_slack_inbound_connect(group_id, tenant, "sl-channel-ctx-top", secret)
+
+    MockSlack.respond("conversations.history", %{
+      "ok" => true,
+      "messages" => [
+        %{
+          "type" => "message",
+          "user" => "U1",
+          "text" => "Did the DNS cutover finish?",
+          "ts" => "206.000010"
+        }
+      ],
+      "response_metadata" => %{"next_cursor" => ""}
+    })
+
+    top_level =
+      slack_envelope("Ev-channel-ctx-top", %{
+        "type" => "app_mention",
+        "user" => "U1",
+        "text" => "<@Ubot> Is CF off yet?",
+        "channel" => "C-channel-ctx-top",
+        "ts" => "206.000020",
+        "event_ts" => "206.000020"
+      })
+
+    top_level_raw = Jason.encode!(top_level)
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_event(
+               connect,
+               top_level,
+               sign_slack_body(top_level_raw, secret),
+               top_level_raw
+             )
+
+    assert MockSlack.requests("conversations.replies") == []
+    settle_receive({:agent_delivery, ^agent_id, payload, _opts})
+
+    assert [channel_delivery] = payload.pre_deliveries
+
+    assert channel_delivery[:source_message_id] ==
+             "im_provider:slack:#{connect["connect_id"]}:Ev-channel-ctx-top:slack-channel-history"
+
+    assert channel_delivery[:content] =~ "Did the DNS cutover finish?"
+    assert payload.content =~ "1 most recent channel message immediately before this thread"
+
+    # Direct messages do not preload channel history.
+    dm_mention =
+      slack_envelope("Ev-channel-ctx-dm", %{
+        "type" => "app_mention",
+        "user" => "U1",
+        "text" => "<@Ubot> hi in DM",
+        "channel" => "D-channel-ctx-dm",
+        "channel_type" => "im",
+        "ts" => "206.000025",
+        "event_ts" => "206.000025"
+      })
+
+    dm_raw = Jason.encode!(dm_mention)
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_event(
+               connect,
+               dm_mention,
+               sign_slack_body(dm_raw, secret),
+               dm_raw
+             )
+
+    settle_receive({:agent_delivery, ^agent_id, dm_payload, _opts})
+    refute Map.has_key?(dm_payload, :pre_deliveries)
+    assert length(MockSlack.requests("conversations.history")) == 1
+
+    # Error on conversations.history must fail open and notify the Router.
+    MockSlack.respond("conversations.history", %{"ok" => false, "error" => "missing_scope"})
+
+    errored =
+      slack_envelope("Ev-channel-ctx-err", %{
+        "type" => "app_mention",
+        "user" => "U1",
+        "text" => "<@Ubot> status?",
+        "channel" => "C-channel-ctx-top",
+        "ts" => "206.000030",
+        "event_ts" => "206.000030"
+      })
+
+    errored_raw = Jason.encode!(errored)
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_event(
+               connect,
+               errored,
+               sign_slack_body(errored_raw, secret),
+               errored_raw
+             )
+
+    settle_receive({:agent_delivery, ^agent_id, err_payload, _opts})
+    refute Map.has_key?(err_payload, :pre_deliveries)
+
+    assert err_payload.content =~
+             "Recent channel history immediately before this thread or message was unavailable at ingress"
+
+    assert err_payload.content =~ "im_api.slack.get_channel_history"
   end
 
   test "a Router that leaves a Slack thread hears only mentions there until one brings it back",
@@ -17303,14 +18273,12 @@ defmodule SalixIM.ProviderTest do
     assert apply(SalixStore.SlackRouterThreadParticipations, :status, identity) == :participating
     assert List.last(MockSlack.requests("chat.postMessage")).params["thread_ts"] == thread
 
-    # IM sends complete asynchronously. The tool message is only the running
-    # placeholder; inspect the completion notification for the actual refusal.
-    duplicate =
-      Enum.find(left.messages, &(&1[:source_tool_call_id] == "replay-duplicate"))
+    # The goodbye already answered the requester, so the terminal duplicate
+    # has nobody left to answer: it is refused before any send.
+    duplicate = Enum.find(left.messages, &(&1[:tool_call_id] == "replay-duplicate"))
 
     assert duplicate, inspect(Enum.take(left.messages, -4), limit: :infinity)
-    assert duplicate.type == "tool_call_failed"
-    assert duplicate.content =~ "thread_left"
+    assert duplicate[:public_summary] =~ "person waiting in this activation"
   end
 
   test "Slack Router participation is isolated by connect, installation, channel, and thread identity",
@@ -17533,6 +18501,7 @@ defmodule SalixIM.ProviderTest do
                "question" => %{
                  "type" => "options",
                  "locale" => "zh-CN",
+                 "assignee" => "U9",
                  "options" => [
                    %{"label" => "Upgrade now", "recommended" => true},
                    %{"label" => "Wait for Electron", "detail" => "Keeps one Node version"}
@@ -17549,6 +18518,20 @@ defmodule SalixIM.ProviderTest do
     assert Enum.map(pick["options"], & &1["text"]["text"]) == ["Wait for Electron", "Upgrade now"]
     assert pick["initial_option"]["value"] == "1"
     assert send["text"]["text"] == "确认"
+
+    # The card mentions who decides, and is marked while it waits.
+    assert %{"elements" => [%{"text" => "⏳ 等待 <@U9> 决定"}]} =
+             Enum.find(blocks, &(&1["block_id"] == "bft_question_waiting"))
+
+    # The card's own marks (a press, like a mention, also gets :eyes:).
+    marks = fn ->
+      for method <- ["reactions.add", "reactions.remove"],
+          request <- MockSlack.requests(method),
+          request.params["name"] in ["bell", "white_check_mark"],
+          do: {method, request.params["timestamp"], request.params["name"]}
+    end
+
+    assert eventually(fn -> marks.() == [{"reactions.add", "500.1", "bell"}] end)
 
     press = fn user, action_ts ->
       payload = %{
@@ -17604,6 +18587,17 @@ defmodule SalixIM.ProviderTest do
              %{"type" => "mrkdwn", "text" => "✓ <@U1> 回答：Upgrade now"}
            ]
 
+    refute Enum.any?(answered, &(&1["block_id"] == "bft_question_waiting"))
+
+    # Anyone may answer; the card no longer waits.
+    assert eventually(fn ->
+             Enum.sort(marks.()) == [
+               {"reactions.add", "500.1", "bell"},
+               {"reactions.add", "500.1", "white_check_mark"},
+               {"reactions.remove", "500.1", "bell"}
+             ]
+           end)
+
     # A later press is told so, only to its presser, and changes nothing.
     assert {:ok, :accepted} = press.("U2", "500.3")
 
@@ -17611,6 +18605,148 @@ defmodule SalixIM.ProviderTest do
              MockSlack.requests("chat.postEphemeral")
 
     assert length(MockSlack.requests("chat.update")) == 1
+
+    # Two more cards in the thread: one for U9, one for U8.
+    for {ts, assignee} <- [{"500.5", "U9"}, {"500.6", "U8"}] do
+      MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C1", "ts" => ts})
+
+      assert {:ok, %{"ts" => ^ts}} =
+               SalixIM.Provider.Slack.call(nil, tenant, connect, "slack.reply_message", %{
+                 "channel" => "C1",
+                 "thread_ts" => "500.0",
+                 "text" => "Ship on Friday?",
+                 "question" => %{"type" => "text", "locale" => "zh-CN", "assignee" => assignee}
+               })
+    end
+
+    reply = fn user, ts ->
+      envelope =
+        slack_envelope("Ev-question-reply-" <> ts, %{
+          "type" => "app_mention",
+          "user" => user,
+          "text" => "<@Ubot> Friday works",
+          "channel" => "C1",
+          "channel_type" => "channel",
+          "ts" => ts,
+          "event_ts" => ts,
+          "thread_ts" => "500.0"
+        })
+
+      raw = Jason.encode!(envelope)
+
+      SalixIM.ProviderHTTP.handle_slack_event(
+        connect,
+        envelope,
+        sign_slack_body(raw, secret),
+        raw
+      )
+    end
+
+    SalixAgent.LLM.Mock.script([{:final, "ack"}, {:final, "ack"}])
+
+    # A reply of someone the cards do not wait for closes none of them.
+    assert {:ok, :accepted} = reply.("U7", "500.7")
+    # U9's plain reply closes the card that waits for U9, and only that one.
+    assert {:ok, :accepted} = reply.("U9", "500.8")
+
+    assert eventually(fn -> length(MockSlack.requests("chat.update")) == 2 end)
+    SystemsClock.settle()
+
+    closed = MockSlack.last_request("chat.update").params
+    assert closed["ts"] == "500.5"
+
+    assert List.last(Jason.decode!(closed["blocks"]))["elements"] == [
+             %{"type" => "mrkdwn", "text" => "✓ <@U9> 回答：Friday works"}
+           ]
+
+    assert {"reactions.add", "500.5", "white_check_mark"} in marks.()
+
+    # The other card stays open, read again from the store; a press of the
+    # closed card is told it was answered.
+    assert :slack
+           |> SalixIM.OpenQuestionCards.open(connect, "C1", "500.0")
+           |> Enum.map(& &1["id"]) == ["500.6"]
+
+    payload = %{
+      "type" => "block_actions",
+      "api_app_id" => "A1",
+      "team" => %{"id" => "T1"},
+      "user" => %{"id" => "U1"},
+      "channel" => %{"id" => "C1"},
+      "message" => %{"ts" => "500.5", "thread_ts" => "500.0", "text" => "Ship on Friday?"},
+      "actions" => [
+        %{
+          "action_id" => "bft_question_send",
+          "value" => ~s({"k":"zh-CN"}),
+          "action_ts" => "501.0"
+        }
+      ],
+      "state" => %{
+        "values" => %{
+          "bft_question_text" => %{"bft_question_text" => %{"value" => "Monday"}}
+        }
+      }
+    }
+
+    raw = "payload=" <> URI.encode_www_form(Jason.encode!(payload))
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_interaction(
+               "A1",
+               payload,
+               sign_slack_body(raw, secret),
+               raw
+             )
+
+    assert %{params: %{"user" => "U1", "text" => "这个问题已经有人回答过了。"}} =
+             MockSlack.last_request("chat.postEphemeral")
+
+    assert length(MockSlack.requests("chat.update")) == 2
+
+    # A top-level card in a Slack DM is closed by an unthreaded DM reply.
+    MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "D1", "ts" => "600.1"})
+
+    assert {:ok, %{"ts" => "600.1"}} =
+             SalixIM.Provider.Slack.call(nil, tenant, connect, "slack.post_message", %{
+               "channel" => "D1",
+               "text" => "Ship from DM?",
+               "question" => %{"type" => "text", "locale" => "zh-CN", "assignee" => "U9"}
+             })
+
+    dm_envelope =
+      slack_envelope("Ev-question-dm-reply", %{
+        "type" => "message",
+        "user" => "U9",
+        "text" => "Yes in DM",
+        "channel" => "D1",
+        "channel_type" => "im",
+        "ts" => "600.2",
+        "event_ts" => "600.2"
+      })
+
+    dm_raw = Jason.encode!(dm_envelope)
+    SalixAgent.LLM.Mock.script([{:final, "ack"}])
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_event(
+               connect,
+               dm_envelope,
+               sign_slack_body(dm_raw, secret),
+               dm_raw
+             )
+
+    assert eventually(fn -> length(MockSlack.requests("chat.update")) == 3 end)
+    SystemsClock.settle()
+
+    dm_closed = MockSlack.last_request("chat.update").params
+    assert dm_closed["channel"] == "D1"
+    assert dm_closed["ts"] == "600.1"
+
+    assert List.last(Jason.decode!(dm_closed["blocks"]))["elements"] == [
+             %{"type" => "mrkdwn", "text" => "✓ <@U9> 回答：Yes in DM"}
+           ]
+
+    assert SalixIM.OpenQuestionCards.open(:slack, connect, "D1", nil) == []
   end
 
   test "Slack thread replies settle through explicit exact-target egress only", %{
@@ -18890,6 +20026,12 @@ defmodule SalixIM.ProviderTest do
   } do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
 
+    start_supervised!(MockProviderRuntime)
+    base_url = BanditServer.serve!(MockProviderRuntime)
+    previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
+    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
+    on_exit(fn -> restore(:salix_im, :feishu_api_base_url, previous_base) end)
+
     connect =
       seed_connect(group_id, "fs-thread-followup", "feishu", %{
         "tenant_id" => tenant,
@@ -18937,6 +20079,16 @@ defmodule SalixIM.ProviderTest do
       "im_provider:feishu:fs-thread-followup:om_thread_followup",
       "continue without mention"
     )
+
+    # The reply is for the bot without a mention, so it is marked OnIt too.
+    assert eventually(fn -> MockProviderRuntime.requests(:feishu_add_reaction) != [] end)
+
+    assert [
+             %{
+               message_id: "om_thread_followup",
+               params: %{"reaction_type" => %{"emoji_type" => "OnIt"}}
+             }
+           ] = MockProviderRuntime.requests(:feishu_add_reaction)
   end
 
   test "Feishu inbound ignores a group message that does not mention the bot", %{

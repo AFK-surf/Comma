@@ -141,36 +141,111 @@ defmodule CommaWeb.MemberSourceIngest do
     with {:ok, profile} <- Recommendations.get_runtime_profile(workspace["id"], owner),
          "member" <- Recommendations.relevance_mode(profile),
          enabled = MemberSourceItems.enabled_source_ids(profile),
-         read = Enum.filter(enabled, &(is_nil(opts[:source_ids]) or &1 in opts[:source_ids])),
-         {:ok, collection} <- read(workspace, profile, owner, read, opts),
-         {:ok, counts} <- record(profile.id, pool(collection), enabled) do
-      # Triggers and the proactive consumer serve the owner's automatic
-      # messages. Arrivals that Routine records wait for the next chain run.
-      if opts[:proactive] == true do
-        MemberSourceTriggers.ensure(workspace, profile.id)
-        # The portrait tells the consumer which arrivals are the owner's.
-        CommaWeb.MemberPortrait.enqueue(profile)
-        # Low-frequency public web mention radar for watched portrait terms.
-        CommaWeb.ProactiveWebRadar.enqueue(profile)
-        # The same day's glossary refresh reads the same Home conversation.
-        CommaWeb.MemberGlossary.enqueue(workspace["id"])
-        # What the owner left open in their own messages, for the notebook.
-        CommaWeb.OpenThreads.enqueue(profile)
-        # The notebook shows each source's latest read.
-        CommaWeb.ProactiveNotebook.enqueue(workspace["default_group_id"], owner)
+         read = Enum.filter(enabled, &(is_nil(opts[:source_ids]) or &1 in opts[:source_ids])) do
+      if enabled == [] and not MemberSourceItems.has_pooled_data?(profile.id) do
+        if opts[:proactive] == true do
+          # The portrait, glossary, and web radar can still learn from Home
+          # messages, memory notes, and Tasks even without external sources.
+          CommaWeb.MemberPortrait.enqueue(profile)
+          CommaWeb.ProactiveWebRadar.enqueue(profile)
+          CommaWeb.MemberGlossary.enqueue(workspace["id"])
+        end
 
-        if MemberSourceItems.pending?(profile.id) or
-             CommaWeb.ProactiveMeetingPrep.due?(profile.id),
-           do: with({:ok, _job} <- ProactiveCheck.enqueue(profile.id), do: {:ok, counts}),
-           else: {:ok, counts}
+        {:ok, %{new: 0, changed: 0}}
       else
-        {:ok, counts}
+        states_before =
+          if opts[:proactive] == true, do: MemberSourceItems.states(profile.id), else: []
+
+        with {:ok, collection} <- read(workspace, profile, owner, read, opts),
+             {:ok, counts} <- record(profile.id, pool(collection), enabled) do
+          # Triggers and the proactive consumer serve the owner's automatic
+          # messages. Arrivals that Routine records wait for the next chain run.
+          if opts[:proactive] == true do
+            if enabled != [], do: MemberSourceTriggers.ensure(workspace, profile.id)
+            # The portrait tells the consumer which arrivals are the owner's.
+            CommaWeb.MemberPortrait.enqueue(profile)
+            # Low-frequency public web mention radar for watched portrait terms.
+            CommaWeb.ProactiveWebRadar.enqueue(profile)
+            # The same day's glossary refresh reads the same Home conversation.
+            CommaWeb.MemberGlossary.enqueue(workspace["id"])
+            # What the owner left open in their own Slack messages, for the notebook.
+            if has_enabled_slack?(profile), do: CommaWeb.OpenThreads.enqueue(profile)
+
+            # The notebook shows source status and hourly read timestamps; skip
+            # re-enqueueing when an unchanged same-hour poll cannot alter it.
+            if notebook_dirty?(
+                 states_before,
+                 enabled,
+                 collection,
+                 counts,
+                 profile.timezone,
+                 SystemsClock.utc_now()
+               ) do
+              CommaWeb.ProactiveNotebook.enqueue(workspace["default_group_id"], owner)
+            end
+
+            if enabled != [] and
+                 (MemberSourceItems.pending?(profile.id) or
+                    CommaWeb.ProactiveMeetingPrep.due?(profile.id)),
+               do: with({:ok, _job} <- ProactiveCheck.enqueue(profile.id), do: {:ok, counts}),
+               else: {:ok, counts}
+          else
+            {:ok, counts}
+          end
+        end
       end
     else
       "generic" -> {:ok, :idle}
       {:error, :not_found} -> {:ok, :idle}
-      {:error, _} = error -> error
     end
+  end
+
+  @doc false
+  def notebook_dirty?(states_before, enabled, collection, counts, timezone, now) do
+    cond do
+      enabled == [] ->
+        true
+
+      counts.new > 0 or counts.changed > 0 ->
+        true
+
+      List.wrap(collection[:failures]) != [] ->
+        true
+
+      states_before == [] ->
+        true
+
+      MapSet.new(states_before, & &1.source_id) != MapSet.new(enabled) ->
+        true
+
+      Enum.any?(states_before, fn state ->
+        not is_nil(state.failure) or is_nil(state.collected_at) or
+            hour_bucket(state.collected_at, timezone) != hour_bucket(now, timezone)
+      end) ->
+        true
+
+      true ->
+        false
+    end
+  end
+
+  defp has_enabled_slack?(%RecommendationProfile{sources: sources}) do
+    Enum.any?(sources || [], fn source ->
+      source["enabled"] == true and
+        (source["appId"] == "slack" or source["toolkit"] == "slack")
+    end)
+  end
+
+  defp hour_bucket(%DateTime{} = at, timezone) do
+    tz = if is_binary(timezone) and timezone != "", do: timezone, else: "Etc/UTC"
+
+    shifted =
+      case DateTime.shift_zone(at, tz) do
+        {:ok, dt} -> dt
+        _ -> at
+      end
+
+    {shifted.year, shifted.month, shifted.day, shifted.hour}
   end
 
   # Binding checks and recording share the lock used by settings and source

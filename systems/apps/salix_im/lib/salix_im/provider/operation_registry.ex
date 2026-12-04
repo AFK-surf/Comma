@@ -1993,6 +1993,46 @@ defmodule SalixIM.Provider.OperationRegistry do
 
   def worker_api_names(_provider), do: nil
 
+  # What a member connect (`SalixIM.Provider`, a Team Workspace member's own
+  # sign-in with the organization's app, without a bot) may call: reads and
+  # content writes of documents, wiki, tables and Minutes, document search,
+  # the cloud space, meetings and notes, the member's own account, and an
+  # access request as the member. Chats, messages, the directory, and
+  # document creation, sharing and deletion stay out: they run as the app,
+  # or would read people's chats.
+  @member_operations ~w(fetch_doc list_doc_comments fetch_doc_media list_wiki_spaces
+                        list_wiki_nodes get_base list_base_fields list_base_records
+                        get_sheet get_sheet_range get_minute list_minutes fetch_minute_media
+                        search_docs list_drive_files search_meetings get_meeting get_note
+                        list_accounts update_doc insert_doc_media add_doc_comment
+                        reply_doc_comment resolve_doc_comment request_doc_access)
+
+  @doc "The operations a member connect of `provider` may call; none for any other provider."
+  @spec member_api_names(String.t()) :: [String.t()]
+  def member_api_names("feishu") do
+    names = api_names("feishu")
+    for operation <- @member_operations, name = "feishu." <> operation, name in names, do: name
+  end
+
+  # Lark names its member operations in its own manual.
+  def member_api_names("lark"), do: SalixIM.Provider.Lark.Manual.member_api_names()
+  def member_api_names(_provider), do: []
+
+  @doc """
+  The operations a privacy chat's Worker (`SalixAgent.PrivacyCftPolicy`)
+  runs as the person it answers, with their read-only sign-in
+  (`SalixStore.OAuth.LarkDevice.privacy_readonly_api_names/1`): only those
+  this registry knows as `safety: read`. None for any other provider.
+  """
+  @spec privacy_readonly_api_names(String.t()) :: [String.t()]
+  def privacy_readonly_api_names(provider) when provider in ["feishu", "lark"] do
+    for name <- SalixStore.OAuth.LarkDevice.privacy_readonly_api_names(provider),
+        match?({:ok, %{"safety" => "read"}}, metadata(provider, name)),
+        do: name
+  end
+
+  def privacy_readonly_api_names(_provider), do: []
+
   @doc "The Feishu Base and spreadsheet operation names."
   def feishu_table_api_names, do: Enum.map(@feishu_table_operations, & &1["name"])
 

@@ -53,6 +53,7 @@ defmodule SalixIM.Provider.Lark do
   @account_apis Manual.account_api_names()
   # Lark takes these only from a person, so `account` names who.
   @person_apis ~w(lark.request_doc_access)
+  @member_alias "lark-member"
 
   # ---- cards the runtime sends ----
   #
@@ -98,6 +99,11 @@ defmodule SalixIM.Provider.Lark do
   def update_card(connect, message_id, card),
     do: Messages.update_card(connect, message_id, card, @region)
 
+  @doc "Takes back one card this app sent."
+  @spec delete_card(map(), String.t()) :: {:ok, map()} | {:error, term()}
+  def delete_card(connect, message_id),
+    do: Messages.delete_card(connect, message_id, @region)
+
   @doc """
   Who one person of this app's tenant is, for a person to recognise the
   account: `"name"`, `"email"` and `"workspace"` (the tenant's name). A read
@@ -133,6 +139,7 @@ defmodule SalixIM.Provider.Lark do
       |> Map.put("__tool_call_id", scope[:tool_call_id])
 
     with :ok <- ensure_connected(connect),
+         params = member_params(connect, params),
          # Under strict Swarm governance only a lead's turn brings the bot
          # into a chat (`SalixIM.SwarmGovernance`).
          :ok <- SalixIM.SwarmGovernance.authorize_tool(connect, api),
@@ -168,6 +175,16 @@ defmodule SalixIM.Provider.Lark do
   end
 
   defp acting_connect(_agent_id, connect, _api, _params), do: {:ok, connect}
+
+  # A member connect (`member_only`, `SalixIM.Provider`, which admits only
+  # its operations) runs each of them as its member: whatever `account` the
+  # call names, even `app` or another person's alias, it becomes the
+  # member's. A privacy bot's personal connect names its person's own
+  # sign-in in `member_alias`.
+  defp member_params(%{"member_only" => true} = connect, params),
+    do: Map.put(params, "account", connect["member_alias"] || @member_alias)
+
+  defp member_params(_connect, params), do: params
 
   # ---- cloud documents, tables and Minutes ----
 
@@ -978,11 +995,19 @@ defmodule SalixIM.Provider.Lark do
         )
         |> Map.put("thread_id", if(source_chat?, do: str(origin["message_thread_id"]), else: ""))
 
-      with {:ok, rendered} <- outbound_content(card_params),
+      with {:ok, card_params} <-
+             SalixIM.OpenQuestionCards.resolve_assignee(
+               :lark,
+               connect,
+               card_params,
+               if(id_type == "chat_id", do: receive_id)
+             ),
+           {:ok, rendered} <- outbound_content(card_params),
            body = maybe_put(rendered, "uuid", message_uuid("lark.send_message", params)),
            :ok <- MessageRenderer.validate_request(body),
            {:ok, sent} <- post_message(connect, target, params, body) do
         record_sent(connect, params, sent)
+        SalixIM.OpenQuestionCards.lark_suite_opened(:lark, connect, card_params, rendered, sent)
         {:ok, sent}
       end
     end

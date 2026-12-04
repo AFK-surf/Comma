@@ -77,8 +77,17 @@ defmodule CommaWeb.RecommendationGoogleMemberSourceTest do
        fn query ->
          refute query["q"] =~ "to:me"
          refute query["q"] =~ "is:unread"
-         refute query["q"] =~ "-category:social"
-         assert query["maxResults"] == if(query["q"] =~ "in:spam", do: "10", else: "15")
+
+         expected_max =
+           cond do
+             query["q"] =~ "in:spam" -> "10"
+             query["q"] =~ "is:important" -> "15"
+             query["q"] =~ "-category:updates" -> "15"
+             true -> "40"
+           end
+
+         if expected_max == "40", do: refute(query["q"] =~ "-category:social")
+         assert query["maxResults"] == expected_max
 
          {:ok,
           %{
@@ -181,6 +190,86 @@ defmodule CommaWeb.RecommendationGoogleMemberSourceTest do
     assert hd(ids) == "review"
     assert "bill" in ids
     assert length(ids) == 16
+  end
+
+  test "Gmail protects primary mail and keeps older Updates security alerts beyond 15 digests without is:important" do
+    now = SystemsClock.utc_now()
+    at = fn minutes -> DateTime.to_unix(now, :millisecond) - minutes * 60_000 end
+
+    digests =
+      for n <- 1..25,
+          do:
+            {"digest#{n}",
+             [mail("d#{n}", at.(n * 10), ~w(INBOX CATEGORY_UPDATES), "Digest #{n}")]}
+
+    threads = [
+      {"security_alert",
+       [
+         mail(
+           "sec1",
+           at.(3_600),
+           ~w(INBOX CATEGORY_UPDATES),
+           "Security alert: new sign-in on Mac OS."
+         )
+       ]},
+      {"primary_human",
+       [
+         mail(
+           "human1",
+           at.(5_000),
+           ~w(INBOX),
+           "Can you confirm whether we ship this week?"
+         )
+       ]}
+      | digests
+    ]
+
+    routes =
+      [
+        {@gmail <> "/profile", {:ok, %{"emailAddress" => "member@example.com"}}},
+        {@gmail <> "/threads", &search(threads, &1, now)}
+      ] ++
+        Enum.map(threads, fn {id, messages} ->
+          {@gmail <> "/threads/" <> id, thread(id, messages)}
+        end)
+
+    assert {:ok, %{"messages" => messages}, _} = Source.read("gmail", request(routes), now)
+
+    ids = Enum.map(messages, & &1["messageId"])
+    assert hd(ids) == "human1"
+    assert "sec1" in ids
+    assert length(ids) == 27
+  end
+
+  test "Gmail caps combined inbox thread fetches at 40 when busy updates exceed the window" do
+    now = SystemsClock.utc_now()
+    at = fn minutes -> DateTime.to_unix(now, :millisecond) - minutes * 60_000 end
+
+    digests =
+      for n <- 1..50,
+          do: {"d#{n}", [mail("d#{n}", at.(n), ~w(INBOX CATEGORY_UPDATES), "Digest #{n}")]}
+
+    primary =
+      {"p_old", [mail("p_old", at.(5_000), ~w(INBOX), "Direct primary note from a teammate.")]}
+
+    threads = [primary | digests]
+
+    routes =
+      [
+        {@gmail <> "/profile", {:ok, %{"emailAddress" => "member@example.com"}}},
+        {@gmail <> "/threads", &search(threads, &1, now)}
+      ] ++
+        Enum.map(threads, fn {id, messages} ->
+          {@gmail <> "/threads/" <> id, thread(id, messages)}
+        end)
+
+    assert {:ok, %{"messages" => messages}, _} = Source.read("gmail", request(routes), now)
+
+    ids = Enum.map(messages, & &1["messageId"])
+    assert length(ids) == 40
+    assert hd(ids) == "p_old"
+    assert "d1" in ids
+    refute "d40" in ids
   end
 
   test "Gmail distinguishes absent request context from genuinely empty mail" do

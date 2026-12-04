@@ -235,10 +235,9 @@ class ChatBubblesTest {
         }
     }
 
-    @Test fun `code, tables and images stay inside an agent bubble, and wide ones scroll inside it`() {
+    @Test fun `code and images stay inside an agent bubble, and wide code scrolls inside it`() {
         val samples = listOf(
             "```kt\nval text = \"${"long ".repeat(40)}\"\n```",
-            "| A | B | C |\n|---|---|---|\n| ${"long ".repeat(20)} | value | more |",
             "See this:\n\n![sample](https://example.org/sample.png)",
         )
         samples.forEachIndexed { index, text ->
@@ -248,7 +247,6 @@ class ChatBubblesTest {
             row.blocks.forEach { block ->
                 when (block) {
                     is PreparedContentBlock.Code -> assertTrue(block.viewportWidthPx <= inner)
-                    is PreparedContentBlock.Table -> assertTrue(minOf(block.contentWidthPx, block.viewportWidthPx) <= inner)
                     is PreparedContentBlock.Image -> {
                         assertEquals(row.horizontalPaddingPx, block.leftInsetPx)
                         assertTrue(block.leftInsetPx + block.widthPx <= row.bubbleWidthPx - row.horizontalPaddingPx)
@@ -260,6 +258,41 @@ class ChatBubblesTest {
         // A wide code block keeps its own horizontal scroll inside the bubble.
         val code = prepare(message(9, ChatRole.AGENT, samples[0])).single().blocks.filterIsInstance<PreparedContentBlock.Code>().single()
         assertTrue(code.contentWidthPx > code.viewportWidthPx)
+    }
+
+    @Test fun `a standalone table sizes naturally for compact content and expands full width when wide`() {
+        val narrowTree = """[["table",[["tr",[["td",["A"],{"header":true,"align":"left"}],["td",["B"],{"header":true,"align":"left"}]]],["tr",[["td",["1"],{"align":"left"}],["td",["2"],{"align":"left"}]]]]]]"""
+        val narrow = prepare(
+            ChatMessage(1, "c", "t", ChatRole.AGENT, "A\tB\n1\t2", 0, markdown = narrowTree),
+        ).single()
+        assertFalse(narrow.drawBubble)
+        assertEquals(0, narrow.tailPx)
+        val narrowTable = narrow.blocks.filterIsInstance<PreparedContentBlock.Table>().single()
+        val fullWidth = width - narrow.sideMarginPx * 2
+        assertEquals(fullWidth, narrowTable.viewportWidthPx)
+        assertTrue(narrowTable.contentWidthPx < fullWidth)
+        assertTrue(narrowTable.viewportWidthPx > maxBubble(narrow))
+
+        val wide = prepare(message(2, ChatRole.AGENT,
+            "| A | B | C |\n|---|---|---|\n| ${"long ".repeat(20)} | value | more |")).single()
+        assertFalse(wide.drawBubble)
+        assertEquals(0, wide.tailPx)
+        val wideTable = wide.blocks.filterIsInstance<PreparedContentBlock.Table>().single()
+        assertEquals(fullWidth, wideTable.viewportWidthPx)
+        assertTrue(wideTable.contentWidthPx > wideTable.viewportWidthPx)
+        // A horizontally scrolling wide table still closes its 12dp rounded border on the visible right edge.
+        val wideBitmap = drawn(wide)
+        val tableRight = wide.sideMarginPx + wideTable.leftInsetPx + wideTable.viewportWidthPx
+        val midY = wideTable.yOffsetPx + wideTable.heightPx / 2
+        assertEquals(color(R.color.token_markdown_border_table), wideBitmap.getPixel(tableRight - dp(0.5f).coerceAtLeast(1), midY))
+        assertEquals(0, Color.alpha(wideBitmap.getPixel(tableRight - 1, wideTable.yOffsetPx)))
+
+        // Top-level tables split out of prose into their own piece so mixed replies keep prose bubbled and tables full-width.
+        val mixedTree = """[["p",["Before."]],["table",[["tr",[["td",["A"],{"header":true,"align":"left"}],["td",["B"],{"header":true,"align":"left"}]]],["tr",[["td",["1"],{"align":"left"}],["td",["2"],{"align":"left"}]]]]],["p",["After."]]]"""
+        val pieces = MarkdownTree.pieces(org.json.JSONArray(mixedTree))
+        assertEquals(3, pieces.size)
+        assertEquals(1, MarkdownTree.blocks((pieces[1] as MarkdownTree.Piece.Tree).nodes).size)
+        assertTrue(MarkdownTree.blocks((pieces[1] as MarkdownTree.Piece.Tree).nodes).single() is MessageContent.Table)
     }
 
     @Test fun `an image alone is a picture, not a bubble`() {

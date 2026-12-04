@@ -191,6 +191,11 @@ async function openDraft(
   const draft = content.getByTestId("chat-assistant-draft");
   await expect(draft).toContainText(settled);
   await expect(content.locator('[data-outgoing-presentation="flying"]')).toHaveCount(0);
+  // The Home desk's deck is open beside the chat while the layout is measured.
+  await expect(content.getByTestId("home-first-principles")).toHaveAttribute(
+    "data-deck-collapsed",
+    "false"
+  );
   // The baseline paragraph must finish its own initial reveal before we
   // measure whether later chunks accidentally highlight settled text again.
   await expect
@@ -350,13 +355,17 @@ async function observeReveal(draft: Locator) {
   });
 }
 
+const fullWidthSettled =
+  `${settled} This baseline paragraph spans past the maximum agent bubble width ` +
+  "so the prose bubble is already full width before later chunks stream in.";
+
 test("appending words never moves the completed word at the previous line end", async ({
   page,
 }, info) => {
   const first =
     "AVATAR To Wa office affinity ffi — these words retain their natural spacing. ";
   const addition = "Start with one clear idea, then give it enough room to develop. ";
-  const initial = `${settled}\n\n${first}`;
+  const initial = `${fullWidthSettled}\n\n${first}`;
   const finalText = initial + addition;
   const stub = await startChatSmokeStub({
     assistantDraft: initial,
@@ -447,15 +456,16 @@ test("headings, list items and quotes keep completed words in place during mixed
       word: "reading.",
     },
   ];
-  const finalText = `${settled}\n\n${blocks.map((b) => b.initial + b.addition).join("\n\n")}`;
+  const blocksText = blocks.map((b) => b.initial + b.addition).join("\n\n");
+  const finalText = `${fullWidthSettled}\n\n${blocksText}`;
   const stub = await startChatSmokeStub({
-    assistantDraft: settled,
+    assistantDraft: fullWidthSettled,
     assistantReply: finalText,
     streamAssistantReply: true,
   });
   try {
     const { content, draft } = await openDraft(page, stub, "mixed-word-wrap");
-    let text = `${settled}\n\n`;
+    let text = `${fullWidthSettled}\n\n`;
     let last;
     for (const block of blocks) {
       text += block.initial;

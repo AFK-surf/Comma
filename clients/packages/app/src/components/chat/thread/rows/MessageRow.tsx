@@ -24,6 +24,10 @@ import { AssistantResponseRow } from "./assistant/AssistantResponseRow";
 import { MessageReplyPreview } from "./assistant/MessageReplyPreview";
 import { MessageBlockExtras } from "./MessageBlockExtras";
 import { MessageCopyAction } from "./MessageCopyAction";
+import {
+  MessageForwardButton,
+  useMessageForward,
+} from "../../forward/MessageForwarding";
 import { FailedDeliveryNotice } from "./user/FailedDeliveryNotice";
 import { MessageAttachedTexts } from "./user/MessageAttachedTexts";
 import { MessageQuoteBlocks } from "./user/MessageQuoteBlocks";
@@ -138,8 +142,10 @@ export const MessageRow = memo(function MessageRow({
   );
   const otherAvatarUrl = useAvatarUrl(otherAvatar ?? undefined);
   const changedName = usePersonName(message.memberChange?.userId);
+  // Only the account's own messages and its Agents' go into a Task together: never another person's in one.
+  const forward = useMessageForward(otherWriter ? undefined : message);
 
-  // A Task together's line for its people: someone left it or was taken out.
+  // A Task together's line for its people: someone joined, left it or was taken out.
   if (message.memberChange)
     return (
       <article
@@ -148,9 +154,11 @@ export const MessageRow = memo(function MessageRow({
         data-message-id={message.messageId}
         data-source={message.source}
       >
-        {(message.memberChange.status === "left"
-          ? messagesApi.people_member_left_line
-          : messagesApi.people_member_removed_line)({
+        {(message.memberChange.status === "joined"
+          ? messagesApi.people_member_joined_line
+          : message.memberChange.status === "left"
+            ? messagesApi.people_member_left_line
+            : messagesApi.people_member_removed_line)({
           name: changedName ?? messagesApi.people_member_unnamed(),
         })}
       </article>
@@ -282,7 +290,10 @@ export const MessageRow = memo(function MessageRow({
         workspaceId={workspaceId}
       />
       {parsed.body.trim() ? (
-        <div className="comma-chat-user-bubble-row">
+        <div
+          className="comma-chat-user-bubble-row"
+          data-forward={showActions && forward ? true : undefined}
+        >
           <UserMessageBubble
             onAnchorOutgoingTurn={onAnchorOutgoingTurn}
             onOutgoingAnimationComplete={onOutgoingAnimationComplete}
@@ -297,7 +308,9 @@ export const MessageRow = memo(function MessageRow({
               copyText={parsed.body}
               messageId={message.messageId}
               platform={sourceBadge}
-            />
+            >
+              {forward ? <MessageForwardButton onPress={forward} /> : null}
+            </MessageCopyAction>
           ) : sourceBadge ? (
             // Read-only surfaces (previews, shares) drop Copy but
             // still name where the message came from.

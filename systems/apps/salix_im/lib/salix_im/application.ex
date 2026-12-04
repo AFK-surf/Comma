@@ -61,6 +61,10 @@ defmodule SalixIM.Application do
       {SystemsRuntime.TaskSupervisor, name: SalixIM.SlackMentionAckTasks, max_children: 64},
       # The same for a Feishu or Lark message for the bot (`OnIt`).
       {SystemsRuntime.TaskSupervisor, name: SalixIM.LarkMessageAckTasks, max_children: 64},
+      # Question cards (`SalixIM.OpenQuestionCards`): the bell mark and the
+      # close of a card a thread reply answers. Over the cap the card only
+      # stays open.
+      {SystemsRuntime.TaskSupervisor, name: SalixIM.QuestionCardTasks, max_children: 64},
       # Feishu and Lark directory syncs (`DirectorySnapshot`); a lookup never
       # waits for one. Over the cap a sync is asked for again by the next
       # lookup.

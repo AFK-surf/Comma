@@ -1,0 +1,8 @@
+// The Windows program's resources: the app icon (the Electron app's, clients/apps/electron/build/icons/prod) and the
+// Invar host's settings (MBUI_ENV, mbui.env): the app's identity (MBUI_APP_ID, MBUI_APP_NAME: its tray icon, its
+// notifications, its taskbar entry, a second launch handing its link to the running one), where compiled shaders are
+// kept between runs, the links the installer registers (MBUI_SCHEMES). MBUI_SINGLE_INSTANCE=gui: only a run that opens
+// the window is the app's single run (Invar's win_life.h hands over in `ui::run`), so `--probe` and `--smoke-test` run
+// beside a running app.
+1 ICON "../../../../apps/electron/build/icons/prod/icon.ico"
+MBUI_ENV RCDATA "mbui.env"

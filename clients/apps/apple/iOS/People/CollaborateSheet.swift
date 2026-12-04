@@ -2,8 +2,8 @@ import SwiftUI
 import CommaCore
 
 /// A Collaborative Task being written, as a new message is in Mail: who it is with on the To line (more from People,
-/// or someone not on Comma by their email), what to do together, and Start. The member pays, and no one joins once it
-/// starts. Started, its Task opens.
+/// or someone not on Comma by their email), what to do together, and Start. The member pays. In a personal Workspace no
+/// one joins once it starts; a Team Workspace's host may add colleagues later. Started, its Task opens.
 struct CollaborateSheet: View {
     let store: CommaStore
     let model: PeopleModel
@@ -141,10 +141,17 @@ struct CollaborateSheet: View {
         .padding(.horizontal, GroupedSurface.margin - 5).padding(.top, 8)
     }
 
-    /// Who pays and that it closes once started, then how someone by email joins.
+    /// Who pays and whether more people can join once it started, then how someone by email joins.
     private var notes: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label { Text("You pay. No one can join once it starts.") } icon: { CentralIcon("central-people", size: 14) }
+            Label {
+                // A Team Workspace's Task takes colleagues after it starts; a personal one keeps who it started with.
+                if model.workspace.kind == "team" {
+                    Text("Usage is billed to your team workspace and counts toward your monthly cap. You can add colleagues after it starts, and anyone who joins sees everything said before.")
+                } else {
+                    Text("You pay. No one can join once it starts.")
+                }
+            } icon: { CentralIcon("central-people", size: 14) }
             if !emails.isEmpty {
                 Label { Text("We email them an invite: they join by signing up to Comma with that email.") } icon: {
                     CentralIcon("central-share-os", size: 14)

@@ -1905,7 +1905,7 @@ defmodule SalixMeet.MeetingPlanTest do
         role: "router",
         runtime_kind: :internal,
         source_message_ids: [source_id],
-        trusted_origin: router_origin
+        acting: {:person, router_origin, nil}
       }
       |> SalixAgent.TestSupport.with_plugin_projection()
 
@@ -2018,7 +2018,7 @@ defmodule SalixMeet.MeetingPlanTest do
       session_id: session,
       group_id: group_id,
       source_message_ids: [opts[:source_message_id]],
-      trusted_origin: origin
+      acting: {:person, origin, nil}
     }
 
     args = %{
@@ -2216,7 +2216,7 @@ defmodule SalixMeet.MeetingPlanTest do
     assert delayed_origin["meeting_preparation"]["cleanup_only"] == true
     assert {:agent, ^worker} = SalixAgent.Principal.from_origin(delayed_origin)
 
-    completion_ctx = Map.put(tool_ctx, :trusted_origin, delayed_origin)
+    completion_ctx = Map.put(tool_ctx, :acting, {:person, delayed_origin, nil})
 
     assert {:error, :meeting_preparation_scope_denied} =
              SalixMeet.PreparationAuthority.authorize_call(read, completion_ctx)

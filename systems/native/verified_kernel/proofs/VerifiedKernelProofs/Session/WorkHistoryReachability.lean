@@ -68,7 +68,8 @@ theorem inner_auxiliary_numbers {s e t : Term} {j r : List Term}
   obtain ⟨_, h⟩ | ⟨_, h⟩ := h
   · exact (activationFinished_auxiliary_frame h).numbers numbers
   obtain ⟨_, h⟩ | ⟨_, h⟩ := h
-  · exact (obligationResolve_auxiliary_frame h).numbers numbers
+  · obtain ⟨_, _, _, h⟩ := bind_ok h
+    exact (obligationResolve_auxiliary_frame h).numbers numbers
   obtain ⟨_, h⟩ | ⟨_, h⟩ := h
   · exact (obligationCard_auxiliary_frame h).numbers numbers
   obtain ⟨_, h⟩ | ⟨_, h⟩ := h

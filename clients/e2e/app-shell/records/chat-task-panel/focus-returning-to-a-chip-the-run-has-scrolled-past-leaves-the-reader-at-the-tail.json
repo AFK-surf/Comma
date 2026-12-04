@@ -593,29 +593,6 @@
    "data": {
     "id": 21,
     "subscribe": {
-     "topic": "tasks",
-     "workspace": "ws-smoke",
-     "hosted": "1"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "out",
-   "data": {
-    "id": 22,
-    "call": "tasks.focus",
-    "params": {
-     "workspace": "ws-smoke"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "out",
-   "data": {
-    "id": 23,
-    "subscribe": {
      "topic": "router",
      "workspace": "ws-smoke",
      "read": "0"
@@ -626,7 +603,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 24,
+    "id": 22,
     "call": "tasks.focus",
     "params": {
      "workspace": "ws-smoke"
@@ -644,6 +621,12 @@
        "activeWorkspaceId"
       ],
       "set": "ws-smoke"
+     },
+     {
+      "path": [
+       "canCreateTeamWorkspace"
+      ],
+      "set": false
      },
      {
       "path": [
@@ -740,7 +723,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 25,
+    "id": 23,
     "call": "profile.update",
     "params": {
      "locale": "en"
@@ -778,12 +761,11 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 26,
+    "id": 24,
     "subscribe": {
-     "topic": "recommendations",
+     "topic": "tasks",
      "workspace": "ws-smoke",
-     "timezone": "UTC",
-     "locale": "en"
+     "hosted": "1"
     }
    }
   },
@@ -791,7 +773,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 27,
+    "id": 25,
     "subscribe": {
      "topic": "creditWarning",
      "workspace": "ws-smoke"
@@ -802,7 +784,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 28,
+    "id": 26,
     "subscribe": {
      "topic": "mentionTasks",
      "group": "grp-smoke"
@@ -813,7 +795,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 29,
+    "id": 27,
     "subscribe": {
      "topic": "recommendations",
      "workspace": "ws-smoke",
@@ -825,7 +807,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 30,
+    "id": 28,
     "subscribe": {
      "topic": "plugins",
      "workspace": "ws-smoke"
@@ -836,7 +818,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 31,
+    "id": 29,
     "subscribe": {
      "topic": "taskLabels",
      "group": "grp-smoke",
@@ -849,7 +831,20 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 32,
+    "id": 30,
+    "subscribe": {
+     "topic": "recommendations",
+     "workspace": "ws-smoke",
+     "timezone": "UTC",
+     "locale": "en"
+    }
+   }
+  },
+  {
+   "at": 100,
+   "dir": "out",
+   "data": {
+    "id": 31,
     "subscribe": {
      "topic": "chatView",
      "workspace": "ws-smoke",
@@ -863,7 +858,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 33,
+    "id": 32,
     "subscribe": {
      "topic": "skills",
      "workspace": "ws-smoke"
@@ -874,7 +869,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 34,
+    "id": 33,
     "call": "workspace.select",
     "params": {
      "workspace": "ws-smoke"
@@ -885,7 +880,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 35,
+    "id": 34,
     "call": "chatView.setDraft",
     "params": {
      "draft": "请完成冒烟任务",
@@ -940,27 +935,15 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 33,
     "ok": null
    }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
   },
   {
    "at": 100,
    "dir": "in",
    "data": {
     "id": 34,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 35,
     "ok": {
      "revision": 3,
      "draftEpoch": 1
@@ -1012,38 +995,6 @@
    "dir": "in",
    "data": {
     "id": 21,
-    "value": {
-     "activeWorkspaceId": "ws-smoke",
-     "workspaces": [
-      {
-       "group_id": "grp-smoke",
-       "id": "ws-smoke",
-       "name": "Smoke Workspace"
-      }
-     ],
-     "hasMore": false,
-     "items": [],
-     "lastSyncedAt": 1768478400050,
-     "source": "live-sync"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "out",
-   "data": {
-    "id": 36,
-    "subscribe": {
-     "topic": "taskOrder",
-     "group": "grp-smoke"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 23,
     "value": null
    }
   },
@@ -1067,14 +1018,37 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 26,
+    "id": 24,
     "value": {
-     "workspace": "ws-smoke",
-     "envelope": null,
-     "failure": null,
-     "discovering": false,
-     "refreshing": false
+     "activeWorkspaceId": "ws-smoke",
+     "workspaces": [
+      {
+       "group_id": "grp-smoke",
+       "id": "ws-smoke",
+       "name": "Smoke Workspace"
+      }
+     ],
+     "hasMore": false,
+     "items": [],
+     "lastSyncedAt": 1768478400050,
+     "source": "live-sync"
     }
+   }
+  },
+  {
+   "at": 100,
+   "dir": "in",
+   "data": {
+    "id": 25,
+    "value": null
+   }
+  },
+  {
+   "at": 100,
+   "dir": "in",
+   "data": {
+    "id": 26,
+    "value": null
    }
   },
   {
@@ -1082,22 +1056,6 @@
    "dir": "in",
    "data": {
     "id": 27,
-    "value": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 28,
-    "value": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 29,
     "value": {
      "workspace": "ws-smoke",
      "envelope": null,
@@ -1111,7 +1069,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 30,
+    "id": 28,
     "value": {
      "status": "loading"
     }
@@ -1121,7 +1079,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 29,
     "value": {
      "catalog": null,
      "error": false,
@@ -1133,7 +1091,21 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 30,
+    "value": {
+     "workspace": "ws-smoke",
+     "envelope": null,
+     "failure": null,
+     "discovering": false,
+     "refreshing": false
+    }
+   }
+  },
+  {
+   "at": 100,
+   "dir": "in",
+   "data": {
+    "id": 31,
     "value": {
      "session": {
       "sessionId": "e2e-session:smoke@comma.local",
@@ -1173,7 +1145,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 33,
+    "id": 32,
     "value": {
      "status": "loading",
      "skills": []
@@ -1203,7 +1175,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 25,
+    "id": 23,
     "ok": {
      "avatar_id": null,
      "email": "smoke@comma.local",
@@ -1243,6 +1215,14 @@
    "dir": "in",
    "data": {
     "id": 26,
+    "value": []
+   }
+  },
+  {
+   "at": 100,
+   "dir": "in",
+   "data": {
+    "id": 27,
     "delta": [
      {
       "path": [
@@ -1273,44 +1253,6 @@
    "dir": "in",
    "data": {
     "id": 28,
-    "value": []
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 29,
-    "delta": [
-     {
-      "path": [
-       "envelope"
-      ],
-      "set": {
-       "settings": {
-        "autoEnableNewSources": true,
-        "schedule": {
-         "enabled": true,
-         "hour": 8,
-         "minute": 0,
-         "timezone": "UTC"
-        },
-        "sourcesCheckedAt": "2026-01-01T00:00:00.000Z",
-        "sourceRevision": 1,
-        "sources": []
-       },
-       "snapshot": null,
-       "state": "empty"
-      }
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 30,
     "delta": [
      {
       "path": [
@@ -1344,7 +1286,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 29,
     "delta": [
      {
       "path": [
@@ -1365,43 +1307,37 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 36,
-    "value": {
-     "orders": {},
-     "sections": [
-      {
-       "bucket": "in_progress",
-       "ids": []
-      },
-      {
-       "bucket": "needs_review",
-       "ids": []
-      },
-      {
-       "bucket": "done",
-       "ids": []
-      },
-      {
-       "bucket": "cancelled",
-       "ids": []
-      },
-      {
-       "bucket": "loops",
-       "ids": []
+    "id": 30,
+    "delta": [
+     {
+      "path": [
+       "envelope"
+      ],
+      "set": {
+       "settings": {
+        "autoEnableNewSources": true,
+        "schedule": {
+         "enabled": true,
+         "hour": 8,
+         "minute": 0,
+         "timezone": "UTC"
+        },
+        "sourcesCheckedAt": "2026-01-01T00:00:00.000Z",
+        "sourceRevision": 1,
+        "sources": []
+       },
+       "snapshot": null,
+       "state": "empty"
       }
-     ]
-    }
+     }
+    ]
    }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
   },
   {
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 33,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -1462,7 +1398,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -1500,7 +1436,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 37,
+    "id": 35,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -1516,7 +1452,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 35,
     "value": {
      "requests": [],
      "loading": true,
@@ -1532,7 +1468,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -1608,7 +1544,7 @@
    "at": 100,
    "dir": "out",
    "data": {
-    "id": 38,
+    "id": 36,
     "subscribe": {
      "topic": "sessionBrowser",
      "workspace": "ws-smoke",
@@ -1621,7 +1557,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 35,
     "delta": [
      {
       "path": [
@@ -1646,7 +1582,7 @@
    "at": 100,
    "dir": "in",
    "data": {
-    "id": 38,
+    "id": 36,
     "value": null
    }
   },
@@ -1658,7 +1594,7 @@
    "at": 128,
    "dir": "out",
    "data": {
-    "id": 39,
+    "id": 37,
     "call": "chatView.send",
     "params": {
      "text": "请完成冒烟任务",
@@ -1682,7 +1618,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 39,
+    "id": 37,
     "value": {
      "accepted": true
     }
@@ -1696,7 +1632,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 38,
+    "id": 36,
     "value": {
      "browser": null
     }
@@ -1706,7 +1642,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -1815,7 +1751,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 39,
+    "id": 37,
     "ok": {
      "revision": 11,
      "draftEpoch": 2
@@ -1830,7 +1766,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -2649,7 +2585,7 @@
    "at": 128,
    "dir": "out",
    "data": {
-    "id": 40,
+    "id": 38,
     "call": "taskLabels.refresh",
     "params": {
      "group": "grp-smoke"
@@ -2660,7 +2596,7 @@
    "at": 128,
    "dir": "out",
    "data": {
-    "id": 41,
+    "id": 39,
     "subscribe": {
      "topic": "taskSummaries",
      "group": "grp-smoke",
@@ -2672,7 +2608,7 @@
    "at": 128,
    "dir": "out",
    "data": {
-    "id": 42,
+    "id": 40,
     "subscribe": {
      "topic": "taskLabels",
      "group": "grp-smoke",
@@ -2685,7 +2621,7 @@
    "at": 128,
    "dir": "out",
    "data": {
-    "id": 43,
+    "id": 41,
     "subscribe": {
      "topic": "taskWorkers",
      "group": "grp-smoke",
@@ -2791,7 +2727,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 21,
+    "id": 24,
     "delta": [
      {
       "path": [
@@ -2836,7 +2772,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 29,
     "delta": [
      {
       "path": [
@@ -2851,7 +2787,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 41,
+    "id": 39,
     "value": {
      "summaries": [
       {
@@ -2877,7 +2813,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 42,
+    "id": 40,
     "value": {
      "catalog": null,
      "error": true,
@@ -2889,7 +2825,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 41,
     "value": {}
    }
   },
@@ -2901,7 +2837,7 @@
    "at": 128,
    "dir": "in",
    "data": {
-    "id": 40,
+    "id": 38,
     "error": {
      "code": "unhandled GET /v1/comma/groups/grp-smoke/task-labels",
      "message": "unhandled GET /v1/comma/groups/grp-smoke/task-labels",
@@ -2924,7 +2860,7 @@
    "at": 150,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 29,
     "delta": [
      {
       "path": [
@@ -2939,7 +2875,7 @@
    "at": 150,
    "dir": "in",
    "data": {
-    "id": 42,
+    "id": 40,
     "delta": [
      {
       "path": [
@@ -2954,7 +2890,7 @@
    "at": 150,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 41,
     "delta": [
      {
       "path": [
@@ -2973,7 +2909,7 @@
    "at": 176,
    "dir": "out",
    "data": {
-    "id": 44,
+    "id": 42,
     "subscribe": {
      "topic": "taskPreview",
      "group": "grp-smoke",
@@ -2990,7 +2926,7 @@
    "at": 176,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 42,
     "value": {
      "status": "loading"
     }
@@ -3008,7 +2944,7 @@
    "at": 178,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 42,
     "delta": [
      {
       "path": [
@@ -3045,7 +2981,7 @@
    "at": 192,
    "dir": "out",
    "data": {
-    "id": 45,
+    "id": 43,
     "call": "notifications.readRouter",
     "params": {
      "group": "grp-smoke",
@@ -3061,7 +2997,7 @@
    "at": 192,
    "dir": "in",
    "data": {
-    "id": 45,
+    "id": 43,
     "ok": {
      "conversationId": "cnv_public_chat_smoke",
      "unreadCount": 0,
@@ -3078,7 +3014,7 @@
    "at": 208,
    "dir": "out",
    "data": {
-    "id": 46,
+    "id": 44,
     "subscribe": {
      "topic": "taskSummaries",
      "group": "grp-smoke",
@@ -3091,7 +3027,7 @@
    "at": 208,
    "dir": "out",
    "data": {
-    "id": 47,
+    "id": 45,
     "subscribe": {
      "topic": "chatView",
      "workspace": "ws-smoke",
@@ -3109,7 +3045,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 44,
     "value": {
      "summaries": [
       {
@@ -3135,7 +3071,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3150,7 +3086,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "value": {
      "session": {
       "sessionId": "e2e-session:smoke@comma.local",
@@ -3194,7 +3130,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3209,7 +3145,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3254,7 +3190,7 @@
    "at": 208,
    "dir": "out",
    "data": {
-    "id": 48,
+    "id": 46,
     "call": "taskFiles.list",
     "params": {
      "group": "grp-smoke",
@@ -3266,7 +3202,7 @@
    "at": 208,
    "dir": "out",
    "data": {
-    "id": 49,
+    "id": 47,
     "call": "marks.mark",
     "params": {
      "kind": "taskReviewSeen",
@@ -3283,7 +3219,7 @@
    "at": 208,
    "dir": "out",
    "data": {
-    "id": 50,
+    "id": 48,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -3299,7 +3235,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 49,
+    "id": 47,
     "ok": null
    }
   },
@@ -3327,7 +3263,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 48,
     "value": {
      "requests": [],
      "loading": true,
@@ -3343,7 +3279,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 48,
+    "id": 46,
     "ok": {
      "status": "ready",
      "files": [],
@@ -3355,7 +3291,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3370,7 +3306,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3385,7 +3321,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 48,
     "delta": [
      {
       "path": [
@@ -3410,7 +3346,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3425,7 +3361,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3444,7 +3380,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3459,7 +3395,7 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3493,7 +3429,7 @@
    "at": 240,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3531,7 +3467,7 @@
    "at": 240,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3558,7 +3494,7 @@
    "at": 380,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3592,7 +3528,7 @@
    "at": 380,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3615,7 +3551,7 @@
    "at": 520,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3649,7 +3585,7 @@
    "at": 520,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3672,7 +3608,7 @@
    "at": 660,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3706,7 +3642,7 @@
    "at": 660,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3729,7 +3665,7 @@
    "at": 800,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3763,7 +3699,7 @@
    "at": 800,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3786,7 +3722,7 @@
    "at": 940,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3820,7 +3756,7 @@
    "at": 940,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3843,7 +3779,7 @@
    "at": 1080,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3877,7 +3813,7 @@
    "at": 1080,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3912,7 +3848,7 @@
    "at": 1220,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3946,7 +3882,7 @@
    "at": 1220,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -3973,7 +3909,7 @@
    "at": 1360,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4007,7 +3943,7 @@
    "at": 1360,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4030,7 +3966,7 @@
    "at": 1500,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4064,7 +4000,7 @@
    "at": 1500,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4087,7 +4023,7 @@
    "at": 1640,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4121,7 +4057,7 @@
    "at": 1640,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4144,7 +4080,7 @@
    "at": 1780,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4178,7 +4114,7 @@
    "at": 1780,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4201,7 +4137,7 @@
    "at": 1920,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4235,7 +4171,7 @@
    "at": 1920,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4258,7 +4194,7 @@
    "at": 2060,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4292,7 +4228,7 @@
    "at": 2060,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4315,7 +4251,7 @@
    "at": 2200,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4349,7 +4285,7 @@
    "at": 2200,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4372,7 +4308,7 @@
    "at": 2340,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4406,7 +4342,7 @@
    "at": 2340,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4429,7 +4365,7 @@
    "at": 2480,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4463,7 +4399,7 @@
    "at": 2480,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4486,7 +4422,7 @@
    "at": 2620,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4520,7 +4456,7 @@
    "at": 2620,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4543,7 +4479,7 @@
    "at": 2760,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4577,7 +4513,7 @@
    "at": 2760,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4600,7 +4536,7 @@
    "at": 2900,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4634,7 +4570,7 @@
    "at": 2900,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4657,7 +4593,7 @@
    "at": 3040,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4691,7 +4627,7 @@
    "at": 3040,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4722,7 +4658,7 @@
    "at": 3180,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4756,7 +4692,7 @@
    "at": 3180,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4779,7 +4715,7 @@
    "at": 3320,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4813,7 +4749,7 @@
    "at": 3320,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4836,7 +4772,7 @@
    "at": 3460,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4870,7 +4806,7 @@
    "at": 3460,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4893,7 +4829,7 @@
    "at": 3600,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4927,7 +4863,7 @@
    "at": 3600,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -4950,7 +4886,7 @@
    "at": 3740,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -4984,7 +4920,7 @@
    "at": 3740,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5007,7 +4943,7 @@
    "at": 3880,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5041,7 +4977,7 @@
    "at": 3880,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5064,7 +5000,7 @@
    "at": 4020,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5098,7 +5034,7 @@
    "at": 4020,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5121,7 +5057,7 @@
    "at": 4160,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5155,7 +5091,7 @@
    "at": 4160,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5178,7 +5114,7 @@
    "at": 4300,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5212,7 +5148,7 @@
    "at": 4300,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5235,7 +5171,7 @@
    "at": 4440,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5269,7 +5205,7 @@
    "at": 4440,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5292,7 +5228,7 @@
    "at": 4580,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5326,7 +5262,7 @@
    "at": 4580,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5349,7 +5285,7 @@
    "at": 4720,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5383,7 +5319,7 @@
    "at": 4720,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5406,7 +5342,7 @@
    "at": 4860,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5440,7 +5376,7 @@
    "at": 4860,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5463,7 +5399,7 @@
    "at": 5000,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5497,7 +5433,7 @@
    "at": 5000,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5524,7 +5460,7 @@
    "at": 5140,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5558,7 +5494,7 @@
    "at": 5140,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5581,7 +5517,7 @@
    "at": 5280,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5615,7 +5551,7 @@
    "at": 5280,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5638,7 +5574,7 @@
    "at": 5420,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5672,7 +5608,7 @@
    "at": 5420,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5695,7 +5631,7 @@
    "at": 5560,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5729,7 +5665,7 @@
    "at": 5560,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5752,7 +5688,7 @@
    "at": 5700,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5786,7 +5722,7 @@
    "at": 5700,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5809,7 +5745,7 @@
    "at": 5840,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5843,7 +5779,7 @@
    "at": 5840,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5866,7 +5802,7 @@
    "at": 5980,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5900,7 +5836,7 @@
    "at": 5980,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5927,7 +5863,7 @@
    "at": 6120,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -5961,7 +5897,7 @@
    "at": 6120,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -5996,7 +5932,7 @@
    "at": 6260,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6030,7 +5966,7 @@
    "at": 6260,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6053,7 +5989,7 @@
    "at": 6400,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6087,7 +6023,7 @@
    "at": 6400,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6110,7 +6046,7 @@
    "at": 6540,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6144,7 +6080,7 @@
    "at": 6540,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6167,7 +6103,7 @@
    "at": 6680,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6201,7 +6137,7 @@
    "at": 6680,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6224,7 +6160,7 @@
    "at": 6820,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6258,7 +6194,7 @@
    "at": 6820,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6281,7 +6217,7 @@
    "at": 6960,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6315,7 +6251,7 @@
    "at": 6960,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6338,7 +6274,7 @@
    "at": 7100,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6372,7 +6308,7 @@
    "at": 7100,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6399,7 +6335,7 @@
    "at": 7240,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6433,7 +6369,7 @@
    "at": 7240,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6456,7 +6392,7 @@
    "at": 7380,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6490,7 +6426,7 @@
    "at": 7380,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6513,7 +6449,7 @@
    "at": 7520,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6547,7 +6483,7 @@
    "at": 7520,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6570,7 +6506,7 @@
    "at": 7660,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6604,7 +6540,7 @@
    "at": 7660,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6627,7 +6563,7 @@
    "at": 7800,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6661,7 +6597,7 @@
    "at": 7800,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6684,7 +6620,7 @@
    "at": 7940,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6718,7 +6654,7 @@
    "at": 7940,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6741,7 +6677,7 @@
    "at": 8080,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6775,7 +6711,7 @@
    "at": 8080,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6798,7 +6734,7 @@
    "at": 8220,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6832,7 +6768,7 @@
    "at": 8220,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6855,7 +6791,7 @@
    "at": 8360,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6889,7 +6825,7 @@
    "at": 8360,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6912,7 +6848,7 @@
    "at": 8500,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -6946,7 +6882,7 @@
    "at": 8500,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -6969,7 +6905,7 @@
    "at": 8640,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -7003,7 +6939,7 @@
    "at": 8640,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -7026,7 +6962,7 @@
    "at": 8780,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -7060,7 +6996,7 @@
    "at": 8780,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -7083,7 +7019,7 @@
    "at": 8920,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -7117,7 +7053,7 @@
    "at": 8920,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -7140,7 +7076,7 @@
    "at": 9060,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -7174,7 +7110,7 @@
    "at": 9060,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -7190,7 +7126,3272 @@
    "dir": "rest"
   },
   {
-   "at": 9152,
+   "at": 9200,
+   "dir": "due"
+  },
+  {
+   "at": 9200,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 82
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 9200,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 82
+     }
+    ]
+   }
+  },
+  {
+   "at": 9200,
+   "dir": "rest"
+  },
+  {
+   "at": 9340,
+   "dir": "due"
+  },
+  {
+   "at": 9340,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 83
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 9340,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 83
+     }
+    ]
+   }
+  },
+  {
+   "at": 9340,
+   "dir": "rest"
+  },
+  {
+   "at": 9480,
+   "dir": "due"
+  },
+  {
+   "at": 9480,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 84
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 9480,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 84
+     }
+    ]
+   }
+  },
+  {
+   "at": 9480,
+   "dir": "rest"
+  },
+  {
+   "at": 9620,
+   "dir": "due"
+  },
+  {
+   "at": 9620,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 85
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 9620,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 85
+     }
+    ]
+   }
+  },
+  {
+   "at": 9620,
+   "dir": "rest"
+  },
+  {
+   "at": 9760,
+   "dir": "due"
+  },
+  {
+   "at": 9760,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 86
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 9760,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 86
+     }
+    ]
+   }
+  },
+  {
+   "at": 9760,
+   "dir": "rest"
+  },
+  {
+   "at": 9900,
+   "dir": "due"
+  },
+  {
+   "at": 9900,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 87
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 9900,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 87
+     }
+    ]
+   }
+  },
+  {
+   "at": 9900,
+   "dir": "rest"
+  },
+  {
+   "at": 10040,
+   "dir": "due"
+  },
+  {
+   "at": 10040,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 88
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 10040,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 88
+     }
+    ]
+   }
+  },
+  {
+   "at": 10040,
+   "dir": "rest"
+  },
+  {
+   "at": 10100,
+   "dir": "due"
+  },
+  {
+   "at": 10150,
+   "dir": "due"
+  },
+  {
+   "at": 10180,
+   "dir": "due"
+  },
+  {
+   "at": 10180,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 89
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 10180,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 89
+     }
+    ]
+   }
+  },
+  {
+   "at": 10180,
+   "dir": "rest"
+  },
+  {
+   "at": 10320,
+   "dir": "due"
+  },
+  {
+   "at": 10320,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 90
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 10320,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 90
+     }
+    ]
+   }
+  },
+  {
+   "at": 10320,
+   "dir": "rest"
+  },
+  {
+   "at": 10460,
+   "dir": "due"
+  },
+  {
+   "at": 10460,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 91
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 10460,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 91
+     }
+    ]
+   }
+  },
+  {
+   "at": 10460,
+   "dir": "rest"
+  },
+  {
+   "at": 10600,
+   "dir": "due"
+  },
+  {
+   "at": 10600,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 92
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 10600,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 92
+     }
+    ]
+   }
+  },
+  {
+   "at": 10600,
+   "dir": "rest"
+  },
+  {
+   "at": 10740,
+   "dir": "due"
+  },
+  {
+   "at": 10740,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 93
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 10740,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 93
+     }
+    ]
+   }
+  },
+  {
+   "at": 10740,
+   "dir": "rest"
+  },
+  {
+   "at": 10880,
+   "dir": "due"
+  },
+  {
+   "at": 10880,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 94
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 10880,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 94
+     }
+    ]
+   }
+  },
+  {
+   "at": 10880,
+   "dir": "rest"
+  },
+  {
+   "at": 11020,
+   "dir": "due"
+  },
+  {
+   "at": 11020,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 95
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 11020,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 95
+     }
+    ]
+   }
+  },
+  {
+   "at": 11020,
+   "dir": "rest"
+  },
+  {
+   "at": 11160,
+   "dir": "due"
+  },
+  {
+   "at": 11160,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 96
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 11160,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 96
+     }
+    ]
+   }
+  },
+  {
+   "at": 11160,
+   "dir": "rest"
+  },
+  {
+   "at": 11300,
+   "dir": "due"
+  },
+  {
+   "at": 11300,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 97
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 11300,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 97
+     }
+    ]
+   }
+  },
+  {
+   "at": 11300,
+   "dir": "rest"
+  },
+  {
+   "at": 11440,
+   "dir": "due"
+  },
+  {
+   "at": 11440,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 98
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 11440,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 98
+     }
+    ]
+   }
+  },
+  {
+   "at": 11440,
+   "dir": "rest"
+  },
+  {
+   "at": 11580,
+   "dir": "due"
+  },
+  {
+   "at": 11580,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 99
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 11580,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 99
+     }
+    ]
+   }
+  },
+  {
+   "at": 11580,
+   "dir": "rest"
+  },
+  {
+   "at": 11720,
+   "dir": "due"
+  },
+  {
+   "at": 11720,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 100
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 11720,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 100
+     }
+    ]
+   }
+  },
+  {
+   "at": 11720,
+   "dir": "rest"
+  },
+  {
+   "at": 11860,
+   "dir": "due"
+  },
+  {
+   "at": 11860,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 101
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 11860,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 101
+     }
+    ]
+   }
+  },
+  {
+   "at": 11860,
+   "dir": "rest"
+  },
+  {
+   "at": 12000,
+   "dir": "due"
+  },
+  {
+   "at": 12000,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 102
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 12000,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 102
+     }
+    ]
+   }
+  },
+  {
+   "at": 12000,
+   "dir": "rest"
+  },
+  {
+   "at": 12140,
+   "dir": "due"
+  },
+  {
+   "at": 12140,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 103
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 12140,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 103
+     }
+    ]
+   }
+  },
+  {
+   "at": 12140,
+   "dir": "rest"
+  },
+  {
+   "at": 12280,
+   "dir": "due"
+  },
+  {
+   "at": 12280,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 104
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 12280,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 104
+     }
+    ]
+   }
+  },
+  {
+   "at": 12280,
+   "dir": "rest"
+  },
+  {
+   "at": 12420,
+   "dir": "due"
+  },
+  {
+   "at": 12420,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 105
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 12420,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 105
+     }
+    ]
+   }
+  },
+  {
+   "at": 12420,
+   "dir": "rest"
+  },
+  {
+   "at": 12560,
+   "dir": "due"
+  },
+  {
+   "at": 12560,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 106
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 12560,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 106
+     }
+    ]
+   }
+  },
+  {
+   "at": 12560,
+   "dir": "rest"
+  },
+  {
+   "at": 12700,
+   "dir": "due"
+  },
+  {
+   "at": 12700,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 107
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 12700,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 107
+     }
+    ]
+   }
+  },
+  {
+   "at": 12700,
+   "dir": "rest"
+  },
+  {
+   "at": 12840,
+   "dir": "due"
+  },
+  {
+   "at": 12840,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 108
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 12840,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 108
+     }
+    ]
+   }
+  },
+  {
+   "at": 12840,
+   "dir": "rest"
+  },
+  {
+   "at": 12980,
+   "dir": "due"
+  },
+  {
+   "at": 12980,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 109
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 12980,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 109
+     }
+    ]
+   }
+  },
+  {
+   "at": 12980,
+   "dir": "rest"
+  },
+  {
+   "at": 13120,
+   "dir": "due"
+  },
+  {
+   "at": 13120,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 110
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 13120,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 110
+     }
+    ]
+   }
+  },
+  {
+   "at": 13120,
+   "dir": "rest"
+  },
+  {
+   "at": 13260,
+   "dir": "due"
+  },
+  {
+   "at": 13260,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 111
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 13260,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 111
+     }
+    ]
+   }
+  },
+  {
+   "at": 13260,
+   "dir": "rest"
+  },
+  {
+   "at": 13400,
+   "dir": "due"
+  },
+  {
+   "at": 13400,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 112
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 13400,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 112
+     }
+    ]
+   }
+  },
+  {
+   "at": 13400,
+   "dir": "rest"
+  },
+  {
+   "at": 13540,
+   "dir": "due"
+  },
+  {
+   "at": 13540,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 113
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 13540,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 113
+     }
+    ]
+   }
+  },
+  {
+   "at": 13540,
+   "dir": "rest"
+  },
+  {
+   "at": 13680,
+   "dir": "due"
+  },
+  {
+   "at": 13680,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 114
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 13680,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 114
+     }
+    ]
+   }
+  },
+  {
+   "at": 13680,
+   "dir": "rest"
+  },
+  {
+   "at": 13820,
+   "dir": "due"
+  },
+  {
+   "at": 13820,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 115
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 13820,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 115
+     }
+    ]
+   }
+  },
+  {
+   "at": 13820,
+   "dir": "rest"
+  },
+  {
+   "at": 13960,
+   "dir": "due"
+  },
+  {
+   "at": 13960,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 116
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 13960,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 116
+     }
+    ]
+   }
+  },
+  {
+   "at": 13960,
+   "dir": "rest"
+  },
+  {
+   "at": 14100,
+   "dir": "due"
+  },
+  {
+   "at": 14100,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 117
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 14100,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 117
+     }
+    ]
+   }
+  },
+  {
+   "at": 14100,
+   "dir": "rest"
+  },
+  {
+   "at": 14240,
+   "dir": "due"
+  },
+  {
+   "at": 14240,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 118
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 14240,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 118
+     }
+    ]
+   }
+  },
+  {
+   "at": 14240,
+   "dir": "rest"
+  },
+  {
+   "at": 14380,
+   "dir": "due"
+  },
+  {
+   "at": 14380,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 119
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 14380,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 119
+     }
+    ]
+   }
+  },
+  {
+   "at": 14380,
+   "dir": "rest"
+  },
+  {
+   "at": 14520,
+   "dir": "due"
+  },
+  {
+   "at": 14520,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 120
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 14520,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 120
+     }
+    ]
+   }
+  },
+  {
+   "at": 14520,
+   "dir": "rest"
+  },
+  {
+   "at": 14660,
+   "dir": "due"
+  },
+  {
+   "at": 14660,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 121
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 14660,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 121
+     }
+    ]
+   }
+  },
+  {
+   "at": 14660,
+   "dir": "rest"
+  },
+  {
+   "at": 14800,
+   "dir": "due"
+  },
+  {
+   "at": 14800,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 122
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 14800,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 122
+     }
+    ]
+   }
+  },
+  {
+   "at": 14800,
+   "dir": "rest"
+  },
+  {
+   "at": 14940,
+   "dir": "due"
+  },
+  {
+   "at": 14940,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 123
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 14940,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 123
+     }
+    ]
+   }
+  },
+  {
+   "at": 14940,
+   "dir": "rest"
+  },
+  {
+   "at": 15080,
+   "dir": "due"
+  },
+  {
+   "at": 15080,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 124
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 15080,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 124
+     }
+    ]
+   }
+  },
+  {
+   "at": 15080,
+   "dir": "rest"
+  },
+  {
+   "at": 15100,
+   "dir": "due"
+  },
+  {
+   "at": 15150,
+   "dir": "due"
+  },
+  {
+   "at": 15220,
+   "dir": "due"
+  },
+  {
+   "at": 15220,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 125
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 15220,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 125
+     }
+    ]
+   }
+  },
+  {
+   "at": 15220,
+   "dir": "rest"
+  },
+  {
+   "at": 15360,
+   "dir": "due"
+  },
+  {
+   "at": 15360,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 126
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 15360,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 126
+     }
+    ]
+   }
+  },
+  {
+   "at": 15360,
+   "dir": "rest"
+  },
+  {
+   "at": 15500,
+   "dir": "due"
+  },
+  {
+   "at": 15500,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 127
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 15500,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 127
+     }
+    ]
+   }
+  },
+  {
+   "at": 15500,
+   "dir": "rest"
+  },
+  {
+   "at": 15640,
+   "dir": "due"
+  },
+  {
+   "at": 15640,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 128
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 15640,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 128
+     }
+    ]
+   }
+  },
+  {
+   "at": 15640,
+   "dir": "rest"
+  },
+  {
+   "at": 15780,
+   "dir": "due"
+  },
+  {
+   "at": 15780,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 129
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 15780,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 129
+     }
+    ]
+   }
+  },
+  {
+   "at": 15780,
+   "dir": "rest"
+  },
+  {
+   "at": 15920,
+   "dir": "due"
+  },
+  {
+   "at": 15920,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 130
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 15920,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 130
+     }
+    ]
+   }
+  },
+  {
+   "at": 15920,
+   "dir": "rest"
+  },
+  {
+   "at": 16060,
+   "dir": "due"
+  },
+  {
+   "at": 16060,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 131
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 16060,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 131
+     }
+    ]
+   }
+  },
+  {
+   "at": 16060,
+   "dir": "rest"
+  },
+  {
+   "at": 16200,
+   "dir": "due"
+  },
+  {
+   "at": 16200,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 132
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 16200,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 132
+     }
+    ]
+   }
+  },
+  {
+   "at": 16200,
+   "dir": "rest"
+  },
+  {
+   "at": 16340,
+   "dir": "due"
+  },
+  {
+   "at": 16340,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 133
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 16340,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 133
+     }
+    ]
+   }
+  },
+  {
+   "at": 16340,
+   "dir": "rest"
+  },
+  {
+   "at": 16480,
+   "dir": "due"
+  },
+  {
+   "at": 16480,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 134
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 16480,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 134
+     }
+    ]
+   }
+  },
+  {
+   "at": 16480,
+   "dir": "rest"
+  },
+  {
+   "at": 16620,
+   "dir": "due"
+  },
+  {
+   "at": 16620,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 135
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 16620,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 135
+     }
+    ]
+   }
+  },
+  {
+   "at": 16620,
+   "dir": "rest"
+  },
+  {
+   "at": 16760,
+   "dir": "due"
+  },
+  {
+   "at": 16760,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 136
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 16760,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 136
+     }
+    ]
+   }
+  },
+  {
+   "at": 16760,
+   "dir": "rest"
+  },
+  {
+   "at": 16900,
+   "dir": "due"
+  },
+  {
+   "at": 16900,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 137
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 16900,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 137
+     }
+    ]
+   }
+  },
+  {
+   "at": 16900,
+   "dir": "rest"
+  },
+  {
+   "at": 17040,
+   "dir": "due"
+  },
+  {
+   "at": 17040,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 138
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 17040,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 138
+     }
+    ]
+   }
+  },
+  {
+   "at": 17040,
+   "dir": "rest"
+  },
+  {
+   "at": 17152,
    "dir": "step",
    "data": {
     "name": "stub.commitThinkingReply",
@@ -7198,50 +10399,50 @@
    }
   },
   {
-   "at": 9152,
+   "at": 17152,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 83
+      "set": 140
      }
     ]
    }
   },
   {
-   "at": 9152,
+   "at": 17152,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 83
+      "set": 140
      }
     ]
    }
   },
   {
-   "at": 9152,
+   "at": 17152,
    "dir": "rest"
   },
   {
-   "at": 9152,
+   "at": 17152,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 86
+      "set": 143
      },
      {
       "path": [
@@ -7351,10 +10552,10 @@
    }
   },
   {
-   "at": 9152,
+   "at": 17152,
    "dir": "out",
    "data": {
-    "id": 51,
+    "id": 49,
     "call": "taskLabels.refresh",
     "params": {
      "group": "grp-smoke"
@@ -7362,29 +10563,29 @@
    }
   },
   {
-   "at": 9152,
+   "at": 17152,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 86
+      "set": 143
      }
     ]
    }
   },
   {
-   "at": 9152,
+   "at": 17152,
    "dir": "rest"
   },
   {
-   "at": 9152,
+   "at": 17152,
    "dir": "in",
    "data": {
-    "id": 51,
+    "id": 49,
     "error": {
      "code": "unhandled GET /v1/comma/groups/grp-smoke/task-labels",
      "message": "unhandled GET /v1/comma/groups/grp-smoke/task-labels",
@@ -7396,28 +10597,28 @@
    }
   },
   {
-   "at": 9152,
+   "at": 17152,
    "dir": "rest"
   },
   {
-   "at": 9202,
+   "at": 17202,
    "dir": "due"
   },
   {
-   "at": 9292,
+   "at": 17292,
    "dir": "due"
   },
   {
-   "at": 9292,
+   "at": 17292,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 87
+      "set": 144
      },
      {
       "path": [
@@ -7446,3279 +10647,10 @@
    }
   },
   {
-   "at": 9292,
+   "at": 17292,
    "dir": "in",
    "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 87
-     }
-    ]
-   }
-  },
-  {
-   "at": 9292,
-   "dir": "rest"
-  },
-  {
-   "at": 9432,
-   "dir": "due"
-  },
-  {
-   "at": 9432,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 88
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 9432,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 88
-     }
-    ]
-   }
-  },
-  {
-   "at": 9432,
-   "dir": "rest"
-  },
-  {
-   "at": 9572,
-   "dir": "due"
-  },
-  {
-   "at": 9572,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 89
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 9572,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 89
-     }
-    ]
-   }
-  },
-  {
-   "at": 9572,
-   "dir": "rest"
-  },
-  {
-   "at": 9712,
-   "dir": "due"
-  },
-  {
-   "at": 9712,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 90
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 9712,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 90
-     }
-    ]
-   }
-  },
-  {
-   "at": 9712,
-   "dir": "rest"
-  },
-  {
-   "at": 9852,
-   "dir": "due"
-  },
-  {
-   "at": 9852,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 91
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 9852,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 91
-     }
-    ]
-   }
-  },
-  {
-   "at": 9852,
-   "dir": "rest"
-  },
-  {
-   "at": 9992,
-   "dir": "due"
-  },
-  {
-   "at": 9992,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 92
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 9992,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 92
-     }
-    ]
-   }
-  },
-  {
-   "at": 9992,
-   "dir": "rest"
-  },
-  {
-   "at": 10100,
-   "dir": "due"
-  },
-  {
-   "at": 10132,
-   "dir": "due"
-  },
-  {
-   "at": 10132,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 93
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 10132,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 93
-     }
-    ]
-   }
-  },
-  {
-   "at": 10132,
-   "dir": "rest"
-  },
-  {
-   "at": 10150,
-   "dir": "due"
-  },
-  {
-   "at": 10152,
-   "dir": "due"
-  },
-  {
-   "at": 10272,
-   "dir": "due"
-  },
-  {
-   "at": 10272,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 94
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 10272,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 94
-     }
-    ]
-   }
-  },
-  {
-   "at": 10272,
-   "dir": "rest"
-  },
-  {
-   "at": 10412,
-   "dir": "due"
-  },
-  {
-   "at": 10412,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 95
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 10412,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 95
-     }
-    ]
-   }
-  },
-  {
-   "at": 10412,
-   "dir": "rest"
-  },
-  {
-   "at": 10552,
-   "dir": "due"
-  },
-  {
-   "at": 10552,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 96
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 10552,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 96
-     }
-    ]
-   }
-  },
-  {
-   "at": 10552,
-   "dir": "rest"
-  },
-  {
-   "at": 10692,
-   "dir": "due"
-  },
-  {
-   "at": 10692,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 97
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 10692,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 97
-     }
-    ]
-   }
-  },
-  {
-   "at": 10692,
-   "dir": "rest"
-  },
-  {
-   "at": 10832,
-   "dir": "due"
-  },
-  {
-   "at": 10832,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 98
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 10832,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 98
-     }
-    ]
-   }
-  },
-  {
-   "at": 10832,
-   "dir": "rest"
-  },
-  {
-   "at": 10972,
-   "dir": "due"
-  },
-  {
-   "at": 10972,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 99
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 10972,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 99
-     }
-    ]
-   }
-  },
-  {
-   "at": 10972,
-   "dir": "rest"
-  },
-  {
-   "at": 11112,
-   "dir": "due"
-  },
-  {
-   "at": 11112,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 100
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 11112,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 100
-     }
-    ]
-   }
-  },
-  {
-   "at": 11112,
-   "dir": "rest"
-  },
-  {
-   "at": 11252,
-   "dir": "due"
-  },
-  {
-   "at": 11252,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 101
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 11252,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 101
-     }
-    ]
-   }
-  },
-  {
-   "at": 11252,
-   "dir": "rest"
-  },
-  {
-   "at": 11392,
-   "dir": "due"
-  },
-  {
-   "at": 11392,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 102
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 11392,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 102
-     }
-    ]
-   }
-  },
-  {
-   "at": 11392,
-   "dir": "rest"
-  },
-  {
-   "at": 11532,
-   "dir": "due"
-  },
-  {
-   "at": 11532,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 103
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 11532,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 103
-     }
-    ]
-   }
-  },
-  {
-   "at": 11532,
-   "dir": "rest"
-  },
-  {
-   "at": 11672,
-   "dir": "due"
-  },
-  {
-   "at": 11672,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 104
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 11672,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 104
-     }
-    ]
-   }
-  },
-  {
-   "at": 11672,
-   "dir": "rest"
-  },
-  {
-   "at": 11812,
-   "dir": "due"
-  },
-  {
-   "at": 11812,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 105
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 11812,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 105
-     }
-    ]
-   }
-  },
-  {
-   "at": 11812,
-   "dir": "rest"
-  },
-  {
-   "at": 11952,
-   "dir": "due"
-  },
-  {
-   "at": 11952,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 106
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 11952,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 106
-     }
-    ]
-   }
-  },
-  {
-   "at": 11952,
-   "dir": "rest"
-  },
-  {
-   "at": 12092,
-   "dir": "due"
-  },
-  {
-   "at": 12092,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 107
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 12092,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 107
-     }
-    ]
-   }
-  },
-  {
-   "at": 12092,
-   "dir": "rest"
-  },
-  {
-   "at": 12232,
-   "dir": "due"
-  },
-  {
-   "at": 12232,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 108
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 12232,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 108
-     }
-    ]
-   }
-  },
-  {
-   "at": 12232,
-   "dir": "rest"
-  },
-  {
-   "at": 12372,
-   "dir": "due"
-  },
-  {
-   "at": 12372,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 109
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 12372,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 109
-     }
-    ]
-   }
-  },
-  {
-   "at": 12372,
-   "dir": "rest"
-  },
-  {
-   "at": 12512,
-   "dir": "due"
-  },
-  {
-   "at": 12512,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 110
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 12512,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 110
-     }
-    ]
-   }
-  },
-  {
-   "at": 12512,
-   "dir": "rest"
-  },
-  {
-   "at": 12652,
-   "dir": "due"
-  },
-  {
-   "at": 12652,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 111
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 12652,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 111
-     }
-    ]
-   }
-  },
-  {
-   "at": 12652,
-   "dir": "rest"
-  },
-  {
-   "at": 12792,
-   "dir": "due"
-  },
-  {
-   "at": 12792,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 112
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 12792,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 112
-     }
-    ]
-   }
-  },
-  {
-   "at": 12792,
-   "dir": "rest"
-  },
-  {
-   "at": 12932,
-   "dir": "due"
-  },
-  {
-   "at": 12932,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 113
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 12932,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 113
-     }
-    ]
-   }
-  },
-  {
-   "at": 12932,
-   "dir": "rest"
-  },
-  {
-   "at": 13072,
-   "dir": "due"
-  },
-  {
-   "at": 13072,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 114
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 13072,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 114
-     }
-    ]
-   }
-  },
-  {
-   "at": 13072,
-   "dir": "rest"
-  },
-  {
-   "at": 13212,
-   "dir": "due"
-  },
-  {
-   "at": 13212,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 115
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 13212,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 115
-     }
-    ]
-   }
-  },
-  {
-   "at": 13212,
-   "dir": "rest"
-  },
-  {
-   "at": 13352,
-   "dir": "due"
-  },
-  {
-   "at": 13352,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 116
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 13352,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 116
-     }
-    ]
-   }
-  },
-  {
-   "at": 13352,
-   "dir": "rest"
-  },
-  {
-   "at": 13492,
-   "dir": "due"
-  },
-  {
-   "at": 13492,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 117
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 13492,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 117
-     }
-    ]
-   }
-  },
-  {
-   "at": 13492,
-   "dir": "rest"
-  },
-  {
-   "at": 13632,
-   "dir": "due"
-  },
-  {
-   "at": 13632,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 118
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 13632,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 118
-     }
-    ]
-   }
-  },
-  {
-   "at": 13632,
-   "dir": "rest"
-  },
-  {
-   "at": 13772,
-   "dir": "due"
-  },
-  {
-   "at": 13772,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 119
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 13772,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 119
-     }
-    ]
-   }
-  },
-  {
-   "at": 13772,
-   "dir": "rest"
-  },
-  {
-   "at": 13912,
-   "dir": "due"
-  },
-  {
-   "at": 13912,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 120
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 13912,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 120
-     }
-    ]
-   }
-  },
-  {
-   "at": 13912,
-   "dir": "rest"
-  },
-  {
-   "at": 14052,
-   "dir": "due"
-  },
-  {
-   "at": 14052,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 121
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 14052,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 121
-     }
-    ]
-   }
-  },
-  {
-   "at": 14052,
-   "dir": "rest"
-  },
-  {
-   "at": 14192,
-   "dir": "due"
-  },
-  {
-   "at": 14192,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 122
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 14192,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 122
-     }
-    ]
-   }
-  },
-  {
-   "at": 14192,
-   "dir": "rest"
-  },
-  {
-   "at": 14332,
-   "dir": "due"
-  },
-  {
-   "at": 14332,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 123
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 14332,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 123
-     }
-    ]
-   }
-  },
-  {
-   "at": 14332,
-   "dir": "rest"
-  },
-  {
-   "at": 14472,
-   "dir": "due"
-  },
-  {
-   "at": 14472,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 124
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 14472,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 124
-     }
-    ]
-   }
-  },
-  {
-   "at": 14472,
-   "dir": "rest"
-  },
-  {
-   "at": 14612,
-   "dir": "due"
-  },
-  {
-   "at": 14612,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 125
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 14612,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 125
-     }
-    ]
-   }
-  },
-  {
-   "at": 14612,
-   "dir": "rest"
-  },
-  {
-   "at": 14752,
-   "dir": "due"
-  },
-  {
-   "at": 14752,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 126
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 14752,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 126
-     }
-    ]
-   }
-  },
-  {
-   "at": 14752,
-   "dir": "rest"
-  },
-  {
-   "at": 14892,
-   "dir": "due"
-  },
-  {
-   "at": 14892,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 127
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 14892,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 127
-     }
-    ]
-   }
-  },
-  {
-   "at": 14892,
-   "dir": "rest"
-  },
-  {
-   "at": 15032,
-   "dir": "due"
-  },
-  {
-   "at": 15032,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 128
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 15032,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 128
-     }
-    ]
-   }
-  },
-  {
-   "at": 15032,
-   "dir": "rest"
-  },
-  {
-   "at": 15100,
-   "dir": "due"
-  },
-  {
-   "at": 15150,
-   "dir": "due"
-  },
-  {
-   "at": 15172,
-   "dir": "due"
-  },
-  {
-   "at": 15172,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 129
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 15172,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 129
-     }
-    ]
-   }
-  },
-  {
-   "at": 15172,
-   "dir": "rest"
-  },
-  {
-   "at": 15312,
-   "dir": "due"
-  },
-  {
-   "at": 15312,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 130
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 15312,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 130
-     }
-    ]
-   }
-  },
-  {
-   "at": 15312,
-   "dir": "rest"
-  },
-  {
-   "at": 15452,
-   "dir": "due"
-  },
-  {
-   "at": 15452,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 131
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 15452,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 131
-     }
-    ]
-   }
-  },
-  {
-   "at": 15452,
-   "dir": "rest"
-  },
-  {
-   "at": 15592,
-   "dir": "due"
-  },
-  {
-   "at": 15592,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 132
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 15592,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 132
-     }
-    ]
-   }
-  },
-  {
-   "at": 15592,
-   "dir": "rest"
-  },
-  {
-   "at": 15732,
-   "dir": "due"
-  },
-  {
-   "at": 15732,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 133
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 15732,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 133
-     }
-    ]
-   }
-  },
-  {
-   "at": 15732,
-   "dir": "rest"
-  },
-  {
-   "at": 15872,
-   "dir": "due"
-  },
-  {
-   "at": 15872,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 134
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 15872,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 134
-     }
-    ]
-   }
-  },
-  {
-   "at": 15872,
-   "dir": "rest"
-  },
-  {
-   "at": 16012,
-   "dir": "due"
-  },
-  {
-   "at": 16012,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 135
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 16012,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 135
-     }
-    ]
-   }
-  },
-  {
-   "at": 16012,
-   "dir": "rest"
-  },
-  {
-   "at": 16152,
-   "dir": "due"
-  },
-  {
-   "at": 16152,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 136
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 16152,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 136
-     }
-    ]
-   }
-  },
-  {
-   "at": 16152,
-   "dir": "rest"
-  },
-  {
-   "at": 16292,
-   "dir": "due"
-  },
-  {
-   "at": 16292,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 137
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 16292,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 137
-     }
-    ]
-   }
-  },
-  {
-   "at": 16292,
-   "dir": "rest"
-  },
-  {
-   "at": 16432,
-   "dir": "due"
-  },
-  {
-   "at": 16432,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 138
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 16432,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 138
-     }
-    ]
-   }
-  },
-  {
-   "at": 16432,
-   "dir": "rest"
-  },
-  {
-   "at": 16572,
-   "dir": "due"
-  },
-  {
-   "at": 16572,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 139
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 16572,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 139
-     }
-    ]
-   }
-  },
-  {
-   "at": 16572,
-   "dir": "rest"
-  },
-  {
-   "at": 16712,
-   "dir": "due"
-  },
-  {
-   "at": 16712,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 140
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 16712,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 140
-     }
-    ]
-   }
-  },
-  {
-   "at": 16712,
-   "dir": "rest"
-  },
-  {
-   "at": 16852,
-   "dir": "due"
-  },
-  {
-   "at": 16852,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 141
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 16852,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 141
-     }
-    ]
-   }
-  },
-  {
-   "at": 16852,
-   "dir": "rest"
-  },
-  {
-   "at": 16992,
-   "dir": "due"
-  },
-  {
-   "at": 16992,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 142
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 16992,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 142
-     }
-    ]
-   }
-  },
-  {
-   "at": 16992,
-   "dir": "rest"
-  },
-  {
-   "at": 17132,
-   "dir": "due"
-  },
-  {
-   "at": 17132,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 143
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 17132,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 143
-     }
-    ]
-   }
-  },
-  {
-   "at": 17132,
-   "dir": "rest"
-  },
-  {
-   "at": 17272,
-   "dir": "due"
-  },
-  {
-   "at": 17272,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 144
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 17272,
-   "dir": "in",
-   "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -10730,18 +10662,18 @@
    }
   },
   {
-   "at": 17272,
+   "at": 17292,
    "dir": "rest"
   },
   {
-   "at": 17412,
+   "at": 17432,
    "dir": "due"
   },
   {
-   "at": 17412,
+   "at": 17432,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -10772,10 +10704,10 @@
    }
   },
   {
-   "at": 17412,
+   "at": 17432,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -10787,18 +10719,18 @@
    }
   },
   {
-   "at": 17412,
+   "at": 17432,
    "dir": "rest"
   },
   {
-   "at": 17552,
+   "at": 17572,
    "dir": "due"
   },
   {
-   "at": 17552,
+   "at": 17572,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -10829,10 +10761,10 @@
    }
   },
   {
-   "at": 17552,
+   "at": 17572,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -10844,18 +10776,18 @@
    }
   },
   {
-   "at": 17552,
+   "at": 17572,
    "dir": "rest"
   },
   {
-   "at": 17692,
+   "at": 17712,
    "dir": "due"
   },
   {
-   "at": 17692,
+   "at": 17712,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -10886,10 +10818,10 @@
    }
   },
   {
-   "at": 17692,
+   "at": 17712,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -10901,18 +10833,18 @@
    }
   },
   {
-   "at": 17692,
+   "at": 17712,
    "dir": "rest"
   },
   {
-   "at": 17832,
+   "at": 17852,
    "dir": "due"
   },
   {
-   "at": 17832,
+   "at": 17852,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -10943,10 +10875,10 @@
    }
   },
   {
-   "at": 17832,
+   "at": 17852,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -10958,18 +10890,18 @@
    }
   },
   {
-   "at": 17832,
+   "at": 17852,
    "dir": "rest"
   },
   {
-   "at": 17972,
+   "at": 17992,
    "dir": "due"
   },
   {
-   "at": 17972,
+   "at": 17992,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -11000,10 +10932,10 @@
    }
   },
   {
-   "at": 17972,
+   "at": 17992,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -11015,18 +10947,18 @@
    }
   },
   {
-   "at": 17972,
+   "at": 17992,
    "dir": "rest"
   },
   {
-   "at": 18112,
+   "at": 18132,
    "dir": "due"
   },
   {
-   "at": 18112,
+   "at": 18132,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -11057,10 +10989,10 @@
    }
   },
   {
-   "at": 18112,
+   "at": 18132,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -11072,18 +11004,22 @@
    }
   },
   {
-   "at": 18112,
+   "at": 18132,
    "dir": "rest"
   },
   {
-   "at": 18252,
+   "at": 18152,
    "dir": "due"
   },
   {
-   "at": 18252,
+   "at": 18272,
+   "dir": "due"
+  },
+  {
+   "at": 18272,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -11114,10 +11050,10 @@
    }
   },
   {
-   "at": 18252,
+   "at": 18272,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -11129,18 +11065,18 @@
    }
   },
   {
-   "at": 18252,
+   "at": 18272,
    "dir": "rest"
   },
   {
-   "at": 18392,
+   "at": 18412,
    "dir": "due"
   },
   {
-   "at": 18392,
+   "at": 18412,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -11171,10 +11107,10 @@
    }
   },
   {
-   "at": 18392,
+   "at": 18412,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -11186,18 +11122,18 @@
    }
   },
   {
-   "at": 18392,
+   "at": 18412,
    "dir": "rest"
   },
   {
-   "at": 18532,
+   "at": 18552,
    "dir": "due"
   },
   {
-   "at": 18532,
+   "at": 18552,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -11228,10 +11164,10 @@
    }
   },
   {
-   "at": 18532,
+   "at": 18552,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
@@ -11243,14 +11179,3271 @@
    }
   },
   {
-   "at": 18532,
+   "at": 18552,
    "dir": "rest"
   },
   {
-   "at": 18608,
+   "at": 18692,
+   "dir": "due"
+  },
+  {
+   "at": 18692,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 154
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 18692,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 154
+     }
+    ]
+   }
+  },
+  {
+   "at": 18692,
+   "dir": "rest"
+  },
+  {
+   "at": 18832,
+   "dir": "due"
+  },
+  {
+   "at": 18832,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 155
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 18832,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 155
+     }
+    ]
+   }
+  },
+  {
+   "at": 18832,
+   "dir": "rest"
+  },
+  {
+   "at": 18972,
+   "dir": "due"
+  },
+  {
+   "at": 18972,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 156
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 18972,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 156
+     }
+    ]
+   }
+  },
+  {
+   "at": 18972,
+   "dir": "rest"
+  },
+  {
+   "at": 19112,
+   "dir": "due"
+  },
+  {
+   "at": 19112,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 157
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 19112,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 157
+     }
+    ]
+   }
+  },
+  {
+   "at": 19112,
+   "dir": "rest"
+  },
+  {
+   "at": 19252,
+   "dir": "due"
+  },
+  {
+   "at": 19252,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 158
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 19252,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 158
+     }
+    ]
+   }
+  },
+  {
+   "at": 19252,
+   "dir": "rest"
+  },
+  {
+   "at": 19392,
+   "dir": "due"
+  },
+  {
+   "at": 19392,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 159
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 19392,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 159
+     }
+    ]
+   }
+  },
+  {
+   "at": 19392,
+   "dir": "rest"
+  },
+  {
+   "at": 19532,
+   "dir": "due"
+  },
+  {
+   "at": 19532,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 160
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 19532,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 160
+     }
+    ]
+   }
+  },
+  {
+   "at": 19532,
+   "dir": "rest"
+  },
+  {
+   "at": 19672,
+   "dir": "due"
+  },
+  {
+   "at": 19672,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 161
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 19672,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 161
+     }
+    ]
+   }
+  },
+  {
+   "at": 19672,
+   "dir": "rest"
+  },
+  {
+   "at": 19812,
+   "dir": "due"
+  },
+  {
+   "at": 19812,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 162
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 19812,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 162
+     }
+    ]
+   }
+  },
+  {
+   "at": 19812,
+   "dir": "rest"
+  },
+  {
+   "at": 19952,
+   "dir": "due"
+  },
+  {
+   "at": 19952,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 163
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 19952,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 163
+     }
+    ]
+   }
+  },
+  {
+   "at": 19952,
+   "dir": "rest"
+  },
+  {
+   "at": 20092,
+   "dir": "due"
+  },
+  {
+   "at": 20092,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 164
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 20092,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 164
+     }
+    ]
+   }
+  },
+  {
+   "at": 20092,
+   "dir": "rest"
+  },
+  {
+   "at": 20100,
+   "dir": "due"
+  },
+  {
+   "at": 20150,
+   "dir": "due"
+  },
+  {
+   "at": 20232,
+   "dir": "due"
+  },
+  {
+   "at": 20232,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 165
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 20232,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 165
+     }
+    ]
+   }
+  },
+  {
+   "at": 20232,
+   "dir": "rest"
+  },
+  {
+   "at": 20372,
+   "dir": "due"
+  },
+  {
+   "at": 20372,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 166
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 20372,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 166
+     }
+    ]
+   }
+  },
+  {
+   "at": 20372,
+   "dir": "rest"
+  },
+  {
+   "at": 20512,
+   "dir": "due"
+  },
+  {
+   "at": 20512,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 167
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 20512,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 167
+     }
+    ]
+   }
+  },
+  {
+   "at": 20512,
+   "dir": "rest"
+  },
+  {
+   "at": 20652,
+   "dir": "due"
+  },
+  {
+   "at": 20652,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 168
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 20652,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 168
+     }
+    ]
+   }
+  },
+  {
+   "at": 20652,
+   "dir": "rest"
+  },
+  {
+   "at": 20792,
+   "dir": "due"
+  },
+  {
+   "at": 20792,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 169
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 20792,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 169
+     }
+    ]
+   }
+  },
+  {
+   "at": 20792,
+   "dir": "rest"
+  },
+  {
+   "at": 20932,
+   "dir": "due"
+  },
+  {
+   "at": 20932,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 170
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 20932,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 170
+     }
+    ]
+   }
+  },
+  {
+   "at": 20932,
+   "dir": "rest"
+  },
+  {
+   "at": 21072,
+   "dir": "due"
+  },
+  {
+   "at": 21072,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 171
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 21072,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 171
+     }
+    ]
+   }
+  },
+  {
+   "at": 21072,
+   "dir": "rest"
+  },
+  {
+   "at": 21212,
+   "dir": "due"
+  },
+  {
+   "at": 21212,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 172
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 21212,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 172
+     }
+    ]
+   }
+  },
+  {
+   "at": 21212,
+   "dir": "rest"
+  },
+  {
+   "at": 21352,
+   "dir": "due"
+  },
+  {
+   "at": 21352,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 173
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 21352,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 173
+     }
+    ]
+   }
+  },
+  {
+   "at": 21352,
+   "dir": "rest"
+  },
+  {
+   "at": 21492,
+   "dir": "due"
+  },
+  {
+   "at": 21492,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 174
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 21492,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 174
+     }
+    ]
+   }
+  },
+  {
+   "at": 21492,
+   "dir": "rest"
+  },
+  {
+   "at": 21632,
+   "dir": "due"
+  },
+  {
+   "at": 21632,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 175
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 21632,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 175
+     }
+    ]
+   }
+  },
+  {
+   "at": 21632,
+   "dir": "rest"
+  },
+  {
+   "at": 21772,
+   "dir": "due"
+  },
+  {
+   "at": 21772,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 176
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 21772,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 176
+     }
+    ]
+   }
+  },
+  {
+   "at": 21772,
+   "dir": "rest"
+  },
+  {
+   "at": 21912,
+   "dir": "due"
+  },
+  {
+   "at": 21912,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 177
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 21912,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 177
+     }
+    ]
+   }
+  },
+  {
+   "at": 21912,
+   "dir": "rest"
+  },
+  {
+   "at": 22052,
+   "dir": "due"
+  },
+  {
+   "at": 22052,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 178
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 22052,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 178
+     }
+    ]
+   }
+  },
+  {
+   "at": 22052,
+   "dir": "rest"
+  },
+  {
+   "at": 22192,
+   "dir": "due"
+  },
+  {
+   "at": 22192,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 179
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 22192,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 179
+     }
+    ]
+   }
+  },
+  {
+   "at": 22192,
+   "dir": "rest"
+  },
+  {
+   "at": 22332,
+   "dir": "due"
+  },
+  {
+   "at": 22332,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 180
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 22332,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 180
+     }
+    ]
+   }
+  },
+  {
+   "at": 22332,
+   "dir": "rest"
+  },
+  {
+   "at": 22472,
+   "dir": "due"
+  },
+  {
+   "at": 22472,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 181
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 22472,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 181
+     }
+    ]
+   }
+  },
+  {
+   "at": 22472,
+   "dir": "rest"
+  },
+  {
+   "at": 22612,
+   "dir": "due"
+  },
+  {
+   "at": 22612,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 182
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 22612,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 182
+     }
+    ]
+   }
+  },
+  {
+   "at": 22612,
+   "dir": "rest"
+  },
+  {
+   "at": 22752,
+   "dir": "due"
+  },
+  {
+   "at": 22752,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 183
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 22752,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 183
+     }
+    ]
+   }
+  },
+  {
+   "at": 22752,
+   "dir": "rest"
+  },
+  {
+   "at": 22892,
+   "dir": "due"
+  },
+  {
+   "at": 22892,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 184
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 22892,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 184
+     }
+    ]
+   }
+  },
+  {
+   "at": 22892,
+   "dir": "rest"
+  },
+  {
+   "at": 23032,
+   "dir": "due"
+  },
+  {
+   "at": 23032,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 185
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 23032,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 185
+     }
+    ]
+   }
+  },
+  {
+   "at": 23032,
+   "dir": "rest"
+  },
+  {
+   "at": 23172,
+   "dir": "due"
+  },
+  {
+   "at": 23172,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 186
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 23172,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 186
+     }
+    ]
+   }
+  },
+  {
+   "at": 23172,
+   "dir": "rest"
+  },
+  {
+   "at": 23312,
+   "dir": "due"
+  },
+  {
+   "at": 23312,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 187
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 23312,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 187
+     }
+    ]
+   }
+  },
+  {
+   "at": 23312,
+   "dir": "rest"
+  },
+  {
+   "at": 23452,
+   "dir": "due"
+  },
+  {
+   "at": 23452,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 188
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 23452,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 188
+     }
+    ]
+   }
+  },
+  {
+   "at": 23452,
+   "dir": "rest"
+  },
+  {
+   "at": 23592,
+   "dir": "due"
+  },
+  {
+   "at": 23592,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 189
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 23592,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 189
+     }
+    ]
+   }
+  },
+  {
+   "at": 23592,
+   "dir": "rest"
+  },
+  {
+   "at": 23732,
+   "dir": "due"
+  },
+  {
+   "at": 23732,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 190
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 23732,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 190
+     }
+    ]
+   }
+  },
+  {
+   "at": 23732,
+   "dir": "rest"
+  },
+  {
+   "at": 23872,
+   "dir": "due"
+  },
+  {
+   "at": 23872,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 191
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 23872,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 191
+     }
+    ]
+   }
+  },
+  {
+   "at": 23872,
+   "dir": "rest"
+  },
+  {
+   "at": 24012,
+   "dir": "due"
+  },
+  {
+   "at": 24012,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 192
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 24012,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 192
+     }
+    ]
+   }
+  },
+  {
+   "at": 24012,
+   "dir": "rest"
+  },
+  {
+   "at": 24152,
+   "dir": "due"
+  },
+  {
+   "at": 24152,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 193
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 24152,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 193
+     }
+    ]
+   }
+  },
+  {
+   "at": 24152,
+   "dir": "rest"
+  },
+  {
+   "at": 24292,
+   "dir": "due"
+  },
+  {
+   "at": 24292,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 194
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 24292,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 194
+     }
+    ]
+   }
+  },
+  {
+   "at": 24292,
+   "dir": "rest"
+  },
+  {
+   "at": 24432,
+   "dir": "due"
+  },
+  {
+   "at": 24432,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 195
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 24432,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 195
+     }
+    ]
+   }
+  },
+  {
+   "at": 24432,
+   "dir": "rest"
+  },
+  {
+   "at": 24572,
+   "dir": "due"
+  },
+  {
+   "at": 24572,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 196
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 24572,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 196
+     }
+    ]
+   }
+  },
+  {
+   "at": 24572,
+   "dir": "rest"
+  },
+  {
+   "at": 24712,
+   "dir": "due"
+  },
+  {
+   "at": 24712,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 197
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 24712,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 197
+     }
+    ]
+   }
+  },
+  {
+   "at": 24712,
+   "dir": "rest"
+  },
+  {
+   "at": 24852,
+   "dir": "due"
+  },
+  {
+   "at": 24852,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 198
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 24852,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 198
+     }
+    ]
+   }
+  },
+  {
+   "at": 24852,
+   "dir": "rest"
+  },
+  {
+   "at": 24992,
+   "dir": "due"
+  },
+  {
+   "at": 24992,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 199
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 24992,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 199
+     }
+    ]
+   }
+  },
+  {
+   "at": 24992,
+   "dir": "rest"
+  },
+  {
+   "at": 25132,
+   "dir": "due"
+  },
+  {
+   "at": 25132,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 200
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 25132,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 200
+     }
+    ]
+   }
+  },
+  {
+   "at": 25132,
+   "dir": "rest"
+  },
+  {
+   "at": 25272,
+   "dir": "due"
+  },
+  {
+   "at": 25272,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 201
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 25272,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 201
+     }
+    ]
+   }
+  },
+  {
+   "at": 25272,
+   "dir": "rest"
+  },
+  {
+   "at": 25412,
+   "dir": "due"
+  },
+  {
+   "at": 25412,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 202
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 25412,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 202
+     }
+    ]
+   }
+  },
+  {
+   "at": 25412,
+   "dir": "rest"
+  },
+  {
+   "at": 25552,
+   "dir": "due"
+  },
+  {
+   "at": 25552,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 203
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 25552,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 203
+     }
+    ]
+   }
+  },
+  {
+   "at": 25552,
+   "dir": "rest"
+  },
+  {
+   "at": 25692,
+   "dir": "due"
+  },
+  {
+   "at": 25692,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 204
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 25692,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 204
+     }
+    ]
+   }
+  },
+  {
+   "at": 25692,
+   "dir": "rest"
+  },
+  {
+   "at": 25832,
+   "dir": "due"
+  },
+  {
+   "at": 25832,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 205
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 25832,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 205
+     }
+    ]
+   }
+  },
+  {
+   "at": 25832,
+   "dir": "rest"
+  },
+  {
+   "at": 25972,
+   "dir": "due"
+  },
+  {
+   "at": 25972,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 206
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 25972,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 206
+     }
+    ]
+   }
+  },
+  {
+   "at": 25972,
+   "dir": "rest"
+  },
+  {
+   "at": 26112,
+   "dir": "due"
+  },
+  {
+   "at": 26112,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 207
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 26112,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 207
+     }
+    ]
+   }
+  },
+  {
+   "at": 26112,
+   "dir": "rest"
+  },
+  {
+   "at": 26252,
+   "dir": "due"
+  },
+  {
+   "at": 26252,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 208
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 26252,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 208
+     }
+    ]
+   }
+  },
+  {
+   "at": 26252,
+   "dir": "rest"
+  },
+  {
+   "at": 26392,
+   "dir": "due"
+  },
+  {
+   "at": 26392,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 209
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 26392,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 209
+     }
+    ]
+   }
+  },
+  {
+   "at": 26392,
+   "dir": "rest"
+  },
+  {
+   "at": 26532,
+   "dir": "due"
+  },
+  {
+   "at": 26532,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 210
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 26532,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 210
+     }
+    ]
+   }
+  },
+  {
+   "at": 26532,
+   "dir": "rest"
+  },
+  {
+   "at": 26608,
    "dir": "out",
    "data": {
-    "id": 52,
+    "id": 50,
     "call": "notifications.readRouter",
     "params": {
      "group": "grp-smoke",
@@ -11259,14 +14452,14 @@
    }
   },
   {
-   "at": 18608,
+   "at": 26608,
    "dir": "rest"
   },
   {
-   "at": 18608,
+   "at": 26608,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 50,
     "ok": {
      "conversationId": "cnv_public_chat_smoke",
      "unreadCount": 0,
@@ -11276,24 +14469,24 @@
    }
   },
   {
-   "at": 18608,
+   "at": 26608,
    "dir": "rest"
   },
   {
-   "at": 18672,
+   "at": 26672,
    "dir": "due"
   },
   {
-   "at": 18672,
+   "at": 26672,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 154
+      "set": 211
      },
      {
       "path": [
@@ -11318,29 +14511,29 @@
    }
   },
   {
-   "at": 18672,
+   "at": 26672,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 154
+      "set": 211
      }
     ]
    }
   },
   {
-   "at": 18672,
+   "at": 26672,
    "dir": "rest"
   },
   {
-   "at": 18720,
+   "at": 26720,
    "dir": "out",
    "data": {
-    "id": 53,
+    "id": 51,
     "subscribe": {
      "topic": "taskPreview",
      "group": "grp-smoke",
@@ -11350,38 +14543,25 @@
    }
   },
   {
-   "at": 18720,
+   "at": 26720,
    "dir": "rest"
   },
   {
-   "at": 18720,
+   "at": 26720,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 51,
     "value": {
-     "status": "ready",
-     "preview": {
-      "activity_status": "idle",
-      "freshness": {
-       "state": "fresh",
-       "refreshed_at": 1720000003
-      },
-      "id": "cnv_public_task_smoke",
-      "group_id": "grp-smoke",
-      "kind": "agent_task",
-      "status": "in_progress",
-      "title": "冒烟任务",
-      "updated_at": 1720000003
-     }
+     "status": "loading"
     }
    }
   },
   {
-   "at": 18720,
+   "at": 26720,
    "dir": "rest"
   },
   {
-   "at": 18736,
+   "at": 26736,
    "dir": "step",
    "data": {
     "name": "stub.commitThinkingReply",
@@ -11389,50 +14569,83 @@
    }
   },
   {
-   "at": 18736,
+   "at": 26736,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 51,
     "delta": [
      {
       "path": [
-       "revision"
+       "preview"
       ],
-      "set": 156
+      "set": {
+       "activity_status": "idle",
+       "freshness": {
+        "state": "fresh",
+        "refreshed_at": 1720000003
+       },
+       "id": "cnv_public_task_smoke",
+       "group_id": "grp-smoke",
+       "kind": "agent_task",
+       "status": "in_progress",
+       "title": "冒烟任务",
+       "updated_at": 1720000003
+      }
+     },
+     {
+      "path": [
+       "status"
+      ],
+      "set": "ready"
      }
     ]
    }
   },
   {
-   "at": 18736,
+   "at": 26736,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 156
+      "set": 213
      }
     ]
    }
   },
   {
-   "at": 18736,
+   "at": 26736,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 213
+     }
+    ]
+   }
+  },
+  {
+   "at": 26736,
    "dir": "rest"
   },
   {
-   "at": 18736,
+   "at": 26736,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 159
+      "set": 216
      },
      {
       "path": [
@@ -11542,10 +14755,10 @@
    }
   },
   {
-   "at": 18736,
+   "at": 26736,
    "dir": "out",
    "data": {
-    "id": 54,
+    "id": 52,
     "call": "taskLabels.refresh",
     "params": {
      "group": "grp-smoke"
@@ -11553,29 +14766,29 @@
    }
   },
   {
-   "at": 18736,
+   "at": 26736,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 159
+      "set": 216
      }
     ]
    }
   },
   {
-   "at": 18736,
+   "at": 26736,
    "dir": "rest"
   },
   {
-   "at": 18736,
+   "at": 26736,
    "dir": "in",
    "data": {
-    "id": 54,
+    "id": 52,
     "error": {
      "code": "unhandled GET /v1/comma/groups/grp-smoke/task-labels",
      "message": "unhandled GET /v1/comma/groups/grp-smoke/task-labels",
@@ -11587,28 +14800,32 @@
    }
   },
   {
-   "at": 18736,
+   "at": 26736,
    "dir": "rest"
   },
   {
-   "at": 18786,
+   "at": 26770,
    "dir": "due"
   },
   {
-   "at": 18876,
+   "at": 26786,
    "dir": "due"
   },
   {
-   "at": 18876,
+   "at": 26876,
+   "dir": "due"
+  },
+  {
+   "at": 26876,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 160
+      "set": 217
      },
      {
       "path": [
@@ -11637,39 +14854,39 @@
    }
   },
   {
-   "at": 18876,
+   "at": 26876,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 160
+      "set": 217
      }
     ]
    }
   },
   {
-   "at": 18876,
+   "at": 26876,
    "dir": "rest"
   },
   {
-   "at": 19016,
+   "at": 27016,
    "dir": "due"
   },
   {
-   "at": 19016,
+   "at": 27016,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 161
+      "set": 218
      },
      {
       "path": [
@@ -11694,39 +14911,39 @@
    }
   },
   {
-   "at": 19016,
+   "at": 27016,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 161
+      "set": 218
      }
     ]
    }
   },
   {
-   "at": 19016,
+   "at": 27016,
    "dir": "rest"
   },
   {
-   "at": 19156,
+   "at": 27156,
    "dir": "due"
   },
   {
-   "at": 19156,
+   "at": 27156,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 162
+      "set": 219
      },
      {
       "path": [
@@ -11751,39 +14968,39 @@
    }
   },
   {
-   "at": 19156,
+   "at": 27156,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 162
+      "set": 219
      }
     ]
    }
   },
   {
-   "at": 19156,
+   "at": 27156,
    "dir": "rest"
   },
   {
-   "at": 19296,
+   "at": 27296,
    "dir": "due"
   },
   {
-   "at": 19296,
+   "at": 27296,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 163
+      "set": 220
      },
      {
       "path": [
@@ -11808,39 +15025,39 @@
    }
   },
   {
-   "at": 19296,
+   "at": 27296,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 163
+      "set": 220
      }
     ]
    }
   },
   {
-   "at": 19296,
+   "at": 27296,
    "dir": "rest"
   },
   {
-   "at": 19436,
+   "at": 27436,
    "dir": "due"
   },
   {
-   "at": 19436,
+   "at": 27436,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 164
+      "set": 221
      },
      {
       "path": [
@@ -11865,39 +15082,39 @@
    }
   },
   {
-   "at": 19436,
+   "at": 27436,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 164
+      "set": 221
      }
     ]
    }
   },
   {
-   "at": 19436,
+   "at": 27436,
    "dir": "rest"
   },
   {
-   "at": 19576,
+   "at": 27576,
    "dir": "due"
   },
   {
-   "at": 19576,
+   "at": 27576,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 165
+      "set": 222
      },
      {
       "path": [
@@ -11922,39 +15139,39 @@
    }
   },
   {
-   "at": 19576,
+   "at": 27576,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 165
+      "set": 222
      }
     ]
    }
   },
   {
-   "at": 19576,
+   "at": 27576,
    "dir": "rest"
   },
   {
-   "at": 19716,
+   "at": 27716,
    "dir": "due"
   },
   {
-   "at": 19716,
+   "at": 27716,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 166
+      "set": 223
      },
      {
       "path": [
@@ -11979,43 +15196,43 @@
    }
   },
   {
-   "at": 19716,
+   "at": 27716,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 166
+      "set": 223
      }
     ]
    }
   },
   {
-   "at": 19716,
+   "at": 27716,
    "dir": "rest"
   },
   {
-   "at": 19736,
+   "at": 27736,
    "dir": "due"
   },
   {
-   "at": 19856,
+   "at": 27856,
    "dir": "due"
   },
   {
-   "at": 19856,
+   "at": 27856,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 167
+      "set": 224
      },
      {
       "path": [
@@ -12040,39 +15257,39 @@
    }
   },
   {
-   "at": 19856,
+   "at": 27856,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 167
+      "set": 224
      }
     ]
    }
   },
   {
-   "at": 19856,
+   "at": 27856,
    "dir": "rest"
   },
   {
-   "at": 19996,
+   "at": 27996,
    "dir": "due"
   },
   {
-   "at": 19996,
+   "at": 27996,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 168
+      "set": 225
      },
      {
       "path": [
@@ -12097,43 +15314,39 @@
    }
   },
   {
-   "at": 19996,
+   "at": 27996,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 168
+      "set": 225
      }
     ]
    }
   },
   {
-   "at": 19996,
+   "at": 27996,
    "dir": "rest"
   },
   {
-   "at": 20100,
+   "at": 28136,
    "dir": "due"
   },
   {
-   "at": 20136,
-   "dir": "due"
-  },
-  {
-   "at": 20136,
+   "at": 28136,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 169
+      "set": 226
      },
      {
       "path": [
@@ -12158,43 +15371,39 @@
    }
   },
   {
-   "at": 20136,
+   "at": 28136,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 169
+      "set": 226
      }
     ]
    }
   },
   {
-   "at": 20136,
+   "at": 28136,
    "dir": "rest"
   },
   {
-   "at": 20150,
+   "at": 28276,
    "dir": "due"
   },
   {
-   "at": 20276,
-   "dir": "due"
-  },
-  {
-   "at": 20276,
+   "at": 28276,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 170
+      "set": 227
      },
      {
       "path": [
@@ -12219,39 +15428,39 @@
    }
   },
   {
-   "at": 20276,
+   "at": 28276,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 170
+      "set": 227
      }
     ]
    }
   },
   {
-   "at": 20276,
+   "at": 28276,
    "dir": "rest"
   },
   {
-   "at": 20416,
+   "at": 28416,
    "dir": "due"
   },
   {
-   "at": 20416,
+   "at": 28416,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 171
+      "set": 228
      },
      {
       "path": [
@@ -12276,39 +15485,39 @@
    }
   },
   {
-   "at": 20416,
+   "at": 28416,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 171
+      "set": 228
      }
     ]
    }
   },
   {
-   "at": 20416,
+   "at": 28416,
    "dir": "rest"
   },
   {
-   "at": 20556,
+   "at": 28556,
    "dir": "due"
   },
   {
-   "at": 20556,
+   "at": 28556,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 172
+      "set": 229
      },
      {
       "path": [
@@ -12333,39 +15542,39 @@
    }
   },
   {
-   "at": 20556,
+   "at": 28556,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 172
+      "set": 229
      }
     ]
    }
   },
   {
-   "at": 20556,
+   "at": 28556,
    "dir": "rest"
   },
   {
-   "at": 20696,
+   "at": 28696,
    "dir": "due"
   },
   {
-   "at": 20696,
+   "at": 28696,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 173
+      "set": 230
      },
      {
       "path": [
@@ -12390,22 +15599,22 @@
    }
   },
   {
-   "at": 20696,
+   "at": 28696,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 45,
     "delta": [
      {
       "path": [
        "revision"
       ],
-      "set": 173
+      "set": 230
      }
     ]
    }
   },
   {
-   "at": 20696,
+   "at": 28696,
    "dir": "rest"
   }
  ]

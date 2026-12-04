@@ -153,6 +153,13 @@ defmodule Comma.MemberSourceItems do
   def enabled_source_ids(%RecommendationProfile{sources: sources}),
     do: for(%{"enabled" => true, "connectionId" => id} <- sources || [], is_binary(id), do: id)
 
+  @doc "Whether the profile currently stores any pooled items, source states, or open threads."
+  def has_pooled_data?(profile_id) when is_binary(profile_id) do
+    Enum.any?(@source_schemas, fn schema ->
+      Repo.exists?(from(r in schema, where: r.profile_id == ^profile_id))
+    end)
+  end
+
   @doc """
   Deletes the items, states and open threads of every source outside
   `source_ids`, such as a source the member turned off. Recording checks the
@@ -534,7 +541,7 @@ defmodule Comma.MemberSourceItems do
 
   defp fingerprint_content(%{toolkit: "slack"} = content) do
     Map.update(content, :facts, %{}, fn
-      %{} = facts -> Map.drop(facts, ~w(channelName userNames channelNames))
+      %{} = facts -> Map.drop(facts, ~w(channelName userNames channelNames botUserIds groupDm))
       other -> other
     end)
   end

@@ -1,14 +1,11 @@
 import type {
   AgentSelection,
-  DevicesValue,
   ModelCatalog,
   ModelProfile,
   ModelsValue,
   QuotaResetOffer,
   SettingsAgent,
-  ShownDevice,
   TaskModelSelection,
-  TaskPlace,
 } from "@comma/core/contract";
 import { modelsView } from "@comma/core/testing";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
@@ -119,42 +116,26 @@ type State = {
   catalog?: ModelCatalog;
   profiles: ModelProfile[];
   router?: SettingsAgent;
-  /** The workspace's default Task model; Comma's own when unset. */
+  /** The Router's model; Comma's own when unset. */
+  routerModel?: AgentSelection;
+  /** The Worker's model (a Task's when it names none); Comma's own when unset. */
   taskModel?: TaskModelSelection;
-  /** Where the workspace's Tasks run; Comma's cloud when unset. */
-  taskPlace?: TaskPlace;
-  /** Whether the deployment has Task sandboxes: a sandbox is then a place. */
-  sandboxes?: boolean;
-  /** Whether the deployment retired the Cloud VM: no place to offer any more. */
-  cloudVmRetired?: boolean;
-  /** The Cloud VM's device id where it is on an Agent VMM Host: a place names it as that station. */
-  cloudVmStation?: string;
-  /** The person's computers and the workspace's Cloud VM, as the core lists them. */
-  computers?: { devices: ShownDevice[]; cloud: ShownDevice | null };
 };
 type Answer = (params: Record<string, unknown>) => unknown;
 
 /**
  * The page over a core that keeps `state`: it sends the page what the core
  * would for it, and answers each call by `answers` (else with nothing). A new
- * model for the Router or for Tasks, and a new place for Tasks, shows at once,
- * as the core shows it.
+ * model for the Router shows at once, as the core shows it.
  */
 async function openModels(state: State, answers: Record<string, Answer> = {}) {
   const calls: [string, Record<string, unknown>][] = [];
-  state.router ??= { ...router };
+  state.router ??= {
+    ...router,
+    ...(state.routerModel ? { selection: state.routerModel } : {}),
+  };
   const scripted = createScriptedCore({
-    values: (topic): ModelsValue | DevicesValue | undefined => {
-      if (topic.topic === "devices")
-        return {
-          workspace,
-          devices: state.computers?.devices ?? [],
-          cloud: state.computers?.cloud ?? null,
-          hasMore: false,
-          loading: false,
-          failed: false,
-          checks: {},
-        };
+    values: (topic): ModelsValue | undefined => {
       if (topic.topic !== "models") return undefined;
       const shown = state.catalog ?? catalog;
       return {
@@ -168,16 +149,7 @@ async function openModels(state: State, answers: Record<string, Answer> = {}) {
           workspace_id: workspace,
           agents: { router: state.router! },
           task_model: { selection: state.taskModel ?? { kind: "builtin" } },
-          task_place: {
-            place: state.taskPlace ?? { kind: "salix" },
-            ...(state.sandboxes === undefined ? {} : { sandboxes: state.sandboxes }),
-            ...(state.cloudVmRetired === undefined
-              ? {}
-              : { cloud_vm_retired: state.cloudVmRetired }),
-            ...(state.cloudVmStation === undefined
-              ? {}
-              : { cloud_vm_station: state.cloudVmStation }),
-          },
+          task_place: { place: { kind: "salix" } },
         },
         error: false,
       };
@@ -192,10 +164,6 @@ async function openModels(state: State, answers: Record<string, Answer> = {}) {
       }
       if (name === "models.setTaskModel") {
         state.taskModel = params.selection as TaskModelSelection;
-        scripted.changed("models");
-      }
-      if (name === "models.setTaskPlace") {
-        state.taskPlace = params.place as TaskPlace;
         scripted.changed("models");
       }
       return answered;
@@ -226,10 +194,7 @@ function ModelsPage() {
   return <SettingsCategory category={useModelsCategory(true).category} />;
 }
 
-/**
- * A row of the page, by its setting: an Agent's, a profile's, or the default
- * Task model's (`task-model`) or place's (`task-place`).
- */
+/** A row of the page, by its setting: an Agent's or a profile's. */
 const row = (id: string) =>
   document.querySelector<HTMLElement>(
     `[data-setting-id="models.agent.${id}"], [data-setting-id="models.profile.${id}"], [data-setting-id="models.${id}"]`
@@ -237,21 +202,33 @@ const row = (id: string) =>
 /** An Agent's model picker, on its row. */
 const picker = (agent: string, name: string) =>
   within(row(agent)).getByRole("button", { name });
-const TASK_MODEL = "Default Task model";
-/** The default Task model's picker. */
-const taskPicker = () => picker("task-model", TASK_MODEL);
-/** The default place to run Tasks' dropdown, and its open options. */
-const placePicker = () =>
-  within(row("task-place")).getByRole("button", { name: /Default place to run Tasks/ });
-const placeOptions = () =>
-  within(document.querySelector<HTMLElement>('[data-slot="dropdown-popover"]')!);
+const ROUTER = "Router";
+/** The Router's model picker. */
+const routerPicker = () => picker("router", ROUTER);
+/** Opens a profile's own page from its row. */
+const openProfile = (user: ReturnType<typeof userEvent.setup>, name: string) =>
+  user.click(screen.getByRole("button", { name: `Open ${name}` }));
+/** Back from a profile's page to Model & API. */
+const backToModels = (user: ReturnType<typeof userEvent.setup>) =>
+  user.click(
+    within(screen.getByLabelText("Settings content")).getByRole("button", {
+      name: "Model & API",
+    })
+  );
+/** A row of a profile's page, by its setting. */
+const pageRow = (id: string) =>
+  within(
+    document.querySelector<HTMLElement>(`[data-setting-id="models.profile.${id}"]`)!
+  );
+/** The switch on a profile's page that turns it on or off. */
+const enabledSwitch = () => pageRow("manage.enabled").getByRole("switch");
 /** Settings' content column: the page, or the second-level page open in it. */
 const settingsContent = () => within(screen.getByLabelText("Settings content"));
 /** An open picker or panel, by its name. */
 const panel = (name: string | RegExp) => within(screen.getByRole("dialog", { name }));
 const lastSelection = (
   called: (name: string) => Record<string, unknown>[],
-  name = "models.setTaskModel"
+  name = "models.setAgentModel"
 ) => called(name).at(-1)?.selection;
 
 beforeEach(() => {
@@ -272,21 +249,7 @@ it("asks the core to read the page as it opens", async () => {
   expect(t.called("models.refresh")).toEqual([{}]);
 });
 
-const ROUTER_MAY_USE = /the Router may run some Tasks on a profile that is on/;
-
-it("warns that the Router may use a profile once one is turned on", async () => {
-  await openModels({ profiles: [structuredClone(codex)] });
-  // At the foot of the Profiles card, after its rows.
-  const note = screen
-    .getByText(ROUTER_MAY_USE)
-    .closest('[data-slot="settings-section-note"]');
-  expect(note?.previousElementSibling).toBe(row("profile-codex"));
-});
-
-it("gives no warning while every profile is off", async () => {
-  await openModels({ profiles: [{ ...structuredClone(codex), disabled: true }] });
-  expect(screen.queryByText(ROUTER_MAY_USE)).toBeNull();
-});
+const ENABLE_HINT = "The Router may run Tasks on it, using its allowance.";
 
 /** A profile turned off. */
 const switchedOff = (profile: ModelProfile) => ({
@@ -299,16 +262,20 @@ it("asks once before a profile is turned on, then turns others on directly", asy
     profiles: [switchedOff(codex), switchedOff(openrouterKey)],
   });
   const title = "Turn on member@example.com?";
-  await t.user.click(screen.getByLabelText("Use member@example.com"));
-  expect(panel(title).getByText(ROUTER_MAY_USE)).toBeInTheDocument();
+  // The switch is on the profile's own page, not its row.
+  await openProfile(t.user, "member@example.com");
+  await t.user.click(enabledSwitch());
+  expect(panel(title).getByText(ENABLE_HINT)).toBeInTheDocument();
   await t.user.click(panel(title).getByRole("button", { name: "Not now" }));
   expect(screen.queryByRole("dialog", { name: title })).toBeNull();
   expect(t.called("models.updateProfile")).toEqual([]);
 
   // Not now asks again; Continue turns it on and is not asked again.
-  await t.user.click(screen.getByLabelText("Use member@example.com"));
+  await t.user.click(enabledSwitch());
   await t.user.click(panel(title).getByRole("button", { name: "Continue" }));
-  await t.user.click(screen.getByLabelText("Use Team router"));
+  await backToModels(t.user);
+  await openProfile(t.user, "Team router");
+  await t.user.click(enabledSwitch());
   expect(screen.queryByRole("dialog", { name: /^Turn on/ })).toBeNull();
   expect(t.called("models.updateProfile")).toEqual([
     { workspace, profile: "profile-codex", disabled: false },
@@ -369,9 +336,9 @@ const NO_MATCH = "No model matches";
 
 /** The picker is closed and the provider picker is open in its place. */
 const expectProviderPicker = () => {
-  expect(screen.queryByRole("dialog", { name: TASK_MODEL })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: ROUTER })).toBeNull();
   expect(
-    within(screen.getByRole("region", { name: "Local & custom" })).getByRole("button", {
+    within(screen.getByRole("region", { name: "Other" })).getByRole("button", {
       name: "Ollama",
     })
   ).toBeInTheDocument();
@@ -379,8 +346,8 @@ const expectProviderPicker = () => {
 
 it("offers Add profile, not a no-match note, when no profile serves a model", async () => {
   const t = await openModels({ profiles: [] });
-  await t.user.click(taskPicker());
-  const open = panel(TASK_MODEL);
+  await t.user.click(routerPicker());
+  const open = panel(ROUTER);
   expect(open.getByRole("button", { name: "Comma built-in" })).toBeInTheDocument();
   expect(open.queryByText(NO_MATCH)).toBeNull();
   await t.user.click(open.getByRole("button", { name: "Add profile" }));
@@ -389,10 +356,10 @@ it("offers Add profile, not a no-match note, when no profile serves a model", as
 
 it("opens the provider picker from the model list while profiles serve models", async () => {
   const t = await openModels({ profiles: [structuredClone(codex)] });
-  await t.user.click(taskPicker());
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Add profile" }));
+  await t.user.click(routerPicker());
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "Add profile" }));
   expectProviderPicker();
-  expect(t.called("models.setTaskModel")).toEqual([]);
+  expect(t.called("models.setAgentModel")).toEqual([]);
 });
 
 it("says no model matches a search", async () => {
@@ -408,18 +375,18 @@ it("says no model matches a search", async () => {
     catalog: released,
     profiles: [structuredClone(codex), structuredClone(openrouterKey)],
   });
-  await t.user.click(taskPicker());
+  await t.user.click(routerPicker());
   await t.user.type(
-    panel(TASK_MODEL).getByRole("textbox", { name: "Search models" }),
+    panel(ROUTER).getByRole("textbox", { name: "Search models" }),
     "zzz-no-such-model"
   );
-  expect(panel(TASK_MODEL).getByText(NO_MATCH)).toBeInTheDocument();
+  expect(panel(ROUTER).getByText(NO_MATCH)).toBeInTheDocument();
 });
 
 it("shows no no-match note while a few models are listed without a search", async () => {
   const t = await openModels({ profiles: [structuredClone(codex)] });
-  await t.user.click(taskPicker());
-  const open = panel(TASK_MODEL);
+  await t.user.click(routerPicker());
+  const open = panel(ROUTER);
   expect(open.queryByRole("textbox", { name: "Search models" })).toBeNull();
   expect(open.getByRole("button", { name: "GPT-5.5" })).toBeInTheDocument();
   expect(open.queryByText(NO_MATCH)).toBeNull();
@@ -447,38 +414,30 @@ async function resettable(answer: Answer = () => null) {
     },
     { "models.resetQuota": answer }
   );
-  // Reset is in the row's menu.
-  await openResetFromMenu(t.user, "profile-codex", "member@example.com");
+  // Reset is on the profile's page.
+  await openReset(t.user, "member@example.com");
   return { ...t, member, reset: panel(/^Reset quota for /) };
 }
 
-async function openResetFromMenu(
-  user: ReturnType<typeof userEvent.setup>,
-  id: string,
-  name: string
-) {
+async function openReset(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await openProfile(user, name);
   await user.click(
-    within(row(id)).getByRole("button", { name: `Actions for ${name}` })
+    pageRow("quota.reset").getByRole("button", { name: /^Reset quota/ })
   );
-  await user.click(await screen.findByRole("menuitem", { name: /^Reset quota/ }));
 }
 
 it("offers a Codex quota reset on a signed-in plan, and renewal on an expired one", async () => {
   const t = await resettable();
   await t.user.click(t.reset.getByRole("button", { name: "Cancel" }));
-  await t.user.click(
-    within(row("profile-expired")).getByRole("button", {
-      name: "Actions for expired@example.com",
-    })
-  );
+  await backToModels(t.user);
+  // An expired plan's row says so; its page cannot reset and offers renewal first.
+  expect(row("profile-expired")).toHaveTextContent("Sign-in expired");
+  await openProfile(t.user, "expired@example.com");
   expect(
-    await screen.findByRole("menuitem", { name: "Reset quota (2 resets left)" })
-  ).toHaveAttribute("aria-disabled", "true");
-  await t.user.keyboard("{Escape}");
+    pageRow("quota.reset").getByRole("button", { name: "Reset quota (2 resets left)" })
+  ).toBeDisabled();
   expect(
-    within(row("profile-expired")).getByRole("button", {
-      name: "Re-authorize expired@example.com",
-    })
+    within(screen.getByRole("status")).getByRole("button", { name: "Sign in again" })
   ).toBeInTheDocument();
 });
 
@@ -497,13 +456,20 @@ it("shows an expired plan's switch off and locked, on or off, with renewal besid
       expired("profile-off", "off@example.com", true),
     ],
   });
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
   for (const email of ["on@example.com", "off@example.com"]) {
-    const toggle = screen.getByLabelText(`Use ${email}`);
+    await openProfile(user, email);
+    const toggle = enabledSwitch();
     expect(toggle).not.toBeChecked();
     expect(toggle).toBeDisabled();
+    // Renewal is offered once: the banner's action while the plan is on, Manage's row while it is off.
     expect(
-      screen.getByRole("button", { name: `Re-authorize ${email}` })
-    ).toBeInTheDocument();
+      settingsContent().getAllByRole("button", { name: "Sign in again" })
+    ).toHaveLength(1);
+    expect(
+      document.querySelector('[data-setting-id="models.profile.manage.fix"]') === null
+    ).toBe(email === "on@example.com");
+    await backToModels(user);
   }
 });
 
@@ -532,13 +498,8 @@ it("retries an unconfirmed quota reset until it is confirmed", async () => {
   ]);
   // Settled: only Close is left, and the menu counts what the core says is left.
   await t.user.click(t.reset.getByRole("button", { name: "Close" }));
-  await t.user.click(
-    within(row("profile-codex")).getByRole("button", {
-      name: "Actions for member@example.com",
-    })
-  );
   expect(
-    await screen.findByRole("menuitem", { name: "Reset quota (1 reset left)" })
+    pageRow("quota.reset").getByRole("button", { name: "Reset quota (1 reset left)" })
   ).toBeInTheDocument();
 });
 
@@ -596,7 +557,7 @@ it("meters a Claude plan's Fable week, opens its reset on the kind that expires 
     { "models.resetQuota": () => ({ outcome: "reset", quota_refreshed: true }) }
   );
   expect(within(row("profile-claude")).getByText("Fable")).toBeInTheDocument();
-  await openResetFromMenu(t.user, "profile-claude", "claude@example.com");
+  await openReset(t.user, "claude@example.com");
   const dialog = panel(/^Reset quota for /);
   expect(dialog.getByRole("radio", { name: /Fable weekly use/ })).toBeChecked();
   // Every expiry, soonest first; resets that end together are counted.
@@ -628,7 +589,7 @@ it("lists a Claude plan's only kind of reset in its dialog", async () => {
     },
     { "models.resetQuota": () => ({ outcome: "reset", quota_refreshed: true }) }
   );
-  await openResetFromMenu(t.user, "profile-claude", "claude@example.com");
+  await openReset(t.user, "claude@example.com");
   const dialog = panel(/^Reset quota for /);
   expect(dialog.getByRole("radio", { name: /Fable weekly use/ })).toBeChecked();
   await t.user.click(dialog.getByRole("button", { name: "Reset quota" }));
@@ -670,21 +631,43 @@ it("re-authorizes a subscription at its current version and shows the device cod
       "models.signIn.wait": () => new Promise(() => {}),
     }
   );
-  await t.user.click(
-    within(row("profile-codex")).getByRole("button", {
-      name: "Actions for member@example.com",
-    })
-  );
+  await openProfile(t.user, "member@example.com");
   // Renewing has nothing to fill in: its sign-in starts at once.
-  await t.user.click(await screen.findByRole("menuitem", { name: "Re-authorize" }));
+  await t.user.click(
+    pageRow("manage.fix").getByRole("button", { name: "Sign in again" })
+  );
   expect(
-    await screen.findByRole("heading", { name: "Re-authorize member@example.com" })
+    await screen.findByRole("heading", { name: "Sign in to member@example.com again" })
   ).toBeInTheDocument();
   expect(await screen.findByRole("status", { name: "Device code" })).toHaveTextContent(
     "ABCD-1234"
   );
   expect(t.called("models.signIn.begin")).toEqual([
     { workspace, provider: "codex", account: "profile-codex", version: "v3" },
+  ]);
+});
+
+it("lists a profile as a compact row that opens its page, with what is left of its quota", async () => {
+  const t = await openModels({ profiles: [structuredClone(codex)] });
+  const listed = within(row("profile-codex"));
+  // One way in: the row opens the page; no switch or menu on it.
+  expect(listed.getByRole("button", { name: "Open member@example.com" })).toBeVisible();
+  expect(listed.queryByRole("switch")).toBeNull();
+  expect(listed.queryByRole("button", { name: /^Actions for/ })).toBeNull();
+  expect(listed.getByRole("button", { name: "Weekly · 8% left" })).toBeInTheDocument();
+  expect(row("profile-codex")).toHaveTextContent("OpenAI · Pro");
+
+  await openProfile(t.user, "member@example.com");
+  // Every window the provider reported, with when it resets.
+  expect(row("quota.0")).toHaveTextContent("5-hour");
+  expect(row("quota.0")).toHaveTextContent("62%");
+  expect(row("quota.1")).toHaveTextContent("Weekly");
+  expect(row("quota.1")).toHaveTextContent("8%");
+  expect(pageRow("quota.1").getByText(/^Resets /)).toBeInTheDocument();
+  // Checking it again, from the page's head, reads the quota again.
+  await t.user.click(settingsContent().getByRole("button", { name: "Check now" }));
+  expect(t.called("models.refreshQuota")).toEqual([
+    { workspace, profile: "profile-codex" },
   ]);
 });
 
@@ -709,15 +692,14 @@ it("serves a TokenDance profile's listed catalog models under its own name", asy
       },
     ],
   });
-  expect(row("profile-tokendance")).toHaveTextContent(
-    "TokenDance · API key · td-…9f2c"
-  );
-  await t.user.click(
-    within(row("profile-tokendance")).getByRole("button", {
-      name: "Actions for TokenDance",
-    })
-  );
-  await t.user.click(await screen.findByRole("menuitem", { name: "View models" }));
+  // The list says what it is; its page adds the key's last characters.
+  expect(row("profile-tokendance")).toHaveTextContent("TokenDance · API key");
+  expect(row("profile-tokendance")).not.toHaveTextContent("td-…9f2c");
+  await openProfile(t.user, "TokenDance");
+  expect(
+    settingsContent().getByText("TokenDance · API key · td-…9f2c")
+  ).toBeInTheDocument();
+  await t.user.click(settingsContent().getByRole("button", { name: "Choose" }));
   const models = settingsContent();
   expect(await models.findByText("Sonnet 4.5")).toBeInTheDocument();
   expect(models.queryByText("Opus 5")).toBeNull();
@@ -739,12 +721,22 @@ const ollama: ModelProfile = {
   version: "v1",
 };
 
-it("lists Local & custom first in the provider picker", async () => {
+it("lists the model labs and Custom first in the provider picker, and gateways and Ollama last", async () => {
   const t = await openModels({ profiles: [] });
   await t.user.click(screen.getByRole("button", { name: "Add profile" }));
-  expect(screen.getAllByRole("heading", { level: 3 })[0]).toHaveTextContent(
-    "Local & custom"
+  const groups = settingsContent()
+    .getAllByRole("heading", { level: 2 })
+    .map((heading) => heading.textContent);
+  expect(groups[0]).toBe("Popular");
+  expect(groups.at(-1)).toBe("Other");
+  const popular = within(screen.getByRole("region", { name: "Popular" }));
+  expect(popular.getByRole("button", { name: "Custom" })).toBeInTheDocument();
+  // A plan people know by another name says it under the provider's.
+  expect(popular.getByRole("button", { name: "OpenAI" })).toHaveAccessibleDescription(
+    "ChatGPT"
   );
+  const other = within(screen.getByRole("region", { name: "Other" }));
+  expect(other.getByRole("button", { name: "Ollama" })).toBeInTheDocument();
 });
 
 it("connects Ollama as an endpoint whose models are listed, and says the first profile is added", async () => {
@@ -759,7 +751,7 @@ it("connects Ollama as an endpoint whose models are listed, and says the first p
   render(<Toaster />);
   await t.user.click(screen.getByRole("button", { name: "Add profile" }));
   await t.user.click(
-    within(screen.getByRole("region", { name: "Local & custom" })).getByRole("button", {
+    within(screen.getByRole("region", { name: "Other" })).getByRole("button", {
       name: "Ollama",
     })
   );
@@ -799,7 +791,7 @@ it("asks after a profile is added, and Not now turns it off again", async () => 
   });
   await t.user.click(screen.getByRole("button", { name: "Add profile" }));
   await t.user.click(
-    within(screen.getByRole("region", { name: "Local & custom" })).getByRole("button", {
+    within(screen.getByRole("region", { name: "Other" })).getByRole("button", {
       name: "Ollama",
     })
   );
@@ -808,7 +800,7 @@ it("asks after a profile is added, and Not now turns it off again", async () => 
   await t.user.paste("https://ollama.example.com/v1");
   await t.user.click(form.getByRole("button", { name: "Connect" }));
   const dialog = within(await screen.findByRole("dialog", { name: "Turn on Ollama?" }));
-  expect(dialog.getByText(ROUTER_MAY_USE)).toBeInTheDocument();
+  expect(dialog.getByText(ENABLE_HINT)).toBeInTheDocument();
   await t.user.click(dialog.getByRole("button", { name: "Not now" }));
   expect(t.called("models.updateProfile")).toEqual([
     { workspace, profile: "profile-ollama", disabled: true },
@@ -818,12 +810,11 @@ it("asks after a profile is added, and Not now turns it off again", async () => 
 it("lets Tasks run a model only a Custom endpoint lists", async () => {
   const t = await openModels({ profiles: [ollama] });
   // Its model is not in the catalog, yet it can be the default.
-  await t.user.click(taskPicker());
+  await t.user.click(routerPicker());
   await t.user.click(
-    within(panel(TASK_MODEL).getByRole("group", { name: "Custom" })).getByRole(
-      "button",
-      { name: "llama3.2:3b" }
-    )
+    within(panel(ROUTER).getByRole("group", { name: "Custom" })).getByRole("button", {
+      name: "llama3.2:3b",
+    })
   );
   // Only its endpoint's key serves it, so choosing it allows pay-per-use.
   expect(lastSelection(t.called)).toEqual({
@@ -859,7 +850,7 @@ async function profileModels(turnedOff: string[] = []) {
       // Catalog order is oldest first; a family lists its newest model first.
       catalog: { ...catalog, models: [gpt54, ...catalog.models] },
       profiles: [member],
-      taskModel: {
+      routerModel: {
         kind: "catalog",
         model: "gpt-5.4",
         reasoning_effort: "high",
@@ -887,20 +878,17 @@ async function profileModels(turnedOff: string[] = []) {
     content: settingsContent,
     model: (name: string) => settingsContent().getByRole("checkbox", { name }),
     offered: () => t.called("models.offer").at(-1),
+    // Its page says what it serves in a line; the list opens from it.
     viewModels: async () => {
-      await t.user.click(
-        within(row("profile-codex")).getByRole("button", {
-          name: "Actions for member@example.com",
-        })
-      );
-      await t.user.click(await screen.findByRole("menuitem", { name: "View models" }));
+      await openProfile(t.user, "member@example.com");
+      await t.user.click(settingsContent().getByRole("button", { name: "Choose" }));
     },
     backToList: () =>
       t.user.click(settingsContent().getByRole("button", { name: "Model & API" })),
-    /** How many of the default Task model's picker choices are named `name`. */
+    /** How many of the Router's picker choices are named `name`. */
     pickerHas: async (name: string) => {
-      await t.user.click(taskPicker());
-      const count = panel(TASK_MODEL).queryAllByRole("button", { name }).length;
+      await t.user.click(routerPicker());
+      const count = panel(ROUTER).queryAllByRole("button", { name }).length;
       await t.user.keyboard("{Escape}");
       return count;
     },
@@ -910,9 +898,11 @@ async function profileModels(turnedOff: string[] = []) {
 it("turns a model off for a profile, and the picker no longer offers it", async () => {
   const t = await profileModels();
   await t.viewModels();
-  expect(t.content().getByRole("heading", { name: "GPT" })).toBeInTheDocument();
+  expect(
+    document.querySelector('[data-setting-id="models.profile.models.summary"]')
+  ).toHaveTextContent("All 2 models on");
   // The model's ids show on hover.
-  expect(t.model("GPT-5.5").closest("label")).toHaveAttribute("title", "gpt-5.5");
+  expect(t.model("GPT-5.5").closest("li")).toHaveAttribute("title", "gpt-5.5");
   expect(t.model("GPT-5.5")).toBeChecked();
   expect(t.model("GPT-5.4")).toBeChecked();
   // Opus runs on no profile here, so it is not listed.
@@ -946,13 +936,23 @@ it("turns a model on again for a profile, and the picker offers it again", async
 it("turns a whole family off and on at once, and says when a change is refused", async () => {
   const t = await profileModels();
   await t.viewModels();
-  await t.user.click(t.content().getByRole("button", { name: "Clear all GPT models" }));
+  // One checkbox for all of them: on while all are on, part-way while some are.
+  await t.user.click(t.model("All models"));
   expect(t.offered()).toMatchObject({ models: ["gpt-5.5", "gpt-5.4"], on: false });
   expect(t.model("GPT-5.5")).not.toBeChecked();
   expect(t.model("GPT-5.4")).not.toBeChecked();
-  await t.user.click(
-    t.content().getByRole("button", { name: "Select all GPT models" })
-  );
+  expect(
+    document.querySelector('[data-setting-id="models.profile.models.summary"]')
+  ).toHaveTextContent("No models on");
+  await t.user.click(t.model("All models"));
+  expect(t.offered()).toMatchObject({ models: ["gpt-5.5", "gpt-5.4"], on: true });
+  // Part-way, one click clears the rest: it never turns on a model the person turned off.
+  await t.user.click(t.model("GPT-5.4"));
+  expect(t.model("All models")).toBePartiallyChecked();
+  await t.user.click(t.model("All models"));
+  expect(t.offered()).toMatchObject({ models: ["gpt-5.5", "gpt-5.4"], on: false });
+  expect(t.model("GPT-5.5")).not.toBeChecked();
+  await t.user.click(t.model("All models"));
   expect(t.offered()).toMatchObject({ models: ["gpt-5.5", "gpt-5.4"], on: true });
 
   // A refused change says so, and the page keeps what the core holds.
@@ -974,7 +974,7 @@ async function closePicker(user: ReturnType<typeof userEvent.setup>, name: strin
 
 const familyState = (): State => ({
   profiles: [structuredClone(codex), structuredClone(openrouterKey)],
-  taskModel: {
+  routerModel: {
     kind: "catalog",
     model: "gpt-5.5",
     reasoning_effort: "high",
@@ -983,32 +983,29 @@ const familyState = (): State => ({
   },
 });
 
-it("chooses the default Task model by family, waits for its effort, and gates pay-per-use", async () => {
+it("chooses the Router's model by family, waits for its effort, and gates pay-per-use", async () => {
   const t = await openModels(familyState());
-  expect(picker("router", "Router")).toHaveTextContent("Comma built-in");
   // The row shows the core's choice for the workspace.
-  expect(row("task-model")).toHaveTextContent(
-    "Tasks run this model unless they name another."
-  );
-  expect(taskPicker()).toHaveTextContent("GPT-5.5");
-  expect(taskPicker()).toHaveTextContent("high");
-  expect(taskPicker()).toHaveTextContent("Automatic");
+  expect(routerPicker()).toHaveTextContent("GPT-5.5");
+  expect(routerPicker()).toHaveTextContent("high");
+  expect(routerPicker()).toHaveTextContent("Automatic");
 
   // One panel: models under their families; a new model waits for its effort.
-  await t.user.click(taskPicker());
-  expect(panel(TASK_MODEL).getByRole("group", { name: "Sonnet" })).toBeInTheDocument();
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Opus 5" }));
-  expect(panel(TASK_MODEL).getByRole("button", { name: "high" })).toHaveAttribute(
+  await t.user.click(routerPicker());
+  expect(panel(ROUTER).getByRole("group", { name: "Sonnet" })).toBeInTheDocument();
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "Opus 5" }));
+  expect(panel(ROUTER).getByRole("button", { name: "high" })).toHaveAttribute(
     "aria-pressed",
     "false"
   );
-  expect(t.called("models.setTaskModel")).toEqual([]);
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "high" }));
+  expect(t.called("models.setAgentModel")).toEqual([]);
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "high" }));
   // Only an API key serves Opus 5 here, so choosing it allows pay-per-use:
   // subscriptions-only could not run it.
-  expect(t.called("models.setTaskModel")).toEqual([
+  expect(t.called("models.setAgentModel")).toEqual([
     {
       workspace,
+      agent: "router",
       selection: {
         kind: "catalog",
         model: "claude-opus-5",
@@ -1018,18 +1015,16 @@ it("chooses the default Task model by family, waits for its effort, and gates pa
       },
     },
   ]);
-  // The Router keeps its own model.
-  expect(t.called("models.setAgentModel")).toEqual([]);
   await flush();
   expect(
-    within(row("task-model")).queryByText(
+    within(row("router")).queryByText(
       /Only your own API keys serve this model \(Team router\)/
     )
   ).toBeNull();
 
   // The account: automatic with pay-per-use on, which the member may turn
   // off (and is then warned), then kept to one key.
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Account" }));
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "Account" }));
   const paid = panel("Account").getByRole("switch", {
     name: "Allow pay-per-use (API keys)",
   });
@@ -1041,7 +1036,7 @@ it("chooses the default Task model by family, waits for its effort, and gates pa
   });
   await flush();
   expect(
-    within(row("task-model")).getByText(
+    within(row("router")).getByText(
       /Only your own API keys serve this model \(Team router\)/
     )
   ).toBeInTheDocument();
@@ -1056,32 +1051,84 @@ it("chooses the default Task model by family, waits for its effort, and gates pa
     profile_id: "profile-key",
   });
   await advance(frameMs);
-  expect(panel(TASK_MODEL).getByRole("button", { name: "Account" })).toHaveFocus();
-  await closePicker(t.user, TASK_MODEL);
-  expect(taskPicker()).toHaveTextContent("Team router");
-  expect(taskPicker()).toHaveAccessibleDescription(/Opus 5/);
+  expect(panel(ROUTER).getByRole("button", { name: "Account" })).toHaveFocus();
+  await closePicker(t.user, ROUTER);
+  expect(routerPicker()).toHaveTextContent("Team router");
+  expect(routerPicker()).toHaveAccessibleDescription(/Opus 5/);
 
   // Back to Comma's own model.
-  await t.user.click(taskPicker());
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: /Comma built-in/ }));
+  await t.user.click(routerPicker());
+  await t.user.click(panel(ROUTER).getByRole("button", { name: /Comma built-in/ }));
   expect(lastSelection(t.called)).toEqual({ kind: "builtin" });
+});
+
+it("chooses the Worker's model beside the Router's, and shows a refused choice on its row", async () => {
+  let refuse = true;
+  const t = await openModels(
+    { ...familyState(), taskModel: { kind: "builtin" } },
+    {
+      "models.setTaskModel": () => {
+        if (refuse)
+          throw Object.assign(new Error("invalid_model_configuration"), {
+            code: "invalid_model_configuration",
+            status: 400,
+          });
+      },
+    }
+  );
+  const workerPicker = () => picker("task-model", "Worker");
+  // The pair the page names: the Router talks and assigns, the Worker runs the Tasks.
+  expect(row("task-model")).toHaveTextContent("Runs your tasks");
+  expect(workerPicker()).toHaveTextContent("Comma built-in");
+
+  // A refused choice stays the core's and says so on the Worker's row, not the Router's.
+  await t.user.click(workerPicker());
+  await t.user.click(panel("Worker").getByRole("button", { name: "Sonnet 4.5" }));
+  await t.user.click(panel("Worker").getByRole("button", { name: "high" }));
+  await closePicker(t.user, "Worker");
+  expect(
+    await within(row("task-model")).findByText("Something went wrong. Try again.")
+  ).toBeInTheDocument();
+  expect(
+    within(row("router")).queryByText("Something went wrong. Try again.")
+  ).toBeNull();
+  expect(workerPicker()).toHaveTextContent("Comma built-in");
+
+  refuse = false;
+  await t.user.click(workerPicker());
+  await t.user.click(panel("Worker").getByRole("button", { name: "Sonnet 4.5" }));
+  await t.user.click(panel("Worker").getByRole("button", { name: "low" }));
+  await closePicker(t.user, "Worker");
+  expect(lastSelection(t.called, "models.setTaskModel")).toMatchObject({
+    kind: "catalog",
+    model: "claude-sonnet-4-5",
+    reasoning_effort: "low",
+  });
+  expect(workerPicker()).toHaveTextContent("Sonnet 4.5");
+  expect(
+    within(row("task-model")).queryByText("Something went wrong. Try again.")
+  ).toBeNull();
+  // The Router keeps its own model.
+  expect(t.called("models.setAgentModel")).toEqual([]);
+  expect(routerPicker()).toHaveTextContent("GPT-5.5");
 });
 
 it("drops the pay-per-use it turned on when the member picks another model", async () => {
   const t = await openModels(familyState());
-  await t.user.click(taskPicker());
+  await t.user.click(routerPicker());
   // Only an API key serves Opus 5: the picker turns pay-per-use on for it.
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Opus 5" }));
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "Opus 5" }));
   const hint =
     "Pay-per-use is now on, because only API keys serve this model. You can turn it off in Account.";
-  expect(panel(TASK_MODEL).getByRole("status")).toHaveTextContent(hint);
+  expect(panel(ROUTER).getByRole("status")).toHaveTextContent(hint);
   // A subscription serves GPT-5.5, which the member never let pay per use.
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "GPT-5.5" }));
-  expect(panel(TASK_MODEL).queryByText(hint)).toBeNull();
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "high" }));
-  expect(t.called("models.setTaskModel")).toEqual([
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "GPT-5.5" }));
+  expect(panel(ROUTER).queryByText(hint)).toBeNull();
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "high" }));
+  expect(t.called("models.setAgentModel")).toEqual([
     {
       workspace,
+      agent: "router",
       selection: {
         kind: "catalog",
         model: "gpt-5.5",
@@ -1120,10 +1167,10 @@ it("saves a new model at its default effort when the picker closes before an eff
   );
 });
 
-it("keeps the default Task model on what the core holds when a choice is refused, and shows a later one", async () => {
+it("keeps the Router's model on what the core holds when a choice is refused, and shows a later one", async () => {
   let refuse = true;
   const t = await openModels(familyState(), {
-    "models.setTaskModel": () => {
+    "models.setAgentModel": () => {
       if (refuse)
         throw Object.assign(new Error("invalid_model_configuration"), {
           code: "invalid_model_configuration",
@@ -1132,50 +1179,50 @@ it("keeps the default Task model on what the core holds when a choice is refused
     },
   });
   // The core refuses and keeps the workspace's model: no change goes out.
-  await t.user.click(taskPicker());
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Sonnet 4.5" }));
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "high" }));
-  await closePicker(t.user, TASK_MODEL);
+  await t.user.click(routerPicker());
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "Sonnet 4.5" }));
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "high" }));
+  await closePicker(t.user, ROUTER);
   expect(
-    await within(row("task-model")).findByText("Something went wrong. Try again.")
+    await within(row("router")).findByText("Something went wrong. Try again.")
   ).toBeInTheDocument();
-  expect(taskPicker()).toHaveTextContent("GPT-5.5");
+  expect(routerPicker()).toHaveTextContent("GPT-5.5");
 
   refuse = false;
-  await t.user.click(taskPicker());
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Sonnet 4.5" }));
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "low" }));
-  await closePicker(t.user, TASK_MODEL);
-  expect(taskPicker()).toHaveTextContent("Sonnet 4.5");
+  await t.user.click(routerPicker());
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "Sonnet 4.5" }));
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "low" }));
+  await closePicker(t.user, ROUTER);
+  expect(routerPicker()).toHaveTextContent("Sonnet 4.5");
   expect(
-    within(row("task-model")).queryByText("Something went wrong. Try again.")
+    within(row("router")).queryByText("Something went wrong. Try again.")
   ).toBeNull();
 });
 
 it("says why the core refuses a model no account can run as chosen", async () => {
   let code = "model_not_served";
   const t = await openModels(familyState(), {
-    "models.setTaskModel": () => {
+    "models.setAgentModel": () => {
       throw Object.assign(new Error(code), { code, status: 400 });
     },
   });
-  await t.user.click(taskPicker());
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Sonnet 4.5" }));
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "high" }));
-  await closePicker(t.user, TASK_MODEL);
+  await t.user.click(routerPicker());
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "Sonnet 4.5" }));
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "high" }));
+  await closePicker(t.user, ROUTER);
   expect(
-    await within(row("task-model")).findByText(
+    await within(row("router")).findByText(
       "No enabled profile serves this model, so it cannot run."
     )
   ).toBeInTheDocument();
 
   code = "pay_per_use_required";
-  await t.user.click(taskPicker());
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "Sonnet 4.5" }));
-  await t.user.click(panel(TASK_MODEL).getByRole("button", { name: "low" }));
-  await closePicker(t.user, TASK_MODEL);
+  await t.user.click(routerPicker());
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "Sonnet 4.5" }));
+  await t.user.click(panel(ROUTER).getByRole("button", { name: "low" }));
+  await closePicker(t.user, ROUTER);
   expect(
-    await within(row("task-model")).findByText(
+    await within(row("router")).findByText(
       "Only API keys serve this model. To use it, turn on Allow pay-per-use (API keys)."
     )
   ).toBeInTheDocument();
@@ -1184,7 +1231,7 @@ it("says why the core refuses a model no account can run as chosen", async () =>
 it("shows a choice kept to a removed profile as it is", async () => {
   await openModels({
     profiles: [structuredClone(codex), structuredClone(openrouterKey)],
-    taskModel: {
+    routerModel: {
       kind: "catalog",
       model: "gpt-5.5",
       reasoning_effort: null,
@@ -1193,8 +1240,8 @@ it("shows a choice kept to a removed profile as it is", async () => {
     },
   });
   // A pin to a removed profile says so instead of reading as automatic.
-  expect(taskPicker()).toHaveTextContent("Removed profile");
-  expect(row("task-model")).toHaveTextContent(
+  expect(routerPicker()).toHaveTextContent("Removed profile");
+  expect(row("router")).toHaveTextContent(
     "The profile this Agent keeps to is off, removed"
   );
 });
@@ -1207,7 +1254,11 @@ it("renames the Router from its row's rename button", async () => {
       t.changed();
     },
   });
-  await t.user.click(within(row("router")).getByRole("button", { name: "Rename" }));
+  // Rename is the row's own action, in its ··· menu.
+  await t.user.click(
+    within(row("router")).getByRole("button", { name: "Actions for Router" })
+  );
+  await t.user.click(screen.getByRole("menuitem", { name: "Rename" }));
   const rename = panel("Rename Agent");
   const nameField = rename.getByRole("textbox", { name: "Name" });
   expect(nameField).toHaveValue("Router");
@@ -1219,166 +1270,4 @@ it("renames the Router from its row's rename button", async () => {
   expect(t.called("models.renameAgent")).toEqual([
     { workspace, agent: "router", name: "Atlas" },
   ]);
-});
-
-const studio: ShownDevice = {
-  device_id: "dev-studio",
-  name: "Studio Mac",
-  // The tool-facing alias, which every computer Comma Desktop connected has as "comma".
-  alias: "comma",
-  status: "connected",
-  allows_operations: true,
-  device_runtimes: [],
-};
-const cloudVm: ShownDevice = {
-  device_id: "dev-cloud",
-  name: "cloud-vm",
-  status: "connected",
-  allows_operations: true,
-  device_runtimes: [],
-};
-
-it("chooses where Tasks run, and shows a held computer the list no longer has", async () => {
-  const t = await openModels({
-    profiles: [],
-    taskPlace: { kind: "station", device_id: "dev-gone" },
-    computers: { devices: [studio], cloud: cloudVm },
-  });
-  // The place the core holds shows, by its id when the list lacks the computer.
-  expect(row("task-place")).toHaveTextContent(
-    "Tasks run here unless the Router names another place."
-  );
-  expect(placePicker()).toHaveTextContent("dev-gone");
-
-  // Comma's cloud, the Cloud VM, and each computer by its name.
-  await t.user.click(placePicker());
-  for (const name of ["Comma (in the cloud)", "Cloud VM", "Studio Mac", "dev-gone"])
-    expect(placeOptions().getByRole("option", { name })).toBeInTheDocument();
-  await t.user.click(placeOptions().getByRole("option", { name: "Studio Mac" }));
-  expect(t.called("models.setTaskPlace")).toEqual([
-    { workspace, place: { kind: "station", device_id: "dev-studio" } },
-  ]);
-  expect(placePicker()).toHaveTextContent("Studio Mac");
-
-  await t.user.click(placePicker());
-  await t.user.click(placeOptions().getByRole("option", { name: "Cloud VM" }));
-  expect(t.called("models.setTaskPlace").at(-1)).toEqual({
-    workspace,
-    place: { kind: "cloud_vm" },
-  });
-  // The Task model stays as it was.
-  expect(t.called("models.setTaskModel")).toEqual([]);
-});
-
-it("offers a sandbox where sandboxes are set up, beside the Cloud VM until it is retired", async () => {
-  const beside = await openModels({
-    profiles: [],
-    sandboxes: true,
-    computers: { devices: [studio], cloud: cloudVm },
-  });
-  await beside.user.click(placePicker());
-  for (const name of ["Comma (in the cloud)", "Sandbox", "Cloud VM", "Studio Mac"])
-    expect(placeOptions().getByRole("option", { name })).toBeInTheDocument();
-});
-
-it("offers no Cloud VM where it is retired, and runs Tasks in a sandbox on request", async () => {
-  const t = await openModels({
-    profiles: [],
-    sandboxes: true,
-    cloudVmRetired: true,
-    computers: { devices: [studio], cloud: cloudVm },
-  });
-  await t.user.click(placePicker());
-  // A Cloudflare VM is no station either: only the server names the Cloud VM's station.
-  expect(
-    placeOptions()
-      .getAllByRole("option")
-      .map((o) => o.textContent)
-  ).toEqual(["Comma (in the cloud)", "Sandbox", "Studio Mac"]);
-  await t.user.click(placeOptions().getByRole("option", { name: "Sandbox" }));
-  expect(t.called("models.setTaskPlace")).toEqual([
-    { workspace, place: { kind: "sandbox" } },
-  ]);
-  expect(placePicker()).toHaveTextContent("Sandbox");
-});
-
-it("shows a held Cloud VM where it is retired, and says why a save is refused there", async () => {
-  const held = await openModels(
-    {
-      profiles: [],
-      sandboxes: true,
-      cloudVmRetired: true,
-      taskPlace: { kind: "cloud_vm" },
-    },
-    {
-      "models.setTaskPlace": () => {
-        throw Object.assign(new Error("cloud_vm_retired"), {
-          code: "cloud_vm_retired",
-          status: 400,
-        });
-      },
-    }
-  );
-  expect(placePicker()).toHaveTextContent("Cloud VM");
-  await held.user.click(placePicker());
-  await held.user.click(placeOptions().getByRole("option", { name: "Sandbox" }));
-  expect(
-    await within(row("task-place")).findByText(
-      "The Cloud VM is retired here: a sandbox takes its place."
-    )
-  ).toBeInTheDocument();
-});
-
-it("offers the Cloud VM on an Agent VMM Host as its station, and shows it held so", async () => {
-  const onHost = { kind: "station", device_id: "dev-cloudvm-abc" } as const;
-  const t = await openModels({
-    profiles: [],
-    sandboxes: true,
-    cloudVmRetired: true,
-    cloudVmStation: onHost.device_id,
-    taskPlace: onHost,
-    computers: {
-      devices: [studio],
-      cloud: { ...cloudVm, device_id: onHost.device_id },
-    },
-  });
-  // The held station is the Cloud VM, by that name, not its device id.
-  expect(placePicker()).toHaveTextContent("Cloud VM");
-  await t.user.click(placePicker());
-  expect(
-    placeOptions()
-      .getAllByRole("option")
-      .map((o) => o.textContent)
-  ).toEqual(["Comma (in the cloud)", "Sandbox", "Cloud VM", "Studio Mac"]);
-  await t.user.click(placeOptions().getByRole("option", { name: "Studio Mac" }));
-  // Chosen again, it is saved as the Host's station.
-  await t.user.click(placePicker());
-  await t.user.click(placeOptions().getByRole("option", { name: "Cloud VM" }));
-  expect(t.called("models.setTaskPlace")).toEqual([
-    { workspace, place: { kind: "station", device_id: "dev-studio" } },
-    { workspace, place: onHost },
-  ]);
-  expect(placePicker()).toHaveTextContent("Cloud VM");
-});
-
-it("offers the Cloud VM only when the workspace has one, and says why a place is refused", async () => {
-  const t = await openModels(
-    { profiles: [], computers: { devices: [studio], cloud: null } },
-    {
-      "models.setTaskPlace": () => {
-        throw Object.assign(new Error("not_found"), { code: "not_found", status: 404 });
-      },
-    }
-  );
-  expect(placePicker()).toHaveTextContent("Comma (in the cloud)");
-  await t.user.click(placePicker());
-  expect(placeOptions().queryByRole("option", { name: "Cloud VM" })).toBeNull();
-  await t.user.click(placeOptions().getByRole("option", { name: "Studio Mac" }));
-  expect(
-    await within(row("task-place")).findByText(
-      "This computer is no longer in this workspace. Choose another place."
-    )
-  ).toBeInTheDocument();
-  // The core keeps the place it holds.
-  expect(placePicker()).toHaveTextContent("Comma (in the cloud)");
 });

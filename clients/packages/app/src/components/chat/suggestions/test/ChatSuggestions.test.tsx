@@ -310,6 +310,18 @@ describe("chat follow-up placeholder", () => {
       }),
     },
     {
+      name: "a sandbox notice",
+      newest: message("msg_sandbox", "assistant", "The sandbox stopped.", {
+        messageType: "sandbox_notice",
+      }),
+    },
+    {
+      name: "a cloud VM notice",
+      newest: message("msg_cloud_vm", "assistant", "Switched to Cloud VM.", {
+        messageType: "cloud_vm_notice",
+      }),
+    },
+    {
       name: "a person's message not answered yet",
       newest: message("msg_u2", "user", "Now add tests."),
     },

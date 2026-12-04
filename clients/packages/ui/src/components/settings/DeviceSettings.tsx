@@ -1,104 +1,108 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../Button";
 import { Dialog } from "../dialog";
-import { SettingsControlView } from "../settings-panel";
+import { SettingsAddButton, SettingsControlView } from "../settings-panel";
 import {
-  DevicesIcon,
+  ChevronDownIcon,
+  ChevronRightSmallIcon,
+  CloudIcon,
+  CodeIcon,
   ExclamationTriangleIcon,
-  PlusSmallIcon,
   OpenAiIcon,
   ClaudeAiIcon,
   GeminiBrandIcon,
+  GrokBrandIcon,
+  DeepSeekBrandIcon,
+  CopilotBrandIcon,
   CubeIcon,
-  LoadingCircleIcon,
-  MoreHorizontalIcon,
-  ShieldCheckIcon,
+  MacbookIcon,
+  ReloadIcon,
 } from "../icons";
-import { Menu, MenuItem, MenuPopover, MenuTrigger } from "../menu";
+import {
+  CursorProviderLogo,
+  DevinProviderLogo,
+  HermesProviderLogo,
+  KiroProviderLogo,
+  PiProviderLogo,
+} from "../provider-brand-logos";
 import { ScrollArea, ScrollAreaLoadMore } from "../scroll-area";
 import { LoadingIndicator } from "../LoadingIndicator";
 import { cx } from "../utils";
 import {
+  DeviceSettingsDetail,
+  DeviceSettingsFacts,
+  DeviceSettingsRow,
+  DeviceSettingsSection,
   deviceSettingsButtonClassName,
-  deviceSettingsMenuClassName,
 } from "./DeviceSettingsContent";
+import { SettingsBanner, SettingsDisclosure } from "./SettingsDetailHeader";
 
 /** How far the workspace's agents may go on a computer. */
 export type DeviceAccessLevel = "off" | "read" | "full";
+
+/** The colour of a state: working, needing the person, or neither. */
+export type DeviceSettingsTone = "good" | "warning" | "neutral";
 
 export interface DeviceSettingsAgent {
   id: string;
   name: string;
   provider?: string;
-  /** Shown under the name while it is not ready (sign in required, not found), and always on a row with `source`. */
+  /** How it stands: shown beside its name on the computer's page. */
   status: string;
   ready: boolean;
-  /** The person has to act on it (sign in). */
-  attention?: boolean;
-  /** Version, sign-in and last check, each a label and its value: shown in the computer's details only. */
+  /** What was reported of it (its version), each a label and its value, under its name. */
   details?: readonly (readonly [string, string])[];
-  /** What its runtime said of itself: shown in the details only. */
+  /** What its runtime said of itself, under its details. */
   note?: string | undefined;
-  /** The models it runs, under its name in place of a status (a still.fail station's). */
+  /** The models it runs, under its name in place of its details (a still.fail station's). */
   models?: string | undefined;
-  /** Not signed in: a button that signs it in, before the source; `busy` while its page waits in the browser. */
-  signIn?: {
-    label: string;
-    pending: boolean;
-    busy: boolean;
-    onPress(): void;
-    error?: string | undefined;
-  };
-  /**
-   * Which account it runs on, on this computer: a dropdown at the row's trailing edge, the same control as Access.
-   * No `value` shows the placeholder: nothing is chosen, and nothing is chosen for the person.
-   */
-  source?: {
-    label: string;
-    placeholder: string;
-    value?: string | undefined;
-    disabled: boolean;
-    items: readonly { id: string; label: string }[];
-    onChange(id: string): void;
-  };
-  /** A text link after the status line, to fix what it says (add a workspace account). */
-  link?: { label: string; onPress(): void };
+}
+
+/** One action on a computer's page: a button, or a row of its own with what it does. */
+export interface DeviceSettingsAction {
+  id: string;
+  label: string;
+  /** A row's line under its label (Manage). */
+  description?: string | undefined;
+  destructive?: boolean;
+  onAction(): void;
 }
 
 export interface DeviceSettingsItem {
   id: string;
   name: string;
-  /** Its connection, named by the indicator while it connects. */
+  /** Its connection, in a word (Online, Offline, Connecting). */
   status: string;
   loading?: boolean;
   connected: boolean;
   local?: boolean;
   /** A Comma device: its own icon, and no agents of its own. */
   commaDevice?: boolean;
+  /** The workspace's Cloud VM: the cloud's icon. */
+  cloud?: boolean;
   /** Its own mark in place of the computer's icon (a still.fail station's brand). */
   mark?: ReactNode;
-  /** A short label beside its name that says what it is ("still.fail station"). */
+  /** A short label beside its name on its page that says what it is ("still.fail station"). */
   badge?: string | undefined;
-  /** A line under its name (its connection, where the card does not otherwise say it). */
+  /** The list row's line under its name: what it is and how it connects. */
   detail?: string | undefined;
-  /** What the agents section says when it has none, in place of the page's; null says nothing. */
+  /** What needs the person on it, in place of its status at the row's trailing edge. */
+  attention?: string | undefined;
+  /** How this app reaches it now (Direct, Relay, Salix), on its page. */
+  link?: string | undefined;
+  /** What the agents section says when it has none, in place of the page's; null hides the section. */
   emptyAgentsLabel?: string | null;
-  /** Hardware, source and identity, each a label and its value: shown in the details dialog only. */
+  /** Hardware, source and identity, each a label and its value: its page's Details. */
   metadata?: readonly (readonly [string, string])[] | undefined;
-  /** The overflow menu's own entries after Details (rename, remove, settings). */
-  menu?: {
-    id: string;
-    label: string;
-    destructive?: boolean;
-    onAction(): void;
-  }[];
-  /** What keeps it from Tasks, over its agents. */
+  /** What its page lets the person open (its screen, its simulators). */
+  actions?: readonly DeviceSettingsAction[];
+  /** Rename and removal, a row each at the end of its page. */
+  manage?: readonly DeviceSettingsAction[];
+  /** What keeps it from Tasks, under its connection. */
   notice?: string | undefined;
-  /** The agents' settings could not be read or saved: a note in the agents section, with its retry. */
-  agentsProblem?: { label: string; retryLabel: string; onRetry(): void } | undefined;
-  /** The computer's sandbox, after its agents and access, in a part of the card of its own. */
+  /** A part of its page of its own after its agents (the sandbox it hosts). */
   content?: ReactNode;
-  /** A runtime check that is running or failed; a check that passed is not shown. */
+  /** Checking its agents again: running, failed, or ready to run. */
   runtimeCheck?:
     | {
         label: string;
@@ -119,18 +123,44 @@ export interface DeviceSettingsItem {
     | undefined;
 }
 
+/** Something that runs on a device (a Shell): a row of the same list, opening its own page. */
+export interface DeviceSettingsWorkload {
+  id: string;
+  name: string;
+  /** What it is and where it runs ("Shell · Studio Mac"). */
+  detail: string;
+  status: string;
+  tone: DeviceSettingsTone;
+  pending?: boolean;
+  /** What needs the person on it, under its status. */
+  attention?: string | undefined;
+  onOpen(): void;
+}
+
 export interface DeviceSettingsProps {
   title: string;
+  /** What the page is for, in one plain line under its title. */
+  description?: string | undefined;
   addLabel: string;
   /**
-   * What the Add dialog shows: the install command for another computer, and
-   * other ways to add one. A function gets the dialog's close, for an option
-   * that continues in a dialog of its own.
+   * What the Add dialog shows first: the install command for another
+   * computer. A function gets the dialog's close, for an option that
+   * continues in a dialog or page of its own.
    */
   addContent?: ReactNode | ((close: () => void) => ReactNode);
+  /** What to do with it, in a line under the dialog's title. */
+  addDescription?: string | undefined;
+  /**
+   * The other ways to add one (a Linux server, a Shell, a Comma device), kept
+   * folded under `moreOptionsLabel` so the dialog leads with the one most
+   * people need.
+   */
+  addOptions?: ReactNode | ((close: () => void) => ReactNode);
+  moreOptionsLabel: string;
   /** Asking the Router to help add one instead. */
   guidedLabel: string;
   addDisabled?: boolean;
+  /** The Router is busy with the last ask. */
   guidedDisabled?: boolean;
   localLabel: string;
   loadingLabel: string;
@@ -138,32 +168,67 @@ export interface DeviceSettingsProps {
   agentsLabel: string;
   emptyAgentsLabel: string;
   accessLabel: string;
-  detailsLabel: string;
-  /** The details' heading over the computer's own facts. */
+  /** A device page's folded card of its own facts (hardware, identity, how it is reached). */
   deviceLabel: string;
-  moreLabel(name: string): string;
-  /** Offline computers, folded under the online ones. */
-  offlineLabel(count: number): string;
-  /** Each access level: its name and, in the menu, what it allows. */
+  /** How this app reaches it, as one of those facts. */
+  connectionLabel: string;
+  /** A device page's heading over its rename and removal. */
+  manageLabel: string;
+  /** A device page's way back to the list. */
+  backLabel: string;
+  /** Opens a device's page, by the device's name. */
+  openLabel(name: string): string;
+  /** What a row that needs the person says at its trailing edge; the whole sentence is the line under its name. */
+  attentionLabel: string;
+  /** Each access level: its name and what it allows. */
   accessLevels: Record<DeviceAccessLevel, { label: string; description: string }>;
   closeLabel: string;
   devices: readonly DeviceSettingsItem[];
-  /** The workspace's Cloud VM, in its own section after the person's computers. */
+  /** The workspace's Cloud VM, a row after the online computers. */
   cloud?: DeviceSettingsItem | undefined;
-  cloudLabel?: string;
+  /** What runs on the devices (Shells), rows after the online computers and the Cloud VM. */
+  workloads?: readonly DeviceSettingsWorkload[];
+  /** Under the list: a Shell being created, a failed read of them, their pages. */
+  workloadsFooter?: ReactNode;
+  /** The device whose page shows instead of the list. */
+  openId?: string | undefined;
+  onOpen(id: string | undefined): void;
   children?: ReactNode;
   loading?: boolean;
   error?: string;
   hasMore?: boolean;
-  onGuided(): void;
+  /** Asks the Router; absent where no Router can be asked, and then the dialog does not offer it. */
+  onGuided?: (() => void) | undefined;
   onLoadMore(): void;
 }
 
 function AgentIcon({ provider }: { provider: string | undefined }) {
-  if (provider === "codex") return <OpenAiIcon className="size-4" />;
-  if (provider === "claude") return <ClaudeAiIcon className="size-4" />;
-  if (provider === "agy") return <GeminiBrandIcon className="size-4" />;
-  return <CubeIcon className="size-4" />;
+  switch (provider) {
+    case "codex":
+      return <OpenAiIcon className="size-4" />;
+    case "claude":
+      return <ClaudeAiIcon className="size-4" />;
+    case "agy":
+      return <GeminiBrandIcon className="size-4" />;
+    case "grok":
+      return <GrokBrandIcon className="size-4" />;
+    case "devin":
+      return <DevinProviderLogo className="size-4" />;
+    case "hermes":
+      return <HermesProviderLogo className="size-4" />;
+    case "kiro":
+      return <KiroProviderLogo className="size-4" />;
+    case "dsh":
+      return <DeepSeekBrandIcon className="size-4" />;
+    case "pi":
+      return <PiProviderLogo className="size-4" />;
+    case "cursor":
+      return <CursorProviderLogo className="size-4" />;
+    case "copilot":
+      return <CopilotBrandIcon className="size-4" />;
+    default:
+      return <CubeIcon className="size-4" />;
+  }
 }
 
 /** One row per agent: a computer with two Codex installs shows Codex once, with the best of their states. */
@@ -172,43 +237,142 @@ function agentRows(agents: readonly DeviceSettingsAgent[]) {
   for (const agent of agents) {
     const key = agent.provider ?? agent.name;
     const held = rows.get(key);
-    if (!held || (!held.ready && (agent.ready || (agent.attention && !held.attention))))
-      rows.set(key, agent);
+    if (!held || (!held.ready && agent.ready)) rows.set(key, agent);
   }
   return [...rows.values()];
 }
 
-function Facts({
-  rows,
-  className,
+const deviceIcon = (device: DeviceSettingsItem) =>
+  device.mark ??
+  (device.cloud ? (
+    <CloudIcon className="size-5" />
+  ) : device.commaDevice ? (
+    <CubeIcon className="size-5" />
+  ) : (
+    <MacbookIcon className="size-5" />
+  ));
+
+/**
+ * A list row, a native settings row in height and rule: its mark, its name and what it is, how it
+ * stands, and the way into its page. What needs the person takes the line under the name, whole,
+ * and the trailing edge says only that it needs attention.
+ */
+function ListRow({
+  icon,
+  name,
+  detail,
+  status,
+  tone,
+  pending,
+  attention,
+  attentionLabel,
+  dim,
+  label,
+  onOpen,
 }: {
-  rows: readonly (readonly [string, string])[];
-  className?: string;
+  icon: ReactNode;
+  name: string;
+  detail?: string | undefined;
+  status: string;
+  tone: DeviceSettingsTone;
+  pending?: boolean | undefined;
+  attention?: string | undefined;
+  attentionLabel: string;
+  dim?: boolean;
+  label: string;
+  onOpen(): void;
 }) {
+  const id = useId();
+  const line = attention ?? detail;
   return (
-    <dl className={cx("comma-device-details__list", className)}>
-      {rows.map(([label, value]) => (
-        <div key={label} className="comma-device-details__row">
-          <dt>{label}</dt>
-          <dd>{value}</dd>
-        </div>
-      ))}
-    </dl>
+    <button
+      type="button"
+      className="comma-devices__row"
+      data-slot="device-row"
+      data-dim={dim === true}
+      aria-label={label}
+      aria-describedby={line ? `${id}-line ${id}-state` : `${id}-state`}
+      onClick={onOpen}
+    >
+      <span className="comma-devices__row-icon" aria-hidden="true">
+        {icon}
+      </span>
+      <span className="comma-devices__row-identity">
+        <span className="comma-devices__row-name">{name}</span>
+        {line && (
+          <span
+            id={`${id}-line`}
+            className="comma-devices__row-detail"
+            data-attention={attention ? "true" : undefined}
+          >
+            {line}
+          </span>
+        )}
+      </span>
+      <span className="comma-devices__row-state" id={`${id}-state`}>
+        {attention ? (
+          <span className="comma-devices__row-status" data-tone="warning">
+            {attentionLabel}
+          </span>
+        ) : pending ? (
+          <span className="comma-devices__row-status">
+            <LoadingIndicator label={status} />
+            {status}
+          </span>
+        ) : (
+          <span className="comma-devices__row-status" data-tone={tone}>
+            {status}
+          </span>
+        )}
+      </span>
+      <ChevronRightSmallIcon className="comma-devices__row-chevron size-4" />
+    </button>
   );
 }
 
+const workloadRow = (
+  workload: DeviceSettingsWorkload,
+  openLabel: (name: string) => string,
+  attentionLabel: string
+) => (
+  <ListRow
+    key={`workload:${workload.id}`}
+    icon={<CodeIcon className="size-5" />}
+    name={workload.name}
+    detail={workload.detail}
+    status={workload.status}
+    tone={workload.tone}
+    pending={workload.pending}
+    attention={workload.attention}
+    attentionLabel={attentionLabel}
+    label={openLabel(workload.name)}
+    onOpen={workload.onOpen}
+  />
+);
+
+/** Shells alone in the list's card, where a page shows them without the devices (the sandbox page by itself). */
+export function DeviceSettingsRows({
+  workloads,
+  openLabel,
+  attentionLabel,
+}: {
+  workloads: readonly DeviceSettingsWorkload[];
+  openLabel(name: string): string;
+  /** What a row that needs the person says at its trailing edge. */
+  attentionLabel: string;
+}) {
+  return (
+    <div className="comma-devices__rows">
+      {workloads.map((workload) => workloadRow(workload, openLabel, attentionLabel))}
+    </div>
+  );
+}
+
+/** One agent on a device's page: its mark, name and version, and whether it is there to run. */
 function AgentRow({ agent }: { agent: DeviceSettingsAgent }) {
-  const signIn = agent.signIn;
-  const source = agent.source;
-  // Under the name only what keeps it from working: a failed sign-in, or a problem with an agent in use. A row with a
-  // source always says which account it uses.
-  const below = signIn?.error
-    ? signIn.error
-    : agent.models
-      ? agent.models
-      : (source || !agent.ready) && agent.status
-        ? agent.status
-        : undefined;
+  const facts = agent.models
+    ? agent.models
+    : agent.details?.map(([, value]) => value).join(" · ");
   return (
     <div className="comma-device__agent">
       <span className="comma-device__agent-mark" aria-hidden="true">
@@ -216,406 +380,352 @@ function AgentRow({ agent }: { agent: DeviceSettingsAgent }) {
       </span>
       <span className="comma-device__agent-identity">
         <span className="comma-device__agent-name">{agent.name}</span>
-        {below && (
-          <span
-            className="comma-device__agent-status"
-            data-attention={agent.attention === true || signIn?.error !== undefined}
-            {...(signIn?.error ? { role: "alert" } : {})}
-          >
-            {below}
-            {agent.link && (
-              <>
-                {" "}
-                <Button
-                  className="text-xs"
-                  hierarchy="link-gray"
-                  size="xs"
-                  onPress={agent.link.onPress}
-                >
-                  {agent.link.label}
-                </Button>
-              </>
-            )}
-          </span>
-        )}
+        {facts && <span className="comma-device__agent-facts">{facts}</span>}
+        {agent.note && <span className="comma-device__agent-facts">{agent.note}</span>}
       </span>
-      {signIn && (
-        <Button
-          className={deviceSettingsButtonClassName}
-          hierarchy="secondary-gray"
-          size="sm"
-          disabled={signIn.pending}
-          aria-busy={signIn.busy}
-          {...(signIn.busy
-            ? { iconLeading: <LoadingCircleIcon className="size-4 animate-spin" /> }
-            : {})}
-          onPress={signIn.onPress}
-        >
-          {signIn.label}
-        </Button>
-      )}
-      {source && (
-        <SettingsControlView
-          label={source.label}
-          control={{
-            type: "dropdown",
-            ariaLabel: source.label,
-            disabled: source.disabled,
-            placeholder: source.placeholder,
-            ...(source.value === undefined ? {} : { value: source.value }),
-            items: source.items.map((item) => ({ id: item.id, label: item.label })),
-            onChange: (id) => {
-              if (id !== source.value) source.onChange(id);
-            },
-          }}
-        />
+      {agent.status && (
+        <span className="comma-device__agent-status" data-ready={agent.ready}>
+          {agent.status}
+        </span>
       )}
     </div>
   );
 }
 
 /**
- * What keeps the agents section from saying how its agents stand (a failed read, a failed check): a row as an agent's,
- * its mark the error's, its words in the row's name column, and its retry where a row has its control.
+ * A device's own page, as a first-time reader needs it: its name and whether
+ * it is online up top, what keeps it from Tasks if anything, how far agents
+ * may go on it, the coding agents it has, what it hosts, and its rename and
+ * removal. Its hardware and how this app reaches it stay folded at the end.
  */
-function ProblemRow({
-  label,
-  retryLabel,
-  disabled,
-  onRetry,
+function DevicePage({
+  device,
+  props,
 }: {
-  label: string;
-  retryLabel: string;
-  disabled?: boolean | undefined;
-  onRetry(): void;
+  device: DeviceSettingsItem;
+  props: DeviceSettingsProps;
 }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    heading.current?.focus();
+  }, [device.id]);
+  const check = device.runtimeCheck;
+  const showAgents =
+    !device.commaDevice &&
+    !(device.emptyAgentsLabel === null && !device.agents.length && !check);
+  // What it is, once: its badge, then the list's line where that says more.
+  const subtitle = [
+    ...new Set([
+      device.badge,
+      device.detail ?? (device.local ? props.localLabel : undefined),
+    ]),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const levels = props.accessLevels;
+  // What few readers need: how this app reaches it, then its hardware and identity.
+  const facts: [string, string][] = [
+    ...(device.link ? [[props.connectionLabel, device.link] as [string, string]] : []),
+    ...(device.metadata ?? []).map(
+      ([label, value]) => [label, value] as [string, string]
+    ),
+  ];
   return (
-    <div className="comma-device__agent comma-device__problem" role="alert">
-      <span className="comma-device__agent-mark" aria-hidden="true">
-        <ExclamationTriangleIcon className="size-4" />
-      </span>
-      <span className="comma-device__problem-label">{label}</span>
-      <Button
-        className="shrink-0"
-        hierarchy="secondary-gray"
-        size="sm"
-        {...(disabled ? { disabled } : {})}
-        onPress={onRetry}
-      >
-        {retryLabel}
-      </Button>
-    </div>
+    <DeviceSettingsDetail
+      title={device.name}
+      subtitle={subtitle}
+      icon={deviceIcon(device)}
+      status={{
+        label: device.status,
+        tone: device.connected ? "good" : "neutral",
+        loading: device.loading === true,
+      }}
+      titleAction={
+        device.actions?.length
+          ? device.actions.map((action) => (
+              <Button
+                key={action.id}
+                className={deviceSettingsButtonClassName}
+                hierarchy="secondary-gray"
+                size="sm"
+                onPress={action.onAction}
+              >
+                {action.label}
+              </Button>
+            ))
+          : undefined
+      }
+      banner={device.notice ? <SettingsBanner title={device.notice} /> : undefined}
+      backLabel={props.backLabel}
+      onBack={() => props.onOpen(undefined)}
+      headingRef={heading}
+      screen="device"
+    >
+      {device.access && (
+        // The card names the setting itself, so no heading repeats it over the card.
+        <DeviceSettingsSection title="" label={props.accessLabel}>
+          <div className="compute-panel">
+            <DeviceSettingsRow
+              title={props.accessLabel}
+              description={levels[device.access.level].description}
+              action={
+                <SettingsControlView
+                  label={props.accessLabel}
+                  control={{
+                    type: "dropdown",
+                    ariaLabel: `${device.name} ${props.accessLabel}`,
+                    disabled: device.access.disabled,
+                    value: device.access.level,
+                    items: (["off", "read", "full"] as const).map((level) => ({
+                      id: level,
+                      label: levels[level].label,
+                      subtitle: levels[level].description,
+                    })),
+                    onChange: (id) => {
+                      const level = id as DeviceAccessLevel;
+                      if (device.access && level !== device.access.level)
+                        device.access.onChange(level);
+                    },
+                  }}
+                />
+              }
+            />
+          </div>
+        </DeviceSettingsSection>
+      )}
+      {showAgents && (
+        <DeviceSettingsSection
+          title={props.agentsLabel}
+          labelled
+          action={
+            check ? (
+              <Button
+                // It keeps the header's 24px line: the 28px button hangs 2px past it each way.
+                className={cx(deviceSettingsButtonClassName, "-my-xxs")}
+                hierarchy="secondary-gray"
+                size="sm"
+                disabled={check.pending || check.disabled}
+                aria-busy={check.pending}
+                iconLeading={
+                  check.pending ? (
+                    <LoadingIndicator label={check.label} />
+                  ) : (
+                    <ReloadIcon className="size-3.5" />
+                  )
+                }
+                onPress={check.onCheck}
+              >
+                {check.label}
+              </Button>
+            ) : undefined
+          }
+        >
+          <div className="compute-panel comma-device__agents">
+            {check?.error && (
+              <div className="comma-device__agent comma-device__problem" role="alert">
+                <span className="comma-device__agent-mark" aria-hidden="true">
+                  <ExclamationTriangleIcon className="size-4" />
+                </span>
+                <span className="comma-device__problem-label">{check.error}</span>
+              </div>
+            )}
+            {!device.agents.length && device.emptyAgentsLabel !== null && (
+              <p className="comma-device__empty">
+                {device.connected
+                  ? (device.emptyAgentsLabel ?? props.emptyAgentsLabel)
+                  : device.status}
+              </p>
+            )}
+            {agentRows(device.agents).map((agent) => (
+              <AgentRow key={agent.id} agent={agent} />
+            ))}
+          </div>
+        </DeviceSettingsSection>
+      )}
+      {device.content}
+      {device.manage?.length ? (
+        <DeviceSettingsSection title={props.manageLabel} labelled>
+          <div className="compute-panel">
+            {device.manage.map((entry) => (
+              <DeviceSettingsRow
+                key={entry.id}
+                title={entry.label}
+                description={entry.description}
+                // A row's control, as Access's above it and every settings row's: one height and one
+                // destructive style across the settings pages.
+                action={
+                  <SettingsControlView
+                    label={entry.label}
+                    control={{
+                      type: "button",
+                      label: entry.label,
+                      ariaLabel: `${entry.label} ${device.name}`,
+                      ...(entry.destructive ? { tone: "danger" as const } : {}),
+                      onPress: entry.onAction,
+                    }}
+                  />
+                }
+              />
+            ))}
+          </div>
+        </DeviceSettingsSection>
+      ) : null}
+      {facts.length ? (
+        <div className="compute-section">
+          <SettingsDisclosure title={props.deviceLabel}>
+            <div className="compute-inset">
+              <DeviceSettingsFacts rows={facts} />
+            </div>
+          </SettingsDisclosure>
+        </div>
+      ) : null}
+      {props.error && (
+        <p role="alert" className="compute-error">
+          {props.error}
+        </p>
+      )}
+    </DeviceSettingsDetail>
   );
 }
 
-/** Nothing for the agents section to say: none, and none to be said of (`emptyAgentsLabel` null). */
-const quietAgents = (device: DeviceSettingsItem) =>
-  device.emptyAgentsLabel === null &&
-  !device.agents.length &&
-  !device.notice &&
-  !device.runtimeCheck &&
-  !device.agentsProblem;
-
-/** The computer's access: a row like an agent's, its choice the same control as a settings row's (Language, say). */
-function AccessRow({
-  device,
-  access,
-  label,
-  levels,
-}: {
-  device: string;
-  access: NonNullable<DeviceSettingsItem["access"]>;
-  label: string;
-  levels: DeviceSettingsProps["accessLevels"];
-}) {
+/**
+ * The Add dialog's other ways in, folded under one quiet row: most people add
+ * a computer with the command above it, and the rest is there when asked for.
+ */
+function MoreOptions({ label, children }: { label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const contentId = useId();
   return (
-    <div className="comma-device__agent comma-device__access">
-      <span className="comma-device__agent-mark" aria-hidden="true">
-        <ShieldCheckIcon className="size-4" />
-      </span>
-      <span className="comma-device__agent-name">{label}</span>
-      <SettingsControlView
-        label={label}
-        control={{
-          type: "dropdown",
-          ariaLabel: `${device} ${label}`,
-          disabled: access.disabled,
-          value: access.level,
-          items: (["off", "read", "full"] as const).map((level) => ({
-            id: level,
-            label: levels[level].label,
-            subtitle: levels[level].description,
-          })),
-          onChange: (id) => {
-            const level = id as DeviceAccessLevel;
-            if (level !== access.level) access.onChange(level);
-          },
-        }}
-      />
+    <div className="flex flex-col gap-md" data-slot="device-add-more">
+      <button
+        type="button"
+        aria-controls={contentId}
+        aria-expanded={open}
+        // A 44px target that keeps its quiet one-line look: the padding hangs past its neighbours.
+        className="-mx-xs -my-lg flex w-fit cursor-pointer items-center gap-xs rounded-sm px-xs py-lg text-sm text-tertiary outline-none transition-colors duration-[var(--motion-duration-state-change)] ease-out hover:text-secondary focus-visible:ring-2 focus-visible:ring-brand"
+        onClick={() => setOpen((shown) => !shown)}
+      >
+        {label}
+        <ChevronDownIcon
+          aria-hidden="true"
+          className={cx(
+            "size-4 transition-transform duration-[var(--motion-duration-disclosure-turn)] ease-out motion-reduce:transition-none",
+            open && "rotate-180"
+          )}
+        />
+      </button>
+      <div id={contentId} className="flex flex-col gap-md" hidden={!open}>
+        {children}
+      </div>
     </div>
   );
 }
 
 export function DeviceSettings(props: DeviceSettingsProps) {
-  const [detailsId, setDetailsId] = useState<string>();
   const [adding, setAdding] = useState(false);
   const all = [...props.devices, ...(props.cloud ? [props.cloud] : [])];
-  const selected = all.find((device) => device.id === detailsId);
-  // The local computer is always open; others fold to one line while offline.
-  const open = props.devices.filter((device) => device.local || device.connected);
+  const opened = all.find((device) => device.id === props.openId);
+  // This computer first, then the others online, the Cloud VM, what runs on them, and the offline ones last.
+  const online = props.devices.filter((device) => device.local || device.connected);
   const offline = props.devices.filter((device) => !device.local && !device.connected);
-  const header = (device: DeviceSettingsItem) => (
-    <div className="comma-device__header">
-      <span className="comma-device__icon">
-        {device.mark ??
-          (device.commaDevice ? (
-            <CubeIcon className="size-5" />
-          ) : (
-            <DevicesIcon className="size-5" />
-          ))}
-      </span>
-      <div className="comma-device__identity">
-        <div className="comma-device__name">
-          <h3>{device.name}</h3>
-          {device.local && (
-            <span className="comma-device__local">{props.localLabel}</span>
-          )}
-          {device.badge && <span className="comma-device__local">{device.badge}</span>}
-        </div>
-        {device.detail && <p>{device.detail}</p>}
-      </div>
-      <div className="comma-device__trailing">
-        {device.loading && (
-          <span className="comma-device__connection">
-            <LoadingIndicator label={device.status} />
-          </span>
-        )}
-        <span className="comma-device__menu">
-          <MenuTrigger>
-            <Button
-              className={deviceSettingsMenuClassName}
-              hierarchy="tertiary-gray"
-              size="xs"
-              iconOnly
-              iconLeading={<MoreHorizontalIcon />}
-              aria-label={props.moreLabel(device.name)}
-            />
-            <MenuPopover placement="bottom end">
-              <Menu aria-label={props.moreLabel(device.name)}>
-                <MenuItem id="details" onAction={() => setDetailsId(device.id)}>
-                  {props.detailsLabel}
-                </MenuItem>
-                {(device.menu ?? []).map((entry) => (
-                  <MenuItem
-                    key={entry.id}
-                    id={entry.id}
-                    {...(entry.destructive ? { tone: "destructive" as const } : {})}
-                    onAction={entry.onAction}
-                  >
-                    {entry.label}
-                  </MenuItem>
-                ))}
-              </Menu>
-            </MenuPopover>
-          </MenuTrigger>
-        </span>
-      </div>
-    </div>
-  );
-  const card = (device: DeviceSettingsItem) => (
-    <article
+  const deviceRow = (device: DeviceSettingsItem) => (
+    <ListRow
       key={device.id}
-      aria-label={device.name}
-      className="comma-device"
-      data-slot="device-card"
-      data-connected={device.connected}
-    >
-      {header(device)}
-      {!device.commaDevice && !quietAgents(device) && (
-        <section className="comma-device__section" aria-label={props.agentsLabel}>
-          {device.runtimeCheck?.pending && (
-            <p className="comma-device__note">{device.runtimeCheck.label}</p>
-          )}
-          {device.runtimeCheck?.error && (
-            <ProblemRow
-              label={device.runtimeCheck.error}
-              retryLabel={device.runtimeCheck.label}
-              disabled={device.runtimeCheck.disabled}
-              onRetry={device.runtimeCheck.onCheck}
-            />
-          )}
-          {device.notice && (
-            <p className="comma-device__note" data-attention="true">
-              {device.notice}
-            </p>
-          )}
-          {/* As a failed runtime check: a row of this section, with its retry. */}
-          {device.agentsProblem && (
-            <ProblemRow
-              label={device.agentsProblem.label}
-              retryLabel={device.agentsProblem.retryLabel}
-              onRetry={device.agentsProblem.onRetry}
-            />
-          )}
-          {device.connected &&
-            !device.agents.length &&
-            device.emptyAgentsLabel !== null && (
-              <p className="comma-device__note">
-                {device.emptyAgentsLabel ?? props.emptyAgentsLabel}
-              </p>
-            )}
-          {/* A row says nothing about an agent that works; only what keeps it from working. */}
-          {agentRows(device.agents).map((agent) => (
-            <AgentRow key={agent.id} agent={agent} />
-          ))}
-        </section>
-      )}
-      {/* Agents and access are the station's; the sandbox (the VMM) is a part of its own, after a divider. */}
-      {device.access && (
-        <AccessRow
-          device={device.name}
-          access={device.access}
-          label={props.accessLabel}
-          levels={props.accessLevels}
-        />
-      )}
-      {device.content && <div className="comma-device__sandbox">{device.content}</div>}
-    </article>
+      icon={deviceIcon(device)}
+      name={device.name}
+      detail={device.detail}
+      status={device.status}
+      tone={device.connected ? "good" : "neutral"}
+      pending={device.loading}
+      attention={device.attention}
+      attentionLabel={props.attentionLabel}
+      dim={!device.connected && !device.local && !device.loading}
+      label={props.openLabel(device.name)}
+      onOpen={() => props.onOpen(device.id)}
+    />
   );
+  const rows = [
+    ...online.map(deviceRow),
+    ...(props.cloud ? [deviceRow(props.cloud)] : []),
+    ...(props.workloads ?? []).map((workload) =>
+      workloadRow(workload, props.openLabel, props.attentionLabel)
+    ),
+    ...offline.map(deviceRow),
+  ];
   return (
     <div className="comma-devices" data-slot="device-settings">
-      <ScrollArea
-        className="min-h-0 flex-1"
-        viewportClassName="h-full"
-        edgeEffect="mask"
-        orientation="vertical"
-        scrollbarVisibility="hover"
-      >
-        {/* The title is part of the page and scrolls with the list. */}
-        <div className="comma-devices__column">
-          <header className="comma-devices__header">
-            <h1>{props.title}</h1>
-            <Button
-              className={cx(deviceSettingsButtonClassName, "pl-md")}
-              iconLeading={<PlusSmallIcon className="size-4" />}
-              hierarchy="secondary-gray"
-              size="sm"
-              disabled={props.addDisabled === true}
-              onPress={() => setAdding(true)}
-            >
-              {props.addLabel}
-            </Button>
-          </header>
-          <div className="comma-devices__list">
-            {/* A later page shows its progress at the end of the list. */}
-            {props.loading && !props.hasMore && (
-              <output className="comma-devices__notice">{props.loadingLabel}</output>
-            )}
-            {props.error && (
-              <p className="comma-devices__notice text-error-primary" role="alert">
-                {props.error}
-              </p>
-            )}
-            {!props.loading && !props.error && !props.devices.length && (
-              <p className="comma-devices__notice">{props.emptyLabel}</p>
-            )}
-            <div className="comma-devices__grid">{open.map(card)}</div>
-          </div>
-          {offline.length > 0 && (
-            <section
-              className="comma-devices__list"
-              aria-label={props.offlineLabel(offline.length)}
-            >
-              <h2 className="comma-devices__summary">
-                {props.offlineLabel(offline.length)}
-              </h2>
-              <div className="comma-devices__offline">
-                {offline.map((device) => (
-                  <article
-                    key={device.id}
-                    aria-label={device.name}
-                    className="comma-device__row"
-                    data-slot="device-card"
-                    data-connected={false}
-                  >
-                    {header(device)}
-                  </article>
-                ))}
-              </div>
-            </section>
-          )}
-          {props.cloud && (
-            <section className="comma-devices__list" aria-label={props.cloudLabel}>
-              <h2 className="comma-devices__summary">{props.cloudLabel}</h2>
-              <div className="comma-devices__grid">{card(props.cloud)}</div>
-            </section>
-          )}
-          {props.children}
-          <ScrollAreaLoadMore
-            className="comma-devices__pagination"
-            failed={props.error !== undefined}
-            hasMore={props.hasMore === true}
-            loading={props.loading}
-            onLoadMore={props.onLoadMore}
-          />
-        </div>
-      </ScrollArea>
-      {selected && (
-        <Dialog
-          isOpen
-          showCloseButton
-          title={selected.name}
-          onOpenChange={(isOpen) => {
-            if (!isOpen) setDetailsId(undefined);
-          }}
+      {opened ? (
+        <DevicePage device={opened} props={props} />
+      ) : (
+        <ScrollArea
+          className="min-h-0 flex-1"
+          viewportClassName="h-full"
+          edgeEffect="mask"
+          orientation="vertical"
+          scrollbarVisibility="hover"
         >
-          {/* Each fact a label and its value; the agents one list each, under their name. */}
-          <div className="comma-device-details">
-            {selected.metadata?.length ? (
-              <section aria-label={props.deviceLabel}>
-                <h3>{props.deviceLabel}</h3>
-                <Facts
-                  rows={selected.metadata}
-                  className="comma-device-details__facts"
-                />
-              </section>
-            ) : null}
-            {selected.agents.length > 0 && (
-              <section aria-label={props.agentsLabel}>
-                <h3>{props.agentsLabel}</h3>
-                {selected.agents.map((agent) => (
-                  <div key={agent.id} className="comma-device-details__group">
-                    <div className="comma-device-details__head">
-                      <span>{agent.name}</span>
-                      {agent.status && (
-                        <span className="comma-device-details__status">
-                          {agent.status}
-                        </span>
-                      )}
-                    </div>
-                    {agent.note && (
-                      <p className="comma-device-details__note">{agent.note}</p>
-                    )}
-                    {agent.details?.length ? <Facts rows={agent.details} /> : null}
-                  </div>
-                ))}
-              </section>
-            )}
+          {/* The title is part of the page and scrolls with the list. */}
+          <div className="comma-devices__column">
+            <header className="comma-devices__header">
+              <h1>{props.title}</h1>
+              <SettingsAddButton
+                label={props.addLabel}
+                disabled={props.addDisabled === true}
+                onPress={() => setAdding(true)}
+              />
+              {props.description ? (
+                <p className="comma-devices__description">{props.description}</p>
+              ) : null}
+            </header>
+            <div className="comma-devices__list">
+              {/* A later page shows its progress at the end of the list. */}
+              {props.loading && !props.hasMore && !rows.length && (
+                <output className="comma-devices__notice">{props.loadingLabel}</output>
+              )}
+              {props.error && (
+                <p className="comma-devices__notice" role="alert">
+                  {props.error}
+                </p>
+              )}
+              {!props.loading && !props.error && !rows.length && (
+                <p className="comma-devices__notice">{props.emptyLabel}</p>
+              )}
+              {rows.length > 0 && <div className="comma-devices__rows">{rows}</div>}
+              {props.workloadsFooter}
+            </div>
+            {props.children}
+            <ScrollAreaLoadMore
+              className="comma-devices__pagination"
+              failed={props.error !== undefined}
+              hasMore={props.hasMore === true}
+              loading={props.loading}
+              onLoadMore={props.onLoadMore}
+            />
           </div>
-          {props.error && (
-            <p role="alert" className="mt-lg text-sm text-error-primary">
-              {props.error}
-            </p>
-          )}
-        </Dialog>
+        </ScrollArea>
       )}
       {adding && (
         <Dialog
           isOpen
-          showCloseButton
           title={props.addLabel}
+          {...(props.addDescription ? { description: props.addDescription } : {})}
           onOpenChange={setAdding}
           actions={[
+            // Help from the Router where one can be asked, opposite Close.
+            ...(props.onGuided
+              ? [
+                  {
+                    label: props.guidedLabel,
+                    hierarchy: "tertiary-gray" as const,
+                    leading: true,
+                    disabled: props.guidedDisabled === true,
+                    onPress: () => {
+                      setAdding(false);
+                      props.onGuided?.();
+                    },
+                  },
+                ]
+              : []),
             {
               label: props.closeLabel,
               hierarchy: "secondary-gray",
@@ -623,20 +733,17 @@ export function DeviceSettings(props: DeviceSettingsProps) {
             },
           ]}
         >
-          <div className="flex flex-col gap-lg">
+          <div className="flex flex-col gap-xl">
             {typeof props.addContent === "function"
               ? props.addContent(() => setAdding(false))
               : props.addContent}
-            <Button
-              hierarchy="secondary-gray"
-              disabled={props.guidedDisabled === true}
-              onPress={() => {
-                setAdding(false);
-                props.onGuided();
-              }}
-            >
-              {props.guidedLabel}
-            </Button>
+            {props.addOptions ? (
+              <MoreOptions label={props.moreOptionsLabel}>
+                {typeof props.addOptions === "function"
+                  ? props.addOptions(() => setAdding(false))
+                  : props.addOptions}
+              </MoreOptions>
+            ) : null}
           </div>
         </Dialog>
       )}

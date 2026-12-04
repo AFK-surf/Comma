@@ -113,6 +113,7 @@ defmodule Comma.Data.TaskCollaborator do
     field(:guest_name, :string)
     field(:status, :string)
     field(:decided_at, :utc_datetime_usec)
+    field(:open_membership, :boolean, default: false)
 
     timestamps(
       type: :utc_datetime_usec,

@@ -712,7 +712,10 @@ defmodule SalixAgent.RoundConfig do
     %{
       privacy_cft_policy: policy,
       privacy_cft_scope:
-        if(policy == :unbound, do: %{}, else: Map.take(scope, ~w(provider connect_id chat_id)))
+        if(policy == :unbound,
+          do: %{},
+          else: Map.take(scope, SalixAgent.PrivacyCftPolicy.scope_keys())
+        )
     }
   end
 

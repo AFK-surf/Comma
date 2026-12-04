@@ -11,7 +11,9 @@ import { Effect } from "effect";
 import { checkConfig } from "../src/accounts/check.ts";
 import { MachineLogins } from "../src/accounts/machine.ts";
 import { checkProfile } from "../src/accounts/profiles.ts";
-import { keptTranscriptPath } from "../src/agents/acp.ts";
+import { failureOf, keptTranscriptPath } from "../src/agents/acp.ts";
+import { runtimeLabel } from "../src/agents/runtime.ts";
+import { tr } from "../src/ops/i18n.ts";
 import {
   CopilotDriver,
   copilotChatModels,
@@ -683,6 +685,35 @@ writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkg, version: ve
     } finally {
       await updates.close();
       await new Promise<void>((resolve) => registry.close(() => resolve()));
+    }
+  });
+
+  test("failureOf classifies missing API key errors as auth", () => {
+    assert.equal(
+      failureOf("No API key found for the selected model.\n\nUse /login to log into a provider via OAuth or API key."),
+      "auth",
+    );
+    assert.equal(failureOf("Missing API key for provider"), "auth");
+    assert.equal(failureOf("Model not found: unknown-model"), "model");
+  });
+
+  test("checkProfile reports localized notInstalled for missing CLI runtimes", async () => {
+    const emptyRoot = join(data, "missing-cli-check");
+    const emptyBin = join(emptyRoot, "bin");
+    const emptyHome = join(emptyRoot, "home");
+    mkdirSync(emptyBin, { recursive: true });
+    mkdirSync(join(emptyHome, ".dsh"), { recursive: true });
+    writeFileSync(join(emptyHome, ".dsh", "auth.json"), JSON.stringify({ accessToken: "stale-tok", email: "lin@example.com" }));
+    mkdirSync(join(emptyHome, ".pi", "agent"), { recursive: true });
+    writeFileSync(join(emptyHome, ".pi", "agent", "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "sk-stale" } }));
+
+    const env: Record<string, string> = { PATH: emptyBin, HOME: emptyHome };
+    for (const rt of ["agy", "grok", "devin", "hermes", "kiro", "dsh", "pi"] as const) {
+      for (const lang of ["en", "zh"] as const) {
+        const res = await checkProfile({ runtime: rt, kind: "subscription", key: "", via: {}, home: emptyHome, env, machine: true, lang });
+        assert.equal(res.state, "failed", `${rt} (${lang}) should fail when CLI is missing`);
+        assert.equal(res.detail, tr(lang, "station.machine.notInstalled", { name: runtimeLabel(rt) }), `${rt} (${lang}) localized notInstalled`);
+      }
     }
   });
 });

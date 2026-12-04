@@ -49,6 +49,8 @@ export type TaskViewModel = TaskWorkspaceTask & {
   requestedBy?: ProductInboxItem["requestedBy"];
   /** Set on a Task together: the people it was started with, whose faces its card wears. */
   together?: readonly string[] | undefined;
+  /** A Task together: how many people it has, its host included, where `together` names only the first. */
+  togetherCount?: number | undefined;
   /** Set on a Loop Task only: its cards wear the Loops chip. */
   loop?: TaskLoop | undefined;
   /** When the Task's latest run started (Unix milliseconds); absent for a Task from before it was kept. */
@@ -247,6 +249,7 @@ function toTaskViewModel(
     clientPlatform: item.clientPlatform,
     ...(item.requestedBy ? { requestedBy: item.requestedBy } : {}),
     ...(item.together ? { together: item.together } : {}),
+    ...(item.togetherCount === undefined ? {} : { togetherCount: item.togetherCount }),
     loop: item.loop,
     ...(loopStop === undefined ? {} : { loopStop }),
     ...(loopStanding === undefined ? {} : { loopStanding }),
@@ -288,6 +291,7 @@ function sameTaskViewModel(a: TaskViewModel, b: TaskViewModel): boolean {
     a.requestedBy?.name === b.requestedBy?.name &&
     a.requestedBy?.avatar?.revision === b.requestedBy?.avatar?.revision &&
     a.together?.join(",") === b.together?.join(",") &&
+    a.togetherCount === b.togetherCount &&
     (a.labels === b.labels ||
       (a.labels !== undefined &&
         b.labels !== undefined &&

@@ -26,7 +26,7 @@ defmodule CommaWeb.CmftMcpToken do
 
   The token also signs the `source_message_ids` of the input its dispatch
   carried. Threat: a machine cannot name an input Comma never delivered to
-  its Session, but among the Session's unacknowledged inputs (several people's,
+  its Session, but among the Session's inputs (several people's,
   in a Router's continuous Session) it could pick another person's message,
   and act with that person's credentials and sign-ins or send Task requests
   for them. Comma's dispatch is the only authority for these ids:
@@ -47,6 +47,24 @@ defmodule CommaWeb.CmftMcpToken do
   only while Comma's stored thread mapping still names this token's machine
   and Project. A token without the claim reports no CMFT request.
 
+  A token also carries the trusted origin of the input it signs (`origin`,
+  as the dispatch frame's `metadata.trusted_origin`) and the Session's
+  `platform`, when the dispatch has them. They are not a second authority:
+  the same dispatch that signs `source_message_ids` read them from the same
+  input, and `CommaWeb.StationMcp` uses them only for those signed ids, so a
+  tool call resolves the input's provenance without reading the Session
+  (`SalixAgent.ExternalToolCall`). An origin is carried whole or not at all
+  (tools read the person's whole message from it). A token without one
+  (signed before it existed, or a long message's that would exceed 4 KiB)
+  resolves it from the input's dedupe row instead, whole.
+
+  The signed ids stay bound for the token's whole life: the Session
+  acknowledging the input (an external turn's end) does not end them. The
+  dispatch, the machine and the live Project, binding and role checks are
+  the authority, not the Session's read position, so a call never reads the
+  Session to decide it, and a long Worker turn keeps its person and reply
+  place.
+
   The signing key is derived from the Comma auth secret under its own purpose.
   The TTL is 24 hours so a long Worker turn never fails mid-way; revocation
   does not wait for it, because binding, mode and role are checked live on
@@ -62,6 +80,7 @@ defmodule CommaWeb.CmftMcpToken do
   @targets ~w(device_id station_id)a
   @max_source_ids 50
   @max_source_id_bytes 256
+  @context_claims [:origin, :platform]
 
   @type claims :: %{
           tenant_id: String.t(),
@@ -74,12 +93,16 @@ defmodule CommaWeb.CmftMcpToken do
           station_id: String.t() | nil,
           source_message_ids: [String.t()] | nil,
           srq_id: String.t() | nil,
-          thread_key: String.t() | nil
+          thread_key: String.t() | nil,
+          origin: map() | nil,
+          platform: String.t() | nil
         }
 
   @doc """
   Signs `claims`; `{:ok, token, expires_at_unix_seconds}`. `source_message_ids`
-  (the dispatched input's ids, at most 50) defaults to none.
+  (the dispatched input's ids, at most 50) defaults to none. `origin` and
+  `platform` are left out when absent; `origin` is dropped when the token
+  would exceed 4 KiB, and `platform` too when it still would.
   """
   @spec sign(claims(), keyword()) :: {:ok, String.t(), integer()} | {:error, term()}
   def sign(claims, opts \\ []) when is_map(claims) do
@@ -89,20 +112,43 @@ defmodule CommaWeb.CmftMcpToken do
 
     with {:ok, key} <- key(),
          {:ok, payload} <- payload(claims, []) do
-      token =
-        Plug.Crypto.sign(key, @salt, Map.put(payload, :exp, exp),
+      sign_payload = fn payload ->
+        Plug.Crypto.sign(key, @salt, Map.put(compact(payload), :exp, exp),
           signed_at: now * 1000,
           max_age: ttl
         )
+      end
+
+      # An origin is carried whole or not at all: a tool reads the person's
+      # whole message from it (a Meet link at its end). One that does not fit
+      # is left out, and the input's dedupe row gives it whole.
+      token =
+        [
+          payload,
+          %{payload | origin: nil},
+          %{payload | origin: nil, platform: nil}
+        ]
+        |> Enum.reduce_while(nil, fn candidate, _ ->
+          token = sign_payload.(candidate)
+          if byte_size(token) <= @max_token_bytes, do: {:halt, token}, else: {:cont, token}
+        end)
 
       {:ok, token, exp}
     end
   end
 
+  # The optional context claims are left out of the signed term when absent.
+  defp compact(payload) do
+    Enum.reduce(@context_claims, payload, fn key, acc ->
+      if is_nil(Map.get(acc, key)), do: Map.delete(acc, key), else: acc
+    end)
+  end
+
   @doc """
   Verifies a bearer token; `{:ok, claims}` or `{:error, :invalid_token}`. A
   token signed before the `source_message_ids` claim existed verifies with
-  `source_message_ids: nil` (bound to no input).
+  `source_message_ids: nil` (bound to no input); one signed before `origin`
+  and `platform` existed verifies with them `nil`.
   """
   @spec verify(String.t()) :: {:ok, claims()} | {:error, :invalid_token | :not_configured}
   def verify(token) when is_binary(token) and byte_size(token) <= @max_token_bytes do
@@ -148,6 +194,18 @@ defmodule CommaWeb.CmftMcpToken do
 
     request = {fetch.(:srq_id), fetch.(:thread_key)}
 
+    origin =
+      case fetch.(:origin) do
+        %{} = origin when map_size(origin) > 0 -> origin
+        _ -> nil
+      end
+
+    platform =
+      case fetch.(:platform) do
+        p when is_binary(p) and p != "" and byte_size(p) <= @max_source_id_bytes -> p
+        _ -> nil
+      end
+
     cond do
       not valid_request?(request) ->
         {:error, :invalid_claims}
@@ -171,7 +229,9 @@ defmodule CommaWeb.CmftMcpToken do
          |> Map.merge(%{
            source_message_ids: sources,
            srq_id: elem(request, 0),
-           thread_key: elem(request, 1)
+           thread_key: elem(request, 1),
+           origin: origin,
+           platform: platform
          })}
     end
   end

@@ -24,7 +24,8 @@ PUBLIC_KEYS = (*PUBLIC_DEFAULTS, "ASC_ISSUER_ID")
 LEGACY_KEYS = ("IOS_XCODE_PATH",)
 API_KEYS = ("ASC_PRIVATE_KEY_B64",)
 SIGNING_KEYS = ("IOS_DISTRIBUTION_P12_B64", "IOS_DISTRIBUTION_P12_PASSWORD",
-                "IOS_APP_PROFILE_B64", "IOS_ACTIVITY_PROFILE_B64", "IOS_WATCH_PROFILE_B64", "IOS_WATCH_WIDGETS_PROFILE_B64")
+                "IOS_APP_PROFILE_B64", "IOS_ACTIVITY_PROFILE_B64", "IOS_SHARE_PROFILE_B64",
+                "IOS_WATCH_PROFILE_B64", "IOS_WATCH_WIDGETS_PROFILE_B64")
 SECRET_KEYS = (*API_KEYS, *SIGNING_KEYS)
 AMBIENT_KEYS = (*SECRET_KEYS, SECRET_NAME, "ASC_PRIVATE_KEY", "ASC_PRIVATE_KEY_PATH")
 
@@ -104,6 +105,7 @@ def pack(arguments):
     files = {"ASC_PRIVATE_KEY_B64": "api.p8", "IOS_DISTRIBUTION_P12_B64": "distribution.p12",
              "IOS_APP_PROFILE_B64": "app.mobileprovision",
              "IOS_ACTIVITY_PROFILE_B64": "activity.mobileprovision",
+             "IOS_SHARE_PROFILE_B64": "share.mobileprovision",
              "IOS_WATCH_PROFILE_B64": "watch.mobileprovision",
              "IOS_WATCH_WIDGETS_PROFILE_B64": "watch-widgets.mobileprovision"}
     for key, filename in files.items():

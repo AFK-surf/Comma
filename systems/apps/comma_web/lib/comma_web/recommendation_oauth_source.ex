@@ -46,7 +46,11 @@ defmodule CommaWeb.RecommendationOAuthSource do
            }) do
       {:ok, token, binding["connection_id"]}
     else
-      _ -> {:error, :oauth_source_unavailable}
+      {:error, {:missing_oauth, "OAuth connection requires reauthorization"}} ->
+        {:error, :reauthorization_required}
+
+      _ ->
+        {:error, :oauth_source_unavailable}
     end
   end
 
@@ -404,9 +408,17 @@ defmodule CommaWeb.RecommendationOAuthSource do
            }
          }) do
       # The pinned connection goes with the token, so a refusal marks it.
-      {:ok, %{"TOKEN" => token}} -> {:ok, {token, identity["connection_id"]}}
-      {:error, _} = error -> error
-      _ -> {:error, :member_source_changed}
+      {:ok, %{"TOKEN" => token}} ->
+        {:ok, {token, identity["connection_id"]}}
+
+      {:error, {:missing_oauth, "OAuth connection requires reauthorization"}} ->
+        {:error, :reauthorization_required}
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :member_source_changed}
     end
   end
 
@@ -970,6 +982,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
     |> RecommendationSourceQuote.put(
       title: item["title"],
       author: get_in(comment, ["user", "login"]),
+      author_avatar_url: get_in(comment, ["user", "avatar_url"]),
       body: {:markdown, comment["body"] || item["body"]}
     )
   end

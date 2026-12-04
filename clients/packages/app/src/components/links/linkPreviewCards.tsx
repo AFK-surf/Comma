@@ -107,6 +107,21 @@ export function LinkPreviewCard({
   }
 }
 
+function siteNameRepeatsDestination(
+  siteName: string,
+  href: string,
+  destination: string
+) {
+  const normalizedSite = normalizeLinkDestination(siteName);
+  if (!normalizedSite) return true;
+  if (normalizedSite === normalizeLinkDestination(destination)) return true;
+  try {
+    return normalizedSite === normalizeLinkDestination(new URL(href).host);
+  } catch {
+    return false;
+  }
+}
+
 function WebPagePreviewCard({
   preview,
 }: {
@@ -114,6 +129,26 @@ function WebPagePreviewCard({
 }) {
   const [failedImage, setFailedImage] = useState<string>();
   const [failedIcon, setFailedIcon] = useState<string>();
+  const siteName = preview.siteName.trim();
+  const title = preview.title.trim();
+  const description = preview.description?.trim() ?? "";
+  const destination = describeLinkDestination(preview.href);
+  const showSiteMeta =
+    Boolean(siteName) &&
+    !siteNameRepeatsDestination(siteName, preview.href, destination) &&
+    siteName.toLowerCase() !== title.toLowerCase();
+  const showDescription =
+    Boolean(description) && description.toLowerCase() !== title.toLowerCase();
+  const icon =
+    preview.icon && preview.icon !== failedIcon ? (
+      <img
+        className="comma-web-link-preview-icon"
+        src={preview.icon}
+        alt=""
+        onError={() => setFailedIcon(preview.icon ?? undefined)}
+      />
+    ) : null;
+
   return (
     <LinkCard kind="web_page">
       {preview.image && preview.image !== failedImage ? (
@@ -124,27 +159,27 @@ function WebPagePreviewCard({
           onError={() => setFailedImage(preview.image ?? undefined)}
         />
       ) : null}
-      <div className="comma-recommendation-link-card-meta">
-        {preview.icon && preview.icon !== failedIcon ? (
-          <img
-            className="comma-web-link-preview-icon"
-            src={preview.icon}
-            alt=""
-            onError={() => setFailedIcon(preview.icon ?? undefined)}
-          />
-        ) : null}
-        <span className="comma-recommendation-link-card-ref">{preview.siteName}</span>
-      </div>
+      {showSiteMeta ? (
+        <div className="comma-recommendation-link-card-meta">
+          {icon}
+          <span className="comma-recommendation-link-card-ref">{siteName}</span>
+        </div>
+      ) : null}
       <div className="comma-recommendation-link-card-stack">
-        <span className="comma-recommendation-link-card-title">{preview.title}</span>
-        {preview.description ? (
+        <span className="comma-recommendation-link-card-title">{title}</span>
+        {showDescription ? (
           <span className="comma-recommendation-link-card-detail comma-web-link-preview-description">
-            {preview.description}
+            {description}
           </span>
         ) : null}
-        <span className="comma-recommendation-link-preview-url">
-          {describeLinkDestination(preview.href)}
-        </span>
+        {!showSiteMeta && icon ? (
+          <div className="comma-web-link-preview-destination">
+            {icon}
+            <span className="comma-recommendation-link-preview-url">{destination}</span>
+          </div>
+        ) : (
+          <span className="comma-recommendation-link-preview-url">{destination}</span>
+        )}
       </div>
     </LinkCard>
   );
@@ -846,6 +881,15 @@ export function describeLinkDestination(href: string) {
   } catch {
     return href;
   }
+}
+
+export function normalizeLinkDestination(value: string) {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/+$/, "")
+    .replace(/^www\./, "");
 }
 
 function hostWithin(hostname: string, domain: string) {

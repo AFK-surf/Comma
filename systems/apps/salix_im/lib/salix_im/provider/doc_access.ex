@@ -15,6 +15,12 @@ defmodule SalixIM.Provider.DocAccess do
   as them. A scope the app does not offer is fixed only by a tenant admin,
   never by sharing the document.
 
+  A privacy bot's personal connect (`privacy_sign_in`, `SalixIM.Provider`)
+  reads only as its person, read-only, and offers no access request or
+  other sign-in: a refusal tells the person to ask the owner for access in
+  Feishu or Lark, and a missing scope names what an administrator of the
+  bot's app adds before the person signs in again (`privacy_im.sign_in`).
+
   A member's own bot (an `owner_only` connect, the app a scan in Comma made)
   has no tenant admin in the developer console and no tenant OAuth app: the
   person reconnects the plugin in Comma instead, which updates the app's
@@ -52,6 +58,10 @@ defmodule SalixIM.Provider.DocAccess do
 
   def next_step(result, _api, _connect), do: result
 
+  @doc "Whether `connect` is a privacy bot's personal connect (`SalixIM.Provider`)."
+  @spec privacy_sign_in?(term()) :: boolean()
+  def privacy_sign_in?(connect), do: is_map(connect) and connect["privacy_sign_in"] == true
+
   defp action(name) when name in @document_reads, do: :read
   defp action(name) when name in @table_reads, do: :table_read
   defp action(name) when name in @writes, do: :write
@@ -63,6 +73,15 @@ defmodule SalixIM.Provider.DocAccess do
   @doc "Whether `connect` is a member's own bot, the app a scan in Comma made."
   @spec own_bot?(map()) :: boolean()
   def own_bot?(connect), do: is_map(connect) and connect["owner_only"] == true
+
+  @doc """
+  Whether the person signs in again by reconnecting the plugin in Comma: on
+  a member's own bot, and on a member connect (`member_only`, a Team
+  Workspace member's sign-in with the organization's app, made in Comma).
+  """
+  @spec reconnects_in_comma?(map()) :: boolean()
+  def reconnects_in_comma?(connect),
+    do: own_bot?(connect) or (is_map(connect) and connect["member_only"] == true)
 
   @doc """
   What the person behind a member's own bot does to sign in again or give the
@@ -80,6 +99,9 @@ defmodule SalixIM.Provider.DocAccess do
     end
   end
 
+  defp step(code, reason, prefix, _action, %{"privacy_sign_in" => true}),
+    do: privacy_step(code, reason, prefix)
+
   defp step(@app_scope_code, reason, prefix, action, connect) do
     fix =
       if own_bot?(connect),
@@ -93,7 +115,7 @@ defmodule SalixIM.Provider.DocAccess do
   end
 
   defp step(@user_scope_code, reason, prefix, _action, connect) do
-    if own_bot?(connect),
+    if reconnects_in_comma?(connect),
       do:
         " Next: this person's sign-in lacks the #{product(prefix)} scope #{scopes(reason)}. Ask them to #{reconnect(prefix)}, and continue when they have. Sharing the document does not help.",
       else:
@@ -104,6 +126,16 @@ defmodule SalixIM.Provider.DocAccess do
     do: denied_step(person?(connect), reason, prefix, action, connect)
 
   defp step(_code, _reason, _prefix, _action, _connect), do: nil
+
+  defp privacy_step(@user_scope_code, reason, prefix),
+    do:
+      " Next: the person's read-only sign-in lacks the #{product(prefix)} scope #{scopes(reason)}. Only an administrator of the bot's app can add it as a user scope in the #{product(prefix)} developer console and publish a new app version; then the person signs in again with privacy_im.sign_in. Nothing is read as the bot."
+
+  defp privacy_step(code, _reason, prefix) when code in @denied_codes,
+    do:
+      " Next: this person cannot open it. Ask them to request access from its owner in #{product(prefix)}, then read it again. Nothing is read as the bot."
+
+  defp privacy_step(_code, _reason, _prefix), do: nil
 
   defp denied_step(false, _reason, prefix, action, connect),
     do: " Next: the app may not #{verb(action)} it. " <> as_person(prefix, action, connect)
@@ -119,7 +151,7 @@ defmodule SalixIM.Provider.DocAccess do
   # On a member's own bot the person signs in again, with every scope the
   # bot reads and writes with, by reconnecting the plugin in Comma.
   defp as_person(prefix, action, connect) do
-    if own_bot?(connect),
+    if reconnects_in_comma?(connect),
       do: own_bot_as_person(prefix, action),
       else: as_person(prefix, action)
   end

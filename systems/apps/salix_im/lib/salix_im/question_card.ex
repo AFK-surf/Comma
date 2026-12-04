@@ -9,10 +9,14 @@ defmodule SalixIM.QuestionCard do
     * `{"type": "text", "placeholder": ...}`: a field and a button that sends
       what was written in it.
 
-  Anyone in the conversation can answer. The first answer is taken: it
-  reaches the Router as that person's own message in the card's thread, and
-  the card is changed to say who answered what, with nothing left to press.
-  Replying in the thread instead is an ordinary message, as always.
+  A card may name who decides (`assignee`, a provider user ID or an email):
+  the card mentions that person, so the provider notifies them, and says it
+  waits for them. Anyone in the conversation can still answer. The first
+  answer is taken: it reaches the Router as that person's own message in the
+  card's thread, and the card is changed to say who answered what, with
+  nothing left to press. A plain reply in the thread is an ordinary message,
+  as always; a reply of the decider (of anyone, when the card names nobody)
+  also closes the card (`SalixIM.OpenQuestionCards`).
 
   This module owns the shape and the words of a card; each provider draws it
   (`SalixIM.Provider.Slack.QuestionCard`, `feishu_card/3` for Feishu and Lark)
@@ -24,6 +28,9 @@ defmodule SalixIM.QuestionCard do
   @detail_bytes 0..1000
   @placeholder_bytes 0..300
   @locales ~w(en zh-CN)
+  @slack_user ~r/\A[UW][A-Z0-9]+\z/
+  @lark_user ~r/\Aou_[A-Za-z0-9_-]{1,125}\z/
+  @email ~r/\A[^@\s]+@[^@\s]+\.[^@\s]+\z/
 
   @labels %{
     "en" => %{
@@ -36,6 +43,7 @@ defmodule SalixIM.QuestionCard do
       choose_first: "Choose an option first.",
       empty: "Write an answer first.",
       answered_before: "This question was already answered.",
+      waiting: "Waiting for %{name} to decide",
       sent: "Sent"
     },
     "zh-CN" => %{
@@ -48,6 +56,7 @@ defmodule SalixIM.QuestionCard do
       choose_first: "请先选一个选项。",
       empty: "请先写下回答。",
       answered_before: "这个问题已经有人回答过了。",
+      waiting: "等待 %{name} 决定",
       sent: "已发送"
     }
   }
@@ -64,8 +73,11 @@ defmodule SalixIM.QuestionCard do
           "type=options: 1-6 options {label, detail?, recommended?}, each a complete answer on its own; " <>
           "the recommended one is shown last and preselected, so when the text lists the options too, list them in that order. " <>
           "type=text: a field for a value the person must write, with an optional placeholder. " <>
-          "Anyone in the conversation may answer; the first answer arrives as that person's message in this thread, " <>
-          "and a plain reply in the thread answers it too. Do not add filler options such as Other. " <>
+          "assignee names who decides: a Slack user ID (U...), a Feishu or Lark open_id (ou_...) or their email; " <>
+          "the card mentions them and waits for them. Without it, the person whose message you answer decides. " <>
+          "Anyone in the conversation may still answer; the first answer arrives as that person's message in this thread, " <>
+          "and a plain reply in the thread by the decider (by anyone, when nobody decides) answers and closes it too. " <>
+          "Do not add filler options such as Other. " <>
           "Set locale to zh-CN when the conversation is Chinese; defaults to en.",
       "properties" => %{
         "type" => %{"type" => "string", "enum" => ["options", "text"]},
@@ -84,6 +96,7 @@ defmodule SalixIM.QuestionCard do
           }
         },
         "placeholder" => %{"type" => "string"},
+        "assignee" => %{"type" => "string"},
         "locale" => %{"type" => "string", "enum" => @locales}
       },
       "required" => ["type"]
@@ -100,25 +113,34 @@ defmodule SalixIM.QuestionCard do
 
   def normalize(%{"type" => "options"} = question) do
     with {:ok, locale} <- locale(question["locale"]),
+         {:ok, assignee} <- assignee(question["assignee"]),
          {:ok, options} <- options(question["options"]) do
       shown =
         Enum.reject(options, & &1["recommended"]) ++ Enum.filter(options, & &1["recommended"])
 
-      {:ok, %{"type" => "options", "options" => shown, "locale" => locale}}
+      {:ok,
+       with_assignee(%{"type" => "options", "options" => shown, "locale" => locale}, assignee)}
     end
   end
 
   def normalize(%{"type" => "text"} = question) do
-    with {:ok, locale} <- locale(question["locale"]) do
+    with {:ok, locale} <- locale(question["locale"]),
+         {:ok, assignee} <- assignee(question["assignee"]) do
       case question["placeholder"] do
         nil ->
-          {:ok, %{"type" => "text", "placeholder" => "", "locale" => locale}}
+          {:ok,
+           with_assignee(%{"type" => "text", "placeholder" => "", "locale" => locale}, assignee)}
 
         placeholder when is_binary(placeholder) ->
           placeholder = String.trim(placeholder)
 
           if byte_size(placeholder) in @placeholder_bytes,
-            do: {:ok, %{"type" => "text", "placeholder" => placeholder, "locale" => locale}},
+            do:
+              {:ok,
+               with_assignee(
+                 %{"type" => "text", "placeholder" => placeholder, "locale" => locale},
+                 assignee
+               )},
             else: {:error, "question.placeholder is at most 300 bytes"}
 
         _other ->
@@ -185,6 +207,39 @@ defmodule SalixIM.QuestionCard do
 
   defp options(_options), do: {:error, "question.options holds 1-6 options"}
 
+  # Who decides: a provider user ID, or an email the provider resolves to one
+  # before the card is drawn (`SalixIM.OpenQuestionCards.with_assignee/4`).
+  defp assignee(nil), do: {:ok, nil}
+
+  defp assignee(assignee) when is_binary(assignee) do
+    assignee = String.trim(assignee)
+
+    cond do
+      assignee == "" -> {:ok, nil}
+      Regex.match?(@slack_user, assignee) -> {:ok, assignee}
+      Regex.match?(@lark_user, assignee) -> {:ok, assignee}
+      Regex.match?(@email, assignee) -> {:ok, String.downcase(assignee)}
+      true -> {:error, assignee_error()}
+    end
+  end
+
+  defp assignee(_assignee), do: {:error, assignee_error()}
+
+  defp assignee_error,
+    do: "question.assignee is a user ID (U... on Slack, ou_... on Feishu and Lark) or an email"
+
+  defp with_assignee(question, nil), do: question
+  defp with_assignee(question, assignee), do: Map.put(question, "assignee", assignee)
+
+  @doc "Whether `assignee` is an email still to resolve to a provider user ID."
+  @spec email?(term()) :: boolean()
+  def email?(assignee), do: is_binary(assignee) and Regex.match?(@email, assignee)
+
+  @doc "Whether `id` is a user ID of `provider` (`:slack`, or `:feishu` and `:lark`)."
+  @spec user_id?(atom(), term()) :: boolean()
+  def user_id?(:slack, id), do: is_binary(id) and Regex.match?(@slack_user, id)
+  def user_id?(_lark_suite, id), do: is_binary(id) and Regex.match?(@lark_user, id)
+
   defp locale(nil), do: {:ok, "en"}
   defp locale(locale) when locale in @locales, do: {:ok, locale}
   defp locale(_locale), do: {:error, "question.locale must be en or zh-CN"}
@@ -201,6 +256,10 @@ defmodule SalixIM.QuestionCard do
     |> String.replace("%{name}", name)
     |> String.replace("%{answer}", answer)
   end
+
+  @doc "The line of an open card that names who it waits for."
+  @spec waiting(String.t() | nil, String.t()) :: String.t()
+  def waiting(locale, name), do: locale |> label(:waiting) |> String.replace("%{name}", name)
 
   defp locale_or_default(locale) when locale in @locales, do: locale
   defp locale_or_default(_locale), do: "en"
@@ -252,8 +311,66 @@ defmodule SalixIM.QuestionCard do
      feishu_document(
        markdown_elements(markdown) ++
          feishu_details(question) ++
+         feishu_waiting(question) ++
          [%{"tag" => "form", "name" => @feishu_form, "elements" => [field, send]}]
      )}
+  end
+
+  # The decider is mentioned, so Feishu and Lark notify them. The line is not
+  # part of the words the button carries: an answered card drops it.
+  defp feishu_waiting(%{"assignee" => "ou_" <> _ = open_id, "locale" => locale}),
+    do: [
+      %{
+        "tag" => "markdown",
+        "content" =>
+          "<font color='grey'>⏳ " <>
+            waiting(locale, "<at id=#{escape(open_id)}></at>") <> "</font>"
+      }
+    ]
+
+  defp feishu_waiting(_question), do: []
+
+  @doc """
+  The words and the locale of a Feishu or Lark question card this module
+  drew, read from its send button; `:error` for any other card.
+  """
+  @spec feishu_card_question(map()) :: {:ok, String.t(), String.t()} | :error
+  def feishu_card_question(%{"body" => %{"elements" => elements}}) when is_list(elements) do
+    Enum.find_value(elements, :error, fn
+      %{"tag" => "form", "name" => @feishu_form, "elements" => fields} when is_list(fields) ->
+        Enum.find_value(fields, fn
+          %{"behaviors" => [%{"value" => %{@feishu_marker => true} = value} | _]} ->
+            {:ok, to_string(value["text"] || ""), locale_or_default(value["locale"])}
+
+          _field ->
+            nil
+        end)
+
+      _element ->
+        nil
+    end)
+  end
+
+  def feishu_card_question(_card), do: :error
+
+  @doc """
+  A Feishu or Lark question card once answered: its words, and who answered
+  what, with nothing left to press.
+  """
+  @spec feishu_answered_card(String.t(), String.t() | nil, String.t(), String.t()) :: map()
+  def feishu_answered_card(text, locale, open_id, said) do
+    feishu_document(
+      markdown_elements(text) ++
+        [
+          %{
+            "tag" => "markdown",
+            "content" =>
+              "<font color='grey'>✓ " <>
+                answered(locale, "<at id=#{escape(open_id)}></at>", escape(said)) <>
+                "</font>"
+          }
+        ]
+    )
   end
 
   defp feishu_field(%{"type" => "options", "options" => options, "locale" => locale}) do
@@ -399,19 +516,7 @@ defmodule SalixIM.QuestionCard do
            "response" =>
              Map.put(toast("success", label(locale, :sent)), "card", %{
                "type" => "raw",
-               "data" =>
-                 feishu_document(
-                   markdown_elements(text) ++
-                     [
-                       %{
-                         "tag" => "markdown",
-                         "content" =>
-                           "<font color='grey'>✓ " <>
-                             answered(locale, "<at id=#{escape(open_id)}></at>", escape(said)) <>
-                             "</font>"
-                       }
-                     ]
-                 )
+               "data" => feishu_answered_card(text, locale, open_id, said)
              })
          }}
     end

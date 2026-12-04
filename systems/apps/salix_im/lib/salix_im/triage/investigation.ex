@@ -122,7 +122,7 @@ defmodule SalixIM.Triage.Investigation do
 
   def context(scope) do
     ctx = SalixIM.Provider.current_tool_context()
-    origin = ctx["trusted_origin"] || %{}
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
     grant = origin["triage_investigation"] || List.first(List.wrap(ctx["triage_scopes"]))
 
     with true <- is_map(grant),

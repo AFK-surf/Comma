@@ -1,0 +1,244 @@
+// The surfaces' effects (comma_app_state desk.pion) carried out, and what the core says of them given back:
+//
+// - Files picked by the host's picker (`Bridge::picked`): the model lists them (`SurfaceAct::Picked`); an attachment's
+//   bytes go to the core (`CoreCmd::UploadGroupFile`, the workspace's files) and its stage comes back as the core
+//   says it (`AttachmentSaid`: its path, or why not). Files picked for Drive are refused with the reason: the hosted
+//   Drive takes no file from a client (its API reads only), as the web's Drive disables Add files on a space that is
+//   not writable.
+// - A Drive file saved (`SaveFile`): read through the core, then handed to the host to save (`Bridge::on_save`, the
+//   desktop's Downloads); its transfer row says where it went or why not.
+// - An image's or an Office document's bytes for the preview: read through the core as it is previewed; the previews
+//   read them through comma_app's `set_file_reader` (`Bridge::document`) and again as the core's Drive moves.
+// - Home's Refresh (the tasks and the Router chat's unread replies), a workspace chosen in the account menu, a task's
+//   link copied (`comma://task?workspace=…&group=…&task=…`), an address opened in the system's browser.
+// - The picker, voice and saving are the host's (`Bridge::on_shell`); a host that has none of them answers with what
+//   it cannot do.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+import "ui"
+
+///|
+/// What the bridge keeps of the surfaces: the bytes picked waiting for their ids, the attachments sent (model id to
+/// the core's key), the saves waiting on a read (transfer, file, name), the Drive version and workspaces last given.
+pub struct SurfaceLink {
+  waiting : Array[(String, Bytes)]
+  sent : Map[Int, String]
+  saves : Array[(Int, String, String)]
+  mut drive_ver : Int
+  mut workspaces_seen : Array[comma_app_state::WorkspaceRef]
+  mut workspace_seen : String
+  // Whether a host shell takes the picker and the microphone (`Bridge::on_shell`).
+  mut has_shell : Bool
+  // How the host saves a file where downloads go (its name, its bytes): where it went ("" unsaid), or why not.
+  mut save : (String, Bytes) -> Result[String, String]
+}
+
+///|
+/// Nothing yet.
+pub fn SurfaceLink::new() -> SurfaceLink {
+  SurfaceLink::{
+    waiting: [],
+    sent: Map::new(),
+    saves: [],
+    drive_ver: -1,
+    workspaces_seen: [],
+    workspace_seen: "",
+    has_shell: false,
+    save: fn(_n : String, _b : Bytes) { Err("This app cannot save files on this device") },
+  }
+}
+
+///|
+/// How the host saves a file where downloads go (the desktop: `hostapi::save_file`).
+pub fn Bridge::on_save(self : Bridge, f : (String, Bytes) -> Result[String, String]) -> Unit {
+  self.surf.save = f
+}
+
+///|
+/// Files the host's picker gave for `p`, with their bytes: listed in the model, then sent (attachments) or refused
+/// (Drive).
+pub fn Bridge::picked(self : Bridge, p : comma_app_state::PickFor, files : Array[(String, Bytes)]) -> Unit {
+  let listed : Array[comma_app_state::PickedFile] = []
+  for f in files {
+    self.surf.waiting.push(f)
+    listed.push(comma_app_state::PickedFile::{ name: f.0, size: f.1.length().to_int64() })
+  }
+  self.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(p, listed)))
+  self.surf.waiting.clear()
+}
+
+fn to_imm(b : Bytes) -> ImmArray[Byte] {
+  let out : Array[Byte] = []
+  for i in 0..<b.length() {
+    out.push(b[i])
+  }
+  out.to_imm()
+}
+
+// The words for why a file could not be sent or read (an API error's code).
+fn upload_words(code : String) -> String {
+  if code == "too_large" {
+    comma_app::msg("chat_attachment_too_large", args=[("limit", "10 MB")])
+  } else if code == "signed_out" || code == "no_workspace" {
+    comma_app::msg("chat_attachment_admission_failed")
+  } else {
+    comma_app::msg("chat_attachment_admission_failed") + " (" + code + ")"
+  }
+}
+
+///|
+/// A surface's effect carried out.
+pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) -> Unit {
+  let send = self.ports.dispatch
+  match fx {
+    comma_app_state::SurfaceFx::UploadAttachments(ids) => {
+      for i, id in ids {
+        if i < self.surf.waiting.length() {
+          let (name, bytes) = self.surf.waiting[i]
+          let key = "attach-" + id.to_string()
+          self.surf.sent.set(id, key)
+          send(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(bytes)))
+        }
+      }
+    }
+    comma_app_state::SurfaceFx::UploadFiles(_, _, ids) => {
+      for id in ids {
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::en_zh("This Drive is read-only here: Agents publish files into it", "这个 Drive 在此只读：文件由 Agent 发布进来")))))
+      }
+    }
+    comma_app_state::SurfaceFx::SaveFile(tid, fid, name) => {
+      self.surf.saves.push((tid, fid, name))
+      if self.document(fid).is_none() {
+        send(comma_core::CoreCmd::ReadDriveFile(fid))
+      }
+      self.saves_from_core()
+    }
+    comma_app_state::SurfaceFx::ReadFile(fid) => if self.document(fid).is_none() { send(comma_core::CoreCmd::ReadDriveFile(fid)) }
+    comma_app_state::SurfaceFx::RefreshHome => {
+      send(comma_core::CoreCmd::RefreshTasks)
+      send(comma_core::CoreCmd::RefreshRouterUnread)
+    }
+    comma_app_state::SurfaceFx::SelectWorkspace(id) => send(comma_core::CoreCmd::SelectWorkspace(id))
+    comma_app_state::SurfaceFx::OpenUrl(url) => (self.ports.open_url)(url)
+    comma_app_state::SurfaceFx::CopyTaskLink(id) => ui::clipboard_set(self.task_link(id))
+    // (the picker and the microphone are the host's)
+    comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::StartVoice | comma_app_state::SurfaceFx::StopVoice =>
+      if self.surf.has_shell {
+        (self.shell)(comma_app_state::Effect::Surface(fx))
+      } else {
+        self.no_host(fx)
+      }
+  }
+}
+
+// (no host shell (the browser, the phone): what it cannot do here said in a notice, the voice button stood down)
+fn Bridge::no_host(self : Bridge, fx : comma_app_state::SurfaceFx) -> Unit {
+  match fx {
+    comma_app_state::SurfaceFx::PickFiles(_) => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Adding files isn't available in this app yet", "此应用暂不支持添加文件"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    comma_app_state::SurfaceFx::StartVoice => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(comma_app::en_zh("This app takes no microphone input; type the message instead.", "此应用不使用麦克风输入，请直接输入文字。")))))
+    _ => ()
+  }
+}
+
+///|
+/// A task's link as the app opens it (comma_app_state `parse_app_link`'s `task` host), in the channel the core runs
+/// on.
+pub fn Bridge::task_link(self : Bridge, id : String) -> String {
+  let core = self.ports.core
+  let scheme = core.config().url_scheme
+  let ws = core.current_workspace().unwrap_or("")
+  let mut group = ""
+  for w in core.workspaces() {
+    if w.id == ws {
+      group = w.group_id
+    }
+  }
+  scheme + "://task?workspace=" + comma_protocol::enc(ws) + "&group=" + comma_protocol::enc(group) + "&task=" + comma_protocol::enc(id)
+}
+
+// The saves whose file the core has now read (or could not): handed to the host, their rows told.
+fn Bridge::saves_from_core(self : Bridge) -> Unit {
+  let keep : Array[(Int, String, String)] = []
+  for s in self.surf.saves {
+    let (tid, fid, name) = s
+    let stage = match self.document(fid) {
+      None => {
+        keep.push(s)
+        continue
+      }
+      Some(Err(code)) => comma_app_state::TransferStage::Refused(if code == "too_large" { comma_app::msg("file_preview_too_large") } else { comma_app::msg("file_preview_failed") + " (" + code + ")" })
+      Some(Ok((bytes, _))) =>
+        match (self.surf.save)(name, bytes) {
+          Ok(at) => comma_app_state::TransferStage::Moved(at)
+          Err(why) => comma_app_state::TransferStage::Refused(why)
+        }
+    }
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, stage)))
+  }
+  self.surf.saves.clear()
+  for s in keep {
+    self.surf.saves.push(s)
+  }
+}
+
+///|
+/// What the core says of the surfaces, each sync: the attachments' uploads, the saves' reads, the previews' bytes,
+/// and the workspaces.
+pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let m = self.model
+  // (the attachments still uploading)
+  for a in m.ui.attachments.get() {
+    if a.stage != comma_app_state::AttachStage::Attaching {
+      continue
+    }
+    match self.surf.sent.get(a.id) {
+      Some(key) =>
+        match core.group_upload(key) {
+          Some(comma_core::GroupUpload::Uploaded(path)) => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(a.id, comma_app_state::AttachStage::Attached(path))))
+          Some(comma_core::GroupUpload::UploadFailed(code)) => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(a.id, comma_app_state::AttachStage::AttachRefused(upload_words(code)))))
+          _ => ()
+        }
+      None => ()
+    }
+  }
+  if core.version_drive() != self.surf.drive_ver {
+    self.surf.drive_ver = core.version_drive()
+    if self.surf.saves.length() > 0 {
+      self.saves_from_core()
+    }
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
+  }
+  // (the workspaces for the account menu)
+  let ws : Array[comma_app_state::WorkspaceRef] = []
+  for w in core.workspaces() {
+    ws.push(comma_app_state::WorkspaceRef::{ id: w.id, name: w.name })
+  }
+  let now = core.current_workspace().unwrap_or("")
+  if ws != self.surf.workspaces_seen || now != self.surf.workspace_seen {
+    self.surf.workspaces_seen = ws
+    self.surf.workspace_seen = now
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws, now)))
+  }
+}
+
+///|
+/// The previews' bytes read through this bridge (comma_app's `set_file_reader`).
+pub fn Bridge::read_files(self : Bridge) -> Unit {
+  comma_app::set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] {
+    match self.document(id) {
+      Some(Ok((b, _))) => Some(Ok(b))
+      Some(Err(why)) => Some(Err(why))
+      None => None
+    }
+  }))
+}
+
+// (a file previewed that the preview draws from its bytes: an image or an Office document)
+fn reads_bytes(k : comma_app_state::FileKind) -> Bool {
+  k == comma_app_state::FileKind::KindImage || k == comma_app_state::FileKind::KindOffice || k == comma_app_state::FileKind::KindPdf
+}

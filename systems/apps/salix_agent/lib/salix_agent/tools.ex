@@ -261,6 +261,7 @@ defmodule SalixAgent.Tools do
       SalixAgent.Tools.PluginInstall.defs() ++
       SalixAgent.Tools.Meeting.defs() ++
       SalixAgent.Tools.History.entries() ++
+      SalixAgent.Tools.PrivacySignIn.defs() ++
       SalixAgent.Tools.Drive.defs() ++
       SalixAgent.Tools.RemoteShell.defs() ++
       requiring_workspace(SalixAgent.Tools.DeviceConnection.defs(), :local_computers) ++
@@ -346,6 +347,11 @@ defmodule SalixAgent.Tools do
           "params" => %{
             "type" => "object",
             "description" => "JSON object containing the target tool parameters."
+          },
+          "source_message_id" => %{
+            "type" => "string",
+            "description" =>
+              "The source_message_id of the person this call acts for. Required when several people wait in this activation and the call uses a person's identity, credentials or ownership; a send to a person's own place needs none."
           }
         },
         "required" => ["tool", "params"]
@@ -552,6 +558,15 @@ defmodule SalixAgent.Tools do
               "Record your decision with proactive.act and, if the user should act, offer the step in your reminder; " <>
               "create the Task or continue the station conversation only after the user accepts it, with that message as source_message_id: " <>
               reason,
+            reason
+          )}}
+
+      {:error, "acting_source_" <> _ = reason} ->
+        {call, ctx,
+         {:inline,
+          error_result(
+            call,
+            SalixAgent.ToolCallProvenance.acting_source_guidance(reason, call, ctx),
             reason
           )}}
 
@@ -1391,29 +1406,23 @@ defmodule SalixAgent.Tools do
     |> normalize_calls()
     |> call_envelopes(ctx[:llm_tool_envelope] == true)
     |> Enum.map(&normalize_tool_input/1)
-    |> Enum.map(&enforce_disclosed_tool(&1, ctx))
-    |> Enum.map(&enforce_queue_yield(&1, ctx))
+    |> Enum.map(&enforce_disclosed_tool(&1, acting_context(&1, ctx)))
   end
 
-  # An answered Router activation with people queued behind it only answers,
-  # delegates or ends (`SalixAgent.QueueYieldGuard`).
-  defp enforce_queue_yield(call, %{queued_people_after_answer: count} = ctx)
-       when is_integer(count) and count > 0 do
-    name = to_string(call[:name] || call["name"] || "")
-
-    if guidance_call?(call) or SalixAgent.QueueYieldGuard.allowed?(name),
-      do: call,
-      else:
-        guidance_call(
-          call,
-          SalixAgent.QueueYieldGuard.guidance(count),
-          name,
-          ctx,
-          SalixAgent.QueueYieldGuard.reason()
-        )
+  # The first step of every call: the person it acts for. Disclosure and
+  # schema checks then judge the call as that person (the round's disclosure is
+  # the union over its people); a call that cannot be bound is refused later by
+  # `ToolCallProvenance.select/2` with its reason.
+  defp acting_context(call, ctx) do
+    if guidance_call?(call) do
+      ctx
+    else
+      case SalixAgent.ToolCallProvenance.bind_person(call, ctx) do
+        {:ok, bound} -> bound
+        {:error, _reason} -> ctx
+      end
+    end
   end
-
-  defp enforce_queue_yield(call, _ctx), do: call
 
   @doc false
   @spec prepare_for_dispatch([call()], ctx()) :: [call()]
@@ -1608,7 +1617,7 @@ defmodule SalixAgent.Tools do
   end
 
   defp maybe_put_guidance_reason(call, reason)
-       when reason in ~w(not_callable not_disclosed invalid_params envelope_misuse queued_person
+       when reason in ~w(not_callable not_disclosed invalid_params envelope_misuse
                          unanswered_person queued_followup unrecorded_proactive_handoff),
        do: Map.put(call, :guidance_reason, reason)
 
@@ -1760,15 +1769,22 @@ defmodule SalixAgent.Tools do
     ids = Enum.map(candidates, & &1.tool_call_id)
     names = candidates |> Enum.map(&to_string(&1.tool_name)) |> Enum.uniq() |> Enum.join(", ")
 
-    provenance = %{
-      source_message_ids:
-        Enum.flat_map(candidates, &List.wrap(&1.provenance["trusted_origin_source_message_ids"])),
-      trusted_origin: chosen.provenance["trusted_origin"],
-      trusted_origins:
-        candidates
-        |> Enum.flat_map(&SalixAgent.ToolCallProvenance.origins(&1.provenance))
-        |> Enum.uniq()
-    }
+    provenance =
+      SalixAgent.ToolCallProvenance.act_for(
+        %{
+          source_message_ids:
+            Enum.flat_map(
+              candidates,
+              &List.wrap(&1.provenance["trusted_origin_source_message_ids"])
+            ),
+          trusted_origins:
+            candidates
+            |> Enum.flat_map(&List.wrap(&1.provenance["trusted_origins"]))
+            |> Enum.filter(&is_map/1)
+            |> Enum.uniq()
+        },
+        chosen.provenance["trusted_origin"]
+      )
 
     {chosen.index,
      Waits.build(
@@ -2257,9 +2273,9 @@ defmodule SalixAgent.Tools do
   defp guidance_next_step(@runtime_message_name, _reason), do: %{}
 
   # A refused `end_turn` or held send names its next steps itself
-  # (`UnansweredPersonGuard`, `FollowupReplyGuard`, `ProactiveHandoffGuard`).
+  # (`FollowupReplyGuard`, `ProactiveHandoffGuard`).
   defp guidance_next_step(_tool, reason)
-       when reason in ["unanswered_person", "queued_followup", "unrecorded_proactive_handoff"],
+       when reason in ["queued_followup", "unrecorded_proactive_handoff"],
        do: %{}
 
   defp guidance_next_step(tool, _reason) do

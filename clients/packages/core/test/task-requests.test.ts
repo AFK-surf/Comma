@@ -37,6 +37,11 @@ const target = {
   pending: 0,
 };
 
+/** One organization's Swarm targets, as the server lists them. */
+const swarmOrg = (swarms: { swarm_id: string; name: string }[]) => ({
+  data: [{ org_id: "org_acme", org_name: "Acme Labs", swarms }],
+});
+
 function setup(kind?: "standard" | "team") {
   const host = new FakeHost();
   host.api.on("GET", "/v1/comma/workspaces", {
@@ -277,6 +282,47 @@ describe("Settings › Task requests", () => {
     });
   });
 
+  it("drops a Swarm the server stopped offering once a send to it is refused, and keeps one behind a whitelist", async () => {
+    const t = setup("standard");
+    const targets = "/v1/comma/workspaces/wsp/cft-swarm-targets";
+    const path = "/v1/comma/workspaces/wsp/swarm-requests";
+    const support = { swarm_id: "swarm_support", name: "Support Desk" };
+    const leads = { swarm_id: "swarm_leads", name: "Leads" };
+    t.api.on("GET", path, { data: [], next_cursor: null });
+    t.api.on("GET", targets, swarmOrg([support, leads]));
+    await t.time.pass(100);
+    const send = (swarm: string) =>
+      t.client.call("taskRequests.sendSwarm", {
+        workspace: "wsp",
+        org: "org_acme",
+        swarm,
+        content: "Review the sample sheet.",
+        title: "Summarize Q3",
+        key: `request-${swarm}`,
+      });
+
+    // The whitelist refuses this sender; the Swarm is still offered, so the list is not read again.
+    const reads = t.api.seen("GET", targets).length;
+    t.api.on("POST", path, () =>
+      json(403, { error: "inbound_whitelist_denied", code: "inbound_whitelist_denied" })
+    );
+    await expect(send("swarm_leads")).rejects.toMatchObject({
+      code: "inbound_whitelist_denied",
+      status: 403,
+    });
+    await t.time.pass(100);
+    expect(t.api.seen("GET", targets)).toHaveLength(reads);
+
+    // The server hid the Swarm after the list was read: the refusal reads the list again and it goes.
+    t.api.on("GET", targets, swarmOrg([support]));
+    t.api.on("POST", path, () => json(403, { error: "forbidden" }));
+    await expect(send("swarm_leads")).rejects.toMatchObject({ code: "forbidden" });
+    await t.time.pass(100);
+    expect(t.shown()?.swarmTargets).toEqual([
+      { org_id: "org_acme", org_name: "Acme Labs", swarms: [support] },
+    ]);
+  });
+
   it("waits for a Team Workspace still being set up, then shows its people", async () => {
     const t = setup("team");
     const provisioning = json(202, {
@@ -359,6 +405,24 @@ describe("Settings › Task requests", () => {
     second();
     await t.time.pass(100);
     expect(t.shown()).toMatchObject({ error: false });
+  });
+
+  it("marks the colleagues a Team Workspace's owner blocked, and blocks and unblocks by user id", async () => {
+    const t = setup("team");
+    const blocks = "/v1/comma/workspaces/wsp/task-request-blocks";
+    t.api.on("GET", blocks, { data: [owner] });
+    await t.time.pass(100);
+    expect(t.shown()?.people).toEqual([
+      expect.objectContaining({ id: "u1", blocked: true }),
+    ]);
+
+    t.api.on("POST", blocks, { blocked: true, user_id: "u2" });
+    await t.client.call("taskRequests.block", { workspace: "wsp", user: "u2" });
+    expect(t.api.seen("POST", blocks)[0]?.body).toEqual({ user_id: "u2" });
+
+    t.api.on("DELETE", `${blocks}/u1`, { blocked: false, user_id: "u1" });
+    await t.client.call("taskRequests.unblock", { workspace: "wsp", user: "u1" });
+    expect(t.api.seen("DELETE", `${blocks}/u1`)).toHaveLength(1);
   });
 
   it("does not read Swarm requests when the workspace does not expose that feature", async () => {

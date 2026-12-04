@@ -5,12 +5,31 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
 
   ## Keepalive leases
 
-  Only a Task attached to a member sandbox (`member_coding_sandbox`) holds a
-  lease. The lease is the Task attachment's `keepalive_until` (ms). The Task's
-  own Worker sets, renews or releases it (`set/3`, the Worker API
+  A Task on a member sandbox (`member_coding_sandbox`) or on its own
+  isolated sandbox (`coding_sandbox`) may hold a lease: `keepalive_until`
+  (ms) on the Task attachment, or in the isolated Workload's spec. The
+  Task's own Worker sets, renews or releases it (`set/4`, the Worker API
   `internal.task.keepalive`); no other Task's activity renews it. A lease is
   at most #{30} days from the call. A lease set on an idle attachment makes it
   active again.
+
+  ## Always-on seats
+
+  A lease keeps a sandbox running, so it takes a seat of the Group's
+  organization: quota tenant `K`
+  (`SalixStore.StationMembers.canonical_quota_tenant/2`), whose seats are
+  set by the platform (`put_limit/3`, none by default). A sandbox holds one
+  seat while it runs and any attached Task holds an unexpired lease on it.
+  A grant or renewal needs a free seat (the organization's other seats in
+  use leave room under its limit), a manager of the Group's stations who
+  asks, and time charged to credits (`require_metered`); the count and the
+  write are one transaction under the seats' lock
+  (`SalixStore.CodingSandboxes.grant_keepalive/3`). Personal and guest
+  Workspaces, privacy Swarms and Collaborative Task Groups hold no lease.
+  Releases, expiries and stops give a seat back under the Workload's row
+  lock only. A lower limit stops nothing: grants and renewals wait until the
+  seats in use fit it. An operator sees the seats in use (`usage/1`) and
+  may release a sandbox's leases (`release_workload/2`).
 
     * While a Task holds an unexpired lease, its idle check does not stop the
       sandbox (`hold/1`), and the attachment does not become idle. The
@@ -21,9 +40,14 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
       that window when it is set, so it gets none. The notice reaches the
       running Session as input, so the Agent renews the lease or lets it
       expire.
-    * A Task that ends (`detach_shared`) loses its lease. A run that is lost
-      or fails loses every lease on the sandbox, as does a deterministic
-      billing refusal, which also stops it.
+    * A Task that ends (`detach_shared`), fails or goes idle loses its lease.
+      A run that is lost, fails or stops loses every lease on the sandbox, as
+      does a deterministic billing refusal, which also stops it. A sandbox
+      holding a seat whose time is no longer charged to credits loses its
+      leases and runs on by the usual idle rules.
+    * An isolated sandbox's idle stop claims it under its row lock first
+      (`SalixStore.CodingSandboxes.claim_idle_stop/3`): a lease granted
+      before the claim keeps it running, and a grant after it is refused.
     * The owner or a Workspace manager releases all leases of a member sandbox
       (`release_all/3`) under its row lock. Each attached Task is then checked
       at once.
@@ -44,7 +68,9 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
   segment is charged to the billing owner read at `ready`, each later one to
   the owner read at the check that moved the cursor to its start. The fee
   control is asked again every 15 minutes of the run: a deterministic
-  refusal stops the sandbox; an unanswered one is retried at the next check.
+  refusal stops the sandbox; an unanswered one, or an organization pool
+  whose month's grant is due but not yet given, is retried at the next
+  check.
   """
 
   require Logger
@@ -70,50 +96,57 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
   @doc """
   Sets (`days`, 1..#{@max_days}) or releases (`false`) the keepalive lease of
   Task `conversation` in Group `group`. Answers
-  `{:ok, %{"keepalive_until" => iso | nil}}`, or `{:error, reason}`:
-  `:not_member_sandbox` for a Task without a member sandbox,
-  `:task_detached` for one that left it, `:sandbox_not_running` while its
-  sandbox does not run, `:invalid_days` for a bad length.
+  `{:ok, %{"keepalive_until" => iso | nil}}`, or `{:error, reason}`.
+
+  A release is always taken. A grant or renewal takes a seat of the Group's
+  organization (`grant/4`) and is refused with:
+
+    * `:no_sandbox` for a Task without a managed sandbox, `:task_detached`
+      for one that left it, `:sandbox_not_running` while its sandbox does
+      not run, `:invalid_days` for a bad length;
+    * `:keepalive_not_supported_in_collaboration` in a Collaborative Task
+      Group, and the product's refusal of a workspace that keeps no sandbox
+      running (`SalixStore.StationMembers.canonical_quota_tenant/2`:
+      `:keepalive_enterprise_only`, `:keepalive_disallowed_in_privacy_swarm`,
+      ...);
+    * `:keepalive_forbidden` unless the one who asks manages the Group's
+      stations (`SalixStore.StationMembers.manager?/3`): `actor:`; else, to
+      renew a lease an `actor:` granted, that actor
+      (`keepalive_authorized_by`); else the person whose Task it is;
+      `:quota_tenant_unavailable` when the product cannot answer now;
+    * `:keepalive_requires_metered_billing` unless the Group's billing
+      account pays for it from credits, `:keepalive_metering_unconfigured`
+      without a VM meter, `{:billing_unavailable, decision}` when the fee
+      control refuses, or its undecided answer;
+    * `{:keepalive_limit_reached, limit}` when the organization's other
+      sandboxes holding a lease already fill its seats. A renewal needs a
+      seat too, so after a lower limit no sandbox renews until the seats in
+      use fit it.
   """
-  def set(group, conversation, days) when is_binary(group) and is_binary(conversation) do
+  def set(group, conversation, days, opts \\ [])
+
+  def set(group, conversation, days, opts) when is_binary(group) and is_binary(conversation) do
     with {:ok, lease} <- lease(days),
-         {:ok, tenant} <- tenant_of(group),
-         {:ok, task} <- member_task(tenant, conversation),
-         {:ok, saved} <-
-           Store.update(Store.task_ref(task), fn live ->
-             status = live.spec["attachment_status"]
-
-             cond do
-               status not in ["active", "idle", "reopening"] ->
-                 {:error, :task_detached}
-
-               # A lease holds a running sandbox; a release is always taken.
-               is_integer(lease["keepalive_until"]) and
-                   live.spec["state"] not in ["starting", "ready"] ->
-                 {:error, :sandbox_not_running}
-
-               true ->
-                 {:ok,
-                  live.spec
-                  |> Map.merge(lease)
-                  |> Map.put("next_check_at", iso_in(0))
-                  |> Map.put(
-                    "attachment_status",
-                    if(status == "idle" and is_integer(lease["keepalive_until"]),
-                      do: "active",
-                      else: status
-                    )
-                  )}
-             end
-           end) do
-      poke()
-      {:ok, %{"keepalive_until" => iso(saved.spec["keepalive_until"])}}
+         {:ok, record} <- group_record(group),
+         {:ok, task} <- task(record, conversation) do
+      if is_integer(lease["keepalive_until"]),
+        do: grant(record, task, lease, opts),
+        else: write_lease(task, lease)
     end
   end
 
-  def set(_group, _conversation, _days), do: {:error, :invalid_days}
+  def set(_group, _conversation, _days, _opts), do: {:error, :invalid_days}
 
-  defp lease(false), do: {:ok, %{"keepalive_until" => nil, "keepalive_reminded_for" => nil}}
+  @released %{
+    "keepalive_until" => nil,
+    "keepalive_reminded_for" => nil,
+    "keepalive_authorized_by" => nil
+  }
+
+  @doc "The spec changes that release a lease."
+  def released, do: @released
+
+  defp lease(false), do: {:ok, @released}
   defp lease(true), do: lease(@max_days)
 
   defp lease(days) when is_integer(days) and days in 1..@max_days do
@@ -128,13 +161,339 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
 
   defp lease(_days), do: {:error, :invalid_days}
 
-  defp member_task(tenant, conversation) do
+  # The Task's sandbox, of this Group only.
+  defp task(%{"tenant_id" => tenant, "group_id" => group}, conversation) do
     case Store.get_by_conversation(tenant, conversation) do
-      {:ok, %{task_id: task_id} = task} when is_binary(task_id) ->
-        if Store.shared?(task), do: {:ok, task}, else: {:error, :not_member_sandbox}
+      {:ok, %{spec: %{"group_id" => ^group}} = task} -> {:ok, task}
+      _ -> {:error, :no_sandbox}
+    end
+  end
 
-      _ ->
-        {:error, :not_member_sandbox}
+  defp grant(%{"tenant_id" => tenant, "group_id" => group} = record, task, lease, opts) do
+    with {:ok, quota_tenant} <- quota_tenant(record),
+         {:ok, actor, source} <- actor(record, task, opts),
+         :ok <- manager(tenant, group, actor),
+         :ok <- metered(tenant, group, task.spec["size"]),
+         lease = authorized(lease, actor, source),
+         {:ok, saved} <-
+           Store.grant_keepalive(
+             quota_tenant,
+             Store.task_ref(task),
+             &with_lease(&1, lease, {source, actor})
+           ) do
+      poke()
+      {:ok, %{"keepalive_until" => iso(saved.spec["keepalive_until"])}}
+    end
+  end
+
+  # Who asks for a lease, checked as a manager of the Group's stations at
+  # each grant and renewal: the caller's `actor:`; else, for a renewal of a
+  # lease such an actor granted, that actor (`keepalive_authorized_by`), so a
+  # Worker renews what a manager granted until the manager is no longer one;
+  # else the person whose Task it is.
+  defp actor(record, %{spec: spec} = task, opts) do
+    case Keyword.get(opts, :actor) do
+      actor when is_binary(actor) and actor != "" ->
+        {:ok, actor, :explicit}
+
+      _none ->
+        by = spec["keepalive_authorized_by"]
+
+        if held?(spec) and is_binary(by) and by != "",
+          do: {:ok, by, :renewal},
+          else: {:ok, task_person(record, task), :task}
+    end
+  end
+
+  # Only an explicit actor's grant is recorded for its renewals; a renewal
+  # keeps it, any other grant clears it.
+  defp authorized(lease, actor, :explicit), do: Map.put(lease, "keepalive_authorized_by", actor)
+  defp authorized(lease, _actor, :renewal), do: lease
+  defp authorized(lease, _actor, :task), do: Map.put(lease, "keepalive_authorized_by", nil)
+
+  # The person whose Task it is, as nothing written later can change: the
+  # member whose shared sandbox it is; for an isolated sandbox, who asked for
+  # the Task as written when it was made and protected from later updates:
+  # the Swarm request's member, else `source_refs.ifc_requester` (a provider
+  # user through the product's identity binding; one bound to no one is no
+  # one). The sandbox's `requester` and the Task's `owner_user_id` can come
+  # from a parent conversation or a later update, so they name no one: a Task
+  # with no protected requester needs a manager's explicit grant.
+  defp task_person(%{"tenant_id" => tenant, "group_id" => group}, %{spec: spec} = task) do
+    if Store.shared?(task) do
+      present(spec["member_user_id"])
+    else
+      case SalixWeb.StationTasks.task(group, spec["conversation_id"]) do
+        {:ok, conversation} ->
+          principal = get_in(conversation, ["source_refs", "ifc_requester"])
+
+          cond do
+            swarm = present(SalixIM.TaskRequesterRefs.swarm_request_bft_user_id(conversation)) ->
+              swarm
+
+            present(principal) ->
+              provider_person(tenant, group, principal)
+
+            true ->
+              nil
+          end
+
+        _unread ->
+          nil
+      end
+    end
+  end
+
+  defp provider_person(tenant, group, principal) when is_binary(principal) do
+    with {:ok, decoded} <- SalixAgent.Principal.decode(principal) do
+      case SalixAgent.Principal.key(decoded) do
+        {:comma_user, user} ->
+          present(user)
+
+        {:provider_user, connect_id, subject} ->
+          with {:ok, connect} <-
+                 SalixIM.ProviderConnects.get_active_connect_by_id(group, connect_id),
+               {:ok, user} <-
+                 SalixStore.StationMembers.requester(tenant, group, connect, subject) do
+            user
+          else
+            _ -> nil
+          end
+
+        _other ->
+          nil
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp present(value) when is_binary(value) and value != "", do: value
+  defp present(_value), do: nil
+
+  defp write_lease(task, lease) do
+    with {:ok, saved} <- Store.update(Store.task_ref(task), &with_lease(&1, lease, nil)) do
+      poke()
+      {:ok, %{"keepalive_until" => iso(saved.spec["keepalive_until"])}}
+    end
+  end
+
+  # Under the Workload's row lock. A lease holds a running sandbox; a release
+  # is always taken. A lease set on an idle attachment makes it active again.
+  # A renewal by the manager who granted the lease needs that lease still
+  # held, granted by them.
+  defp with_lease(live, lease, asked) do
+    granting? = is_integer(lease["keepalive_until"])
+    running? = live.spec["state"] in ["starting", "ready"]
+
+    renewal_lost? =
+      match?({:renewal, _}, asked) and
+        not (held?(live.spec) and live.spec["keepalive_authorized_by"] == elem(asked, 1))
+
+    if Store.shared?(live) do
+      status = live.spec["attachment_status"]
+
+      cond do
+        status not in ["active", "idle", "reopening"] ->
+          {:error, :task_detached}
+
+        granting? and not running? ->
+          {:error, :sandbox_not_running}
+
+        renewal_lost? ->
+          {:error, :keepalive_forbidden}
+
+        true ->
+          {:ok,
+           live.spec
+           |> Map.merge(lease)
+           |> Map.put("next_check_at", iso_in(0))
+           |> Map.put(
+             "attachment_status",
+             if(status == "idle" and granting?, do: "active", else: status)
+           )}
+      end
+    else
+      cond do
+        granting? and live.spec["end"] == true -> {:error, :task_detached}
+        granting? and not running? -> {:error, :sandbox_not_running}
+        renewal_lost? -> {:error, :keepalive_forbidden}
+        true -> {:ok, live.spec |> Map.merge(lease) |> Map.put("next_check_at", iso_in(0))}
+      end
+    end
+  end
+
+  # A Collaborative Task Group's sandboxes run for the Task only. A product
+  # that cannot answer now grants nothing.
+  defp quota_tenant(%{"purpose" => "collaboration"}),
+    do: {:error, :keepalive_not_supported_in_collaboration}
+
+  defp quota_tenant(%{"tenant_id" => tenant, "group_id" => group}) do
+    case SalixStore.StationMembers.canonical_quota_tenant(tenant, group) do
+      {:ok, quota_tenant} -> {:ok, quota_tenant}
+      {:denied, reason} -> {:error, reason}
+    end
+  rescue
+    error ->
+      Logger.warning("a keepalive's quota tenant was not read: #{Exception.message(error)}")
+      {:error, :quota_tenant_unavailable}
+  end
+
+  defp manager(tenant, group, actor) when is_binary(actor) and actor != "" do
+    if SalixStore.StationMembers.manager?(tenant, group, actor),
+      do: :ok,
+      else: {:error, :keepalive_forbidden}
+  end
+
+  defp manager(_tenant, _group, _actor), do: {:error, :keepalive_forbidden}
+
+  # The Group's time must be charged to credits from the grant on: its
+  # billing account, a configured VM meter, and a metered fee decision.
+  defp metered(tenant, group, size) do
+    with {:ok, owner} <- read_billing_owner(group),
+         :ok <- metering_configured() do
+      case SalixWeb.CodingSandboxes.authorize_keepalive(
+             owner,
+             tenant,
+             group,
+             "sandbox_keepalive_grant",
+             "user",
+             size
+           ) do
+        :ok ->
+          :ok
+
+        {:error, {:billing_unavailable, %{reason: "keepalive_requires_metered_billing"}}} ->
+          {:error, :keepalive_requires_metered_billing}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  defp metering_configured do
+    if is_nil(SystemsRuntime.get_env(:salix_web, :vm_metering_mod)),
+      do: {:error, :keepalive_metering_unconfigured},
+      else: :ok
+  end
+
+  @doc """
+  Whether the sandbox `workload` (its machine Workload) holds an always-on
+  seat now: a Task holds an unexpired lease on a member sandbox (also one
+  leased before seats were counted), or on an isolated one marked with its
+  quota tenant.
+  """
+  def seat_held?(%{spec: spec} = workload) do
+    if Store.shared?(workload),
+      do: Store.keepalive_held?(workload, now_ms()),
+      else: is_binary(spec["keepalive_quota_tenant"]) and held?(spec)
+  end
+
+  # --- Always-on seats of an organization
+
+  @doc """
+  The always-on seats of quota tenant `quota_tenant` (an organization's
+  tenant): `%{"limit" => n, "revision" => r}`, `limit` 0 when it has none
+  or they cannot be read.
+  """
+  def limit(quota_tenant) when is_binary(quota_tenant) do
+    Store.always_on_limit(quota_tenant)
+  rescue
+    error ->
+      Logger.warning("always-on seats not read: #{Exception.message(error)}")
+      %{"limit" => 0, "revision" => 0}
+  end
+
+  @doc """
+  Sets the always-on seats of `quota_tenant` (0..#{SalixStore.CodingSandboxes.always_on_max()}).
+  `expected_revision:` applies it only at that revision
+  (`{:error, {:revision_conflict, current}}`). Answers `{:ok, %{"limit",
+  "revision"}}` or `{:error, :invalid_limit}`. A lower limit stops nothing.
+  """
+  def put_limit(quota_tenant, limit, opts \\ []),
+    do: Store.put_always_on_limit(quota_tenant, limit, opts)
+
+  @doc """
+  The always-on seats of `quota_tenant` in use: `limit`, `revision`,
+  `occupied`, and `workloads`, each with `workload_id`, `kind`,
+  `group_id`, `state`, `keepalive_until` and `started_at` (ISO 8601) and
+  `task_count`. No Task content.
+  """
+  def usage(quota_tenant) when is_binary(quota_tenant) do
+    usage = Store.always_on_usage(quota_tenant)
+
+    %{
+      "limit" => usage["limit"],
+      "revision" => usage["revision"],
+      "occupied" => usage["occupied"],
+      "workloads" =>
+        Enum.map(usage["workloads"], fn w ->
+          %{
+            "workload_id" => w.workload_id,
+            "kind" => w.kind,
+            "group_id" => w.group_id,
+            "state" => w.state,
+            "keepalive_until" => iso(w.keepalive_until),
+            "started_at" => iso(w.started_at),
+            "task_count" => w.task_count
+          }
+        end)
+    }
+  end
+
+  @doc """
+  Releases every keepalive lease on sandbox `workload_id` of quota tenant
+  `quota_tenant`, and checks its Tasks at once; the sandbox runs on and
+  stops by its usual idle rules. Answers `{:ok, released}` (the unexpired
+  leases released) or `{:error, :not_found}` for a sandbox that holds no
+  seat of `quota_tenant`.
+  """
+  def release_workload(quota_tenant, workload_id)
+      when is_binary(quota_tenant) and is_binary(workload_id) do
+    with {:ok, workload} <- Store.get(workload_id),
+         true <- Store.seat_of?(workload, quota_tenant) do
+      if Store.shared?(workload),
+        do: release_leases(workload),
+        else: release_isolated(workload)
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  @doc """
+  Releases the keepalive lease of Task `conversation` in Group `group`, when
+  its sandbox holds a seat of `quota_tenant`. Answers as `set/4` does, or
+  `{:error, :not_found}`.
+  """
+  def release_task(quota_tenant, group, conversation)
+      when is_binary(quota_tenant) and is_binary(group) and is_binary(conversation) do
+    with {:ok, record} <- group_record(group),
+         {:ok, task} <- task(record, conversation) do
+      if Store.seat_of?(task, quota_tenant),
+        do: write_lease(task, @released),
+        else: {:error, :not_found}
+    end
+  end
+
+  # Under the row lock: only a running sandbox's unexpired lease is released,
+  # with `generation` only while it still runs that generation.
+  defp release_isolated(workload, generation \\ nil) do
+    case Store.update(workload.id, fn w ->
+           if w.spec["state"] in ["starting", "ready"] and held?(w.spec) and
+                (is_nil(generation) or w.generation == generation),
+              do: {:ok, w.spec |> Map.merge(@released) |> Map.put("next_check_at", iso_in(0))},
+              else: {:error, :no_lease}
+         end) do
+      {:ok, _} ->
+        poke()
+        {:ok, 1}
+
+      {:error, :no_lease} ->
+        {:ok, 0}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -215,12 +574,12 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
   """
   def release_all(tenant, group, member) do
     with {:ok, workload} <- Store.get_member(tenant, group, member) do
-      release_workload(workload)
+      release_leases(workload)
     end
   end
 
-  defp release_workload(workload) do
-    with {:ok, released} <- Store.release_keepalives(workload, now_ms()) do
+  defp release_leases(workload, generation \\ nil) do
+    with {:ok, released} <- Store.release_keepalives(workload, now_ms(), generation) do
       Store.next_shared_check(
         workload.id,
         workload.generation,
@@ -427,8 +786,10 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
   The Group's billing owner is read once per check for both; a read that
   fails decides nothing, and the fee control is asked again next check.
 
-  Answers `{:ok, workload}` (as written), or `{:refused, workload, reason}`
-  when the fee control refused deterministically.
+  Answers `{:ok, workload}` (as written), `{:refused, workload, reason}`
+  when the fee control refused deterministically, or `{:stale, workload}`
+  when leases were released and the run checked is no longer the one that
+  runs: the next run's own check takes over.
   """
   def settle(%{generation: generation} = workload, update, authorize) do
     now = now_ms()
@@ -474,6 +835,26 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
           :error -> {:ok, workload}
         end
 
+      # A seat holder whose time is no longer charged to credits keeps
+      # running for its other work: only its leases go, and the usual idle
+      # rules apply at once.
+      {:error, {:billing_unavailable, %{reason: "keepalive_requires_metered_billing"}}} ->
+        Logger.warning("a sandbox's keepalive was released: its time is not metered")
+
+        if Store.shared?(workload),
+          do: release_leases(workload, workload.generation),
+          else: release_isolated(workload, workload.generation)
+
+        # The run checked goes on only while it is still this one, ready.
+        case Store.get(workload.id) do
+          {:ok, %{generation: generation, spec: %{"state" => "ready"}} = live}
+          when generation == workload.generation ->
+            {:ok, live}
+
+          _other_run ->
+            {:stale, workload}
+        end
+
       {:error, {:billing_unavailable, decision}} ->
         {:refused, workload, SalixAgent.BillingAvailability.error(decision)["message"]}
 
@@ -492,10 +873,13 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
     end
   end
 
-  defp tenant_of(group) do
+  defp group_record(group) do
     case SalixIM.GroupDirectory.get_group(group) do
-      {:ok, %{"tenant_id" => tenant}} when is_binary(tenant) -> {:ok, tenant}
-      _ -> {:error, :not_member_sandbox}
+      {:ok, %{"tenant_id" => tenant} = record} when is_binary(tenant) ->
+        {:ok, Map.put(record, "group_id", group)}
+
+      _ ->
+        {:error, :no_sandbox}
     end
   end
 

@@ -110,6 +110,27 @@ describe("ChatLinkHoverCard", () => {
     expect(asked).toHaveLength(1);
   });
 
+  it("does not repeat the URL in the generic card when the link text is already that URL", async () => {
+    preview = { status: "missing" };
+    const bareHref = "https://example.com/";
+    render(
+      <ChatLinkHoverCard
+        anchor={<a href={bareHref}>{bareHref}</a>}
+        href={bareHref}
+        workspaceId="wsp_1"
+      />
+    );
+
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    setInteractionModality("pointer");
+    await user.hover(screen.getByRole("link", { name: bareHref }));
+    await advance(OPEN_DELAY);
+
+    const card = screen.getByRole("tooltip");
+    expect(card.querySelector("strong")).toHaveTextContent(bareHref);
+    expect(card.querySelector(".comma-recommendation-link-preview-url")).toBeNull();
+  });
+
   it("shows a public page's title, description and image after hover", async () => {
     const href = "https://www.exxactcorp.com/server";
     preview = {

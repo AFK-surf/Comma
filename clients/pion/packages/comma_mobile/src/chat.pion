@@ -1,0 +1,481 @@
+// A conversation on the phone (iOS Chat/ChatTranscriptView, Rendering/ChatBubbles.swift, ConversationComposer.swift),
+// in its two places: the router chat with Comma over the tabs (Shell/Router/RouterChatRoot.swift: the chevron down
+// that closes it, the Comma mark 26 in the middle of the bar) and an open Task's sheet (Tasks/Dock: 10 under the
+// status bar on black, 38 rounded, its grabber, the 60 high head of close, title over status, and the Task's menu).
+//
+// The transcript: 16 in from the sides and 16 down. The person's words in a brand bubble at the end, 42 clear of the
+// start; an agent's reply in Markdown bubbles (MarkdownBubbles.swift: consecutive prose (paragraphs, headings, lists,
+// quotes) in one bubble (bubbleAssistant, 20 rounded, 10 by 13 padding, `.body`), a code block on its own surface, a
+// table full width with no bubble, a thematic break starting a new bubble), after
+// the 32 avatar gutter, 42 clear of the end; code blocks natively highlighted (comma_app's highlighter, Shiki's vitesse
+// themes); bubbles of one sender 6 apart, a reply 12 under its prompt, a new turn 20. The composer at the foot
+// (collapsed): the + in its own 44 glass circle, 8 before the field's glass (22 rounded, 44 high, its words 16 in, the
+// microphone and Send (a 32 brand circle with the up arrow 18) in the 88 at its end), 12 in and 8 over and under.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "signals"
+import "ui"
+import "view"
+
+// (CommaTheme.messageFont `.body`, its Markdown on the same line)
+fn md_role() -> comma_tokens::TypeRole {
+  type_body
+}
+
+// (ChatTranscriptView+Rows: a bubble keeps 42 clear of the far side)
+let bubble_clear : Double = 42.0
+
+///|
+/// The gap before a message from `from` after one from `prev` (ChatTranscriptView.spacing: the same sender 6, a reply
+/// under its prompt 12, a new turn 20).
+pub fn turn_gap(prev_mine : Bool, mine : Bool) -> Double {
+  if prev_mine == mine { comma_tokens::space_sm } else if mine { comma_tokens::space_2xl } else { comma_tokens::space_lg }
+}
+
+///|
+/// The person's bubble in `parent` (MessageBubbles, `isUser`): brandSolid, white `.body` words, 20 rounded, 10 by 13, its
+/// tail at the trailing foot; at the end of the row, 42 clear of its start. The row's node.
+pub fn mine_bubble(parent : view::View, words : String) -> view::View {
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((bubble_clear, 0.0, 0.0, 0.0)))
+    let _ = row.box(fn(b : view::View) -> Unit {
+      let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(bubble_radius)).ground(view::Live::By(brand)).padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
+      let _ = comma_ui::bubble_tail_node(b, comma_ui::BubbleSide::Mine, brand)
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(words), look=look(type_body, wrap=true)).ink(view::Live::Is(0xFFFFFFFFL))
+      })
+    })
+  })
+}
+
+// (an agent's bubble: bubbleAssistant, 20 rounded, 10 by 13, fit to what it holds)
+fn agent_bubble(parent : view::View, body : (view::View) -> Unit) -> view::View {
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, bubble_clear, 0.0)))
+    let _ = row.box(fn(b : view::View) -> Unit {
+      let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(bubble_radius)).ground(view::Live::By(bubble_agent)).padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
+      body(b)
+    })
+  })
+}
+
+// (a block's kind: 2 a code block, 4 a table, 0 anything else)
+fn block_kind(b : markdown::Block) -> Int {
+  match b {
+    markdown::Block::CodeBlock(_, _, _) => 2
+    markdown::Block::Table(_, _, _) => 4
+    _ => 0
+  }
+}
+
+///|
+/// A Markdown reply's bubbles (MarkdownSlot.slots, `markdownPresentationSlots`): runs of prose blocks, each code block
+/// and each table on its own; a thematic break ends a run and is not drawn.
+pub fn md_slots(blocks : Array[markdown::Block]) -> Array[Array[markdown::Block]] {
+  let out : Array[Array[markdown::Block]] = []
+  let mut starts = true
+  for b in blocks {
+    match b {
+      markdown::Block::ThematicBreak => starts = true
+      _ => {
+        let k = block_kind(b)
+        if k != 0 || starts || out.length() == 0 {
+          out.push([b])
+        } else {
+          out[out.length() - 1].push(b)
+        }
+        starts = k != 0
+      }
+    }
+  }
+  out
+}
+
+///|
+/// An agent's message in `parent`: its Markdown in bubbles (`md_slots`: a run of prose in one bubble, a code block on
+/// its own natively highlighted surface (20 rounded), a table full width with no bubble), task mentions as a bubble
+/// holding the Task's chip, a Task's card as its row on a card; `tasks` the Tasks they name, `open` opening one. The
+/// node.
+pub fn agent_message(parent : view::View, msg : comma_app_state::Message, tasks : Array[comma_app_state::TaskItem], open : (String) -> Unit) -> view::View {
+  parent.box(fn(col : view::View) -> Unit {
+    let _ = col.gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+    for p in msg.parts {
+      match p {
+        comma_app_state::Part::Markdown(src) => {
+          let doc = markdown::parse_document(src, markdown::Options::gfm())
+          for slot in md_slots(doc.blocks) {
+            match slot[0] {
+              markdown::Block::CodeBlock(_, info, code) => {
+                let _ = col.box(fn(row : view::View) -> Unit {
+                  let _ = row.row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, bubble_clear, 0.0)))
+                  let _ = comma_app::code_block_node(row, info, code, corner=bubble_radius)
+                    .shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                })
+              }
+              // (MarkdownTableView after #6262: no bubble, as wide as the row)
+              markdown::Block::Table(_, head, rows) => { let _ = comma_app::table_node(col, head, rows, wide=true) }
+              _ => { let _ = agent_bubble(col, fn(b : view::View) { comma_app::md_blocks(b, slot, role=md_role(), heading_role=type_title3) }) }
+            }
+          }
+        }
+        comma_app_state::Part::TaskMention(before, id, after) => {
+          let _ = agent_bubble(col, fn(b : view::View) {
+            let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).wraps(view::Live::Is(Some(0.0)))
+            let _ = comma_app::words_node(b, fn() { before }, md_role(), ink_primary)
+            match comma_app_state::find_task(tasks, id) {
+              Some(t) => { let _ = comma_app::inline_task_node(b, t) }
+              None => ()
+            }
+            let _ = comma_app::words_node(b, fn() { after }, md_role(), ink_primary)
+          })
+        }
+        comma_app_state::Part::TaskCard(id) =>
+          match comma_app_state::find_task(tasks, id) {
+            Some(t) => {
+              let _ = col.box(fn(row : view::View) -> Unit {
+                let _ = row.padding(view::Live::Is((0.0, 0.0, bubble_clear, 0.0)))
+                let _ = row.box(fn(c : view::View) -> Unit {
+                  comma_ui::face(c, fn() { bubble_radius }, card, edge=fn() { (comma_tokens::border_width_default, border()) })
+                  let _ = c.padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+                  let _ = task_row(c, t, fn() { open(t.id) })
+                })
+              })
+            }
+            None => ()
+          }
+        comma_app_state::Part::Said(words) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { words }, md_role(), ink_primary, wrap=true) }) }
+        comma_app_state::Part::Card(c) => { let _ = comma_app::card_node(col, comma_app_state::AppModel::new(tasks=[], threads=[]), c) }
+      }
+    }
+  })
+}
+
+///|
+/// The transcript of `messages` in `parent` (16 in, 16 down): the person's at the end, the agent's after its gutter
+/// with its mark (16, 4 in) beside its last bubble's foot. In a Task (`task`), each run of one agent's messages says
+/// who wrote it over its first bubble (ChatTranscriptView+Rows: Comma for the Router's `delegator`, else Worker;
+/// `.footnote` in textTertiary, 13 in, 6 over the bubble). `foot` the room the composer takes under it. The
+/// scroller's node.
+pub fn transcript(parent : view::View, messages : () -> Array[comma_app_state::Message], tasks : () -> Array[comma_app_state::TaskItem], open : (String) -> Unit, foot~ : () -> Double = fn() { 0.0 }, task~ : Bool = false) -> view::View {
+  scroller(parent, fn(s : view::View) {
+    let _ = s.padding(view::Live::By(fn() { (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, foot()) }))
+    s.switch_by(fn() { messages() }, fn(col : view::View, ms : Array[comma_app_state::Message]) -> Unit {
+      let _ = col.min_width(view::Live::Is(Some(0.0)))
+      let mut prev : Option[Bool] = None
+      let mut prev_from = ""
+      for m in ms {
+        let mine = m.from == ""
+        let top = match prev { Some(pm) => turn_gap(pm, mine); None => 0.0 }
+        // (a run of one agent's messages starts where the sender changes)
+        let says_who = task && !mine && (prev != Some(false) || prev_from != m.from)
+        prev = Some(mine)
+        prev_from = m.from
+        let _ = col.box(fn(slot : view::View) -> Unit {
+          let _ = slot.margin(view::Live::Is((0.0, top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+          if mine {
+            let _ = slot.gap(view::Live::Is(comma_tokens::space_sm))
+            for p in m.parts {
+              match p {
+                comma_app_state::Part::Said(w) => { let _ = mine_bubble(slot, w) }
+                _ => ()
+              }
+            }
+          } else {
+            // (the agent's gutter, its mark at the foot: AgentAvatar 16 with 4 round it)
+            let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End)))
+            let _ = slot.box(fn(g : view::View) -> Unit {
+              let _ = g.width(view::Live::Is(Some(avatar_gutter))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, 0.0, comma_tokens::space_xs)))
+              let _ = g.box(fn(a : view::View) -> Unit {
+                let _ = a.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::space_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                let _ = comma_ui::product_mark_node(a, side=comma_tokens::space_lg, ink=ink_tertiary)
+              })
+            })
+            let _ = slot.box(fn(body : view::View) -> Unit {
+              let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_sm))
+              if says_who {
+                let _ = comma_app::words_node(body, fn() { actor_name(m.from) }, type_footnote, ink_tertiary).padding(view::Live::Is((13.0, 0.0, 0.0, 0.0)))
+              }
+              let _ = agent_message(body, m, tasks(), open)
+            })
+          }
+        })
+      }
+    })
+  }, foot=fn() { 0.0 }, label=comma_app::msg("chat_region"))
+}
+
+///|
+/// Who wrote an agent's message in a Task, as the sheet says it (`conversationChannel.ts` actorRole: the Router for its
+/// `delegator` role label, else the Worker).
+pub fn actor_name(role_label : String) -> String {
+  if role_label == "delegator" { "Comma" } else { comma_app::msg("chat_actor_worker") }
+}
+
+///|
+/// The composer's height at rest (one row: 8 + 44 + 8).
+pub let composer_height : Double = 60.0
+
+///|
+/// The composer in `parent` (ConversationComposer, collapsed): the + in its 44 glass circle (the system's picker for
+/// attachments: comma_app_state `AskPick(PickAttach)`), then the field's glass (22 rounded, at least 44 high) holding
+/// the words 16 in and, in the 88 at its end, the microphone (`ToggleVoice`: brandSolid while it listens; a host that
+/// cannot listen says why in a notice) and Send (a 32 circle: brandSolid with the white up arrow 18 while there is
+/// something to send, textPlaceholder while not); 12 in from the sides, 8 over and under. The attachments of `m`'s
+/// thread now (its route's: `AppModel::thread_now`) ride over it as chips, each with its stage and its remove.
+/// `placeholder` what it says while empty; Return or Send gives the words to `send` (empty with attachments only).
+/// With `drafts`, words a surface leaves for the Router chat (a platform card, a Mini App's `chat.draft`) are put in
+/// the field once. The field's node.
+pub fn composer(parent : view::View, m : comma_app_state::AppModel, placeholder : String, send : (String) -> Unit, drafts~ : Bool = false) -> view::View {
+  let typed : signals::Signal[String] = signals::signal("")
+  let field = ui::Field::new()
+  let mut made : Option[view::View] = None
+  let thread = fn() { m.route.get() |> ignore; signals::untracked(fn() { m.thread_now() }) }
+  let files = fn() { m.attachments_for(thread()) }
+  let ready = fn() { typed.get().trim(" ").to_string() != "" || files().length() > 0 }
+  let go = fn() {
+    let w = signals::untracked(fn() { typed.get() })
+    if signals::untracked(ready) {
+      send(w)
+      field.set("")
+      typed.set("")
+    }
+  }
+  if drafts {
+    parent.reacts(fn() { m.ui.draft.get() }, fn(d : (Int, String)) {
+      if d.1 != "" {
+        field.set(d.1)
+        typed.set(d.1)
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TakeDraft))
+      }
+    })
+  }
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.shrink(view::Live::Is(0.0))
+    col.switch_by(files, fn(strip : view::View, fs : Array[comma_app_state::Attachment]) -> Unit {
+      if fs.length() > 0 {
+        attachment_strip(strip, m, fs)
+      }
+    })
+  let _ = col.box(fn(z : view::View) -> Unit {
+    let _ = z.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).shrink(view::Live::Is(0.0))
+    let _ = bar_button(z, comma_icons::outlined_plus_large, comma_app::msg("ui_ai_add_attachment"), fn() {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickAttach)))
+    })
+    let _ = z.box(fn(f : view::View) -> Unit {
+      let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(touch))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End)))
+      floating_face(f, fn() { touch / 2.0 })
+      let _ = f.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xl, 11.0, 0.0, 11.0)))
+        let t = ui::field(
+          w,
+          field,
+          placeholder~,
+          label=placeholder,
+          min_lines=1,
+          max_lines=6,
+          enter_sends=true,
+          submitted=fn(s : String) { typed.set(s); go() },
+          edited=fn(s : String) { typed.set(s) },
+          size_by=fn() { type_body.size },
+          line=type_body.line,
+          colors_by=fn() { (ink_primary(), ink_placeholder(), brand()) },
+        )
+        let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        made = Some(t)
+      })
+      // (the microphone, then Send in its 44 corner)
+      let listening = fn() { m.ui.voice.get() == comma_app_state::VoiceState::VoiceListening }
+      let _ = comma_app::plain_button(f, fn() { comma_app::msg("ui_ai_voice_input") }, fn() {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleVoice))
+      }, fn(b : view::View) {
+        let _ = b.width(view::Live::Is(Some(touch))).height(view::Live::Is(Some(touch))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = comma_ui::icon_node(b, comma_icons::outlined_microphone, comma_tokens::space_2xl, fn() { if listening() { brand() } else { ink_primary() } })
+      })
+      let _ = comma_app::plain_button(f, fn() { comma_app::msg("ui_ai_send_message") }, go, fn(b : view::View) {
+        let _ = b.width(view::Live::Is(Some(touch))).height(view::Live::Is(Some(touch))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        comma_ui::press_scale(b, 0.9)
+        let _ = b.box(fn(c : view::View) -> Unit {
+          let _ = c.width(view::Live::Is(Some(send_side))).height(view::Live::Is(Some(send_side))).radius(view::Live::Is(send_side / 2.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { if ready() { brand() } else { ink_placeholder() } }))
+          let _ = comma_ui::icon_node(c, comma_icons::outlined_arrow_up, 18.0, fn() { 0xFFFFFFFFL })
+        })
+      })
+    })
+  })
+  })
+  match made {
+    Some(t) => t
+    None => parent
+  }
+}
+
+// (ConversationComposer's attachment tray: a row of chips 12 in, 8 apart, over the field; each a solid capsule
+// bgTertiary 36 high: the paperclip 16, the name (`.footnote` medium, one line, at most 160 wide) over its stage, and
+// its remove)
+fn attachment_strip(parent : view::View, m : comma_app_state::AppModel, fs : Array[comma_app_state::Attachment]) -> Unit {
+  let _ = ui::scroll_row(parent, fn(row : view::View) {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, 0.0)))
+    for a in fs {
+      let id = a.id
+      let _ = row.box(fn(c : view::View) -> Unit {
+        let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_height(view::Live::Is(Some(touch))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+        .says(view::Live::Is(Some(view::said(view::Role::Group, label=a.name))))
+        comma_ui::face(c, fn() { touch / 2.0 }, surface)
+        let _ = comma_ui::icon_node(c, comma_icons::outlined_paperclip_1, comma_tokens::space_xl, ink_secondary)
+        let _ = c.box(fn(w : view::View) -> Unit {
+          let _ = w.max_width(view::Live::Is(Some(160.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = comma_app::words_node(w, fn() { a.name }, type_footnote, ink_primary, weight=weight_medium, max_lines=1)
+          let _ = comma_app::words_node(w, fn() { attach_stage_words(a.stage) }, type_caption, fn() { match a.stage { comma_app_state::AttachStage::AttachRefused(_) => error(); _ => ink_tertiary() } }, max_lines=1)
+        })
+        let _ = comma_app::plain_button(c, fn() { comma_app::en_zh("Remove " + a.name, "移除 " + a.name) }, fn() {
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RemoveAttachment(id)))
+        }, fn(b : view::View) {
+          let _ = b.width(view::Live::Is(Some(touch))).height(view::Live::Is(Some(touch))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = comma_ui::icon_node(b, comma_icons::outlined_cross_medium, comma_tokens::space_xl, ink_tertiary)
+        })
+      })
+    }
+  }, fill=false, bar=false)
+}
+
+///|
+/// What an attachment's chip says under its name: uploading, ready, or why it was refused.
+pub fn attach_stage_words(s : comma_app_state::AttachStage) -> String {
+  match s {
+    comma_app_state::AttachStage::Attaching => comma_app::en_zh("Uploading…", "上传中…")
+    comma_app_state::AttachStage::Attached(_) => comma_app::en_zh("Ready", "已就绪")
+    comma_app_state::AttachStage::AttachRefused(why) => why
+  }
+}
+
+// (ConversationComposer: the visible Send circle 32 in its 44 corner)
+let send_side : Double = 32.0
+
+///|
+/// The router chat in `parent` (RouterChatRoot over the tabs): under the status bar its bar (the chevron down in its
+/// glass circle at the start, the Comma mark 26 in the middle), the transcript of `m`'s Home chat, and the composer
+/// ("Message Comma") over the home indicator. The page's node.
+pub fn router_chat(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
+  let _ = parent.box(fn(p : view::View) -> Unit {
+    let _ = p.fill().ground(view::Live::By(page)).says(view::Live::Is(Some(view::said(view::Role::Dialog, label="Comma"))))
+    let _ = p.box(fn(s : view::View) -> Unit { let _ = s.height(view::Live::By(fn() { Some(safe_top()) })).shrink(view::Live::Is(0.0)) })
+    let _ = p.box(fn(bar : view::View) -> Unit {
+      let _ = nav_bar(bar, fn() { "" }, leading=fn(l : view::View) {
+        let _ = bar_button(l, comma_icons::outlined_chevron_down_small, comma_app::en_zh("Close chat", "关闭对话"), fn() { nav.close_router() })
+      })
+      let _ = bar.box(fn(mk : view::View) -> Unit {
+        let _ = mk.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = comma_ui::icon_node(mk, comma_icons::brand_comma_mark, router_mark, ink_primary, label="Comma")
+      })
+    })
+    let _ = transcript(p, fn() { m.chat.get() }, fn() { m.tasks.get() }, fn(id : String) { nav.open_task(id) })
+    let _ = p.box(fn(c : view::View) -> Unit {
+      let _ = c.padding(view::Live::By(fn() { (0.0, 0.0, 0.0, safe_bottom()) })).shrink(view::Live::Is(0.0))
+      let _ = composer(c, m, comma_app::en_zh("Message Comma", "给 Comma 发消息"), fn(w : String) { m.act(comma_app_state::AppAction::Send(w)) }, drafts=true)
+    })
+  })
+}
+
+///|
+/// The Task sheet's corner radius (TaskDockViewController.sheetRadius) and its gap under the status bar (sheetTopGap).
+pub let sheet_radius : Double = 38.0
+
+///|
+/// TaskDockViewController.sheetTopGap.
+pub let sheet_top_gap : Double = 10.0
+
+///|
+/// An open Task's sheet in `parent` (TaskDockHost raised): black round it (the page dimmed in light), the sheet from 10 under the status bar,
+/// 38 rounded at its top, its grabber (36 by 5, textPlaceholder at 60%), its head (TaskDockHeader: close in its glass
+/// circle, the title (`.body` medium) over its status (glyph 11 and `.footnote` medium textQuaternary, the chevron 14),
+/// the Task's menu), the Task's conversation and the composer ("Reply to this task"). `id` the Task.
+pub fn task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav, id : String) -> Unit {
+  let menu_open : signals::Signal[Bool] = signals::signal(false)
+  let _ = parent.box(fn(p : view::View) -> Unit {
+    // (round the sheet: the Task gap's black in dark; in light the page dimmed, so the status bar's dark words, which
+    // follow the app's appearance, stay readable over it)
+    let _ = p.fill().ground(view::Live::By(fn() { if comma_ui::is_dark() { 0x000000FFL } else { comma_ui::mix(0x000000FFL, 0.12, page()) } })).padding(view::Live::By(fn() { (0.0, safe_top() + sheet_top_gap, 0.0, 0.0) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=comma_app::en_zh("Task", "任务")))))
+    let _ = p.box(fn(sh : view::View) -> Unit {
+      let _ = sh.fill().clips(view::Live::Is(true)).ground(view::Live::By(page))
+      let _ = sh.corners(view::Live::Is(Some((sheet_radius, sheet_radius, 0.0, 0.0))))
+      let _ = sh.box(fn(g : view::View) -> Unit {
+        let _ = g.height(view::Live::Is(Some(comma_tokens::space_sm + 5.0))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+        let _ = g.box(fn(k : view::View) -> Unit { let _ = k.width(view::Live::Is(Some(36.0))).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(2.5)).ground(view::Live::By(fn() { comma_ui::alpha(ink_placeholder(), 0.6) })) })
+      })
+      let task = fn() { comma_app_state::find_task(m.tasks.get(), id) }
+      let _ = sh.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).height(view::Live::Is(Some(task_bar_height - comma_tokens::space_sm - 5.0))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).shrink(view::Live::Is(0.0))
+        let _ = bar_button(h, comma_icons::outlined_cross_medium, comma_app::en_zh("Close task", "关闭任务"), fn() { nav.close_task() })
+        // (the title over its status in a glass capsule of their own, centred between the two circles: TaskDockHeader's
+        // `commaGlass(in: Capsule())`, 16 in at its sides)
+        let _ = h.box(fn(mid : view::View) -> Unit {
+          let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = mid.box(fn(t : view::View) -> Unit {
+          let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(touch))).lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xs, comma_tokens::space_xl, comma_tokens::space_xs)))
+          floating_face(t, fn() { touch / 2.0 })
+          let _ = t.box(fn(w : view::View) -> Unit {
+            let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(fn() { match task() { Some(x) => x.title; None => comma_app::en_zh("Task", "任务") } }), look=look(type_body, weight=weight_medium, max_lines=1)).ink(view::Live::By(ink_primary))
+          })
+          t.show(fn() { match task() { Some(_) => true; None => false } }, fn(st : view::View) -> Unit {
+            let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            st.switch_by(fn() { match task() { Some(x) => x.state; None => comma_app_state::TaskState::InProgress } }, fn(row : view::View, s : comma_app_state::TaskState) -> Unit {
+              let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+              let _ = comma_app::status_glyph_node(row, s, 11.0)
+              let _ = comma_app::words_node(row, fn() { bucket_label(s) }, type_footnote, ink_quaternary, weight=weight_medium)
+              let _ = comma_ui::icon_node(row, comma_icons::outlined_chevron_down_small, 14.0, ink_placeholder)
+            })
+          })
+        })
+        })
+        let _ = bar_button(h, comma_icons::outlined_dot_grid_1x_3_horizontal, comma_app::en_zh("Task actions", "任务操作"), fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) })
+      })
+      let _ = transcript(sh, fn() { m.thread_messages(id) }, fn() { m.tasks.get() }, fn(other : String) { nav.open_task(other) }, task=true)
+      let _ = sh.box(fn(c : view::View) -> Unit {
+        let _ = c.padding(view::Live::By(fn() { (0.0, 0.0, 0.0, safe_bottom()) })).shrink(view::Live::Is(0.0))
+        let _ = composer(c, m, comma_app::en_zh("Reply to this task", "回复此任务"), fn(w : String) { m.act(comma_app_state::AppAction::Send(w)) })
+      })
+    })
+    // (TaskActionMenuItems: what this app does for a Task, each through the model)
+    pull_menu(p, menu_open, fn() { safe_top() + sheet_top_gap + task_bar_height }, fn() { task_actions(m, nav, id) }, label=comma_app::en_zh("Task actions", "任务操作"))
+  })
+}
+
+///|
+/// The Task menu's rows for `id` (TaskDockViews' TaskActionMenuItems, as far as this app goes): Mark review done while
+/// it needs review (Home's deck lets it go), Mark as unread (the sheet shuts), Copy link, and Archive (the Task leaves
+/// the lists once the server took it; the sheet shuts).
+pub fn task_actions(m : comma_app_state::AppModel, nav : MobileNav, id : String) -> Array[MenuItem] {
+  let out : Array[MenuItem] = []
+  let task = signals::untracked(fn() { comma_app_state::find_task(m.tasks.get(), id) })
+  let review = match task {
+    Some(t) => t.state == comma_app_state::TaskState::NeedsReview && !signals::untracked(fn() { m.ui.review_done.get() }).contains(id)
+    None => false
+  }
+  if review {
+    out.push(menu_item(comma_app::en_zh("Mark review done", "标记为已审阅"), fn() {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::MarkReviewDone(id)))
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Marked as reviewed", "已标记为已审阅"), "", comma_app_state::NoticeTone::NoticeDone)))
+    }, icon=Some(comma_icons::outlined_circle_check)))
+  }
+  out.push(menu_item(comma_app::en_zh("Mark as unread", "标记为未读"), fn() {
+    nav.close_task()
+    m.act(comma_app_state::AppAction::MarkUnread(id))
+  }, icon=Some(comma_icons::outlined_email_2_unread)))
+  out.push(menu_item(comma_app::en_zh("Copy link", "复制链接"), fn() {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CopyLink(id)))
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Link copied", "链接已复制"), "", comma_app_state::NoticeTone::NoticeDone)))
+  }, icon=Some(comma_icons::outlined_chain_link_3)))
+  if task.is_some() {
+    out.push(menu_item(comma_app::en_zh("Archive", "归档"), fn() {
+      nav.close_task()
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id))))
+    }, icon=Some(comma_icons::outlined_archive_1), danger=true))
+  }
+  out
+}

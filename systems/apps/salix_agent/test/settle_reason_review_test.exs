@@ -35,7 +35,8 @@ defmodule SalixAgent.SettleReasonReviewTest do
           "role" => "user",
           "source_message_id" => @source,
           "content" => "Slack channel=C0AQ0C0KVMH thread_ts=1787626579.346779\nplease answer",
-          # A source whose destination cannot be resolved.
+          # A person whose destination cannot be resolved: their entry has no
+          # reply target, and it stays open while the retries run.
           "trusted_origin" => %{
             "provider" => "slack",
             "source_actor_type" => "provider_user",
@@ -52,7 +53,7 @@ defmodule SalixAgent.SettleReasonReviewTest do
       ])
 
     assert ProviderReplyObligation.pending_count(session) == 1
-    assert InternalSession.query(session, :guard_disposition_binding, 2) == nil
+    refute InternalSession.query(session, :guard_disposition_pending?)
 
     {:error, meta} =
       SalixAgent.LLM.Error.http("anthropic", 529, ~s({"error":{"message":"overloaded"}}))

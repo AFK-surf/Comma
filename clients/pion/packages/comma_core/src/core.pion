@@ -1,0 +1,722 @@
+// The headless client core: one deterministic state machine for the session lifecycle, the account's workspaces and
+// profile, chat, the Home desk and Tasks, and the client settings. `Core::step(now, input)` answers what the host must
+// do; `Core::view()` is the state a UI renders (see signals_view.pion for its reactive projection).
+//
+// Bounds (as the TypeScript core's): one request per read in flight; each request given up after its timeout
+// (30 s, 5 s for auth); an event stream per open chat and one per shown workspace's Task list, reconnected after
+// 1, 2, 4, 8, 15 s; a signed-in probe that found no server re-probed after 1, 3, 10, 30 s (lifecycle.ts:55); the
+// revocation drain at most 4 passes of 32 (electron-lifecycle.ts:63).
+
+import "comma_protocol"
+import "json"
+
+pub let RECONNECT_MS : FixedArray[Int64] = [1000L, 2000L, 4000L, 8000L, 15000L]
+pub let BACKGROUND_RECONCILE_MS : FixedArray[Int64] = [1000L, 3000L, 10000L, 30000L]
+pub let BOOTSTRAP_MAX_RETRY_S : Int64 = 10L
+pub let HISTORY_PAGE : Int = 50
+pub let MAX_REVOCATION_PASSES : Int = 4
+pub let MAX_REVOCATIONS_PER_PASS : Int = 32
+
+// What a request's answer is for. `gen` fields are the lease generation the request went out under: an answer for
+// another generation is dropped (the lease it was made for is gone).
+enum Pending {
+  Probe(Int, String)
+  EmailLogin(Int)
+  EmailVerify(Int)
+  GoogleAttemptReq(Int)
+  GoogleComplete(Int)
+  LinkVerify(Int)
+  Revoke(String)
+  Profile(Int)
+  Workspaces(Int)
+  Bootstrap(Int)
+  Messages(Int, String, Bool)
+  SendMsg(Int, String, String)
+  TaskList(Int, String)
+  // The requests of this wave's areas (live.pion).
+  Live(Int, LiveReq)
+  // Mini Apps' requests (miniapps.pion).
+  Mini(Int, MiniReq)
+  // Settings' areas and People (workspace_extra.pion).
+  Extra(Int, ExtraReq)
+}
+
+enum VaultPending {
+  Startup(Int)
+  Retain(Int)
+  Adopt(Int, comma_protocol::SessionProjection)
+  Invalidate(Int, comma_protocol::SignedOutReason)
+  Commit(Int, comma_protocol::SessionProjection)
+  Quarantine(String)
+  SignOutChange(Int)
+  Revoked
+  Release
+  DrainRead
+}
+
+enum Timer {
+  RequestTimeout(Int)
+  Reprobe(Int, Int)
+  BootstrapRetry(Int)
+  ChatReconnect(String, Int)
+  TasksReconnect(String, Int)
+  CaptchaTimeout(Int)
+  Live(LiveTimer)
+}
+
+enum AttemptKind {
+  Email
+  Google
+}
+
+struct Attempt {
+  kind : AttemptKind
+  attempt_id : String
+  epoch : Int
+  mut email : String
+  mut challenge_id : Option[String]
+  mut in_flight : Bool
+  mut google_window : Option[Int]
+  mut google : Option[comma_protocol::GoogleAttempt]
+}
+
+pub enum SendStatus {
+  Sending
+  Failed(String)
+  Accepted(String)
+}
+
+pub struct PendingSend {
+  pub client_request_id : String
+  pub text : String
+  pub status : SendStatus
+  pub created_at : Int64
+}
+
+pub struct ChatState {
+  pub group_id : String
+  pub conversation_id : String
+  mut messages : Array[comma_protocol::SalixMessage]
+  mut has_older : Bool
+  mut loading : Bool
+  mut loading_older : Bool
+  mut error : Option[String]
+  mut composer : String
+  mut sends : Array[PendingSend]
+  mut presentation : comma_protocol::DraftPresentation
+  mut incarnation : Int
+  mut stream_id : Option[Int]
+  mut stream_reader : comma_protocol::SseReader
+  mut stream_status : Int
+  mut stream_error_body : Bytes
+  mut retry : Int
+  mut open : Bool
+  mut stopped : Bool
+  mut title : String
+}
+
+pub enum BootstrapStatus {
+  Preparing(Bool)
+  Ready(String)
+  Unavailable
+}
+
+pub struct TasksState {
+  mut items : Array[comma_protocol::TaskConversation]
+  mut loading : Bool
+  mut error : Option[String]
+  mut stream_id : Option[Int]
+  mut stream_group : String
+  mut stream_reader : comma_protocol::SseReader
+  mut retry : Int
+  mut version : String
+  // The next page of the list (the Inbox's Load more), when the server has more.
+  mut next_cursor : Option[String]
+}
+
+pub struct Settings {
+  pub theme : Theme
+  pub hue : Double
+  pub locale : LocalePref
+  pub dev_api : String
+}
+
+pub struct Core {
+  info : HostInfo
+  mut config : comma_protocol::CommaConfig
+  mut now : Int64
+  mut next_id : Int
+  mut rng : Int64
+  mut out : Array[Effect]
+  // Session.
+  mut snapshot : comma_protocol::SessionSnapshot
+  mut epoch : Int
+  mut attempt : Option[Attempt]
+  mut active_ref : Option[String]
+  mut gate_open : Bool
+  mut last_auth_error : Option[String]
+  mut issued_unresolved : Array[String]
+  mut draining : Bool
+  mut drain_pass : Int
+  mut drain_attempted : Array[String]
+  mut drain_queue : Array[String]
+  mut started : Bool
+  pending : Map[Int, Pending]
+  vault_pending : Map[Int, VaultPending]
+  timers : Map[Int, Timer]
+  // Request id -> its timeout timer id.
+  timeouts : Map[Int, Int]
+  // Account data.
+  mut profile : Option[comma_protocol::UserProfile]
+  mut workspaces : Array[comma_protocol::Workspace]
+  mut workspaces_error : Option[String]
+  mut current_workspace : Option[String]
+  mut bootstrap : BootstrapStatus
+  mut account_key : String
+  chats : Map[String, ChatState]
+  // Stream id -> conversation id.
+  chat_streams : Map[Int, String]
+  tasks : TasksState
+  mut task_filter : Option[comma_protocol::TaskBucket]
+  mut settings : Settings
+  // Change counters a UI projection compares (signals_view.pion).
+  mut ver_session : Int
+  mut ver_account : Int
+  mut ver_chats : Int
+  mut ver_tasks : Int
+  mut ver_settings : Int
+  // What the store kept, read at start; an account's part is applied when that account opens.
+  kept : Map[String, String]
+  // Google window grants by attempt epoch (told how the sign-in ended).
+  google_grant : Map[Int, String]
+  mut reprobe_idx : Int
+  // The lease the host's gate was last told (`Effect::Gate`).
+  mut told_lease : Option[comma_protocol::SessionLease]
+  // The protected auth request under way (abuse.pion), and a CAPTCHA it waits for.
+  mut shield : Option[AbuseGuard]
+  mut captcha : Option[CaptchaWait]
+  // Home's Router chat, the Inbox's marks, cards, Drive, Plugins and push (live.pion).
+  live : LiveState
+  // Mini Apps: the list, settings pages, opened apps and the broker (miniapps.pion).
+  mut mini : MiniAppsState
+  mut ver_mini : Int
+  // Settings' areas and People (workspace_extra.pion).
+  mut extra : ExtraState
+}
+
+pub fn default_settings() -> Settings {
+  Settings::{ theme: Theme::System, hue: 250.0, locale: LocalePref::SystemLocale, dev_api: "" }
+}
+
+fn new_tasks_state() -> TasksState {
+  TasksState::{
+    items: [],
+    loading: false,
+    error: None,
+    stream_id: None,
+    stream_group: "",
+    stream_reader: comma_protocol::SseReader::new(),
+    retry: 0,
+    version: "",
+    next_cursor: None,
+  }
+}
+
+pub fn Core::new(info : HostInfo) -> Core {
+  let kind = match info.client_kind {
+    comma_protocol::ClientKind::Android => comma_protocol::AuthorityKind::AndroidKeystore
+    comma_protocol::ClientKind::Ios => comma_protocol::AuthorityKind::SwiftuiKeychain
+    comma_protocol::ClientKind::Electron => comma_protocol::AuthorityKind::ElectronMain
+  }
+  let core = Core::{
+    info,
+    config: comma_protocol::config_for(info.channel),
+    now: 0L,
+    next_id: 1,
+    rng: info.seed,
+    out: [],
+    snapshot: comma_protocol::SessionSnapshot::{
+      authority_instance_id: "",
+      authority_kind: kind,
+      cleanup: comma_protocol::Cleanup::Idle,
+      generation: 0,
+      revision: 0,
+      phase: comma_protocol::SessionPhase::Transient(comma_protocol::TransientPhase::Initializing),
+    },
+    epoch: 0,
+    attempt: None,
+    active_ref: None,
+    gate_open: false,
+    last_auth_error: None,
+    issued_unresolved: [],
+    draining: false,
+    drain_pass: 0,
+    drain_attempted: [],
+    drain_queue: [],
+    started: false,
+    pending: Map::new(),
+    vault_pending: Map::new(),
+    timers: Map::new(),
+    timeouts: Map::new(),
+    profile: None,
+    workspaces: [],
+    workspaces_error: None,
+    current_workspace: None,
+    bootstrap: BootstrapStatus::Preparing(false),
+    account_key: "",
+    chats: Map::new(),
+    chat_streams: Map::new(),
+    tasks: new_tasks_state(),
+    task_filter: None,
+    settings: default_settings(),
+    ver_session: 0,
+    ver_account: 0,
+    ver_chats: 0,
+    ver_tasks: 0,
+    ver_settings: 0,
+    kept: Map::new(),
+    google_grant: Map::new(),
+    reprobe_idx: 0,
+    told_lease: None,
+    shield: None,
+    captcha: None,
+    live: new_live_state(),
+    mini: new_mini_apps(),
+    ver_mini: 0,
+    extra: new_extra_state(),
+  }
+  core.snapshot = comma_protocol::SessionSnapshot::{ ..core.snapshot, authority_instance_id: core.random_id("auth") }
+  core
+}
+
+// --- Plumbing ----------------------------------------------------------------------------------------------------
+
+fn Core::fresh_id(self : Core) -> Int {
+  let id = self.next_id
+  self.next_id = self.next_id + 1
+  id
+}
+
+// xorshift64*: ids are random in the app (the host seeds it) and fixed in tests.
+fn Core::next_random(self : Core) -> Int64 {
+  let mut x = self.rng
+  if x == 0L {
+    x = 0x2545F4914F6CDD1DL
+  }
+  x = x ^ (x >> 12)
+  x = x ^ (x << 25)
+  x = x ^ (x >> 27)
+  self.rng = x
+  x * 0x2545F4914F6CDD1DL
+}
+
+fn hex64(v : Int64) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut i = 15
+  while i >= 0 {
+    let nib = ((v >> (i * 4)) & 15L).to_int()
+    sb.write_byte(digits.code_unit_at(nib).to_byte())
+    i = i - 1
+  }
+  sb.to_string()
+}
+
+fn Core::random_id(self : Core, prefix : String) -> String {
+  prefix + "_" + hex64(self.next_random()) + hex64(self.next_random()).slice(0, 8)
+}
+
+fn Core::emit(self : Core, e : Effect) -> Unit {
+  self.out.push(e)
+}
+
+fn Core::set_timer(self : Core, t : Timer, delay : Int64) -> Int {
+  let id = self.fresh_id()
+  self.timers.set(id, t)
+  self.emit(Effect::SetTimer(id, self.now + delay))
+  id
+}
+
+fn Core::cancel_timer(self : Core, id : Int) -> Unit {
+  match self.timers.get(id) {
+    Some(_) => {
+      self.timers.remove(id)
+      self.emit(Effect::CancelTimer(id))
+    }
+    None => ()
+  }
+}
+
+fn Core::base_headers(self : Core) -> Array[(String, String)] {
+  let h : Array[(String, String)] = [("accept", "application/json")]
+  for x in comma_protocol::client_headers(Some(self.info.client)) {
+    h.push(x)
+  }
+  h
+}
+
+// An auth request (no lease): `#request` of electron-lifecycle.ts.
+fn Core::auth_request(
+  self : Core,
+  method : String,
+  path : String,
+  body : Option[json::Json],
+  credential : Option[String],
+  p : Pending,
+) -> Int {
+  let id = self.fresh_id()
+  let headers : Array[(String, String)] = [("accept", "application/json")]
+  let b = match body {
+    Some(j) => {
+      headers.push(("content-type", "application/json"))
+      Some(comma_protocol::encode(j))
+    }
+    None => None
+  }
+  self.pending.set(id, p)
+  let t = self.set_timer(Timer::RequestTimeout(id), comma_protocol::AUTH_REQUEST_TIMEOUT_MS)
+  self.timeouts.set(id, t)
+  self.emit(Effect::Http(id, HttpRequest::{ method, path, headers, body: b, lease: None, credential }, comma_protocol::AUTH_REQUEST_TIMEOUT_MS))
+  id
+}
+
+// A product request under the current lease (`Api.#send`); None when no lease is open.
+fn Core::api_request(self : Core, method : String, path : String, body : Option[json::Json], p : Pending) -> Option[Int] {
+  self.api_request_within(method, path, body, p, comma_protocol::REQUEST_TIMEOUT_MS)
+}
+
+// A product request given up after `timeout` ms.
+fn Core::api_request_within(
+  self : Core,
+  method : String,
+  path : String,
+  body : Option[json::Json],
+  p : Pending,
+  timeout : Int64,
+) -> Option[Int] {
+  match self.lease() {
+    None => None
+    Some(lease) => {
+      let id = self.fresh_id()
+      let headers = self.base_headers()
+      let b = match body {
+        Some(j) => {
+          headers.push(("content-type", "application/json"))
+          Some(comma_protocol::encode(j))
+        }
+        None => None
+      }
+      self.pending.set(id, p)
+      let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+      self.timeouts.set(id, t)
+      self.emit(Effect::Http(id, HttpRequest::{ method, path, headers, body: b, lease: Some(lease), credential: None }, timeout))
+      Some(id)
+    }
+  }
+}
+
+fn Core::open_stream(self : Core, path : String) -> Option[Int] {
+  match self.lease() {
+    None => None
+    Some(lease) => {
+      let id = self.fresh_id()
+      let headers : Array[(String, String)] = [("accept", "text/event-stream")]
+      for x in comma_protocol::client_headers(Some(self.info.client)) {
+        headers.push(x)
+      }
+      self.emit(Effect::OpenStream(id, HttpRequest::{ method: "GET", path, headers, body: None, lease: Some(lease), credential: None }))
+      Some(id)
+    }
+  }
+}
+
+fn Core::vault_change(self : Core, change : VaultChange, p : VaultPending) -> Unit {
+  let id = self.fresh_id()
+  self.vault_pending.set(id, p)
+  self.emit(Effect::ChangeVault(id, change))
+}
+
+// The open lease, if the gate is open for a signed-in snapshot (`productOpen`).
+pub fn Core::lease(self : Core) -> Option[comma_protocol::SessionLease] {
+  if !self.gate_open {
+    return None
+  }
+  comma_protocol::product_lease(self.snapshot)
+}
+
+fn Core::lease_gen(self : Core) -> Int {
+  match self.lease() {
+    Some(l) => l.generation
+    None => -1
+  }
+}
+
+// --- Stepping ----------------------------------------------------------------------------------------------------
+
+// Answers `input` at host time `now` with what the host must do, in order.
+pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
+  self.now = now
+  self.out = []
+  match input {
+    Input::Start(entries) => self.on_start(entries)
+    Input::Cmd(cmd) => self.on_cmd(cmd)
+    Input::HttpDone(id, r) => self.on_http(id, r)
+    Input::StreamOpened(id, status, body) => self.on_stream_opened(id, status, body)
+    Input::StreamChunk(id, bytes) => self.on_stream_chunk(id, bytes)
+    Input::StreamEnded(id, reason) => self.on_stream_ended(id, reason)
+    Input::TimerFired(id) => self.on_timer(id)
+    Input::VaultRead(id, r) => self.on_vault_read(id, r)
+    Input::VaultChanged(id, a) => self.on_vault_changed(id, a)
+    Input::GoogleGranted(id, r) => self.on_google(id, r)
+  }
+  let out = self.out
+  self.out = []
+  out
+}
+
+fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
+  match cmd {
+    CoreCmd::RequestEmailCode(email) => self.request_email_code(email)
+    CoreCmd::VerifyEmailCode(code) => self.verify_code(code, false)
+    CoreCmd::SignInWithGoogle => self.sign_in_with_google()
+    CoreCmd::VerifyGoogleLink(code) => self.verify_code(code, true)
+    CoreCmd::CancelSignIn => self.cancel_sign_in()
+    CoreCmd::SignOut => self.sign_out()
+    CoreCmd::RetrySession => self.retry_session()
+    CoreCmd::SelectWorkspace(id) => self.select_workspace(id)
+    CoreCmd::OpenChat(group, conv) => self.open_chat(group, conv)
+    CoreCmd::CloseChat(conv) => self.close_chat(conv)
+    CoreCmd::LoadOlder(conv) => self.load_older(conv)
+    CoreCmd::SetComposer(conv, text) => self.set_composer(conv, text)
+    CoreCmd::Send(conv) => self.send(conv)
+    CoreCmd::RetrySend(conv, crid) => self.retry_send(conv, crid)
+    CoreCmd::StopReply(conv) => self.stop_reply(conv)
+    CoreCmd::SetTaskFilter(b) => {
+      self.task_filter = b
+      self.ver_tasks = self.ver_tasks + 1
+    }
+    CoreCmd::OpenTask(conv) => self.open_task(conv)
+    CoreCmd::RefreshTasks => self.refresh_tasks()
+    CoreCmd::SetTheme(t) => self.update_settings(Settings::{ ..self.settings, theme: t })
+    CoreCmd::SetHue(h) => self.update_settings(Settings::{ ..self.settings, hue: normalize_hue(h) })
+    CoreCmd::SetLocale(l) => self.update_settings(Settings::{ ..self.settings, locale: l })
+    CoreCmd::SetDevApi(u) => self.set_dev_api(u)
+    CoreCmd::AnswerCaptcha(id, token) => self.answer_captcha(id, token)
+    CoreCmd::Extra(x) => self.on_extra_cmd(x)
+    _ => self.on_live_cmd(cmd)
+  }
+}
+
+fn Core::on_timer(self : Core, id : Int) -> Unit {
+  let t = match self.timers.get(id) {
+    Some(t) => t
+    None => return
+  }
+  self.timers.remove(id)
+  match t {
+    Timer::RequestTimeout(req) => {
+      self.timeouts.remove(req)
+      match self.pending.get(req) {
+        Some(_) => {
+          // Given up: the host stops it (its late answer would be dropped anyway).
+          self.emit(Effect::Abort(req))
+          self.on_http_result(req, HttpResult::Failed("timeout"), true)
+        }
+        None => ()
+      }
+    }
+    Timer::Reprobe(epoch, idx) => self.on_reprobe(epoch, idx)
+    Timer::BootstrapRetry(gen) => if gen == self.lease_gen() { self.request_bootstrap() }
+    Timer::ChatReconnect(conv, inc) => self.on_chat_reconnect(conv, inc)
+    Timer::TasksReconnect(group, retry) => self.on_tasks_reconnect(group, retry)
+    Timer::CaptchaTimeout(epoch) => self.on_captcha_timeout(epoch)
+    Timer::Live(t) => self.on_live_timer(t)
+  }
+}
+
+fn Core::on_http(self : Core, id : Int, r : HttpResult) -> Unit {
+  match self.timeouts.get(id) {
+    Some(t) => {
+      self.timeouts.remove(id)
+      self.cancel_timer(t)
+    }
+    None => ()
+  }
+  self.on_http_result(id, r, false)
+}
+
+fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let p = match self.pending.get(id) {
+    Some(p) => p
+    None => return
+  }
+  self.pending.remove(id)
+  match p {
+    Pending::Probe(epoch, ref_) => self.on_probe(epoch, ref_, r)
+    Pending::EmailLogin(epoch) =>
+    match self.guard_answer(epoch, r) {
+      GuardStep::Pass(r) => self.on_email_login(epoch, auth_answer(r))
+      GuardStep::Held => ()
+      GuardStep::Fail(e) => self.on_email_login(epoch, Err(comma_protocol::remote_of(e)))
+    }
+    Pending::EmailVerify(epoch) => self.on_verify(epoch, r, false)
+    Pending::LinkVerify(epoch) => self.on_verify(epoch, r, true)
+    Pending::GoogleAttemptReq(epoch) => self.on_google_attempt(epoch, r)
+    Pending::GoogleComplete(epoch) =>
+    match self.guard_answer(epoch, r) {
+      GuardStep::Pass(r) => self.on_google_complete(epoch, auth_answer(r))
+      GuardStep::Held => ()
+      GuardStep::Fail(e) => self.on_google_complete(epoch, Err(comma_protocol::remote_of(e)))
+    }
+    Pending::Revoke(ref_) => self.on_revoke(ref_, r)
+    Pending::Profile(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_profile(v) }, fn(_e : comma_protocol::ApiError) { () })
+    Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_workspaces(v) }, fn(e : comma_protocol::ApiError) { self.on_workspaces_error(e) })
+    Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
+    Pending::Messages(gen, conv, older) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_messages(conv, older, v) }, fn(e : comma_protocol::ApiError) { self.on_messages_error(conv, older, e) })
+    Pending::SendMsg(gen, conv, crid) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sent(conv, crid, v) }, fn(e : comma_protocol::ApiError) { self.on_send_error(conv, crid, e) })
+    Pending::TaskList(gen, ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_list(ws, v) }, fn(e : comma_protocol::ApiError) { self.on_task_list_error(ws, e) })
+    Pending::Live(gen, req) => self.on_live_http(gen, req, r, timed_out)
+    Pending::Mini(gen, req) => self.on_mini_http(gen, req, r, timed_out)
+    Pending::Extra(gen, req) => self.on_extra_http(gen, req, r, timed_out)
+  }
+}
+
+// A product answer (`Api.#send`): dropped when its lease is gone; a 401 or a session 409 tells the session; a
+// refusal fails with the server's code; a 2xx body that is not JSON fails `bad_response`.
+fn Core::on_product(
+  self : Core,
+  gen : Int,
+  r : HttpResult,
+  timed_out : Bool,
+  ok : (json::Json) -> Unit,
+  fail : (comma_protocol::ApiError) -> Unit,
+) -> Unit {
+  if gen != self.lease_gen() {
+    // The lease this request went out under is closed (`signed_out`): nothing of it is applied.
+    return
+  }
+  match r {
+    HttpResult::Failed(msg) =>
+    if timed_out {
+      fail(comma_protocol::ApiError::{ code: "timeout", message: "took too long", status: None })
+    } else {
+      fail(comma_protocol::api_network_error(msg))
+    }
+    HttpResult::Answered(status, _headers, body) => {
+      let parsed = comma_protocol::parse_body(body)
+      if status >= 200 && status < 300 {
+        match parsed {
+          Some(v) => ok(v)
+          None => fail(comma_protocol::ApiError::{ code: "bad_response", message: "the answer was not JSON", status: Some(status) })
+        }
+      } else {
+        match comma_protocol::session_refusal(status, parsed) {
+          comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+          comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+          comma_protocol::SessionRefusal::NotSession => ()
+        }
+        fail(comma_protocol::api_refusal("", "", status, parsed))
+      }
+    }
+  }
+}
+
+// --- Settings ----------------------------------------------------------------------------------------------------
+
+fn normalize_hue(h : Double) -> Double {
+  let mut x = h
+  while x < 0.0 {
+    x = x + 360.0
+  }
+  while x >= 360.0 {
+    x = x - 360.0
+  }
+  x
+}
+
+pub fn theme_name(t : Theme) -> String {
+  match t {
+    Theme::Light => "light"
+    Theme::Dark => "dark"
+    Theme::System => "system"
+  }
+}
+
+pub fn locale_name(l : LocalePref) -> String {
+  match l {
+    LocalePref::En => "en"
+    LocalePref::Zh => "zh"
+    LocalePref::SystemLocale => "system"
+  }
+}
+
+fn settings_json(s : Settings) -> String {
+  comma_protocol::encode(
+    comma_protocol::jobj([
+      ("theme", comma_protocol::jstr(theme_name(s.theme))),
+      ("hue", json::Json::Float(s.hue)),
+      ("locale", comma_protocol::jstr(locale_name(s.locale))),
+      ("devApi", comma_protocol::jstr(s.dev_api)),
+    ]),
+  )
+}
+
+fn settings_from(v : String) -> Settings {
+  let d = default_settings()
+  match json::parse(v) {
+    Err(_) => d
+    Ok(j) => {
+      let theme = match j.get_str("theme") {
+        Some("light") => Theme::Light
+        Some("dark") => Theme::Dark
+        _ => Theme::System
+      }
+      let locale = match j.get_str("locale") {
+        Some("en") => LocalePref::En
+        Some("zh") => LocalePref::Zh
+        _ => LocalePref::SystemLocale
+      }
+      Settings::{
+        theme,
+        hue: normalize_hue(j.get_f64("hue").unwrap_or(d.hue)),
+        locale,
+        dev_api: j.get_str("devApi").unwrap_or(""),
+      }
+    }
+  }
+}
+
+pub let SETTINGS_KEY : String = "comma.client-settings"
+
+fn Core::update_settings(self : Core, s : Settings) -> Unit {
+  self.settings = s
+  self.ver_settings = self.ver_settings + 1
+  self.emit(Effect::StorePut(SETTINGS_KEY, settings_json(s)))
+}
+
+// The dev channel's API origin; it takes effect at the next start (the session's audience is its origin).
+fn Core::set_dev_api(self : Core, u : String) -> Unit {
+  match self.info.channel {
+    comma_protocol::CommaChannel::Dev => self.update_settings(Settings::{ ..self.settings, dev_api: u.trim() })
+    _ => ()
+  }
+}
+
+// --- Start ---------------------------------------------------------------------------------------------------------
+
+fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
+  if self.started {
+    return
+  }
+  self.started = true
+  for e in entries {
+    if e.0 == SETTINGS_KEY {
+      self.settings = settings_from(e.1)
+      self.ver_settings = self.ver_settings + 1
+    }
+  }
+  self.config = comma_protocol::config_with_api_override(self.info.channel, self.settings.dev_api)
+  self.extra_start(entries)
+  self.restore_cache(entries)
+  self.start_session()
+}

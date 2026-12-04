@@ -78,12 +78,16 @@ struct PersonAvatar: View {
 }
 
 /// Faces in a row, each over the one before, with a ring of the page's colour between them; past `max`, a count.
+/// `total` is how many there are when `people` names only some of them (a Task together's first 8).
 struct PersonAvatarStack: View {
     let store: CommaStore
     let people: [(name: String, source: NSDictionary?)]
     var size: CGFloat = 24
     var max = 4
     var ring = CommaTheme.bgPrimary
+    var total: Int? = nil
+
+    private var count: Int { Swift.max(total ?? 0, people.count) }
 
     var body: some View {
         HStack(spacing: -size * 0.3) {
@@ -91,8 +95,8 @@ struct PersonAvatarStack: View {
                 PersonAvatar(store: store, name: person.name, source: person.source, size: size)
                     .padding(1.5).background(ring, in: Circle())
             }
-            if people.count > max {
-                Text(verbatim: "+\(people.count - max)").font(.system(size: size * 0.38, weight: .semibold))
+            if count > max {
+                Text(verbatim: "+\(count - max)").font(.system(size: size * 0.38, weight: .semibold))
                     .foregroundStyle(CommaTheme.textSecondary)
                     .frame(width: size, height: size).background(CommaTheme.bgTertiary, in: Circle())
                     .padding(1.5).background(ring, in: Circle())

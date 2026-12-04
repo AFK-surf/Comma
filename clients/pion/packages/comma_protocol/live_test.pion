@@ -1,0 +1,262 @@
+// The wire contracts of Home's Router chat, the Inbox's marks, cards and Agent requests, Drive, Plugins and push.
+
+import "json"
+
+fn j(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad JSON in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+fn agent_msg(blocks : String) -> Option[SalixMessage] {
+  match decode_message(j("{\"message_id\":\"m_q\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":" + blocks + "}"), "$") {
+    Ok(m) => Some(m)
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      None
+    }
+  }
+}
+
+fn input_kind(i : Option[RequestInput]) -> String {
+  match i {
+    Some(x) => x.kind()
+    None => ""
+  }
+}
+
+fn mk(o : Option[RevisionMarks]) -> RevisionMarks {
+  match o {
+    Some(m) => m
+    None => {
+      debug_assert(false, "expected a change")
+      RevisionMarks::empty()
+    }
+  }
+}
+
+test "home: the assistant chat, or a workspace still being made with its wait clamped to 1..10 s" {
+  match decode_assistant_chat(j("{\"error\":\"workspace_provisioning\"}"), "$") {
+    Ok(AssistantChat::Provisioning(s)) => debug_assert(s == 1L, "a missing hint is 1 s")
+    _ => debug_assert(false, "provisioning")
+  }
+  match decode_assistant_chat(j("{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":0}"), "$") {
+    Err(_) => ()
+    _ => debug_assert(false, "a hint must be positive")
+  }
+  debug_assert(assistant_chat_wait_ms(30L) == 10000L && assistant_chat_wait_ms(3L) == 3000L, "clamped")
+  match decode_assistant_chat(j("{\"group_id\":\"g\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "$") {
+    Ok(AssistantChat::Ready(c)) => debug_assert(c.id == "r_1", "the chat")
+    _ => debug_assert(false, "ready")
+  }
+  debug_assert(assistant_chat_path("g 1") == "/v1/comma/groups/g%201/assistant-chat", "route encoded")
+}
+
+test "home: router unread state; a null conversation before the first reply" {
+  match decode_router_unread(j("{\"conversation_id\":null,\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}"), "$") {
+    Ok(u) => debug_assert(u.conversation_id.is_none() && u.unread_count == 0L, "empty")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_router_unread(j("{\"conversation_id\":\"r_1\",\"unread_count\":-1,\"latest_message_id\":null,\"latest_seq\":0}"), "$") {
+    Err(_) => ()
+    Ok(_) => debug_assert(false, "a negative count is refused")
+  }
+  debug_assert(router_read_path("g") == "/v1/comma/groups/g/router-notifications/read", "read route")
+  debug_assert(encode(router_read_body("m9")) == "{\"message_id\":\"m9\"}", "read body")
+}
+
+test "cards: a question card, its answer's words and body" {
+  let block = j("{\"type\":\"question\",\"prompt\":\"Ship it?\",\"choices\":[{\"id\":\"now\",\"label\":\"Now\",\"reply\":\"Ship it now.\"},{\"id\":\"later\",\"label\":\"Later\"}],\"skip_behavior\":\"dismiss\"}")
+  let card = match decode_question(block, "m_q") {
+    Some(c) => c
+    None => {
+      debug_assert(false, "card")
+      return
+    }
+  }
+  debug_assert(card.allow_other && !card.multi_select && card.dismiss_on_skip, "defaults and flags")
+  let one = QuestionAnswer::{ question_message_id: "m_q", choice_ids: ["now"], other: None, skipped: false }
+  debug_assert(question_answer_text(card, one, "skip", "dismissed", ", ") == "Ship it now.", "one pick's reply")
+  let two = QuestionAnswer::{ question_message_id: "m_q", choice_ids: ["now", "later"], other: Some(" also docs "), skipped: false }
+  debug_assert(question_answer_text(card, two, "skip", "dismissed", "、") == "Now、Later\n\nalso docs", "labels joined, then the other text")
+  let skip = QuestionAnswer::{ question_message_id: "m_q", choice_ids: [], other: None, skipped: true }
+  debug_assert(question_answer_text(card, skip, "skip", "dismissed", ", ") == "dismissed", "a dismiss card's skip")
+  let body = encode(send_question_answer_body("Ship it now.", one, Some("Asia/Shanghai")))
+  debug_assert(body.contains("\"client_request_id\":\"question-answer:m_q\""), body)
+  debug_assert(body.contains("\"reply_to_message_id\":\"m_q\""), body)
+  debug_assert(body.contains("{\"type\":\"question_answer\",\"question_message_id\":\"m_q\",\"choice_ids\":[\"now\"]}"), body)
+  // Not a card: too many choices, duplicate ids, no prompt.
+  debug_assert(decode_question(j("{\"type\":\"question\",\"prompt\":\"p\",\"choices\":[{\"id\":\"a\",\"label\":\"A\"},{\"id\":\"a\",\"label\":\"B\"}]}"), "m").is_none(), "duplicate ids")
+  debug_assert(decode_question(j("{\"type\":\"question\",\"choices\":[{\"id\":\"a\",\"label\":\"A\"}]}"), "m").is_none(), "no prompt")
+}
+
+test "cards: generated UI only from an Agent with a valid blob reference" {
+  let ok = "{\"type\":\"dynamic_ui\",\"title\":\"  Trains  \",\"summary\":\"3 trains\",\"ui_ref\":\"ui_1\",\"version\":2,\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":10}}"
+  let m = match agent_msg("[{\"type\":\"text\",\"text\":\"Here\"}," + ok + "]") {
+    Some(m) => m
+    None => return
+  }
+  match decode_dynamic_ui(j(ok), m, 1) {
+    Some(u) => debug_assert(u.index == 1 && u.title == Some("Trains") && u.ui_ref == "ui_1" && u.version == 2L, "block read")
+    None => debug_assert(false, "dynamic ui")
+  }
+  // (a title's white space runs are one space: `.replace(/\\s+/g, " ").trim()`)
+  let spaced = ok.replace("  Trains  ", " Trains\\n  to\\tShanghai ")
+  match decode_dynamic_ui(j(spaced), m, 1) {
+    Some(u) => debug_assert(u.title == Some("Trains to Shanghai"), "title: " + u.title.unwrap_or("-"))
+    None => debug_assert(false, "dynamic ui")
+  }
+  let bad = "{\"type\":\"dynamic_ui\",\"summary\":\"x\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"XYZ\",\"hash\":\"0\",\"size\":1}}"
+  debug_assert(decode_dynamic_ui(j(bad), m, 0).is_none(), "an invalid reference shows as its summary")
+  debug_assert(message_attachment_path("g", "c", "m 1", 2) == "/v1/comma/groups/g/conversations/c/messages/m%201/attachments/2", "attachment route")
+  debug_assert(dynamic_ui_transient(Some(503), "") && dynamic_ui_transient(None, "timeout") && !dynamic_ui_transient(Some(404), ""), "transient")
+}
+
+test "cards: Agent requests the app can draw; others are left out" {
+  let oauth = j("{\"id\":\"rq_1\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"expires_at\":100,\"oauth\":{\"provider\":\"github\",\"alias\":\"gh\",\"reason\":\"to read\",\"scopes\":[\"repo\"],\"authorization_url\":\"http://insecure\",\"input\":{\"kind\":\"secret\"}}}")
+  match decode_agent_request(oauth) {
+    Some(r) => {
+      debug_assert(r.pending() && r.expires_at == Some(100000L), "seconds become ms")
+      match r.kind {
+        AgentRequestKind::OAuth(p, _, _, scopes, url, input) =>
+        debug_assert(p == "github" && scopes.length() == 1 && url.is_none() && input_kind(input) == "secret", "only an https page is kept")
+        _ => debug_assert(false, "oauth")
+      }
+    }
+    None => debug_assert(false, "oauth request")
+  }
+  debug_assert(decode_agent_request(j("{\"id\":\"x\",\"type\":\"mystery\",\"status\":\"pending\"}")).is_none(), "unknown type")
+  debug_assert(decode_agent_request(j("{\"id\":\"x\",\"type\":\"location\",\"status\":\"weird\",\"location\":{\"reason\":\"r\"}}")).is_none(), "unknown status")
+  match decode_agent_request_snapshot(j("{\"data\":[{\"id\":\"p1\",\"type\":\"plugin_install\",\"status\":\"pending\",\"plugin\":{\"id\":\"linear\",\"name\":\"Linear\",\"reason\":\"r\",\"workspace_id\":\"ws\"}},{\"id\":\"z\",\"type\":\"nope\",\"status\":\"pending\"}]}")) {
+    Some(rs) => debug_assert(rs.length() == 1 && rs[0].id == "p1", "one drawable")
+    None => debug_assert(false, "snapshot")
+  }
+  debug_assert(agent_request_path("g", "c", "rq 1", "decision") == "/v1/comma/groups/g/conversations/c/requests/rq%201/decision", "route")
+  debug_assert(encode(agent_decision_body(true)) == "{\"approved\":true}", "decision body")
+}
+
+// The request input kinds as the server sends them (agentRequests.ts:69-99): a secret's named fields are read with
+// their defaults, an input that does not read leaves the card without it, and an unknown outcome fails the request.
+test "cards: an Agent request's input and the values it is filled with" {
+  let req = fn(input : String) -> Option[RequestInput] {
+    match decode_agent_request(j("{\"id\":\"rq\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"oauth\":{\"provider\":\"linear\",\"alias\":\"Linear\",\"reason\":\"r\",\"input\":" + input + "}}")) {
+      Some(r) =>
+      match r.kind {
+        AgentRequestKind::OAuth(_, _, _, _, _, i) => i
+        _ => None
+      }
+      None => {
+        debug_assert(false, "request")
+        None
+      }
+    }
+  }
+  let fields = match req("{\"kind\":\"secret_fields\",\"label\":\"Linear\",\"fields\":[{\"name\":\"key\",\"label\":\"API key\"},{\"name\":\"team\",\"secret\":false,\"optional\":true}]}") {
+    Some(RequestInput::InputSecretFields(_, fs)) => fs
+    _ => {
+      debug_assert(false, "secret_fields")
+      []
+    }
+  }
+  debug_assert(fields.length() == 2 && fields[0].secret && !fields[0].optional && fields[0].label == "API key", "a field is a secret unless said")
+  debug_assert(!fields[1].secret && fields[1].optional && fields[1].label == "team", "no label: its name")
+  let body = encode(agent_fill_body(Some(RequestInput::InputSecretFields(None, fields)), [("key", "lin_api_x")]))
+  debug_assert(body == "{\"fields\":{\"key\":\"lin_api_x\",\"team\":\"\"}}", body)
+  debug_assert(req("{\"kind\":\"secret_fields\",\"fields\":[]}").is_none(), "no fields: no input")
+  debug_assert(req("{\"kind\":\"device\"}").is_none(), "a device input needs its code")
+  match req("{\"kind\":\"device\",\"code\":\"WXYZ\"}") {
+    Some(RequestInput::InputDevice(c)) => debug_assert(c == "WXYZ", "device code")
+    _ => debug_assert(false, "device")
+  }
+  debug_assert(input_kind(req("{\"kind\":\"app\"}")) == "app", "app")
+  let app = encode(agent_fill_body(Some(RequestInput::InputApp), [(APP_CLIENT_ID, " id "), (APP_CLIENT_SECRET, " s ")]))
+  debug_assert(app == "{\"client_id\":\"id\",\"client_secret\":\"s\"}", app)
+  debug_assert(encode(agent_fill_body(Some(RequestInput::InputSecret(None)), [(FILL_VALUE, " v ")])) == "{\"value\":\" v \"}", "a secret as typed")
+  let done = "{\"id\":\"rq\",\"type\":\"oauth_authorization\",\"status\":\"completed\",\"outcome\":\"OUTCOME\",\"oauth\":{\"provider\":\"p\",\"alias\":\"a\",\"reason\":\"r\"}}"
+  debug_assert(decode_agent_request(j(done.replace("OUTCOME", "connected"))).is_some(), "a known outcome")
+  debug_assert(decode_agent_request(j(done.replace("OUTCOME", "allowed"))).is_none(), "another type's outcome fails the request")
+}
+
+test "drive: hosted tree, Task files pages and their folders" {
+  match decode_drive_tree(j("{\"entries\":[{\"path\":\"docs/plan.md\",\"name\":\"plan.md\",\"kind\":\"file\",\"size\":12,\"modified_at\":5},{\"path\":\"docs\",\"name\":\"docs\",\"kind\":\"dir\",\"size\":null}],\"truncated\":true}"), "$") {
+    Ok(t) => debug_assert(t.entries.length() == 2 && t.truncated && t.entries[1].size.is_none(), "tree")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_task_files_page(j("{\"data\":[]}"), "$") {
+    Err(_) => ()
+    Ok(_) => debug_assert(false, "next_cursor is required (nullable)")
+  }
+  let page = j("{\"data\":[{\"conversation_id\":\"c_aaaaaa1\",\"task_title\":\"A/B\",\"message_id\":\"m1\",\"seq\":1,\"index\":0,\"type\":\"file\",\"file_name\":\"x.pdf\",\"mime_type\":null,\"size\":3,\"created_at\":9},{\"conversation_id\":\"c_bbbbbb2\",\"task_title\":\"A/B\",\"message_id\":\"m2\",\"seq\":2,\"index\":1,\"type\":\"image\",\"file_name\":\"y.png\",\"mime_type\":\"image/png\",\"size\":4,\"created_at\":8},{\"conversation_id\":\"c_3\",\"task_title\":\"  \",\"message_id\":\"m3\",\"seq\":3,\"index\":0,\"type\":\"file\",\"file_name\":\"z\",\"mime_type\":null,\"size\":0,\"created_at\":7}],\"next_cursor\":null}")
+  match decode_task_files_page(page, "$") {
+    Ok(p) => {
+      let f = task_folders(p.files)
+      debug_assert(f.get("c_aaaaaa1") == Some("A-B · aaaaa1") && f.get("c_bbbbbb2") == Some("A-B · bbbbb2"), "same titles get their id's end")
+      debug_assert(f.get("c_3") == Some("c_3"), "no title: its id")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(drive_file_path("g", "docs/plan.md") == "/v1/comma/groups/g/drive/file?path=docs%2Fplan.md", "file route")
+  debug_assert(drive_media_type("Plan.PDF") == "application/pdf" && drive_media_type("noext") == "application/octet-stream", "media type")
+}
+
+test "plugins: catalog row, install answer or legacy plugin, MCP servers and channels" {
+  let plugin = "{\"id\":\"github\",\"name\":\"GitHub\",\"summary\":\"s\",\"category\":\"dev\",\"installed\":false,\"locked\":false,\"mcps\":[],\"skills\":[{\"id\":\"k\",\"name\":\"K\"}]}"
+  match decode_plugin_install(j("{\"plugin\":" + plugin + ",\"authorization\":{\"authorizationUrl\":\"https://x/auth\",\"state\":\"st\"}}"), "$") {
+    Ok(a) => debug_assert(a.plugin.id == "github" && (match a.authorization { Some(x) => x.state == "st"
+      None => false }), "install result")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_plugin_install(j(plugin), "$") {
+    Ok(a) => debug_assert(a.authorization.is_none() && a.plugin.skills.length() == 1, "a server from before: the plugin alone")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_mcp_servers(j("{\"servers\":[{\"id\":\"m\",\"name\":\"M\",\"status\":\"failed\",\"tools\":0}]}"), "$") {
+    Ok(xs) => debug_assert(xs.length() == 1 && xs[0].status == "failed", "mcp")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_wechat(j("{\"connection\":null,\"pending\":null}"), "$") {
+    Ok(w) => debug_assert(w.connection.is_none(), "not connected")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_signal(j("{\"account\":{\"e164\":\"+15550100\"},\"bindings\":[{\"binding_id\":\"b1\",\"kind\":\"user\",\"peer\":\"p\"}],\"pending_claims\":[]}"), "$") {
+    Ok(s) => debug_assert(s.bindings.length() == 1 && s.account_e164 == Some("+15550100"), "signal")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(encode(plugin_install_body()) == "{\"contract\":\"unified_v1\"}", "install body")
+}
+
+test "push: the device body, its bounds, and only an active registration" {
+  let t = PushTarget::{ token: "tok", environment: "sandbox", workspace_id: "ws", group_id: "g", bundle_id: "b", locale: "en" }
+  match push_device_body(t) {
+    Ok(b) => debug_assert(encode(b) == "{\"token\":\"tok\",\"environment\":\"sandbox\",\"workspace_id\":\"ws\",\"group_id\":\"g\",\"bundle_id\":\"b\",\"locale\":\"en\"}", "body")
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(push_device_body(PushTarget::{ ..t, environment: "dev" }).is_err(), "environment")
+  debug_assert(push_device_body(PushTarget::{ ..t, token: "" }).is_err(), "token")
+  match decode_push_registration(j("{\"id\":\"reg_1\",\"status\":\"active\"}"), "$") {
+    Ok(id) => debug_assert(id == "reg_1", "active")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_push_registration(j("{\"id\":\"reg_1\",\"status\":\"revoked\"}"), "$").is_err(), "not active fails")
+}
+
+test "inbox: revision marks never move back and keep the newest past their limit" {
+  let m0 = RevisionMarks::empty()
+  let m1 = mk(m0.merge([("a", 5.0), ("b", 1.0), ("c", 3.0)], 2))
+  debug_assert(m1.ids.length() == 2 && !m1.has("b") && m1.get("a") == Some(5.0), "the lowest revision went")
+  debug_assert(m1.merge([("a", 4.0)], 2).is_none(), "a mark never moves back")
+  debug_assert(m1.unmark(["zzz"]).is_none() && !mk(m1.unmark(["a"])).has("a"), "unmark")
+  let back = revision_marks_from(m1.to_json())
+  debug_assert(back.get("c") == Some(3.0), "kept as JSON")
+  // A deleted row returns when it updates past its mark; a needs-review Task is unread until seen at its revision.
+  debug_assert(inbox_item_deleted(m1, "a", 5.0) && !inbox_item_deleted(m1, "a", 6.0), "deleted until updated")
+  let seen = mk(m0.merge([("c1", 10.0)], 300))
+  debug_assert(!inbox_item_unread(seen, m0, "g:c1", "c1", true, 10.0), "seen")
+  debug_assert(inbox_item_unread(seen, m0, "g:c1", "c1", true, 11.0), "updated since")
+  debug_assert(!inbox_item_unread(seen, m0, "g:c2", "c2", false, 1.0), "only needs-review rows")
+  debug_assert(inbox_item_unread(seen, mk(m0.merge([("g:c2", 1.0)], 500)), "g:c2", "c2", false, 1.0), "marked unread")
+}

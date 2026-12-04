@@ -1,0 +1,274 @@
+// The shell's geometry (packages/app/src/components/shellGeometry.ts, the left rail's width from LeftRail.tsx, the
+// right sidebar's from RightSidebar.tsx, the window bar's from WindowBar.tsx / window-chrome.css): the hard widths
+// where Home's rails fold (no hysteresis), the Chat Sidebar's bounds, whether the rail keeps its column, and the rail
+// fold's spring (railFoldSpring.ts over @comma/ui/motion, motionRailFold 275 / 30).
+
+import "dmath"
+
+///|
+/// LeftRail.tsx LEFT_RAIL_WIDTH.
+pub let left_rail_width : Double = 68.0
+
+///|
+/// The window bar's height (WindowBar.tsx: a `h-8` row in `pt-sm pb-xs`: 32 + 6 + 4).
+pub let window_bar_height : Double = 42.0
+
+///|
+/// RightSidebar.tsx RIGHT_SIDEBAR_DEFAULT_WIDTH / MIN / MAX.
+pub let chat_sidebar_default_width : Double = 440.0
+
+///|
+/// RightSidebar.tsx RIGHT_SIDEBAR_MIN_WIDTH.
+pub let chat_sidebar_min_width : Double = 320.0
+
+///|
+/// RightSidebar.tsx RIGHT_SIDEBAR_MAX_WIDTH.
+pub let chat_sidebar_max_width : Double = 720.0
+
+///|
+/// shellGeometry.ts commaDefaultPrimaryContentMinWidth.
+pub let default_primary_content_min_width : Double = 240.0
+
+///|
+/// shellGeometry.ts commaHomeChatMinWidth: Home's chat column at its narrowest.
+pub let home_chat_min_width : Double = 393.0
+
+///|
+/// shellGeometry.ts commaHomeLayoutGutter.
+pub let home_layout_gutter : Double = 16.0
+
+///|
+/// shellGeometry.ts commaHomeContentMinWidth: the chat column and its two gutters (425).
+pub let home_content_min_width : Double = home_chat_min_width + home_layout_gutter * 2.0
+
+///|
+/// shellGeometry.ts commaHomeRailMinWidth.
+pub let home_rail_min_width : Double = 240.0
+
+///|
+/// shellGeometry.ts commaHomeGreetPreferredMinWidth.
+pub let home_greet_preferred_min_width : Double = 300.0
+
+///|
+/// shellGeometry.ts commaHomeTasksPreferredWidth.
+pub let home_tasks_preferred_width : Double = 300.0
+
+///|
+/// shellGeometry.ts commaHomeGreetFoldWidth: below it no rail fits beside the chat (681).
+pub let home_greet_fold_width : Double = home_content_min_width + home_rail_min_width + home_layout_gutter
+
+///|
+/// shellGeometry.ts commaHomeTasksFoldWidth: below it only one rail fits (997).
+pub let home_tasks_fold_width : Double = home_greet_fold_width + home_greet_preferred_min_width + home_layout_gutter
+
+///|
+/// shellGeometry.ts commaInboxConversationRailWidth.
+pub let inbox_conversation_rail_width : Double = 320.0
+
+///|
+/// shellGeometry.ts commaDriveSpaceRailWidth.
+pub let drive_space_rail_width : Double = 320.0
+
+///|
+/// Which of Home's rails are out of the layout (true: folded).
+#derive(Eq, Debug)
+pub struct RailFolds {
+  greet : Bool
+  tasks : Bool
+}
+
+///|
+/// Both rails in (commaHomeRailFoldsOpen).
+pub let rail_folds_open : RailFolds = RailFolds::{ greet: false, tasks: false }
+
+///|
+/// A rail is out when the route cannot hold it (`folds`) or the reader shut it (`collapsed`): mergeHomeRailFolds.
+pub fn merge_rail_folds(folds : RailFolds, collapsed : RailFolds) -> RailFolds {
+  if !collapsed.greet && !collapsed.tasks {
+    return folds
+  }
+  RailFolds::{ greet: folds.greet || collapsed.greet, tasks: folds.tasks || collapsed.tasks }
+}
+
+///|
+/// resolveHomeRailFolds: each rail folds exactly at the route width where it can no longer hold its 240 floor beside
+/// the chat column's, and comes back the moment it fits (no hysteresis). `tasks_first` (the Chat Sidebar open): Tasks
+/// keeps its column and Greeting yields first. `previous` comes back itself when nothing changed.
+pub fn resolve_rail_folds(
+  previous : RailFolds,
+  route_width : Double,
+  greet_width~ : Double = home_greet_preferred_min_width,
+  greet_collapsed~ : Bool = false,
+  tasks_collapsed~ : Bool = false,
+  tasks_first~ : Bool = false,
+) -> RailFolds {
+  let no_rail_fits = route_width < home_greet_fold_width
+  let greet = if tasks_first {
+    route_width < home_greet_fold_width + (if tasks_collapsed { 0.0 } else { home_tasks_preferred_width + home_layout_gutter })
+  } else {
+    no_rail_fits
+  }
+  let tasks = if tasks_first {
+    no_rail_fits
+  } else {
+    route_width < home_greet_fold_width + (if greet_collapsed { 0.0 } else { greet_width + home_layout_gutter })
+  }
+  if greet == previous.greet && tasks == previous.tasks {
+    previous
+  } else {
+    RailFolds::{ greet, tasks }
+  }
+}
+
+///|
+/// commaHomeGreetMaxWidth: the widest Greeting a drag may reach, the chat keeping its 393 beside Tasks as it rests.
+pub fn greet_max_width(route_width : Double, greet_width : Double, tasks_shut : Bool, tasks_width : Double, tasks_clearance : Double) -> Double {
+  let spare = route_width - home_content_min_width - home_layout_gutter
+  let want = if tasks_shut {
+    spare - tasks_clearance
+  } else {
+    let other = spare - tasks_width - home_layout_gutter
+    if greet_width > other { greet_width } else { other }
+  }
+  if want > home_rail_min_width { want } else { home_rail_min_width }
+}
+
+///|
+/// chatSidebarMaxWidthForFrame: the Chat Sidebar grows until the route reaches its minimum (None: frame unmeasured).
+pub fn chat_sidebar_max_for_frame(frame_width : Double, rail_floor : Double, content_min_width : Double) -> Option[Double] {
+  if frame_width <= 0.0 {
+    return None
+  }
+  let w = (frame_width - rail_floor - content_min_width).floor()
+  Some(if w > chat_sidebar_min_width { w } else { chat_sidebar_min_width })
+}
+
+///|
+/// railFitsFrame: whether the frame holds the rail beside the route's minimum (and the Chat Sidebar's while it is
+/// open); an unmeasured frame keeps it.
+pub fn rail_fits_frame(frame_width : Double, content_min_width : Double, chat_sidebar_open~ : Bool = false) -> Bool {
+  if frame_width <= 0.0 {
+    return true
+  }
+  frame_width >= left_rail_width + content_min_width + (if chat_sidebar_open { chat_sidebar_min_width } else { 0.0 })
+}
+
+///|
+/// The route's width in a window `window_width` wide: the frame less the rail's column (when the rail keeps it) and
+/// the content panel's trailing inset (the panel sits `space-md` from the window's right edge in the baselines).
+pub fn route_width_for(window_width : Double, rail : Bool, trailing_inset : Double) -> Double {
+  window_width - (if rail { left_rail_width } else { 0.0 }) - trailing_inset
+}
+
+// ---- the rail fold's spring
+
+///|
+/// A spring's stiffness and damping per unit mass (@comma/ui/motion SpringConfig, mass 1).
+#derive(Eq, Debug)
+pub struct SpringConfig {
+  stiffness : Double
+  damping : Double
+}
+
+///|
+/// motionRailFold (tokens/motion.ts): stiffness 275, damping 30.
+pub let rail_fold_spring : SpringConfig = SpringConfig::{ stiffness: 275.0, damping: 30.0 }
+
+///|
+/// A spring's position and velocity.
+#derive(Eq, Debug)
+pub struct SpringState {
+  position : Double
+  velocity : Double
+}
+
+///|
+/// springAt: where a damped spring is `seconds` after it left `from` for `target` (the closed form of
+/// x″ = −k·(x − target) − c·x′, under-, critically or over-damped), never accumulated frame by frame.
+pub fn spring_at(c : SpringConfig, from : SpringState, target : Double, seconds : Double) -> SpringState {
+  let x0 = from.position - target
+  let v0 = from.velocity
+  if seconds <= 0.0 {
+    return SpringState::{ position: from.position, velocity: v0 }
+  }
+  let omega = c.stiffness.sqrt()
+  let zeta = c.damping / (2.0 * c.stiffness.sqrt())
+  let t = seconds
+  let gap = zeta - 1.0
+  if (if gap < 0.0 { -gap } else { gap }) < 0.000001 {
+    let decay = dmath::exp(-omega * t)
+    let b = v0 + omega * x0
+    return SpringState::{ position: target + (x0 + b * t) * decay, velocity: (b - omega * (x0 + b * t)) * decay }
+  }
+  if zeta < 1.0 {
+    let damped = omega * (1.0 - zeta * zeta).sqrt()
+    let decay = dmath::exp(-zeta * omega * t)
+    let b = (v0 + zeta * omega * x0) / damped
+    let cs = dmath::cos(damped * t)
+    let sn = dmath::sin(damped * t)
+    let x = decay * (x0 * cs + b * sn)
+    return SpringState::{ position: target + x, velocity: -zeta * omega * x + decay * (-x0 * damped * sn + b * damped * cs) }
+  }
+  let root = omega * (zeta * zeta - 1.0).sqrt()
+  let r1 = -zeta * omega + root
+  let r2 = -zeta * omega - root
+  let a = (v0 - r2 * x0) / (r1 - r2)
+  let b = x0 - a
+  let e1 = dmath::exp(r1 * t)
+  let e2 = dmath::exp(r2 * t)
+  SpringState::{ position: target + a * e1 + b * e2, velocity: a * r1 * e1 + b * r2 * e2 }
+}
+
+///|
+/// A fold in flight (railFoldSpring.ts): open 0, shut 1; its state at any moment from where it last started, so a
+/// second toggle mid-fold turns it back from where it is, keeping its velocity.
+pub struct Fold {
+  mut target : Double
+  mut start : SpringState
+  mut start_ms : Double
+}
+
+///|
+/// A fold resting shut or open from `now_ms`.
+pub fn Fold::new(shut : Bool, now_ms : Double) -> Fold {
+  let p = if shut { 1.0 } else { 0.0 }
+  Fold::{ target: p, start: SpringState::{ position: p, velocity: 0.0 }, start_ms: now_ms }
+}
+
+///|
+/// Its state at `now_ms`.
+pub fn Fold::at(self : Fold, now_ms : Double) -> SpringState {
+  spring_at(rail_fold_spring, self.start, self.target, (now_ms - self.start_ms) / 1000.0)
+}
+
+///|
+/// Off toward shut or open from `now_ms`, from its state then (retargetSpring); `instant` (reduced motion, or a fold
+/// the layout makes on its own) lands at once (placeSpring).
+pub fn Fold::go(self : Fold, shut : Bool, now_ms : Double, instant~ : Bool = false) -> Unit {
+  let target = if shut { 1.0 } else { 0.0 }
+  if instant {
+    self.start = SpringState::{ position: target, velocity: 0.0 }
+  } else {
+    self.start = self.at(now_ms)
+  }
+  self.start_ms = now_ms
+  self.target = target
+}
+
+///|
+/// railFoldSpring.ts restPx / restPxPerSecond: a fold `span` px long is done once within half a pixel of its target
+/// and slower than 30 px/s.
+pub fn Fold::at_rest(self : Fold, now_ms : Double, span : Double) -> Bool {
+  let s = self.at(now_ms)
+  let k = if span > 1.0 { span } else { 1.0 }
+  let d = s.position - self.target
+  let v = s.velocity
+  (if d < 0.0 { -d } else { d }) < 0.5 / k && (if v < 0.0 { -v } else { v }) < 30.0 / k
+}
+
+///|
+/// Its progress shown at `now_ms`, held to [0, 1] (the write's clamp).
+pub fn Fold::progress(self : Fold, now_ms : Double) -> Double {
+  let p = self.at(now_ms).position
+  if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+}

@@ -4,7 +4,6 @@ import {
   ArrowUpIcon,
   ChevronDownIcon,
   ClockIcon,
-  ColumnWideAddIcon,
   EditBigIcon,
   ExpandSimpleIcon,
   HomeIcon,
@@ -27,6 +26,7 @@ import {
   ReloadIcon,
   SearchIcon,
   SettingsIcon,
+  SidebarSimpleRightSquareFilledIcon,
   SparklesIcon,
   SquareGridCircleIcon,
   WindowCloseIcon,
@@ -48,7 +48,6 @@ export type AppIconName =
   | "arrow-up"
   | "chevron-down"
   | "clock"
-  | "column-wide-add"
   | "drive"
   | "edit"
   | "expand"
@@ -64,6 +63,7 @@ export type AppIconName =
   | "reload"
   | "search"
   | "settings"
+  | "sidebar-right-filled"
   | "sparkles"
   | "tasks"
   | "window-close"
@@ -78,7 +78,6 @@ const appIcons: Record<AppIconName, CentralAppIcon> = {
   "arrow-up": ArrowUpIcon,
   "chevron-down": ChevronDownIcon,
   clock: ClockIcon,
-  "column-wide-add": ColumnWideAddIcon,
   drive: Folder2Icon,
   edit: EditBigIcon,
   expand: ExpandSimpleIcon,
@@ -94,6 +93,7 @@ const appIcons: Record<AppIconName, CentralAppIcon> = {
   reload: ReloadIcon,
   search: SearchIcon,
   settings: SettingsIcon,
+  "sidebar-right-filled": SidebarSimpleRightSquareFilledIcon,
   sparkles: SparklesIcon,
   tasks: ListChecksIcon,
   "window-close": WindowCloseIcon,

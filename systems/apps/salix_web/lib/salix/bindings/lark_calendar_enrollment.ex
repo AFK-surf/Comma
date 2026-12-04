@@ -4,12 +4,16 @@ defmodule Salix.Bindings.LarkCalendarEnrollment do
   where its notices go (`Salix.Bindings.MeetingEnrollment` resolves a saved
   setting of mode `prepare` on such a connect here).
 
-  Team calendars are read as the app. The app sees the calendars it
-  subscribed to (`subscribe/3`, a public or free/busy-visible shared or
-  primary calendar) and those whose owner added it as a member; a team
-  picks up to 10 of them. Members' calendars are read as each person who
-  signed in with the app: one unit per sign-in with that person's primary
-  calendar, as Google members' units hold their own calendars.
+  Team calendars are read as the app, or as a sign-in the whole Group may
+  use: a shared one or an account connected on the CFT dashboard (under strict
+  Swarm governance only the lead's). The app sees the calendars it subscribed
+  to (`subscribe/3`, a public or free/busy-visible shared or primary calendar)
+  and those whose owner added it as a member; a team picks up to 10 of them.
+  The picker never lists, and the team sync never reads with, a person's own
+  sign-in from a chat. Members' calendars are read as each person who signed
+  in with the app: one unit per sign-in with that person's own primary
+  calendar, read with that person's own sign-in, as Google members' units
+  hold their own calendars.
 
   Lark sends no change notice here, so a source is read again when the
   enrollment is resolved and its last read is older than
@@ -43,7 +47,7 @@ defmodule Salix.Bindings.LarkCalendarEnrollment do
   def resolve(%{"calendar_scope" => "members"} = entry, identity) do
     with {:ok, connect, provider} <- connect(entry["connect_id"], identity),
          {:ok, chat_id} <- chat_id(entry),
-         {:ok, accounts} <- accounts(provider, connect["group_id"]) do
+         {:ok, accounts} <- accounts(provider, connect["group_id"], :member) do
       units =
         member_units(provider, connect, accounts, previous_units(entry, connect["group_id"]))
 
@@ -90,19 +94,21 @@ defmodule Salix.Bindings.LarkCalendarEnrollment do
   def resolve(_entry, _identity), do: {:error, :calendar_enrollment_invalid}
 
   @doc """
-  The calendars the app and the signed-in people can read, for the team's
-  calendar picker: `account_id` is `app` or the sign-in's alias. Only
-  calendars whose events the identity can read are listed.
+  The calendars the app and the Group's own sign-ins can read, for the team's
+  calendar picker: `account_id` is `app` or the sign-in's alias. A person's
+  own sign-in from a chat is not one of them. Only calendars whose events the
+  identity can read are listed.
   """
   def catalog(provider, connect) do
-    with {:ok, accounts} <- accounts(provider, connect["group_id"]) do
+    with {:ok, accounts} <- accounts(provider, connect["group_id"], :team) do
       identities = [
         %{"alias" => "app", "name" => "app"} | Enum.take(accounts, @identity_batch - 1)
       ]
 
       calendars =
         Enum.flat_map(identities, fn account ->
-          with {:ok, client} <- LarkCalendarSource.identity(provider, connect, account["alias"]),
+          with {:ok, client} <-
+                 LarkCalendarSource.identity(provider, connect, account["alias"], :team),
                {:ok, data} <-
                  LarkCalendarSource.api(provider).get(client, "/calendar/v4/calendars", %{
                    "page_size" => Integer.to_string(@calendar_page_size)
@@ -167,9 +173,9 @@ defmodule Salix.Bindings.LarkCalendarEnrollment do
     end
   end
 
-  @doc "How many people signed in with the app for the Group."
+  @doc "How many people signed in with the app for the Group: the members' calendars."
   def member_account_count(provider, group_id) do
-    with {:ok, accounts} <- accounts(provider, group_id), do: {:ok, length(accounts)}
+    with {:ok, accounts} <- accounts(provider, group_id, :member), do: {:ok, length(accounts)}
   end
 
   # ---------------------------------------------------------------------------
@@ -214,10 +220,16 @@ defmodule Salix.Bindings.LarkCalendarEnrollment do
     end
   end
 
-  defp accounts(provider, group_id) do
+  # The accounts a calendar read may use (`Salix.Bindings.IMUserAccounts`).
+  # The team calendar's: the Group's own sign-ins, no person's own. The
+  # members' calendars': people's own sign-ins from a chat too, each for that
+  # person's own calendar; never a member's own sign-in.
+  defp accounts(provider, group_id, scope) do
     port = if provider == "lark", do: LarkUserAccounts, else: FeishuUserAccounts
+    acting = %{"group_id" => group_id}
+    acting = if scope == :member, do: Map.put(acting, "member_calendar", true), else: acting
 
-    case port.list(group_id) do
+    case port.list(group_id, acting) do
       {:ok, accounts} ->
         {:ok,
          accounts
@@ -258,11 +270,7 @@ defmodule Salix.Bindings.LarkCalendarEnrollment do
     do:
       Calendar.ensure_calendar(
         group_id,
-        %{
-          "kind" => "meeting_enrollment_member",
-          "version" => 1,
-          "account_id" => provider <> ":" <> alias_name
-        },
+        LarkCalendarSource.member_calendar_identity(provider, alias_name),
         %{"name" => "Member meeting calendar", "default_time_zone" => "UTC"}
       )
 
@@ -375,7 +383,7 @@ defmodule Salix.Bindings.LarkCalendarEnrollment do
     alias_name = account["alias"]
     base = %{"account_id" => alias_name, "account_email" => account["open_id"] || ""}
 
-    with {:ok, client} <- LarkCalendarSource.identity(provider, connect, alias_name),
+    with {:ok, client} <- LarkCalendarSource.identity(provider, connect, alias_name, :member),
          {:ok, data} <-
            LarkCalendarSource.api(provider).post(client, "/calendar/v4/calendars/primary", %{}),
          %{"calendar_id" => primary_id} when is_binary(primary_id) <- primary(data),

@@ -3,18 +3,21 @@ import { CheckIcon, CopyIcon } from "@comma/ui/components/icons";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import { copyWithFeedback } from "@comma/ui/components/toast";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button as AriaButton } from "react-aria-components";
 import { copyTextToClipboard } from "../inline/linkActions";
 import { MessagePlatformBadge } from "../../MessagePlatformBadge";
 
 export const MessageCopyAction = memo(function MessageCopyAction({
   ariaLabel,
+  children,
   copyText,
   messageId,
   platform,
 }: {
   ariaLabel: string;
+  /** Actions after Copy. */
+  children?: ReactNode;
   copyText: string;
   messageId: string;
   platform?: string | undefined;
@@ -69,6 +72,7 @@ export const MessageCopyAction = memo(function MessageCopyAction({
           <MessageCopyStateIcon copied={copied} />
         </AriaButton>
       </Tooltip>
+      {children}
     </div>
   );
 });

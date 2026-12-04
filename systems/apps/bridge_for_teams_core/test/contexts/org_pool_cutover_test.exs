@@ -99,6 +99,12 @@ defmodule BridgeForTeams.OrgPoolCutoverTest do
 
     {:ok, _grant} = top_up(org, 100, "existing")
 
+    # An older issuer recorded the pool on the `ba_teams_<org>` placeholder.
+    BillingCore.Repo.query!(
+      "UPDATE team_workspace_pools SET org_billing_account_id = $2 WHERE org_id = $1",
+      [org.id, TeamWorkspacePools.org_billing_account_id(org.id)]
+    )
+
     assert %{
              status: :switched,
              before: %{entitlement_mode: "unlimited_metered", pool: %{prepaid_credits: 100}},

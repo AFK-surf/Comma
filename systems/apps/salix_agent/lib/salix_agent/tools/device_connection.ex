@@ -51,7 +51,7 @@ defmodule SalixAgent.Tools.DeviceConnection do
              args["device_id"],
              args["runtime"],
              args["locale"] || "en",
-             Map.take(ctx, [:tenant_id, :group_id, :trusted_origin])
+             requester(ctx)
            ) do
       SalixAgent.Tools.ImRouter.server_send(
         ctx,
@@ -74,7 +74,7 @@ defmodule SalixAgent.Tools.DeviceConnection do
              ctx[:agent_id],
              args["device_id"],
              args["runtime"],
-             Map.take(ctx, [:tenant_id, :group_id, :trusted_origin])
+             requester(ctx)
            ) do
       result
       |> Map.put(
@@ -139,7 +139,7 @@ defmodule SalixAgent.Tools.DeviceConnection do
            SalixAgent.EnvDispatch.create_device_install(
              ctx[:agent_id],
              args["name"],
-             Map.take(ctx, [:tenant_id, :group_id, :trusted_origin])
+             requester(ctx)
            ) do
       Jason.encode!(result)
     else
@@ -178,5 +178,21 @@ defmodule SalixAgent.Tools.DeviceConnection do
   defp failure(code, message) do
     {:tool_failure, Jason.encode!(%{"code" => code, "message" => message}), code,
      "user_reportable", message, []}
+  end
+
+  # The member a device call acts for (`SalixStore.ActingPerson`): a call
+  # several waiting people share without naming one gets the guidance.
+  defp requester(ctx) do
+    requester = Map.take(ctx, [:tenant_id, :group_id])
+
+    case SalixStore.ActingPerson.person!(ctx) do
+      %{} = origin ->
+        requester
+        |> Map.put(:trusted_origin, origin)
+        |> Map.put(:acting, SalixStore.ActingPerson.get(ctx))
+
+      nil ->
+        requester
+    end
   end
 end

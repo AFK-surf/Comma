@@ -1,0 +1,215 @@
+// HTTP/1.1 on the wire for the core's requests: the request bytes (`pion-packages` `http1` encoder) and an
+// incremental response reader (`http1` head parser and chunked decoder) that hands the body on as it arrives, which
+// is what an event stream needs. One request per connection (`connection: close`); bodies are asked uncompressed
+// (`accept-encoding: identity`), so no gzip decoding is needed on this path.
+
+import "http1"
+
+pub struct Origin {
+  // http | https
+  pub scheme : String
+  pub host : String
+  pub port : Int
+}
+
+// `https://salix.comma.surf`, `http://127.0.0.1:4200` (an origin: no path).
+pub fn parse_origin(url : String) -> Result[Origin, String] {
+  let (scheme, rest) = if url.starts_with("https://") {
+    ("https", url.slice(8, url.length()))
+  } else if url.starts_with("http://") {
+    ("http", url.slice(7, url.length()))
+  } else {
+    return Err("not an http(s) origin: " + url)
+  }
+  let mut end = rest.length()
+  let slash = rest.index_of("/")
+  if slash >= 0 {
+    end = slash
+  }
+  let hostport = rest.slice(0, end)
+  let colon = hostport.index_of(":")
+  if colon >= 0 {
+    match hostport.slice(colon + 1, hostport.length()).to_int() {
+      Some(p) =>
+      if p > 0 && p < 65536 {
+        Ok(Origin::{ scheme, host: hostport.slice(0, colon), port: p })
+      } else {
+        Err("bad port in " + url)
+      }
+      None => Err("bad port in " + url)
+    }
+  } else {
+    if hostport == "" {
+      return Err("no host in " + url)
+    }
+    Ok(Origin::{ scheme, host: hostport, port: if scheme == "https" { 443 } else { 80 } })
+  }
+}
+
+pub fn Origin::host_header(self : Origin) -> String {
+  let default_port = if self.scheme == "https" { 443 } else { 80 }
+  if self.port == default_port { self.host } else { self.host + ":" + self.port.to_string() }
+}
+
+// The request's bytes: method, path, the core's headers, the host's own (host, authorization, length).
+pub fn encode_request(
+  origin : Origin,
+  method : String,
+  path : String,
+  headers : Array[(String, String)],
+  authorization : Option[String],
+  body : Option[String],
+) -> Result[Bytes, String] {
+  let hs : Array[http1::Header] = [http1::Header::new("host", origin.host_header())]
+  for h in headers {
+    let lower = h.0
+    // A credential never comes from the core: one the core named is dropped here (Main strips renderer auth).
+    if lower == "authorization" || lower == "cookie" {
+      continue
+    }
+    hs.push(http1::Header::new(h.0, h.1))
+  }
+  match authorization {
+    Some(a) => hs.push(http1::Header::new("authorization", a))
+    None => ()
+  }
+  hs.push(http1::Header::new("accept-encoding", "identity"))
+  hs.push(http1::Header::new("connection", "close"))
+  let payload = match body {
+    Some(b) => b.to_bytes()
+    None => Bytes::new(0)
+  }
+  if body.is_some() || method == "POST" || method == "PUT" || method == "PATCH" {
+    hs.push(http1::Header::new("content-length", payload.length().to_string()))
+  }
+  match http1::encode_request(method, path, http1::Version::Http11, hs) {
+    Ok(head) => Ok(head.concat(payload))
+    Err(e) => Err(http1::http_error_string(e))
+  }
+}
+
+pub enum ResponseEvent {
+  Head(Int, Array[(String, String)])
+  Body(Bytes)
+  End
+}
+
+// Reads a response as its bytes arrive.
+pub struct ResponseReader {
+  mut head_buf : Bytes
+  mut head_done : Bool
+  mut status : Int
+  // 0 until close, 1 content-length, 2 chunked
+  mut mode : Int
+  mut remaining : Int64
+  mut chunked : http1::ChunkedDecoder
+  mut ended : Bool
+}
+
+pub fn ResponseReader::new() -> ResponseReader {
+  ResponseReader::{
+    head_buf: Bytes::new(0),
+    head_done: false,
+    status: 0,
+    mode: 0,
+    remaining: 0L,
+    chunked: http1::ChunkedDecoder::new(),
+    ended: false,
+  }
+}
+
+pub fn ResponseReader::status(self : ResponseReader) -> Int {
+  self.status
+}
+
+fn ResponseReader::body(self : ResponseReader, data : Bytes, out : Array[ResponseEvent]) -> Result[Unit, String] {
+  if self.ended || data.length() == 0 {
+    return Ok(())
+  }
+  if self.mode == 1 {
+    let take = if data.length().to_int64() > self.remaining { self.remaining.to_int() } else { data.length() }
+    if take > 0 {
+      out.push(ResponseEvent::Body(data.slice(0, take)))
+    }
+    self.remaining = self.remaining - take.to_int64()
+    if self.remaining <= 0L {
+      self.ended = true
+      out.push(ResponseEvent::End)
+    }
+    return Ok(())
+  }
+  if self.mode == 2 {
+    self.chunked.feed(data)
+    while true {
+      match self.chunked.next() {
+        Ok(http1::ChunkStep::Data(b)) => out.push(ResponseEvent::Body(b))
+        Ok(http1::ChunkStep::NeedMore) => break
+        Ok(http1::ChunkStep::Done(_)) => {
+          self.ended = true
+          out.push(ResponseEvent::End)
+          break
+        }
+        Err(e) => return Err(http1::http_error_string(e))
+      }
+    }
+    return Ok(())
+  }
+  out.push(ResponseEvent::Body(data))
+  Ok(())
+}
+
+// Feeds what the socket read; answers the events it completed, in order.
+pub fn ResponseReader::feed(self : ResponseReader, data : Bytes) -> Result[Array[ResponseEvent], String] {
+  let out : Array[ResponseEvent] = []
+  if self.head_done {
+    self.body(data, out)?
+    return Ok(out)
+  }
+  self.head_buf = self.head_buf.concat(data)
+  if self.head_buf.length() > 65536 {
+    return Err("response head too large")
+  }
+  match http1::parse_response(self.head_buf) {
+    Ok(http1::ParseStatus::Partial) => Ok(out)
+    Err(e) => Err(http1::http_error_string(e))
+    Ok(http1::ParseStatus::Complete(resp, used)) => {
+      self.head_done = true
+      self.status = resp.status
+      let hs : Array[(String, String)] = []
+      for h in resp.headers {
+        hs.push((h.name, h.value))
+      }
+      out.push(ResponseEvent::Head(resp.status, hs))
+      let bodyless = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304
+      let framing = if bodyless { http1::Framing::ContentLength(0L) } else { resp.framing }
+      match framing {
+        http1::Framing::ContentLength(n) => {
+          self.mode = 1
+          self.remaining = n
+          if n == 0L {
+            self.ended = true
+            out.push(ResponseEvent::End)
+          }
+        }
+        http1::Framing::Chunked => self.mode = 2
+        http1::Framing::None => self.mode = 0
+      }
+      let rest = self.head_buf.slice(used, self.head_buf.length())
+      self.head_buf = Bytes::new(0)
+      self.body(rest, out)?
+      Ok(out)
+    }
+  }
+}
+
+// The connection closed: a body read until close ends here; any other unfinished response was cut short.
+pub fn ResponseReader::close(self : ResponseReader) -> Result[Array[ResponseEvent], String] {
+  if self.ended {
+    return Ok([])
+  }
+  if self.head_done && self.mode == 0 {
+    self.ended = true
+    return Ok([ResponseEvent::End])
+  }
+  Err("the connection closed before the response ended")
+}

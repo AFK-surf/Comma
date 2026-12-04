@@ -171,7 +171,7 @@ defmodule SalixAgent.ToolTelemetry do
              field(output, :guidance_reason)
          ) do
       value
-      when value in ~w(not_callable not_disclosed invalid_params envelope_misuse unauthorized_target queued_person
+      when value in ~w(not_callable not_disclosed invalid_params envelope_misuse unauthorized_target
                    unanswered_person queued_followup unrecorded_proactive_handoff) ->
         value
 

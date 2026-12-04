@@ -4,7 +4,7 @@ import {
   MarkdownStreamImageResolverContext,
 } from "@comma/ui/components/markdown-stream";
 import { cx } from "@comma/ui/components/utils";
-import { memo, useContext, useMemo, type Ref } from "react";
+import { memo, useContext, useMemo, useState, type Ref } from "react";
 import {
   fromMarkdownTree,
   isCodeBlockOnly,
@@ -45,6 +45,10 @@ import {
 import { MessageAvatar } from "../MessageAvatar";
 import { MessageBlockExtras } from "../MessageBlockExtras";
 import { MessageCopyAction } from "../MessageCopyAction";
+import {
+  MessageForwardButton,
+  useMessageForward,
+} from "../../../forward/MessageForwarding";
 import { MessageReplyPreview } from "./MessageReplyPreview";
 import { useCompiledMessageMarkdown } from "./useCompiledMessageMarkdown";
 import { useFrameCoalescedContent } from "./useFrameCoalescedContent";
@@ -91,6 +95,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
 }) {
   const messagesApi = useCommaMessages();
   const routerName = useRouterDisplayName();
+  const forward = useMessageForward(showActions ? message : undefined);
   const relationshipId = message?.messageId ?? draft?.draftId;
   const streaming = Boolean(draft && !message);
   const activelyStreaming = streaming && draft?.status === "streaming";
@@ -130,9 +135,13 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
       : showWorkerSessionBadge && matchedWorkerSession
         ? workerSessionName(matchedWorkerSession)
         : (workerName ?? messagesApi.chat_actor_worker());
-  // The row marks what it holds (source label, reply preview, widget) so the stylesheet
+  // The row marks what it holds (source label, reply preview, widget, table) so the stylesheet
   // needs no `:has()` anchor, which Chromium re-checked for every streamed node.
   const [holdsWidget, reportWidget] = useWidgetPresence();
+  const astNodes = compiledMessage?.nodes ?? draftNodes;
+  const astHasTable = Boolean(astNodes?.some((node) => node.type === "table"));
+  const [renderedTable, setRenderedTable] = useState(false);
+  const holdsTable = astNodes !== undefined ? astHasTable : renderedTable;
   // A reply that is one code block has the block's own Copy in its header; a second one beside the bubble
   // offered the same code again, with its fence.
   const codeOnly = message?.markdown
@@ -194,6 +203,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
         clipboard={nativePlatformClipboard}
         content={compiledMessage?.content ?? renderedContent}
         final={!activelyStreaming}
+        onTablePresenceChange={setRenderedTable}
         parsed={compiledMessage ? undefined : draftNodes}
         showCursor={false}
         smoothStreaming={false}
@@ -250,6 +260,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
       data-router-identity-hidden={hideRouterIdentity || undefined}
       data-bubble-tail={hideRouterIdentity && bubbleTail ? "left" : undefined}
       data-reply-preview={replyPreviewElement ? true : undefined}
+      data-table={holdsTable || undefined}
       data-widget={holdsWidget || undefined}
       data-slot="chat-assistant-output"
       data-testid={streaming ? "chat-assistant-draft" : undefined}
@@ -267,6 +278,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
       <div
         className="comma-chat-assistant-response-body"
         data-source-label={sourceLabel ? true : undefined}
+        data-table={holdsTable || undefined}
         data-widget={holdsWidget || undefined}
       >
         {sourceLabel}
@@ -279,7 +291,9 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
             ariaLabel={messagesApi.chat_copy_reply()}
             copyText={copyText}
             messageId={message.messageId}
-          />
+          >
+            {forward ? <MessageForwardButton onPress={forward} /> : null}
+          </MessageCopyAction>
         ) : null}
       </div>
     </article>

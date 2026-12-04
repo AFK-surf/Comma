@@ -150,6 +150,21 @@ defmodule SalixAgent.InternalSessionActor do
     end
   end
 
+  @doc """
+  Tells the Session's resident actor here, if any, that the store took a
+  write of this Session past it (an external runtime's input,
+  `InternalSessionStore.commit_external_delivery/4`): it drops the revision
+  it holds and reads the Session again. Starts no actor.
+  """
+  def written_elsewhere(agent_id, session_id) do
+    case SystemsRuntime.Registry.lookup(SalixAgent.Registry, key(agent_id, session_id)) do
+      [{pid, _}] -> SystemsRuntime.Proc.send(pid, {:session_written_elsewhere, session_id})
+      [] -> :ok
+    end
+
+    :ok
+  end
+
   @doc false
   def watch_source(agent_id, session_id, owner, source)
       when SystemsRuntime.Proc.is_process(owner) do
@@ -257,25 +272,13 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   @doc """
-  `execute_tool/5` with the person the tool acts for bound apart: the trusted
-  origin of the last of `requester_source_message_ids` (none: no person)
-  instead of the last of `source_message_ids`, which still place replies.
+  Commits the Session events of a tool run outside the Session
+  (`SalixAgent.ExternalToolCall`) on the owner's resident revision, as a
+  Session tool call commits its own.
   """
-  def execute_bound_tool(
-        pid,
-        tool_name,
-        attrs,
-        timeout,
-        source_message_ids,
-        requester_source_message_ids
-      )
-      when SystemsRuntime.Proc.is_process(pid) and is_binary(tool_name) and is_map(attrs) and
-             is_list(source_message_ids) and is_list(requester_source_message_ids) do
-    SalixAgent.SessionResidency.call(
-      pid,
-      {:execute_bound_tool, tool_name, attrs, source_message_ids, requester_source_message_ids},
-      timeout
-    )
+  def commit_external_tool_events(pid, events, timeout \\ :infinity)
+      when SystemsRuntime.Proc.is_process(pid) and is_list(events) do
+    SalixAgent.SessionResidency.call(pid, {:commit_external_tool_events, events}, timeout)
   end
 
   def complete_async_tool_call(pid, tool_call_id, result, meta, timeout \\ :infinity)
@@ -302,22 +305,6 @@ defmodule SalixAgent.InternalSessionActor do
     SalixAgent.SessionResidency.call(
       pid,
       {:stage_delivery, entry, SalixStore.ReadScope.capture()},
-      timeout
-    )
-  end
-
-  @doc """
-  `stage_delivery/3` for input an external runtime (CMFT) has already taken:
-  the owner commits it, then absorbs it (`absorb_external_input/2`) and
-  applies `bound` (`ack_external_input/3`) in the same call, over the revision
-  the commit returned. The absorption is best effort: a failure leaves the
-  input queued for the next one. The reply is the stage's own.
-  """
-  def stage_external_input(pid, entry, bound, timeout \\ :infinity)
-      when SystemsRuntime.Proc.is_process(pid) and is_map(entry) and is_map(bound) do
-    SalixAgent.SessionResidency.call(
-      pid,
-      {:stage_external_input, entry, bound, SalixStore.ReadScope.capture()},
       timeout
     )
   end
@@ -397,24 +384,10 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   @doc """
-  Absorbs the Session's queued no-wake input the way an activation would,
-  without running a round: the kernel's own materialization
-  (`materialize_pending_input_events`) turns the queued items into transcript
-  messages (still `no_wake`, so no round is due) and acknowledges the queue.
-  For a Session whose turns run on an external runtime (CMFT): its input
-  becomes the current turn (trusted origins, visible-reply scope) and the
-  queue never fills. Queued input that would wake the cloud loop is left to
-  that loop.
-  """
-  def absorb_external_input(pid, timeout \\ :infinity) when SystemsRuntime.Proc.is_process(pid),
-    do: SalixAgent.SessionResidency.call(pid, :absorb_external_input, timeout)
-
-  @doc """
   Ends external-runtime turns with the kernel's own `ack`, never while the
   Session is busy or holds input that would wake the cloud loop. `bound` is
-  either `%{before_ms: ms}` (acknowledge the input delivered before `ms`: a
-  finished turn's) or `%{keep: k, over: o}` (when more than `o` messages are
-  unacknowledged, acknowledge all but the newest `k`: a bounded current turn).
+  `%{before_ms: ms}`: acknowledge the input delivered before `ms` (a
+  finished turn's).
   """
   def ack_external_input(pid, bound, timeout \\ :infinity)
       when SystemsRuntime.Proc.is_process(pid) and is_map(bound),
@@ -618,15 +591,17 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   def handle_call({:execute_tool, tool_name, attrs, source_message_ids}, _from, data),
-    do: execute_tool_call(tool_name, attrs, source_message_ids, :sources, data)
+    do: execute_tool_call(tool_name, attrs, source_message_ids, data)
 
-  def handle_call(
-        {:execute_bound_tool, tool_name, attrs, source_message_ids, requester_source_message_ids},
-        _from,
-        data
-      ) do
-    requester = {:requester, requester_source_message_ids}
-    execute_tool_call(tool_name, attrs, source_message_ids, requester, data)
+  def handle_call({:commit_external_tool_events, events}, _from, data) do
+    with {:ok, revision, data} <- owned_or_born_revision(data) do
+      case commit_tool_events(data, revision, events) do
+        {:ok, data} -> reply({:ok, :committed}, data)
+        {:error, reason, data} -> reply({:error, reason}, data)
+      end
+    else
+      {:error, _} = error -> reply(error, forget(data))
+    end
   end
 
   def handle_call({:complete_async_tool_call, tool_call_id, result, meta}, _from, data) do
@@ -899,34 +874,6 @@ defmodule SalixAgent.InternalSessionActor do
     reply(result, forget(data))
   end
 
-  def handle_call({:stage_external_input, entry, bound, read_scope}, _from, data) do
-    data = cancel_prompt_cache_keepalive(data)
-
-    commit = fn data ->
-      SalixStore.ReadScope.run(read_scope || %{}, fn -> commit_inbound_delivery(data, entry) end)
-    end
-
-    # An archive publication since the owner's last write advanced the stored
-    # revision without changing the Session; the input commit refuses the
-    # older one and nothing was written. Commit once more over the stored one.
-    {result, data} =
-      case commit.(data) do
-        {{:error, {:stale_revision, _}}, data} -> commit.(data)
-        committed -> committed
-      end
-
-    data =
-      case result do
-        {:ok, :committed} ->
-          data |> settle_external_input([:absorb, {:ack, bound}, :handover]) |> elem(1)
-
-        _ ->
-          data
-      end
-
-    reply(result, data)
-  end
-
   def handle_call({:session_context, source_ids}, _from, data) do
     case owned_revision(data) do
       {:ok, revision, data} ->
@@ -963,11 +910,6 @@ defmodule SalixAgent.InternalSessionActor do
       {:error, _} = error ->
         reply(error, forget(data))
     end
-  end
-
-  def handle_call(:absorb_external_input, _from, data) do
-    {result, data} = settle_external_input(data, [:absorb])
-    reply(result, data)
   end
 
   def handle_call({:ack_external_input, bound}, _from, data) do
@@ -1518,21 +1460,6 @@ defmodule SalixAgent.InternalSessionActor do
 
   defp effect(ctx, _state, driver, {:commit, events, opts, mode}),
     do: commit(ctx, driver, {events, opts, mode})
-
-  # The yield events join the working revision without a store round trip;
-  # the activation CAS that follows persists them with the materialization.
-  defp effect(ctx, _state, driver, {:write, events}) do
-    started = SystemsClock.monotonic_time()
-
-    case InternalSessionStore.write_revision(ctx.rev, events) do
-      {:ok, revision} ->
-        log_wait_yielded(started)
-        answer(%{ctx | rev: revision}, driver, :ok)
-
-      error ->
-        answer(ctx, driver, error)
-    end
-  end
 
   # No unfenced state leaves a processing entry.
   defp effect(%{rev: %Revision{pending: nil}} = ctx, _state, driver, :fence),
@@ -2174,17 +2101,16 @@ defmodule SalixAgent.InternalSessionActor do
   end
 
   # The kernel settles a standalone `end_turn` as soon as it reads the
-  # response, so premature sends before a queued same-thread follow-up, a done
-  # that leaves the activation's person with nothing, and a done that drops an
-  # automatic proactive handoff without recording `proactive.act` are refused
-  # here (`SalixAgent.FollowupReplyGuard`, `SalixAgent.UnansweredPersonGuard`,
-  # `SalixAgent.ProactiveHandoffGuard`).
+  # response, so premature sends before a queued same-thread follow-up and a
+  # done that drops an automatic proactive handoff without recording
+  # `proactive.act` are refused here (`SalixAgent.FollowupReplyGuard`,
+  # `SalixAgent.ProactiveHandoffGuard`). A done that leaves a person of the
+  # activation without an outcome is refused by the kernel's source ledger.
   defp guard_response(%Revision{state: state}, pending, response) do
     phase = pending[:visible_reply_phase] || :clean
 
     response
     |> SalixAgent.FollowupReplyGuard.guard(state, pending[:role], phase)
-    |> SalixAgent.UnansweredPersonGuard.guard(state, pending[:role], phase)
     |> SalixAgent.ProactiveHandoffGuard.guard(state, pending[:role], phase)
   end
 
@@ -2649,22 +2575,6 @@ defmodule SalixAgent.InternalSessionActor do
 
   # The kernel reads the wait-extension ceiling from configuration.
   defp loop_facts, do: InternalSession.activation_facts()
-
-  defp log_wait_yielded(started) do
-    Salix.Telemetry.emit_operation(
-      "salix_agent",
-      "router_wait_yield",
-      "salix",
-      "ok",
-      SystemsClock.monotonic_time() - started
-    )
-
-    Logger.info("router generic wait yielded to queued input",
-      event: "router_wait_yielded",
-      component: "salix_agent",
-      outcome: "blocked"
-    )
-  end
 
   defp cancel_llm_retry_timer(%{llm_retry_timer: nil} = data), do: data
 
@@ -3186,11 +3096,11 @@ defmodule SalixAgent.InternalSessionActor do
   # ---- external-runtime input (CMFT) ----
   #
   # One durable fence over the owner's resident revision for every step:
-  # `:absorb` turns queued no-wake input into transcript the way an activation
-  # would (still `no_wake`, so no round is due), and `{:ack, bound}` ends the
-  # turns `bound` names with the kernel's own `ack`. Both count from the
-  # revision the previous step wrote, after any activation this actor fenced.
-  # A step that does not apply writes nothing; the result names the last one.
+  # `{:ack, bound}` ends the turns `bound` names with the kernel's own `ack`,
+  # and `:handover` starts a context generation past the acknowledged window.
+  # Each counts from the revision the previous step wrote, after any
+  # activation this actor fenced. A step that does not apply writes nothing;
+  # the result names the last one.
   defp settle_external_input(data, steps, retry? \\ true) do
     with {:ok, revision, data} <- owned_revision(data),
          {:ok, written, outcome} <- external_input_writes(revision, steps) do
@@ -3241,26 +3151,6 @@ defmodule SalixAgent.InternalSessionActor do
   # and the archive keeps the history.
   @external_window {16, 32}
 
-  defp external_input_step(session, :absorb) do
-    queued = InternalSession.query(session, :input_queue_length)
-
-    cond do
-      not is_integer(queued) or queued == 0 ->
-        {:skip, :nothing_queued}
-
-      InternalSession.status(session) not in [:idle, "idle"] ->
-        {:skip, :session_busy}
-
-      true ->
-        case InternalSession.materialize_pending_input_events(session, queued) do
-          {[], _wake?, _hwm} -> {:skip, :nothing_queued}
-          # Something queued would wake the cloud loop: that is the loop's.
-          {_events, true, _hwm} -> {:skip, :cloud_input_pending}
-          {events, false, hwm} -> {:write, events, [hwm: hwm], :absorbed}
-        end
-    end
-  end
-
   # Never while the Session is busy or holds input that would wake the cloud
   # loop: those turns are the cloud loop's to end.
   defp external_input_step(session, {:ack, bound}) do
@@ -3286,7 +3176,10 @@ defmodule SalixAgent.InternalSessionActor do
               "last_ack_message_id" => hwm
             }
 
-            {:write, [event], [], :acknowledged}
+            # The external runtime answers the people of the turn it took: their
+            # requests get that outcome first, so the ACK is not fenced.
+            {:write, InternalSession.query(session, :external_ack_events, hwm) ++ [event], [],
+             :acknowledged}
 
           _ ->
             {:skip, :within_bound}
@@ -3311,13 +3204,6 @@ defmodule SalixAgent.InternalSessionActor do
     |> Enum.filter(&(delivered_ms(&1) < before_ms))
     |> Enum.map(&message_id/1)
     |> Enum.max(fn -> nil end)
-  end
-
-  defp external_ack_hwm(unacked, %{keep: keep, over: over})
-       when is_integer(keep) and keep >= 0 and is_integer(over) and over >= 0 do
-    if length(unacked) > max(over, keep),
-      do: unacked |> Enum.drop(-keep) |> List.last() |> message_id(),
-      else: nil
   end
 
   defp external_ack_hwm(_unacked, _bound), do: nil
@@ -4176,6 +4062,21 @@ defmodule SalixAgent.InternalSessionActor do
     end
   end
 
+  # A Session an external runtime alone fed has its row but no state yet: a
+  # tool call that names Session state (its call record, a wait) is its
+  # first write.
+  defp owned_or_born_revision(data) do
+    case owned_revision(data) do
+      {:error, :not_found} ->
+        with {:ok, revision} <-
+               InternalSessionStore.read_or_new_revision(data.agent_id, data.session_id),
+             do: {:ok, revision, data}
+
+      result ->
+        result
+    end
+  end
+
   defp retain(data, %Revision{} = revision), do: mark_durable(%{data | revision: revision})
   defp retain(data, %{revision: %Revision{} = revision}), do: %{data | revision: revision}
   defp retain(data, _without_revision), do: forget(data)
@@ -4418,10 +4319,10 @@ defmodule SalixAgent.InternalSessionActor do
   defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
   defp stringify(value), do: value
 
-  # One tool call in this Session (`execute_tool/5`, `execute_bound_tool/6`),
+  # One tool call in this Session (`execute_tool/5`),
   # over the owner's resident revision: the tool reads it as its context and
   # its events commit on it.
-  defp execute_tool_call(tool_name, attrs, source_message_ids, requester, data) do
+  defp execute_tool_call(tool_name, attrs, source_message_ids, data) do
     with {:ok, revision, data} <- owned_revision(data) do
       case SessionToolExecution.execute(
              data.agent_id,
@@ -4430,7 +4331,6 @@ defmodule SalixAgent.InternalSessionActor do
              source_message_ids,
              tool_name,
              attrs,
-             requester,
              revision.state
            ) do
         {:ok, result, pending_async, events, observed_result} ->

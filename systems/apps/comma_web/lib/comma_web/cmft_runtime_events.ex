@@ -12,8 +12,8 @@ defmodule CommaWeb.CmftRuntimeEvents do
   (`SalixAgent.AgentActor.record_external_usage/3`).
 
   Draft: `working` shows the agent composing in its Session's activity
-  surface, `idle` clears it. A draft is a hint: one that cannot be applied is
-  dropped.
+  surface, or, with `step`, the tool it runs now on its own machine; `idle`
+  clears it. A draft is a hint: one that cannot be applied is dropped.
 
   A Swarm Task Request's own thread (`cft_req:<srq_id>`,
   `CommaWeb.CmftSwarmRequests`): a `working` draft from its mapped machine
@@ -124,13 +124,68 @@ defmodule CommaWeb.CmftRuntimeEvents do
             session_id,
             status,
             preview,
-            timeout: 5_000
+            timeout: 5_000,
+            source: draft_source(ctx, identity, session_id, status, preview, payload),
+            step: draft_step(status, payload["step"])
           )
         end)
     end
 
     :ok
   end
+
+  # The tool a `working` draft says the machine runs now on its own machine
+  # (`step`: its runtime's tool `name` and call `id`). A tool the machine
+  # calls through Comma's MCP gateway is shown from the gateway's own call
+  # (`SalixAgent.ExternalToolCall`), never from this report.
+  defp draft_step("working", %{"name" => name} = step) when is_binary(name) do
+    case SalixAgent.ActivityEvent.external_tool_name(String.slice(name, 0, 128)) do
+      nil ->
+        nil
+
+      tool ->
+        %{
+          id: if(is_binary(step["id"]), do: String.slice(step["id"], 0, 128)),
+          name: tool,
+          args: %{}
+        }
+    end
+  end
+
+  defp draft_step(_status, _step), do: nil
+
+  # The input a draft answers: the latest one a target took on the Session's
+  # own thread (`CommaWeb.ChannelBridge.thread_key/4`), never a thread the
+  # report names. A report shows no draft text for an input of another
+  # Conversation; a Router's thread spans its Conversations, so its report
+  # must name the Conversation.
+  defp draft_source(ctx, identity, session_id, "working", preview, payload)
+       when is_binary(preview) and preview != "" do
+    thread_key =
+      CommaWeb.ChannelBridge.thread_key(
+        ctx.project_id,
+        identity.role,
+        identity.agent_id,
+        session_id
+      )
+
+    with {:ok, {_source_id, %{} = origin} = source} <-
+           CmftControl.channel_thread_source(thread_key, ctx.project_id),
+         true <- same_conversation?(identity.role, payload["conversation_id"], origin) do
+      source
+    else
+      _ -> nil
+    end
+  end
+
+  defp draft_source(_ctx, _identity, _session_id, _status, _preview, _payload), do: nil
+
+  defp same_conversation?(_role, conversation_id, origin)
+       when is_binary(conversation_id) and conversation_id != "",
+       do: origin["conversation_id"] == conversation_id
+
+  defp same_conversation?("router", _conversation_id, _origin), do: false
+  defp same_conversation?(_role, _conversation_id, _origin), do: true
 
   defp machine_id({:station, station_id}), do: station_id
   defp machine_id({:workspace, %{device_id: device_id}}), do: device_id

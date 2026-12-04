@@ -1,0 +1,321 @@
+// The browser's network host for the core (`?api=<origin>`): each effect the core asks for carried out in the page,
+// on Invar's Web host only (hostapi's streaming HTTP: `fetch` with any method, header and body, the body read as it
+// arrives, so Server-Sent Events stream too; posted back on `hostapi::http_channel` and taken as a frame begins).
+//
+// - Credentials: the bearer a sign-in issues is kept here, in the page's memory, in comma_core's `VaultBook` (the same
+//   book the native vault and the test host keep): the core gets its reference, never the bearer, and a product
+//   request goes out with it only while its lease is the gate's. Nothing is written to the browser's storage, so a
+//   reload signs out.
+// - The cache (`StorePut`, ...) is the page's memory too; timers are the page's clock (`hostapi::wall_ms`), fired as a
+//   frame begins (`ui::wake_after` asks for that frame).
+// - Google sign-in needs the desktop's loopback listener: the page answers it `unsupported`.
+//
+// The API must allow the page's origin (CORS, the `authorization` header included); a request the browser refuses
+// ends as a network failure, as the core expects.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "ui"
+
+struct WebReq {
+  // From `/v1`, with its query (what a test answers it by).
+  path : String
+  stream : Bool
+  // An auth request (no lease): an issued bearer is taken out of its answer.
+  auth : Bool
+  mut status : Int
+  mut headers : Array[(String, String)]
+  mut body : Bytes
+  // The body passed RESPONSE_MAX: the request fails at its end rather than hand the core part of it.
+  mut overflow : Bool
+}
+
+// The largest answer body kept (comma_core reads a Drive file of at most 10 MB).
+let RESPONSE_MAX : Int = 10485760
+
+pub struct WebApp {
+  pub core : comma_core::Core
+  pub signals : comma_core::CoreSignals
+  book : comma_core::VaultBook
+  store : Map[String, String]
+  mut gate : Option[comma_protocol::SessionLease]
+  timers : Map[Int, Int64]
+  reqs : Map[Int, WebReq]
+  inputs : Array[comma_core::Input]
+  mut busy : Bool
+  api : String
+  on_settings : (comma_core::Settings) -> Unit
+  mut seen_settings : Int
+  pub mut steps : Int
+  // After each settle (the bridge to comma_app's model).
+  mut after_step : () -> Unit
+}
+
+pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settings) -> Unit) -> WebApp {
+  // (no Google sign-in in the page: it needs the desktop's loopback listener)
+  let core = comma_core::Core::new(comma_core::HostInfo::{ ..host_info(comma_protocol::CommaChannel::Dev, seed), google: false })
+  WebApp::{
+    core,
+    signals: comma_core::CoreSignals::new(core),
+    book: comma_core::VaultBook::new(),
+    store: Map::new(),
+    gate: None,
+    timers: Map::new(),
+    reqs: Map::new(),
+    inputs: [],
+    busy: false,
+    api,
+    on_settings,
+    seen_settings: -1,
+    steps: 0,
+    after_step: fn() { () },
+  }
+}
+
+pub fn WebApp::on_step(self : WebApp, f : () -> Unit) -> Unit {
+  self.after_step = f
+}
+
+fn now_ms() -> Int64 {
+  hostapi::wall_ms().to_int64()
+}
+
+// Starts the core with the API's origin as the dev channel's (Settings' custom API address), and takes the host's
+// HTTP messages and the clock's due timers as each frame begins.
+pub fn WebApp::start(self : WebApp) -> Unit {
+  ui::on_message(hostapi::http_channel, fn(j : String, b : Option[Bytes]) {
+    match hostapi::http_event(j, b) {
+      Some(ev) => self.on_http(ev)
+      None => ()
+    }
+  })
+  let _ = ui::on_before_frame(fn() { self.fire_due() })
+  let settings = comma_protocol::encode(json::Json::obj([("devApi", json::Json::Str(self.api))]))
+  self.input(comma_core::Input::Start([(comma_core::SETTINGS_KEY, settings)]))
+}
+
+pub fn WebApp::dispatch(self : WebApp, c : comma_core::CoreCmd) -> Unit {
+  self.input(comma_core::Input::Cmd(c))
+}
+
+// The bridge's ports.
+pub fn WebApp::ports(self : WebApp, open_url : (String) -> Unit, platform : comma_app_state::Platform) -> comma_bridge::BridgePorts {
+  comma_bridge::BridgePorts::{
+    core: self.core,
+    signals: self.signals,
+    dispatch: fn(c : comma_core::CoreCmd) { self.dispatch(c) },
+    open_url,
+    platform,
+    traffic_lights: false,
+  }
+}
+
+// Steps the core through `i` and every input its effects queue, then the signals and the bridge catch up.
+fn WebApp::input(self : WebApp, i : comma_core::Input) -> Unit {
+  self.inputs.push(i)
+  if self.busy {
+    return
+  }
+  self.busy = true
+  // (in order: an effect's answer queued here is stepped after the inputs before it)
+  let mut i = 0
+  while i < self.inputs.length() {
+    let effects = self.core.step(now_ms(), self.inputs[i])
+    i = i + 1
+    self.steps = self.steps + 1
+    for e in effects {
+      self.run(e)
+    }
+  }
+  self.inputs.clear()
+  self.busy = false
+  let _ = self.signals.apply(self.core)
+  if self.core.version_settings() != self.seen_settings {
+    self.seen_settings = self.core.version_settings()
+    (self.on_settings)(self.core.settings())
+  }
+  (self.after_step)()
+}
+
+fn WebApp::fire_due(self : WebApp) -> Unit {
+  let now = now_ms()
+  let due : Array[Int] = []
+  for id in self.timers.keys() {
+    match self.timers.get(id) {
+      Some(at) => if at <= now { due.push(id) }
+      None => ()
+    }
+  }
+  for id in due {
+    self.timers.remove(id)
+    self.input(comma_core::Input::TimerFired(id))
+  }
+}
+
+fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
+  match e {
+    comma_core::Effect::Http(id, req, _timeout) => self.send(id, req, false)
+    comma_core::Effect::OpenStream(id, req) => self.send(id, req, true)
+    comma_core::Effect::Abort(id) | comma_core::Effect::CloseStream(id) => {
+      let _ = hostapi::http_cancel(id)
+      self.reqs.remove(id)
+    }
+    comma_core::Effect::SetTimer(id, at) => {
+      self.timers.set(id, at)
+      let wait = at - now_ms()
+      ui::wake_after(if wait > 0L { wait.to_double() } else { 0.0 })
+    }
+    comma_core::Effect::CancelTimer(id) => self.timers.remove(id)
+    comma_core::Effect::ReadVault(id) => self.inputs.push(comma_core::Input::VaultRead(id, Ok(self.book.read())))
+    comma_core::Effect::ChangeVault(id, change) => {
+      let answer = match self.book.change(change) {
+        comma_core::BookMove::Wrote => comma_core::VaultAnswer::Vault(self.book.read())
+        comma_core::BookMove::Unchanged => comma_core::VaultAnswer::Unchanged
+        comma_core::BookMove::Queued => comma_core::VaultAnswer::Queued(true)
+      }
+      self.inputs.push(comma_core::Input::VaultChanged(id, answer))
+    }
+    comma_core::Effect::Gate(lease) => self.gate = lease
+    comma_core::Effect::GoogleSignIn(id, _, _) => self.inputs.push(comma_core::Input::GoogleGranted(id, Err("unsupported")))
+    comma_core::Effect::CancelGoogle(_) | comma_core::Effect::GoogleDone(_, _) => ()
+    comma_core::Effect::StorePut(k, v) => self.store.set(k, v)
+    comma_core::Effect::StoreDelete(k) => self.store.remove(k)
+    comma_core::Effect::StoreDeletePrefix(p) => {
+      for k in self.store.keys() {
+        if k.starts_with(p) {
+          self.store.remove(k)
+        }
+      }
+    }
+  }
+}
+
+fn failed(id : Int, stream : Bool, why : String) -> comma_core::Input {
+  if stream {
+    comma_core::Input::StreamEnded(id, Some(why))
+  } else {
+    comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed(why))
+  }
+}
+
+// A request to the API: its credential put on (the gate's lease, or the auth request's named credential), then the
+// browser's fetch.
+fn WebApp::send(self : WebApp, id : Int, req : comma_core::HttpRequest, stream : Bool) -> Unit {
+  let auth = match self.book.authorization(self.gate, req) {
+    Ok(a) => a
+    Err(why) => {
+      self.inputs.push(failed(id, stream, why))
+      return
+    }
+  }
+  let pairs : Array[(String, json::Json)] = []
+  for h in req.headers {
+    pairs.push((h.0, json::Json::Str(h.1)))
+  }
+  match auth {
+    Some(a) => pairs.push(("authorization", json::Json::Str(a)))
+    None => ()
+  }
+  if stream {
+    pairs.push(("accept", json::Json::Str("text/event-stream")))
+  }
+  let body = match req.body {
+    Some(b) => {
+      pairs.push(("content-type", json::Json::Str("application/json")))
+      b.to_bytes()
+    }
+    None => Bytes::new(0)
+  }
+  let url = self.core.config().api_base_url + req.path
+  self.reqs.set(id, WebReq::{ path: req.path, stream, auth: req.lease.is_none(), status: 0, headers: [], body: Bytes::new(0), overflow: false })
+  let got = hostapi::http_open(id, req.method, url, comma_protocol::encode(json::Json::obj(pairs)), body)
+  if got != hostapi::http_started {
+    self.reqs.remove(id)
+    self.inputs.push(failed(id, stream, if got == hostapi::http_unsupported { "no HTTP in this host" } else { "request refused" }))
+  }
+}
+
+fn header_pairs(headers_json : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match json::parse(headers_json) {
+    Ok(v) =>
+    match v.as_obj() {
+      Some(o) => {
+        for kv in o.entries() {
+          match kv.1 {
+            json::Json::Str(s) => out.push((kv.0, s))
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+// What the browser said of a request, as the core's inputs: a stream's head, its chunks and its end; a request's
+// whole answer at its end (an auth answer's bearer kept here); a failure.
+fn WebApp::on_http(self : WebApp, ev : hostapi::HttpEvent) -> Unit {
+  let id = ev.id()
+  let r = match self.reqs.get(id) {
+    Some(r) => r
+    None => return
+  }
+  let ok = r.status >= 200 && r.status < 300
+  match ev {
+    hostapi::HttpEvent::Meta(_, status, headers) => {
+      r.status = status
+      r.headers = header_pairs(headers)
+      if r.stream && status >= 200 && status < 300 {
+        self.input(comma_core::Input::StreamOpened(id, status, Bytes::new(0)))
+      }
+    }
+    hostapi::HttpEvent::Chunk(_, data) =>
+    if r.stream && ok {
+      self.input(comma_core::Input::StreamChunk(id, data))
+    } else if r.body.length() + data.length() <= RESPONSE_MAX {
+      r.body = r.body.concat(data)
+    } else {
+      r.overflow = true
+    }
+    hostapi::HttpEvent::End(_) => {
+      self.reqs.remove(id)
+      if r.stream {
+        if ok {
+          self.input(comma_core::Input::StreamEnded(id, None))
+        } else {
+          // (a refused stream: its head and its body, bounded)
+          self.input(comma_core::Input::StreamOpened(id, r.status, r.body))
+        }
+      } else if r.overflow {
+        self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("response too large")))
+      } else {
+        let body = if r.auth { self.book.strip_issued(self.core.config().api_base_url, r.body.to_string()).to_bytes() } else { r.body }
+        self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Answered(r.status, r.headers, body)))
+      }
+    }
+    hostapi::HttpEvent::Error(_, why) => {
+      self.reqs.remove(id)
+      self.input(failed(id, r.stream, why))
+    }
+  }
+}
+
+// The app on the API at `api` (signed out at the start): the core on this host, the bridge to comma_app's model.
+pub fn start_live(api : String, dark : Option[Bool]) -> comma_bridge::Bridge {
+  let app = WebApp::new(api, hostapi::wall_ms().to_int64(), comma_bridge::apply_settings)
+  let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now()))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  match dark {
+    Some(d) => app.dispatch(comma_core::CoreCmd::SetTheme(if d { comma_core::Theme::Dark } else { comma_core::Theme::Light }))
+    None => ()
+  }
+  b
+}

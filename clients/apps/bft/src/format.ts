@@ -18,6 +18,21 @@ const dateTimeFormat = new Intl.DateTimeFormat(locale, {
   minute: "2-digit",
 });
 const relativeFormat = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+const utcDayFormat = new Intl.DateTimeFormat(locale, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+
+/** Two instants as UTC calendar days (`Nov 18 – Dec 18, 2026`), or `undefined` for a bad timestamp. */
+export function formatUtcDayRange(fromIso: string, toIso: string) {
+  const from = Date.parse(fromIso);
+  const to = Date.parse(toIso);
+  return Number.isNaN(from) || Number.isNaN(to) || from > to
+    ? undefined
+    : utcDayFormat.formatRange(from, to);
+}
 
 export const formatInteger = (value: number) => integerFormat.format(value);
 export const formatCompact = (value: number) => compactFormat.format(value);

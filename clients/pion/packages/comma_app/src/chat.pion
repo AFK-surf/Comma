@@ -1,0 +1,669 @@
+// A chat's thread and composer (packages/app chat-messages.css, chat/thread, MarkdownStream.tsx in the thread): the
+// column (`max-width 744px`, centred, its avatar gutter `24px + md` at its start), messages `2xl` apart; the
+// person's words in their bubble (with its tail), an agent's Markdown in bubbles of `markdown-bg-message` (each part
+// one bubble, `rounded 20px`, `10px 13px`), its code blocks on `markdown-bg-table` with their language and a copy
+// button over natively highlighted code, its tables on their own bordered surface, inline task chips, task cards;
+// and the compact composer (AiInput small: one 36px row in a 38px pill, the add button, the voice button).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "markdown"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+///|
+/// chat-messages.css `.comma-chat-column` max-width.
+pub let chat_column_max_width : Double = 744.0
+
+///|
+/// The column's avatar gutter (`--comma-chat-avatar-gutter: calc(24px + var(--spacing-md))`).
+pub let chat_avatar_gutter : Double = 24.0 + comma_tokens::space_md
+
+///|
+/// The thread's inset (`.comma-chat-thread { padding: 24px 24px 0 }`, the composer zone's `0 24px 16px`).
+pub let chat_thread_inset : Double = 24.0
+
+// (`.markdown-stream`: text-sm on a line of text-sm + spacing-md)
+fn md_role() -> comma_tokens::TypeRole {
+  comma_ui::with_line(comma_tokens::type_small, comma_tokens::type_small.size + comma_tokens::space_md)
+}
+
+// (inline Markdown as runs: strong semibold, emphasis italic, code on markdown-bg-inline-code at 0.92em, links
+// `markdown-text-link`)
+fn inline_runs(inl : Array[markdown::Inline], out : Array[text::Run], weight : Int, italic : Bool) -> Unit {
+  for i in inl {
+    match i {
+      markdown::Inline::Text(s) => {
+        let r = text::plain(s)
+        out.push(text::Run::{ ..r, weight, italic })
+      }
+      markdown::Inline::Code(s) => out.push(text::code(s))
+      markdown::Inline::SoftBreak => out.push(text::plain(" "))
+      markdown::Inline::HardBreak => out.push(text::plain("\n"))
+      markdown::Inline::Emphasis(xs) => inline_runs(xs, out, weight, true)
+      markdown::Inline::Strong(xs) => inline_runs(xs, out, comma_tokens::weight_semibold, italic)
+      markdown::Inline::Strikethrough(xs) => inline_runs(xs, out, weight, italic)
+      markdown::Inline::Link(href, _title, xs) => {
+        let inner : Array[text::Run] = []
+        inline_runs(xs, inner, weight, italic)
+        for r in inner {
+          out.push(text::link(r.text, href))
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Inline Markdown `inl` as wrapping words in `parent`, in `role` at `weight`, `ink` its colour.
+pub fn runs_node(parent : view::View, inl : Array[markdown::Inline], role : comma_tokens::TypeRole, weight : Int, ink~ : () -> Int64 = fn() { comma_ui::colors().markdown_text_primary }) -> view::View {
+  let runs : Array[text::Run] = []
+  inline_runs(inl, runs, weight, false)
+  parent.box(fn(w : view::View) -> Unit {
+    let _ = w
+    .words_runs(view::Live::Is(runs), look=comma_ui::words_in(role, weight=weight, wrap=true))
+    .ink(view::Live::By(ink))
+    .runs_look(view::Live::By(fn() {
+      let c = comma_ui::colors()
+      view::RunsLook::{ link: c.markdown_text_link, pressed: c.markdown_text_link, code_ink: c.markdown_text_inline_code, code_ground: c.markdown_bg_inline_code, code_scale: 0.92, words: false, cjk: None, code_cjk: None }
+    }))
+  })
+}
+
+fn kind_of(b : markdown::Block) -> Int {
+  match b {
+    markdown::Block::Heading(_, _) => 1
+    markdown::Block::CodeBlock(_, _, _) => 2
+    markdown::Block::ThematicBreak => 3
+    markdown::Block::Table(_, _, _) => 4
+    _ => 0
+  }
+}
+
+// (styles.css `.node-slot + .node-slot`: lg between blocks; xl before code; 2xl before a heading, lg after one; 4xl
+// either side of a rule)
+fn gap_before(prev : Int, b : Int) -> Double {
+  if b == 3 || prev == 3 {
+    comma_tokens::space_4xl
+  } else if prev == 1 {
+    comma_tokens::space_lg
+  } else if b == 1 {
+    comma_tokens::space_2xl
+  } else if b == 2 {
+    comma_tokens::space_xl
+  } else {
+    comma_tokens::space_lg
+  }
+}
+
+///|
+/// Markdown blocks `blocks` in `parent` as MarkdownStream lays out a finished document; `role` the body's type (the
+/// chat's text-sm on its 21 line, a deck card's 13.5 / 1.6).
+pub fn md_blocks(parent : view::View, blocks : Array[markdown::Block], role~ : comma_tokens::TypeRole = md_role(), list_gap~ : Double = 0.0, heading_role? : comma_tokens::TypeRole) -> Unit {
+  let mut prev = -1
+  for b in blocks {
+    let k = kind_of(b)
+    let top = if prev < 0 { 0.0 } else if list_gap > 0.0 { list_gap } else { gap_before(prev, k) }
+    let _ = parent.box(fn(slot : view::View) -> Unit {
+      let _ = slot.margin(view::Live::Is((0.0, top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+      match b {
+        markdown::Block::Paragraph(inl) => { let _ = runs_node(slot, inl, role, comma_tokens::weight_regular) }
+        markdown::Block::Heading(level, inl) => {
+          // (h1 text-xl, h2 text-lg, h3 text-md, else text-sm; semibold)
+          let r = match heading_role {
+            Some(h) => h
+            None =>
+              if level == 1 { comma_tokens::type_scale_text_xl } else if level == 2 { comma_tokens::type_scale_text_lg } else if level == 3 { comma_tokens::type_scale_text_md } else { comma_tokens::type_scale_text_sm }
+          }
+          let _ = runs_node(slot, inl, r, comma_tokens::weight_semibold)
+        }
+        markdown::Block::CodeBlock(_, info, code) => { let _ = code_block_node(slot, info, code) }
+        markdown::Block::Table(_, head, rows) => { let _ = table_node(slot, head, rows) }
+        markdown::Block::List(start, _tight, items) => {
+          // (`padding-inline-start: 2xl`, items `padding-inline-start: xxs`, `margin-top: md` between)
+          let mut n = match start { Some(s) => s.to_int(); None => 0 }
+          let ordered = match start { Some(_) => true; None => false }
+          let mut first = true
+          for it in items {
+            let marker = if ordered { "\{n}." } else { "•" }
+            n += 1
+            let at_top = first
+            let _ = slot.box(fn(li : view::View) -> Unit {
+              let _ = li.row(view::Live::Is(true)).margin(view::Live::Is((0.0, if at_top { 0.0 } else { comma_tokens::space_md }, 0.0, 0.0)))
+              let _ = li.box(fn(m : view::View) -> Unit {
+                let _ = m.width(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xs, 0.0)))
+                let _ = words_node(m, fn() { marker }, role, fn() { comma_ui::colors().markdown_text_primary })
+              })
+              let _ = li.box(fn(body : view::View) -> Unit {
+                let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
+                md_blocks(body, it.blocks, role~, list_gap=comma_tokens::space_md)
+              })
+            })
+            first = false
+          }
+        }
+        markdown::Block::BlockQuote(inner) => {
+          // (`.markdown-stream-quote`: a spacing-xs bar in markdown-border-table at its start, md from top and foot)
+          let _ = slot.box(fn(q : view::View) -> Unit {
+            let _ = q.padding(view::Live::Is((comma_tokens::space_lg, 0.0, 0.0, 0.0)))
+            let _ = q.box(fn(bar : view::View) -> Unit {
+              let _ = bar.over(view::Live::Is(true), edges=(Some(0.0), Some(comma_tokens::space_md), None, Some(comma_tokens::space_md))).width(view::Live::Is(Some(comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_xxs)).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().markdown_border_table }))
+            })
+            md_blocks(q, inner, role~)
+          })
+        }
+        markdown::Block::ThematicBreak => {
+          let _ = slot.box(fn(hr : view::View) -> Unit {
+            let _ = hr.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().markdown_border_table }))
+          })
+        }
+        _ => ()
+      }
+    })
+    prev = k
+  }
+}
+
+///|
+/// A code block in `parent` (MarkdownStream.tsx CommaCodeBlock: a figure on `markdown-bg-table`, its caption `min-h-5xl
+/// px-lg py-xxs` with the language `font-medium text-secondary` and a `size-3xl rounded-sm` copy button, its code
+/// `py-md px-lg` at `text-xs + 1px` on the text-sm line in Geist Mono), coloured by the native highlighter.
+pub fn code_block_node(parent : view::View, info : String, code : String, header~ : Bool = true, corner~ : Double = comma_tokens::radius_lg) -> view::View {
+  let body = if code.length() > 0 && code.code_unit_at(code.length() - 1) == 0x0A { code.view(0, code.length() - 1).to_string() } else { code }
+  let lang = lang_of(info)
+  let lines = highlight(body, lang)
+  let code_role = role_of(comma_tokens::type_mini.size + 1.0, comma_tokens::type_small.line)
+  parent.box(fn(fig : view::View) -> Unit {
+    let _ = fig.radius(view::Live::Is(corner)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().markdown_bg_table })).min_width(view::Live::Is(Some(0.0)))
+    if header {
+      let _ = fig.box(fn(cap : view::View) -> Unit {
+        let _ = cap
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_lg))
+        .min_height(view::Live::Is(Some(comma_tokens::space_5xl)))
+        .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xxs, comma_tokens::space_lg, comma_tokens::space_xxs)))
+        let _ = cap.box(fn(l : view::View) -> Unit {
+          let _ = l.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(l, fn() { info.trim(" ").to_string() }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+        })
+        // (Copy code, then "Copied" with the check for 1.5 s: CodeBlock's copied state)
+        let copied = signals::signal(false)
+        let _ = cap.box(fn(slot : view::View) -> Unit {
+          slot.show(fn() { copied.get() }, fn(w : view::View) -> Unit {
+            let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("markdown_copied")))))
+            let _ = comma_ui::icon_node(w, ic("CheckIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_success_primary })
+            let _ = words_node(w, fn() { msg("markdown_copied") }, comma_tokens::type_mini, fn() { comma_ui::colors().markdown_text_tool_primary })
+          })
+        })
+        let _ = headless::button(cap, fn() { if copied.get() { msg("markdown_copied") } else { msg("markdown_copy_code") } }, fn(v : view::View) {
+          ui::clipboard_set(body)
+          copied.set(true)
+          let _ = v.at_moment(v.cause_at() + 1500.0, fn() { copied.set(false) })
+        }, fn(b : view::View, _h : headless::Button) -> Unit {
+          comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+          let _ = b
+          .width(view::Live::Is(Some(comma_tokens::space_3xl)))
+          .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+          .radius(view::Live::Is(comma_tokens::radius_sm))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          b.switch_by(fn() { copied.get() }, fn(g : view::View, on : Bool) -> Unit {
+            let _ = comma_ui::icon_node(g, ic(if on { "CheckIcon" } else { "CopyIcon" }), comma_tokens::space_xl, fn() { comma_ui::colors().markdown_text_tool_primary })
+          })
+        })
+      })
+    }
+    let _ = fig.box(fn(pre : view::View) -> Unit {
+      let _ = pre.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+      for line in lines {
+        let runs : Array[text::Run] = []
+        let toks : Array[Tok] = []
+        for r in line {
+          let p = text::plain(r.0)
+          runs.push(text::Run::{ ..p, mono: true })
+          toks.push(r.1)
+        }
+        if runs.length() == 0 {
+          runs.push(text::Run::{ ..text::plain(" "), mono: true })
+          toks.push(Tok::Plain)
+        }
+        let _ = pre.box(fn(w : view::View) -> Unit {
+          let _ = w
+          .words_runs(view::Live::By(fn() {
+            let theme = if comma_ui::is_dark() { code_theme_dark } else { code_theme_light }
+            let out : Array[text::Run] = []
+            let mut i = 0
+            while i < runs.length() {
+              out.push(text::Run::{ ..runs[i], color: tok_color(toks[i], theme) })
+              i += 1
+            }
+            out
+          }), look=comma_ui::words_in(code_role))
+          .ink(view::Live::By(fn() { if comma_ui::is_dark() { code_theme_dark.plain } else { code_theme_light.plain } }))
+        })
+      }
+    })
+  })
+}
+
+///|
+/// A Markdown table in `parent` (MarkdownStream.tsx: `markdown-stream-surface` rounded-xl, `border-[0.5px]
+/// border-markdown-border-table bg-markdown-bg-tool`; its head `bg-markdown-bg-table`, cells `px-lg py-md
+/// font-semibold`, body cells `px-lg py-lg`, the first `pl-xl` and the last `pr-xl`; 0.5px rules between rows).
+pub fn table_node(parent : view::View, head : Array[markdown::TableCell], rows : Array[Array[markdown::TableCell]], wide~ : Bool = false) -> view::View {
+  let role = comma_tokens::type_small
+  let cols = head.length()
+  parent.box(fn(t : view::View) -> Unit {
+    let _ = t.row(view::Live::Is(true)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    if wide {
+      let _ = t.fills_across(view::Live::Is(true))
+    }
+    let _ = t.box(fn(s : view::View) -> Unit {
+      let _ = s.clips(view::Live::Is(true)).row(view::Live::Is(true))
+      if wide {
+        // (as wide as the row: a narrow table's last column takes what is left)
+        let _ = s.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      }
+      comma_ui::face(s, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().markdown_bg_tool })
+      // (one column at a time, so a column is as wide as its widest cell)
+      let mut c = 0
+      while c < cols {
+        let at = c
+        let first = at == 0
+        let last = at == cols - 1
+        let _ = s.box(fn(col : view::View) -> Unit {
+          if wide && last {
+            let _ = col.grow(view::Live::Is(1.0))
+          }
+          let pad_l = if first { comma_tokens::space_xl } else { comma_tokens::space_lg }
+          let pad_r = if last { comma_tokens::space_xl } else { comma_tokens::space_lg }
+          let _ = col.box(fn(h : view::View) -> Unit {
+            // (the head's fill rounds with the surface's top corners: a fill under a cut is not rounded by it)
+            let tl = if first { comma_tokens::radius_xl } else { 0.0 }
+            let tr = if last { comma_tokens::radius_xl } else { 0.0 }
+            let _ = h.padding(view::Live::Is((pad_l, comma_tokens::space_md, pad_r, comma_tokens::space_md))).ground(view::Live::By(fn() { comma_ui::colors().markdown_bg_table })).corners(view::Live::Is(Some((tl, tr, 0.0, 0.0))))
+            let _ = runs_node(h, head[at].inlines, role, comma_tokens::weight_semibold)
+          })
+          let mut r = 0
+          while r < rows.length() {
+            let row = rows[r]
+            let _ = col.box(fn(rule : view::View) -> Unit {
+              let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().markdown_border_table }))
+            })
+            let _ = col.box(fn(cell : view::View) -> Unit {
+              let _ = cell.padding(view::Live::Is((pad_l, comma_tokens::space_lg, pad_r, comma_tokens::space_lg)))
+              if at < row.length() {
+                let _ = runs_node(cell, row[at].inlines, role, comma_tokens::weight_regular)
+              }
+            })
+            r += 1
+          }
+        })
+        c += 1
+      }
+      // (the outline over the cells, as the table's `.overlay(strokeBorder)`: the head's fill never hides it)
+      let _ = s.box(fn(o : view::View) -> Unit {
+        let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
+        comma_ui::face(o, fn() { comma_tokens::radius_xl }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().markdown_border_table) })
+      })
+    })
+  })
+}
+
+///|
+/// An agent's bubble in `parent` (`.markdown-stream-bubble`: fit to what it holds, at least 50 wide, `rounded 20px`,
+/// `markdown-bg-message`, `10px 13px`), holding what `body` makes.
+pub fn agent_bubble(parent : view::View, body : (view::View) -> Unit, pad~ : Bool = true) -> view::View {
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true))
+    let _ = row.box(fn(b : view::View) -> Unit {
+      let _ = b
+      .min_width(view::Live::Is(Some(50.0)))
+      .shrink(view::Live::Is(1.0))
+      .radius(view::Live::Is(20.0))
+      .clips(view::Live::Is(!pad))
+      .ground(view::Live::By(fn() { comma_ui::colors().markdown_bg_message }))
+      if pad {
+        let _ = b.padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
+      }
+      body(b)
+    })
+  })
+}
+
+///|
+/// An inline task chip in `parent` (InlineTask.tsx, inline-task.css: `rounded-sm`, `1px md 1px xs`, its status glyph
+/// 20 and its title `gap-xxs`; on an agent bubble `fg-senary`).
+pub fn inline_task_node(parent : view::View, t : comma_app_state::TaskItem, on_bubble~ : Bool = true, model? : comma_app_state::AppModel) -> view::View {
+  let id = t.id
+  plain_button(parent, fn() { t.title }, fn() { open_task_in(model, id) }, fn(c : view::View) {
+    let _ = c
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xxs))
+    .padding(view::Live::Is((comma_tokens::space_xs, 1.0, comma_tokens::space_md, 1.0)))
+    .margin(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_sm))
+    .ground(view::Live::By(fn() { let c2 = comma_ui::colors(); if on_bubble { c2.fg_senary } else { c2.bg_tertiary } }))
+    let _ = status_glyph_node(c, t.state, comma_tokens::space_2xl)
+    let _ = words_node(c, fn() { t.title }, comma_tokens::type_small, fn() { comma_ui::colors().markdown_text_primary })
+  })
+}
+
+///|
+/// A task opened beside the board (InlineTask / MessageTaskCards' `onOpen`), where there is a model to open it in.
+pub fn open_task_in(model : Option[comma_app_state::AppModel], id : String) -> Unit {
+  match model {
+    Some(m) => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
+    None => ()
+  }
+}
+
+///|
+/// The person's bubble (comma_ui chat_bubble_node), with its tail.
+pub fn user_bubble(parent : view::View, words : String, tail~ : Bool = true) -> view::View {
+  comma_ui::chat_bubble_node(parent, fn() { words }, side=comma_ui::BubbleSide::Mine, tail~)
+}
+
+///|
+/// A message's parts in `parent`, `tasks` the tasks its chips and cards name.
+/// `model` holds what was done to its cards (a card shows read-only without one).
+pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : Array[comma_app_state::TaskItem], tail~ : Bool = true, model? : comma_app_state::AppModel) -> view::View {
+  parent.box(fn(outer : view::View) -> Unit {
+    let _ = outer.min_width(view::Live::Is(Some(0.0)))
+    let mut prev = -1
+    for p in m.parts {
+      // (each part a node slot of the stream: `.node-slot + .node-slot` spacing, xl before a code block)
+      let k = match p {
+        comma_app_state::Part::Markdown(src) => {
+          let d = markdown::parse_document(src, markdown::Options::gfm())
+          if d.blocks.length() > 0 { kind_of(d.blocks[0]) } else { 0 }
+        }
+        _ => 0
+      }
+      let top = if prev < 0 { 0.0 } else { gap_before(prev, k) }
+      prev = k
+      let msg_box = outer.box(fn(slot : view::View) -> Unit { let _ = slot.margin(view::Live::Is((0.0, top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0))) })
+      match p {
+        comma_app_state::Part::Said(words) => { let _ = user_bubble(msg_box, words, tail~) }
+        comma_app_state::Part::Markdown(src) => {
+          let doc = markdown::parse_document(src, markdown::Options::gfm())
+          if doc.blocks.length() == 1 && kind_of(doc.blocks[0]) == 4 {
+            md_blocks(msg_box, doc.blocks)
+          } else if doc.blocks.length() == 1 && kind_of(doc.blocks[0]) == 2 {
+            // (`[data-kind="code_block"]`: the bubble holds the figure with no padding of its own)
+            match doc.blocks[0] {
+              markdown::Block::CodeBlock(_, info, code) => {
+                let _ = msg_box.box(fn(row : view::View) -> Unit {
+                  let _ = row.row(view::Live::Is(true))
+                  let _ = code_block_node(row, info, code, corner=20.0)
+                })
+              }
+              _ => ()
+            }
+          } else {
+            let _ = agent_bubble(msg_box, fn(b : view::View) { md_blocks(b, doc.blocks) })
+          }
+        }
+        comma_app_state::Part::TaskMention(before, id, after) => {
+          let _ = agent_bubble(msg_box, fn(b : view::View) {
+            let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).wraps(view::Live::Is(Some(0.0)))
+            let _ = words_node(b, fn() { before }, md_role(), fn() { comma_ui::colors().markdown_text_primary })
+            match comma_app_state::find_task(tasks, id) {
+              Some(t) => { let _ = inline_task_node(b, t, model?=model) }
+              None => ()
+            }
+            let _ = words_node(b, fn() { after }, md_role(), fn() { comma_ui::colors().markdown_text_primary })
+          })
+        }
+        comma_app_state::Part::Card(c) => {
+          let holder = match model { Some(x) => x; None => comma_app_state::AppModel::new(tasks=[], threads=[]) }
+          let _ = card_node(msg_box, holder, c)
+        }
+        comma_app_state::Part::TaskCard(id) =>
+          match comma_app_state::find_task(tasks, id) {
+            Some(t) => {
+              let _ = msg_box.box(fn(row : view::View) -> Unit {
+                let _ = row.row(view::Live::Is(true))
+                let tid = t.id
+                let _ = board_card(row, t, fn() { open_task_in(model, tid) }, width=tw_card())
+              })
+            }
+            None => ()
+          }
+      }
+    }
+  })
+}
+
+// (the chat's task cards (MessageTaskCards.tsx, `.comma-chat-task-cards`): the Tasks rail's preferred width less 2 × xs,
+// each a board TaskCard)
+fn tw_card() -> Double {
+  comma_app_state::home_tasks_preferred_width - 2.0 * comma_tokens::space_xs
+}
+
+///|
+/// A chat's thread in `parent`: the stamp over its first message (`Jul 3, 9:46 AM`, text-sm tertiary, centred), its
+/// messages `2xl` apart, in the column; scrolling in Comma's scroll area. The scroller's node.
+pub fn thread_node(parent : view::View, messages : Array[comma_app_state::Message], tasks : Array[comma_app_state::TaskItem], sender~ : Bool = false, tails~ : Bool = true, model? : comma_app_state::AppModel, scroll? : view::Scroll) -> view::View {
+  comma_ui::scroll_area_node(parent, fn(s : view::View) {
+    let _ = s.padding(view::Live::Is((chat_thread_inset, chat_thread_inset, chat_thread_inset, comma_tokens::space_2xl))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let _ = s.box(fn(col : view::View) -> Unit {
+      let _ = col
+      .width(view::Live::Is(Some(chat_column_max_width)))
+      .max_width(view::Live::Is(Some(chat_column_max_width)), within=true)
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .padding(view::Live::Is((chat_avatar_gutter, 0.0, 0.0, 0.0)))
+      .gap(view::Live::Is(comma_tokens::space_2xl))
+      if messages.length() > 0 {
+        let _ = col.box(fn(st : view::View) -> Unit {
+          // (centred on the whole column, the avatar gutter too)
+          let _ = st.lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::Is((-chat_avatar_gutter, 0.0, 0.0, 0.0)))
+          let _ = words_node(st, fn() { comma_app_state::stamp(messages[0].at_ms) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        })
+      }
+      // (one turn: the person's message and the replies to it, `row-gap md` (.comma-chat-turn))
+      let turn = col.box(fn(t : view::View) -> Unit { let _ = t.gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0))) })
+      for m in messages {
+        let col = turn
+        if sender && m.from != "" {
+          let _ = col.box(fn(g : view::View) -> Unit {
+            let _ = g.gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = g.box(fn(n : view::View) -> Unit {
+              let _ = n.padding(view::Live::Is((13.0, 0.0, 0.0, 0.0)))
+              let _ = words_node(n, fn() { m.from }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+            })
+            let _ = g.box(fn(body : view::View) -> Unit {
+              let _ = message_node(body, m, tasks, tail=tails, model?=model)
+              // (the agent's face in the avatar gutter beside its last bubble's foot: 18 across)
+              let _ = body.box(fn(a : view::View) -> Unit {
+                let _ = a.over(view::Live::Is(true), edges=(Some(-(comma_tokens::space_3xl + comma_tokens::space_xs)), None, None, Some(comma_tokens::space_lg))).width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).radius(view::Live::Is(9.0)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+                let _ = comma_ui::product_mark_node(a, side=14.0, ink=fn() { comma_ui::colors().text_tertiary })
+              })
+            })
+          })
+        } else {
+          let _ = message_node(col, m, tasks, tail=tails, model?=model)
+        }
+      }
+    })
+  }, label=msg("chat_region"), scroll?=scroll)
+}
+
+///|
+/// The compact composer in `parent` (AiInput small: a 38px pill `rounded-[19px] px-xs`, 1px border-primary on
+/// `ai-input-panel-bg-input` with shadow-xs; the add button `size-[30px]` on bg-quaternary; the prompt 42 in on the
+/// text-sm line, `tracking-[-0.14px]`; the voice button `size-[30px] bg-button-primary-bg` with the filled
+/// microphone; the send arrow while there are words). The prompt field's node.
+pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder~ : String = msg("chat_composer_placeholder"), model? : comma_app_state::AppModel, thread~ : String = "home") -> view::View {
+  let typed : signals::Signal[String] = signals::signal("")
+  let m = match model { Some(x) => x; None => comma_app_state::AppModel::new(tasks=[], threads=[]) }
+  // (attachments ready to go: the send arrow shows for them alone too)
+  let has_files = fn() { model.is_some() && m.attachments_for(thread).length() > 0 }
+  let shell : view::View = parent.box(fn(s : view::View) -> Unit {
+    let _ = s
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .max_width(view::Live::Is(Some(chat_column_max_width - chat_avatar_gutter)))
+    .height(view::Live::Is(Some(38.0)))
+    .padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+    comma_ui::face(s, fn() { 19.0 }, fn() { comma_ui::colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let _ = round_button(s, ic("PlusIcon"), fn() { msg("ui_ai_add_attachment") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickAttach))) }, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::colors().ai_input_panel_icon_primary })
+  })
+  let role = comma_ui::with_tracking(comma_tokens::type_small, -0.14 / comma_tokens::type_small.size)
+  let f = ui::field(
+    shell,
+    field,
+    placeholder=placeholder,
+    min_lines=1,
+    max_lines=1,
+    enter_sends=true,
+    submitted=fn(s : String) { if s != "" || has_files() { send(s) } },
+    edited=fn(s : String) { typed.set(s) },
+    size_by=fn() { role.size },
+    line=role.line,
+    colors_by=fn() { let c = comma_ui::colors(); (c.ai_input_panel_text_primary, c.ai_input_panel_text_placeholder, c.fg_brand_primary) },
+    label=placeholder,
+  )
+  let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((tw_editor_inset(), 0.0, tw_editor_inset(), 0.0)))
+  let slot = shell.box(fn(x : view::View) -> Unit { let _ = x.width(view::Live::Is(Some(30.0))).height(view::Live::Is(Some(30.0))).shrink(view::Live::Is(0.0)) })
+  // (voice: the microphone, or while listening the stop square on the error ground (Voice recording); the host says
+  // where it cannot listen, in a notice)
+  slot.show(fn() { typed.get() == "" && !has_files() }, fn(v : view::View) -> Unit {
+    v.switch_by(fn() { m.ui.voice.get() == comma_app_state::VoiceState::VoiceListening }, fn(vb : view::View, on : Bool) -> Unit {
+      let _ = round_button(vb, ic(if on { "StopIcon" } else { "MicrophoneFilledIcon" }), fn() { if on { msg("ui_ai_voice_recording") } else { msg("ui_ai_voice_input") } }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleVoice)) }, fn() { if on { comma_ui::colors().fg_error_primary } else { comma_ui::colors().button_primary_bg } }, fn() { comma_ui::colors().ai_input_panel_icon_fg })
+    })
+  })
+  slot.show(fn() { typed.get() != "" || has_files() }, fn(v : view::View) -> Unit {
+    let _ = round_button(v, ic("ArrowUpIcon"), fn() { msg("ui_ai_send_message") }, fn() { let w = signals::untracked(fn() { typed.get() }); if w != "" || signals::untracked(has_files) { send(w) } }, fn() { comma_ui::colors().button_primary_bg }, fn() { comma_ui::colors().ai_input_panel_icon_fg })
+  })
+  f
+}
+
+// (styles.ts aiInputSmallTextarea `px-2.5`: the editor's inset inside the compact row)
+fn tw_editor_inset() -> Double {
+  comma_ui::tw(2.5)
+}
+
+// (an AI input circular control: `size-[30px] p-sm rounded-full`, `--button-press-scale: 0.94`, a 16 glyph)
+fn round_button(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, ground : () -> Int64, ink : () -> Int64) -> view::View {
+  plain_button(parent, label, press, fn(b : view::View) {
+    let _ = b
+    .width(view::Live::Is(Some(30.0)))
+    .height(view::Live::Is(Some(30.0)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(15.0))
+    .ground(view::Live::By(ground))
+    comma_ui::press_scale(b, comma_tokens::motion_scale_action_pressed)
+    let _ = comma_ui::icon_node(b, icon, comma_ui::tw(4.0), ink)
+  })
+}
+
+///|
+/// The composer zone in `parent` (`.comma-chat-composer-zone`: `0 24px 16px`, the column's frame with its gutter),
+/// `above` made over the composer (the running tasks' bar).
+pub fn composer_zone(parent : view::View, send : (String) -> Unit, above~ : (view::View) -> Unit = fn(_v : view::View) { () }, model? : comma_app_state::AppModel, thread~ : String = "home", field? : ui::Field) -> view::View {
+  parent.box(fn(z : view::View) -> Unit {
+    let _ = z.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((chat_thread_inset, 0.0, chat_thread_inset, comma_tokens::space_xl))).shrink(view::Live::Is(0.0))
+    let _ = z.box(fn(frame : view::View) -> Unit {
+      let _ = frame
+      .width(view::Live::Is(Some(chat_column_max_width)))
+      .max_width(view::Live::Is(Some(chat_column_max_width)), within=true)
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .padding(view::Live::Is((chat_avatar_gutter, 0.0, 0.0, 0.0)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      above(frame)
+      match model {
+        Some(m) => attachment_strip(frame, m, thread)
+        None => ()
+      }
+      let _ = compact_composer(frame, match field { Some(f) => f; None => ui::Field::new() }, send, model?=model, thread~)
+    })
+  })
+}
+
+///|
+/// The running tasks' bar over the composer (chat task dock: the task needing review in a bar, `rounded-xl` 0.5px
+/// border-primary on bg-primary; the "N running" pill with its spinner and chevron beside it).
+pub fn running_bar(parent : view::View, tasks : Array[comma_app_state::TaskItem]) -> view::View {
+  let review = comma_app_state::filter_tasks(tasks, Some(comma_app_state::TaskState::NeedsReview))
+  let running = comma_app_state::count_in(tasks, comma_app_state::TaskState::InProgress)
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_tokens::space_5xl - comma_tokens::space_xxs)))
+    let pill = fn(p : view::View) {
+      comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    }
+    if review.length() > 0 {
+      let t = review[0]
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+        pill(b)
+        let _ = status_glyph_node(b, t.state, comma_tokens::space_xl)
+        let _ = words_node(b, fn() { t.title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+      })
+    }
+    let _ = row.box(fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+      pill(b)
+      let _ = status_glyph_node(b, comma_app_state::TaskState::InProgress, comma_tokens::space_2xl)
+      let _ = words_node(b, fn() { match comma_i18n::key_named("chat_dock_active_count") { Some(k) => comma_i18n::plural(locale(), k, running, [("count", "\{running}"), ("formattedCount", "\{running}")]); None => "\{running}" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+      let _ = comma_ui::icon_node(b, ic("ChevronTopSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
+    })
+  })
+}
+
+///|
+/// The attachments waiting to go with the next message (AiInput's attachment strip: a chip each, `rounded-lg
+/// border-0.5 border-primary bg-primary px-md py-xs`, the file's glyph, name and size or where its upload is, and its
+/// remove X).
+pub fn attachment_strip(parent : view::View, m : comma_app_state::AppModel, thread : String) -> Unit {
+  parent.switch_by(fn() { m.attachments_for(thread) }, fn(strip : view::View, xs : Array[comma_app_state::Attachment]) -> Unit {
+    if xs.length() == 0 {
+      return
+    }
+    let _ = strip.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_attachments_label")))))
+    for a in xs {
+      let id = a.id
+      let _ = strip.box(fn(chip : view::View) -> Unit {
+        let _ = chip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs))).max_width(view::Live::Is(Some(comma_ui::tw(64.0))))
+        comma_ui::face(chip, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, match a.stage { comma_app_state::AttachStage::AttachRefused(_) => comma_ui::colors().border_error; _ => comma_ui::colors().border_primary }) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        let img = comma_app_state::kind_of_name(a.name) == comma_app_state::FileKind::KindImage
+        let _ = comma_ui::icon_node(chip, ic(if img { "ImageIcon" } else { "FileIcon" }), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
+        let _ = chip.box(fn(w : view::View) -> Unit {
+          let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(w, fn() { a.name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+          let said = match a.stage {
+            comma_app_state::AttachStage::Attaching => en_zh("Uploading…", "上传中…")
+            comma_app_state::AttachStage::Attached(_) => comma_app_state::size_label(a.size)
+            comma_app_state::AttachStage::AttachRefused(why) => why
+          }
+          let _ = words_node(w, fn() { said }, comma_tokens::type_micro, fn() { match a.stage { comma_app_state::AttachStage::AttachRefused(_) => comma_ui::colors().text_error_primary; _ => comma_ui::colors().text_quaternary } }, max_lines=1)
+        })
+        let _ = comma_ui::icon_button_node(chip, ic("XIcon"), fn() { msg("common_close") + " " + a.name }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RemoveAttachment(id))) }, size=comma_ui::Size::Xs)
+      })
+    }
+  })
+}
+
+///|
+/// The "Back to bottom" pill (chat thread: an xs secondary-gray button, ArrowDown 16, rounded-full, shadow-xs).
+pub fn back_to_bottom(parent : view::View, press : () -> Unit) -> view::View {
+  plain_button(parent, fn() { msg("chat_back_to_bottom") }, press, fn(b : view::View) {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_4xl))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let _ = comma_ui::icon_node(b, ic("ArrowDownIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_secondary })
+    let _ = words_node(b, fn() { msg("chat_back_to_bottom") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+  })
+}

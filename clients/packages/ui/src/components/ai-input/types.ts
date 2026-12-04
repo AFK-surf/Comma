@@ -9,17 +9,21 @@ import type { AiInputMenuRegistration, AiInputRichValue } from "./richText";
 /**
  * `selection`: something the person selected to ask about, such as an element of a page or an area of a screen. Its
  * tile shows its picture (`thumbnailSrc`) beside what they wrote about it (`name`).
+ *
+ * `video`: a video the composer can play (`mediaSrc`). Its tile shows the video's first frame; one the renderer cannot
+ * decode shows as a file chip instead.
  */
 export type AiInputAttachmentType =
   | "image"
+  | "video"
   | "file"
   | "quote"
   | "snippet"
   | "selection";
 
 /**
- * Where an attachment is in its upload. Image tiles show this on the tile
- * itself; a failed one is pressable to retry.
+ * Where an attachment is in its upload. Image and video tiles show this on
+ * the tile itself; a failed one is pressable to retry.
  */
 export type AiInputAttachmentState = "ready" | "loading" | "error";
 export type AiInputSize = "default" | "small";
@@ -42,6 +46,8 @@ export interface AiInputAttachment {
   name: string;
   meta?: string;
   thumbnailSrc?: string;
+  /** A video's own bytes to play, such as a blob URL of the file staged. */
+  mediaSrc?: string | undefined;
   alt?: string;
   /** Full plain text revealed on hover. Quote chips carry the whole selection; a file chip, the file's full path. */
   detail?: string;

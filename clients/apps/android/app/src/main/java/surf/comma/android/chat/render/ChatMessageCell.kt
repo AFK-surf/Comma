@@ -122,6 +122,9 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
     private val actionKinds = ArrayList<MessageAction>()
     private val actionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val tableBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val tableFrameBounds = RectF()
+    private val tableClipPath = android.graphics.Path()
     private val markerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val deviceMarkers = HashMap<DeviceOrigin, Drawable>()
     private val copyHits = ArrayList<RectF>()
@@ -1044,14 +1047,35 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
      * thinking skeleton and the same cut above a brief's footer as the text they sit among.
      */
     override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
-        if (scrollSlots.none { it.container === child }) return super.drawChild(canvas, child, drawingTime)
+        val slot = scrollSlots.firstOrNull { it.container === child } ?: return super.drawChild(canvas, child, drawingTime)
         val save = canvas.save()
         prepared?.brief?.let { canvas.clipRect(0, 0, width, height - it.footerBlockPx) }
         if (childFadeIn < 1f) {
             canvas.saveLayerAlpha(child.left.toFloat(), child.top.toFloat(), child.right.toFloat(),
                 child.bottom.toFloat(), (childFadeIn * 255).toInt())
         }
-        val drawn = super.drawChild(canvas, child, drawingTime)
+        val drawn = if (slot.body.block is PreparedContentBlock.Table) {
+            val hairline = (1f * density).coerceAtLeast(1f)
+            val radius = ScrollableBlockBody.TABLE_CORNER_DP * density
+            tableFrameBounds.set(
+                child.left + hairline / 2f,
+                child.top + hairline / 2f,
+                child.right - hairline / 2f,
+                child.bottom - hairline / 2f,
+            )
+            tableClipPath.reset()
+            tableClipPath.addRoundRect(tableFrameBounds, radius, radius, android.graphics.Path.Direction.CW)
+            val clipSave = canvas.save()
+            canvas.clipPath(tableClipPath)
+            val childDrawn = super.drawChild(canvas, child, drawingTime)
+            canvas.restoreToCount(clipSave)
+            tableBorderPaint.color = color(R.color.token_markdown_border_table)
+            tableBorderPaint.strokeWidth = hairline
+            canvas.drawRoundRect(tableFrameBounds, radius, radius, tableBorderPaint)
+            childDrawn
+        } else {
+            super.drawChild(canvas, child, drawingTime)
+        }
         canvas.restoreToCount(save)
         return drawn
     }

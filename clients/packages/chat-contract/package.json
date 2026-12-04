@@ -12,6 +12,7 @@
     "./dynamic-ui-level": "./src/dynamic-ui/level.ts",
     "./dynamic-ui-cards": "./src/dynamic-ui/cardsEntry.ts",
     "./dynamic-ui-card-fixtures": "./src/dynamic-ui/cardFixtures.ts",
+    "./html-preview-runtime": "./src/html-preview/runtime.ts",
     "./mini-app-runtime": "./src/mini-app/runtime.ts"
   },
   "scripts": {

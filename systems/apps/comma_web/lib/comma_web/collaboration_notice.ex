@@ -14,6 +14,12 @@ defmodule CommaWeb.CollaborationNotice do
   does not wake it, so asked about the Task the Router gives its status and
   nothing more. No model runs. One notice per status version and person, or per
   member's answer.
+
+  A status change is one job that queues one job per person to tell (the host
+  and each active member on Comma: at most 51 with open membership), so no
+  job writes to more than one Home. Each is unique per status version and
+  person, and its Message and context carry the same key, so a retried or
+  repeated job tells no one twice.
   """
   use Oban.Worker, queue: :comma_external, max_attempts: 5
 
@@ -43,9 +49,21 @@ defmodule CommaWeb.CollaborationNotice do
 
   def task_status_changed(_snapshot), do: :ok
 
-  @doc "A member answered (`declined`) or left (`left`): queues one notice to the host."
-  def member_changed(%{"id" => id, "status" => status}) when status in @member_statuses,
-    do: enqueue(%{"op" => "member", "collaborator_id" => id, "status" => status})
+  @doc """
+  A member answered (`declined`) or left (`left`): queues one notice to the
+  host, one per answer (a person invited again may answer again).
+  """
+  def member_changed(%{"id" => id, "status" => status}) when status in @member_statuses do
+    args = %{"op" => "member", "collaborator_id" => id, "status" => status}
+
+    case Repo.get(TaskCollaborator, id) do
+      %TaskCollaborator{open_membership: true, decided_at: %DateTime{} = at} ->
+        enqueue(Map.put(args, "at", DateTime.to_unix(at, :microsecond)))
+
+      _fixed ->
+        enqueue(args)
+    end
+  end
 
   def member_changed(_row), do: :ok
 
@@ -69,42 +87,68 @@ defmodule CommaWeb.CollaborationNotice do
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"op" => "status"} = args}) do
-    with {:ok, task} <-
-           Conversations.get_group_conversation_record(args["group_id"], args["task_id"]),
-         true <- Conversations.collaboration_task?(task),
-         # Told only while the Task is still in the status the notice names.
-         true <- task["status"] == args["status"],
-         [%TaskCollaborator{} = row | _] = rows <- seats(args["group_id"], args["task_id"]) do
-      key = "collaboration-status:#{row.conversation_id}:#{args["status"]}:#{args["version"]}"
-      # The host is not told of what they did themselves.
-      host =
-        if host_marked?(task), do: :ok, else: tell(:host, row, task, args["status"], nil, key)
+    with {:ok, task} <- status_task(args),
+         [%TaskCollaborator{} | _] = rows <- seats(args["group_id"], args["task_id"]) do
+      # The host is not told of what they did themselves. Each person in it
+      # who is on Comma hears it in their own Home; a seat no account took
+      # yet has no Home.
+      audience =
+        if(host_marked?(task), do: [], else: ["host"]) ++
+          for %TaskCollaborator{status: "active", user_id: user_id} <- rows,
+              is_binary(user_id),
+              do: user_id
 
-      # Each person in it who is on Comma hears it in their own Home; a seat no
-      # account took yet has no Home.
-      members =
-        for %TaskCollaborator{status: "active", user_id: user_id} <- rows, is_binary(user_id) do
-          tell({:member, user_id}, row, task, args["status"], nil, key <> ":" <> user_id)
-        end
-
-      Enum.find([host | members], :ok, &match?({:error, _}, &1))
+      audience
+      |> Enum.map(&enqueue(Map.merge(Map.delete(args, "op"), %{"op" => "tell", "to" => &1})))
+      |> Enum.find(:ok, &match?({:error, _}, &1))
     else
       _ -> :ok
     end
   end
 
-  def perform(%Oban.Job{args: %{"op" => "member", "collaborator_id" => id, "status" => status}}) do
+  def perform(%Oban.Job{args: %{"op" => "tell", "to" => to} = args}) do
+    with {:ok, task} <- status_task(args),
+         [%TaskCollaborator{} = row | _] = rows <- seats(args["group_id"], args["task_id"]),
+         true <- to == "host" or Enum.any?(rows, &(&1.status == "active" and &1.user_id == to)) do
+      key = "collaboration-status:#{row.conversation_id}:#{args["status"]}:#{args["version"]}"
+
+      if to == "host",
+        do: tell(:host, row, task, args["status"], nil, key),
+        else: tell({:member, to}, row, task, args["status"], nil, key <> ":" <> to)
+    else
+      _ -> :ok
+    end
+  end
+
+  def perform(%Oban.Job{
+        args: %{"op" => "member", "collaborator_id" => id, "status" => status} = args
+      }) do
     with %TaskCollaborator{status: ^status} = row <- Repo.get(TaskCollaborator, id),
          {:ok, task} <-
            Conversations.get_group_conversation_record(row.group_id, row.conversation_id),
          {:ok, member_name} <- member_display_name(row) do
-      tell(:host, row, task, status, member_name, "collaboration-member:#{id}:#{status}")
+      key =
+        "collaboration-member:#{id}:#{status}" <> if(args["at"], do: ":#{args["at"]}", else: "")
+
+      tell(:host, row, task, status, member_name, key)
     else
       _ -> :ok
     end
   end
 
   def perform(_job), do: :ok
+
+  # A Task together still in the status the notice names: told only then.
+  defp status_task(args) do
+    with {:ok, task} <-
+           Conversations.get_group_conversation_record(args["group_id"], args["task_id"]),
+         true <- Conversations.collaboration_task?(task),
+         true <- task["status"] == args["status"] do
+      {:ok, task}
+    else
+      _ -> :none
+    end
+  end
 
   defp member_display_name(%TaskCollaborator{user_id: user_id}) when is_binary(user_id) do
     case Comma.Accounts.get_user(user_id) do
@@ -128,7 +172,8 @@ defmodule CommaWeb.CollaborationNotice do
   defp host_marked?(task),
     do: get_in(task, [SalixIM.TaskManualStatus.field(), "status"]) == task["status"]
 
-  # A Task's seats: at most the people it was started with (`Comma.Collaborations`).
+  # A Task's seats: at most 7 people with fixed members, 50 invited and active
+  # with open membership (`Comma.Collaborations`), and whoever answered.
   defp seats(group_id, task_id) do
     from(c in TaskCollaborator,
       where: c.group_id == ^group_id and c.conversation_id == ^task_id

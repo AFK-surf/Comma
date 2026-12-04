@@ -42,4 +42,72 @@ defmodule SalixStore.ReadScopeTest do
 
     assert Agent.get(counter, & &1) == 3
   end
+
+  test "scope exit detaches pending prefetches without killing them or leaking replies" do
+    parent = self()
+
+    worker =
+      ReadScope.run(fn ->
+        :ok =
+          ReadScope.prefetch(:slow, fn ->
+            send(parent, {:entered, self()})
+
+            receive do
+              :release ->
+                send(parent, :finished_cleanly)
+                {:ok, :late}
+            end
+          end)
+
+        receive do
+          {:entered, worker} -> worker
+        end
+      end)
+
+    ref = Process.monitor(worker)
+    assert Process.alive?(worker)
+
+    send(worker, :release)
+
+    receive do
+      :finished_cleanly -> :ok
+    end
+
+    receive do
+      {:DOWN, ^ref, :process, ^worker, reason} -> assert reason == :normal
+    end
+
+    assert {:messages, []} = Process.info(self(), :messages)
+  end
+
+  test "invalidate detaches a pending prefetch without leaking its reply" do
+    parent = self()
+
+    ReadScope.run(fn ->
+      :ok =
+        ReadScope.prefetch(:slow, fn ->
+          send(parent, {:entered, self()})
+
+          receive do
+            :release -> {:ok, :stale}
+          end
+        end)
+
+      worker =
+        receive do
+          {:entered, worker} -> worker
+        end
+
+      :ok = ReadScope.invalidate(:slow)
+      ref = Process.monitor(worker)
+      send(worker, :release)
+
+      receive do
+        {:DOWN, ^ref, :process, ^worker, reason} -> assert reason == :normal
+      end
+
+      assert {:messages, []} = Process.info(self(), :messages)
+      assert {:ok, :fresh} = ReadScope.fetch(:slow, fn -> {:ok, :fresh} end)
+    end)
+  end
 end

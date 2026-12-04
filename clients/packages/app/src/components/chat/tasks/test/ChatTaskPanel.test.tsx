@@ -1231,6 +1231,126 @@ describe("chat task panel", () => {
     await user.click(screen.getByRole("menuitem", { name: "Archive task" }));
     expect(onArchive).toHaveBeenCalledExactlyOnceWith(task);
   });
+
+  it("docks workspace needs_review Code tasks on Home alongside pending Question cards that open ReplyThreadOverlay", async () => {
+    const user = userEvent.setup();
+    const onOpenConversationRef = vi.fn();
+    const question = openQuestion("msg_q_home", "Confirm rollout window");
+    const stationReviewId = "station:gt1:77";
+    const initialState = settled({
+      messages: [
+        message("msg_u1", "user", "Check release"),
+        message("msg_q_home", "assistant", "Need your call:", {
+          parts: [{ kind: "markdown", text: "Need your call:" }, question],
+        }),
+      ],
+    });
+    const projection = createProductInboxProjectionHarness({
+      initial: {
+        activeWorkspaceId: "wsp_1",
+        source: "live-sync",
+        items: [
+          {
+            id: stationReviewId,
+            conversationId: stationReviewId,
+            groupId: "grp_1",
+            kind: "agent_task",
+            source: "station.chat",
+            status: "ready_for_review",
+            title: "Optimize Code task picker loading",
+            updatedAt: 50,
+            archiveVersion: 50,
+            unsupported: ["comma"],
+            workspaceId: "wsp_1",
+            workspaceName: "Workspace",
+          },
+        ],
+      },
+    });
+    let setViewState: ((next: ConversationChannelState) => void) | undefined;
+    function HomeChatRoute() {
+      const [viewState, setState] = useState(initialState);
+      const draftSource = useMemo(
+        () => fixedDraftSource(viewState.draft),
+        [viewState.draft]
+      );
+      setViewState = setState;
+      return (
+        <ConversationView
+          actions={createActions()}
+          draftSource={draftSource}
+          groupId="grp_1"
+          live
+          onOpenConversationRef={onOpenConversationRef}
+          state={viewState}
+          surfaceActive
+          variant="home"
+          workspaceId="wsp_1"
+        />
+      );
+    }
+    const rootRoute = createRootRoute({ component: Outlet });
+    const homeRoute = createRoute({
+      component: HomeChatRoute,
+      getParentRoute: () => rootRoute,
+      path: "/",
+    });
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+      routeTree: rootRoute.addChildren([homeRoute]),
+    });
+    render(
+      <CoreProvider client={projection.controller}>
+        <RouterProvider router={router} />
+      </CoreProvider>
+    );
+
+    // Pending question leads the attention bar; +1 popover holds both the question and Code task.
+    const focus = await screen.findByTestId("chat-dock-attention-focus");
+    expect(focus).toHaveTextContent("Confirm rollout window");
+    expect(screen.getByTestId("chat-dock-attention-toggle")).toHaveTextContent("+1");
+
+    // Clicking the question opens the ReplyThreadOverlay detail view.
+    await user.click(screen.getByTestId("chat-dock-card-question:msg_q_home"));
+    const thread = await screen.findByRole("region", { name: "Reply thread" });
+    expect(thread.querySelector('[data-message-id="msg_q_home"]')).not.toBeNull();
+    await user.keyboard("{Escape}");
+
+    // Once the question is answered, the workspace needs_review Code task takes the focus bar
+    // and clicking it opens the Task in the sidebar.
+    act(() =>
+      setViewState?.(
+        settled({
+          messages: [
+            message("msg_u1", "user", "Check release"),
+            message("msg_q_home", "assistant", "Need your call:", {
+              parts: [
+                { kind: "markdown", text: "Need your call:" },
+                { ...question, state: { status: "answered", choiceIds: ["yes"] } },
+              ],
+            }),
+          ],
+        })
+      )
+    );
+    const taskBubble = await screen.findByTestId(`chat-task-item-${stationReviewId}`);
+    expect(taskBubble).toHaveAttribute("data-status", "needs_review");
+    expect(taskBubble).toHaveTextContent("Optimize Code task picker loading");
+
+    await user.click(
+      within(taskBubble).getByRole("button", {
+        name: "Open task: Optimize Code task picker loading",
+      })
+    );
+    expect(onOpenConversationRef).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: stationReviewId,
+        groupId: "grp_1",
+        kind: "agent_task",
+        title: "Optimize Code task picker loading",
+      })
+    );
+  });
 });
 
 function inlineTaskPart(conversationId: string, title: string) {

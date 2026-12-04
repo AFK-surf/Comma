@@ -1,0 +1,152 @@
+// Comma's messages in Pion: a typed key per message (messages_made.pion, `m_<message id>`, made from
+// clients/packages/i18n/messages by scripts/gen-i18n.mjs), looked up in a locale, its `{name}` parameters filled in,
+// and its plural form chosen as the web's Paraglide runtime does (Intl.PluralRules: en `one` for 1, zh-CN always
+// `other`).
+
+///|
+/// A locale Comma ships.
+#derive(Eq, Debug)
+pub enum Locale {
+  En
+  ZhCn
+}
+
+///|
+/// One message of the catalogs.
+#derive(Eq, Debug)
+pub struct Key {
+  id : Int
+}
+
+///|
+/// The locale for a BCP 47 tag Comma's locale code says ("zh", "zh-CN", "zh-Hans-CN" → ZhCn; anything else → En).
+pub fn locale_of(tag : String) -> Locale {
+  if tag.length() >= 2 && tag.code_unit_at(0) == 0x7A && tag.code_unit_at(1) == 0x68 &&
+    (tag.length() == 2 || tag.code_unit_at(2) == 0x2D || tag.code_unit_at(2) == 0x5F) {
+    Locale::ZhCn
+  } else {
+    Locale::En
+  }
+}
+
+///|
+/// The message id of `key` (its name in the catalogs).
+pub fn Key::name(self : Key) -> String {
+  ids[self.id]
+}
+
+///|
+/// The key of the message named `name`, if the catalogs have one.
+pub fn key_named(name : String) -> Option[Key] {
+  let mut lo = 0
+  let mut hi = ids.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let at = ids[mid]
+    if at == name {
+      return Some(Key::{ id: mid })
+    }
+    if at < name {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  None
+}
+
+///|
+/// The parameters `key`'s message takes (`{name}` in any form, either locale), sorted.
+pub fn params(key : Key) -> Array[String] {
+  params_table[key.id]
+}
+
+///|
+/// `key`'s text in `loc`, parameters left as written (`{name}`); a plural message's `other` form.
+pub fn text(loc : Locale, key : Key) -> String {
+  match loc {
+    Locale::En => texts_en[key.id]
+    Locale::ZhCn => texts_zh_cn[key.id]
+  }
+}
+
+fn is_ident(c : Int, first : Bool) -> Bool {
+  (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || c == 0x5F || (!first && c >= 0x30 && c <= 0x39)
+}
+
+///|
+/// `s` with each `{name}` that `args` gives replaced by its value; a parameter it does not give left as written.
+pub fn fill(s : String, args : Array[(String, String)]) -> String {
+  let n = s.length()
+  let out = StringBuilder::new()
+  let mut from = 0
+  let mut i = 0
+  while i < n {
+    if s.code_unit_at(i) == 0x7B {
+      let mut j = i + 1
+      while j < n && is_ident(s.code_unit_at(j), j == i + 1) {
+        j += 1
+      }
+      if j > i + 1 && j < n && s.code_unit_at(j) == 0x7D {
+        let name = s.view(i + 1, j).to_string()
+        let mut k = 0
+        while k < args.length() {
+          let (an, av) = args[k]
+          if an == name {
+            out.write_substring(s, from, i)
+            out.write_string(av)
+            from = j + 1
+            break
+          }
+          k += 1
+        }
+        i = j + 1
+        continue
+      }
+    }
+    i += 1
+  }
+  out.write_substring(s, from, n)
+  out.to_string()
+}
+
+///|
+/// `key`'s message in `loc` with `args` filled in (`[("org", "Acme")]`).
+pub fn format(loc : Locale, key : Key, args : Array[(String, String)]) -> String {
+  fill(text(loc, key), args)
+}
+
+///|
+/// The plural category of `count` in `loc` (Intl.PluralRules): "one" or "other".
+pub fn plural_category(loc : Locale, count : Int) -> String {
+  match loc {
+    Locale::En => if count == 1 { "one" } else { "other" }
+    Locale::ZhCn => "other"
+  }
+}
+
+///|
+/// A plural message (`countPlural = count: plural`) in `loc` for `count`, with `args` filled in (`count` given as
+/// the number unless `args` gives it). A message without plural forms is `format`'s.
+pub fn plural(loc : Locale, key : Key, count : Int, args : Array[(String, String)]) -> String {
+  let ones = match loc {
+    Locale::En => ones_en
+    Locale::ZhCn => ones_zh_cn
+  }
+  let mut s = text(loc, key)
+  if plural_category(loc, count) == "one" {
+    for p in ones {
+      let (id, one) = p
+      if id == key.id {
+        s = one
+        break
+      }
+    }
+  }
+  let all : Array[(String, String)] = []
+  for a in args {
+    all.push(a)
+  }
+  all.push(("count", "\{count}"))
+  fill(s, all)
+}

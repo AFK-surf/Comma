@@ -7,6 +7,9 @@
       "@comma/core": ["./packages/core/src/index.ts"],
       "@comma/core/contract": ["./packages/core/src/contract.ts"],
       "@comma/core/task-loop-filter": ["./packages/core/src/task-loop-filter.ts"],
+      "@comma/core/repo-snapshot-branch": [
+        "./packages/core/src/repo-snapshot-branch.ts"
+      ],
       "@comma/core/chat": ["./packages/core/src/chat/public.ts"],
       "@comma/core/markdown": ["./packages/core/src/markdown/index.ts"],
       "@comma/core/api-schemas": ["./packages/core/src/comma/api-schemas.ts"],

@@ -1,0 +1,152 @@
+// The render thread's side of a native app (the desktop's and the phone's): the headless core (`comma_core::Core`) and
+// its signals, stepped right here as the net worker's results arrive, with no IO and no copy of the core's state. Each
+// effect the core asks for crosses to the worker as a `HostCall` (comma_net::host_call); each result comes back as a
+// `NetEvent`. No bearer ever crosses: the worker's vault keeps them and the core only names them by reference.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "json"
+
+pub struct NetApp {
+  pub core : comma_core::Core
+  pub signals : comma_core::CoreSignals
+  // The worker's inbox.
+  calls : Channel[comma_net::NetEvent]
+  // `--api-base`: the dev channel's API origin, given to the core with what the store kept.
+  api_base : String
+  open_url : (String) -> Unit
+  on_settings : (comma_core::Settings) -> Unit
+  // The host's wall clock (ms) at a monotonic moment (µs): the core's time without a `World` on this thread.
+  mut wall0 : Int64
+  mut mono0 : Int64
+  pub mut steps : Int
+  mut seen_settings : Int
+  // After each step, once the signals caught up (the bridge to comma_app's model).
+  mut after_step : () -> Unit
+}
+
+pub fn NetApp::new(
+  info : comma_core::HostInfo,
+  calls : Channel[comma_net::NetEvent],
+  api_base : String,
+  open_url : (String) -> Unit,
+  on_settings : (comma_core::Settings) -> Unit,
+) -> NetApp {
+  let core = comma_core::Core::new(info)
+  NetApp::{
+    core,
+    signals: comma_core::CoreSignals::new(core),
+    calls,
+    api_base,
+    open_url,
+    on_settings,
+    wall0: 0L,
+    mono0: 0L,
+    steps: 0,
+    seen_settings: -1,
+    after_step: fn() { () },
+  }
+}
+
+pub fn NetApp::on_step(self : NetApp, f : () -> Unit) -> Unit {
+  self.after_step = f
+}
+
+pub fn NetApp::now(self : NetApp) -> Int64 {
+  if self.mono0 == 0L {
+    return 0L
+  }
+  self.wall0 + (clock_monotonic_us() - self.mono0) / 1000L
+}
+
+// A result from the worker.
+pub fn NetApp::receive(self : NetApp, ev : comma_net::NetEvent) -> Unit {
+  match ev {
+    comma_net::NetEvent::OpenBrowser(u) => (self.open_url)(u)
+    comma_net::NetEvent::Kept(entries, wall, mono) => {
+      self.wall0 = wall
+      self.mono0 = mono
+      self.step(comma_core::Input::Start(with_api_base(entries.to_array(), self.api_base)))
+    }
+    _ =>
+    match comma_net::to_input(ev) {
+      Some(input) => self.step(input)
+      None => ()
+    }
+  }
+}
+
+// What the person asked for.
+pub fn NetApp::dispatch(self : NetApp, c : comma_core::CoreCmd) -> Unit {
+  self.step(comma_core::Input::Cmd(c))
+}
+
+fn NetApp::step(self : NetApp, input : comma_core::Input) -> Unit {
+  let effects = self.core.step(self.now(), input)
+  self.steps = self.steps + 1
+  let base = self.core.config().api_base_url
+  for e in effects {
+    self.calls.send(comma_net::NetEvent::Call(comma_net::host_call(base, e)))
+  }
+  let _ = self.signals.apply(self.core)
+  if self.core.version_settings() != self.seen_settings {
+    self.seen_settings = self.core.version_settings()
+    (self.on_settings)(self.core.settings())
+  }
+  (self.after_step)()
+}
+
+// Ends the worker (its streams' sockets shut down at once).
+pub fn NetApp::quit(self : NetApp) -> Unit {
+  self.calls.send(comma_net::NetEvent::Quit)
+}
+
+// The kept settings with the dev API origin set (`--api-base`): the core reads it at start, as the dev channel's
+// custom API address in Settings.
+fn with_api_base(entries : Array[(String, String)], api_base : String) -> Array[(String, String)] {
+  if api_base == "" {
+    return entries
+  }
+  let out : Array[(String, String)] = []
+  let mut settings = "{}"
+  for e in entries {
+    if e.0 == comma_core::SETTINGS_KEY {
+      settings = e.1
+    } else {
+      out.push(e)
+    }
+  }
+  let pairs : Array[(String, json::Json)] = []
+  match json::parse(settings) {
+    Ok(v) =>
+    match v.as_obj() {
+      Some(o) => {
+        for kv in o.entries() {
+          if kv.0 != "devApi" {
+            pairs.push(kv)
+          }
+        }
+      }
+      None => ()
+    }
+    Err(_) => ()
+  }
+  pairs.push(("devApi", json::Json::Str(api_base)))
+  out.push((comma_core::SETTINGS_KEY, comma_protocol::encode(json::Json::obj(pairs))))
+  out
+}
+
+// The app's ports for the bridge to comma_app's model (comma_bridge): `platform` the keys and the window are for.
+pub fn NetApp::ports(self : NetApp, open_url : (String) -> Unit, platform : comma_app_state::Platform, traffic_lights : Bool) -> comma_bridge::BridgePorts {
+  comma_bridge::BridgePorts::{
+    core: self.core,
+    signals: self.signals,
+    dispatch: fn(c : comma_core::CoreCmd) { self.dispatch(c) },
+    open_url,
+    platform,
+    traffic_lights,
+  }
+}

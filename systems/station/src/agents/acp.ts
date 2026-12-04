@@ -94,11 +94,14 @@ const AUTH_PHRASES = [
   "invalid_grant",
   "token expired",
   "login required",
+  "log in required",
+  "please log in",
   "please sign in",
   "sign in required",
   "must sign in",
   "invalid api key",
   "missing api key",
+  "no api key",
   "api key not valid",
   "api key is invalid",
   "code 401",
@@ -794,7 +797,7 @@ export function acpProbe(options: AcpProbeOptions): Promise<{ initResult: Json; 
       try {
         rmSync(dir, { recursive: true, force: true });
       } catch {}
-      resolve({ error: (error as Error).message, auth: false });
+      resolve({ error: (error as NodeJS.ErrnoException).code === "ENOENT" ? "not installed" : (error as Error).message, auth: false });
       return;
     }
     const stdin = child.stdin!;

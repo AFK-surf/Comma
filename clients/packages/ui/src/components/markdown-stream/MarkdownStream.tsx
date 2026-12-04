@@ -175,6 +175,7 @@ export interface MarkdownStreamProps extends Omit<
   blurAnimation?: MarkdownStreamBlurAnimationOptions;
   renderCodeBlockHeader?: (info: MarkdownStreamCodeBlockInfo) => ReactNode;
   onCopyCode?: (info: MarkdownStreamCodeBlockInfo) => void;
+  onTablePresenceChange?: ((present: boolean) => void) | undefined;
   clipboard?: MarkdownStreamClipboard;
   inlineElements?: MarkdownStreamInlineElements;
   /** File documents cannot acquire resources from URLs embedded in their text. */
@@ -2175,6 +2176,21 @@ function CommaImageNode(props: CommaNodeProps<MarkdownNode>) {
   );
 }
 
+const TABLE_HEADER_NOWRAP_MAX_UNITS = 22;
+const TABLE_COMPACT_COLUMN_MAX_UNITS = 14;
+const TABLE_LONG_PROSE_MIN_UNITS = 28;
+const TABLE_MEDIUM_COLUMN_MIN_WIDTH = "7rem";
+const TABLE_PROSE_COLUMN_MIN_WIDTH = "10rem";
+
+function cellTextUnits(node: MarkdownNode): number {
+  let units = 0;
+  for (const ch of nodeTextContent(node).trim()) {
+    const code = ch.codePointAt(0) ?? 0;
+    units += code > 0x2e7f ? 2 : 1;
+  }
+  return units;
+}
+
 function CommaTableNode(props: CommaNodeProps<MarkdownNode>) {
   const config = useContext(MarkdownStreamContext);
   if (
@@ -2199,21 +2215,44 @@ function CommaTableNode(props: CommaNodeProps<MarkdownNode>) {
           Array.isArray((row as { cells?: unknown }).cells)
       )
     : [];
+  const columnCount = Math.max(
+    1,
+    headerCells.length,
+    ...rows.map((row) => row.cells.length)
+  );
+  const columnMetrics = Array.from({ length: columnCount }, (_, index) => {
+    const headerUnits = headerCells[index] ? cellTextUnits(headerCells[index]) : 0;
+    let maxBodyUnits = 0;
+    for (const row of rows) {
+      const cell = row.cells[index];
+      if (cell) {
+        const units = cellTextUnits(cell);
+        if (units > maxBodyUnits) maxBodyUnits = units;
+      }
+    }
+    const maxUnits = Math.max(headerUnits, maxBodyUnits);
+    const isCompact = maxUnits <= TABLE_COMPACT_COLUMN_MAX_UNITS;
+    const minWidth =
+      columnCount >= 3 && !isCompact
+        ? maxBodyUnits > TABLE_LONG_PROSE_MIN_UNITS
+          ? TABLE_PROSE_COLUMN_MIN_WIDTH
+          : TABLE_MEDIUM_COLUMN_MIN_WIDTH
+        : undefined;
+    return {
+      headerNoWrap: headerUnits <= TABLE_HEADER_NOWRAP_MAX_UNITS,
+      isCompact,
+      minWidth,
+    };
+  });
   const keyPrefix = childKeyPrefix(props, "table");
 
   return (
     <ScrollArea
-      className="markdown-stream-surface m-0 max-w-full border-[0.5px] border-markdown-border-table bg-markdown-bg-tool"
-      contentStyle={{ minWidth: "100%" }}
+      className="markdown-stream-surface markdown-stream-table m-0 max-w-full border-[0.5px] border-markdown-border-table bg-markdown-bg-tool"
       edgeEffect="none"
       orientation="horizontal"
     >
-      <table
-        className="w-full table-fixed border-collapse text-left text-sm leading-5 text-markdown-text-primary"
-        style={{
-          minWidth: `${Math.max(1, headerCells.length, rows[0]?.cells.length ?? 0) * 9}rem`,
-        }}
-      >
+      <table className="w-auto min-w-full table-auto border-collapse text-left text-sm leading-5 text-markdown-text-primary">
         {headerCells.length > 0 ? (
           <thead className="bg-markdown-bg-table">
             <tr className="border-b-[0.5px] border-markdown-border-table">
@@ -2228,9 +2267,11 @@ function CommaTableNode(props: CommaNodeProps<MarkdownNode>) {
                   return null;
                 }
 
+                const metrics = columnMetrics[index];
                 return (
                   <th
-                    className="px-xl py-lg font-semibold"
+                    className="px-lg py-md font-semibold first:pl-xl last:pr-xl"
+                    data-nowrap={metrics?.headerNoWrap ? "true" : undefined}
                     key={`${keyPrefix}-th-${index}`}
                   >
                     {renderChildren(
@@ -2257,10 +2298,13 @@ function CommaTableNode(props: CommaNodeProps<MarkdownNode>) {
                 return null;
               }
 
+              const metrics = columnMetrics[cellIndex];
               return (
                 <td
-                  className="px-xl py-lg align-top"
+                  className="px-lg py-lg align-top first:pl-xl last:pr-xl"
+                  data-nowrap={metrics?.isCompact ? "true" : undefined}
                   key={`${keyPrefix}-td-${rowIndex}-${cellIndex}`}
+                  style={metrics?.minWidth ? { minWidth: metrics.minWidth } : undefined}
                 >
                   {renderChildren(
                     props,
@@ -4232,6 +4276,7 @@ export const MarkdownStream = ({
   blurAnimation: blurAnimationOptions,
   renderCodeBlockHeader,
   onCopyCode,
+  onTablePresenceChange,
   clipboard,
   inlineElements,
   documentResourcePolicy,
@@ -4592,6 +4637,7 @@ export const MarkdownStream = ({
                     usePartitionedRenderer ? partitionedNodes.stableCount : 0
                   }
                   nodes={nodes ?? partitionedNodes.nodes}
+                  onTablePresenceChange={onTablePresenceChange}
                   renderCodeBlocksAsPre
                   sourceMode={usePartitionedRenderer ? "content" : "nodes"}
                   typewriter={showCursor}

@@ -9,7 +9,6 @@ import {
   type ProductInboxListResult,
   type QuickChatMessage,
   type WorkspacesValue,
-  workspaceFundedLabel,
 } from "@comma/core/contract";
 import {
   quickChatShortcutText,
@@ -122,8 +121,6 @@ interface QuickChatHostGeneration {
   readonly startedAt: number;
   buffer: string;
   ready: boolean;
-  /** The last `workspaces` command this helper was told. */
-  toldWorkspaces?: string | undefined;
 }
 
 /**
@@ -169,14 +166,12 @@ interface MainTask {
    */
   shownInHome?: Promise<void> | undefined;
   /**
-   * Where the send goes: the workspace chosen in Quick Chat at Return, else the
-   * one the app works in then. When the list is not read yet, the send takes the
+   * Where the send goes: the workspace the app works in at Return. When the
+   * list is not read yet, the send takes the
    * one the app works in once its words are ready, waiting for the list
    * (`unplaced`) if needed. Every retry keeps that choice.
    */
   workspace?: string | undefined;
-  /** The workspace chosen in Quick Chat at Return (its target), kept until the send is placed. */
-  chosen?: string | undefined;
   /** The send waiting for the list to say which workspace is in focus, until a timer fails it. */
   unplaced?:
     | {
@@ -417,10 +412,7 @@ export class QuickChatService {
   /** Main's language changed: the helper and delivery rows follow. */
   localeChanged() {
     if (this.#closed) return;
-    if (this.#host?.ready) {
-      this.#configure(this.#host);
-      this.#tellWorkspaces(this.#host);
-    }
+    if (this.#host?.ready) this.#configure(this.#host);
     if (this.#tasks.size === 0) return;
     for (const task of this.#tasks.values()) {
       task.item = { ...task.item, subtitle: this.#subtitle(task) };
@@ -595,17 +587,11 @@ export class QuickChatService {
     if (event.type === "ready") {
       host.ready = true;
       this.#configure(host);
-      this.#tellWorkspaces(host);
       this.#followAvailability();
       return;
     }
-    // The workspace chosen in Quick Chat's target, when it shows one.
-    const chosen =
-      typeof event.workspace === "string" && event.workspace
-        ? event.workspace
-        : undefined;
     if (event.type === "preparing" && typeof event.requestId === "string") {
-      this.#prepare(host, event.requestId, event.text, event.update === true, chosen);
+      this.#prepare(host, event.requestId, event.text, event.update === true);
       return;
     }
     if (event.type === "submit" && typeof event.requestId === "string") {
@@ -615,8 +601,7 @@ export class QuickChatService {
         event.text,
         event.draft,
         event.audio,
-        event.prepared === true,
-        chosen
+        event.prepared === true
       );
       return;
     }
@@ -673,8 +658,7 @@ export class QuickChatService {
     host: QuickChatHostGeneration,
     requestId: string,
     input: unknown,
-    update: boolean,
-    chosen?: string
+    update: boolean
   ) {
     const text = typeof input === "string" ? input : "";
     if (update) {
@@ -705,8 +689,8 @@ export class QuickChatService {
 
     this.#requests.add(requestId);
     const id = `quick-chat:${requestId}`;
-    const task = this.#showSend(id, requestId, text, chosen);
-    if (this.#target(chosen) === LOST) {
+    const task = this.#showSend(id, requestId, text);
+    if (this.#target() === LOST) {
       this.#refuseLost(id, requestId, text, host);
       return;
     }
@@ -767,8 +751,8 @@ export class QuickChatService {
     this.#answer(preparing.host, task.requestId, false, message);
   }
 
-  #showSend(id: string, requestId: string, text: string, chosen: string | undefined) {
-    const target = this.#target(chosen);
+  #showSend(id: string, requestId: string, text: string) {
+    const target = this.#target();
     const workspace = typeof target === "string" ? target : undefined;
     const groupId = workspaceIn(this.#workspaces, workspace)?.groupId;
     const task: MainTask = {
@@ -785,7 +769,6 @@ export class QuickChatService {
       },
       provisional: true,
       workspace,
-      ...(chosen ? { chosen } : {}),
     };
     this.#tasks.set(id, task);
     this.#publish({ notify: true });
@@ -804,8 +787,7 @@ export class QuickChatService {
     input: unknown,
     draftInput: unknown,
     audioInput: unknown,
-    prepared: boolean,
-    chosen?: string
+    prepared: boolean
   ) {
     const id = `quick-chat:${requestId}`;
     const preparingTask = this.#tasks.get(id);
@@ -840,8 +822,8 @@ export class QuickChatService {
     } else {
       if (this.#requests.has(requestId) || this.#tasks.has(id)) return;
       this.#requests.add(requestId);
-      this.#showSend(id, requestId, text, chosen);
-      if (this.#target(chosen) === LOST) {
+      this.#showSend(id, requestId, text);
+      if (this.#target() === LOST) {
         this.#refuseLost(id, requestId, text, host);
         return;
       }
@@ -945,7 +927,7 @@ export class QuickChatService {
       return;
     }
     if (!row.workspace) {
-      const target = this.#target(row.chosen);
+      const target = this.#target();
       if (target === LOST) {
         this.#refuseLost(id, requestId, text, host);
         return;
@@ -1097,13 +1079,12 @@ export class QuickChatService {
    */
   #followWorkspaces(value: WorkspacesValue) {
     this.#workspaces = value;
-    if (this.#host?.ready) this.#tellWorkspaces(this.#host);
     if (this.#tasks.size > 0) this.#publish();
     if (value.status !== "ready") return;
     for (const [id, task] of this.#tasks) {
       const unplaced = task.unplaced;
       if (!unplaced) continue;
-      const target = this.#target(task.chosen);
+      const target = this.#target();
       if (!target) continue;
       unplaced.cancelTimer();
       task.unplaced = undefined;
@@ -1117,54 +1098,13 @@ export class QuickChatService {
   }
 
   /**
-   * The workspaces Quick Chat can send to, by name, and the one it sends to
-   * unless the person chooses another (the one the app works in; null while
-   * none can take it, such as when the team workspace the app worked in is gone).
+   * Where a send goes: the workspace the app works in; LOST when it is a team
+   * workspace the account no longer has (it goes to no other); undefined while
+   * the list is not read.
    */
-  #tellWorkspaces(host: QuickChatHostGeneration) {
-    const value = this.#workspaces;
-    if (value?.status !== "ready") return;
-    const locale = readMainLocale(this.#locale);
-    const personal = messages.workspace_personal_label({}, { locale });
-    const funded = messages.workspace_company_funded({}, { locale });
-    const lost = value.lost;
-    const orgName = lost ? lost.orgName || lost.name : "";
-    const command: HostCommand = {
-      type: "workspaces",
-      // Each by its name and who pays: the person sees where the words go before Return.
-      items: value.workspaces.map((workspace) => ({
-        id: workspace.id,
-        label: workspaceFundedLabel(workspace, personal, funded),
-      })),
-      target: lost ? null : value.activeWorkspaceId,
-      // The helper keeps the words and sends nothing until the person chooses another.
-      ...(lost
-        ? {
-            lost: {
-              label: messages.quick_chat_workspace_lost_target({ orgName }, { locale }),
-              message: messages.quick_chat_workspace_lost_hint({ orgName }, { locale }),
-            },
-          }
-        : {}),
-    };
-    // A helper that never heard of several workspaces shows no target and needs no word of one.
-    const told = JSON.stringify(command);
-    if (told === host.toldWorkspaces) return;
-    if (host.toldWorkspaces === undefined && command.items.length < 2 && command.target)
-      return;
-    host.toldWorkspaces = told;
-    this.#write(host, command);
-  }
-
-  /**
-   * Where a send goes: the workspace chosen in Quick Chat while the account has
-   * it, else the one the app works in; LOST when either is a team workspace the
-   * account no longer has (it goes to no other); undefined while the list is not read.
-   */
-  #target(chosen: string | undefined): string | typeof LOST | undefined {
+  #target(): string | typeof LOST | undefined {
     const value = this.#workspaces;
     if (value?.status !== "ready") return undefined;
-    if (chosen) return value.workspaces.some((w) => w.id === chosen) ? chosen : LOST;
     if (value.lost) return LOST;
     return value.activeWorkspaceId ?? undefined;
   }
@@ -1282,7 +1222,6 @@ export class QuickChatService {
         const label = mainWorkspaceLabel(
           this.#workspaces,
           task.workspace ??
-            task.chosen ??
             (task.failed?.reason === "lost" ? this.#workspaces?.lost?.id : undefined),
           locale
         );

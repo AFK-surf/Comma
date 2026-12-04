@@ -50,6 +50,7 @@ function marksCore() {
         ? { marks: kept[topic.kind as MarkKind] ?? {} }
         : undefined,
     calls: (name, params) => {
+      if (name === "tasks.archive") return true;
       const {
         kind,
         entries = [],
@@ -1054,6 +1055,76 @@ describe("InboxView", () => {
       { kind: "inboxUnread", ids: ["w1:c1"] },
       { kind: "inboxUnread", ids: ["w1:c3"] },
     ]);
+  });
+
+  it("opens the row menu from the trailing More button and archives archivable Tasks", async () => {
+    const archivable = item({
+      id: "w1:c1",
+      conversationId: "c1",
+      kind: "agent_task",
+      title: "Finish release checklist",
+      status: "done",
+      updatedAt: 3_000,
+      archiveAvailability: { allowed: true, reason: null },
+      archiveVersion: 42,
+    });
+    const running = item({
+      id: "w1:c2",
+      conversationId: "c2",
+      kind: "agent_task",
+      title: "Run nightly checks",
+      status: "running",
+      updatedAt: 2_000,
+      archiveAvailability: { allowed: false, reason: "not_finished" },
+      archiveVersion: 41,
+    });
+    const hosted = item({
+      id: "w1:c3",
+      conversationId: "c3",
+      kind: "agent_task",
+      title: "Hosted station task",
+      status: "done",
+      updatedAt: 1_000,
+      archiveAvailability: { allowed: true, reason: null },
+      archiveVersion: 40,
+      unsupported: ["archive"],
+    });
+    const { router } = renderInboxWithDetail(
+      { items: [archivable, running, hosted], source: "live-sync" },
+      "c1"
+    );
+    await screen.findByText("Finish release checklist");
+
+    const moreButtons = screen.getAllByTestId("inbox-item-more");
+    expect(moreButtons).toHaveLength(3);
+
+    // Running and unsupported tasks omit Archive task.
+    fireEvent.click(moreButtons[1]!);
+    await flush();
+    expect(screen.queryByRole("menuitem", { name: "Archive task" })).toBeNull();
+    expect(
+      screen.getByRole("menuitem", { name: "Delete notification" })
+    ).toBeInTheDocument();
+    await press("{Escape}");
+
+    fireEvent.click(moreButtons[2]!);
+    await flush();
+    expect(screen.queryByRole("menuitem", { name: "Archive task" })).toBeNull();
+    await press("{Escape}");
+
+    // Archivable task shows Archive task, invokes tasks.archive, and closes the selected detail pane.
+    fireEvent.click(moreButtons[0]!);
+    await flush();
+    await click(screen.getByRole("menuitem", { name: "Archive task" }));
+    expect(core.sentTo("tasks.archive")).toEqual([
+      {
+        group: "grp_test",
+        conversation: "c1",
+        action: "archive",
+        version: 42,
+      },
+    ]);
+    expect(router.state.location.pathname).toBe("/inbox");
   });
 });
 

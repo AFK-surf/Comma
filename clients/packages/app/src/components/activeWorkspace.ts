@@ -5,7 +5,8 @@ import {
   type WorkspaceCapability,
   type WorkspacesValue,
 } from "@comma/core/contract";
-import { useCallback, useEffect } from "react";
+import { useRouter, useRouterState } from "@tanstack/react-router";
+import { useCallback, useEffect, useRef } from "react";
 import { useOptionalCommaClientSettings } from "./commaClientSettings";
 
 /**
@@ -119,22 +120,65 @@ export function useSelectWorkspace(): (workspaceId: string) => void {
 }
 
 /**
- * A surface opened at an address that names a workspace (a Task link, a
- * notification, an app's link) works in that workspace: when the account has
- * it and it is not the active one, it becomes the active one, so the sidebar,
- * Home and Drive follow the content instead of staying in the one before. A
- * workspace the account does not have changes nothing.
+ * The page shown now and the workspace the app has worked in on it: one page at a time. A page that mounts again on
+ * the same visit (the window's chat session is per workspace, so a switch remounts the route) finds it; a visit left
+ * for another forgets it, so coming back to the page (Back) follows its workspace again.
  */
-export function useFollowWorkspace(workspaceId: string | undefined): void {
+let workedPage: { visit: string; workspaceId: string } | null = null;
+
+/**
+ * A surface opened at an address that names a workspace (a Task link, a notification, an app's link) works in that
+ * workspace: when the account has it and it is not the active one, it becomes the active one, so the sidebar, Home and
+ * Drive follow the content instead of staying in the one before. A workspace the account does not have changes
+ * nothing.
+ *
+ * Once the app has worked in that workspace on this visit of the page (`visit`, its history entry; else while the
+ * surface stays mounted), a switch to another one (from the account menu, another window, Quick Chat, a new team
+ * workspace) is the person's: the surface does not select its workspace again but calls `onLeave`. `shownVisit` says
+ * the visit the window shows now: a surface unmounted while its visit is still shown is mounting again, not left.
+ */
+export function useFollowWorkspace(
+  workspaceId: string | undefined,
+  {
+    onLeave,
+    shownVisit,
+    visit,
+  }: { onLeave?: () => void; shownVisit?: () => string; visit?: string } = {}
+): void {
   const activeWorkspaceId = useActiveWorkspaceId();
-  const needsSync = Boolean(
+  const mounted = useRef<string | undefined>(undefined);
+  // Left once, the surface only waits to go: the visit it leaves for may show before it unmounts.
+  const leaving = useRef(false);
+  const worked =
+    visit === undefined
+      ? mounted.current
+      : workedPage?.visit === visit
+        ? workedPage.workspaceId
+        : undefined;
+  const elsewhere = Boolean(
     workspaceId && activeWorkspaceId && activeWorkspaceId !== workspaceId
   );
+  const left = elsewhere && (leaving.current || worked === workspaceId);
+  const needsSync = elsewhere && !left;
   const preferred = useTopic(
     needsSync && workspaceId ? { prefer: workspaceId, topic: "workspace" } : null
   ).value;
   const select = useSelectWorkspace();
+  const leave = useRef(onLeave);
+  leave.current = onLeave;
   useEffect(() => {
+    if (workspaceId && activeWorkspaceId === workspaceId) {
+      mounted.current = workspaceId;
+      if (visit !== undefined) workedPage = { visit, workspaceId };
+      return;
+    }
+    if (left) {
+      if (!leaving.current) {
+        leaving.current = true;
+        leave.current?.();
+      }
+      return;
+    }
     if (
       needsSync &&
       workspaceId &&
@@ -142,7 +186,44 @@ export function useFollowWorkspace(workspaceId: string | undefined): void {
       preferred.workspace?.id === workspaceId
     )
       select(workspaceId);
-  }, [needsSync, preferred, select, workspaceId]);
+  }, [activeWorkspaceId, left, needsSync, preferred, select, visit, workspaceId]);
+  const shown = useRef(shownVisit);
+  shown.current = shownVisit;
+  useEffect(
+    () => () => {
+      // Unmounted (or moved to another visit) while the window shows another page: the worked page was left.
+      if (visit !== undefined && workedPage && shown.current?.() !== workedPage.visit)
+        workedPage = null;
+    },
+    [visit]
+  );
+}
+
+/**
+ * `useFollowWorkspace` for a page whose address names its workspace: its visit is its history entry, and switched
+ * away from that workspace it gives way to its section's list (`/inbox`, `/tasks`, `/apps`), which shows the
+ * workspace the app works in now.
+ */
+export function useWorkspacePage(workspaceId: string | undefined): void {
+  const router = useRouter();
+  const visit = useRouterState({ select: visitOf });
+  const shownVisit = useCallback(() => visitOf(router.state), [router]);
+  const onLeave = useCallback(() => {
+    const section = router.state.location.pathname.split("/")[1];
+    void router.navigate({
+      to: section ? `/${section}` : "/",
+      search: {},
+      replace: true,
+    });
+  }, [router]);
+  useFollowWorkspace(workspaceId, { onLeave, shownVisit, visit });
+}
+
+/** A visit of a page: its history entry. */
+function visitOf(state: {
+  location: { href: string; state: { key?: string } };
+}): string {
+  return state.location.state.key ?? state.location.href;
 }
 
 const LEGACY_STORAGE_KEY = "comma.activeWorkspaceId";

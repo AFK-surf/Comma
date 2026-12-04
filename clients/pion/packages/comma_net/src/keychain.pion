@@ -1,0 +1,43 @@
+// The macOS login Keychain (native/secret_apple.c). Elsewhere `keychain_available` is false and every call fails.
+
+extern "C" fn comma_keychain_set(service : Ptr, account : Ptr, data : Ptr) -> Int
+extern "C" fn comma_keychain_get(service : Ptr, account : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_keychain_delete(service : Ptr, account : Ptr) -> Int
+extern "C" fn comma_keychain_here() -> Int
+
+// Whether this build has the login Keychain (macOS).
+pub fn keychain_available() -> Bool {
+  comma_keychain_here() == 1
+}
+
+pub let KEYCHAIN_SERVICE : String = "surf.comma.desktop"
+
+pub struct KeychainSecretStore {
+  service : String
+}
+
+pub fn KeychainSecretStore::new(service : String) -> KeychainSecretStore {
+  KeychainSecretStore::{ service }
+}
+
+impl SecretStore for KeychainSecretStore {
+  fn get(self : KeychainSecretStore, key : String) -> Result[Option[String], String] {
+    let lb = len_buf()
+    let r = comma_keychain_get(self.service.as_cstr(), key.as_cstr(), lb)
+    let _ = self.service.length() + key.length()
+    take(r, lb)
+  }
+
+  fn set(self : KeychainSecretStore, key : String, value : String) -> Result[Unit, String] {
+    let rc = comma_keychain_set(self.service.as_cstr(), key.as_cstr(), value.as_cstr())
+    let _ = self.service.length() + key.length() + value.length()
+    if rc == 0 { Ok(()) } else { Err("Keychain write failed (OSStatus " + rc.to_string() + ")") }
+  }
+
+  fn delete(self : KeychainSecretStore, key : String) -> Result[Unit, String] {
+    let rc = comma_keychain_delete(self.service.as_cstr(), key.as_cstr())
+    let _ = self.service.length() + key.length()
+    // errSecItemNotFound (-25300) is already deleted.
+    if rc == 0 || rc == -25300 { Ok(()) } else { Err("Keychain delete failed (OSStatus " + rc.to_string() + ")") }
+  }
+}

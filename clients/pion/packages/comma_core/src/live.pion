@@ -1,0 +1,540 @@
+// The state of Home's Router chat, the Inbox's marks, the cards in chats, Drive, Plugins and the push registration,
+// and the plumbing they share: their requests (`Pending::Live`), timers (`Timer::Live`) and the Agent requests'
+// streams. Each area keeps its own change counter, so a projection re-reads only what moved (signals_view.pion).
+// All of it belongs to the signed-in account: another account (or none) starts from nothing (`forget_live`).
+
+import "comma_protocol"
+import "json"
+
+enum LiveReq {
+  AssistantChat(String)
+  RouterUnread(String)
+  RouterRead(String)
+  InboxMore(String)
+  // (feed key, request id)
+  RequestAction(String, String)
+  // (widget key, attempt)
+  DynamicUi(String, Int)
+  DriveTree(Int)
+  // (load epoch, page)
+  TaskFiles(Int, Int)
+  DriveRead(String)
+  PluginCatalog(String)
+  McpServers(String)
+  WeChat(String)
+  Signal(String)
+  // (workspace, plugin, install)
+  PluginChange(String, String, Bool)
+  // (workspace, wechat | signal)
+  ChannelChange(String, String)
+  // (session id, token)
+  PushRegister(String, String)
+  PushUnregister
+  // (the new Task's key)
+  StartTask(String)
+  // (a file sent into the workspace's files: its key)
+  GroupUpload(String)
+}
+
+enum LiveTimer {
+  // (lease generation, workspace)
+  HomeRetry(Int, String)
+  // (feed key, incarnation)
+  RequestsReconnect(String, Int)
+  DynamicUiRetry(String)
+  PluginsRetry(String)
+}
+
+pub enum HomeStatus {
+  Idle
+  Resolving
+  // The workspace is still being made: asked again after this many seconds.
+  Provisioning(Int64)
+  Ready(String)
+  Failed(String)
+}
+
+struct HomeState {
+  mut workspace : String
+  mut group : String
+  mut status : HomeStatus
+  // The chat shown was found before (kept on the device) and the server has not confirmed it yet.
+  mut kept : Bool
+  mut open : Bool
+  mut resolving : Bool
+  queued : Array[String]
+  mut unread : Option[comma_protocol::RouterUnread]
+  mut unread_loading : Bool
+  mut read_error : Option[String]
+}
+
+struct ReqFeed {
+  group : String
+  conversation : String
+  mut requests : Array[comma_protocol::AgentRequest]
+  mut loading : Bool
+  mut error : Bool
+  mut action_error : Option[String]
+  mut stream_id : Option[Int]
+  mut reader : comma_protocol::SseReader
+  mut retry : Int
+  mut incarnation : Int
+  mut watching : Bool
+  busy : Array[String]
+}
+
+pub enum DynamicUiStatus {
+  Idle
+  Loading
+  Ready(json::Json)
+  // kind (load | display), reason
+  Failed(String, String)
+}
+
+struct UiEntry {
+  group : String
+  conversation : String
+  message : String
+  index : Int
+  mut status : DynamicUiStatus
+}
+
+pub enum DriveSource {
+  // The file's path in the workspace's hosted Drive.
+  Hosted(String)
+  // conversation, message, attachment index
+  TaskFile(String, String, Int64)
+}
+
+// A file as Drive shows it (`DriveFile`, contract.ts), from the hosted Drive or the Task Files space.
+pub struct DriveFile {
+  pub id : String
+  pub space_id : String
+  pub name : String
+  pub folder_path : Option[String]
+  pub size : Int64
+  // Unix ms.
+  pub modified_at : Int64
+  pub writable : Bool
+  pub media_type : String
+  pub source : DriveSource
+}
+
+pub struct DriveSpace {
+  pub id : String
+  pub name : String
+  pub remote : Bool
+  pub writable : Bool
+}
+
+pub enum DriveRead {
+  Reading
+  Read(Bytes, String)
+  ReadFailed(String)
+}
+
+struct DriveState {
+  mut group : String
+  mut open : Bool
+  mut epoch : Int
+  mut hosted : Array[DriveFile]
+  mut tasks : Array[DriveFile]
+  mut task_rows : Array[comma_protocol::TaskFile]
+  mut truncated : Bool
+  mut loading_tree : Bool
+  mut loading_tasks : Bool
+  mut error : Option[String]
+  reads : Map[String, DriveRead]
+  // Files sent into the workspace's files (drive_io.pion), by their key.
+  uploads : Map[String, GroupUpload]
+}
+
+struct PluginsState {
+  mut workspace : String
+  mut open : Bool
+  mut catalog : Array[comma_protocol::Plugin]
+  mut loaded : Bool
+  mut loading : Bool
+  mut error : Option[String]
+  mut mcp : Array[comma_protocol::McpServer]
+  mut wechat : Option[comma_protocol::WeChatIntegration]
+  mut signal : Option[comma_protocol::SignalIntegration]
+  // plugin id -> installing (true) or uninstalling
+  busy : Map[String, Bool]
+  errors : Map[String, String]
+  // An install that waits for the person in the browser: plugin, page.
+  mut authorization : Option[(String, String)]
+  mut channel_busy : Bool
+  mut channel_error : Option[String]
+}
+
+pub enum PushStatus {
+  Unregistered
+  Registering
+  Registered(String)
+  Unregistering
+  PushFailed(String)
+}
+
+struct PushState {
+  mut status : PushStatus
+  mut service : Option[comma_protocol::PushService]
+  mut session : String
+  mut token : String
+  mut environment : String
+}
+
+struct LiveState {
+  mut home : HomeState
+  mut seen : comma_protocol::RevisionMarks
+  mut unread : comma_protocol::RevisionMarks
+  mut deleted : comma_protocol::RevisionMarks
+  mut inbox_more : Bool
+  mut inbox_error : Option[String]
+  // A card answer's request id -> the answer it sends (chat.pion `post_send`).
+  card_answers : Map[String, comma_protocol::QuestionAnswer]
+  feeds : Map[String, ReqFeed]
+  // Stream id -> feed key.
+  feed_streams : Map[Int, String]
+  uis : Map[String, UiEntry]
+  // Ready widgets, least recently shown first.
+  mut ui_order : Array[String]
+  mut drive : DriveState
+  mut plugins : PluginsState
+  mut push : PushState
+  // A new Task's key -> where it is (start.pion).
+  starts : Map[String, StartState]
+  // A new Task's key -> the `client_request_id` it is asked under.
+  start_ids : Map[String, String]
+  mut ver_starts : Int
+  mut ver_home : Int
+  mut ver_inbox : Int
+  mut ver_cards : Int
+  mut ver_drive : Int
+  mut ver_plugins : Int
+  mut ver_push : Int
+}
+
+fn new_home() -> HomeState {
+  HomeState::{
+    workspace: "",
+    group: "",
+    status: HomeStatus::Idle,
+    kept: false,
+    open: false,
+    resolving: false,
+    queued: [],
+    unread: None,
+    unread_loading: false,
+    read_error: None,
+  }
+}
+
+fn new_drive() -> DriveState {
+  DriveState::{
+    group: "",
+    open: false,
+    epoch: 0,
+    hosted: [],
+    tasks: [],
+    task_rows: [],
+    truncated: false,
+    loading_tree: false,
+    loading_tasks: false,
+    error: None,
+    reads: Map::new(),
+    uploads: Map::new(),
+  }
+}
+
+fn new_plugins() -> PluginsState {
+  PluginsState::{
+    workspace: "",
+    open: false,
+    catalog: [],
+    loaded: false,
+    loading: false,
+    error: None,
+    mcp: [],
+    wechat: None,
+    signal: None,
+    busy: Map::new(),
+    errors: Map::new(),
+    authorization: None,
+    channel_busy: false,
+    channel_error: None,
+  }
+}
+
+fn new_push() -> PushState {
+  PushState::{ status: PushStatus::Unregistered, service: None, session: "", token: "", environment: "" }
+}
+
+fn new_live_state() -> LiveState {
+  LiveState::{
+    home: new_home(),
+    seen: comma_protocol::RevisionMarks::empty(),
+    unread: comma_protocol::RevisionMarks::empty(),
+    deleted: comma_protocol::RevisionMarks::empty(),
+    inbox_more: false,
+    inbox_error: None,
+    card_answers: Map::new(),
+    feeds: Map::new(),
+    feed_streams: Map::new(),
+    uis: Map::new(),
+    ui_order: [],
+    drive: new_drive(),
+    plugins: new_plugins(),
+    push: new_push(),
+    starts: Map::new(),
+    start_ids: Map::new(),
+    ver_starts: 0,
+    ver_home: 0,
+    ver_inbox: 0,
+    ver_cards: 0,
+    ver_drive: 0,
+    ver_plugins: 0,
+    ver_push: 0,
+  }
+}
+
+fn LiveState::bump_all(self : LiveState) -> Unit {
+  self.ver_home = self.ver_home + 1
+  self.ver_inbox = self.ver_inbox + 1
+  self.ver_cards = self.ver_cards + 1
+  self.ver_drive = self.ver_drive + 1
+  self.ver_plugins = self.ver_plugins + 1
+  self.ver_push = self.ver_push + 1
+  self.ver_starts = self.ver_starts + 1
+}
+
+// Another account (or none): nothing of the one before is kept in memory.
+fn Core::forget_live(self : Core) -> Unit {
+  let l = self.live
+  for id in l.feed_streams.keys() {
+    self.emit(Effect::CloseStream(id))
+  }
+  l.feed_streams.clear()
+  l.home = new_home()
+  l.seen = comma_protocol::RevisionMarks::empty()
+  l.unread = comma_protocol::RevisionMarks::empty()
+  l.deleted = comma_protocol::RevisionMarks::empty()
+  l.inbox_more = false
+  l.inbox_error = None
+  l.card_answers.clear()
+  l.feeds.clear()
+  l.uis.clear()
+  l.ui_order.clear()
+  l.drive = new_drive()
+  l.plugins = new_plugins()
+  // The server delivers only to open sessions: a registration ends with its session (notifications.ts:5).
+  l.push = new_push()
+  l.starts.clear()
+  l.start_ids.clear()
+  l.bump_all()
+  self.forget_mini_apps()
+  self.forget_extra()
+}
+
+// The lease closed: every stream of these areas closes (they open again with the next lease).
+fn Core::close_live_streams(self : Core) -> Unit {
+  let l = self.live
+  for id in l.feed_streams.keys() {
+    self.emit(Effect::CloseStream(id))
+  }
+  l.feed_streams.clear()
+  for k in l.feeds.keys() {
+    match l.feeds.get(k) {
+      Some(f) => {
+        f.stream_id = None
+        f.loading = false
+      }
+      None => ()
+    }
+  }
+  l.home.resolving = false
+  l.home.unread_loading = false
+  l.inbox_more = false
+  l.drive.loading_tree = false
+  l.drive.loading_tasks = false
+  l.plugins.loading = false
+  l.plugins.busy.clear()
+  l.plugins.channel_busy = false
+  // (a new Task asked for under the closed lease: its answer is not applied, so it is not known to be made)
+  for k in l.starts.keys() {
+    match l.starts.get(k) {
+      Some(StartState::Starting) => l.starts.set(k, StartState::StartFailed("signed_out", ""))
+      _ => ()
+    }
+  }
+  match l.push.status {
+    PushStatus::Registering => l.push.status = PushStatus::Unregistered
+    PushStatus::Unregistering => l.push.status = PushStatus::Unregistered
+    _ => ()
+  }
+  l.bump_all()
+  self.close_mini_apps()
+  self.close_extra()
+}
+
+// A lease opened: what is shown is read again.
+fn Core::reopen_live(self : Core) -> Unit {
+  let l = self.live
+  for k in l.feeds.keys() {
+    match l.feeds.get(k) {
+      Some(f) => if f.watching { self.open_feed(f) }
+      None => ()
+    }
+  }
+  if l.home.open {
+    self.open_home_chat()
+  }
+  if l.drive.open {
+    self.refresh_drive()
+  }
+  if l.plugins.open {
+    self.open_plugins()
+  }
+  self.reopen_mini_apps()
+}
+
+fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
+  match cmd {
+    CoreCmd::OpenHomeChat => self.open_home_chat()
+    CoreCmd::SendHomeMessage(text) => self.send_home(text)
+    CoreCmd::StopHomeReply => self.stop_home()
+    CoreCmd::RefreshRouterUnread => self.request_router_unread()
+    CoreCmd::MarkHomeRead => self.mark_home_read()
+    CoreCmd::OpenInboxItem(id) => self.open_inbox_item(id)
+    CoreCmd::MarkInboxRead(ids) => self.mark_inbox_read(ids.to_array())
+    CoreCmd::MarkInboxUnread(ids) => self.mark_inbox_unread(ids.to_array())
+    CoreCmd::MarkAllInboxRead => self.mark_all_inbox_read()
+    CoreCmd::DeleteInboxItems(ids) => self.delete_inbox_items(ids.to_array())
+    CoreCmd::LoadMoreInbox => self.load_more_inbox()
+    CoreCmd::AnswerCard(conv, question, picks, other, skipped) =>
+    self.answer_card(conv, comma_protocol::QuestionAnswer::{ question_message_id: question, choice_ids: picks.to_array(), other, skipped })
+    CoreCmd::WatchRequests(group, conv) => self.watch_requests(group, conv)
+    CoreCmd::UnwatchRequests(group, conv) => self.unwatch_requests(group, conv)
+    CoreCmd::SubmitRequest(group, conv, req, values) =>
+    self.request_action(group, conv, req, "input", comma_protocol::agent_fill_body(self.request_input(group, conv, req), values.to_array()))
+    CoreCmd::StartTask(key, text) => self.start_task(key, text)
+    CoreCmd::DeclineRequest(group, conv, req) => self.request_action(group, conv, req, "decline", comma_protocol::jobj([]))
+    CoreCmd::DecideRequest(group, conv, req, approved) =>
+    self.request_action(group, conv, req, "decision", comma_protocol::agent_decision_body(approved))
+    CoreCmd::LoadDynamicUi(group, conv, message, index) => self.load_dynamic_ui(group, conv, message, index)
+    CoreCmd::OpenDrive => {
+      self.live.drive.open = true
+      self.refresh_drive()
+    }
+    CoreCmd::RefreshDrive => self.refresh_drive()
+    CoreCmd::ReadDriveFile(id) => self.read_drive_file(id)
+    CoreCmd::OpenPlugins => self.open_plugins()
+    CoreCmd::SetPluginEnabled(id, on) => self.set_plugin(id, on)
+    CoreCmd::DisconnectWeChat => self.disconnect_channel("wechat", "")
+    CoreCmd::DisconnectSignal(binding) => self.disconnect_channel("signal", binding)
+    CoreCmd::RegisterPushToken(service, device) => self.register_push(service, device)
+    CoreCmd::UnregisterPushToken => self.unregister_push()
+    CoreCmd::UploadGroupFile(key, name, data) => self.upload_group_file(key, name, data)
+    CoreCmd::MiniApp(c) => self.on_mini_cmd(c)
+    _ => ()
+  }
+}
+
+fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
+  match t {
+    LiveTimer::HomeRetry(gen, ws) => if gen == self.lease_gen() && ws == self.live.home.workspace { self.resolve_home() }
+    LiveTimer::RequestsReconnect(key, inc) => self.on_feed_reconnect(key, inc)
+    LiveTimer::DynamicUiRetry(key) => self.request_dynamic_ui(key, 1)
+    LiveTimer::PluginsRetry(ws) =>
+    if ws == self.live.plugins.workspace && self.live.plugins.open && !self.live.plugins.loaded {
+      self.request_catalog()
+    }
+  }
+}
+
+fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, timed_out : Bool) -> Unit {
+  match req {
+    LiveReq::AssistantChat(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_home_chat(ws, v) }, fn(e : comma_protocol::ApiError) { self.on_home_chat_error(ws, e) })
+    LiveReq::RouterUnread(group) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_router_unread(group, v, false) }, fn(e : comma_protocol::ApiError) { self.on_router_unread_error(group, e, false) })
+    LiveReq::RouterRead(group) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_router_unread(group, v, true) }, fn(e : comma_protocol::ApiError) { self.on_router_unread_error(group, e, true) })
+    LiveReq::InboxMore(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_inbox_more(ws, v) }, fn(e : comma_protocol::ApiError) { self.on_inbox_more_error(ws, e) })
+    LiveReq::RequestAction(key, id) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_request_action(key, id, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_request_action(key, id, Err(e.code)) })
+    LiveReq::DynamicUi(key, attempt) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_dynamic_ui(key, attempt, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_dynamic_ui(key, attempt, Err(e)) })
+    LiveReq::DriveTree(epoch) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_tree(epoch, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_tree(epoch, Err(e.code)) })
+    LiveReq::TaskFiles(epoch, page) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_files(epoch, page, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_task_files(epoch, page, Err(e.code)) })
+    LiveReq::DriveRead(id) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_drive_read(id, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_drive_read(id, Err(e.code)) })
+    LiveReq::GroupUpload(key) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_group_upload(key, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_group_upload(key, Err(e.code)) })
+    LiveReq::PluginCatalog(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_catalog(ws, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_catalog(ws, Err(e.code)) })
+    LiveReq::McpServers(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_mcp_servers(ws, v) }, fn(_e : comma_protocol::ApiError) { () })
+    LiveReq::WeChat(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_wechat(ws, v) }, fn(_e : comma_protocol::ApiError) { () })
+    LiveReq::Signal(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_signal(ws, v) }, fn(_e : comma_protocol::ApiError) { () })
+    LiveReq::PluginChange(ws, plugin, install) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_changed(ws, plugin, install, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_changed(ws, plugin, install, Err(e.code)) })
+    LiveReq::ChannelChange(ws, kind) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_channel_changed(ws, kind, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_channel_changed(ws, kind, Err(e.code)) })
+    LiveReq::PushRegister(session, token) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_push_registered(session, token, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_push_registered(session, token, Err(e.code)) })
+    LiveReq::PushUnregister => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_push_unregistered(None) }, fn(e : comma_protocol::ApiError) { self.on_push_unregistered(Some(e.code)) })
+    LiveReq::StartTask(key) => self.on_start_task(gen, key, r, timed_out)
+  }
+}
+
+// A product answer whose body is bytes, not JSON (an attachment, a file): as `on_product`, without the JSON.
+fn Core::on_raw(
+  self : Core,
+  gen : Int,
+  r : HttpResult,
+  timed_out : Bool,
+  ok : (Bytes) -> Unit,
+  fail : (comma_protocol::ApiError) -> Unit,
+) -> Unit {
+  if gen != self.lease_gen() {
+    return
+  }
+  match r {
+    HttpResult::Failed(msg) =>
+    if timed_out {
+      fail(comma_protocol::ApiError::{ code: "timeout", message: "took too long", status: None })
+    } else {
+      fail(comma_protocol::api_network_error(msg))
+    }
+    HttpResult::Answered(status, _headers, body) =>
+    if status >= 200 && status < 300 {
+      ok(body)
+    } else {
+      let parsed = comma_protocol::parse_body(body)
+      match comma_protocol::session_refusal(status, parsed) {
+        comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+        comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+        comma_protocol::SessionRefusal::NotSession => ()
+      }
+      fail(comma_protocol::api_refusal("GET", "", status, parsed))
+    }
+  }
+}
+
+fn Core::live_request(self : Core, method : String, path : String, body : Option[json::Json], req : LiveReq) -> Bool {
+  let gen = self.lease_gen()
+  self.api_request(method, path, body, Pending::Live(gen, req)).is_some()
+}
+
+fn Core::live_request_within(
+  self : Core,
+  method : String,
+  path : String,
+  body : Option[json::Json],
+  req : LiveReq,
+  timeout : Int64,
+) -> Bool {
+  let gen = self.lease_gen()
+  self.api_request_within(method, path, body, Pending::Live(gen, req), timeout).is_some()
+}
+
+fn Core::set_live_timer(self : Core, t : LiveTimer, delay : Int64) -> Unit {
+  let _ = self.set_timer(Timer::Live(t), delay)
+}
+
+// The current workspace and its Group.
+fn Core::current_ws(self : Core) -> Option[comma_protocol::Workspace] {
+  match self.current_workspace {
+    Some(id) => self.workspace(id)
+    None => None
+  }
+}

@@ -608,6 +608,68 @@ defmodule SalixWeb.StationLLMTest do
     assert state.() == "ready"
   end
 
+  test "an online coding sandbox receives updated station_profiles when workspace accounts change",
+       %{connection: connection} do
+    {:ok, workload} =
+      SalixStore.CodingSandboxes.create(%{
+        tenant_id: connection.tenant_id,
+        group_id: connection.group_id,
+        conversation_id: "coding-" <> SystemsRuntime.Proc.uuid(),
+        workspace: "comma:" <> connection.group_id,
+        repo: %{"owner" => "acme", "name" => "api"}
+      })
+
+    {:ok, workload} =
+      SalixStore.CodingSandboxes.update(workload.id, fn w ->
+        {:ok, Map.merge(w.spec, %{"state" => "ready", "invited" => true})}
+      end)
+
+    on_exit(fn -> delete_workload(workload) end)
+
+    {:ok, token} =
+      SalixStore.Compute.WorkloadCredential.issue_connect(workload.id, workload.generation)
+
+    {:ok, socket} = Socket.start(token, self())
+    on_exit(fn -> if Process.alive?(socket), do: Process.exit(socket, :kill) end)
+
+    settle_receive({:coding_profiles, initial})
+    refute Enum.any?(initial, &(&1["profile"]["runtime"] == "claude"))
+
+    {_account_id, claude_share} = account(connection.tenant_id, "live-claude")
+
+    settle_receive({:coding_profiles, updated})
+
+    assert Enum.any?(
+             updated,
+             &(&1["id"] == claude_share and &1["profile"]["runtime"] == "claude")
+           )
+  end
+
+  test "account changes during a starting sandbox's initial profile push coalesce into a follow-up push",
+       %{connection: connection} do
+    {socket, state} = starting_sandbox!(connection)
+
+    settle_receive({:coding_profiles_held, id, initial})
+    assert length(initial) >= 1
+
+    # Add an account while the initial push is still in flight; it must wait until the first push finishes.
+    {_account_id, _share} = account(connection.tenant_id, "during-boot")
+    settle()
+    refute_received {:coding_profiles_held, _, _}
+
+    send(socket, {:send, %{"type" => "response", "id" => id, "result" => %{"received" => true}}})
+    settle_receive({:coding_profiles_held, second_id, _profiles})
+    assert second_id != id
+
+    send(
+      socket,
+      {:send, %{"type" => "response", "id" => second_id, "result" => %{"received" => true}}}
+    )
+
+    settle()
+    assert state.() == "ready"
+  end
+
   # A coding sandbox's Workload, starting, and its station connected with its
   # profiles held (`Socket`); with a reader of the Workload's state.
   defp starting_sandbox!(connection) do

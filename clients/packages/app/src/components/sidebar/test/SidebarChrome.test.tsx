@@ -128,7 +128,7 @@ describe("SidebarChrome", () => {
     await userEvent.click(screen.getByRole("menuitem", { name: "Switch workspace" }));
     const switcher = await screen.findByTestId("sidebar-workspace-switcher");
     expect(
-      within(switcher).getByRole("menuitem", { name: "Create team workspace…" })
+      within(switcher).getByRole("group", { name: "test@example.com" })
     ).toBeVisible();
     expect(screen.queryByRole("menuitem", { name: "Add an account…" })).toBeNull();
   });

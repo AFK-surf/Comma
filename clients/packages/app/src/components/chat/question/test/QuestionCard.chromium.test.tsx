@@ -138,3 +138,43 @@ it("keeps the Other row's hairline border without a dark inset ring when focused
   expect(focusedShadow).not.toContain(darkFocusColor);
   expect(focusedShadow).not.toContain("2px inset");
 });
+
+/** How many lines of its own text `element` shows. */
+function lines(element: HTMLElement) {
+  return Math.round(
+    element.getBoundingClientRect().height /
+      Number.parseFloat(getComputedStyle(element).lineHeight)
+  );
+}
+
+it("stops a long prompt at three lines on the card and two on its receipt", () => {
+  const long = {
+    ...part,
+    prompt: "Which plan should we take for the release? ".repeat(30),
+  };
+  const view = render(
+    <div style={{ width: 600 }}>
+      <QuestionCardActionsContext.Provider value={actions}>
+        <QuestionCard live part={long} />
+      </QuestionCardActionsContext.Provider>
+    </div>
+  );
+  expect(
+    lines(view.container.querySelector<HTMLElement>(".comma-agent-card-title")!)
+  ).toBe(3);
+
+  view.rerender(
+    <div style={{ width: 600 }}>
+      <QuestionCardActionsContext.Provider value={actions}>
+        <QuestionCard
+          live
+          part={{ ...long, state: { status: "answered", choiceIds: ["c1"] } }}
+        />
+      </QuestionCardActionsContext.Provider>
+    </div>
+  );
+  for (const anim of document.getAnimations()) anim.finish();
+  expect(
+    lines(view.container.querySelector<HTMLElement>(".comma-agent-receipt-prompt")!)
+  ).toBe(2);
+});

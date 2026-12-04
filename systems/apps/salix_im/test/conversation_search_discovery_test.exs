@@ -35,6 +35,7 @@ defmodule SalixIM.ConversationSearchDiscoveryTest do
       SalixIM.TestSupport.Fleet.stop_all!()
       restore(:s3_backend, previous_backend)
       restore(:conversation_search_writer_generation, previous_generation)
+      restore_search_baseline()
     end)
 
     %{group: group}
@@ -157,6 +158,21 @@ defmodule SalixIM.ConversationSearchDiscoveryTest do
   end
 
   defp id(n), do: "cnv1_" <> String.pad_leading(to_string(n), 19, "0")
+  # The setup removed the test baseline's open search projection (its marker
+  # and backfill run), and a test leaves its own. Put the baseline back, or
+  # every later search of this VM reads a closed projection.
+  defp restore_search_baseline do
+    Repo.query!(
+      "DELETE FROM salix_cutover_markers WHERE name = 'conversation_search_projection_v1'"
+    )
+
+    Repo.query!("DELETE FROM conversation_search_backfill_runs WHERE writer_generation = $1", [
+      @generation
+    ])
+
+    SalixStore.RepoTestSetup.seed!()
+  end
+
   defp restore(key, nil), do: SystemsRuntime.delete_env(:salix_store, key)
   defp restore(key, value), do: SystemsRuntime.put_env(:salix_store, key, value)
 end

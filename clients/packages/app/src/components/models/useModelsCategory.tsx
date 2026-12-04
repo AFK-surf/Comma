@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { ChoiceList } from "@comma/ui/components/choice-list";
@@ -11,15 +11,22 @@ import {
   type ModelPickerValue,
 } from "@comma/ui/components/model-picker";
 import { ModelVendorIcon } from "@comma/ui/components/model-icons/ModelVendorIcon";
-import { EditBigIcon, MoreHorizontalIcon } from "@comma/ui/components/icons";
-import { Toggle } from "@comma/ui/components/toggle";
+import { MoreHorizontalIcon, ReloadIcon } from "@comma/ui/components/icons";
+import { Checkbox } from "@comma/ui/components/checkbox";
 import { COPY_FEEDBACK_TOAST_ID, toast } from "@comma/ui/components/toast";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import {
+  SettingsBanner,
   type SettingsCategoryDefinition,
   type SettingsCategoryDetail,
+  type SettingsDetailStatus,
 } from "@comma/ui/components/settings";
-import { type SettingsPanelItem } from "@comma/ui/components/settings-panel";
+import {
+  SettingsAddButton,
+  settingsCompactButtonClassName,
+  type SettingsPanelItem,
+  type SettingsPanelTile,
+} from "@comma/ui/components/settings-panel";
 import {
   useCall,
   useTopic,
@@ -33,7 +40,6 @@ import {
   type ShownModel,
   type ShownProfile,
   type TaskModelSelection,
-  type TaskPlace,
 } from "@comma/core-client";
 import {
   nativePlatformClipboard,
@@ -43,16 +49,11 @@ import { useWorkspacePreference } from "../activeWorkspace";
 import { CommaProductMark } from "../CommaProductMark";
 import { useCommaClientSettings } from "../commaClientSettings";
 import { ProviderMark, QuotaMeters } from "./ProviderMarks";
-import { presetGroups } from "./providerPresets";
 import { useRouterRenamed } from "../router-identity/RouterIdentityProvider";
 import { useSubscriptionSignIn } from "./useSubscriptionSignIn";
 import { tokenDanceAvailable, useTokenDanceConnect } from "./useTokenDanceConnect";
 
 type ConnectMethod = "api_key" | "subscription";
-
-/** A place to run Tasks as a dropdown option's id. */
-const placeId = (place: TaskPlace) =>
-  place.kind === "station" ? `station:${place.device_id}` : place.kind;
 
 type View =
   | { kind: "pick" }
@@ -87,12 +88,6 @@ const protocolLabels: Record<ModelProtocol, string> = {
 };
 
 const tokenDanceName = "TokenDance";
-const tileClass =
-  "flex min-w-0 cursor-pointer items-center gap-sm rounded-lg px-md py-sm text-left text-sm text-primary transition-colors duration-150 ease-out hover:bg-secondary focus-visible:bg-secondary focus-visible:outline-none";
-/** Custom has no brand to show, so it reads as a plain button instead of a logo tile. */
-const customTileClass =
-  "flex min-w-0 cursor-pointer items-center justify-self-start rounded-lg bg-secondary px-md py-sm text-left text-sm text-primary transition-colors duration-150 ease-out hover:bg-tertiary focus-visible:bg-tertiary focus-visible:outline-none";
-
 /** The resets a plan holds, a kind each (a ChatGPT plan's reset credits, one kind). */
 const resetOffers = (account: ShownProfile): QuotaResetOffer[] => {
   if (account.quota?.resets?.length) return account.quota.resets;
@@ -142,36 +137,6 @@ const expiryTimes = (offer: QuotaResetOffer) => {
 const formKey = (view: View) =>
   `${view.kind}:${"preset" in view ? view.preset : "id" in view ? view.id : ""}`;
 
-/** One of two ways to connect a provider, as a large button. */
-function Choice({
-  label,
-  hint,
-  onPress,
-}: {
-  label: string;
-  hint: string;
-  onPress: () => void;
-}) {
-  const hintId = useId();
-  return (
-    <button
-      type="button"
-      aria-describedby={hintId}
-      className="flex min-h-11 w-full cursor-pointer flex-col items-start gap-xxs rounded-lg border-[0.5px] border-primary bg-primary px-lg py-md text-left transition-colors duration-150 ease-out hover:bg-secondary focus-visible:bg-secondary focus-visible:outline-none"
-      onClick={onPress}
-    >
-      <span className="text-sm font-medium text-primary">{label}</span>
-      <span
-        id={hintId}
-        aria-hidden="true"
-        className="text-pretty text-xs text-tertiary"
-      >
-        {hint}
-      </span>
-    </button>
-  );
-}
-
 /**
  * Whether a pasted value is a whole callback: an address carrying `code=`, or
  * a `code#state` pair as Claude shows it.
@@ -190,6 +155,35 @@ const shown = (value: string | null | undefined) =>
   value?.trim() && !value.startsWith("id:") ? value.trim() : undefined;
 
 const titleCase = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+
+/**
+ * How much of a quota window is left, as a bar and "62% left" in tabular figures, so the bars and figures of a
+ * profile's windows line up; a window that reports none shows a dash.
+ */
+function QuotaBar({ percent }: { percent: number | undefined }) {
+  const m = useCommaMessages();
+  return (
+    <span className="flex items-center gap-md" data-slot="quota-bar">
+      <span
+        className="h-1.5 w-11xl overflow-hidden rounded-full bg-fg-senary"
+        data-slot="quota-track"
+      >
+        <span
+          className={
+            "block h-full rounded-full " +
+            (percent !== undefined && percent <= 10
+              ? "bg-fg-warning-secondary"
+              : "bg-brand-solid")
+          }
+          style={{ width: `${percent ?? 0}%` }}
+        />
+      </span>
+      <span className="min-w-[9ch] text-left text-sm tabular-nums text-secondary">
+        {percent === undefined ? "—" : m.settings_providers_quota_left({ percent })}
+      </span>
+    </span>
+  );
+}
 
 /** A labelled text field on a detail page. */
 const nameField = (
@@ -229,10 +223,9 @@ const nameField = (
 });
 
 /**
- * Settings → Model & API: the profiles (subscriptions and API keys) the
- * system may route through, the model the Router runs on, and the model a
- * Task runs when it names none and where it runs when the Router names no
- * place.
+ * Settings → Model & API: the model the Router runs on, the model a Task runs
+ * when it names none (the Worker), and the profiles (subscriptions and API
+ * keys) the system may route through.
  */
 export function useModelsCategory(enabled: boolean): {
   category: SettingsCategoryDefinition;
@@ -248,16 +241,13 @@ export function useModelsCategory(enabled: boolean): {
   const { value: shownPage } = useTopic(
     enabled && prefer !== undefined ? { topic: "models", prefer } : null
   );
-  // The computers and Cloud VM a Task can run on, as Settings › Devices lists them.
-  const { value: shownDevices } = useTopic(
-    enabled && prefer !== undefined ? { topic: "devices", prefer } : null
-  );
   const [checking, setChecking] = useState<ReadonlySet<string>>(new Set());
   const [actionError, setActionError] = useState<string>();
   const [agentErrors, setAgentErrors] = useState<Record<string, string>>({});
   const [taskModelError, setTaskModelError] = useState<string>();
-  const [taskPlaceError, setTaskPlaceError] = useState<string>();
   const [view, setView] = useState<View>();
+  /** A profile page's model list, opened from its summary row; shut again for each page. */
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [removing, setRemoving] = useState<{ id: string; busy: boolean }>();
   /**
    * A profile the reader turns on, or one just added (on already), waiting for
@@ -312,7 +302,6 @@ export function useModelsCategory(enabled: boolean): {
     shownPrefer.current = prefer;
     generation.current += 1;
     setTaskModelError(undefined);
-    setTaskPlaceError(undefined);
     setView(undefined);
     setRename(undefined);
     setResetting(undefined);
@@ -330,6 +319,7 @@ export function useModelsCategory(enabled: boolean): {
   const profiles = useMemo(() => shownPage?.profiles ?? [], [shownPage]);
   const agents = shownPage?.agents ?? undefined;
   const presets = shownPage?.presets ?? [];
+  const anyProfile = profiles.length > 0;
   const error =
     actionError ?? (shownPage?.error ? m.settings_providers_error() : undefined);
   // Models a Custom endpoint lists that the catalog does not know form one group.
@@ -449,6 +439,7 @@ export function useModelsCategory(enabled: boolean): {
   const close = () => {
     signIn.reset();
     tokenDance.reset();
+    setModelsOpen(false);
     setView(undefined);
   };
 
@@ -670,131 +661,123 @@ export function useModelsCategory(enabled: boolean): {
     void write(() => call("models.moreProfiles", { workspace }));
   };
 
+  /** Whether a plan's sign-in lapsed: it serves nothing, on or off, until it is renewed. */
+  const expiredSignIn = (account: ShownProfile) =>
+    account.subscription &&
+    !["active", "connected"].includes(account.status) &&
+    account.status !== "checking" &&
+    !checking.has(account.id);
+  const fixLabel = (account: ShownProfile) =>
+    account.subscription
+      ? m.settings_providers_reauth()
+      : m.settings_providers_replace_key();
+  const fixProfile = (account: ShownProfile) =>
+    account.subscription
+      ? reauthorize(account)
+      : setView({ kind: "replace-key", id: account.id, key: "", busy: false });
+  /**
+   * What needs the person on a profile, if anything: a lapsed sign-in, a key the provider refused, a quota used up.
+   * `fix` is the one action that answers it.
+   */
+  const profileProblem = (
+    account: ShownProfile
+  ): { title: string; description: string; fix?: boolean } | undefined => {
+    if (account.disabled) return undefined;
+    if (expiredSignIn(account))
+      return {
+        title: m.settings_providers_problem_expired(),
+        description: m.settings_providers_problem_expired_hint(),
+        fix: true,
+      };
+    const settled =
+      account.status !== "checking" &&
+      !checking.has(account.id) &&
+      !["active", "connected"].includes(account.status);
+    if (!account.subscription && settled)
+      return {
+        title: m.settings_providers_problem_key(),
+        description: m.settings_providers_problem_key_hint(),
+        fix: true,
+      };
+    if (account.subscription && account.meters.some((meter) => meter.percent <= 0))
+      return {
+        title: m.settings_providers_problem_quota(),
+        description: m.settings_providers_problem_quota_hint(),
+      };
+    return undefined;
+  };
+  /** A quota window as people know it: 5-hour or Weekly, and the model a one-model window is of. */
+  const windowLabel = (window: {
+    period: string;
+    model?: string | null | undefined;
+  }) => {
+    const period = window.period.trim().toLowerCase();
+    const base = ["5h", "five_hour", "short", "primary", "session"].includes(period)
+      ? m.settings_providers_window_5h()
+      : ["week", "weekly", "7d", "seven_day", "secondary"].includes(period)
+        ? m.settings_providers_quota_week()
+        : titleCase(window.period.trim());
+    const model = window.model?.trim();
+    return model ? `${titleCase(model)} · ${base}` : base;
+  };
+  /**
+   * What a profile is, in a line: its provider and plan, or that it is an API key. The list says only that;
+   * the profile's own page adds the key's last characters, for the reader telling two keys apart.
+   */
+  const profileLine = (account: ShownProfile, keyHint = false) =>
+    [
+      account.subscription
+        ? m.settings_providers_row_plan({
+            provider: providerName(account),
+            plan: account.quota?.plan_type?.trim()
+              ? titleCase(account.quota.plan_type.trim())
+              : sourceName(account.source),
+          })
+        : keyHint
+          ? m.settings_providers_row_key({
+              provider: providerName(account),
+              hint: account.key_hint?.trim() || "—",
+            })
+          : m.settings_providers_row_key_short({ provider: providerName(account) }),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+  /**
+   * A compact row: its mark, its name and plan, its quota left, and what needs the person. Turning it on or off,
+   * its models and every other action are on its page.
+   */
   const profileRow = (account: ShownProfile): SettingsPanelItem => {
     const name = profileName(account);
     const entry = presetById(account.preset);
-    const meters = account.subscription && !account.disabled ? account.meters : [];
-    const signedIn = ["active", "connected"].includes(account.status);
-    // A plan whose sign-in lapsed serves nothing, on or off, until it is renewed.
-    const expired =
-      account.subscription &&
-      !signedIn &&
-      account.status !== "checking" &&
-      !checking.has(account.id);
+    const problem = profileProblem(account);
+    const busy = checking.has(account.id) || account.status === "checking";
+    const meters =
+      account.subscription && !account.disabled && !expiredSignIn(account)
+        ? account.meters
+        : [];
     return {
       id: `models.profile.${account.id}`,
       title: name,
+      onPressTitleLabel: m.settings_providers_open_named({ name }),
       icon: (
         <ProviderMark
           brand={account.tokenDance ? "tokendance" : (entry?.brand ?? account.source)}
           name={providerName(account)}
+          tile
         />
       ),
-      description: profileSummary(account),
-      // A row offering its fix needs no status beside it.
-      ...(expired ? {} : { status: profileStatus(account) }),
-      controlLeading: (
-        <span className="flex items-center gap-md">
-          {/* An expired plan shows no quota: renewing it is what matters. */}
-          {meters.length && !expired ? <QuotaMeters meters={meters} /> : null}
-          {/* The fix sits where the problem shows, not only in the menu. */}
-          {expired ? (
-            <Button
-              hierarchy="secondary-gray"
-              size="xs"
-              aria-label={m.settings_providers_reauth_named({ name })}
-              onPress={() => reauthorize(account)}
-            >
-              {m.settings_providers_reauth()}
-            </Button>
-          ) : null}
-          <Toggle
-            size="sm"
-            aria-label={m.settings_providers_enable({ name })}
-            checked={!account.disabled && !expired}
-            disabled={expired}
-            onChange={() => toggleProfile(account)}
-          />
-        </span>
-      ),
-      control: {
-        type: "menu",
-        label: m.settings_providers_actions({ name }),
-        icon: <MoreHorizontalIcon className="size-4" />,
-        items: [
-          {
-            id: "models",
-            label: m.settings_providers_view_models(),
-            onPress: () => setView({ kind: "profile", id: account.id }),
-          },
-          {
-            id: "refresh",
-            label: m.settings_providers_refresh(),
-            onPress: () => refreshProfile(account),
-          },
-          {
-            id: "rename",
-            label: m.settings_providers_rename(),
-            onPress: () =>
-              setRename({ kind: "profile", id: account.id, name, busy: false }),
-          },
-          ...(account.subscription
-            ? [
-                {
-                  id: "reauth",
-                  label: m.settings_providers_reauth(),
-                  onPress: () => reauthorize(account),
-                },
-                ...(account.source === "codex"
-                  ? [
-                      {
-                        id: "credits",
-                        label: m.settings_providers_credits_menu(),
-                        onPress: () => setView({ kind: "profile", id: account.id }),
-                      },
-                    ]
-                  : []),
-                ...(account.source === "codex" || account.source === "claude"
-                  ? [
-                      {
-                        id: "reset",
-                        label:
-                          resetsLeft(account) == null
-                            ? m.settings_providers_reset_menu_unknown()
-                            : m.settings_providers_reset_menu({
-                                count: resetsLeft(account) ?? 0,
-                              }),
-                        // A pending reset stays open so it can be confirmed.
-                        disabled:
-                          account.disabled ||
-                          !["active", "connected"].includes(account.status) ||
-                          (account.reset_attempt?.outcome !== "pending" &&
-                            !resetsLeft(account)),
-                        onPress: () => openReset(account),
-                      },
-                    ]
-                  : []),
-              ]
-            : [
-                {
-                  id: "replace",
-                  label: m.settings_providers_replace_key(),
-                  onPress: () =>
-                    setView({
-                      kind: "replace-key",
-                      id: account.id,
-                      key: "",
-                      busy: false,
-                    }),
-                },
-              ]),
-          {
-            id: "remove",
-            label: m.settings_providers_remove(),
-            tone: "destructive" as const,
-            onPress: () => setRemoving({ id: account.id, busy: false }),
-          },
-        ],
+      description: profileLine(account),
+      // What needs the person, or that it is being checked or turned off; a working profile says nothing.
+      ...(problem
+        ? { status: { label: problem.title, color: "warning" as const } }
+        : busy || account.disabled
+          ? { status: profileStatus(account) }
+          : {}),
+      ...(meters.length ? { controlLeading: <QuotaMeters meters={meters} /> } : {}),
+      onOpen: () => {
+        setModelsOpen(false);
+        setView({ kind: "profile", id: account.id });
       },
     };
   };
@@ -817,36 +800,6 @@ export function useModelsCategory(enabled: boolean): {
         ...previous,
         [agent.agent_id]: message(reason),
       }));
-    });
-  };
-
-  // The same for the workspace's default Task model.
-  const selectTaskModel = (selection: TaskModelSelection) => {
-    if (!workspace) return;
-    const current = generation.current;
-    setTaskModelError(undefined);
-    call("models.setTaskModel", { workspace, selection }).catch((reason: unknown) => {
-      if (current === generation.current) setTaskModelError(message(reason));
-    });
-  };
-
-  // The same for where the workspace's Tasks run.
-  const selectTaskPlace = (place: TaskPlace) => {
-    if (!workspace) return;
-    const current = generation.current;
-    setTaskPlaceError(undefined);
-    call("models.setTaskPlace", { workspace, place }).catch((reason: unknown) => {
-      if (current !== generation.current) return;
-      const code = (reason as { code?: unknown } | null)?.code;
-      setTaskPlaceError(
-        code === "cloud_vm_disabled"
-          ? m.settings_providers_task_place_cloud_vm_off()
-          : code === "cloud_vm_retired"
-            ? m.settings_providers_task_place_cloud_vm_retired()
-            : code === "not_found"
-              ? m.settings_providers_task_place_missing()
-              : message(reason)
-      );
     });
   };
 
@@ -977,28 +930,6 @@ export function useModelsCategory(enabled: boolean): {
     allowPaidAuto: m.settings_providers_allow_paid_auto(),
   };
 
-  /** Renames the Agent; shows while the row is hovered or the button has focus. */
-  const renameAgentButton = (agent: SettingsAgent) => (
-    <Tooltip content={m.settings_providers_rename()}>
-      <Button
-        aria-label={m.settings_providers_rename()}
-        className="opacity-0 focus-visible:opacity-100 group-hover/settings-row:opacity-100"
-        hierarchy="tertiary-gray"
-        iconLeading={<EditBigIcon className="size-4" />}
-        iconOnly
-        size="md"
-        onPress={() =>
-          setRename({
-            kind: "agent",
-            id: agent.agent_id,
-            name: agent.name,
-            busy: false,
-          })
-        }
-      />
-    </Tooltip>
-  );
-
   /**
    * The model picker for a choice, and why that choice cannot run if it
    * cannot. A choice outside the catalog reads as Comma's own.
@@ -1073,6 +1004,16 @@ export function useModelsCategory(enabled: boolean): {
     };
   };
 
+  // The same for the model a Task runs when it names none: the Worker beside the Router.
+  const selectTaskModel = (selection: TaskModelSelection) => {
+    if (!workspace) return;
+    const current = generation.current;
+    setTaskModelError(undefined);
+    call("models.setTaskModel", { workspace, selection }).catch((reason: unknown) => {
+      if (current === generation.current) setTaskModelError(message(reason));
+    });
+  };
+
   const routerRow = (agent: SettingsAgent): SettingsPanelItem => {
     const errorMessage = agentErrors[agent.agent_id];
     const picked = choice(
@@ -1080,84 +1021,36 @@ export function useModelsCategory(enabled: boolean): {
       agent.selection ?? { kind: "builtin" },
       (selection) => selectAgentModel(agent, selection)
     );
+    // Its role in a line; "Router ·" only where it has a name of its own, so "Router" is not said twice.
+    const named = agent.name.trim().toLowerCase() !== "router";
     return {
       id: `models.agent.${agent.agent_id}`,
       title: agent.name,
-      description: m.settings_providers_router_role(),
+      description: named
+        ? m.settings_providers_router_role()
+        : m.settings_providers_router_role_plain(),
       ...(errorMessage ? { errorMessage } : {}),
       content: picked.content,
-      controlLeading: (
-        <>
-          {renameAgentButton(agent)}
-          {picked.controlLeading}
-        </>
-      ),
-    };
-  };
-
-  /**
-   * Where Tasks run when the Router names no place: Comma's cloud, a sandbox
-   * where sandboxes are set up, the Cloud VM when the workspace has one and it
-   * is not retired (on an Agent VMM Host, as that Host's station, retired or
-   * not), or one of the person's computers. The place held shows even when the
-   * list does not offer it (yet, or any more).
-   */
-  const placeRow = ({
-    place: held,
-    sandboxes,
-    cloud_vm_retired: cloudVmRetired,
-    cloud_vm_station: cloudVmStation,
-  }: {
-    place: TaskPlace;
-    sandboxes?: boolean;
-    cloud_vm_retired?: boolean;
-    cloud_vm_station?: string;
-  }): SettingsPanelItem => {
-    const places = new Map<string, { place: TaskPlace; label: string }>([
-      [
-        "salix",
-        { place: { kind: "salix" }, label: m.settings_providers_task_place_salix() },
-      ],
-    ]);
-    if (sandboxes || held.kind === "sandbox")
-      places.set("sandbox", {
-        place: { kind: "sandbox" },
-        label: m.settings_providers_task_place_sandbox(),
-      });
-    // One entry names the Cloud VM: its station where the server names one,
-    // unless the place held still names it as the Cloud VM.
-    if (cloudVmStation && held.kind !== "cloud_vm")
-      places.set(`station:${cloudVmStation}`, {
-        place: { kind: "station", device_id: cloudVmStation },
-        label: m.settings_providers_task_place_cloud_vm(),
-      });
-    else if ((shownDevices?.cloud && !cloudVmRetired) || held.kind === "cloud_vm")
-      places.set("cloud_vm", {
-        place: { kind: "cloud_vm" },
-        label: m.settings_providers_task_place_cloud_vm(),
-      });
-    for (const device of shownDevices?.devices ?? [])
-      places.set(`station:${device.device_id}`, {
-        place: { kind: "station", device_id: device.device_id },
-        label: device.name,
-      });
-    if (!places.has(placeId(held)) && held.kind === "station")
-      places.set(placeId(held), { place: held, label: held.device_id });
-    return {
-      id: "models.task-place",
-      title: m.settings_providers_task_place(),
-      description: m.settings_providers_task_place_hint(),
-      ...(taskPlaceError ? { errorMessage: taskPlaceError } : {}),
-      control: {
-        type: "dropdown",
-        ariaLabel: m.settings_providers_task_place(),
-        value: placeId(held),
-        disabled: !workspace,
-        items: [...places].map(([id, { label }]) => ({ id, label })),
-        onChange: (id) => {
-          const chosen = places.get(id);
-          if (chosen && id !== placeId(held)) selectTaskPlace(chosen.place);
-        },
+      controlLeading: picked.controlLeading,
+      // Its rename is the row's own overflow action, before the picker, so the Router's and the
+      // Worker's pickers end on one edge.
+      overflow: {
+        type: "menu",
+        label: m.settings_providers_actions({ name: agent.name }),
+        icon: <MoreHorizontalIcon className="size-4" />,
+        items: [
+          {
+            id: "rename",
+            label: m.settings_providers_rename(),
+            onPress: () =>
+              setRename({
+                kind: "agent",
+                id: agent.agent_id,
+                name: agent.name,
+                busy: false,
+              }),
+          },
+        ],
       },
     };
   };
@@ -1167,16 +1060,15 @@ export function useModelsCategory(enabled: boolean): {
         routerRow(agents.agents.router),
         {
           id: "models.task-model",
-          title: m.settings_providers_task_model(),
-          description: m.settings_providers_task_model_hint(),
+          title: m.settings_providers_worker(),
+          description: m.settings_providers_worker_role(),
           ...(taskModelError ? { errorMessage: taskModelError } : {}),
           ...choice(
-            m.settings_providers_task_model(),
+            m.settings_providers_worker(),
             agents.task_model.selection,
             selectTaskModel
           ),
         },
-        placeRow(agents.task_place),
       ]
     : [
         {
@@ -1244,6 +1136,7 @@ export function useModelsCategory(enabled: boolean): {
     id: "models",
     icon: "models-api-keys",
     label: m.settings_models_title(),
+    description: m.settings_models_description(),
     keywords: ["BYOK", "API Key", "Codex", "Claude", "OAuth", "Provider", "Profile"],
     // What runs comes first: the Agents run Comma built-in unless set
     // otherwise, and a profile only spends its allowance when a Task runs
@@ -1253,31 +1146,51 @@ export function useModelsCategory(enabled: boolean): {
         id: "models.agents",
         title: m.settings_providers_agents(),
         items: agentItems,
-        description: m.settings_providers_agents_hint(),
       },
       {
         id: "models.profiles",
         title: m.settings_providers_profiles(),
+        // Adding one is the list's action, over it as Devices' Add device is; the card holds only profiles.
+        // With none yet, the card itself says what one is for and offers it.
+        ...(anyProfile
+          ? {
+              titleAction: (
+                <SettingsAddButton
+                  label={m.settings_providers_add_profile()}
+                  disabled={!workspace || !catalog}
+                  onPress={() => setView({ kind: "pick" })}
+                />
+              ),
+            }
+          : {}),
         items: [
-          {
-            id: "models.profiles.add",
-            // The row states what the reader has; the button says what to do.
-            title:
-              shownPage?.profiles && !profiles.length
-                ? m.settings_providers_empty_title()
-                : m.settings_providers_add_profile_title(),
-            description: profiles.length
-              ? m.settings_providers_add_profile_hint()
-              : m.settings_providers_empty_hint(),
-            descriptionLoading: !shownPage?.profiles && !error,
-            ...(error ? { errorMessage: error } : {}),
-            control: {
-              type: "button",
-              label: m.settings_providers_add_profile(),
-              disabled: !workspace || !catalog,
-              onPress: () => setView({ kind: "pick" }),
-            },
-          },
+          ...(anyProfile
+            ? error
+              ? [
+                  {
+                    id: "models.profiles.error",
+                    title: m.settings_providers_profiles(),
+                    errorMessage: error,
+                  },
+                ]
+              : []
+            : [
+                {
+                  id: "models.profiles.add",
+                  title: shownPage?.profiles
+                    ? m.settings_providers_empty_title()
+                    : m.settings_providers_profiles(),
+                  description: m.settings_providers_empty_hint(),
+                  descriptionLoading: !shownPage?.profiles && !error,
+                  ...(error ? { errorMessage: error } : {}),
+                  control: {
+                    type: "button" as const,
+                    label: m.settings_providers_add_profile(),
+                    disabled: !workspace || !catalog,
+                    onPress: () => setView({ kind: "pick" }),
+                  },
+                },
+              ]),
           ...profiles.map(profileRow),
           ...(shownPage?.moreProfiles
             ? [
@@ -1293,11 +1206,6 @@ export function useModelsCategory(enabled: boolean): {
               ]
             : []),
         ],
-        // A Router may choose any model these serve for a Task, whatever the
-        // default Task model says.
-        ...(profiles.some((account) => !account.disabled)
-          ? { note: m.settings_providers_router_may_use_profiles() }
-          : {}),
       },
     ],
     ...(removingProfile
@@ -1410,7 +1318,7 @@ export function useModelsCategory(enabled: boolean): {
                   title={m.settings_providers_enable_title({
                     name: profileName(enablingProfile),
                   })}
-                  description={m.settings_providers_router_may_use_profiles()}
+                  description={m.settings_providers_enable_hint()}
                   actions={[
                     {
                       label: m.settings_providers_not_now(),
@@ -1481,7 +1389,10 @@ export function useModelsCategory(enabled: boolean): {
             : {}),
   };
 
-  const openProfile = (id: string) => setView({ kind: "profile", id });
+  const openProfile = (id: string) => {
+    setModelsOpen(false);
+    setView({ kind: "profile", id });
+  };
   if (!view) return { category, openProfile };
   const detail = detailView(view);
   return {
@@ -1492,84 +1403,95 @@ export function useModelsCategory(enabled: boolean): {
   function detailView(current: View): SettingsCategoryDetail | undefined {
     const back = m.settings_models_title();
     if (current.kind === "pick") {
-      const groupLabel: Record<ProviderPreset["group"], string> = {
-        labs: m.settings_providers_group_labs(),
-        china: m.settings_providers_group_china(),
-        gateways: m.settings_providers_group_gateways(),
-        cloud: m.settings_providers_group_cloud(),
-        inference: m.settings_providers_group_inference(),
-        local: m.settings_providers_group_local(),
+      const inGroup = (...groups: ProviderPreset["group"][]) =>
+        presets.filter(
+          (entry) => groups.includes(entry.group) && entry.id !== "custom"
+        );
+      const choose = (entry: ProviderPreset) => {
+        const only = !entry.keySource
+          ? "subscription"
+          : !entry.subscriptionSource
+            ? "api_key"
+            : undefined;
+        setView({
+          kind: "connect",
+          preset: entry.id,
+          ...(only ? { method: only } : {}),
+          key: "",
+          baseUrl: "",
+          busy: false,
+        });
+        // A plan alone has nothing to fill in: its sign-in starts now.
+        if (only === "subscription") beginSignIn(entry);
       };
-      const tile = (entry: ProviderPreset) => (
-        <button
-          key={entry.id}
-          type="button"
-          className={entry.id === "custom" ? customTileClass : tileClass}
-          onClick={() => {
-            const only = !entry.keySource
-              ? "subscription"
-              : !entry.subscriptionSource
-                ? "api_key"
-                : undefined;
-            setView({
-              kind: "connect",
-              preset: entry.id,
-              ...(only ? { method: only } : {}),
-              key: "",
-              baseUrl: "",
-              busy: false,
-            });
-            // A plan alone has nothing to fill in: its sign-in starts now.
-            if (only === "subscription") beginSignIn(entry);
-          }}
-        >
-          {entry.id === "custom" ? null : (
-            <ProviderMark brand={entry.brand} name={presetName(entry)} />
-          )}
-          <span className="truncate">{presetName(entry)}</span>
-        </button>
-      );
+      // A provider's tile; the plan people know it by (OpenAI's ChatGPT, Anthropic's Claude) under its name.
+      const tile = (entry: ProviderPreset): SettingsPanelTile => {
+        const name = presetName(entry);
+        const plan = entry.subscriptionSource
+          ? sourceName(entry.subscriptionSource)
+          : undefined;
+        return {
+          id: entry.id,
+          title: name,
+          ...(plan && plan !== name ? { hint: plan } : {}),
+          icon: <ProviderMark brand={entry.brand} name={name} tile />,
+          onPress: () => choose(entry),
+        };
+      };
+      const tokenDanceTile: SettingsPanelTile = {
+        id: "tokendance",
+        title: tokenDanceName,
+        icon: <ProviderMark brand="tokendance" name={tokenDanceName} tile />,
+        onPress: () => {
+          setView({ kind: "tokendance" });
+          firstProfile.current = profiles.length === 0;
+          tokenDance.start();
+        },
+      };
+      // What most people add leads: the model labs, and Custom for an endpoint of one's own. China's labs and the
+      // cloud platforms follow; gateways and servers of one's own close the page as Other.
+      const shelves: { id: string; title: string; tiles: SettingsPanelTile[] }[] = [
+        {
+          id: "popular",
+          title: m.settings_providers_group_popular(),
+          tiles: [
+            ...inGroup("labs").map(tile),
+            ...presets.filter((entry) => entry.id === "custom").map(tile),
+          ],
+        },
+        {
+          id: "china",
+          title: m.settings_providers_group_china(),
+          tiles: inGroup("china").map(tile),
+        },
+        {
+          id: "cloud",
+          title: m.settings_providers_group_cloud(),
+          tiles: inGroup("cloud", "inference").map(tile),
+        },
+        {
+          id: "other",
+          title: m.settings_providers_group_other(),
+          tiles: [
+            ...(tokenDanceAvailable() ? [tokenDanceTile] : []),
+            ...inGroup("gateways", "local").map(tile),
+          ],
+        },
+      ];
       return {
         id: "models.pick",
         title: m.settings_providers_pick(),
         description: m.settings_providers_pick_hint(),
         backLabel: back,
         onBack: close,
-        content: (
-          <div className="flex flex-col gap-3xl">
-            {presetGroups.map((group) => {
-              const entries = presets.filter((entry) => entry.group === group);
-              return entries.length ? (
-                <section
-                  key={group}
-                  aria-label={groupLabel[group]}
-                  className="flex flex-col gap-xxs"
-                >
-                  <h3 className="text-xs font-medium text-tertiary">
-                    {groupLabel[group]}
-                  </h3>
-                  <div className="-mx-md grid grid-cols-3 gap-xs">
-                    {group === "gateways" && tokenDanceAvailable() ? (
-                      <button
-                        type="button"
-                        className={tileClass}
-                        onClick={() => {
-                          setView({ kind: "tokendance" });
-                          firstProfile.current = profiles.length === 0;
-                          tokenDance.start();
-                        }}
-                      >
-                        <ProviderMark brand="tokendance" name={tokenDanceName} />
-                        <span className="truncate">{tokenDanceName}</span>
-                      </button>
-                    ) : null}
-                    {entries.map(tile)}
-                  </div>
-                </section>
-              ) : null;
-            })}
-          </div>
-        ),
+        sections: shelves
+          .filter((shelf) => shelf.tiles.length)
+          .map((shelf) => ({
+            id: `models.pick.${shelf.id}`,
+            title: shelf.title,
+            items: [],
+            tiles: shelf.tiles,
+          })),
       };
     }
 
@@ -1626,27 +1548,33 @@ export function useModelsCategory(enabled: boolean): {
           title: m.settings_providers_connect_title({ name }),
           backLabel: m.settings_providers_pick(),
           onBack: () => setView({ kind: "pick" }),
-          content: (
-            <div className="grid w-full grid-cols-2 gap-md">
-              <Choice
-                label={m.settings_providers_method_subscription_named({ plan })}
-                hint={m.settings_providers_method_subscription_hint({ plan })}
-                onPress={() => {
-                  setView({ ...current, method: "subscription" });
-                  beginSignIn(entry);
-                }}
-              />
-              <Choice
-                label={m.settings_providers_method_api()}
-                hint={
-                  entry.keyUsesPlan
+          // The two ways in, as the same tiles as the providers on the page before.
+          sections: [
+            {
+              id: "models.connect.method",
+              title: "",
+              items: [],
+              tiles: [
+                {
+                  id: "subscription",
+                  title: m.settings_providers_method_subscription_named({ plan }),
+                  hint: m.settings_providers_method_subscription_hint({ plan }),
+                  onPress: () => {
+                    setView({ ...current, method: "subscription" });
+                    beginSignIn(entry);
+                  },
+                },
+                {
+                  id: "api_key",
+                  title: m.settings_providers_method_api(),
+                  hint: entry.keyUsesPlan
                     ? m.settings_providers_method_api_plan_hint({ plan })
-                    : m.settings_providers_method_api_hint({ name })
-                }
-                onPress={() => setView({ ...current, method: "api_key" })}
-              />
-            </div>
-          ),
+                    : m.settings_providers_method_api_hint({ name }),
+                  onPress: () => setView({ ...current, method: "api_key" }),
+                },
+              ],
+            },
+          ],
         };
       }
       if (isKey && entry.baseUrl)
@@ -1924,6 +1852,10 @@ export function useModelsCategory(enabled: boolean): {
     if (current.kind === "profile") {
       const account = profileById.get(current.id);
       if (!account) return undefined;
+      const name = profileName(account);
+      const entry = presetById(account.preset);
+      const problem = profileProblem(account);
+      const busy = checking.has(account.id) || account.status === "checking";
       // Every model the profile can serve, in the picker's families: catalog
       // order, the newest model of each first. Only those left on reach it.
       const servable = account.servable.flatMap(({ model: id, request }) => {
@@ -1931,86 +1863,246 @@ export function useModelsCategory(enabled: boolean): {
         return model ? [{ model, request }] : [];
       });
       const turnedOff = (id: string) => !!account.disabled_models?.includes(id);
-      const families = [...new Set(servable.map(({ model }) => familyKey(model)))];
-      const sections = families.map((key) => {
-        const inFamily = servable.filter(({ model }) => familyKey(model) === key);
-        // Catalog families list newest first; listed Custom ids keep their order.
-        const members =
-          inFamily[0]!.model.vendor === "custom" ? inFamily : inFamily.toReversed();
-        const family = members[0]!.model.family ?? members[0]!.model.name;
-        const ids = members.map(({ model }) => model.id);
-        const allOn = ids.every((id) => !turnedOff(id));
-        return {
-          id: `models.profile.family.${key}`,
-          title: family,
-          ...(members.length > 1
-            ? {
-                titleAction: (
-                  <Button
-                    hierarchy="link-gray"
-                    size="xs"
-                    aria-label={
-                      allOn
-                        ? m.settings_providers_family_off_named({ family })
-                        : m.settings_providers_family_on_named({ family })
-                    }
-                    onPress={() => offerModels(account, ids, !allOn)}
-                  >
-                    {allOn
-                      ? m.settings_providers_family_off()
-                      : m.settings_providers_family_on()}
-                  </Button>
-                ),
+      const onCount = servable.filter(({ model }) => !turnedOff(model.id)).length;
+      const allOn = onCount === servable.length;
+      const noneOn = onCount === 0;
+      // A profile that serves several makers' models (a gateway's) names each by its maker's mark.
+      const multiVendor = new Set(servable.map(({ model }) => model.vendor)).size > 1;
+      const families = [...new Set(servable.map(({ model }) => familyKey(model)))].map(
+        (key) => {
+          const inFamily = servable.filter(({ model }) => familyKey(model) === key);
+          // Catalog families list newest first; listed Custom ids keep their order.
+          const members =
+            inFamily[0]!.model.vendor === "custom" ? inFamily : inFamily.toReversed();
+          return {
+            key,
+            name: members[0]!.model.family ?? members[0]!.model.name,
+            members,
+          };
+        }
+      );
+      // Every model in the order the list shows them: by family, the newest of each first.
+      const allIds = families.flatMap(({ members }) =>
+        members.map(({ model }) => model.id)
+      );
+      // One checkbox per model, under its family's own (all, some or none of it) where there are families to tell
+      // apart, and one for all of them first: no Select all, Deselect all or Clear all links beside them.
+      const modelBox = ({ model, request }: (typeof servable)[number]) => {
+        const on = !turnedOff(model.id);
+        return (
+          <li
+            key={model.id}
+            className="min-w-0"
+            // The ids are for the curious: shown on hover.
+            title={
+              request === model.id
+                ? model.id
+                : m.settings_providers_model_ids_hover({ id: model.id, request })
+            }
+          >
+            <Checkbox
+              size="sm"
+              className="min-w-0 py-xs"
+              checked={on}
+              onChange={() => offerModels(account, [model.id], !on)}
+              label={
+                <span className="flex min-w-0 items-center gap-sm font-normal text-primary">
+                  {multiVendor ? <ModelVendorIcon vendor={model.vendor} /> : null}
+                  <span className="truncate">{model.name}</span>
+                </span>
               }
-            : {}),
-          // One dense list per family: a checkbox and the model; its ids on hover.
-          items: [
-            {
-              id: `models.profile.family.${key}.models`,
-              title: family,
-              layout: "stack" as const,
-              control: {
-                type: "custom" as const,
-                content: (
-                  <ul className="-mx-sm grid w-full grid-cols-[repeat(auto-fill,minmax(14rem,1fr))] gap-x-md">
-                    {members.map(({ model, request }) => {
-                      const on = !turnedOff(model.id);
-                      return (
-                        <li
-                          key={model.id}
-                          className="flex min-w-0 items-center gap-xs rounded-md px-sm hover:bg-secondary"
-                        >
-                          <label
-                            // The ids are for the curious: shown on hover.
-                            title={
-                              request === model.id
-                                ? model.id
-                                : m.settings_providers_model_ids_hover({
-                                    id: model.id,
-                                    request,
-                                  })
-                            }
-                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-sm py-xs text-sm text-primary"
-                          >
-                            <input
-                              type="checkbox"
-                              className="size-4 shrink-0 cursor-pointer accent-brand-solid"
-                              checked={on}
-                              onChange={() => offerModels(account, [model.id], !on)}
-                            />
-                            <ModelVendorIcon vendor={model.vendor} />
-                            <span className="truncate">{model.name}</span>
-                          </label>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                ),
+            />
+          </li>
+        );
+      };
+      const grid = (members: typeof servable) => (
+        <ul className="m-0 grid w-full list-none grid-cols-[repeat(auto-fill,minmax(10rem,1fr))] gap-x-xl p-0">
+          {members.map(modelBox)}
+        </ul>
+      );
+      const checklist = (
+        <div className="flex w-full min-w-0 flex-col gap-md" data-slot="profile-models">
+          {allIds.length > 1 ? (
+            <Checkbox
+              size="sm"
+              checked={allOn}
+              indeterminate={!allOn && !noneOn}
+              // Clears a partial choice in one step; only from none does it turn every model on, so a
+              // click never offers a model the person turned off while others stay on.
+              onChange={() => offerModels(account, allIds, noneOn)}
+              label={
+                <span className="font-normal text-primary">
+                  {m.settings_providers_models_all()}
+                </span>
+              }
+            />
+          ) : null}
+          {families.length > 1
+            ? families.map(({ key, name: family, members }) => {
+                const ids = members.map(({ model }) => model.id);
+                const familyOn = ids.filter((id) => !turnedOff(id)).length;
+                return (
+                  <div key={key} className="flex flex-col gap-xxs">
+                    {members.length > 1 ? (
+                      <Checkbox
+                        size="sm"
+                        checked={familyOn === ids.length}
+                        indeterminate={familyOn > 0 && familyOn < ids.length}
+                        onChange={() => offerModels(account, ids, familyOn === 0)}
+                        label={
+                          <span className="text-xs font-medium text-tertiary">
+                            {family}
+                          </span>
+                        }
+                      />
+                    ) : (
+                      <p className="m-0 text-xs font-medium text-tertiary">{family}</p>
+                    )}
+                    {grid(members)}
+                  </div>
+                );
+              })
+            : grid(families[0]?.members ?? [])}
+        </div>
+      );
+      const modelsSection = {
+        id: "models.profile.models",
+        title: m.settings_providers_available_models(),
+        items: allIds.length
+          ? [
+              {
+                // What it serves now, in a line; the list opens in place when the reader wants to change it.
+                id: "models.profile.models.summary",
+                title: allOn
+                  ? m.settings_providers_models_all_on({ count: allIds.length })
+                  : noneOn
+                    ? m.settings_providers_models_none_on()
+                    : m.settings_providers_models_some_on({
+                        on: onCount,
+                        count: allIds.length,
+                      }),
+                description: m.settings_providers_profile_models_hint(),
+                control: {
+                  type: "button" as const,
+                  label: modelsOpen
+                    ? m.settings_providers_models_hide()
+                    : m.settings_providers_models_choose(),
+                  expanded: modelsOpen,
+                  onPress: () => setModelsOpen((open) => !open),
+                },
+                content: modelsOpen ? checklist : null,
               },
+            ]
+          : [
+              {
+                id: "models.profile.models.empty",
+                title: m.settings_providers_models(),
+                description: m.settings_providers_profile_models_empty(),
+              },
+            ],
+      };
+
+      // How it stands goes in the page's head, beside its name; what needs the reader goes in the banner
+      // instead, said once. Reading it again is the head's one action; when it was last read is its hint.
+      const observed = account.quota?.observed_at;
+      const checkedAt = observed
+        ? m.settings_providers_checked_at({
+            time: expiryTime.format(new Date(observed)),
+          })
+        : undefined;
+      const shownStatus = profileStatus(account);
+      const headStatus: SettingsDetailStatus | undefined = problem
+        ? undefined
+        : {
+            label: shownStatus.label,
+            tone:
+              shownStatus.color === "success"
+                ? "good"
+                : shownStatus.color === "error"
+                  ? "warning"
+                  : "neutral",
+            ...(shownStatus.loading ? { loading: true } : {}),
+          };
+      const checkNow = (
+        <Button
+          className={settingsCompactButtonClassName}
+          hierarchy="secondary-gray"
+          iconLeading={<ReloadIcon className="size-3.5" />}
+          isDisabled={busy || !workspace}
+          onPress={() => refreshProfile(account)}
+          size="sm"
+        >
+          {m.settings_providers_check_now()}
+        </Button>
+      );
+
+      // Every window the provider reported, as it reported it: what is left, and when it resets.
+      const windows = account.quota?.windows ?? [];
+      const offers = resetOffers(account);
+      const canReset = account.source === "codex" || account.source === "claude";
+      const quotaItems: SettingsPanelItem[] = [
+        ...windows.map((window, index) => {
+          const percent =
+            window.remaining_percent == null
+              ? undefined
+              : Math.max(0, Math.min(100, Math.round(window.remaining_percent)));
+          return {
+            id: `models.profile.quota.${index}`,
+            title: windowLabel(window),
+            ...(window.reset_at
+              ? {
+                  description: m.settings_providers_window_resets({
+                    time: expiryTime.format(new Date(window.reset_at)),
+                  }),
+                }
+              : {}),
+            controlLeading: <QuotaBar percent={percent} />,
+          };
+        }),
+        ...(account.subscription && canReset && (offers.length || account.reset_attempt)
+          ? [
+              {
+                id: "models.profile.quota.reset",
+                title: m.settings_providers_reset_row(),
+                description: offers.length
+                  ? offers
+                      .map(
+                        (offer) =>
+                          `${resetOfferLabel(offer)[0]}: ${resetOfferDetail(offer)}`
+                      )
+                      .join(" ")
+                  : m.settings_providers_reset_menu_unknown(),
+                control: {
+                  type: "button" as const,
+                  label:
+                    resetsLeft(account) == null
+                      ? m.settings_providers_reset_menu_unknown()
+                      : m.settings_providers_reset_menu({
+                          count: resetsLeft(account) ?? 0,
+                        }),
+                  // A pending reset stays open so it can be confirmed.
+                  disabled:
+                    account.disabled ||
+                    !["active", "connected"].includes(account.status) ||
+                    (account.reset_attempt?.outcome !== "pending" &&
+                      !resetsLeft(account)),
+                  onPress: () => openReset(account),
+                },
+              },
+            ]
+          : []),
+      ];
+      const quotaSection = quotaItems.length
+        ? [
+            {
+              id: "models.profile.quota",
+              title: m.settings_providers_quota_usage(),
+              items: quotaItems,
+              ...(checkedAt ? { description: checkedAt } : {}),
             },
-          ],
-        };
-      });
+          ]
+        : [];
+
       // A ChatGPT plan may go on with its credits: its owner's choice.
       const credits = account.quota?.credits;
       const balance = credits?.balance;
@@ -2048,17 +2140,107 @@ export function useModelsCategory(enabled: boolean): {
               },
             ]
           : [];
+
+      // Turning it on or off, its name, its sign-in or key, and removing it.
+      const expired = expiredSignIn(account);
+      const manageSection = {
+        id: "models.profile.manage",
+        title: m.settings_providers_manage(),
+        items: [
+          {
+            id: "models.profile.manage.enabled",
+            title: m.settings_providers_enabled(),
+            description: m.settings_providers_enabled_hint(),
+            control: {
+              type: "toggle" as const,
+              checked: !account.disabled && !expired,
+              disabled: expired,
+              onChange: () => toggleProfile(account),
+            },
+          },
+          {
+            id: "models.profile.manage.rename",
+            title: m.settings_providers_rename(),
+            description: name,
+            control: {
+              type: "button" as const,
+              label: m.settings_providers_rename(),
+              onPress: () =>
+                setRename({ kind: "profile", id: account.id, name, busy: false }),
+            },
+          },
+          // The fix lives in the banner while there is something to fix: said once, not twice.
+          ...((!account.subscription || entry?.subscriptionSource) && !problem?.fix
+            ? [
+                {
+                  id: "models.profile.manage.fix",
+                  title: fixLabel(account),
+                  description: account.subscription
+                    ? m.settings_providers_reauth_hint()
+                    : m.settings_providers_key_notice(),
+                  control: {
+                    type: "button" as const,
+                    label: fixLabel(account),
+                    onPress: () => fixProfile(account),
+                  },
+                },
+              ]
+            : []),
+          {
+            id: "models.profile.manage.remove",
+            title: m.settings_providers_remove(),
+            description: m.settings_providers_remove_hint(),
+            control: {
+              type: "button" as const,
+              label: m.settings_providers_remove(),
+              tone: "danger" as const,
+              onPress: () => setRemoving({ id: account.id, busy: false }),
+            },
+          },
+        ],
+      };
+
       return {
         id: `models.profile.${account.id}`,
-        title: profileName(account),
-        description: (
-          <span className="flex flex-col gap-xxs">
-            <span>{profileSummary(account)}</span>
-            {sections.length ? (
-              <span>{m.settings_providers_profile_models_hint()}</span>
-            ) : null}
-          </span>
+        title: name,
+        icon: (
+          <ProviderMark
+            brand={account.tokenDance ? "tokendance" : (entry?.brand ?? account.source)}
+            name={providerName(account)}
+            tile
+          />
         ),
+        description: profileLine(account, true),
+        ...(headStatus ? { status: headStatus } : {}),
+        titleAction: checkedAt ? (
+          <Tooltip content={checkedAt}>{checkNow}</Tooltip>
+        ) : (
+          checkNow
+        ),
+        ...(problem
+          ? {
+              banner: (
+                <SettingsBanner
+                  title={problem.title}
+                  description={problem.description}
+                  {...(problem.fix
+                    ? {
+                        action: (
+                          <Button
+                            className={settingsCompactButtonClassName}
+                            hierarchy="secondary-gray"
+                            onPress={() => fixProfile(account)}
+                            size="sm"
+                          >
+                            {fixLabel(account)}
+                          </Button>
+                        ),
+                      }
+                    : {})}
+                />
+              ),
+            }
+          : {}),
         backLabel: back,
         onBack: close,
         // A save that failed says so where the reader made it.
@@ -2071,21 +2253,7 @@ export function useModelsCategory(enabled: boolean): {
               ),
             }
           : {}),
-        sections: sections.length
-          ? [...creditsSection, ...sections]
-          : [
-              ...creditsSection,
-              {
-                id: "models.profile.models",
-                title: m.settings_providers_models(),
-                items: [
-                  {
-                    id: "models.profile.models.empty",
-                    title: m.settings_providers_profile_models_empty(),
-                  },
-                ],
-              },
-            ],
+        sections: [...quotaSection, ...creditsSection, modelsSection, manageSection],
       };
     }
 

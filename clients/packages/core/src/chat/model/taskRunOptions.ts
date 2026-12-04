@@ -17,13 +17,51 @@ export interface TaskRunOption {
   place: ChatTaskRun["place"];
   /** The model's name; absent for a default, which `runtime` names on a computer. */
   model?: string;
-  runtime?: "codex" | "claude" | "agy";
+  runtime?: (typeof RUNTIMES)[number];
   /** The model's maker, whose mark the picker shows (`comma` for Comma's own). */
   vendor?: string;
 }
 
-const RUNTIMES = ["claude", "codex", "agy"] as const;
-const RUNTIME_VENDOR = { claude: "anthropic", codex: "openai", agy: "google" } as const;
+const RUNTIMES = [
+  "claude",
+  "codex",
+  "agy",
+  "grok",
+  "devin",
+  "hermes",
+  "kiro",
+  "dsh",
+  "pi",
+  "cursor",
+  "copilot",
+] as const;
+export const STATION_RUNTIME_NAMES: Record<(typeof RUNTIMES)[number], string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  agy: "Antigravity CLI",
+  grok: "Grok Build",
+  devin: "Devin",
+  hermes: "Hermes Agent",
+  kiro: "Kiro",
+  dsh: "DeepSeek Harness",
+  pi: "Pi",
+  cursor: "Cursor",
+  copilot: "GitHub Copilot",
+};
+
+export const STATION_RUNTIME_VENDORS = {
+  claude: "anthropic",
+  codex: "openai",
+  agy: "google",
+  grok: "xai",
+  devin: "cognition",
+  hermes: "hermes",
+  kiro: "kiro",
+  dsh: "deepseek",
+  pi: "pi",
+  cursor: "cursor",
+  copilot: "github-copilot",
+} as const satisfies Record<(typeof RUNTIMES)[number], string>;
 
 /** A computer takes a Task now: connected, and its station speaks the Tasks protocol. */
 const takesTasks = (device: ShownDevice) =>
@@ -134,7 +172,7 @@ function runtimeOptions(
     const models = device.task_models?.[runtime];
     // A runtime it reports no models for runs nothing a Task can name: no account for it there.
     if (!models || models.length === 0) continue;
-    const vendor = RUNTIME_VENDOR[runtime];
+    const vendor = STATION_RUNTIME_VENDORS[runtime];
     if (defaults)
       options.push({
         id: `${key}:${runtime}`,

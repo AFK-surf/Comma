@@ -33,6 +33,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>COMMA_API_BASE_URL</key>
 	<string>$(COMMA_API_BASE_URL)</string>
+	<key>COMMA_APP_GROUP</key>
+	<string>group.$(COMMA_PHONE_BUNDLE_ID)</string>
 	<key>COMMA_PUSH_ENVIRONMENT</key>
 	<string>$(COMMA_PUSH_ENVIRONMENT)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>

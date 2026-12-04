@@ -155,7 +155,7 @@ struct PersonView: View {
                 Button { Task { await store.openTask(id: task.id, group: task.groupID) } } label: {
                     TaskRowLabel(task: task, pinned: false) {
                         PersonAvatarStack(store: store, people: [(store.memberName ?? "", nil)] + faces, size: 20, max: 3,
-                                          ring: GroupedSurface.surface)
+                                          ring: GroupedSurface.surface, total: task.togetherCount)
                     }
                     .padding(.horizontal, 4)
                 }.buttonStyle(SurfaceRowButtonStyle()).accessibilityIdentifier("person-task-" + task.id))))

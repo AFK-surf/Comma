@@ -149,7 +149,8 @@ defmodule SalixStore.StationTaskIndex do
   since `opts[:since]` (unix ms), created by `opts[:created_by]`, with status
   `opts[:status]`, with attention `opts[:attention]`, waiting for the email
   `opts[:waits_for]` (any case), of the Device `opts[:device_id]` (one still.fail
-  workspace), whose title or note holds `opts[:query]` (any case), at most
+  workspace), whose title, note, or chat link holds `opts[:query]` (any case;
+  Monoid/still.fail chat URLs also match across app origins by path), at most
   `opts[:limit]` (at most #{@max_list}), after
   `opts[:after]`, the `{last_activity_at, station_id, thread}` of the previous
   page's last row. `{rows, more?}`.
@@ -214,7 +215,21 @@ defmodule SalixStore.StationTaskIndex do
 
       {:query, words}, q when is_binary(words) ->
         pattern = "%" <> like_escape(words) <> "%"
-        where(q, [r], ilike(r.title, ^pattern) or ilike(r.note, ^pattern))
+
+        base =
+          dynamic(
+            [r],
+            ilike(r.title, ^pattern) or ilike(r.note, ^pattern) or ilike(r.url, ^pattern)
+          )
+
+        cond_expr =
+          words
+          |> url_query_patterns()
+          |> Enum.reduce(base, fn p, acc ->
+            dynamic([r], ^acc or ilike(r.url, ^p))
+          end)
+
+        where(q, ^cond_expr)
 
       {:after, {at, station, thread}}, q ->
         where(
@@ -231,6 +246,80 @@ defmodule SalixStore.StationTaskIndex do
   end
 
   defp like_escape(text), do: String.replace(text, ["\\", "%", "_"], &("\\" <> &1))
+
+  defp url_query_patterns(words) do
+    trimmed = String.trim(words)
+
+    case monoid_chat_target(trimmed) do
+      {ws, station, key} ->
+        encoded = URI.encode(key, &URI.char_unreserved?/1)
+        keys = Enum.uniq([encoded, key])
+
+        for k <- keys,
+            path <- ["/o/#{ws}/#{station}/#{k}", "/w/#{ws}/s/#{station}/chats/#{k}"],
+            escaped = like_escape(path),
+            pattern <- ["%" <> escaped, "%" <> escaped <> "?%", "%" <> escaped <> "#%"] do
+          pattern
+        end
+
+      nil ->
+        case URI.parse(trimmed) do
+          %URI{scheme: scheme, host: host, path: path}
+          when scheme in ["http", "https"] and is_binary(host) and host != "" and
+                 is_binary(path) and path not in ["", "/"] ->
+            clean_path = String.trim_trailing(path, "/")
+
+            if clean_path == "" do
+              []
+            else
+              escaped = like_escape(clean_path)
+              ["%" <> escaped, "%" <> escaped <> "?%", "%" <> escaped <> "#%"]
+            end
+
+          _ ->
+            if String.contains?(trimmed, ":") and not String.match?(trimmed, ~r/\s/u) do
+              encoded = URI.encode(trimmed, &URI.char_unreserved?/1)
+              if encoded != trimmed, do: ["%" <> like_escape(encoded) <> "%"], else: []
+            else
+              []
+            end
+        end
+    end
+  end
+
+  defp monoid_chat_target(text) do
+    path =
+      case URI.parse(text) do
+        %URI{scheme: scheme, host: host, path: p}
+        when scheme in ["http", "https"] and is_binary(host) and host != "" and is_binary(p) ->
+          p
+
+        %URI{scheme: nil, path: p} when is_binary(p) ->
+          p
+
+        _ ->
+          ""
+      end
+
+    path = String.trim_trailing(path, "/")
+
+    case String.split(path, "/", trim: true) do
+      ["o", ws, station, raw_key] when ws != "" and station != "" and raw_key != "" ->
+        {ws, station, decode_chat_key(raw_key)}
+
+      ["w", ws, "s", station, "chats", raw_key]
+      when ws != "" and station != "" and raw_key != "" ->
+        {ws, station, decode_chat_key(raw_key)}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp decode_chat_key(raw_key) do
+    decoded = URI.decode(raw_key)
+    if String.valid?(decoded), do: decoded, else: raw_key
+  end
 
   @doc "One row of the Group's index, of an active station, else nil."
   def get(group_id, station_id, thread)

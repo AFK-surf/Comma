@@ -325,11 +325,14 @@ defmodule CommaWeb.HomeMail do
         tenant_id: workspace["salix_tenant_id"],
         group_id: group,
         billing_context: Comma.Conversations.billing_context(workspace, home, user["id"]),
-        trusted_origin: %{
-          "provider" => "internal",
-          "participant_id" => user["id"],
-          "source_actor_type" => "user"
-        }
+        # The signed-in owner acts here (`SalixStore.ActingPerson`).
+        acting:
+          {:person,
+           %{
+             "provider" => "internal",
+             "participant_id" => user["id"],
+             "source_actor_type" => "user"
+           }, nil}
       }
 
       {:ok, workspace, ctx, home}

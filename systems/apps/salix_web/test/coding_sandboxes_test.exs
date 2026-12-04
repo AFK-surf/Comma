@@ -63,6 +63,16 @@ defmodule SalixWeb.CodingSandboxesTest do
     def token(_tenant, _group), do: {:error, :github_not_connected}
   end
 
+  defmodule ReauthGitHub do
+    @moduledoc "The Group's GitHub, whose OAuth grant requires signing in again."
+    def token(_tenant, _group), do: {:error, :github_reauthorization_required}
+  end
+
+  defmodule UnavailableGitHub do
+    @moduledoc "The Group's GitHub when credential resolution fails transiently."
+    def token(_tenant, _group), do: {:error, :github_unavailable}
+  end
+
   defmodule Signer do
     @moduledoc false
     def sign(claims) do
@@ -215,8 +225,23 @@ defmodule SalixWeb.CodingSandboxesTest do
       end)
     end
 
-    def messages_after(_group, _conversation, after_seq, limit),
-      do: {:ok, messages() |> Enum.filter(&(&1["seq"] > after_seq)) |> Enum.take(limit)}
+    def messages_after(_group, _conversation, after_seq, limit) do
+      case read_failure(:messages_after) do
+        nil -> {:ok, messages() |> Enum.filter(&(&1["seq"] > after_seq)) |> Enum.take(limit)}
+        reason -> {:error, reason}
+      end
+    end
+
+    # The store turns these reads of the Task's Messages away (`:messages_after`, `:last`).
+    def fail_reads(reads, reason) do
+      failing = Map.new(reads, &{&1, reason})
+      SystemsRuntime.Agent.update(__MODULE__, &Map.put(&1, :failing, failing))
+    end
+
+    def answer_reads, do: SystemsRuntime.Agent.update(__MODULE__, &Map.delete(&1, :failing))
+
+    defp read_failure(read),
+      do: SystemsRuntime.Agent.get(__MODULE__, &get_in(&1, [:failing, read]))
 
     def recent(_group, _conversation, limit) do
       case SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, :unreadable)) do
@@ -231,9 +256,10 @@ defmodule SalixWeb.CodingSandboxesTest do
     def readable, do: SystemsRuntime.Agent.update(__MODULE__, &Map.delete(&1, :unreadable))
 
     def last(_group, _conversation) do
-      case List.last(messages()) do
-        nil -> {:error, :not_found}
-        message -> {:ok, message}
+      case {read_failure(:last), List.last(messages())} do
+        {nil, nil} -> {:error, :not_found}
+        {nil, message} -> {:ok, message}
+        {reason, _} -> {:error, reason}
       end
     end
 
@@ -831,12 +857,50 @@ defmodule SalixWeb.CodingSandboxesTest do
     })
   end
 
+  defmodule ProductTasks do
+    @moduledoc "The fake Tasks (`Task`), but a Task conversation is the one Salix holds."
+    for {name, arity} <- Task.__info__(:functions),
+        name not in [:task, :child_spec, :start_link] do
+      args = Macro.generate_arguments(arity, __MODULE__)
+      def unquote(name)(unquote_splicing(args)), do: Task.unquote(name)(unquote_splicing(args))
+    end
+
+    # A test may write the Task's owner afterwards, as an update could.
+    def task(group, conversation) do
+      with {:ok, task} <- SalixWeb.StationTasks.Conversations.task(group, conversation) do
+        case SystemsRuntime.get_env(:salix_web, :coding_test_task_owner) do
+          nil -> {:ok, task}
+          owner -> {:ok, Map.put(task, "owner_user_id", owner)}
+        end
+      end
+    end
+  end
+
   defmodule SharedMembers do
     @moduledoc false
     def role(_tenant, _group, "usr_member"), do: {:ok, "member"}
     def role(_tenant, _group, "usr_viewer"), do: {:ok, "viewer"}
+    def role(_tenant, _group, "usr_plain"), do: {:ok, "user"}
+
+    # An admin who manages the Group's stations, until a test demotes them.
+    def role(_tenant, _group, "usr_admin") do
+      if SystemsRuntime.get_env(:salix_web, :coding_test_admin_demoted, false),
+        do: {:ok, "user"},
+        else: {:ok, "admin"}
+    end
+
     def role(_tenant, _group, _user), do: :none
     def read_only_role?(role), do: role == "viewer"
+    def manager_role?(role), do: role in ["member", "admin"]
+
+    # The Group's organization quotas are its own tenant's, unless a test says.
+    def canonical_quota_tenant(tenant, group) do
+      case SystemsRuntime.get_env(:salix_web, :coding_test_quota_tenants, %{}) do
+        %{^group => :raise} -> raise "the product store did not answer"
+        %{^group => answer} -> answer
+        _ -> {:ok, tenant}
+      end
+    end
 
     def personal_sandbox_owner?(tenant, group, user) do
       SystemsRuntime.get_env(:salix_web, :coding_test_owner_admitted, true) and
@@ -1057,6 +1121,228 @@ defmodule SalixWeb.CodingSandboxesTest do
              Enum.filter(Task.messages(), &String.contains?(&1["content"], "start deadline"))
 
     assert workload(plain).spec["state"] == "ready"
+  end
+
+  test "a shared Task retrying after GitHub deadline or carrier loss gets a fresh GitHub wait budget",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(plain)
+    due!(plain)
+    connect!(plain)
+    due!(plain)
+
+    id = SalixStore.Ids.new_conversation_id()
+    a = shared_repo(plain, id, "api", "comma/a")
+    assert :ok = CodingSandboxes.reserve(a)
+    path = sandbox_path(plain)
+    Answers.push({"PATCH", path}, 200, %{"github_pending" => true})
+    assert due!(a).spec["attachment_status"] == "active"
+    first_wait = workload(a).spec["github_wait_at"]
+    assert is_binary(first_wait)
+
+    # 1. Timeout fails the attachment and clears github_wait_at.
+    SystemsClock.advance(301_000)
+    assert {:ok, _} = Registry.heartbeat(workload(plain).spec["connector_run_id"])
+    Answers.save_sandbox(path, %{"github_pending" => true})
+    Answers.push("PUT", 200, %{"github_pending" => true})
+    assert due!(a).spec["attachment_status"] == "failed"
+    assert workload(a).spec["github_wait_at"] == nil
+
+    # 2. Even if an older row still carries a stale github_wait_at, reopening via task_status
+    # resets the wait budget instead of expiring on the first check.
+    assert {:ok, _} =
+             Store.update(Store.task_ref(workload(a)), fn live ->
+               {:ok, Map.put(live.spec, "github_wait_at", first_wait)}
+             end)
+
+    assert {:ok, _} =
+             Task.append(a.group_id, id, nil, %{
+               "kind" => "message",
+               "actor_type" => "user",
+               "content" => "reopen and retry",
+               "client_request_id" => "user-reopen-1"
+             })
+
+    assert :ok = CodingSandboxes.task_status(a.group_id, id, "active")
+    assert workload(a).spec["attachment_status"] == "reopening"
+    assert workload(a).spec["github_wait_at"] == nil
+
+    SystemsClock.advance(301_000)
+    assert {:ok, _} = Registry.heartbeat(workload(plain).spec["connector_run_id"])
+    Answers.save_sandbox(path, %{"github_pending" => true})
+    Answers.push("PUT", 200, %{"github_pending" => true})
+    Answers.push({"PATCH", path}, 200, %{"github_pending" => true})
+    assert due!(a).spec["attachment_status"] == "active"
+    second_wait = workload(a).spec["github_wait_at"]
+    assert is_binary(second_wait) and second_wait != first_wait
+
+    # 3. Carrier loss moves the waiting task to idle and clears github_wait_at;
+    # waking from idle after >5 minutes must not immediately expire.
+    assert {:ok, _} =
+             Store.update(Store.task_ref(workload(a)), fn live ->
+               {:ok, Map.put(live.spec, "github_wait_at", first_wait)}
+             end)
+
+    Answers.push({"GET", path}, 404, %{})
+    assert due!(plain).spec["state"] == "lost"
+    assert due!(a).spec["attachment_status"] == "idle"
+    assert workload(a).spec["github_wait_at"] == nil
+
+    # Also test waking directly from idle if an older row still held a stale github_wait_at.
+    assert {:ok, _} =
+             Store.update(Store.task_ref(workload(a)), fn live ->
+               {:ok, Map.put(live.spec, "github_wait_at", first_wait)}
+             end)
+
+    assert {:ok, _} =
+             Task.append(a.group_id, id, nil, %{
+               "kind" => "message",
+               "actor_type" => "user",
+               "content" => "wake after carrier loss",
+               "client_request_id" => "user-wake-1"
+             })
+
+    SystemsClock.advance(301_000)
+    assert :ok = CodingSandboxes.appended(a.group_id, id)
+    assert workload(a).spec["attachment_status"] == "active"
+    assert workload(a).spec["github_wait_at"] == nil
+
+    # Restart carrier after loss and verify the first pending check starts a fresh wait budget
+    # instead of immediately expiring against the stale timestamp.
+    assert due!(a).spec["state"] == "starting"
+    assert due!(a).spec["state"] == "starting"
+    connect!(a)
+    next_path = sandbox_path(a)
+    Answers.save_sandbox(next_path, %{"github_pending" => true})
+    Answers.push("PUT", 200, %{"github_pending" => true})
+    Answers.push({"PATCH", next_path}, 200, %{"github_pending" => true})
+    assert due!(a).spec["attachment_status"] == "active"
+    third_wait = workload(a).spec["github_wait_at"]
+    assert is_binary(third_wait) and third_wait != first_wait and third_wait != second_wait
+  end
+
+  test "a shared Task fails fast when the Workspace has no GitHub account connected",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(plain)
+    due!(plain)
+    connect!(plain)
+    due!(plain)
+
+    SystemsRuntime.put_env(:salix_web, :coding_github, NoGitHub)
+
+    id = SalixStore.Ids.new_conversation_id()
+    a = shared_repo(plain, id, "api", "comma/a")
+    assert :ok = CodingSandboxes.reserve(a)
+
+    assert due!(a).spec["attachment_status"] == "failed"
+    assert workload(a).spec["github_wait_at"] == nil
+    refute_received {:asked, "task.invite", %{"task" => ^id}}
+
+    assert [_notice] =
+             Enum.filter(
+               Task.messages(),
+               &String.contains?(&1["content"], "no GitHub account connected")
+             )
+
+    refute Enum.any?(Task.messages(), &String.contains?(&1["content"], "start deadline"))
+    assert workload(plain).spec["state"] == "ready"
+  end
+
+  test "a shared Task fails fast when the Workspace GitHub connection needs reauthorization",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(plain)
+    due!(plain)
+    connect!(plain)
+    due!(plain)
+
+    SystemsRuntime.put_env(:salix_web, :coding_github, ReauthGitHub)
+
+    id = SalixStore.Ids.new_conversation_id()
+    a = shared_repo(plain, id, "api", "comma/a")
+    assert :ok = CodingSandboxes.reserve(a)
+
+    assert due!(a).spec["attachment_status"] == "failed"
+    assert workload(a).spec["github_wait_at"] == nil
+    refute_received {:asked, "task.invite", %{"task" => ^id}}
+
+    assert [_notice] =
+             Enum.filter(
+               Task.messages(),
+               &String.contains?(&1["content"], "needs signing in again")
+             )
+
+    refute Enum.any?(Task.messages(), &String.contains?(&1["content"], "start deadline"))
+    assert workload(plain).spec["state"] == "ready"
+  end
+
+  test "a shared Task keeps waiting on transient GitHub credential unavailability",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(plain)
+    due!(plain)
+    connect!(plain)
+    due!(plain)
+
+    SystemsRuntime.put_env(:salix_web, :coding_github, UnavailableGitHub)
+
+    id = SalixStore.Ids.new_conversation_id()
+    a = shared_repo(plain, id, "api", "comma/a")
+    assert :ok = CodingSandboxes.reserve(a)
+
+    assert due!(a).spec["attachment_status"] == "active"
+    assert is_binary(workload(a).spec["github_wait_at"])
+    refute_received {:asked, "task.invite", %{"task" => ^id}}
+    assert Task.messages() == []
+    assert workload(plain).spec["state"] == "ready"
+  end
+
+  test "a shared Task failing again on the same carrier generation after a reply posts a fresh notice",
+       %{reservation: r} do
+    plain = plain_shared!(r)
+    assert :ok = CodingSandboxes.reserve(plain)
+    due!(plain)
+    connect!(plain)
+    due!(plain)
+
+    SystemsRuntime.put_env(:salix_web, :coding_github, NoGitHub)
+
+    id = SalixStore.Ids.new_conversation_id()
+    a = shared_repo(plain, id, "api", "comma/a")
+    assert :ok = CodingSandboxes.reserve(a)
+    first_gen = workload(plain).generation
+
+    assert due!(a).spec["attachment_status"] == "failed"
+
+    first_notices =
+      Enum.filter(
+        Task.messages(),
+        &String.contains?(&1["content"], "no GitHub account connected")
+      )
+
+    assert length(first_notices) == 1
+
+    # Reply retries on the same carrier generation (plain keeps carrier alive).
+    assert {:ok, _} =
+             Task.append(a.group_id, id, nil, %{
+               "kind" => "message",
+               "actor_type" => "user",
+               "content" => "retry please",
+               "client_request_id" => "user-retry-1"
+             })
+
+    assert :ok = CodingSandboxes.appended(a.group_id, id)
+    assert due!(a).spec["attachment_status"] == "failed"
+    assert workload(plain).generation == first_gen
+
+    second_notices =
+      Enum.filter(
+        Task.messages(),
+        &String.contains?(&1["content"], "no GitHub account connected")
+      )
+
+    assert length(second_notices) == 2
   end
 
   test "a shared check does not hold a DB connection while calling L4ES", %{reservation: r} do
@@ -2570,6 +2856,127 @@ defmodule SalixWeb.CodingSandboxesTest do
              })
   end
 
+  test "a parent Task's Worker following up on its own sandbox child Task routes to and reopens the child Worker despite sharing agent_id",
+       %{reservation: r} do
+    %{r: r, router: router, home: home, create: create} = worker_in_task!(r)
+
+    station_tasks_env = SystemsRuntime.get_env(:salix_web, :station_tasks, [])
+
+    SystemsRuntime.put_env(
+      :salix_web,
+      :station_tasks,
+      Keyword.put(station_tasks_env, :conversations, SalixWeb.StationTasks.Conversations)
+    )
+
+    on_exit(fn -> SystemsRuntime.put_env(:salix_web, :station_tasks, station_tasks_env) end)
+
+    assert {:ok, shared_worker} =
+             Salix.Bindings.AgentConversations.task_worker(%{
+               tenant_id: r.tenant_id,
+               group_id: r.group_id
+             })
+
+    shared_r = %{r | agent_id: shared_worker}
+    parent = worker_parent_task!(shared_r, router, home, "create-shared-parent")
+
+    assert {:ok, %{"conversation_id" => child}} =
+             create.(
+               shared_worker,
+               %{
+                 "content" => "Build the first replica.",
+                 "runs_on" => %{"kind" => "sandbox"},
+                 "report_to" => "parent_task"
+               },
+               parent
+             )
+
+    assert {:ok, %{"participants" => child_participants}} =
+             SalixIM.Conversations.list_group_conversation_participants(r.group_id, child)
+
+    assert Enum.any?(
+             child_participants,
+             &(&1["role_label"] == "worker" and &1["agent_id"] == shared_worker)
+           )
+
+    # Child sandbox Worker finishes turn 1 and enters ready_for_review.
+    assert {:ok, %{"seq" => reply_seq}} =
+             SalixIM.ConversationServer.append_group_conversation_agent_message(
+               r.group_id,
+               child,
+               shared_worker,
+               %{
+                 "content" => [%{"type" => "text", "text" => "First replica ready."}],
+                 "client_request_id" => "child-worker-r1"
+               }
+             )
+
+    assert {:ok, "ready_for_review"} =
+             SalixIM.ConversationServer.coding_turn_ended(r.group_id, child, reply_seq)
+
+    assert {:ok, %{"status" => "ready_for_review"}} =
+             SalixIM.Conversations.get_group_conversation(r.group_id, child)
+
+    # Parent Task's Worker sends a follow-up to its own child Task. Even though
+    # both Tasks share shared_worker, the follow-up is authored as the child's
+    # delegator (Router), lists the child Worker in recipients, reopens the
+    # child Task to active, and makes the sandbox owe an answer.
+    assert {:ok, send_result} =
+             SalixIM.Provider.call_api(shared_worker, "internal", "internal.send_message", %{
+               "connect_id" => "internal",
+               "tool_call_id" => "parent-followup-1",
+               "tool_context" => round_context(shared_r, parent),
+               "params" => %{
+                 "conversation_id" => child,
+                 "content" => [%{"type" => "text", "text" => "Keep optimizing toward 1:1."}]
+               }
+             })
+
+    assert [%{"agent_id" => ^shared_worker, "role_label" => "worker"}] =
+             send_result["recipients"]
+
+    assert {:ok, %{"status" => "active"} = reopened_child} =
+             SalixIM.Conversations.get_group_conversation(r.group_id, child)
+
+    assert {:ok, followup_message} =
+             SalixIM.Conversations.get_group_conversation_message(
+               r.group_id,
+               child,
+               send_result["message_id"]
+             )
+
+    assert followup_message["agent_id"] == router
+
+    assert {:ok, true} =
+             SalixWeb.StationTasks.worker_owes_answer?(r.group_id, child, shared_worker)
+
+    assert reopened_child["worker_child_task"]["origin_task_conversation_id"] == parent
+
+    # By contrast, a message sent from within the child Task itself still runs
+    # as the child Worker (not the delegator).
+    assert {:ok, child_self_send} =
+             SalixIM.Provider.call_api(shared_worker, "internal", "internal.send_message", %{
+               "connect_id" => "internal",
+               "tool_call_id" => "child-worker-r2",
+               "tool_context" => round_context(shared_r, child),
+               "params" => %{
+                 "conversation_id" => child,
+                 "content" => [%{"type" => "text", "text" => "Updated replica attached."}]
+               }
+             })
+
+    assert {:ok, child_reply} =
+             SalixIM.Conversations.get_group_conversation_message(
+               r.group_id,
+               child,
+               child_self_send["message_id"]
+             )
+
+    assert child_reply["agent_id"] == shared_worker
+
+    assert {:ok, false} =
+             SalixWeb.StationTasks.worker_owes_answer?(r.group_id, child, shared_worker)
+  end
+
   # The Worker's round in its Task, as the runtime gives it: a trusted origin
   # in the Task and the source Message the round answers.
   defp round_context(r, task, nth \\ 0) do
@@ -2591,15 +2998,18 @@ defmodule SalixWeb.CodingSandboxesTest do
       )
 
     %{
-      "trusted_origin" => %{
-        "provider" => "internal",
-        "conversation_kind" => "agent_task",
-        "agent_group_id" => r.group_id,
-        "conversation_id" => task,
-        "message_id" => command["message_id"],
-        "participant_id" => worker["participant_id"]
-      },
-      "source_message_id" => source
+      "acting" => %{
+        "kind" => "person",
+        "origin" => %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "agent_group_id" => r.group_id,
+          "conversation_id" => task,
+          "message_id" => command["message_id"],
+          "participant_id" => worker["participant_id"]
+        },
+        "source_message_id" => source
+      }
     }
   end
 
@@ -2771,11 +3181,13 @@ defmodule SalixWeb.CodingSandboxesTest do
           agent_id: r.agent_id,
           session_id: SalixStore.Ids.new_session_id(),
           role: "worker",
-          trusted_origin: %{
-            "provider" => "internal",
-            "conversation_kind" => "agent_task",
-            "conversation_id" => parent
-          }
+          acting:
+            {:person,
+             %{
+               "provider" => "internal",
+               "conversation_kind" => "agent_task",
+               "conversation_id" => parent
+             }, nil}
         },
         %{"path" => "/loops/main.elf"}
       )
@@ -4869,6 +5281,86 @@ defmodule SalixWeb.CodingSandboxesTest do
 
   test "a Salix start wakes no stopped sandbox whose station took the Task's last Message: its own result",
        %{reservation: r} do
+    took_all_and_stopped!(r)
+
+    # Salix starts again: the station has had all of the Task, so no sandbox starts.
+    forget_other_groups_sessions!(r.group_id)
+    :ok = StationTasks.give_all()
+    settle()
+    assert workload(r).generation == 1
+    assert workload(r).spec["state"] == "stopped"
+    refute_received {:l4es, "POST", _, _, _}
+
+    # A person's next Message, which the station has not had, wakes it.
+    reply!(r, "Now the docs")
+    :ok = StationTasks.appended(r.group_id, "cnv_code")
+    settle()
+    assert workload(r).generation == 2
+  end
+
+  # Each read that decides a Salix start's wake can be turned away while a
+  # node starts and gives every Task at once. That wakes nothing: the giver
+  # asks again once the store answers, and decides then.
+  test "a Salix start that cannot read what its station had wakes nothing until it can",
+       %{reservation: r} do
+    took_all_and_stopped!(r)
+
+    # A person's Message is stored, but its station never took it.
+    reply!(r, "Now the docs")
+
+    Task.fail_reads([:messages_after, :last], :pool_timeout)
+    forget_other_groups_sessions!(r.group_id)
+    :ok = StationTasks.give_all()
+    settle()
+    assert workload(r).generation == 1
+    refute_received {:l4es, "POST", _, _, _}
+
+    Task.answer_reads()
+    settle_after(1_000)
+    assert workload(r).generation == 2
+  end
+
+  test "a Salix start that cannot read the Task's last Message wakes nothing for a notice",
+       %{reservation: r} do
+    took_all_and_stopped!(r)
+
+    # Salix's own notice is the Message the station has not had: no work.
+    {:ok, _} =
+      StationTasks.notice(r.group_id, "cnv_code", r.agent_id, "test", "The sandbox stopped.")
+
+    Task.fail_reads([:last], :pool_timeout)
+    forget_other_groups_sessions!(r.group_id)
+    :ok = StationTasks.give_all()
+    settle()
+    assert workload(r).generation == 1
+
+    Task.answer_reads()
+    settle_after(1_000)
+    assert workload(r).generation == 1
+    refute_received {:l4es, "POST", _, _, _}
+  end
+
+  test "a Salix start that cannot read whether the Task ended wakes nothing for an ended Task",
+       %{reservation: r} do
+    took_all_and_stopped!(r)
+    reply!(r, "Thanks")
+    Task.set_status("completed")
+
+    Task.unreadable(:pool_timeout)
+    forget_other_groups_sessions!(r.group_id)
+    :ok = StationTasks.give_all()
+    settle()
+    assert workload(r).generation == 1
+
+    Task.readable()
+    settle_after(1_000)
+    assert workload(r).generation == 1
+    refute_received {:authorized, _}
+  end
+
+  # The sandbox ran, its station took the Task through the Worker's own
+  # result, and it stopped idle: its station is not connected.
+  defp took_all_and_stopped!(r) do
     :ok = CodingSandboxes.reserve(r)
     due!(r)
     connect!(r)
@@ -4899,20 +5391,7 @@ defmodule SalixWeb.CodingSandboxesTest do
     Station.status(%{"state" => "idle", "pending" => 0, "for_ms" => 3 * 3_600_000})
     assert due!(r).spec["state"] == "stopped"
     {:ok, _device} = Registry.mark_disconnected(workload(r).spec["connector_run_id"])
-
-    # Salix starts again: the station has had all of the Task, so no sandbox starts.
-    forget_other_groups_sessions!(r.group_id)
-    :ok = StationTasks.give_all()
-    settle()
-    assert workload(r).generation == 1
-    assert workload(r).spec["state"] == "stopped"
-    refute_received {:l4es, "POST", _, _, _}
-
-    # A person's next Message, which the station has not had, wakes it.
-    reply!(r, "Now the docs")
-    :ok = StationTasks.appended(r.group_id, "cnv_code")
-    settle()
-    assert workload(r).generation == 2
+    :ok
   end
 
   test "a woken sandbox's run is timed from its station's connection and metered when it stops, as the first was",
@@ -6505,13 +6984,41 @@ defmodule SalixWeb.CodingSandboxesTest do
   end
 
   defp running_shared!(r) do
-    a = plain_shared!(r)
+    a = r |> plain_shared!() |> Map.put(:requester, "usr_member") |> seats!()
     assert :ok = CodingSandboxes.reserve(a)
     due!(a)
     connect!(a)
     due!(a)
     assert workload(a).spec["state"] == "ready"
     a
+  end
+
+  defmodule QuietMetering do
+    @moduledoc "A meter that takes every interval."
+    def meter_vm_interval(_attrs), do: {:ok, :metered}
+  end
+
+  # The Group's organization (its own tenant here) has `limit` always-on
+  # seats, and its time is charged to a billing account through a meter.
+  defp seats!(r, limit \\ 10) do
+    # The app's fee control needs a billing store; a test that asks for one sets its own.
+    if SystemsRuntime.get_env(:salix_web, :vm_authorization_mod) ==
+         SalixWeb.VMAuthorization.BillingCore,
+       do:
+         SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, SalixWeb.VMAuthorization.Noop)
+
+    if is_nil(SystemsRuntime.get_env(:salix_web, :vm_metering_mod)) do
+      SystemsRuntime.put_env(:salix_web, :vm_metering_mod, QuietMetering)
+      on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :vm_metering_mod) end)
+    end
+
+    {:ok, group} = Salix.Control.Groups.get(r.group_id)
+
+    if get_in(group, ["billing_owner", "billing_account_id"]) in [nil, ""],
+      do: billed!(r, "ba_sandbox")
+
+    {:ok, _} = Keepalive.put_limit(r.tenant_id, limit)
+    r
   end
 
   # The intervals metered since the last call, as `{source_key, ms}`.
@@ -6609,11 +7116,12 @@ defmodule SalixWeb.CodingSandboxesTest do
       })
     end
 
-    # Its Task does not run on a member sandbox yet.
-    assert {:error, "Only a Task on a member's shared sandbox" <> _} =
+    # Its Task does not run on a managed sandbox yet.
+    assert {:error, "Only a Task on a managed sandbox" <> _} =
              keepalive.(%{"keepalive" => true}, parent)
 
-    m = shared_member!(%{r | conversation_id: parent})
+    # The member whose sandbox it is grants it.
+    m = %{r | conversation_id: parent} |> shared_member!() |> seats!()
     {:ok, _} = Store.create(Map.put(m, :workspace, "comma:" <> r.group_id))
 
     assert {:ok, %{"keepalive_until" => until, "conversation_id" => ^parent}} =
@@ -6632,10 +7140,87 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert workload(m).spec["keepalive_until"] == nil
   end
 
-  test "an isolated sandbox holds no keepalive", %{reservation: r} do
-    :ok = CodingSandboxes.reserve(r)
-    assert {:error, :not_member_sandbox} = Keepalive.set(r.group_id, r.conversation_id, 30)
-    assert {:error, :invalid_days} = Keepalive.set(r.group_id, r.conversation_id, 31)
+  test "an isolated sandbox holds a keepalive past its idle limit until it stops or expires",
+       %{reservation: r} do
+    r = r |> shared_member!() |> Map.delete(:member_user_id) |> Map.put(:requester, "usr_member")
+    r = %{r | device_id: Store.device_id(r.conversation_id)} |> seats!()
+
+    assert {:error, :no_sandbox} =
+             Keepalive.set(r.group_id, r.conversation_id, 30, actor: "usr_member")
+
+    running!(r)
+
+    assert {:error, :invalid_days} =
+             Keepalive.set(r.group_id, r.conversation_id, 31, actor: "usr_member")
+
+    assert {:ok, %{"keepalive_until" => iso}} =
+             Keepalive.set(r.group_id, r.conversation_id, 4, actor: "usr_member")
+
+    assert is_binary(iso)
+    assert workload(r).spec["keepalive_quota_tenant"] == r.tenant_id
+
+    # Idle well past its limit: the lease holds it, and one notice comes before it expires.
+    Station.status(%{"state" => "idle", "pending" => 0, "for_ms" => 3 * 3_600_000})
+    assert alive_due!(r, 23 * 3_600_000).spec["state"] == "ready"
+    assert keepalive_notices() == []
+    assert alive_due!(r, 2 * 3_600_000).spec["state"] == "ready"
+    assert [_] = keepalive_notices()
+
+    assert %{"occupied" => 1, "workloads" => [%{"kind" => "coding_sandbox"}]} =
+             Keepalive.usage(r.tenant_id)
+
+    assert %{"occupied" => 1} = Keepalive.usage(r.tenant_id)
+
+    # The lease expires: the usual idle limit stops the sandbox and clears it.
+    assert alive_due!(r, 3 * 86_400_000).spec["state"] == "stopped"
+    assert_received {:l4es, "STOP", _, _, _}
+    assert workload(r).spec["keepalive_until"] == nil
+    assert workload(r).spec["keepalive_reminded_for"] == nil
+    assert %{"occupied" => 0} = Keepalive.usage(r.tenant_id)
+
+    assert {:error, :sandbox_not_running} =
+             Keepalive.set(r.group_id, r.conversation_id, 30, actor: "usr_member")
+  end
+
+  test "an isolated sandbox's stop clears its lease, and an operator's release lets it stop",
+       %{reservation: r} do
+    r = r |> shared_member!() |> Map.delete(:member_user_id) |> Map.put(:requester, "usr_member")
+    r = %{r | device_id: Store.device_id(r.conversation_id)} |> seats!()
+    running!(r)
+    assert {:ok, _} = Keepalive.set(r.group_id, r.conversation_id, 30, actor: "usr_member")
+    id = workload(r).id
+    assert {:error, :not_found} = Keepalive.release_workload("tnt_other", id)
+    assert {:ok, 1} = Keepalive.release_workload(r.tenant_id, id)
+    assert workload(r).spec["keepalive_until"] == nil
+    idle_stop!(r, 60_000)
+
+    # A lease on the next run is cleared by that run's stop too.
+    reply!(r, "go on")
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    due!(r)
+    connect!(r)
+    assert {:ok, _} = Keepalive.set(r.group_id, r.conversation_id, 30, actor: "usr_member")
+    Task.set_status(r.conversation_id, "completed")
+    CodingSandboxes.task_status(r.group_id, r.conversation_id, "completed")
+    assert due!(r).spec["state"] == "ended"
+    assert workload(r).spec["keepalive_until"] == nil
+  end
+
+  test "an isolated sandbox lost while leased tells its Task the lease is gone", %{reservation: r} do
+    r = r |> shared_member!() |> Map.delete(:member_user_id) |> Map.put(:requester, "usr_member")
+    r = %{r | device_id: Store.device_id(r.conversation_id)} |> seats!()
+    running!(r)
+    assert {:ok, _} = Keepalive.set(r.group_id, r.conversation_id, 30, actor: "usr_member")
+    Answers.push({"GET", sandbox_path(r)}, 200, %{"state" => "lost"})
+    assert due!(r).spec["state"] == "lost"
+    assert workload(r).spec["keepalive_until"] == nil
+    due!(r)
+
+    assert [_] =
+             Enum.filter(
+               Task.messages(),
+               &String.contains?(&1["content"], "Any keepalive on this sandbox was released")
+             )
   end
 
   test "a shared Session that only waits stops at 2 hours of one wait unless it holds a keepalive",
@@ -6938,6 +7523,339 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert_received {:l4es, "STOP", _, _, _}
     assert [{_, 900_000}, {_, 120_000}] = metered_segments()
     assert workload(a).spec["keepalive_until"] == nil
+  end
+
+  defmodule UnlimitedBilling do
+    @moduledoc "A fee control whose account is recorded at no charge (`allowed_unlimited`)."
+    def authorize_vm(attrs) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:salix_web, :coding_test_pid),
+        {:authorized, attrs}
+      )
+
+      if attrs[:require_metered], do: SalixWeb.VMAuthorization.metered_refusal(), else: :ok
+    end
+  end
+
+  defmodule GrantPendingBilling do
+    @moduledoc "A fee control whose organization pool waits for its month's grant."
+    def authorize_vm(_attrs), do: {:error, :pool_grant_pending}
+  end
+
+  test "a grant takes a seat of the organization, by a manager, charged to credits; others hold none",
+       %{reservation: r} do
+    a = running_shared!(r)
+    set = fn opts -> Keepalive.set(a.group_id, a.conversation_id, 30, opts) end
+
+    quota = fn answer ->
+      SystemsRuntime.put_env(:salix_web, :coding_test_quota_tenants, %{a.group_id => answer})
+    end
+
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :coding_test_quota_tenants) end)
+
+    # A personal Workspace or a privacy Swarm keeps nothing running; a release is always taken.
+    quota.({:denied, :keepalive_enterprise_only})
+    assert {:error, :keepalive_enterprise_only} = set.([])
+    quota.({:denied, :keepalive_disallowed_in_privacy_swarm})
+    assert {:error, :keepalive_disallowed_in_privacy_swarm} = set.([])
+
+    assert {:ok, %{"keepalive_until" => nil}} =
+             Keepalive.set(a.group_id, a.conversation_id, false)
+
+    # A Team Workspace in a tenant of its own takes its organization's seats and sandbox limit.
+    org = "tnt_org_" <> SystemsRuntime.Proc.uuid()
+    quota.({:ok, org})
+    assert {:error, {:keepalive_limit_reached, 0}} = set.([])
+    {:ok, _} = Keepalive.put_limit(org, 1)
+    {:ok, _} = SalixWeb.L4ES.put_sandbox_limit(org, 7)
+    assert SalixWeb.L4ES.max_sandboxes(a.tenant_id, a.group_id) == 7
+
+    assert {:error, :keepalive_forbidden} = set.(actor: "usr_viewer")
+    assert {:error, :keepalive_forbidden} = set.(actor: "usr_stranger")
+    assert {:ok, _} = set.([])
+    assert workload(a).spec["keepalive_quota_tenant"] == org
+
+    assert %{"limit" => 1, "occupied" => 1, "workloads" => [%{"task_count" => 1} = seat]} =
+             Keepalive.usage(org)
+
+    assert seat["group_id"] == a.group_id
+    assert %{"occupied" => 0} = Keepalive.usage(a.tenant_id)
+
+    # The time must be charged to credits from the grant on.
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, UnlimitedBilling)
+    assert {:error, :keepalive_requires_metered_billing} = set.([])
+    assert_received {:authorized, %{require_metered: true, entrypoint: "sandbox_keepalive_grant"}}
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, GrantPendingBilling)
+    assert {:error, :pool_grant_pending} = set.([])
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+    assert {:error, {:billing_unavailable, %{reason: "insufficient_credits"}}} = set.([])
+    SystemsRuntime.delete_env(:salix_web, :vm_authorization_mod)
+    meter = SystemsRuntime.get_env(:salix_web, :vm_metering_mod)
+    SystemsRuntime.delete_env(:salix_web, :vm_metering_mod)
+    assert {:error, :keepalive_metering_unconfigured} = set.([])
+    SystemsRuntime.put_env(:salix_web, :vm_metering_mod, meter)
+    billed!(a, nil)
+    assert {:error, :keepalive_requires_metered_billing} = set.([])
+    billed!(a, "ba_sandbox")
+
+    # The operator releases the sandbox's leases within its organization only.
+    assert {:error, :not_found} = Keepalive.release_workload(a.tenant_id, workload(a).id)
+    assert {:ok, 1} = Keepalive.release_workload(org, workload(a).id)
+    assert %{"occupied" => 0} = Keepalive.usage(org)
+
+    # A Collaborative Task Group's sandbox runs for its Task only.
+    {:ok, _} = Salix.Control.Groups.update(a.group_id, %{"purpose" => "collaboration"})
+    assert {:error, :keepalive_not_supported_in_collaboration} = set.([])
+  end
+
+  test "a sandbox holding a seat loses its leases once its time is not charged to credits, and runs on; a pool waiting for its grant changes nothing",
+       %{reservation: r} do
+    a = running_shared!(r)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    Station.status(a.conversation_id, %{"state" => "running", "pending" => 0, "for_ms" => 0})
+
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, GrantPendingBilling)
+    assert alive_due!(a, 16 * @min).spec["state"] == "ready"
+    assert is_integer(workload(a).spec["keepalive_until"])
+
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, UnlimitedBilling)
+    assert alive_due!(a, 16 * @min).spec["state"] == "ready"
+    assert_received {:authorized, %{entrypoint: "sandbox_keepalive", require_metered: true}}
+    refute_received {:l4es, "STOP", _, _, _}
+    assert workload(a).spec["keepalive_until"] == nil
+    assert %{"occupied" => 0} = Keepalive.usage(a.tenant_id)
+
+    # The next check asks without a seat, and the work goes on.
+    assert alive_due!(a, 16 * @min).spec["state"] == "ready"
+    assert_received {:authorized, %{entrypoint: "sandbox_keepalive", require_metered: false}}
+  end
+
+  test "a Worker's keepalive is its Task requester's, read from the Task a product made; a manager's grant renews only while they manage",
+       %{reservation: r} do
+    %{r: r, router: router} = worker_in_task!(r)
+    r = r |> shared_member!() |> seats!()
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :coding_test_admin_demoted) end)
+
+    SystemsRuntime.put_env(:salix_web, :station_tasks,
+      conversations: ProductTasks,
+      connector: Station
+    )
+
+    create = fn key, context ->
+      {:ok, %{"conversation_id" => id}} =
+        SalixIM.TaskPlacement.create_task_conversation(
+          r.group_id,
+          router,
+          %{
+            "content" => "Watch the queue",
+            "client_request_id" => key,
+            "runs_on" => %{"kind" => "sandbox"}
+          },
+          context
+        )
+
+      id
+    end
+
+    # What the Worker API asks for its own Task (`internal.task.keepalive`).
+    keepalive = fn task, days -> Keepalive.set(r.group_id, task, days) end
+
+    # An admin's own Task: its sandbox names no requester; the Task does.
+    by_admin = create.("by-admin", %{requester_user_id: "usr_admin"})
+
+    assert %{kind: "coding_sandbox", spec: %{"requester" => nil}} =
+             workload(%{r | conversation_id: by_admin})
+
+    assert {:ok, %{"keepalive_until" => until}} = keepalive.(by_admin, 30)
+    assert is_binary(until)
+
+    by_user = create.("by-user", %{requester_user_id: "usr_plain"})
+    assert {:error, :keepalive_forbidden} = keepalive.(by_user, 30)
+
+    # A Task whose owner comes from its parent (its sandbox's requester too)
+    # names no protected requester: only a manager's explicit grant.
+    {:ok, %{"conversation_id" => child}} =
+      SalixIM.TaskPlacement.create_task_conversation(r.group_id, router, %{
+        "content" => "Keep the preview up",
+        "client_request_id" => "child-of-admin",
+        "runs_on" => %{"kind" => "sandbox"},
+        "owner_user_id" => "usr_admin"
+      })
+
+    assert %{kind: "coding_sandbox", spec: %{"requester" => "usr_admin"}} =
+             workload(%{r | conversation_id: child})
+
+    assert {:error, :keepalive_forbidden} = keepalive.(child, 30)
+    assert {:ok, _} = Keepalive.set(r.group_id, child, 30, actor: "usr_admin")
+
+    # Who asked is written when the Task is made; an owner written later does not grant.
+    SystemsRuntime.put_env(:salix_web, :coding_test_task_owner, "usr_admin")
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :coding_test_task_owner) end)
+    assert {:error, :keepalive_forbidden} = keepalive.(by_user, 30)
+    SystemsRuntime.delete_env(:salix_web, :coding_test_task_owner)
+
+    # A Task asked for in a chat whose person maps to no one: only a
+    # manager's explicit grant, which its Worker then renews.
+    from_chat = create.("from-chat", %{})
+    chat = %{r | conversation_id: from_chat}
+    assert {:error, :keepalive_forbidden} = keepalive.(from_chat, 30)
+
+    # An owner written later names no one either.
+    SystemsRuntime.put_env(:salix_web, :coding_test_task_owner, "usr_admin")
+    assert {:error, :keepalive_forbidden} = keepalive.(from_chat, 30)
+    SystemsRuntime.delete_env(:salix_web, :coding_test_task_owner)
+
+    assert {:error, :keepalive_forbidden} =
+             Keepalive.set(r.group_id, from_chat, 30, actor: "usr_plain")
+
+    assert {:ok, _} = Keepalive.set(r.group_id, from_chat, 30, actor: "usr_admin")
+    assert workload(chat).spec["keepalive_authorized_by"] == "usr_admin"
+    SystemsClock.advance(60_000)
+    assert {:ok, _} = keepalive.(from_chat, 7)
+    assert workload(chat).spec["keepalive_authorized_by"] == "usr_admin"
+
+    SystemsRuntime.put_env(:salix_web, :coding_test_admin_demoted, true)
+    assert {:error, :keepalive_forbidden} = keepalive.(from_chat, 30)
+    SystemsRuntime.put_env(:salix_web, :coding_test_admin_demoted, false)
+
+    # A release forgets who granted it: the Worker cannot set it again alone.
+    assert {:ok, %{"keepalive_until" => nil}} = keepalive.(from_chat, false)
+    assert workload(chat).spec["keepalive_authorized_by"] == nil
+    assert {:error, :keepalive_forbidden} = keepalive.(from_chat, 30)
+  end
+
+  test "a shared Task that fails loses its lease, and a reply does not bring it back",
+       %{reservation: r} do
+    plain = running_shared!(r)
+    id = SalixStore.Ids.new_conversation_id()
+    a = shared_repo(plain, id, "api", "comma/a")
+    SystemsRuntime.put_env(:salix_web, :coding_github, NoGitHub)
+    assert :ok = CodingSandboxes.reserve(a)
+    assert {:ok, %{"keepalive_until" => until}} = Keepalive.set(a.group_id, id, 30)
+    assert is_binary(until)
+    SystemsClock.advance(1_000)
+    assert due!(a).spec["attachment_status"] == "failed"
+    assert workload(a).spec["keepalive_until"] == nil
+    assert %{"occupied" => 0} = Keepalive.usage(a.tenant_id)
+
+    SystemsRuntime.put_env(:salix_web, :coding_github, GitHub)
+    reply!(a)
+    CodingSandboxes.appended(a.group_id, id)
+    assert workload(a).spec["keepalive_until"] == nil
+    assert %{"occupied" => 0} = Keepalive.usage(a.tenant_id)
+  end
+
+  test "an isolated sandbox claimed for an idle stop grants no lease in that run, and its check finishes the stop",
+       %{reservation: r} do
+    r = r |> shared_member!() |> Map.delete(:member_user_id) |> Map.put(:requester, "usr_member")
+    r = %{r | device_id: Store.device_id(r.conversation_id)} |> seats!()
+    running!(r)
+    w = workload(r)
+    assert {:ok, _} = Store.claim_idle_stop(w.id, w.generation, &Keepalive.held?/1)
+
+    assert {:error, :sandbox_unavailable} =
+             Keepalive.set(r.group_id, r.conversation_id, 30, actor: "usr_member")
+
+    # However long the stop takes, the run grants nothing; its check stops it.
+    SystemsClock.advance(10 * @min)
+
+    assert {:error, :sandbox_unavailable} =
+             Keepalive.set(r.group_id, r.conversation_id, 30, actor: "usr_member")
+
+    assert due!(r).spec["state"] == "stopped"
+    assert_received {:l4es, "STOP", _, _, _}
+    assert workload(r).spec["stopping_for_idle"] == nil
+
+    reply!(r, "go on")
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    due!(r)
+    connect!(r)
+    assert {:ok, _} = Keepalive.set(r.group_id, r.conversation_id, 30, actor: "usr_member")
+  end
+
+  test "a check that finds an earlier run's time unmetered leaves the next run and its lease alone",
+       %{reservation: r} do
+    r = r |> shared_member!() |> Map.delete(:member_user_id) |> Map.put(:requester, "usr_member")
+    r = %{r | device_id: Store.device_id(r.conversation_id)} |> seats!()
+    running!(r)
+    earlier = workload(r)
+    idle_stop!(r, @min)
+
+    # The next run is still starting, and already holds a lease.
+    reply!(r, "go on")
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert %{generation: next, spec: %{"state" => "starting"}} = due!(r)
+    assert next == earlier.generation + 1
+    assert {:ok, _} = Keepalive.set(r.group_id, r.conversation_id, 30, actor: "usr_member")
+
+    # The earlier run's 15-minute check answers only now: it ends there.
+    SystemsClock.advance(16 * @min)
+
+    assert {:stale, ^earlier} =
+             Keepalive.settle(earlier, fn _w, _fun -> :error end, fn _spec, _owner ->
+               SalixWeb.VMAuthorization.metered_refusal()
+             end)
+
+    assert %{generation: ^next, spec: %{"state" => "starting"} = spec} = workload(r)
+    assert is_integer(spec["keepalive_until"])
+  end
+
+  test "a grant fails closed when the product cannot name the organization; the sandbox limit falls back to the Group's tenant",
+       %{reservation: r} do
+    a = running_shared!(r)
+    {:ok, _} = SalixWeb.L4ES.put_sandbox_limit(a.tenant_id, 3)
+    SystemsRuntime.put_env(:salix_web, :coding_test_quota_tenants, %{a.group_id => :raise})
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :coding_test_quota_tenants) end)
+
+    assert capture_log(fn ->
+             assert {:error, :quota_tenant_unavailable} =
+                      Keepalive.set(a.group_id, a.conversation_id, 30)
+
+             assert SalixWeb.L4ES.max_sandboxes(a.tenant_id, a.group_id) == 3
+           end) =~ "quota tenant was not read"
+  end
+
+  test "a Task's lease is set and released only through its own Group, within the seats that hold it",
+       %{reservation: r} do
+    a = running_shared!(r)
+    {:ok, other} = Salix.Control.Groups.create(%{"name" => "Other"}, a.tenant_id)
+    assert {:error, :no_sandbox} = Keepalive.set(other["group_id"], a.conversation_id, 30)
+    assert {:ok, _} = Keepalive.set(a.group_id, a.conversation_id, 30)
+    assert %{"limit" => 10} = Keepalive.limit(a.tenant_id)
+
+    assert {:error, :no_sandbox} =
+             Keepalive.release_task(a.tenant_id, other["group_id"], a.conversation_id)
+
+    assert {:error, :not_found} =
+             Keepalive.release_task("tnt_elsewhere", a.group_id, a.conversation_id)
+
+    assert {:ok, %{"keepalive_until" => nil}} =
+             Keepalive.release_task(a.tenant_id, a.group_id, a.conversation_id)
+
+    assert %{"occupied" => 0} = Keepalive.usage(a.tenant_id)
+  end
+
+  test "a sandbox without a lease runs on whatever route its time takes", %{reservation: r} do
+    billed!(r, "ba_sandbox")
+    ledger!()
+    running!(r)
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, UnlimitedBilling)
+    assert alive_due!(r, 16 * @min).spec["state"] == "ready"
+    assert_received {:authorized, %{entrypoint: "sandbox_keepalive", require_metered: false}}
+  end
+
+  test "a billed segment stays queued while no meter is configured, and is metered once one is",
+       %{reservation: r} do
+    billed!(r, "ba_sandbox")
+    ready = running!(r)
+    alive_due!(r, 16 * @min)
+    assert [%{"from" => ^ready}] = workload(r).spec["pending_meters"]
+
+    ledger!()
+    SystemsClock.advance(31_000)
+    CodingSandboxes.check_due()
+    assert [{_, 900_000}] = metered_segments()
+    assert workload(r).spec["pending_meters"] == nil
   end
 
   defmodule BillingRaises do

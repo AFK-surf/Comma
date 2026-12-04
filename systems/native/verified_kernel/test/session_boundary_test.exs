@@ -1090,8 +1090,11 @@ defmodule SalixVerifiedKernel.SessionBoundaryTest do
 
     phase = {:repair_required, 0}
 
-    assert {%{"status" => "not_settled", "reason" => "repair_required"}, []} =
+    assert {%{"status" => "not_settled", "reason" => "repair_required", "guidance" => guidance},
+            []} =
              Session.query(session, :output_preparation, {phase, "done"})
+
+    assert is_binary(guidance) and guidance =~ "clean tool call"
 
     assert {:ok, repair, _, plan} =
              Session.query(session, :finish_output, {[], assistant, 1, phase, true, unsettled})

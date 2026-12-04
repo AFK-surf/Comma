@@ -700,7 +700,11 @@ defmodule Comma.Recommendations do
     # A row that gave way leaves no prompt behind: clients reject a briefing
     # with a prompt nothing refers to.
     referenced = prompt_ids(Map.delete(snapshot, "prompts"))
-    update_present(snapshot, "prompts", &Map.take(&1, referenced))
+
+    snapshot
+    |> update_present("prompts", &Map.take(&1, referenced))
+    |> update_present("origins", &Map.take(&1, referenced))
+    |> update_present("briefs", &Map.take(&1, referenced))
   end
 
   @doc "Whether the member dismissed this source item."
@@ -766,7 +770,11 @@ defmodule Comma.Recommendations do
       end)
 
     referenced = prompt_ids(Map.delete(snapshot, "prompts"))
-    update_present(snapshot, "prompts", &Map.take(&1, referenced))
+
+    snapshot
+    |> update_present("prompts", &Map.take(&1, referenced))
+    |> update_present("origins", &Map.take(&1, referenced))
+    |> update_present("briefs", &Map.take(&1, referenced))
   end
 
   defp update_present(map, key, fun),

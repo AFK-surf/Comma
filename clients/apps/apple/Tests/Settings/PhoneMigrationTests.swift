@@ -99,6 +99,15 @@ import CommaCore
         XCTAssertTrue(h.core.calls("voice.setPreferences").isEmpty)
     }
 
+    func testSwarmRequestRefusalsAreWordsNotTheServersCode() {
+        let whitelist = PhoneSendRequestView.swarmRefusal(CoreError(code: "inbound_whitelist_denied", message: "inbound_whitelist_denied", status: 403))
+        XCTAssertEqual(whitelist, String(localized: "cft_swarm_request_whitelist_denied"))
+        XCTAssertNotEqual(whitelist, "cft_swarm_request_whitelist_denied", "the catalog has words for it")
+        XCTAssertEqual(PhoneSendRequestView.swarmRefusal(CoreError(code: "forbidden", message: "forbidden", status: 403)),
+                       String(localized: "cft_swarm_request_forbidden"))
+        XCTAssertNil(PhoneSendRequestView.swarmRefusal(CoreError(code: "rate_limited", message: "Too many", status: 429)))
+    }
+
     func testRepositoryOwnerKeepsAvatarAndAllowsMissingPhoto() throws {
         let url = "https://avatars.githubusercontent.com/u/2?v=4"
         let owner = try XCTUnwrap(PhoneRepositoryOwner(["login": "AFK-surf", "kind": "organization", "avatarUrl": url] as NSDictionary))

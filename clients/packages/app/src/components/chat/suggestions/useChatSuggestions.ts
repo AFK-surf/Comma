@@ -6,6 +6,11 @@ import type { ConversationViewState } from "../composer/conversationDraft";
 import { TASK_RUN_BLOCKED } from "../tasks/taskRunSwitch";
 
 const noSuggestions: readonly ChatSuggestion[] = [];
+const NON_REPLY_MESSAGE_TYPES = new Set([
+  TASK_RUN_BLOCKED,
+  "sandbox_notice",
+  "cloud_vm_notice",
+]);
 
 export type ChatSuggestionsState = {
   clear: () => void;
@@ -85,7 +90,8 @@ function settledReplyId(messages: readonly ChatMessage[]): string | undefined {
     newest.actorType === "system" ||
     newest.brief ||
     newest.routerRequest ||
-    newest.messageType === TASK_RUN_BLOCKED ||
+    (newest.messageType !== undefined &&
+      NON_REPLY_MESSAGE_TYPES.has(newest.messageType)) ||
     newest.parts?.some(
       (part) =>
         part.kind === "question" &&

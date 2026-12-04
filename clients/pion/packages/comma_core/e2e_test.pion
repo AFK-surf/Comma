@@ -1,0 +1,506 @@
+// End-to-end runs of the core through `FakeHost` (the host, Main's credential store and gate, the server's scripted
+// answers, the test clock): sign-in, workspaces, history, sending with a streamed reply, stop and retry, Tasks and
+// Home, a 401 under one lease, and sign-out. No network, no sleep.
+
+import "comma_protocol"
+import "json"
+
+let GROUP : String = "g_1"
+let WS : String = "ws_1"
+let CONV : String = "cnv_1"
+
+fn session_json(session : String, bearer : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"token\":\"" + bearer +
+  "\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"
+}
+
+fn probe_json(session : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"
+}
+
+let WORKSPACES : String = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"
+let BOOTSTRAP : String = "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"
+let PROFILE : String = "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"zh\"}"
+
+fn msg(id : String, seq : Int, actor : String, text : String, crid : String) -> String {
+  let cr = if crid == "" { "" } else { ",\"client_request_id\":\"" + crid + "\"" }
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"" + actor +
+  "\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + cr + "}"
+}
+
+fn phase(h : FakeHost) -> String {
+  h.core.session().phase_name()
+}
+
+// Answers the account's first reads (profile, workspaces, bootstrap) and the Task list.
+fn answer_account(h : FakeHost) -> Unit {
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP), "bootstrap asked")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS), "task list asked")
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "task stream opened")
+}
+
+let TASKS : String = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_review\",\"kind\":\"agent_task\",\"status\":\"needs_review\",\"title\":\"Review the deck\",\"updated_at\":30},{\"group_id\":\"g_1\",\"id\":\"t_run\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Write the report\",\"updated_at\":20},{\"group_id\":\"g_1\",\"id\":\"t_done\",\"kind\":\"agent_task\",\"status\":\"completed\",\"title\":\"Old\",\"updated_at\":10},{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"title\":\"Chat\"}]}"
+
+// Signs in by email code on a fresh device and answers the account's reads.
+fn signed_in_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  debug_assert(phase(h) == "signed_out", "a fresh device is signed out")
+  h.cmd(CoreCmd::RequestEmailCode(" Lin@Example.com "))
+  debug_assert(phase(h) == "authenticating", "authenticating")
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login asked")
+  debug_assert(h.core.auth().awaiting_code, "asks for the code")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify asked")
+  debug_assert(phase(h) == "signed_in", "signed in")
+  answer_account(h)
+  h
+}
+
+test "e2e: email sign-in, gate and lease, bearer never reaches the core" {
+  let h = signed_in_host()
+  let s = h.core.session()
+  debug_assert(s.generation == 1, "the lease opened once")
+  match (h.gate(), h.core.lease()) {
+    (Some(g), Some(l)) => debug_assert(comma_protocol::lease_eq(g, l) && l.session_id == "s_1", "gate told the lease")
+    _ => debug_assert(false, "gate open")
+  }
+  debug_assert(h.active_bearer() == Some("bearer-1"), "Main keeps the bearer")
+  for body in h.core_saw {
+    debug_assert(!body.contains("bearer-1"), "no bearer in what the core read")
+  }
+  // Login body: email trimmed and lowered, platform named (electron-lifecycle.ts:471).
+  for r in h.sent {
+    if r.req.path == "/v1/comma/auth/email/login" {
+      debug_assert(r.req.body == Some("{\"email\":\"lin@example.com\",\"platform\":\"electron\"}"), "login body")
+    }
+    if r.req.path == "/v1/comma/me/profile" {
+      debug_assert(r.authorization == Some("Bearer bearer-1"), "the server sees the bearer the host attached")
+      debug_assert(comma_protocol::header_value(r.req.headers, "x-comma-client") == Some("electron/macos/0.1.0-test"), "client header")
+    }
+  }
+  debug_assert(h.core.profile().is_some(), "profile")
+  debug_assert(h.core.current_workspace() == Some(WS), "the onboarding workspace is current")
+}
+
+test "e2e: a wrong code keeps the attempt; the right one signs in" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("000000"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 400, "{\"error\":\"invalid_verification_code\"}")
+  debug_assert(phase(h) == "authenticating", "still signing in")
+  debug_assert(h.core.auth().error == Some("invalid_challenge") && h.core.auth().awaiting_code, "error shown, code asked again")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1"))
+  debug_assert(phase(h) == "signed_in", "signed in")
+}
+
+test "e2e: auth requests are given up after 5 s on the test clock" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  h.advance(4999L)
+  debug_assert(phase(h) == "authenticating", "still waiting at 4.999 s")
+  h.advance(1L)
+  debug_assert(phase(h) == "signed_out", "given up at 5 s")
+  debug_assert(h.core.auth().error == Some("network_unavailable"), "network_unavailable")
+  // The late answer changes nothing.
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_late\"}")
+  debug_assert(!h.core.auth().awaiting_code, "late answer dropped")
+}
+
+test "e2e: Google sign-in through the loopback window, then linking by code" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::SignInWithGoogle)
+  let _ = h.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"ga_1\",\"client_id\":\"cid\",\"nonce\":\"n1\",\"platform\":\"electron\"}")
+  debug_assert(h.google_windows.length() == 1 && h.google_windows[0].1 == "cid" && h.google_windows[0].2 == "n1", "window opened for the server's client and nonce")
+  debug_assert(h.grant_google("code-1"), "granted")
+  match h.find("POST", "/v1/comma/auth/google") {
+    Some(r) => {
+      let body = r.req.body.unwrap_or("")
+      debug_assert(body.contains("\"authorization_code\":\"code-1\"") && body.contains("\"code_verifier\":\"verifier-1\"") && body.contains("\"nonce\":\"n1\""), body)
+    }
+    None => debug_assert(false, "completion asked")
+  }
+  let _ = h.respond("POST", "/v1/comma/auth/google", 200, "{\"status\":\"otp_required\",\"challenge_id\":\"lk_1\",\"email\":\"lin@example.com\"}")
+  debug_assert(h.core.auth().awaiting_code && h.core.auth().kind == "google", "link code asked")
+  debug_assert(h.google_done.length() == 1 && h.google_done[0].1, "window told it went through")
+  h.cmd(CoreCmd::VerifyGoogleLink("654321"))
+  let _ = h.respond("POST", "/v1/comma/auth/google/link/verify", 200, session_json("s_g", "bearer-g"))
+  debug_assert(phase(h) == "signed_in", "signed in")
+  debug_assert(h.active_bearer() == Some("bearer-g"), "committed")
+}
+
+test "e2e: warm start shows the stored session at once, then the server confirms it" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set("acct:u_1:workspaces", WORKSPACES)
+  h.store.set("acct:u_1:current_ws", WS)
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(phase(h) == "signed_in", "signed in from the store before the probe")
+  debug_assert(h.core.workspaces().length() == 1 && h.core.current_workspace() == Some(WS), "cached workspaces shown on a cold start")
+  match h.find("GET", "/v1/comma/auth/session") {
+    Some(r) => debug_assert(r.authorization == Some("Bearer bearer-0") && r.req.lease.is_none(), "probe by credential reference")
+    None => debug_assert(false, "probe")
+  }
+  let rev = h.core.session().revision
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, probe_json("s_0"))
+  debug_assert(h.core.session().generation == 1 && h.core.session().revision > rev, "same session: same lease generation")
+}
+
+test "e2e: a probe that finds no server keeps the session and re-probes at 1, 3, 10, 30 s" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  let _ = h.fail("GET", "/v1/comma/auth/session", "offline")
+  debug_assert(phase(h) == "signed_in", "a temporary outage does not sign out")
+  h.advance(999L)
+  debug_assert(!h.has_request("GET", "/v1/comma/auth/session"), "not before 1 s")
+  h.advance(1L)
+  debug_assert(h.fail("GET", "/v1/comma/auth/session", "offline"), "re-probed at 1 s")
+  h.advance(3000L)
+  debug_assert(h.fail("GET", "/v1/comma/auth/session", "offline"), "re-probed at +3 s")
+  h.advance(10000L)
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "re-probed at +10 s")
+  debug_assert(phase(h) == "signed_out", "a 401 ends it")
+  debug_assert(h.active_bearer().is_none(), "credential invalidated")
+}
+
+test "e2e: history, send with an optimistic row, SSE draft streaming, and the canonical reply" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=50", 200, "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "," + msg("m2", 2, "agent", "hello", "") + "],\"has_older\":true}"), "history page")
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/cnv_1/events?message_limit=24", 200, ""), "events stream with after_seq")
+  match h.core.chat_view(CONV) {
+    Some(v) => debug_assert(v.rows.length() == 2 && v.has_older && v.live, "history shown, live")
+    None => debug_assert(false, "chat")
+  }
+  // The stream's first snapshot authorizes drafts.
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/cnv_1/events", "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+  h.cmd(CoreCmd::SetComposer(CONV, "  write a poem  "))
+  h.cmd(CoreCmd::Send(CONV))
+  let crid = match h.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages?message_limit=24") {
+    Some(r) => {
+      let body = r.req.body.unwrap_or("")
+      debug_assert(body.contains("\"message\":{\"type\":\"text\",\"text\":\"write a poem\"}") && body.contains("\"client_timezone\":\"Asia/Shanghai\""), body)
+      match json::parse(body) {
+        Ok(j) => j.get_str("client_request_id").unwrap_or("")
+        Err(_) => ""
+      }
+    }
+    None => {
+      debug_assert(false, "send")
+      ""
+    }
+  }
+  match h.core.chat_view(CONV) {
+    Some(v) => {
+      debug_assert(v.composer == "", "composer cleared")
+      match v.rows[v.rows.length() - 1] {
+        ChatRow::Outgoing(s) => debug_assert(s.text == "write a poem", "optimistic row")
+        _ => debug_assert(false, "optimistic row last")
+      }
+    }
+    None => ()
+  }
+  let _ = h.respond("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"title\":\"Chat\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m3\",\"messages\":[" + msg("m3", 3, "user", "write a poem", crid) + "]}")
+  // Draft frames split across chunks.
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  let _ = h.stream_push(path, "event: message_draft_started\ndata: {\"type\":\"message_draft_started\",\"draft_id\":\"d1\",\"response_key\":\"k1\",\"revision\":0,\"source_message_ids\":[\"m3\"],\"text\":\"Roses\"}\n")
+  let _ = h.stream_push(path, "\nevent: message_draft_delta\ndata: {\"type\":\"message_draft_delta\",\"draft_id\":\"d1\",\"response_key\":\"k1\",\"revision\":1,\"delta\":\" are red\",\"source_message_ids\":[\"m3\"],\"text\":\"Roses are red\"}\n\n")
+  match h.core.chat_view(CONV) {
+    Some(v) => {
+      debug_assert(v.rows.length() == 4, "3 messages + draft (the pending copy landed)")
+      match v.rows[3] {
+        ChatRow::Draft(d) => debug_assert(d.text == "Roses are red", "draft text streamed")
+        _ => debug_assert(false, "draft row")
+      }
+    }
+    None => ()
+  }
+  // The reply lands: the stream restarts and its snapshot brings the canonical message.
+  let _ = h.stream_push(path, "event: message_created\ndata: {\"type\":\"message_created\",\"role\":\"assistant\",\"message_id\":\"m4\"}\n\n")
+  debug_assert(h.stream_accept(path + "?message_limit=24&after_seq=3", 200, ""), "reopened after the newest seq")
+  let _ = h.stream_push(path, "data: {\"type\":\"snapshot\",\"after_seq\":3,\"messages\":[" + msg("m4", 4, "agent", "Roses are red, violets are blue", "") + "]}\n\n")
+  match h.core.chat_view(CONV) {
+    Some(v) => {
+      debug_assert(v.rows.length() == 4, "4 canonical rows, no draft")
+      match v.rows[3] {
+        ChatRow::Message(m) => debug_assert(m.text() == "Roses are red, violets are blue", "canonical reply")
+        _ => debug_assert(false, "message")
+      }
+    }
+    None => ()
+  }
+  // Older history pages in before the oldest seq.
+  h.cmd(CoreCmd::LoadOlder(CONV))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=50&before=1", 200, "{\"data\":[" + msg("m0", 0, "user", "older", "") + "],\"has_older\":false}"), "older page by seq")
+  match h.core.chat_view(CONV) {
+    Some(v) =>
+    match v.rows[0] {
+      ChatRow::Message(m) => debug_assert(m.message_id == "m0" && !v.has_older, "older first")
+      _ => debug_assert(false, "older row")
+    }
+    None => ()
+  }
+}
+
+test "e2e: a failed send is retried under the same client_request_id; the server makes one message" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.cmd(CoreCmd::SetComposer(CONV, "ping"))
+  h.cmd(CoreCmd::Send(CONV))
+  let first = match h.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+  // No answer within 30 s: the send fails and stays shown with a retry.
+  h.advance(30000L)
+  let crid = match h.core.chat_view(CONV) {
+    Some(v) =>
+    match v.rows[v.rows.length() - 1] {
+      ChatRow::Outgoing(s) =>
+      match s.status {
+        SendStatus::Failed(code) => {
+          debug_assert(code == "timeout", "timed out")
+          s.client_request_id
+        }
+        _ => ""
+      }
+      _ => ""
+    }
+    None => ""
+  }
+  debug_assert(crid != "", "failed send kept")
+  h.cmd(CoreCmd::RetrySend(CONV, crid))
+  match h.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("") == first, "the same request again (idempotent)")
+    None => debug_assert(false, "retried")
+  }
+  let _ = h.respond("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"title\":\"Chat\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m9\",\"messages\":[" + msg("m9", 9, "user", "ping", crid) + "]}")
+  match h.core.chat_view(CONV) {
+    Some(v) => {
+      let mut outgoing = 0
+      for row in v.rows {
+        match row {
+          ChatRow::Outgoing(_) => outgoing = outgoing + 1
+          _ => ()
+        }
+      }
+      debug_assert(outgoing == 0 && v.rows.length() == 1, "one message, no pending copy")
+    }
+    None => ()
+  }
+}
+
+test "e2e: stop hides the draft and closes the stream; a broken stream reconnects with backoff" {
+  let h = signed_in_host()
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "]}")
+  let _ = h.stream_accept(path, 200, "")
+  let _ = h.stream_push(path, "data: {\"type\":\"snapshot\"}\n\n")
+  let _ = h.stream_push(path, "data: {\"type\":\"message_draft_started\",\"draft_id\":\"d\",\"response_key\":\"k\",\"source_message_ids\":[\"m1\"],\"text\":\"thinking\"}\n\n")
+  h.cmd(CoreCmd::StopReply(CONV))
+  match h.core.chat_view(CONV) {
+    Some(v) => debug_assert(v.rows.length() == 1 && !v.live, "draft hidden, stream closed")
+    None => ()
+  }
+  debug_assert(!h.stream_open(path), "host closed it")
+  // Reopened: the network drops the stream; it comes back after 1 s, then 2 s.
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let _ = h.stream_accept(path, 200, "")
+  let _ = h.stream_end(path, Some("connection reset"))
+  h.advance(999L)
+  debug_assert(!h.stream_open(path), "not before 1 s")
+  h.advance(1L)
+  debug_assert(h.stream_open(path), "reconnected at 1 s")
+  let _ = h.stream_end(path, Some("connection reset"))
+  h.advance(1999L)
+  debug_assert(!h.stream_open(path), "backoff 2 s")
+  h.advance(1L)
+  debug_assert(h.stream_open(path), "reconnected at 2 s")
+}
+
+test "e2e: Tasks buckets, Home attention queue and opening a task's conversation" {
+  let h = signed_in_host()
+  let home = h.core.home()
+  debug_assert(home.attention.length() == 1 && home.attention[0].id == "t_review", "review waits for the person")
+  debug_assert(home.in_progress.length() == 1 && home.in_progress[0].id == "t_run", "work under way")
+  h.cmd(CoreCmd::SetTaskFilter(Some(comma_protocol::TaskBucket::Done)))
+  let tv = h.core.tasks_view()
+  debug_assert(tv.items.length() == 1 && tv.items[0].id == "t_done" && tv.live, "done bucket, stream live")
+  h.cmd(CoreCmd::SetTaskFilter(None))
+  debug_assert(h.core.tasks_view().items.length() == 3, "all visible Tasks (chats are not Tasks)")
+  // The list stream says it changed: the list is read again.
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/events", "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_run\",\"kind\":\"agent_task\",\"status\":\"ready_for_review\",\"title\":\"Write the report\",\"updated_at\":40}]}"), "re-read")
+  debug_assert(h.core.home().attention.length() == 1 && h.core.home().attention[0].id == "t_run", "moved to attention")
+  h.cmd(CoreCmd::OpenTask("t_run"))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_run/messages"), "task conversation opened")
+}
+
+test "e2e: a 401 closes the lease at once; answers of the old lease are dropped" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let gen = h.core.session().generation
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/cnv_1/events", 200, "")
+  // The history read is answered 401.
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 401, "{\"error\":\"unauthorized\"}")
+  debug_assert(phase(h) == "signed_out", "invalidated, signed out")
+  match h.core.session().phase {
+    comma_protocol::SessionPhase::SignedOut(r) => debug_assert(r.name() == "unauthorized", "reason unauthorized")
+    _ => ()
+  }
+  debug_assert(h.gate().is_none() && h.core.session().generation == gen + 1, "gate closed, generation moved")
+  debug_assert(!h.stream_open("/v1/comma/groups/g_1/conversations/cnv_1/events"), "streams of the old lease closed")
+  debug_assert(h.active_bearer().is_none(), "credential removed from the store")
+  debug_assert(h.core.workspaces().length() == 0, "account data gone")
+  for k in h.store.keys() {
+    debug_assert(!k.starts_with("acct:u_1:"), "kept data deleted")
+  }
+}
+
+test "e2e: a request made for an old lease is refused by the host's gate" {
+  let h = signed_in_host()
+  // Sign out and in again (new session): a request still in flight from the first lease answers late.
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(phase(h) == "signed_out", "signed out")
+  let late = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"data\":[" + msg("m1", 1, "user", "secret", "") + "]}")
+  debug_assert(late, "the late answer arrived")
+  debug_assert(h.core.chat_view(CONV).is_none(), "nothing of the old account applied")
+}
+
+test "e2e: sign-out revokes the credential at the server with its reference" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(phase(h) == "signed_out", "signed out")
+  match h.core.session().phase {
+    comma_protocol::SessionPhase::SignedOut(r) => debug_assert(r.name() == "user_signed_out", "reason")
+    _ => ()
+  }
+  match h.find("POST", "/v1/comma/auth/logout") {
+    Some(r) => debug_assert(r.authorization == Some("Bearer bearer-1") && r.req.lease.is_none(), "logout carries the revoked credential")
+    None => debug_assert(false, "revocation sent")
+  }
+  debug_assert(h.pending_revocations() == 1, "queued until the server answers")
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  debug_assert(h.pending_revocations() == 0, "drained")
+  match h.core.session().cleanup {
+    comma_protocol::Cleanup::Idle => ()
+    _ => debug_assert(false, "cleanup idle")
+  }
+}
+
+test "e2e: a credential issued to a cancelled sign-in is quarantined, never used" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  h.cmd(CoreCmd::CancelSignIn)
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_x", "bearer-x"))
+  debug_assert(phase(h) == "signed_out", "stays signed out")
+  debug_assert(h.active_bearer().is_none(), "not committed")
+  match h.find("POST", "/v1/comma/auth/logout") {
+    Some(r) => debug_assert(r.authorization == Some("Bearer bearer-x"), "revoked at the server")
+    None => debug_assert(false, "revocation")
+  }
+}
+
+test "e2e: settings persist and come back at the next start" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::SetTheme(Theme::Dark))
+  h.cmd(CoreCmd::SetHue(-30.0))
+  h.cmd(CoreCmd::SetLocale(LocalePref::Zh))
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.start()
+  let s = h2.core.settings()
+  debug_assert(theme_name(s.theme) == "dark" && s.hue == 330.0 && locale_name(s.locale) == "zh", "restored")
+}
+
+test "e2e: the dev channel's custom API origin is the session's audience at the next start" {
+  let info = HostInfo::{ ..test_host_info(), channel: comma_protocol::CommaChannel::Dev }
+  let h = FakeHost::new(info)
+  h.start()
+  h.cmd(CoreCmd::SetDevApi("http://127.0.0.1:9100"))
+  let h2 = FakeHost::new(info)
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.start()
+  debug_assert(h2.core.config().api_base_url == "http://127.0.0.1:9100", "dev origin")
+}
+
+test "e2e: bootstrap provisioning retries after the server's hint" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("1"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1"))
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"provisioning\",\"retry_after_seconds\":3,\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"W\"}}")
+  h.advance(2999L)
+  debug_assert(!h.has_request("POST", "/v1/comma/me/bootstrap"), "not before 3 s")
+  h.advance(1L)
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP), "asked again at 3 s")
+  match h.core.bootstrap_status() {
+    BootstrapStatus::Ready(id) => debug_assert(id == WS, "ready")
+    _ => debug_assert(false, "ready")
+  }
+}
+
+test "e2e: signals follow the core in one batch per step" {
+  let h = signed_in_host()
+  let sigs = CoreSignals::new(h.core)
+  debug_assert(sigs.session.get().phase_name() == "signed_in", "initial")
+  h.cmd(CoreCmd::SetTheme(Theme::Light))
+  debug_assert(sigs.apply(h.core) == 1, "only settings changed")
+  debug_assert(theme_name(sigs.settings.get().theme) == "light", "settings signal")
+  debug_assert(sigs.apply(h.core) == 0, "nothing new")
+}
+
+test "e2e: unsent drafts are kept per conversation, across a restart" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.cmd(CoreCmd::SetComposer(CONV, "half a thought"))
+  h.cmd(CoreCmd::OpenChat(GROUP, "cnv_2"))
+  h.cmd(CoreCmd::SetComposer("cnv_2", "another"))
+  // A cold start of the same account on this device: the store's drafts come back.
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  h2.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h2.cmd(CoreCmd::OpenChat(GROUP, "cnv_2"))
+  match (h2.core.chat_view(CONV), h2.core.chat_view("cnv_2")) {
+    (Some(a), Some(b)) => debug_assert(a.composer == "half a thought" && b.composer == "another", "drafts restored")
+    _ => debug_assert(false, "chats")
+  }
+}
+
+test "e2e: a 409 session_changed asks the server again and keeps a confirmed session" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let gen = h.core.session().generation
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 409, "{\"error\":{\"code\":\"session_changed\"}}")
+  match h.find("GET", "/v1/comma/auth/session") {
+    Some(r) => debug_assert(r.authorization == Some("Bearer bearer-1"), "re-probe by reference")
+    None => debug_assert(false, "re-probed")
+  }
+  debug_assert(phase(h) == "signed_in", "still signed in while asked")
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, probe_json("s_1"))
+  debug_assert(phase(h) == "signed_in" && h.core.session().generation == gen, "same session: same lease")
+}

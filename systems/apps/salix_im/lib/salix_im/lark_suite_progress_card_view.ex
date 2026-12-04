@@ -81,7 +81,7 @@ defmodule SalixIM.LarkSuiteProgressCardView do
 
     * `phase`: `:working`, `:done`, `:error` or `:expired`
     * `elapsed_ms`: time since the Router began the request
-    * `current`: the step now running, or nil
+    * `current`: the step now running, or nil for none to name
     * `steps`: finished steps, oldest first
     * `step_count`: how many tool steps ran
     * `error`: the reason shown for `:error`
@@ -94,7 +94,7 @@ defmodule SalixIM.LarkSuiteProgressCardView do
     lines =
       case phase do
         :working ->
-          [grey(status), escape(current(view, locale)) | step_lines(view)]
+          [grey(status) | current_line(view)] ++ step_lines(view)
 
         :error ->
           [color("red", status), escape(bounded(error(view, locale), 300))]
@@ -105,8 +105,8 @@ defmodule SalixIM.LarkSuiteProgressCardView do
             grey(
               text(
                 locale,
-                "已运行较长时间，这张卡片不再刷新，完成后会直接回复。",
-                "This card stopped updating after a long run. The reply comes when the work is done."
+                "一段时间没有收到进度，这张卡片不再刷新，完成后会直接回复。",
+                "No progress came for a while, so this card stopped updating. The reply comes when the work is done."
               )
             )
           ]
@@ -129,8 +129,11 @@ defmodule SalixIM.LarkSuiteProgressCardView do
     }
   end
 
-  defp status_line(:working, _view, elapsed, locale),
-    do: text(locale, "正在处理 · 已用 ", "Working · ") <> elapsed
+  defp status_line(:working, view, elapsed, locale) do
+    if Map.get(view, :elapsed_ms, 0) < 1_000,
+      do: text(locale, "正在处理…", "Working…"),
+      else: text(locale, "正在处理 · 已用 ", "Working · ") <> elapsed
+  end
 
   defp status_line(:done, view, elapsed, locale) do
     count = Map.get(view, :step_count, 0)
@@ -146,12 +149,13 @@ defmodule SalixIM.LarkSuiteProgressCardView do
     do: text(locale, "未能完成 · 用时 ", "Could not finish · took ") <> elapsed
 
   defp status_line(:expired, _view, elapsed, locale),
-    do: text(locale, "仍在处理 · 已用 ", "Still working · ") <> elapsed
+    do: text(locale, "已停止刷新 · 已用 ", "Stopped updating · ") <> elapsed
 
-  defp current(view, locale) do
+  # Without a step to name, the status line alone says the Router works.
+  defp current_line(view) do
     case Map.get(view, :current) do
-      label when is_binary(label) and label != "" -> label
-      _none -> text(locale, "处理中", "Working")
+      label when is_binary(label) and label != "" -> [escape(label)]
+      _none -> []
     end
   end
 
@@ -201,20 +205,30 @@ defmodule SalixIM.LarkSuiteProgressCardView do
 
   def elapsed(_ms, locale), do: elapsed(0, locale)
 
-  # Kept small on purpose: an unmapped tool reads as generic work in the
-  # reader's language, never as its identifier.
+  # An unmapped tool reads as generic work in the reader's language, never as
+  # its identifier. A provider tool may come with or without its `im_api.`
+  # prefix (a Router's or a CMFT machine's call).
   defp describe_tool(name, locale, product) do
-    case name do
+    case String.replace_prefix(name, "im_api.", "") do
       "env.exec" -> text(locale, "执行命令", "Running a command")
       "env.copy" -> text(locale, "复制文件", "Copying files")
       "fs.read_file" -> text(locale, "读取文件", "Reading a file")
+      "fs.list_files" -> text(locale, "查找文件", "Looking through files")
       "fs.write_file" -> text(locale, "写入文件", "Writing a file")
       "fs.edit_file" -> text(locale, "编辑文件", "Editing a file")
       "web.search" -> text(locale, "搜索网页", "Searching the web")
       "web.read_pages" -> text(locale, "阅读网页", "Reading web pages")
       "oauth.request_authorization" -> text(locale, "请求授权", "Requesting access")
+      "internal.task.create" -> text(locale, "派出任务", "Handing off a task")
+      "internal.task." <> _operation -> text(locale, "更新任务", "Updating a task")
+      "internal.read_conversation" -> text(locale, "读取对话", "Reading the conversation")
+      "task_request." <> _operation -> text(locale, "请其他团队协助", "Asking another team")
+      "runtime.delegate" -> text(locale, "分派子任务", "Handing off work")
+      "runtime.plan" -> text(locale, "规划步骤", "Planning")
+      "memory." <> _operation -> text(locale, "查看记忆", "Checking memory")
       "feishu." <> operation -> provider_tool(operation, locale, product)
       "lark." <> operation -> provider_tool(operation, locale, product)
+      "slack." <> operation -> provider_tool(operation, locale, "Slack")
       "task." <> _operation -> text(locale, "安排任务", "Arranging a task")
       _other -> text(locale, "处理中", "Working")
     end
@@ -225,10 +239,13 @@ defmodule SalixIM.LarkSuiteProgressCardView do
       String.contains?(operation, "search") ->
         text(locale, "在#{product}中搜索", "Searching #{product}")
 
-      String.contains?(operation, ["doc", "drive", "wiki", "sheet", "table", "base"]) ->
+      String.contains?(operation, ["doc", "drive", "wiki", "sheet", "table", "base", "canvas"]) ->
         text(locale, "查看#{product}文档", "Reading #{product} documents")
 
-      String.contains?(operation, ["message", "chat", "thread"]) ->
+      String.contains?(operation, "thread") ->
+        text(locale, "读#{product}线程", "Reading a #{product} thread")
+
+      String.contains?(operation, ["message", "chat", "channel", "history"]) ->
         text(locale, "查看#{product}消息", "Reading #{product} messages")
 
       String.contains?(operation, ["calendar", "meeting", "minutes"]) ->

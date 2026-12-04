@@ -1771,7 +1771,7 @@ defmodule SalixWeb.StationTasks do
   def update_github(group, conversation, github),
     do: SalixWeb.CodingSandboxes.update_github(group, conversation, github)
 
-  @doc "A Task's keepalive lease (`SalixWeb.CodingSandboxes.Keepalive.set/3`)."
+  @doc "A Task's keepalive lease (`SalixWeb.CodingSandboxes.Keepalive.set/4`), granted as its requester."
   @impl SalixIM.Ports.TaskStations
   def keepalive(group, conversation, days),
     do: SalixWeb.CodingSandboxes.Keepalive.set(group, conversation, days)
@@ -2469,11 +2469,15 @@ defmodule SalixWeb.StationTasks do
   defp giving(key, failures) do
     {group, conversation, device} = key
 
-    case give_once_started(group, conversation, device) do
-      result when result in [:ok, :unreachable, {:ok, :retry_pending}] ->
-        # Not connected (:unreachable): it says hello when it is.
-        if result == :unreachable, do: wake(group, conversation, device)
+    # Not connected (:unreachable): it is woken, and says hello when it is.
+    result =
+      case give_once_started(group, conversation, device) do
+        :unreachable -> woken(wake(group, conversation, device))
+        given -> given
+      end
 
+    case result do
+      result when result in [:ok, :unreachable, {:ok, :retry_pending}] ->
         pending_wait =
           case result do
             :ok ->
@@ -2503,6 +2507,32 @@ defmodule SalixWeb.StationTasks do
             0 -> :ok
           end
         end
+
+      # What decides whether a station that is not connected is woken (any
+      # station: a Cloud VM, a coding sandbox, a person's) could not be read,
+      # on any giving: a node that starts reads every Task at once
+      # (`give_all/0`), and the store turns some reads away. Neither woken nor
+      # dropped: asked again after a backoff until a read answers, one giver
+      # for each Task and station: once backed off, at most one read per
+      # station row per `@put_again_max_ms`, besides what a new Message or a
+      # hello asks for. Each giver waits a share of its backoff of its
+      # own, so the givers `give_all/0` started together do not ask together.
+      {:error, {:unread, reason}} ->
+        backoff = min(@put_again_max_ms, 1_000 * Integer.pow(2, failures))
+        half = div(backoff, 2)
+        wait = half + :erlang.phash2({key, failures}, half + 1)
+
+        Logger.info(
+          "whether a station that is not connected is woken was not read; asked again in #{wait} ms: group=#{group} task=#{conversation} device=#{device} #{inspect(reason)}"
+        )
+
+        SystemsClock.vreceive do
+          :give -> :ok
+        after
+          wait -> :ok
+        end
+
+        giving(key, failures + 1)
 
       {:error, reason} ->
         tenant = SalixStore.Ids.tenant_id_from_group!(group)
@@ -2549,18 +2579,24 @@ defmodule SalixWeb.StationTasks do
   # there would (`SalixWeb.ComputeProviders.Cloudflare.ensure_provisioning/1`).
   # The VM's station then says hello and is given the Task. A wake already on
   # its way is the same wake; one that cannot be made is said once, and asked
-  # again only when the station is next given something.
+  # again only when the station is next given something. A station of any
+  # kind whose Task cannot be read now (`had_all?/3`), or a coding sandbox
+  # whose Task's status or last Message cannot, is not woken:
+  # `{:error, {:unread, reason}}`, and the giver asks again (`giving/2`).
   defp wake(group, conversation, device) do
     tenant = SalixStore.Ids.tenant_id_from_group!(group)
 
     case SalixStore.ComputeStation.device_owner(tenant, group, device) do
       {:workload, %{"owner" => "coding_task"}} ->
-        SalixWeb.CodingSandboxes.wake(group, device, conversation)
+        SalixWeb.CodingSandboxes.wake(group, device, conversation, unread: :defer)
 
       _ ->
         wake_cloud_vm(group, conversation, device)
     end
   end
+
+  defp woken({:error, {:unread, _reason}} = unread), do: unread
+  defp woken(_woken), do: :unreachable
 
   # The Group's Cloud VM (`group_default`) is woken; a Group whose VM was
   # never made (`:none`) has it made for the Task's Worker; a Group Station
@@ -2649,11 +2685,10 @@ defmodule SalixWeb.StationTasks do
             :ok
 
           device_rows ->
-            active_rows = Enum.reject(device_rows, &StationTaskSessions.awaited?/1)
-
-            if active_rows != [] and had_all?(active_rows, group, conversation),
-              do: :ok,
-              else: :unreachable
+            case Enum.reject(device_rows, &StationTaskSessions.awaited?/1) do
+              [] -> :unreachable
+              active_rows -> offline_result(had_all?(active_rows, group, conversation))
+            end
         end
 
       {:error, _} = error ->
@@ -2750,7 +2785,7 @@ defmodule SalixWeb.StationTasks do
     case admitted_run(tenant, group, device) do
       # Not connected: woken (`:unreachable`) only when it has something to take.
       {:error, :device_offline} ->
-        if had_all?(active_rows, group, conversation), do: :ok, else: :unreachable
+        offline_result(had_all?(active_rows, group, conversation))
 
       {:error, reason} ->
         {:error, reason}
@@ -2868,8 +2903,9 @@ defmodule SalixWeb.StationTasks do
   # Whether the station had all of the Task: no Message after the least `sent`
   # of its Sessions, and nothing else waits for it (a leave, a start, a claim
   # to confirm). A `sent` that no connection stamped is not trusted, as
-  # `give_active_pinned/6` does not trust it. A Task that cannot be read now
-  # is not had.
+  # `give_active_pinned/6` does not trust it. `{:ok, boolean}`; a Task or
+  # position that is not found is not had, as before. One that cannot be read
+  # now is undecided, `{:error, reason}`: its giver asks again (`giving/2`).
   defp had_all?(rows, group, conversation) do
     sent = rows |> Enum.map(& &1.sent) |> Enum.min()
 
@@ -2883,9 +2919,24 @@ defmodule SalixWeb.StationTasks do
             List.wrap(start["pending_orphan_leaves"]) != []
         end)
 
-    not waiting? and
-      match?({:ok, []}, conversations().messages_after(group, conversation, sent, 1))
+    if waiting? do
+      {:ok, false}
+    else
+      case conversations().messages_after(group, conversation, sent, 1) do
+        {:ok, []} -> {:ok, true}
+        {:ok, [_ | _]} -> {:ok, false}
+        {:error, :not_found} -> {:ok, false}
+        {:error, {:bad_request, _}} -> {:ok, false}
+        {:error, reason} -> {:error, reason}
+      end
+    end
   end
+
+  # An offline station is woken only when it has something to take; one
+  # whose Task cannot be read now is left undecided (`had_all?/3`).
+  defp offline_result({:ok, true}), do: :ok
+  defp offline_result({:ok, false}), do: :unreachable
+  defp offline_result({:error, reason}), do: {:error, {:unread, reason}}
 
   defp give_rows_once(rows, group, conversation, device, invited_again, opts) do
     sent = rows |> Enum.map(& &1.sent) |> Enum.min()
@@ -6005,9 +6056,9 @@ defmodule SalixWeb.StationTasks do
 
   defp login_owner(view, row),
     do:
-      SalixAgent.OAuthCredentials.acting_for(%{
-        trusted_origin: SalixAgent.StationToolCalls.origin_of(tool_ref(view, row))
-      })
+      SalixAgent.OAuthCredentials.origin_person(
+        SalixAgent.StationToolCalls.origin_of(tool_ref(view, row))
+      )
 
   # The call acts for the person whose Task it is (`owner_user_id`, else the
   # provider user who asked for it in a Slack or Feishu chat, stored as

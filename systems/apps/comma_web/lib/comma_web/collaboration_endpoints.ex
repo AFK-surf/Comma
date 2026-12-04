@@ -7,7 +7,11 @@ defmodule CommaWeb.CollaborationEndpoints do
 
     * `POST /v1/comma/workspaces/:ws/collaborations` `{people, content,
       title?, client_request_id}` starts one, answered with its `task`.
-    * `GET /v1/comma/workspaces/:ws/collaborations/:task_id/members`; `DELETE
+    * `GET /v1/comma/workspaces/:ws/collaborations/:task_id/members`: its
+      members (`data`) and `membership` (`open`, `limit`, `count`); `POST
+      …/members` `{people}` adds people to a Team Workspace's Task with open
+      membership (`409` `members_fixed`, `task_closed` or
+      `member_limit_reached` with its `limit`), answered as `GET`; `DELETE
       …/members/:user_id` takes a member or an unanswered invite out.
 
   A person it was started with:
@@ -19,6 +23,14 @@ defmodule CommaWeb.CollaborationEndpoints do
       (served in `CommaWeb.Router` beside the Group's routes). These are the
       member's only routes to the host's Group; the `/v1/comma/groups/...`
       routes stay the Workspace's own.
+
+  The host or an active member of a Team Workspace's Task:
+
+    * `POST /v1/comma/collaborations/:group_id/:task_id/forwards`
+      `{source_group_id, source_conversation_id, source_message_id, note?,
+      include_attachments?, attachment_ids?, client_request_id?}` sends one
+      Message of their own chat or Task into it (`Comma.CollaborationForwards`),
+      answered `202` with the Task.
 
   The host may also start one from their Router chat by naming People
   (`SalixIM.ShareMention`, through `start_from_router/5`).
@@ -57,7 +69,10 @@ defmodule CommaWeb.CollaborationEndpoints do
     do: run(conn, 201, &Collaborations.start(&1, &2, workspace_id, body(conn)))
 
   def members(conn, workspace_id, task_id),
-    do: run(conn, 200, &Collaborations.members(&1, &2, workspace_id, task_id), &%{"data" => &1})
+    do: run(conn, 200, &Collaborations.members(&1, &2, workspace_id, task_id))
+
+  def add_members(conn, workspace_id, task_id),
+    do: run(conn, 200, &Collaborations.add_members(&1, &2, workspace_id, task_id, body(conn)))
 
   def remove(conn, workspace_id, task_id, user_id),
     do:
@@ -86,6 +101,14 @@ defmodule CommaWeb.CollaborationEndpoints do
   def accept(conn, id), do: run(conn, 200, &Collaborations.accept(&1, &2, id))
   def decline(conn, id), do: run(conn, 200, &told(Collaborations.decline(&1, &2, id)))
   def leave(conn, id), do: run(conn, 200, &told(Collaborations.leave(&1, &2, id)))
+
+  def forward(conn, group_id, task_id),
+    do:
+      run(
+        conn,
+        202,
+        &Comma.CollaborationForwards.forward(&1, &2, group_id, task_id, body(conn))
+      )
 
   def member_avatar(conn, group_id, task_id, user_id, avatar_id) do
     case conn.assigns do
@@ -135,6 +158,12 @@ defmodule CommaWeb.CollaborationEndpoints do
   defp error(conn, {:bad_request, message}), do: json(conn, 400, %{error: message})
   defp error(conn, :forbidden), do: json(conn, 403, %{error: "forbidden"})
   defp error(conn, :conflict), do: json(conn, 409, %{error: "conflict"})
+  defp error(conn, {:conflict, code}) when is_binary(code), do: json(conn, 409, %{error: code})
+
+  defp error(conn, :file_too_large), do: json(conn, 413, %{error: "file_too_large"})
+
+  defp error(conn, {:member_limit_reached, limit}),
+    do: json(conn, 409, %{error: "member_limit_reached", limit: limit})
 
   defp error(conn, {:rate_limited, :invite_daily_limit_reached, retry_after}) do
     conn

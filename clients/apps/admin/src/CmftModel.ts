@@ -333,7 +333,8 @@ export const makeCmftModel = Effect.gen(function* () {
 
   const state = yield* SubscriptionRef.make<CmftState>({
     notice: undefined,
-    orgFilter: "",
+    // Organizations opens CMFT narrowed to one Organization's Swarms.
+    orgFilter: params.get("cmft_org") ?? "",
     pools: { status: "loading" },
     projectDetail: undefined,
     projects: { status: "loading" },
@@ -349,8 +350,9 @@ export const makeCmftModel = Effect.gen(function* () {
     update((current) => ({ ...current, notice: { message, tone } }));
 
   const writeParams = Effect.gen(function* () {
-    const { projectDetail, tab } = yield* SubscriptionRef.get(state);
+    const { orgFilter, projectDetail, tab } = yield* SubscriptionRef.get(state);
     yield* browser.replaceParams({
+      cmft_org: orgFilter || undefined,
       cmft_tab: tab === "projects" ? undefined : tab,
       project: projectDetail?.projectId,
     });
@@ -624,7 +626,11 @@ export const makeCmftModel = Effect.gen(function* () {
         yield* writeParams;
       }),
     setSearch: (search) => update((current) => ({ ...current, search })),
-    setOrgFilter: (orgFilter) => update((current) => ({ ...current, orgFilter })),
+    setOrgFilter: (orgFilter) =>
+      Effect.gen(function* () {
+        yield* update((current) => ({ ...current, orgFilter }));
+        yield* writeParams;
+      }),
     openProject,
     openProjectFromAccounts,
     closeProject: Effect.gen(function* () {

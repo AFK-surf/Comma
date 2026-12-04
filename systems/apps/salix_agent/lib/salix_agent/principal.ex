@@ -231,7 +231,7 @@ defmodule SalixAgent.Principal do
   or `nil` when nobody asked: the person the sealed origin names.
   """
   @spec creator(term()) :: String.t() | nil
-  def creator(%{} = ctx), do: origin_person(value(ctx, "trusted_origin"))
+  def creator(%{} = ctx), do: origin_person(SalixStore.ActingPerson.person!(ctx))
   def creator(_ctx), do: nil
 
   defp origin_person(%{} = origin) do

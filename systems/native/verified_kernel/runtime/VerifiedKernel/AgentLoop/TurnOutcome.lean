@@ -40,6 +40,11 @@ def decision (args : Term) : Option Term := do
   -- owes its repair a visible result.
   let base := if carried == nil && noReply && outcome == b "done" then
     base.put (a "no_reply") (a "true") else base
+  -- A deliberate silence names the people it leaves without a reply.
+  let declined := (match value args "declined_source_message_ids" with
+    | .list ids => ids
+    | _ => []).filter (fun id => match id with | .binary raw => raw.size > 0 | _ => false)
+  let base := if carried == nil && noReply && !declined.isEmpty then base.put (a "declined") (list declined) else base
   return if carried == nil then base else base.put (a "reply") carried
 
 private def endTurn (call : Term) : Bool :=

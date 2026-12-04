@@ -94,6 +94,7 @@ defmodule SalixIM.LarkInbound do
     LarkMessageRecord,
     LarkThreadTaskBinding,
     LarkThreads,
+    OpenQuestionCards,
     ProviderConnects,
     ProviderObservations,
     ProviderReceipts,
@@ -166,8 +167,12 @@ defmodule SalixIM.LarkInbound do
           # to its per-chat Worker and nowhere else (`SalixIM.PrivacyCftRouter`).
           case admit(connect, decoded) do
             :ok ->
-              with :ok <- LarkMessageRecord.observe(connect, decoded),
-                   do: dispatch(connect, decoded, request_id)
+              with :ok <- LarkMessageRecord.observe(connect, decoded) do
+                connect
+                |> dispatch(decoded, request_id)
+                # A delivered reply may close a question card of its thread.
+                |> tap(&OpenQuestionCards.observe_reply(:lark, connect, decoded, &1))
+              end
 
             :privacy ->
               SalixIM.PrivacyCftRouter.handle("lark", connect, decoded)
@@ -378,8 +383,10 @@ defmodule SalixIM.LarkInbound do
         if command?(connect, message, sender) do
           at_most_once(connect, message_id, deliver)
         else
+          # Every message that reaches here is for the bot (`for_bot?/3`);
+          # a bot's message is left unmarked.
           with {:ok, :queued} = delivered <- until_received(connect, message_id, deliver) do
-            if addressed?(connect, message),
+            if LarkMessageAck.marked?(sender["sender_type"]),
               do: LarkMessageAck.acknowledge(:lark, connect, message_id)
 
             delivered
@@ -587,6 +594,14 @@ defmodule SalixIM.LarkInbound do
             with :ok <- observe_chat_and_sender(connect, message, sender),
                  {:ok, _status} <-
                    route(connect, envelope, message, sender, answer["message_id"], request_id) do
+              OpenQuestionCards.pressed(
+                :lark,
+                connect,
+                answer["chat_id"],
+                answer["thread_id"],
+                answer["message_id"]
+              )
+
               {:card, answer["response"]}
             else
               error ->

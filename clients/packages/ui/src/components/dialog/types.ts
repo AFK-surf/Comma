@@ -15,6 +15,8 @@ export interface DialogAction {
   disabled?: boolean;
   /** Footer shortcut badge rendered as a trailing icon. Defaults: secondary-gray → esc, primary/destructive → enter. */
   shortcut?: DialogShortcut | false;
+  /** Sits at the footer's leading edge, apart from the actions that end the dialog (a way to get help). */
+  leading?: boolean;
 }
 
 export type DialogInputProps = Pick<

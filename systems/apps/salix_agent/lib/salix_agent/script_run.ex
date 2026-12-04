@@ -370,6 +370,9 @@ defmodule SalixAgent.ScriptRun do
       |> Map.delete(:llm_tool_envelope)
       |> Map.put(:runtime_kind, :script)
       |> Map.put(:defer_tool_observations, true)
+      # A host call is no transcript call: what it does belongs to the round
+      # of the outer `script.run` call (`ImRouter` egress facts).
+      |> Map.put_new(:transcript_call_id, state.ctx[:tool_call_id] || state.ctx["tool_call_id"])
 
     tool_call = %{id: "script-host:" <> random_id(), name: name, args: args || %{}}
 

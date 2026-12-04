@@ -279,3 +279,143 @@ describe("MembersPage team workspace contract A", () => {
     });
   });
 });
+
+// An org from before Team Workspaces: no pool, no seats, nobody bound.
+const legacyOrgFixtureRaw = {
+  viewer: t3AdminFixtureRaw.viewer,
+  members: t3AdminFixtureRaw.members.map((member) => ({
+    ...member,
+    team_workspace: null,
+  })),
+  team_workspace_pool: {
+    exists: false,
+    team_workspaces_enabled: true,
+    pool_billing_account_id: null,
+    purchased_seats: 0,
+    member_count: 3,
+    over_purchased_seats: false,
+    cft_billed_separately: true,
+    default_member_cap_credits: 80_000_000,
+    credits_per_seat: 80_000_000,
+    window_id: null,
+    period_start: null,
+    period_end: null,
+    granted_credits: 0,
+    used_credits: 0,
+    remaining_credits: 0,
+  },
+};
+
+function renderMembers(raw: unknown, writes: MemberWrites = makeWrites()) {
+  render(
+    <MembersPage
+      members={{ state: "ready", data: membersSchema.parse(raw) }}
+      onRetry={vi.fn()}
+      org="acme"
+      orgName="Acme Robotics"
+      writes={writes}
+    />
+  );
+}
+
+describe("MembersPage first binding in an org without a pool", () => {
+  it("lets an admin bind the first member when the org has Team Workspaces", async () => {
+    const user = userEvent.setup();
+    const bindComma = vi
+      .fn()
+      .mockResolvedValue(membersSchema.parse(legacyOrgFixtureRaw));
+    renderMembers(legacyOrgFixtureRaw, makeWrites({ bindComma }));
+
+    expect(
+      screen.getByRole("columnheader", { name: "Team workspace" })
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("bft-team-pool-strip")).not.toBeInTheDocument();
+    const bindButtons = screen.getAllByRole("button", { name: "Bind" });
+    expect(bindButtons).toHaveLength(3);
+
+    await user.click(bindButtons[2]!);
+    const dialog = screen.getByRole("dialog", { name: "Bind Comma workspace" });
+    await user.click(
+      within(dialog).getByRole("button", { name: "Send binding invite" })
+    );
+    expect(bindComma).toHaveBeenCalledWith("usr_unbound", "wen@acme.test");
+  });
+
+  it("hides the column from admins while the org does not have Team Workspaces", () => {
+    renderMembers({
+      ...legacyOrgFixtureRaw,
+      team_workspace_pool: {
+        ...legacyOrgFixtureRaw.team_workspace_pool,
+        team_workspaces_enabled: false,
+      },
+    });
+
+    expect(
+      screen.queryByRole("columnheader", { name: "Team workspace" })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Bind" })).not.toBeInTheDocument();
+  });
+
+  it("does not show members the column before anything exists", () => {
+    const { granted_credits, used_credits, remaining_credits, ...memberPool } =
+      legacyOrgFixtureRaw.team_workspace_pool;
+    void [granted_credits, used_credits, remaining_credits];
+    renderMembers({
+      ...legacyOrgFixtureRaw,
+      viewer: t3NonAdminFixtureRaw.viewer,
+      team_workspace_pool: memberPool,
+    });
+
+    expect(
+      screen.queryByRole("columnheader", { name: "Team workspace" })
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("MembersPage pool without purchased seats", () => {
+  const directPool = {
+    ...t3AdminFixtureRaw.team_workspace_pool,
+    purchased_seats: 0,
+    over_purchased_seats: false,
+    granted_credits: 8_000_000_000,
+    used_credits: 0,
+    remaining_credits: 8_000_000_000,
+  };
+
+  it("shows admins the pool total without a seat formula", () => {
+    renderMembers({ ...t3AdminFixtureRaw, team_workspace_pool: directPool });
+
+    const strip = screen.getByTestId("bft-team-pool-strip");
+    expect(within(strip).getByText("$8,000 active")).toBeInTheDocument();
+    expect(within(strip).queryByText(/seat/)).not.toBeInTheDocument();
+  });
+
+  it("shows the pool total, not a wrong seat formula, when seats do not add up", () => {
+    // 6 seats at $80 plus a prepaid pack: $480 + $2,000.
+    renderMembers({
+      ...t3AdminFixtureRaw,
+      team_workspace_pool: {
+        ...directPool,
+        purchased_seats: 6,
+        granted_credits: 2_480_000_000,
+        remaining_credits: 2_480_000_000,
+      },
+    });
+
+    const strip = screen.getByTestId("bft-team-pool-strip");
+    expect(within(strip).getByText("$2,480 active")).toBeInTheDocument();
+    expect(within(strip).queryByText(/×/)).not.toBeInTheDocument();
+  });
+
+  it("shows members no seat count", () => {
+    const { granted_credits, used_credits, remaining_credits, ...memberPool } =
+      directPool;
+    void [granted_credits, used_credits, remaining_credits];
+    renderMembers({ ...t3NonAdminFixtureRaw, team_workspace_pool: memberPool });
+
+    const strip = screen.getByTestId("bft-team-pool-strip");
+    expect(within(strip).queryByText(/seat/)).not.toBeInTheDocument();
+    // Other members' bindings stay hidden from a member.
+    expect(screen.queryByText("Not bound")).not.toBeInTheDocument();
+  });
+});

@@ -151,6 +151,96 @@ defmodule BridgeForTeamsWeb.DashboardAPIProjectsTest do
       refute inspect(audit) =~ "orged"
     end
 
+    test "an owner creates the one CXO and the one privacy Agent Swarm of the org",
+         %{conn: conn, org: org} do
+      assert %{"viewer" => %{"existing_restricted_kinds" => []}} =
+               conn |> get(projects_path(org)) |> json_response(200) |> data()
+
+      assert %{"kind" => "cxo"} =
+               conn
+               |> post(projects_path(org), %{
+                 "name" => "Board",
+                 "slug" => "board",
+                 "kind" => "cxo"
+               })
+               |> json_response(201)
+               |> data()
+
+      assert %{"kind" => "privacy"} =
+               conn
+               |> post(projects_path(org), %{"name" => "Quiet", "kind" => "privacy"})
+               |> json_response(201)
+               |> data()
+
+      assert %{"viewer" => %{"existing_restricted_kinds" => ["cxo", "privacy"]}} =
+               conn |> get(projects_path(org)) |> json_response(200) |> data()
+
+      assert %{"error" => %{"code" => "swarm_kind_taken"}} =
+               conn
+               |> post(projects_path(org), %{"name" => "Board 2", "kind" => "cxo"})
+               |> json_response(409)
+
+      assert %{"error" => %{"code" => "invalid_kind"}} =
+               conn
+               |> post(projects_path(org), %{"name" => "Odd", "kind" => "secret"})
+               |> json_response(422)
+
+      assert ["cxo", "privacy"] =
+               org.id |> Projects.list_projects(kinds: :all) |> Enum.map(& &1.kind) |> Enum.sort()
+    end
+
+    test "only an owner creates a restricted Agent Swarm or learns that one exists",
+         %{conn: conn, org: org} do
+      admin = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+      admin_conn = log_in_user(build_conn(), admin)
+      member_conn = log_in_user(build_conn(), add_member(org))
+
+      for c <- [admin_conn, member_conn] do
+        assert %{"error" => %{"code" => "forbidden"}} =
+                 c
+                 |> post(projects_path(org), %{"name" => "Board", "kind" => "cxo"})
+                 |> json_response(403)
+      end
+
+      assert Projects.list_projects(org.id, kinds: :all) == []
+
+      conn
+      |> post(projects_path(org), %{"name" => "Board", "kind" => "cxo"})
+      |> json_response(201)
+
+      conn
+      |> post(projects_path(org), %{"name" => "Quiet", "kind" => "privacy"})
+      |> json_response(201)
+
+      # Neither list nor viewer tells anyone else that they exist.
+      for c <- [admin_conn, member_conn] do
+        page = c |> get(projects_path(org)) |> json_response(200) |> data()
+        assert page["projects"] == []
+        refute Map.has_key?(page["viewer"], "existing_restricted_kinds")
+      end
+
+      assert %{"projects" => listed} =
+               conn |> get(projects_path(org)) |> json_response(200) |> data()
+
+      assert listed |> Enum.map(& &1["kind"]) |> Enum.sort() == ["cxo", "privacy"]
+    end
+
+    test "a restricted Agent Swarm takes no department", %{conn: conn, org: org} do
+      {:ok, dept} = BridgeForTeams.Departments.create_department(org.id, %{"name" => "Ops"})
+
+      assert %{"error" => %{"code" => "invalid_department"}} =
+               conn
+               |> post(projects_path(org), %{
+                 "name" => "Quiet",
+                 "kind" => "privacy",
+                 "department_id" => dept.id
+               })
+               |> json_response(422)
+
+      assert Projects.list_projects(org.id, kinds: :all) == []
+    end
+
     test "answers 404 to a non-member", %{org: org} do
       assert %{"error" => %{"code" => "org_not_found"}} =
                build_conn()

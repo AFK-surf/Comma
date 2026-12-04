@@ -1,0 +1,268 @@
+// The Inbox: the current workspace's Tasks and chats as notifications (`ProductInboxItem`, contract.ts:967), newest
+// change first, without archived or deleted rows (`InboxView.tsx:147`), each with its attention dot (unread). The rows
+// are the Task list the core already keeps current through the list's event stream (data.pion): a change on the
+// server shows without asking. The server keeps no read state for Inbox rows (inboxDeletion.ts:14): read, unread and
+// deleted are marks this device keeps per account (comma_protocol inbox.pion, `marks.ts`); only the Router chat's
+// replies have a server read state (home.pion).
+
+import "comma_protocol"
+import "json"
+
+pub struct InboxItem {
+  // `<group>:<conversation>`
+  pub id : String
+  pub task : comma_protocol::TaskConversation
+  pub unread : Bool
+  pub needs_review : Bool
+  pub updated_at : Double
+}
+
+pub struct InboxView {
+  pub workspace_id : Option[String]
+  pub items : Array[InboxItem]
+  pub unread_count : Int
+  pub has_more : Bool
+  pub loading : Bool
+  pub loading_more : Bool
+  pub error : Option[String]
+  // The list's event stream is open: changes show as they happen.
+  pub live : Bool
+}
+
+let SEEN_KEY : String = "marks:taskReviewSeen"
+let UNREAD_KEY : String = "marks:inboxUnread"
+let DELETED_KEY : String = "marks:inboxDeleted"
+
+fn needs_review(t : comma_protocol::TaskConversation) -> Bool {
+  match comma_protocol::task_status_bucket(t.status, t.loop_state) {
+    comma_protocol::TaskBucket::NeedsReview => true
+    _ => false
+  }
+}
+
+fn Core::inbox_rows(self : Core) -> Array[InboxItem] {
+  let l = self.live
+  let tasks : Array[comma_protocol::TaskConversation] = []
+  for t in self.tasks.items {
+    if comma_protocol::normalize_task_status(t.status) != "archived" {
+      tasks.push(t)
+    }
+  }
+  sort_by_updated(tasks)
+  let out : Array[InboxItem] = []
+  for t in tasks {
+    let id = comma_protocol::inbox_item_id(t.group_id, t.id)
+    let at = t.updated_at.unwrap_or(0.0)
+    if comma_protocol::inbox_item_deleted(l.deleted, id, at) {
+      continue
+    }
+    let review = needs_review(t)
+    out.push(InboxItem::{
+      id,
+      task: t,
+      unread: comma_protocol::inbox_item_unread(l.seen, l.unread, id, t.id, review, at),
+      needs_review: review,
+      updated_at: at,
+    })
+  }
+  out
+}
+
+pub fn Core::inbox(self : Core) -> InboxView {
+  let items = self.inbox_rows()
+  let mut unread = 0
+  for i in items {
+    if i.unread {
+      unread = unread + 1
+    }
+  }
+  InboxView::{
+    workspace_id: self.current_workspace,
+    items,
+    unread_count: unread,
+    has_more: self.tasks.next_cursor.is_some(),
+    loading: self.tasks.loading,
+    loading_more: self.live.inbox_more,
+    error: match self.live.inbox_error {
+      Some(e) => Some(e)
+      None => self.tasks.error
+    },
+    live: self.tasks.stream_id.is_some(),
+  }
+}
+
+// The Inbox moves with the Task list too (signals_view.pion compares both).
+pub fn Core::version_inbox(self : Core) -> Int {
+  self.live.ver_inbox
+}
+
+fn Core::bump_inbox(self : Core) -> Unit {
+  self.live.ver_inbox = self.live.ver_inbox + 1
+}
+
+fn Core::restore_marks(self : Core) -> Unit {
+  let read = fn(k : String) -> comma_protocol::RevisionMarks {
+    match self.kept_json(k) {
+      Some(v) => comma_protocol::revision_marks_from(v)
+      None => comma_protocol::RevisionMarks::empty()
+    }
+  }
+  self.live.seen = read(SEEN_KEY)
+  self.live.unread = read(UNREAD_KEY)
+  self.live.deleted = read(DELETED_KEY)
+  self.bump_inbox()
+}
+
+fn Core::put_marks(self : Core, key : String, m : comma_protocol::RevisionMarks) -> Unit {
+  if self.account_key != "" {
+    self.put_kept(key, m.to_json())
+  }
+  self.bump_inbox()
+}
+
+fn Core::inbox_row(self : Core, id : String) -> Option[comma_protocol::TaskConversation] {
+  for t in self.tasks.items {
+    if comma_protocol::inbox_item_id(t.group_id, t.id) == id {
+      return Some(t)
+    }
+  }
+  None
+}
+
+// `markRead` (inboxDeletion.ts:58): drops the reader's unread mark and records the row's revision as seen.
+fn Core::mark_inbox_read(self : Core, ids : Array[String]) -> Unit {
+  let l = self.live
+  match l.unread.unmark(ids) {
+    Some(next) => {
+      l.unread = next
+      self.put_marks(UNREAD_KEY, next)
+    }
+    None => ()
+  }
+  let seen : Array[(String, Double)] = []
+  for id in ids {
+    match self.inbox_row(id) {
+      Some(t) => seen.push((t.id, t.updated_at.unwrap_or(0.0)))
+      None => ()
+    }
+  }
+  match l.seen.merge(seen, comma_protocol::MARKS_SEEN_LIMIT) {
+    Some(next) => {
+      l.seen = next
+      self.put_marks(SEEN_KEY, next)
+    }
+    None => ()
+  }
+}
+
+fn Core::mark_all_inbox_read(self : Core) -> Unit {
+  let ids : Array[String] = []
+  for i in self.inbox_rows() {
+    if i.unread {
+      ids.push(i.id)
+    }
+  }
+  self.mark_inbox_read(ids)
+}
+
+// `markUnread` (inboxDeletion.ts:50): the dot stays until the row is opened or marked read.
+fn Core::mark_inbox_unread(self : Core, ids : Array[String]) -> Unit {
+  let entries : Array[(String, Double)] = []
+  for id in ids {
+    match self.inbox_row(id) {
+      Some(t) => entries.push((id, t.updated_at.unwrap_or(0.0)))
+      None => ()
+    }
+  }
+  match self.live.unread.merge(entries, comma_protocol::MARKS_INBOX_LIMIT) {
+    Some(next) => {
+      self.live.unread = next
+      self.put_marks(UNREAD_KEY, next)
+    }
+    None => ()
+  }
+}
+
+// `deleteItems` (inboxDeletion.ts:47): hidden until the conversation updates again.
+fn Core::delete_inbox_items(self : Core, ids : Array[String]) -> Unit {
+  let entries : Array[(String, Double)] = []
+  for id in ids {
+    match self.inbox_row(id) {
+      Some(t) => entries.push((id, t.updated_at.unwrap_or(0.0)))
+      None => ()
+    }
+  }
+  match self.live.deleted.merge(entries, comma_protocol::MARKS_INBOX_LIMIT) {
+    Some(next) => {
+      self.live.deleted = next
+      self.put_marks(DELETED_KEY, next)
+    }
+    None => ()
+  }
+}
+
+// Opening a row clears its dot (`clearUnread` + seen, InboxView.tsx:183) and opens its conversation.
+fn Core::open_inbox_item(self : Core, id : String) -> Unit {
+  match self.inbox_row(id) {
+    Some(t) => {
+      self.mark_inbox_read([id])
+      self.open_chat(t.group_id, t.id)
+    }
+    None => ()
+  }
+}
+
+// The list's next page (InboxRoute.tsx:49): one read at a time; its rows join the ones shown.
+fn Core::load_more_inbox(self : Core) -> Unit {
+  if self.live.inbox_more {
+    return
+  }
+  let cursor = match self.tasks.next_cursor {
+    Some(c) => c
+    None => return
+  }
+  let w = match self.current_ws() {
+    Some(w) => w
+    None => return
+  }
+  if self.live_request("GET", comma_protocol::task_list_path(w.group_id, Some(cursor)), None, LiveReq::InboxMore(w.id)) {
+    self.live.inbox_more = true
+    self.live.inbox_error = None
+    self.bump_inbox()
+  }
+}
+
+fn Core::on_inbox_more(self : Core, ws : String, v : json::Json) -> Unit {
+  self.live.inbox_more = false
+  if self.current_workspace != Some(ws) {
+    return
+  }
+  match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
+    Ok(page) => {
+      for t in page.data {
+        let mut known = false
+        for x in self.tasks.items {
+          if x.id == t.id && x.group_id == t.group_id {
+            known = true
+            break
+          }
+        }
+        if !known {
+          self.tasks.items.push(t)
+        }
+      }
+      self.tasks.next_cursor = if page.has_more { page.next_cursor } else { None }
+      self.ver_tasks = self.ver_tasks + 1
+    }
+    Err(e) => self.live.inbox_error = Some("bad_response: " + e.to_string())
+  }
+  self.bump_inbox()
+}
+
+fn Core::on_inbox_more_error(self : Core, ws : String, e : comma_protocol::ApiError) -> Unit {
+  self.live.inbox_more = false
+  if self.current_workspace == Some(ws) {
+    self.live.inbox_error = Some(e.code)
+  }
+  self.bump_inbox()
+}

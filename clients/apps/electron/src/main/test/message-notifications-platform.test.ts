@@ -5,12 +5,17 @@ const electronMock = vi.hoisted(() => {
 
   class Notification {
     static isSupported = vi.fn(() => true);
+    static getHistory = vi.fn(async (): Promise<Notification[]> => []);
+    static remove = vi.fn();
+    static enforceWindowsTagLimit = false;
     static instances: Notification[] = [];
     /** Makes the next constructed wrapper's show() throw, as Electron does without a presenter. */
     static failNextShow: Error | undefined;
     /** Told each time a wrapper's show() reaches Electron. */
     static onShow: (() => void) | undefined;
 
+    readonly id: string;
+    readonly groupId: string;
     readonly close = vi.fn(() => this.emit("close"));
     readonly listeners = new Map<
       string,
@@ -26,9 +31,26 @@ const electronMock = vi.hoisted(() => {
       Notification.onShow?.();
     });
 
-    constructor(options: Record<string, unknown>) {
+    constructor(
+      options: Record<string, unknown>,
+      { track = true }: { track?: boolean } = {}
+    ) {
       this.options = options;
-      Notification.instances.push(this);
+      this.id = typeof options.id === "string" ? options.id : "";
+      this.groupId = typeof options.groupId === "string" ? options.groupId : "";
+      if (Notification.enforceWindowsTagLimit) {
+        if (this.id.length > 64) {
+          throw new Error(
+            "Notification id exceeds Windows limit of 64 UTF-16 characters"
+          );
+        }
+        if (this.groupId.length > 64) {
+          throw new Error(
+            "Notification groupId exceeds Windows limit of 64 UTF-16 characters"
+          );
+        }
+      }
+      if (track) Notification.instances.push(this);
     }
 
     on(event: string, listener: Listener) {
@@ -80,10 +102,12 @@ const electronMock = vi.hoisted(() => {
 vi.mock("electron", () => electronMock);
 
 import {
+  DISMISS_ON_FOCUS_DELAY_MS,
   MAX_RETAINED_MESSAGE_NOTIFICATIONS,
   MESSAGE_NOTIFICATION_SOUND,
   createElectronMessageNotificationsPlatform,
 } from "../message-notifications-platform";
+import { ManualMainClock } from "../test-clock";
 
 const instances = () => electronMock.Notification.instances;
 
@@ -123,23 +147,44 @@ function deferredAuthorization() {
 
 function createPlatform({
   authorize = vi.fn(async () => true),
-}: { authorize?: () => Promise<boolean> } = {}) {
+  clock = new ManualMainClock(),
+  isAuthorized,
+  openMainWindow = vi.fn(async () => undefined),
+  os = "macos",
+}: {
+  authorize?: () => Promise<boolean>;
+  clock?: ManualMainClock;
+  isAuthorized?: () => Promise<boolean>;
+  openMainWindow?: (
+    route?: string,
+    options?: { navigateExisting?: boolean | undefined }
+  ) => Promise<void>;
+  os?: "macos" | "windows" | "linux";
+} = {}) {
   const activateApp = vi.fn();
-  const openMainWindow = vi.fn(async () => undefined);
   const warn = vi.fn();
   const platform = createElectronMessageNotificationsPlatform({
     activateApp,
     authorize,
+    clock,
+    ...(isAuthorized ? { isAuthorized } : {}),
     log: { warn },
     openMainWindow,
+    os,
     setBadgeCount: vi.fn(),
   });
-  return { activateApp, openMainWindow, platform, warn };
+  return { activateApp, clock, openMainWindow, platform, warn };
 }
 
 beforeEach(() => {
   instances().length = 0;
+  electronMock.Notification.enforceWindowsTagLimit = false;
   electronMock.Notification.onShow = undefined;
+  electronMock.Notification.getHistory.mockReset();
+  electronMock.Notification.getHistory.mockResolvedValue([]);
+  electronMock.Notification.remove.mockReset();
+  electronMock.BrowserWindow.getFocusedWindow.mockReset();
+  electronMock.BrowserWindow.getFocusedWindow.mockReturnValue(null);
 });
 
 describe("createElectronMessageNotificationsPlatform", () => {
@@ -260,8 +305,8 @@ describe("createElectronMessageNotificationsPlatform", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("UNErrorDomain error 1"));
   });
 
-  it("removes every delivered banner on dismissAll and releases the wrappers", async () => {
-    const { platform } = createPlatform();
+  it("removes every delivered banner on dismissAll after the click grace window and releases the wrappers", async () => {
+    const { clock, platform } = createPlatform();
     void platform.show(input());
     void platform.show(input());
     await posted(2);
@@ -269,6 +314,12 @@ describe("createElectronMessageNotificationsPlatform", () => {
 
     platform.dismissAll();
 
+    // Closing synchronously on focus drops the banner click that activated the
+    // app on macOS; unclicked banners close once the grace window elapses.
+    expect(instances()[0]?.close).not.toHaveBeenCalled();
+    expect(instances()[1]?.close).not.toHaveBeenCalled();
+
+    await clock.advanceTo(clock.now() + DISMISS_ON_FOCUS_DELAY_MS);
     expect(instances()[0]?.close).toHaveBeenCalledOnce();
     expect(instances()[1]?.close).toHaveBeenCalledOnce();
     // Released wrappers no longer count towards the live bound.
@@ -276,6 +327,37 @@ describe("createElectronMessageNotificationsPlatform", () => {
       void platform.show(input());
     }
     await posted(MAX_RETAINED_MESSAGE_NOTIFICATIONS + 2);
+    expect(instances()[2]?.close).not.toHaveBeenCalled();
+  });
+
+  it("delivers a banner click that arrives right after focus-triggered dismissAll and still closes other stale banners", async () => {
+    const clicked = Promise.withResolvers<void>();
+    const onClick = vi.fn(() => clicked.resolve());
+    const { activateApp, clock, openMainWindow, platform } = createPlatform();
+    void platform.show(input({ title: "older" }));
+    void platform.show({ ...input({ title: "clicked" }), onClick });
+    await posted(2);
+    instances()[0]?.emit("show");
+    instances()[1]?.emit("show");
+
+    // macOS focuses the window before delivering didReceiveNotificationResponse.
+    platform.dismissAll();
+    expect(instances()[1]?.close).not.toHaveBeenCalled();
+
+    instances()[1]?.emit("click");
+    expect(activateApp).toHaveBeenCalledOnce();
+    expect(openMainWindow).toHaveBeenCalledOnce();
+    await clicked.promise;
+    expect(onClick).toHaveBeenCalledOnce();
+
+    // A banner raised after focus is unaffected when the earlier dismissal fires.
+    void platform.show(input({ title: "newer" }));
+    await posted(3);
+    instances()[2]?.emit("show");
+
+    await clock.advanceTo(clock.now() + DISMISS_ON_FOCUS_DELAY_MS);
+    expect(instances()[0]?.close).toHaveBeenCalledOnce();
+    expect(instances()[1]?.close).not.toHaveBeenCalled();
     expect(instances()[2]?.close).not.toHaveBeenCalled();
   });
 
@@ -352,5 +434,168 @@ describe("createElectronMessageNotificationsPlatform", () => {
 
     await expect(platform.show(input())).resolves.toBe(false);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("no presenter"));
+  });
+
+  it("passes the target route to openMainWindow on click and logs if opening fails", async () => {
+    const warned = Promise.withResolvers<void>();
+    const openMainWindow = vi
+      .fn<
+        (
+          route?: string,
+          options?: { navigateExisting?: boolean | undefined }
+        ) => Promise<void>
+      >()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("Main is closing"));
+    const { platform, warn } = createPlatform({ openMainWindow });
+    warn.mockImplementation(() => warned.resolve());
+    const onFirstClick = vi.fn();
+    const onSecondClick = vi.fn();
+
+    void platform.show({
+      ...input(),
+      groupId: "comma:task-requests",
+      id: "comma:task-request:trq_1",
+      onClick: onFirstClick,
+      route: "/inbox/request/trq_1",
+    });
+    void platform.show({
+      ...input(),
+      onClick: onSecondClick,
+      route: "/",
+    });
+    await posted(2);
+
+    expect(instances()[0]?.options).toMatchObject({
+      groupId: "comma:task-requests",
+      id: "comma:task-request:trq_1",
+    });
+
+    instances()[0]?.emit("click");
+    expect(openMainWindow).toHaveBeenNthCalledWith(
+      1,
+      "/inbox/request/trq_1",
+      undefined
+    );
+    await Promise.resolve();
+    expect(onFirstClick).toHaveBeenCalledOnce();
+
+    instances()[1]?.emit("click");
+    await warned.promise;
+    expect(onSecondClick).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Main is closing"));
+  });
+
+  it("skips restoring Notification Center history before notification authorization is granted", async () => {
+    const isAuthorized = vi.fn(async () => false);
+    const { platform } = createPlatform({ isAuthorized });
+
+    await platform.restoreDelivered?.(() => ({ route: "/" }));
+
+    expect(isAuthorized).toHaveBeenCalledOnce();
+    expect(electronMock.Notification.getHistory).not.toHaveBeenCalled();
+  });
+
+  it("omits macOS-only id and groupId tags on Windows so long chat groupIds never hit Electron's 64-char limit", async () => {
+    electronMock.Notification.enforceWindowsTagLimit = true;
+    const { platform } = createPlatform({ os: "windows" });
+    const longChatGroupId =
+      "comma:chat:wsp_012345678901234567890123:grp_012345678901234567890123:cnv1_0123456789012345678";
+    expect(longChatGroupId.length).toBeGreaterThan(64);
+
+    const shown = platform.show({
+      ...input(),
+      groupId: longChatGroupId,
+      id: "comma:task-request:012345678901234567890123456789012345678901234567890123456789",
+    });
+    await posted(1);
+    instances()[0]?.emit("show");
+
+    await expect(shown).resolves.toBe(true);
+    expect(instances()[0]?.options).not.toHaveProperty("groupId");
+    expect(instances()[0]?.options).not.toHaveProperty("id");
+
+    await platform.restoreDelivered?.(() => ({ route: "/" }));
+    expect(electronMock.Notification.getHistory).not.toHaveBeenCalled();
+  });
+
+  it("restores previous-launch banners for clicks and replies, and clears unclicked ones via Notification.remove after the grace window", async () => {
+    const opened = Promise.withResolvers<void>();
+    const onOpened = vi.fn(() => opened.resolve());
+    const onReply = vi.fn();
+    const clickedBanner = new electronMock.Notification(
+      {
+        groupId: "comma:chat:ws_1:grp_1:conv_1",
+        id: "old-clicked",
+      },
+      { track: false }
+    );
+    const repliedBanner = new electronMock.Notification(
+      {
+        groupId: "comma:chat:ws_1:grp_1:conv_1",
+        id: "old-replied",
+      },
+      { track: false }
+    );
+    const staleBanner = new electronMock.Notification(
+      {
+        groupId: "comma:chat:ws_1:grp_1:conv_1",
+        id: "old-stale",
+      },
+      { track: false }
+    );
+    const liveDuplicate = new electronMock.Notification(
+      {
+        id: "live-1",
+      },
+      { track: false }
+    );
+    electronMock.Notification.getHistory.mockResolvedValue([
+      clickedBanner,
+      repliedBanner,
+      staleBanner,
+      liveDuplicate,
+    ]);
+    electronMock.BrowserWindow.getFocusedWindow.mockReturnValue({} as never);
+
+    const { activateApp, clock, openMainWindow, platform } = createPlatform({
+      isAuthorized: async () => true,
+    });
+    void platform.show({ ...input(), id: "live-1" });
+    await posted(1);
+
+    const onRestoredClick = vi.fn(() => ({
+      navigateExisting: false,
+      onOpened,
+      onReply,
+      route: "/",
+    }));
+    await platform.restoreDelivered?.(onRestoredClick);
+    expect(onRestoredClick).toHaveBeenCalledTimes(3);
+
+    // Clicking a restored banner before the grace window elapses opens and runs onOpened.
+    clickedBanner.emit("click");
+    expect(activateApp).toHaveBeenCalledOnce();
+    expect(openMainWindow).toHaveBeenCalledWith("/", { navigateExisting: false });
+    await opened.promise;
+    expect(onOpened).toHaveBeenCalledOnce();
+
+    // Replying inline to a restored Router banner delivers the reply and removes it.
+    repliedBanner.emit("reply", {}, "from restored banner");
+    expect(onReply).toHaveBeenCalledWith("from restored banner");
+    expect(repliedBanner.close).toHaveBeenCalledOnce();
+    expect(electronMock.Notification.remove).toHaveBeenCalledWith("old-replied");
+
+    // The duplicate matching an already-live notification was not re-bound.
+    liveDuplicate.emit("click");
+    expect(activateApp).toHaveBeenCalledOnce();
+
+    // Once the grace window elapses, unclicked restored banners are closed AND
+    // explicitly removed from Notification Center; clicked ones are not touched.
+    await clock.advanceTo(clock.now() + DISMISS_ON_FOCUS_DELAY_MS);
+    expect(staleBanner.close).toHaveBeenCalledOnce();
+    expect(electronMock.Notification.remove).toHaveBeenCalledWith("old-stale");
+    expect(clickedBanner.close).not.toHaveBeenCalled();
+    expect(electronMock.Notification.remove).not.toHaveBeenCalledWith("old-clicked");
   });
 });

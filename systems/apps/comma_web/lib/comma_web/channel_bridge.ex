@@ -99,6 +99,44 @@ defmodule CommaWeb.ChannelBridge do
     end
   end
 
+  @doc """
+  Whether `agent_id` runs `session_id` on its Swarm's CMFT machine now
+  (`current_identity/3`): `true`, `false`, or an error the caller retries.
+  `SalixAgent.AgentActor.SessionDelivery` asks it for a Conversation message
+  the Session is not the target of, whose frontier then moves without the
+  Session's actor.
+  """
+  def runs_on_cmft?(agent_id, session_id) when is_binary(agent_id) and is_binary(session_id) do
+    case safe_group_id_from_agent(agent_id) do
+      group_id when is_binary(group_id) and group_id != "" ->
+        case CmftControl.resolve_cmft_project(group_id) do
+          {:ok, {:cmft, project_ctx}} ->
+            case current_identity(agent_id, project_ctx, session_id) do
+              {:ok, _identity} -> true
+              :passthrough -> false
+              {:error, _} = error -> error
+            end
+
+          {:ok, :cloud} ->
+            false
+
+          {:error, _} = error ->
+            error
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  @doc """
+  Whether an agent of `role` in the group ran on its CMFT machine when this
+  node last knew (`Comma.Ports.CmftControl.runs_on_cmft_cached?/2`, no
+  database or RPC): `SalixAgent.deliver/3` builds no cloud round
+  configuration ahead for it.
+  """
+  def runs_on_cmft_cached?(group_id, role), do: CmftControl.runs_on_cmft_cached?(group_id, role)
+
   def maybe_dispatch_router_delivery(agent, source_id, payload, opts \\ [])
       when is_map(agent) and is_map(payload) do
     agent_id = agent["id"] || agent[:id] || agent["agent_id"] || agent[:agent_id]
@@ -134,7 +172,7 @@ defmodule CommaWeb.ChannelBridge do
              role: "router",
              cft_session_id: session_id,
              name: "Router",
-             thread_key: "cmft:router:" <> ctx.project_id
+             thread_key: thread_key(ctx.project_id, "router", agent_id, session_id)
            }}
         end
 
@@ -177,11 +215,7 @@ defmodule CommaWeb.ChannelBridge do
                role: "worker",
                cft_session_id: session_id,
                name: record["name"] || agent_id,
-               thread_key:
-                 bounded_thread_key(
-                   "cmft:worker:#{ctx.project_id}:#{agent_id}:#{session_id}",
-                   "cmft:worker:#{ctx.project_id}:"
-                 )
+               thread_key: thread_key(ctx.project_id, "worker", agent_id, session_id)
              }}
         end
 
@@ -199,6 +233,19 @@ defmodule CommaWeb.ChannelBridge do
   catch
     :exit, _ -> {:error, :cmft_identity_unavailable}
   end
+
+  @doc """
+  The CMFT thread of an agent's Session: the Project's Router thread, or a
+  Worker Session's own thread.
+  """
+  def thread_key(project_id, "router", _agent_id, _session_id), do: "cmft:router:" <> project_id
+
+  def thread_key(project_id, "worker", agent_id, session_id),
+    do:
+      bounded_thread_key(
+        "cmft:worker:#{project_id}:#{agent_id}:#{session_id}",
+        "cmft:worker:#{project_id}:"
+      )
 
   defp bounded_thread_key(raw, prefix) do
     if byte_size(raw) <= @max_thread_key_bytes do
@@ -234,11 +281,6 @@ defmodule CommaWeb.ChannelBridge do
 
     trusted_attachments = extract_trusted_attachments(payload)
 
-    stored_origin =
-      if is_map(external_target),
-        do: Map.put(trusted_origin, "cmft_reply_target", external_target),
-        else: trusted_origin
-
     metadata =
       %{
         "event_kind" => event_kind,
@@ -254,6 +296,8 @@ defmodule CommaWeb.ChannelBridge do
         "trusted_origin" => trusted_origin,
         "trusted_attachment_refs" => trusted_attachments
       }
+      |> put_present("platform", present_string(payload[:platform] || payload["platform"]))
+      |> put_present("source_role", source_role(payload))
       |> put_present("reply_target", external_target)
       |> put_present(
         "pre_deliveries",
@@ -278,13 +322,8 @@ defmodule CommaWeb.ChannelBridge do
       "metadata" => metadata
     }
 
-    _ =
-      CmftControl.record_channel_thread(thread_key, project_ctx.project_id, group_id, %{
-        conversation_id: conversation_id,
-        last_source_message_id: source_message_id,
-        last_trusted_origin: stored_origin
-      })
-
+    # The thread names its latest input only once a target takes the frame
+    # (`record_target/3`): a frame refused or still queued does not move it.
     opts = Keyword.put_new(opts, :dispatch_budget_ms, @inbound_dispatch_budget_ms)
     {:cmft_forward, fn -> forward(project_ctx, identity, frame, opts) end}
   end
@@ -374,7 +413,8 @@ defmodule CommaWeb.ChannelBridge do
     CmftContextBundle.build(identity.agent_id, identity.role, project_ctx, target.kind, %{
       session_id: identity.cft_session_id,
       source_message_id: metadata["source_message_id"],
-      trusted_origin: metadata["trusted_origin"]
+      trusted_origin: metadata["trusted_origin"],
+      platform: metadata["platform"]
     })
   end
 
@@ -406,15 +446,25 @@ defmodule CommaWeb.ChannelBridge do
 
   # The context bundle and the target's MCP access, at send time, so a queued
   # frame never holds a credential. The access token signs this input's source
-  # id: tools that act for its sender run only for it.
+  # id: tools that act for its sender run only for it. It carries the input's
+  # trusted origin and the Session's platform with it, so a tool call needs
+  # no Session read to place replies or bind the person (`CmftMcpToken`).
   defp full_frame(frame, target, project_ctx, identity, bundle) do
-    sources =
-      case get_in(frame, ["metadata", "source_message_id"]) do
-        id when is_binary(id) and id != "" and byte_size(id) <= 256 -> [id]
-        _ -> []
+    metadata = frame["metadata"] || %{}
+
+    {sources, context} =
+      case metadata["source_message_id"] do
+        id when is_binary(id) and id != "" and byte_size(id) <= 256 ->
+          # Only a `user` input has an origin in its Session.
+          origin = if is_nil(metadata["source_role"]), do: metadata["trusted_origin"]
+          {[id], %{origin: origin, platform: metadata["platform"]}}
+
+        _ ->
+          {[], %{platform: metadata["platform"]}}
       end
 
-    with {:ok, session_mcp} <- CmftTransport.session_mcp(target, project_ctx, identity, sources) do
+    with {:ok, session_mcp} <-
+           CmftTransport.session_mcp(target, project_ctx, identity, sources, context) do
       {:ok,
        frame
        |> Map.merge(bundle)
@@ -454,6 +504,18 @@ defmodule CommaWeb.ChannelBridge do
   rescue
     _ -> nil
   end
+
+  # The role of the input when it is not a `user` message (its Session gives
+  # such an input no trusted origin).
+  defp source_role(payload) do
+    case payload[:role] || payload["role"] do
+      role when role in [nil, "", "user", :user] -> nil
+      role -> to_string(role)
+    end
+  end
+
+  defp present_string(value) when is_binary(value) and value != "", do: value
+  defp present_string(_value), do: nil
 
   defp put_present(map, _key, nil), do: map
   defp put_present(map, key, value), do: Map.put(map, key, value)
@@ -836,9 +898,21 @@ defmodule CommaWeb.ChannelBridge do
              operation_ref: operation_ref
            ) do
         {:ok, provider, api, params} ->
+          origin = Map.delete(ctx.last_trusted_origin || %{}, "cmft_reply_target")
+          source = ctx.last_source_message_id || target["source_message_id"]
+
+          kind =
+            if origin["source_actor_type"] in ["user", "provider_user"] and
+                 not Map.has_key?(origin, "triage_delegation"),
+               do: :person,
+               else: :source
+
+          # The reply acts for the input it answers (`SalixStore.ActingPerson`);
+          # a thread with no stored origin binds nobody.
+          acting = if map_size(origin) == 0, do: :none, else: {kind, origin, source}
+
           tool_context = %{
-            "source_message_id" => ctx.last_source_message_id || target["source_message_id"],
-            "trusted_origin" => Map.delete(ctx.last_trusted_origin || %{}, "cmft_reply_target"),
+            "acting" => SalixStore.ActingPerson.encode(acting),
             "session_id" => resolve_router_session_id(ctx.router_agent_id)
           }
 

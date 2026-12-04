@@ -92,7 +92,7 @@ defmodule SalixAgent.Tools.DailyBrief do
   # person wrote in it, nobody can tell whose request this is, so the
   # change is refused rather than made with the wrong person's rights.
   defp requester_origin(ctx) do
-    origins = List.wrap(ctx[:trusted_origins] || ctx[:trusted_origin])
+    origins = List.wrap(ctx[:trusted_origins] || SalixStore.ActingPerson.origin(ctx))
 
     users =
       origins
@@ -101,7 +101,7 @@ defmodule SalixAgent.Tools.DailyBrief do
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
-    case {ctx[:trusted_origin], users} do
+    case {SalixStore.ActingPerson.origin(ctx), users} do
       {%{} = origin, [_one]} -> {:ok, origin}
       {_origin, [_ | _]} -> {:error, :requester_ambiguous_ask_them_to_repeat_alone}
       _none -> {:error, :daily_brief_requires_provider_request}

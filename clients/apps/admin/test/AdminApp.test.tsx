@@ -723,6 +723,76 @@ describe("AdminApp", () => {
     ).toHaveTextContent("invalid_confirmation");
   });
 
+  it("opens Organizations next to Users under People, and an Organization's page from the list", async () => {
+    const user = userEvent.setup({ delay: null });
+    const organization = {
+      id: "org_acme",
+      slug: "acme-robotics",
+      name: "Acme Robotics",
+      status: "active",
+      salix_tenant_id: null,
+      billing_account_id: null,
+      inserted_at: "2026-06-12T09:00:00Z",
+      counts: { members: 4, active_bindings: 3, pending_bindings: 1 },
+      team_workspaces_visibility: {
+        enabled: false,
+        source: "hidden",
+        config_managed: true,
+      },
+    };
+    const requests: string[] = [];
+    await mountAdminApp(
+      vi.fn(async (input: string) => {
+        const url = new URL(input);
+        requests.push(url.pathname);
+        if (url.pathname === "/v1/comma/admin/organizations")
+          return jsonResponse({
+            data: [
+              {
+                ...organization,
+                billing: {
+                  billing_unavailable: true,
+                  org_billing_account_id: null,
+                  account_error: null,
+                  mode: null,
+                  managed: null,
+                  purchased_seats: null,
+                  legacy_unlimited: null,
+                },
+                pool: null,
+              },
+            ],
+            has_more: false,
+            next_cursor: null,
+          });
+        if (url.pathname === "/v1/comma/admin/organizations/org_acme")
+          return jsonResponse({ error: "bft_subsystem_unavailable" }, 503);
+        return jsonResponse({ data: [], has_more: false, next_cursor: null });
+      })
+    );
+
+    const navigation = await find(() => screen.getByRole("navigation"));
+    const labels = within(navigation)
+      .getAllByRole("button")
+      .map((button) => button.textContent);
+    expect(labels.indexOf("Organizations")).toBe(labels.indexOf("Users") + 1);
+
+    await user.click(within(navigation).getByRole("button", { name: "Organizations" }));
+    await settle();
+    expect(window.location.search).toBe("?section=organizations");
+    const list = screen.getByTestId("admin-organizations");
+    expect(within(list).getByText("Billing unavailable")).toBeTruthy();
+
+    await user.click(within(list).getByRole("button", { name: "Open Acme Robotics" }));
+    await settle();
+    expect(window.location.search).toBe("?section=organizations&org=org_acme");
+    const page = screen.getByTestId("admin-organization-page");
+    expect(within(page).getByText("Organization couldn’t be loaded")).toBeTruthy();
+    expect(within(page).getByRole("alert").textContent).toBe(
+      "Comma for Teams is unavailable. Try again later."
+    );
+  });
+
   it("lets operators collapse and restore the dashboard navigation", async () => {
     const user = userEvent.setup({ delay: null });
     // The page is wide (the test browser reports no phone width).

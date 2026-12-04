@@ -1,0 +1,126 @@
+// The abuse-protection challenge of a protected auth request (abuse.pion) through `FakeHost`: a CAPTCHA answered,
+// closed or left to time out; a native-proof challenge on a desktop; a malformed or foreign challenge; a registration
+// that goes on at its own route.
+
+import "comma_protocol"
+
+// The test clock starts at 1700000000000 ms: this challenge expires 10 minutes later.
+fn challenge_json(method : String, enforce : Bool, captcha_url : String) -> String {
+  let url = if captcha_url == "" { "" } else { ",\"captcha_url\":\"" + captcha_url + "\"" }
+  "{\"id\":\"chal_1\",\"secret\":\"sec_1\",\"expires_at\":1700000600,\"method\":\"" + method + "\",\"enforce\":" +
+  (if enforce { "true" } else { "false" }) + ",\"action\":\"email_login\",\"email\":\"lin@example.com\"" + url + "}"
+}
+
+fn required_json(error : String, challenge : String) -> String {
+  "{\"error\":\"" + error + "\",\"challenge\":" + challenge + "}"
+}
+
+fn own_captcha(h : FakeHost) -> String {
+  h.core.config().api_base_url + "/v1/comma/auth/captcha?challenge_id=chal_1&action=email_login"
+}
+
+fn asking(h : FakeHost) -> Unit {
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+}
+
+fn last_login_body(h : FakeHost) -> String {
+  match h.find("POST", "/v1/comma/auth/email/login") {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+}
+
+test "abuse: an enforced CAPTCHA waits for the person, then the request goes again with its token" {
+  let h = FakeHost::new(test_host_info())
+  asking(h)
+  let first = last_login_body(h)
+  debug_assert(!first.contains("abuse"), "the first send carries no evidence")
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 428, required_json("captcha_required", challenge_json("captcha", true, own_captcha(h)))), "challenged")
+  match h.core.auth().captcha {
+    Some(c) => debug_assert(c.challenge_id == "chal_1" && c.url == own_captcha(h), "the page shown is this API's own")
+    None => debug_assert(false, "a CAPTCHA is asked")
+  }
+  debug_assert(!h.has_request("POST", "/v1/comma/auth/email/login"), "nothing sent while the person solves it")
+  // An answer for another challenge is not taken.
+  h.cmd(CoreCmd::AnswerCaptcha("chal_other", Some("tok-x")))
+  debug_assert(h.core.auth().captcha.is_some(), "still waiting")
+  h.cmd(CoreCmd::AnswerCaptcha("chal_1", Some("tok-1")))
+  debug_assert(h.core.auth().captcha.is_none(), "the CAPTCHA closes")
+  let again = last_login_body(h)
+  debug_assert(again.contains("\"email\":\"lin@example.com\""), "the same request")
+  debug_assert(again.contains("\"abuse\":{\"challenge_id\":\"chal_1\",\"challenge_secret\":\"sec_1\",\"provider\":\"turnstile\",\"captcha_token\":\"tok-1\"}"), again)
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "answered")
+  debug_assert(h.core.auth().awaiting_code, "the code is asked")
+}
+
+test "abuse: a CAPTCHA closed or left past its time cancels the step" {
+  let h = FakeHost::new(test_host_info())
+  asking(h)
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 428, required_json("captcha_required", challenge_json("captcha", true, own_captcha(h))))
+  h.cmd(CoreCmd::AnswerCaptcha("chal_1", None))
+  debug_assert(h.core.auth().error == Some("cancelled"), "closed: cancelled")
+  debug_assert(h.core.session().phase_name() == "signed_out", "the attempt ends")
+
+  let h2 = FakeHost::new(test_host_info())
+  asking(h2)
+  let _ = h2.respond("POST", "/v1/comma/auth/email/login", 428, required_json("captcha_required", challenge_json("captcha", true, own_captcha(h2))))
+  // (the wait is the challenge's 10 minutes capped at 5)
+  h2.advance(299000L)
+  debug_assert(h2.core.auth().captcha.is_some(), "still open before the wait ends")
+  h2.advance(2000L)
+  debug_assert(h2.core.auth().captcha.is_none() && h2.core.auth().error == Some("cancelled"), "expired: cancelled")
+}
+
+test "abuse: a desktop answers a native-proof challenge as unavailable, once" {
+  let h = FakeHost::new(test_host_info())
+  asking(h)
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 428, required_json("native_proof_required", challenge_json("native", true, "")))
+  let again = last_login_body(h)
+  debug_assert(again.contains("\"provider\":\"unavailable\"") && again.contains("\"challenge_secret\":\"sec_1\""), again)
+  debug_assert(!again.contains("native_proof"), "a desktop asks for no native proof")
+  // A second native challenge: no second native attempt.
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 428, required_json("native_proof_required", challenge_json("native", true, "")))
+  debug_assert(h.core.auth().error == Some("provider_unavailable"), "provider_unavailable")
+  debug_assert(!h.has_request("POST", "/v1/comma/auth/email/login"), "not sent a third time")
+}
+
+test "abuse: a malformed or foreign challenge fails protocol_mismatch" {
+  let h = FakeHost::new(test_host_info())
+  asking(h)
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 428, "{\"error\":\"captcha_required\",\"challenge\":{\"id\":\"bad id\"}}")
+  debug_assert(h.core.auth().error == Some("protocol_mismatch"), "malformed")
+
+  let h2 = FakeHost::new(test_host_info())
+  asking(h2)
+  let foreign = "https://evil.example.com/v1/comma/auth/captcha?challenge_id=chal_1&action=email_login"
+  let _ = h2.respond("POST", "/v1/comma/auth/email/login", 428, required_json("captcha_required", challenge_json("captcha", true, foreign)))
+  debug_assert(h2.core.auth().captcha.is_none(), "another origin's page is never shown")
+  debug_assert(h2.core.auth().error == Some("protocol_mismatch"), "foreign page")
+}
+
+test "abuse: a registration continues at its own route with the evidence" {
+  let h = FakeHost::new(test_host_info())
+  asking(h)
+  let body = "{\"error\":\"captcha_required\",\"challenge\":" + challenge_json("captcha", false, "") + ",\"registration_continuation\":\"cont_1\"}"
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 428, body)
+  match h.find("POST", comma_protocol::REGISTRATION_COMPLETE_PATH) {
+    Some(r) => {
+      let b = r.req.body.unwrap_or("")
+      debug_assert(b.contains("\"registration_continuation\":\"cont_1\"") && b.contains("\"provider\":\"unavailable\""), b)
+    }
+    None => debug_assert(false, "registration completes at its route")
+  }
+  debug_assert(h.respond("POST", comma_protocol::REGISTRATION_COMPLETE_PATH, 200, "{\"challenge_id\":\"ch_2\"}"), "answered")
+  debug_assert(h.core.auth().awaiting_code, "the code is asked")
+}
+
+test "abuse: sign-in cancelled while a CAPTCHA waits closes it" {
+  let h = FakeHost::new(test_host_info())
+  asking(h)
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 428, required_json("captcha_required", challenge_json("captcha", true, own_captcha(h))))
+  h.cmd(CoreCmd::CancelSignIn)
+  debug_assert(h.core.auth().captcha.is_none(), "closed")
+  h.cmd(CoreCmd::AnswerCaptcha("chal_1", Some("late")))
+  debug_assert(!h.has_request("POST", "/v1/comma/auth/email/login"), "a late answer sends nothing")
+}

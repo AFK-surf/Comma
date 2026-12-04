@@ -22,6 +22,25 @@ defmodule SalixCalendar.Server do
     end
   end
 
+  @doc """
+  The id of the calendar `ensure_calendar/3` made for `identity`, without
+  making one: `{:error, :not_found}` when there is none. One record read, no
+  calendar actor call.
+  """
+  def calendar_id(group_id, identity) when is_map(identity) do
+    identity = JSON.stringify(identity)
+
+    with true <- Ids.valid_group_id?(group_id) and map_size(identity) > 0,
+         {:ok, %{"identity" => ^identity, "calendar_id" => calendar_id}} <-
+           CasRecord.get(Keys.ctl_calendar_ensure(group_id, digest(identity))),
+         true <- Ids.valid_calendar_id?(calendar_id) do
+      {:ok, calendar_id}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :not_found}
+    end
+  end
+
   def ensure_source(group_id, calendar_id, attrs) when is_map(attrs) do
     attrs = JSON.stringify(attrs)
 

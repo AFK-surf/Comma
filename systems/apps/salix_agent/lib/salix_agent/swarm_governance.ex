@@ -14,8 +14,13 @@ defmodule SalixAgent.SwarmGovernance do
 
   alias SalixAgent.Principal
 
-  @doc "Whether the Group record is under strict Swarm governance."
+  @doc """
+  Whether the Group record is under strict Swarm governance. A `privacy`
+  Group never is, whatever it says: there each person's sign-in is theirs
+  alone, and no lead's serves anyone else (`Salix.Bindings.IMUserAccounts`).
+  """
   @spec strict?(map() | nil) :: boolean()
+  def strict?(%{"project_kind" => "privacy"}), do: false
   def strict?(%{"strict_governance" => true}), do: true
   def strict?(_group), do: false
 
@@ -127,7 +132,7 @@ defmodule SalixAgent.SwarmGovernance do
   """
   @spec requester_key(map()) :: String.t() | nil
   def requester_key(ctx) when is_map(ctx),
-    do: ctx |> Map.get(:trusted_origin) |> Principal.from_origin() |> person_key()
+    do: ctx |> SalixStore.ActingPerson.origin() |> Principal.from_origin() |> person_key()
 
   def requester_key(_ctx), do: nil
 

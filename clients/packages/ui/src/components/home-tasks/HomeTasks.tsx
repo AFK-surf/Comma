@@ -12,7 +12,7 @@ import {
 } from "react";
 import { uiClock } from "../../clock";
 import { isReducedMotionEnabled, motionDuration, motionEasing } from "../../tokens";
-import { ChevronDownSmallIcon, PlusSmallIcon } from "../icons";
+import { ChevronDownSmallIcon, ClockIcon, PlusSmallIcon } from "../icons";
 import {
   TaskCardReorderItem,
   TaskCardReorderList,
@@ -30,6 +30,8 @@ import {
   homeTasksGroupChevron,
   homeTasksGroupCount,
   homeTasksGroupHeader,
+  homeTasksGroupReviewAction,
+  homeTasksGroupRow,
   homeTasksHeader,
   homeTasksItem,
   homeTasksList,
@@ -37,6 +39,7 @@ import {
   homeTasksRoot,
   homeTasksHeaderActions,
   homeTasksShowAll,
+  homeTasksSnoozedRestore,
   homeTasksTitle,
 } from "./styles";
 
@@ -85,10 +88,16 @@ export interface HomeTasksProps<T extends TaskSummaryViewModel = TaskSummaryView
   active?: boolean;
   onAddTask?: (() => void) | undefined;
   onOpenTask: (task: T, options: HomeTaskOpenOptions) => void;
+  /** Opens the focused Review Queue for needs_review Tasks. */
+  onReviewNeedsReview?: (() => void) | undefined;
   /** Opens every Task, past the ones the board keeps in view (the Tasks page). */
   onShowAll?: (() => void) | undefined;
+  /** Restores a snoozed Task back into needs_review. */
+  onUnsnoozeTask?: ((task: T) => void) | undefined;
   /** False while the task source is still loading; suppresses entry animations. */
   ready?: boolean;
+  /** Needs-review Task IDs currently snoozed; moved into a quiet collapsed footer section. */
+  snoozedTaskIds?: ReadonlySet<string> | undefined;
   /** Persisted per-bucket card order to layer over the projection. */
   taskOrder?: Partial<Record<TaskStatusBucket, readonly string[]>> | undefined;
   onTaskOrderChange?: ((bucket: TaskStatusBucket, ids: string[]) => void) | undefined;
@@ -112,8 +121,11 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
   active = true,
   onAddTask,
   onOpenTask,
+  onReviewNeedsReview,
   onShowAll,
+  onUnsnoozeTask,
   ready = true,
+  snoozedTaskIds,
   taskOrder,
   onTaskOrderChange,
   tasks,
@@ -131,6 +143,14 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
   const manualOrder = taskOrder ?? internalOrder;
   const byId = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
 
+  const snoozedTasks = useMemo(() => {
+    if (!snoozedTaskIds || snoozedTaskIds.size === 0) return [];
+    return tasks.filter(
+      (task) => task.statusBucket === "needs_review" && snoozedTaskIds.has(task.id)
+    );
+  }, [snoozedTaskIds, tasks]);
+  const [snoozedOpen, setSnoozedOpen] = useState(false);
+
   const liveLayout = useMemo<GroupLayout>(() => {
     const groups: Record<HomeTasksGroupId, T[]> = {
       needs_review: [],
@@ -139,6 +159,8 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
       done: [],
     };
     for (const task of tasks) {
+      if (task.statusBucket === "needs_review" && snoozedTaskIds?.has(task.id))
+        continue;
       const group = groupOf(task.statusBucket);
       if (group) groups[group].push(task);
     }
@@ -153,7 +175,7 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
         .slice(0, HOME_TASKS_RECENT_DONE)
         .map((task) => task.id),
     };
-  }, [manualOrder, tasks]);
+  }, [manualOrder, snoozedTaskIds, tasks]);
 
   // The layout held while the pointer is over the board. A board still
   // loading, paused, or with no card holds nothing: there is no card to point
@@ -420,7 +442,7 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
   const shownGroups = HOME_TASKS_GROUP_ORDER.filter(
     (group) => layout[group].length > 0
   );
-  const showEmpty = ready && shownGroups.length === 0;
+  const showEmpty = ready && shownGroups.length === 0 && snoozedTasks.length === 0;
   // A hold ends when the board pauses, stops loading, or loses its last held
   // card: the empty or paused surface can no longer deliver pointerleave.
   const holdLost =
@@ -539,7 +561,7 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
                   data-testid="home-tasks-group"
                   key={group}
                 >
-                  <h3 className="m-0">
+                  <h3 className={`m-0 ${homeTasksGroupRow}`}>
                     <button
                       aria-controls={listId}
                       aria-expanded={open}
@@ -557,6 +579,16 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
                         <ChevronDownSmallIcon />
                       </span>
                     </button>
+                    {group === "needs_review" && onReviewNeedsReview ? (
+                      <button
+                        className={homeTasksGroupReviewAction}
+                        data-testid="home-tasks-review-all"
+                        onClick={onReviewNeedsReview}
+                        type="button"
+                      >
+                        {messages.home_review_queue_open(undefined, { locale })}
+                      </button>
+                    ) : null}
                   </h3>
                   {open ? (
                     group === "done" ? (
@@ -574,6 +606,70 @@ export function HomeTasks<T extends TaskSummaryViewModel>({
                 </section>
               );
             })}
+            {snoozedTasks.length > 0 ? (
+              <section
+                aria-label={messages.home_tasks_snoozed(undefined, { locale })}
+                className={homeTasksGroup}
+                data-group="snoozed"
+                data-testid="home-tasks-snoozed-group"
+              >
+                <h3 className="m-0">
+                  <button
+                    aria-expanded={snoozedOpen}
+                    className={homeTasksGroupHeader}
+                    onClick={() => setSnoozedOpen((value) => !value)}
+                    type="button"
+                  >
+                    <ClockIcon
+                      aria-hidden
+                      className="size-3.5 shrink-0 text-quaternary"
+                    />
+                    <span className="min-w-0 truncate">
+                      {messages.home_tasks_snoozed(undefined, { locale })}
+                    </span>
+                    <span className={homeTasksGroupCount}>{snoozedTasks.length}</span>
+                    <span
+                      aria-hidden
+                      className={homeTasksGroupChevron}
+                      data-open={snoozedOpen ? "true" : "false"}
+                    >
+                      <ChevronDownSmallIcon />
+                    </span>
+                  </button>
+                </h3>
+                {snoozedOpen ? (
+                  <ul className={homeTasksList}>
+                    {snoozedTasks.map((task) => (
+                      <li
+                        className="flex items-center gap-sm rounded-lg border-[0.5px] border-primary bg-popup-secondary px-md py-sm text-xs text-secondary"
+                        key={task.id}
+                      >
+                        <button
+                          className="min-w-0 flex-1 cursor-pointer truncate border-0 bg-transparent p-0 text-left text-xs text-primary"
+                          onClick={(event) =>
+                            onOpenTask(task, {
+                              newPage: event.metaKey || event.ctrlKey,
+                            })
+                          }
+                          type="button"
+                        >
+                          {task.title}
+                        </button>
+                        {onUnsnoozeTask ? (
+                          <button
+                            className={homeTasksSnoozedRestore}
+                            onClick={() => onUnsnoozeTask(task)}
+                            type="button"
+                          >
+                            {messages.home_review_restore(undefined, { locale })}
+                          </button>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </section>
+            ) : null}
           </div>
         </ScrollArea>
       )}

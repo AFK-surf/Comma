@@ -243,9 +243,10 @@ export function FilePreviewPanel({
         kind === "json" ||
         kind === "jsonl" ||
         kind === "archive" ||
-        kind === "tiff"
+        kind === "tiff" ||
+        kind === "html"
       ? "spans"
-      : kind === "text" || kind === "markdown" || kind === "html"
+      : kind === "text" || kind === "markdown"
         ? "head"
         : "none";
   const ranged = useMemo<RangedFile | undefined>(

@@ -1,0 +1,137 @@
+// The browser's network host (net.pion) over a stand-in for the page's `fetch` (hostapi's `HttpHost`): the core's
+// requests go to the API at `?api=`, a sign-in's bearer is kept in the page and never reaches the core, a product
+// request carries it, an event stream's chunks reach the core as they come. No network.
+
+import "comma_core"
+import "hostapi"
+
+struct Fetch {
+  urls : Array[String]
+  headers : Array[String]
+}
+
+fn fake_fetch() -> Fetch {
+  let f = Fetch::{ urls: [], headers: [] }
+  // (the requests an earlier test left open in hostapi's book: answered here, never through the host, so let go)
+  for i in 1..<512 {
+    let _ = hostapi::http_cancel(i)
+  }
+  hostapi::set_http_host(hostapi::HttpHost::{
+    open: fn(_wire : Int, method : String, url : String, headers : String, _body : Bytes) -> Int {
+      f.urls.push(method + " " + url)
+      f.headers.push(headers)
+      hostapi::http_started
+    },
+    cancel: fn(_wire : Int) -> Unit { () },
+  })
+  f
+}
+
+// The page's answer to the oldest open request whose path starts with `prefix`: its head, its body, its end.
+fn answer(app : WebApp, prefix : String, status : Int, body : String) -> Bool {
+  let mut best = -1
+  for id in app.reqs.keys() {
+    match app.reqs.get(id) {
+      Some(r) => if r.path.starts_with(prefix) && (best < 0 || id < best) { best = id }
+      None => ()
+    }
+  }
+  if best < 0 {
+    return false
+  }
+  app.on_http(hostapi::HttpEvent::Meta(best, status, "{\"content-type\":\"application/json\"}"))
+  app.on_http(hostapi::HttpEvent::Chunk(best, body.to_bytes()))
+  app.on_http(hostapi::HttpEvent::End(best))
+  true
+}
+
+fn header_of(f : Fetch, url_part : String) -> String {
+  for i, u in f.urls {
+    if u.contains(url_part) {
+      return f.headers[i]
+    }
+  }
+  ""
+}
+
+test "the browser host: the API at ?api=, a sign-in's bearer kept in the page, product requests and streams carry on" {
+  let f = fake_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  app.start()
+  app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(f.urls.length() > 0 && f.urls[f.urls.length() - 1] == "POST https://api.example.test/v1/comma/auth/email/login", "to the API named: " + f.urls.length().to_string())
+  debug_assert(answer(app, "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "code sent")
+  debug_assert(app.core.auth().awaiting_code, "the core waits for the code")
+  app.dispatch(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(answer(app, "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-web\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "verified")
+  debug_assert(answer(app, "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile asked")
+  debug_assert(header_of(f, "/v1/comma/me/profile").contains("Bearer bearer-web"), "a product request carries the bearer the page keeps")
+  debug_assert(!header_of(f, "/v1/comma/auth/email/login").contains("Bearer"), "a sign-in carries none")
+  debug_assert(answer(app, "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(answer(app, "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\"}}"), "bootstrap")
+  debug_assert(app.core.session().phase_name() == "signed_in", "signed in: " + app.core.session().phase_name())
+  debug_assert(answer(app, "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"One\",\"updated_at\":1}]}"), "tasks")
+  debug_assert(app.core.tasks_in(None).length() == 1, "the task list")
+  // The group's event stream: its head opens it, a chunk says the list changed, the core reads the list again.
+  let mut stream = -1
+  for id in app.reqs.keys() {
+    match app.reqs.get(id) {
+      Some(r) => if r.stream && r.path.starts_with("/v1/comma/groups/g_1/conversations/events") { stream = id }
+      None => ()
+    }
+  }
+  debug_assert(stream > 0 && header_of(f, "/conversations/events").contains("text/event-stream"), "an event stream opened")
+  app.on_http(hostapi::HttpEvent::Meta(stream, 200, "{\"content-type\":\"text/event-stream\"}"))
+  app.on_http(hostapi::HttpEvent::Chunk(stream, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n".to_bytes()))
+  debug_assert(answer(app, "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "the list read again as the stream said")
+  // A failure the browser reports (CORS, offline) is the core's network failure.
+  app.dispatch(comma_core::CoreCmd::SignOut)
+  let mut logout = -1
+  for id in app.reqs.keys() {
+    match app.reqs.get(id) {
+      Some(r) => if r.path.starts_with("/v1/comma/auth/logout") { logout = id }
+      None => ()
+    }
+  }
+  debug_assert(logout > 0 && header_of(f, "/v1/comma/auth/logout").contains("Bearer bearer-web"), "the sign-out revokes the kept bearer")
+  app.on_http(hostapi::HttpEvent::Error(logout, "TypeError: Failed to fetch"))
+  debug_assert(app.core.session().phase_name() == "signed_out", "signed out on the device all the same")
+}
+
+// The page's sign-in answered with `body` and then `extra` bytes; the app it ran in.
+fn sign_in_answered(body : String, extra : Bytes) -> WebApp {
+  let _ = fake_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  app.start()
+  app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  let mut id = -1
+  for k in app.reqs.keys() {
+    id = k
+  }
+  debug_assert(id > 0, "the sign-in asked")
+  app.on_http(hostapi::HttpEvent::Meta(id, 200, "{\"content-type\":\"application/json\"}"))
+  // (in 64 KB chunks, as a body streams in)
+  for b in [body.to_bytes(), extra] {
+    let mut at = 0
+    while at < b.length() {
+      let end = if at + 65536 < b.length() { at + 65536 } else { b.length() }
+      app.on_http(hostapi::HttpEvent::Chunk(id, b.slice(at, end)))
+      at = end
+    }
+  }
+  app.on_http(hostapi::HttpEvent::End(id))
+  app
+}
+
+test "the browser host: a large answer reaches the core whole; one past the bound fails instead of arriving cut" {
+  // (2 MB of JSON: whitespace after the object, so only a cut body breaks it)
+  let pad = StringBuilder::new()
+  pad.write_string("{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  for _ in 0..<2097152 {
+    pad.write_string(" ")
+  }
+  let whole = sign_in_answered(pad.to_string(), Bytes::new(0))
+  debug_assert(whole.core.auth().awaiting_code, "2 MB answered whole: the code sent")
+  let over = sign_in_answered(pad.to_string(), Bytes::new(RESPONSE_MAX))
+  debug_assert(!over.core.auth().awaiting_code && over.core.auth().error.is_some(), "past the bound: a failure, not part of an answer")
+}

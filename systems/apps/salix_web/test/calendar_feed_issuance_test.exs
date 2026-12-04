@@ -157,7 +157,7 @@ defmodule Salix.Bindings.CalendarFeedIssuanceTest do
     assert %{"feed_url" => url} =
              SalixAgent.Tools.Calendar.issue_feed_link(%{}, %{
                agent_id: ctx.agent_id,
-               trusted_origin: delivery["trusted_origin"]
+               acting: {:person, delivery["trusted_origin"], nil}
              })
              |> Jason.decode!()
 

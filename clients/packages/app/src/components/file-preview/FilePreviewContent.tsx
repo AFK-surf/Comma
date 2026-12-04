@@ -7,6 +7,7 @@ import DOMPurify from "dompurify";
 import { ArchiveFilePreview } from "./ArchiveFilePreview";
 import { CsvFilePreview } from "./CsvFilePreview";
 import { FilePreviewLoading } from "./FilePreviewLoading";
+import { HtmlFilePreview } from "./HtmlFilePreview";
 import { JsonFilePreview } from "./JsonFilePreview";
 import { NotebookFilePreview } from "./NotebookFilePreview";
 import { TiffFilePreview } from "./TiffFilePreview";
@@ -230,7 +231,7 @@ function TextPreview({
 }: {
   blob: Blob;
   fileName: string;
-  kind: "markdown" | "html" | "text";
+  kind: "markdown" | "text";
   onOpenBrowser: (url: string) => void;
 }) {
   const messages = useCommaMessages();
@@ -252,16 +253,7 @@ function TextPreview({
   if (text === undefined) return <FilePreviewLoading />;
   return (
     <>
-      {kind === "html" ? (
-        <iframe
-          className="min-h-[480px] w-full flex-1 border-0 bg-white"
-          data-testid="file-preview-html"
-          referrerPolicy="no-referrer"
-          sandbox=""
-          srcDoc={isolatedHtmlDocument(text)}
-          title={messages.file_preview_html_title()}
-        />
-      ) : kind === "markdown" ? (
+      {kind === "markdown" ? (
         <MarkdownStream
           content={text}
           final
@@ -396,7 +388,8 @@ function LoadedFilePreview({
   if (kind === "archive")
     return <ArchiveFilePreview blob={blob} fileName={fileName} mimeType={mimeType} />;
   if (kind === "tiff") return <TiffFilePreview blob={blob} fileName={fileName} />;
-  if (kind === "text" || kind === "markdown" || kind === "html")
+  if (kind === "html") return <HtmlFilePreview blob={blob} />;
+  if (kind === "text" || kind === "markdown")
     return (
       <TextPreview
         blob={blob}

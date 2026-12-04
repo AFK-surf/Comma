@@ -7,6 +7,7 @@ import { DialogShortcutIcon } from "./DialogShortcutIcon";
 import {
   dialogActionButton,
   dialogActionsRow,
+  dialogActionsLeadingGroup,
   dialogActionsRowSplit,
   dialogActionsTrailingGroup,
   dialogCloseButton,
@@ -85,6 +86,26 @@ export const DialogCloseButton = ({
 
 export const DialogActions = ({ actions }: { actions?: DialogAction[] }) => {
   if (!actions?.length) return null;
+
+  const leadingActions = actions.filter((action) => action.leading);
+  if (leadingActions.length) {
+    return (
+      <div className={dialogActionsRowSplit}>
+        <div className={dialogActionsLeadingGroup}>
+          {leadingActions.map((action) => (
+            <DialogActionButton key={action.label} action={action} />
+          ))}
+        </div>
+        <div className={dialogActionsTrailingGroup}>
+          {actions
+            .filter((action) => !action.leading)
+            .map((action) => (
+              <DialogActionButton key={action.label} action={action} />
+            ))}
+        </div>
+      </div>
+    );
+  }
 
   if (actions.length >= 3) {
     const leading = actions[0];

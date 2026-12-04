@@ -1,0 +1,608 @@
+// Chat: a conversation's canonical history (paged by seq), its live event stream with the streaming reply draft,
+// the composer's unsent text kept per conversation, and sends shown at once and sent again under the same
+// `client_request_id` until the server accepts them (`clients/packages/core/src/chat/http.ts` `sendMessage`,
+// `streamConversationEvents`; `chat/model/conversationChannel.ts` `handleEvent`).
+//
+// Stopping a reply: the Comma API has no endpoint to stop a reply (`chat/api.ts` `ChatApi` names none); `StopReply`
+// closes this client's stream and hides the draft, and the next snapshot (on reopen) shows the canonical messages.
+
+import "comma_protocol"
+import "json"
+
+fn new_chat(group : String, conv : String) -> ChatState {
+  ChatState::{
+    group_id: group,
+    conversation_id: conv,
+    messages: [],
+    has_older: false,
+    loading: false,
+    loading_older: false,
+    error: None,
+    composer: "",
+    sends: [],
+    presentation: comma_protocol::idle_draft_presentation(),
+    incarnation: 0,
+    stream_id: None,
+    stream_reader: comma_protocol::SseReader::new(),
+    stream_status: 0,
+    stream_error_body: Bytes::new(0),
+    retry: 0,
+    open: false,
+    stopped: false,
+    title: "",
+  }
+}
+
+fn Core::chat(self : Core, group : String, conv : String) -> ChatState {
+  match self.chats.get(conv) {
+    Some(c) => c
+    None => {
+      let c = new_chat(group, conv)
+      self.chats.set(conv, c)
+      self.restore_chat(c)
+      c
+    }
+  }
+}
+
+fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
+  match self.kept_json("chat:" + c.conversation_id) {
+    Some(json::Json::Array(rows)) => {
+      let ms : Array[comma_protocol::SalixMessage] = []
+      for r in rows {
+        match comma_protocol::decode_message(r, "$") {
+          Ok(m) => ms.push(m)
+          Err(_) => ()
+        }
+      }
+      c.messages = ms
+    }
+    _ => ()
+  }
+  match self.kept.get(self.acct_key("draft:" + c.conversation_id)) {
+    Some(t) => c.composer = t
+    None => ()
+  }
+}
+
+fn Core::keep_chat(self : Core, c : ChatState) -> Unit {
+  // The newest page is what a cold start shows; older pages are read again when scrolled to.
+  let rows : Array[json::Json] = []
+  let start = if c.messages.length() > HISTORY_PAGE { c.messages.length() - HISTORY_PAGE } else { 0 }
+  let mut i = start
+  while i < c.messages.length() {
+    rows.push(c.messages[i].raw)
+    i = i + 1
+  }
+  self.put_kept("chat:" + c.conversation_id, json::Json::Array(rows))
+}
+
+fn Core::open_chat(self : Core, group : String, conv : String) -> Unit {
+  let c = self.chat(group, conv)
+  c.open = true
+  c.stopped = false
+  self.ver_chats = self.ver_chats + 1
+  if c.messages.length() == 0 || !c.loading {
+    self.request_history(c, false)
+  }
+  self.open_chat_stream(c)
+}
+
+fn Core::close_chat(self : Core, conv : String) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => {
+      c.open = false
+      self.stop_chat_stream(c)
+      self.ver_chats = self.ver_chats + 1
+    }
+    None => ()
+  }
+}
+
+fn oldest_seq(c : ChatState) -> Option[Int64] {
+  let mut best : Option[Int64] = None
+  for m in c.messages {
+    match m.seq {
+      Some(s) =>
+      match best {
+        Some(b) => if s < b { best = Some(s) }
+        None => best = Some(s)
+      }
+      None => ()
+    }
+  }
+  best
+}
+
+fn newest_seq(c : ChatState) -> Option[Int64] {
+  let mut best : Option[Int64] = None
+  for m in c.messages {
+    match m.seq {
+      Some(s) =>
+      match best {
+        Some(b) => if s > b { best = Some(s) }
+        None => best = Some(s)
+      }
+      None => ()
+    }
+  }
+  best
+}
+
+fn Core::request_history(self : Core, c : ChatState, older : Bool) -> Unit {
+  let before = if older { oldest_seq(c) } else { None }
+  if older && before.is_none() {
+    return
+  }
+  let gen = self.lease_gen()
+  let path = comma_protocol::messages_path(c.group_id, c.conversation_id, HISTORY_PAGE, before, None)
+  match self.api_request("GET", path, None, Pending::Messages(gen, c.conversation_id, older)) {
+    Some(_) => {
+      if older {
+        c.loading_older = true
+      } else {
+        c.loading = true
+      }
+      self.ver_chats = self.ver_chats + 1
+    }
+    None => ()
+  }
+}
+
+fn Core::load_older(self : Core, conv : String) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => if c.has_older && !c.loading_older { self.request_history(c, true) }
+    None => ()
+  }
+}
+
+// Merges canonical messages by id; ordered by seq where the server gave one, else by arrival.
+fn merge_messages(c : ChatState, incoming : Array[comma_protocol::SalixMessage]) -> Unit {
+  for m in incoming {
+    let mut replaced = false
+    for i, existing in c.messages {
+      if existing.message_id == m.message_id {
+        c.messages[i] = m
+        replaced = true
+        break
+      }
+    }
+    if !replaced {
+      c.messages.push(m)
+    }
+  }
+  // Stable insertion sort by seq (messages without seq keep their place relative to each other).
+  let mut i = 1
+  while i < c.messages.length() {
+    let mut j = i
+    while j > 0 {
+      let a = c.messages[j - 1].seq
+      let b = c.messages[j].seq
+      let swap = match (a, b) {
+        (Some(x), Some(y)) => x > y
+        _ => false
+      }
+      if !swap {
+        break
+      }
+      c.messages.swap(j - 1, j)
+      j = j - 1
+    }
+    i = i + 1
+  }
+  // A send the server took shows as its canonical message: the pending copy goes.
+  let keep : Array[PendingSend] = []
+  for s in c.sends {
+    let mut landed = false
+    for m in c.messages {
+      if m.client_request_id == Some(s.client_request_id) {
+        landed = true
+      }
+    }
+    if !landed {
+      keep.push(s)
+    }
+  }
+  c.sends = keep
+}
+
+fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -> Unit {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  if older {
+    c.loading_older = false
+  } else {
+    c.loading = false
+  }
+  match comma_protocol::decode_message_page(v, "$") {
+    Ok(page) => {
+      merge_messages(c, page.messages)
+      c.has_older = page.has_older
+      c.error = None
+      self.keep_chat(c)
+    }
+    Err(e) => c.error = Some("bad_response: " + e.to_string())
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+fn Core::on_messages_error(self : Core, conv : String, older : Bool, e : comma_protocol::ApiError) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => {
+      if older {
+        c.loading_older = false
+      } else {
+        c.loading = false
+      }
+      c.error = Some(e.code)
+      self.ver_chats = self.ver_chats + 1
+    }
+    None => ()
+  }
+}
+
+// --- Composer & sending ------------------------------------------------------------------------------------------
+
+fn Core::set_composer(self : Core, conv : String, text : String) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => {
+      c.composer = text
+      if self.account_key != "" {
+        let k = self.acct_key("draft:" + conv)
+        if text == "" {
+          self.kept.remove(k)
+          self.emit(Effect::StoreDelete(k))
+        } else {
+          self.kept.set(k, text)
+          self.emit(Effect::StorePut(k, text))
+        }
+      }
+      self.ver_chats = self.ver_chats + 1
+    }
+    None => ()
+  }
+}
+
+fn Core::send(self : Core, conv : String) -> Unit {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  let text = c.composer.trim()
+  if text == "" {
+    return
+  }
+  let crid = self.random_id("cr")
+  c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now })
+  self.set_composer(conv, "")
+  self.post_send(c, crid, text)
+}
+
+fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> Unit {
+  let gen = self.lease_gen()
+  // A card's answer goes as its `question_answer` (cards.pion), under the same request id each time.
+  let body = match self.live.card_answers.get(crid) {
+    Some(a) => comma_protocol::send_question_answer_body(text, a, self.info.timezone)
+    None => comma_protocol::send_text_body(text, crid, None, self.info.timezone)
+  }
+  match self.api_request("POST", comma_protocol::send_message_path(c.group_id, c.conversation_id), Some(body), Pending::SendMsg(gen, c.conversation_id, crid)) {
+    Some(_) => ()
+    None => self.set_send_status(c, crid, SendStatus::Failed("signed_out"))
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+fn Core::set_send_status(self : Core, c : ChatState, crid : String, status : SendStatus) -> Unit {
+  for i, s in c.sends {
+    if s.client_request_id == crid {
+      c.sends[i] = PendingSend::{ ..s, status }
+    }
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+// The same request again: the server makes one message of it whatever the number of tries (`client_request_id`).
+fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => {
+      for s in c.sends {
+        if s.client_request_id == crid {
+          match s.status {
+            SendStatus::Failed(_) => {
+              self.set_send_status(c, crid, SendStatus::Sending)
+              self.post_send(c, crid, s.text)
+            }
+            _ => ()
+          }
+          return
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> Unit {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  match comma_protocol::decode_conversation(v, "$") {
+    Ok(conversation) => {
+      let accepted = conversation.accepted_message_id.unwrap_or("")
+      self.set_send_status(c, crid, SendStatus::Accepted(accepted))
+      c.title = conversation.title
+      match conversation.messages {
+        Some(ms) => {
+          merge_messages(c, ms)
+          self.keep_chat(c)
+        }
+        None => ()
+      }
+      // The reply comes on the stream; a stopped stream opens again for it.
+      if c.open && c.stream_id.is_none() {
+        c.stopped = false
+        self.open_chat_stream(c)
+      }
+    }
+    Err(_) => self.set_send_status(c, crid, SendStatus::Failed("bad_response"))
+  }
+}
+
+fn Core::on_send_error(self : Core, conv : String, crid : String, e : comma_protocol::ApiError) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => self.set_send_status(c, crid, SendStatus::Failed(e.code))
+    None => ()
+  }
+}
+
+// --- The event stream ----------------------------------------------------------------------------------------------
+
+fn Core::open_chat_stream(self : Core, c : ChatState) -> Unit {
+  if c.stream_id.is_some() || c.stopped || !c.open {
+    return
+  }
+  let path = comma_protocol::conversation_events_path(c.group_id, c.conversation_id, newest_seq(c))
+  match self.open_stream(path) {
+    Some(id) => {
+      c.incarnation = c.incarnation + 1
+      c.presentation = comma_protocol::begin_draft_stream(c.presentation, c.incarnation)
+      c.stream_id = Some(id)
+      c.stream_reader = comma_protocol::SseReader::new()
+      c.stream_status = 0
+      self.chat_streams.set(id, c.conversation_id)
+    }
+    None => ()
+  }
+}
+
+fn Core::stop_chat_stream(self : Core, c : ChatState) -> Unit {
+  match c.stream_id {
+    Some(id) => {
+      self.emit(Effect::CloseStream(id))
+      self.chat_streams.remove(id)
+    }
+    None => ()
+  }
+  c.stream_id = None
+}
+
+fn Core::restart_chat_stream(self : Core, c : ChatState) -> Unit {
+  self.stop_chat_stream(c)
+  self.open_chat_stream(c)
+}
+
+fn Core::stop_reply(self : Core, conv : String) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => {
+      c.stopped = true
+      self.stop_chat_stream(c)
+      c.presentation = comma_protocol::DraftPresentation::{ ..c.presentation, active: None, active_incarnation: None }
+      self.ver_chats = self.ver_chats + 1
+    }
+    None => ()
+  }
+}
+
+fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
+  match self.chat_streams.get(id) {
+    Some(conv) =>
+    match self.chats.get(conv) {
+      Some(c) => {
+        c.stream_status = status
+        if status < 200 || status >= 300 {
+          let parsed = comma_protocol::parse_body(body)
+          self.stop_chat_stream(c)
+          match comma_protocol::session_refusal(status, parsed) {
+            comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+            comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+            comma_protocol::SessionRefusal::NotSession => {
+              c.error = Some(comma_protocol::api_refusal("GET", "", status, parsed).code)
+              self.schedule_chat_reconnect(c)
+            }
+          }
+          self.ver_chats = self.ver_chats + 1
+        } else {
+          c.retry = 0
+        }
+      }
+      None => ()
+    }
+    None =>
+    if self.tasks.stream_id == Some(id) {
+      if status < 200 || status >= 300 {
+        match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
+          comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+          _ => self.tasks_stream_failed()
+        }
+      } else {
+        self.tasks.retry = 0
+      }
+    } else {
+      self.on_requests_stream_opened(id, status, body)
+    }
+  }
+}
+
+fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
+  match self.chat_streams.get(id) {
+    Some(conv) =>
+    match self.chats.get(conv) {
+      Some(c) => self.on_chat_chunk(c, id, bytes)
+      None => ()
+    }
+    None =>
+    if self.tasks.stream_id == Some(id) {
+      self.on_tasks_stream_chunk(bytes)
+    } else {
+      self.on_requests_stream_chunk(id, bytes)
+    }
+  }
+}
+
+fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit {
+  match self.chat_streams.get(id) {
+    Some(conv) =>
+    match self.chats.get(conv) {
+      Some(c) => {
+        self.chat_streams.remove(id)
+        c.stream_id = None
+        c.stream_reader.finish()
+        match reason {
+          Some(r) => c.error = Some("network: " + r)
+          None => ()
+        }
+        // The server ends a stream after its window: it opens again, at once after a clean end.
+        if reason.is_none() {
+          c.retry = 0
+          self.open_chat_stream(c)
+        } else {
+          self.schedule_chat_reconnect(c)
+        }
+        self.ver_chats = self.ver_chats + 1
+      }
+      None => ()
+    }
+    None =>
+    if self.tasks.stream_id == Some(id) {
+      self.tasks.stream_id = None
+      self.tasks_stream_failed()
+    } else {
+      self.on_requests_stream_ended(id, reason)
+    }
+  }
+}
+
+fn Core::schedule_chat_reconnect(self : Core, c : ChatState) -> Unit {
+  if !c.open || c.stopped {
+    return
+  }
+  let idx = if c.retry < RECONNECT_MS.length() { c.retry } else { RECONNECT_MS.length() - 1 }
+  c.retry = c.retry + 1
+  let _ = self.set_timer(Timer::ChatReconnect(c.conversation_id, c.incarnation), RECONNECT_MS[idx])
+}
+
+fn Core::on_chat_reconnect(self : Core, conv : String, inc : Int) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => if c.incarnation == inc && c.stream_id.is_none() && self.lease().is_some() { self.open_chat_stream(c) }
+    None => ()
+  }
+}
+
+fn Core::reopen_streams(self : Core) -> Unit {
+  self.reopen_live()
+  for conv in self.chats.keys() {
+    match self.chats.get(conv) {
+      Some(c) =>
+      if c.open {
+        self.request_history(c, false)
+        self.open_chat_stream(c)
+      }
+      None => ()
+    }
+  }
+}
+
+fn Core::on_chat_chunk(self : Core, c : ChatState, id : Int, bytes : Bytes) -> Unit {
+  let events : Array[comma_protocol::SseEvent] = []
+  let r = c.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
+  let inc = c.incarnation
+  for e in events {
+    // A restart inside this batch makes the rest of it an old incarnation's.
+    if c.incarnation != inc || c.stream_id != Some(id) {
+      break
+    }
+    match comma_protocol::decode_conversation_event(e.value, "$") {
+      Ok(ev) => self.handle_chat_event(c, ev, e.event.unwrap_or("message"))
+      Err(_) => ()
+    }
+  }
+  match r {
+    Ok(_) => ()
+    Err(_) => {
+      // A frame that is not JSON fails the stream (`bad_response`): it opens again after a backoff.
+      self.stop_chat_stream(c)
+      c.error = Some("bad_response")
+      self.schedule_chat_reconnect(c)
+    }
+  }
+  self.ver_chats = self.ver_chats + 1
+}
+
+// `handleEvent` (conversationChannel.ts:2295), the events this wave renders.
+fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::ConversationEvent, name : String) -> Unit {
+  let is_ev = fn(t : String) -> Bool { name == t || ev.ty == t }
+  if name.starts_with("message_draft_") || ev.ty.starts_with("message_draft_") {
+    let suffix = if ev.ty.starts_with("message_draft_") { ev.ty.slice(14, ev.ty.length()) } else { ev.status.unwrap_or("") }
+    match (comma_protocol::draft_frame_kind(suffix), ev.draft_id, ev.response_key) {
+      (Some(kind), Some(draft_id), Some(key)) =>
+      if ev.source_message_ids.length() > 0 {
+        let red = comma_protocol::reduce_draft(c.presentation, c.incarnation, comma_protocol::DraftFrame::{
+          conversation_id: ev.conversation_id.unwrap_or(c.conversation_id),
+          delta: ev.delta,
+          draft_id,
+          kind,
+          response_key: key,
+          revision: ev.revision,
+          source_message_ids: ev.source_message_ids,
+          text: ev.text.unwrap_or(""),
+        })
+        c.presentation = red.presentation
+        if red.restart_stream {
+          self.restart_chat_stream(c)
+        }
+      }
+      _ => ()
+    }
+    return
+  }
+  if is_ev("message_created") {
+    if ev.role == Some("assistant") {
+      // The reply landed: a fresh snapshot brings its canonical message.
+      self.restart_chat_stream(c)
+    }
+    return
+  }
+  if is_ev("conversation_invalidated") {
+    self.restart_chat_stream(c)
+    return
+  }
+  if !is_ev("snapshot") {
+    return
+  }
+  match ev.messages {
+    Some(ms) => {
+      merge_messages(c, ms)
+      self.keep_chat(c)
+    }
+    None => ()
+  }
+  match ev.title {
+    Some(t) => c.title = t
+    None => ()
+  }
+  c.error = None
+  c.presentation = comma_protocol::reconcile_draft_snapshot(c.presentation, c.incarnation, ev.participant_draft)
+}

@@ -22,6 +22,105 @@ defmodule SalixStore.OAuth.LarkDevice do
     "lark" => "https://open.larksuite.com/open-apis"
   }
 
+  # The read-only user scopes of a privacy bot's sign-in (`privacy_readonly_scopes/1`):
+  # documents and their comments and media, wiki, Drive, spreadsheets, Base
+  # and Minutes, read only. Nothing that writes, sends or administers. Every
+  # name is one the adapter already asks for as a user scope (its default
+  # sign-in or its `tables` need), checked when this module compiles: a name
+  # the platform does not know makes the sign-in page refuse the whole request.
+  @privacy_readonly_scopes ~w(
+    docx:document:readonly
+    docs:document.comment:read
+    docs:document.media:download
+    search:docs:read
+    space:document:retrieve
+    wiki:wiki:readonly
+    wiki:node:read
+    wiki:node:retrieve
+    wiki:space:read
+    wiki:space:retrieve
+    drive:drive:readonly
+    drive:drive.metadata:readonly
+    drive:drive.search:readonly
+    drive:drive:version:readonly
+    sheets:spreadsheet:readonly
+    bitable:app:readonly
+    minutes:minutes:readonly
+    minutes:minutes.basic:read
+    minutes:minutes.artifacts:read
+    minutes:minutes.search:read
+  )
+
+  for {provider, adapter} <- [
+        {"feishu", SalixStore.OAuth.Adapters.Feishu},
+        {"lark", SalixStore.OAuth.Adapters.Lark}
+      ] do
+    known = adapter.default_scopes() ++ Map.fetch!(adapter.on_demand_scopes(), "tables")
+
+    case @privacy_readonly_scopes -- known do
+      [] ->
+        :ok
+
+      unknown ->
+        raise "#{provider} privacy scopes not offered as user scopes: #{inspect(unknown)}"
+    end
+  end
+
+  @doc """
+  The read-only user scopes a privacy bot's sign-in asks for, the same for
+  Feishu and Lark. `begin/3` adds `offline_access`.
+  """
+  @spec privacy_readonly_scopes(String.t()) :: [String.t()]
+  def privacy_readonly_scopes(provider) when is_map_key(@accounts, provider),
+    do: @privacy_readonly_scopes
+
+  # The operations a privacy chat's Worker runs with that sign-in
+  # (`privacy_readonly_api_names/1`), each with the user scopes it reads
+  # with. Reads only: no write, comment, access request, media download,
+  # chat, message, directory or calendar operation. Each scope is one of
+  # `@privacy_readonly_scopes`, checked when this module compiles.
+  @privacy_readonly_operations %{
+    "fetch_doc" => ~w(docx:document:readonly wiki:node:read wiki:node:retrieve),
+    "list_doc_comments" => ~w(docs:document.comment:read),
+    "list_wiki_spaces" => ~w(wiki:wiki:readonly wiki:space:read wiki:space:retrieve),
+    "list_wiki_nodes" => ~w(wiki:wiki:readonly wiki:node:read wiki:node:retrieve),
+    "get_base" => ~w(bitable:app:readonly),
+    "list_base_fields" => ~w(bitable:app:readonly),
+    "list_base_records" => ~w(bitable:app:readonly),
+    "get_sheet" => ~w(sheets:spreadsheet:readonly),
+    "get_sheet_range" => ~w(sheets:spreadsheet:readonly),
+    "get_minute" => ~w(minutes:minutes:readonly minutes:minutes.basic:read),
+    "list_minutes" => ~w(minutes:minutes.search:read minutes:minutes.basic:read),
+    "search_docs" => ~w(search:docs:read space:document:retrieve),
+    "list_drive_files" =>
+      ~w(drive:drive:readonly drive:drive.metadata:readonly space:document:retrieve)
+  }
+
+  for {operation, scopes} <- @privacy_readonly_operations,
+      scope <- scopes,
+      scope not in @privacy_readonly_scopes do
+    raise "privacy operation #{operation} reads with #{scope}, not a privacy read-only scope"
+  end
+
+  @doc """
+  The operations a privacy chat's Worker runs as the person with their
+  read-only sign-in (`privacy_readonly_scopes/1`), as `<provider>.<operation>`,
+  the same for Feishu and Lark.
+  """
+  @spec privacy_readonly_api_names(String.t()) :: [String.t()]
+  def privacy_readonly_api_names(provider) when is_map_key(@accounts, provider),
+    do:
+      for(
+        operation <- Enum.sort(Map.keys(@privacy_readonly_operations)),
+        do: provider <> "." <> operation
+      )
+
+  def privacy_readonly_api_names(_provider), do: []
+
+  @doc "The user scopes each operation of `privacy_readonly_api_names/1` reads with."
+  @spec privacy_readonly_operation_scopes() :: %{String.t() => [String.t()]}
+  def privacy_readonly_operation_scopes, do: @privacy_readonly_operations
+
   @type begun :: %{
           device_code: String.t(),
           url: String.t(),

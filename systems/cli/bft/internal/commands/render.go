@@ -11,6 +11,10 @@ import (
 )
 
 func helpText() string {
+	return strings.Replace(baseHelpText(), "\nAgent mode:", "\n"+consoleHelpSection()+"\nAgent mode:", 1)
+}
+
+func baseHelpText() string {
 	return `BFT CLI
 
 Human mode:
@@ -178,6 +182,29 @@ func computeNodeStatusText(data map[string]any) string {
 }
 
 func commandSchema() map[string]any {
+	schema := baseCommandSchema()
+	commands := schema["commands"].([]map[string]any)
+	commands = append(commands, map[string]any{
+		"name":             "api",
+		"example":          "bft api GET overview --org acme --json",
+		"mutates":          true,
+		"requires_confirm": "for POST, PUT, PATCH and DELETE",
+		"summary":          "Escape hatch: one dashboard API request (/dashboard/api/v1/*) with the CLI session.",
+		"usage":            apiHelpData()["usage"],
+	})
+	for _, command := range allConsoleCommands() {
+		commands = append(commands, consoleSchemaEntry(command))
+	}
+	schema["commands"] = commands
+	groups := []map[string]any{}
+	for _, name := range consoleGroupNames() {
+		groups = append(groups, map[string]any{"name": name, "summary": consoleGroups()[name].Summary, "help": "bft " + name + " help --json"})
+	}
+	schema["console_groups"] = groups
+	return schema
+}
+
+func baseCommandSchema() map[string]any {
 	return map[string]any{
 		"mode":           "commands",
 		"schema_version": output.SchemaVersion,
@@ -191,6 +218,7 @@ func commandSchema() map[string]any {
 			{"name": "--url", "description": "BFT base URL for self-hosted/local deployments"},
 			{"name": "--env", "description": "BFT environment: prod, staging, local"},
 			{"name": "--token-env", "description": "environment variable containing a CLI token"},
+			{"name": "--param k=v", "description": "console commands: extra query parameter (repeatable); bft api uses --query k=v"},
 		},
 		"exit_codes": map[string]any{
 			"0":  "success",
@@ -286,7 +314,7 @@ func completionShells() []string {
 }
 
 func completionScript(shell string) (string, bool) {
-	words := "agent agents auth commands completion context compute-node conversations devices feishu help meetings calendar replay onboarding orgs projects schema slack sso triage chats pause resume timeline update version runners add revoke install-command list rebind show messages send trace delivery redeliver connects create stop disconnect update disable enable delete install status repair remove purge --json --output --quiet --non-interactive --config --url --env --token-env --limit --message-limit --conversation --participant --message --text --filter --org --role --runner --name --alias --request --agent --runtime --device --execute --run-model --confirm-mutating --purge --app-name --app-id --client-secret-env --signing-secret-env --inbound-agent --connect --meeting --provider --chat --id --kind --cursor"
+	words := strings.Join(append([]string{"agent agents auth commands completion context compute-node conversations devices feishu help meetings calendar replay onboarding orgs projects schema slack sso triage chats pause resume timeline update version runners add revoke install-command list rebind show messages send trace delivery redeliver connects create stop disconnect update disable enable delete install status repair remove purge --json --output --quiet --non-interactive --config --url --env --token-env --limit --message-limit --conversation --participant --message --text --filter --org --role --runner --name --alias --request --agent --runtime --device --execute --run-model --confirm-mutating --purge --app-name --app-id --client-secret-env --signing-secret-env --inbound-agent --connect --meeting --provider --chat --id --kind --cursor"}, consoleCompletionWords()...), " ")
 	switch shell {
 	case "bash":
 		return `_bft_completion() {
@@ -318,7 +346,7 @@ _bft "$@"
 }
 
 func agentHelpTopics() []string {
-	return []string{"overview", "onboarding", "auth", "compute-node", "feishu", "lark", "triage", "runners", "devices", "output"}
+	return []string{"overview", "onboarding", "auth", "admin", "api", "compute-node", "feishu", "lark", "triage", "runners", "devices", "output"}
 }
 
 func agentHelp(topic string) (map[string]any, bool) {
@@ -338,6 +366,38 @@ func agentHelp(topic string) (map[string]any, bool) {
 				"bft onboarding smoke --step cli-login --json",
 			},
 			"next_action": "Run bft commands --json, then ask for the narrow command needed for the current step.",
+		},
+		"admin": {
+			"summary": "Operate the CFT console (dashboard API) from the CLI: org, swarms, members, departments, models, data-policy, daily-brief, dreaming, plugins.",
+			"rules": []string{
+				"The server authorizes each call with your live org role and this CLI session's org grants; 404 org_not_found means the org is not granted (run bft auth orgs add) or you are not a member.",
+				"Start with bft org overview --org <org> --json, then bft <group> help --json for exact routes and flags.",
+				"Swarm commands take --swarm <uuid> (alias --project); read ids from bft swarms list --org <org> --json.",
+				"Every write needs --confirm-mutating. Confirm with the user before removing members, changing billing or caps, data policy, or governance.",
+				"Pass credentials only through --body @file or --body - (stdin), never inline.",
+				"Use bft api for a route without a command; browser-only routes answer 403 cli_session_not_allowed.",
+			},
+			"commands": []string{
+				"bft auth status --json",
+				"bft org overview --org <org> --json",
+				"bft swarms list --org <org> --json",
+				"bft members list --org <org> --json",
+				"bft org billing overview --org <org> --json",
+				"bft members help --json",
+			},
+			"next_action": "Run bft org overview --org <org> --json, then the narrow group command for the task.",
+		},
+		"api": {
+			"summary": "bft api sends one dashboard API request with the CLI session token.",
+			"rules":   apiHelpData()["rules"].([]string),
+			"commands": []string{
+				"bft api GET overview --org <org> --json",
+				"bft api GET /orgs/<org>/settings/models --json",
+				"bft api GET /session --json",
+				"bft api PATCH /orgs/<org>/settings/general --body '{\"name\":\"Acme\"}' --confirm-mutating --json",
+				"bft api PUT settings/models --org <org> --body @models.json --confirm-mutating --json",
+			},
+			"next_action": "Prefer a named console command; use bft api only for a route without one.",
 		},
 		"onboarding": {
 			"summary": "Run one onboarding smoke step at a time and use next_action as the handoff.",

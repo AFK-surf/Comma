@@ -1,0 +1,490 @@
+// The signed-in account's data: profile, workspaces (with the onboarding bootstrap), the Home desk and Task list,
+// kept on the device per account so it shows at once at a cold start (`clients/packages/core/src/workspaces.ts`,
+// `profile.ts`, `tasks.ts`). Store keys: `acct:<user>:<what>`; a signed-out account's keys are deleted.
+
+import "comma_protocol"
+import "json"
+
+fn Core::acct_key(self : Core, what : String) -> String {
+  "acct:" + self.account_key + ":" + what
+}
+
+fn Core::restore_cache(self : Core, entries : Array[(String, String)]) -> Unit {
+  for e in entries {
+    if e.0.starts_with("acct:") {
+      self.kept.set(e.0, e.1)
+    }
+  }
+}
+
+fn Core::kept_json(self : Core, what : String) -> Option[json::Json] {
+  match self.kept.get(self.acct_key(what)) {
+    Some(s) =>
+    match json::parse(s) {
+      Ok(v) => Some(v)
+      Err(_) => None
+    }
+    None => None
+  }
+}
+
+fn Core::put_kept(self : Core, what : String, v : json::Json) -> Unit {
+  let k = self.acct_key(what)
+  let s = comma_protocol::encode(v)
+  self.kept.set(k, s)
+  self.emit(Effect::StorePut(k, s))
+}
+
+// The lease opened, closed or moved to another session (from `publish`).
+fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLease], after : Option[comma_protocol::SessionLease]) -> Unit {
+  match before {
+    Some(_) => self.close_streams()
+    None => ()
+  }
+  match after {
+    None => ()
+    Some(_) => {
+      let user = match self.snapshot.phase {
+        comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
+        _ => ""
+      }
+      if user != self.account_key {
+        self.forget_account_state()
+        self.account_key = user
+        self.open_account_from_cache()
+      }
+      self.request_profile()
+      self.request_workspaces()
+      self.request_bootstrap()
+      self.reopen_streams()
+    }
+  }
+}
+
+fn Core::close_streams(self : Core) -> Unit {
+  for id in self.chat_streams.keys() {
+    self.emit(Effect::CloseStream(id))
+  }
+  self.chat_streams.clear()
+  for conv in self.chats.keys() {
+    match self.chats.get(conv) {
+      Some(c) => {
+        c.stream_id = None
+        c.loading = false
+        c.loading_older = false
+      }
+      None => ()
+    }
+  }
+  match self.tasks.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  self.tasks.stream_id = None
+  self.tasks.loading = false
+  self.close_live_streams()
+  self.ver_chats = self.ver_chats + 1
+  self.ver_tasks = self.ver_tasks + 1
+}
+
+fn Core::forget_account_state(self : Core) -> Unit {
+  self.profile = None
+  self.workspaces = []
+  self.workspaces_error = None
+  self.current_workspace = None
+  self.bootstrap = BootstrapStatus::Preparing(false)
+  self.chats.clear()
+  self.tasks.items = []
+  self.tasks.error = None
+  self.tasks.next_cursor = None
+  self.forget_live()
+  self.ver_account = self.ver_account + 1
+  self.ver_chats = self.ver_chats + 1
+  self.ver_tasks = self.ver_tasks + 1
+}
+
+// Signed out: what this device kept of the account goes (`Host.deleteDb`).
+fn Core::forget_account(self : Core) -> Unit {
+  if self.account_key != "" {
+    let prefix = "acct:" + self.account_key + ":"
+    self.emit(Effect::StoreDeletePrefix(prefix))
+    for k in self.kept.keys() {
+      if k.starts_with(prefix) {
+        self.kept.remove(k)
+      }
+    }
+  }
+  self.account_key = ""
+  self.forget_account_state()
+}
+
+fn Core::open_account_from_cache(self : Core) -> Unit {
+  match self.kept_json("profile") {
+    Some(v) =>
+    match comma_protocol::decode_profile(v, "$") {
+      Ok(p) => self.profile = Some(p)
+      Err(_) => ()
+    }
+    None => ()
+  }
+  match self.kept_json("workspaces") {
+    Some(v) =>
+    match comma_protocol::decode_page(v, "$", comma_protocol::decode_workspace) {
+      Ok(page) => self.workspaces = page.data
+      Err(_) => ()
+    }
+    None => ()
+  }
+  match self.kept.get(self.acct_key("current_ws")) {
+    Some(ws) => self.current_workspace = Some(ws)
+    None => ()
+  }
+  match self.current_workspace {
+    Some(ws) => self.restore_tasks(ws)
+    None => ()
+  }
+  self.restore_marks()
+  self.ver_account = self.ver_account + 1
+}
+
+// --- Profile & workspaces ------------------------------------------------------------------------------------------
+
+fn Core::request_profile(self : Core) -> Unit {
+  let gen = self.lease_gen()
+  let _ = self.api_request("GET", comma_protocol::PROFILE_PATH, None, Pending::Profile(gen))
+}
+
+fn Core::on_profile(self : Core, v : json::Json) -> Unit {
+  match comma_protocol::decode_profile(v, "$") {
+    Ok(p) => {
+      self.profile = Some(p)
+      self.put_kept("profile", v)
+      self.ver_account = self.ver_account + 1
+    }
+    Err(_) => ()
+  }
+}
+
+fn Core::request_workspaces(self : Core) -> Unit {
+  let gen = self.lease_gen()
+  let _ = self.api_request("GET", comma_protocol::WORKSPACES_PATH, None, Pending::Workspaces(gen))
+}
+
+fn Core::on_workspaces(self : Core, v : json::Json) -> Unit {
+  match comma_protocol::decode_page(v, "$", comma_protocol::decode_workspace) {
+    Ok(page) => {
+      self.workspaces = page.data
+      self.workspaces_error = None
+      self.put_kept("workspaces", v)
+      self.pick_default_workspace()
+      self.ver_account = self.ver_account + 1
+    }
+    Err(e) => self.on_workspaces_error(comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: Some(200) })
+  }
+}
+
+fn Core::on_workspaces_error(self : Core, e : comma_protocol::ApiError) -> Unit {
+  // A failed read shows only when nothing was ever read (`listFailure`).
+  if self.workspaces.length() == 0 {
+    self.workspaces_error = Some(e.code)
+    self.ver_account = self.ver_account + 1
+  }
+}
+
+fn Core::has_workspace(self : Core, id : String) -> Bool {
+  for w in self.workspaces {
+    if w.id == id {
+      return true
+    }
+  }
+  false
+}
+
+// The current workspace: the one chosen before if it is still there, else the onboarding (default) workspace, else
+// the first.
+fn Core::pick_default_workspace(self : Core) -> Unit {
+  match self.current_workspace {
+    Some(ws) => if self.has_workspace(ws) { return }
+    None => ()
+  }
+  let fallback = match self.bootstrap {
+    BootstrapStatus::Ready(id) => if self.has_workspace(id) { Some(id) } else { None }
+    _ => None
+  }
+  let pick = match fallback {
+    Some(id) => Some(id)
+    None => if self.workspaces.length() > 0 { Some(self.workspaces[0].id) } else { None }
+  }
+  match pick {
+    Some(id) => self.select_workspace(id)
+    None => ()
+  }
+}
+
+fn Core::request_bootstrap(self : Core) -> Unit {
+  let gen = self.lease_gen()
+  let _ = self.api_request("POST", comma_protocol::BOOTSTRAP_PATH, Some(comma_protocol::jobj([])), Pending::Bootstrap(gen))
+}
+
+// `#startBootstrap` (workspaces.ts:217): ready ends it; provisioning retries after its hint (1..10 s).
+fn Core::on_bootstrap(self : Core, v : json::Json) -> Unit {
+  match comma_protocol::decode_bootstrap(v, "$") {
+    Ok(comma_protocol::WorkspaceBootstrap::Ready(ws)) => {
+      self.bootstrap = BootstrapStatus::Ready(ws.id)
+      self.ver_account = self.ver_account + 1
+      if !self.has_workspace(ws.id) {
+        self.request_workspaces()
+      } else {
+        self.pick_default_workspace()
+      }
+    }
+    Ok(comma_protocol::WorkspaceBootstrap::Provisioning(_, retry)) => {
+      self.bootstrap = BootstrapStatus::Preparing(false)
+      self.ver_account = self.ver_account + 1
+      let mut s = retry
+      if s < 1L {
+        s = 1L
+      }
+      if s > BOOTSTRAP_MAX_RETRY_S {
+        s = BOOTSTRAP_MAX_RETRY_S
+      }
+      let _ = self.set_timer(Timer::BootstrapRetry(self.lease_gen()), s * 1000L)
+    }
+    Err(_) => self.on_bootstrap_error(comma_protocol::ApiError::{ code: "bad_response", message: "", status: Some(200) })
+  }
+}
+
+fn Core::on_bootstrap_error(self : Core, e : comma_protocol::ApiError) -> Unit {
+  match e.status {
+    Some(s) =>
+    if s == 401 || s == 403 || s == 404 {
+      self.bootstrap = BootstrapStatus::Unavailable
+      self.ver_account = self.ver_account + 1
+      return
+    }
+    None => {
+      // No answer at all: say so, and keep trying until the network is back.
+      match self.bootstrap {
+        BootstrapStatus::Ready(_) => ()
+        _ => {
+          self.bootstrap = BootstrapStatus::Preparing(true)
+          self.ver_account = self.ver_account + 1
+        }
+      }
+    }
+  }
+  let _ = self.set_timer(Timer::BootstrapRetry(self.lease_gen()), BOOTSTRAP_MAX_RETRY_S * 1000L)
+}
+
+fn Core::select_workspace(self : Core, id : String) -> Unit {
+  let same = match self.current_workspace {
+    Some(c) => c == id
+    None => false
+  }
+  self.current_workspace = Some(id)
+  if self.account_key != "" {
+    let k = self.acct_key("current_ws")
+    self.kept.set(k, id)
+    self.emit(Effect::StorePut(k, id))
+  }
+  self.ver_account = self.ver_account + 1
+  if !same {
+    self.tasks.items = []
+    self.restore_tasks(id)
+  }
+  self.refresh_tasks()
+}
+
+fn Core::workspace(self : Core, id : String) -> Option[comma_protocol::Workspace] {
+  for w in self.workspaces {
+    if w.id == id {
+      return Some(w)
+    }
+  }
+  None
+}
+
+// --- Tasks & Home ------------------------------------------------------------------------------------------------
+
+fn Core::restore_tasks(self : Core, ws : String) -> Unit {
+  match self.kept_json("tasks:" + ws) {
+    Some(v) =>
+    match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
+      Ok(page) => {
+        self.tasks.items = page.data
+        self.ver_tasks = self.ver_tasks + 1
+      }
+      Err(_) => ()
+    }
+    None => ()
+  }
+}
+
+// Reads the current workspace's list again (one read in flight) and keeps its event stream open.
+fn Core::refresh_tasks(self : Core) -> Unit {
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  let w = match self.workspace(ws) {
+    Some(w) => w
+    None => return
+  }
+  if !self.tasks.loading {
+    let gen = self.lease_gen()
+    match self.api_request("GET", comma_protocol::task_list_path(w.group_id, None), None, Pending::TaskList(gen, ws)) {
+      Some(_) => {
+        self.tasks.loading = true
+        self.ver_tasks = self.ver_tasks + 1
+      }
+      None => ()
+    }
+  }
+  self.ensure_tasks_stream(w.group_id)
+}
+
+fn Core::on_task_list(self : Core, ws : String, v : json::Json) -> Unit {
+  self.tasks.loading = false
+  if self.current_workspace != Some(ws) {
+    return
+  }
+  match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
+    Ok(page) => {
+      self.tasks.items = page.data
+      self.tasks.next_cursor = if page.has_more { page.next_cursor } else { None }
+      self.tasks.error = None
+      self.tasks.retry = 0
+      self.put_kept("tasks:" + ws, v)
+    }
+    Err(e) => self.tasks.error = Some("bad_response: " + e.to_string())
+  }
+  self.ver_tasks = self.ver_tasks + 1
+}
+
+fn Core::on_task_list_error(self : Core, ws : String, e : comma_protocol::ApiError) -> Unit {
+  self.tasks.loading = false
+  if self.current_workspace == Some(ws) {
+    self.tasks.error = Some(e.code)
+    self.ver_tasks = self.ver_tasks + 1
+  }
+}
+
+fn Core::ensure_tasks_stream(self : Core, group : String) -> Unit {
+  if self.tasks.stream_id.is_some() && self.tasks.stream_group == group {
+    return
+  }
+  match self.tasks.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  self.tasks.stream_id = self.open_stream(comma_protocol::conversation_list_events_path(group))
+  self.tasks.stream_group = group
+  self.tasks.stream_reader = comma_protocol::SseReader::new()
+}
+
+fn Core::on_tasks_stream_chunk(self : Core, bytes : Bytes) -> Unit {
+  let events : Array[comma_protocol::SseEvent] = []
+  let r = self.tasks.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_id : String) { () })
+  for e in events {
+    if e.event == Some("task_participant_statuses") {
+      continue
+    }
+    match comma_protocol::decode_list_event(e.value, "$") {
+      Ok(comma_protocol::ConversationListEvent::Invalidated(_, version)) => self.tasks_changed(version)
+      Ok(comma_protocol::ConversationListEvent::ResyncRequired(_, version)) => self.tasks_changed(version)
+      Err(_) => ()
+    }
+  }
+  match r {
+    Ok(_) => ()
+    Err(_) => self.tasks_stream_failed()
+  }
+}
+
+fn Core::tasks_changed(self : Core, version : String) -> Unit {
+  if version == self.tasks.version {
+    return
+  }
+  self.tasks.version = version
+  self.refresh_tasks()
+}
+
+fn Core::tasks_stream_failed(self : Core) -> Unit {
+  match self.tasks.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  self.tasks.stream_id = None
+  let idx = if self.tasks.retry < RECONNECT_MS.length() { self.tasks.retry } else { RECONNECT_MS.length() - 1 }
+  self.tasks.retry = self.tasks.retry + 1
+  let _ = self.set_timer(Timer::TasksReconnect(self.tasks.stream_group, self.tasks.retry), RECONNECT_MS[idx])
+}
+
+fn Core::on_tasks_reconnect(self : Core, group : String, retry : Int) -> Unit {
+  if retry != self.tasks.retry || self.tasks.stream_id.is_some() || self.lease().is_none() {
+    return
+  }
+  // A reconnect reads the list again: what changed while the stream was down shows.
+  self.tasks.stream_group = ""
+  ignore(group)
+  self.refresh_tasks()
+}
+
+// Tasks in `bucket` (all visible ones with None), newest change first.
+pub fn Core::tasks_in(self : Core, bucket : Option[comma_protocol::TaskBucket]) -> Array[comma_protocol::TaskConversation] {
+  let out : Array[comma_protocol::TaskConversation] = []
+  for t in self.tasks.items {
+    if t.kind != "agent_task" {
+      continue
+    }
+    let b = comma_protocol::task_status_bucket(t.status, t.loop_state)
+    let keep = match bucket {
+      Some(want) => comma_protocol::bucket_eq(b, want)
+      None => !comma_protocol::bucket_eq(b, comma_protocol::TaskBucket::Archived)
+    }
+    if keep {
+      out.push(t)
+    }
+  }
+  sort_by_updated(out)
+  out
+}
+
+fn sort_by_updated(xs : Array[comma_protocol::TaskConversation]) -> Unit {
+  // Insertion sort: lists are at most `TASK_LIST_LIMIT` per page.
+  let mut i = 1
+  while i < xs.length() {
+    let mut j = i
+    while j > 0 && xs[j - 1].updated_at.unwrap_or(0.0) < xs[j].updated_at.unwrap_or(0.0) {
+      xs.swap(j - 1, j)
+      j = j - 1
+    }
+    i = i + 1
+  }
+}
+
+// The Home desk: what waits for the person (Tasks needing review: decisions), then work under way.
+pub struct HomeDesk {
+  pub attention : Array[comma_protocol::TaskConversation]
+  pub in_progress : Array[comma_protocol::TaskConversation]
+}
+
+pub fn Core::home(self : Core) -> HomeDesk {
+  HomeDesk::{
+    attention: self.tasks_in(Some(comma_protocol::TaskBucket::NeedsReview)),
+    in_progress: self.tasks_in(Some(comma_protocol::TaskBucket::InProgress)),
+  }
+}
+
+fn Core::open_task(self : Core, conv : String) -> Unit {
+  for t in self.tasks.items {
+    if t.id == conv {
+      self.open_chat(t.group_id, t.id)
+      return
+    }
+  }
+  match self.started_group(conv) {
+    Some(group) => self.open_chat(group, conv)
+    None => ()
+  }
+}

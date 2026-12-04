@@ -775,7 +775,7 @@ async function openMainAppRoute(route: string) {
   await window.loadURL(withHashRoute(rendererURL, route));
 }
 
-async function openMainApp() {
+async function openMainApp(route?: string) {
   if (closingMainServices) {
     throw new Error("The main window is unavailable while Main is closing.");
   }
@@ -787,6 +787,7 @@ async function openMainApp() {
         throw new Error("The main window is unavailable before Main is ready.");
       }
       await createWindow({
+        ...(route ? { route } : {}),
         surfaces: appContext.surfaces,
         webContentsRegistry: appContext.webContentsRegistry,
       });
@@ -1686,8 +1687,20 @@ async function createElectronMainContext() {
           messageNotificationsPlatform: createElectronMessageNotificationsPlatform({
             activateApp: () => app.focus({ steal: true }),
             authorize: authorizeSystemNotifications,
+            clock: mainClock,
+            isAuthorized: async () =>
+              (await readSystemNotificationsStatus()) === "available",
             log,
-            openMainWindow: openMainApp,
+            openMainWindow: (route, options) =>
+              route &&
+              (options?.navigateExisting ||
+                (route !== "/" &&
+                  primaryWindow !== undefined &&
+                  !primaryWindow.isDestroyed() &&
+                  primaryWindow.webContents.isLoadingMainFrame()))
+                ? openMainAppRoute(route)
+                : openMainApp(route),
+            os: operatingSystem(),
             // macOS badges through UserNotifications so the "Badge application
             // icon" switch applies; Electron's dock badge would ignore it.
             setBadgeCount: (count) => {

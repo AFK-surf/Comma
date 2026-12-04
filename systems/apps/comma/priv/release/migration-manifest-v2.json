@@ -7868,6 +7868,18 @@
       ]
     },
     {
+      "id": "comma-20261203110000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261203110000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261203110000_allow_blocked_task_request_grants.exs",
+      "checksum": "sha256:ddf3791593bfd903f295c54c8cd5027223d09ce31b019772b081cfcf87817ac9",
+      "postconditions": [
+        "comma_core.migration-ledger/20261203110000=applied-and-schema-ready"
+      ]
+    },
+    {
       "id": "bridge-20261203180000",
       "owner": "bridge_for_teams",
       "store": "postgres",
@@ -7880,6 +7892,85 @@
         "postgres.constraint/project_creation_requests_status_valid=present",
         "postgres.index/project_creation_requests_org_id_status_created_at_index=valid"
       ]
+    },
+    {
+      "id": "salix-20261204090000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261204090000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261204090000_add_provenance_to_salix_session_input_dedupe.exs",
+      "checksum": "sha256:5ab332e15829b69b497c2f4f98f7f0ea93a88b5dcd6c05ad7bd73acc5e7b2a12",
+      "postconditions": [
+        "postgres.column/salix_session_input_dedupe.provenance=present-nullable"
+      ]
+    },
+    {
+      "id": "comma-20261204100000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261204100000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261204100000_add_open_membership_to_comma_task_collaborators.exs",
+      "checksum": "sha256:fd24a2c87c84e52b916c49ac98dbb6db81fba8a06d3e8e7f188939403c31af43",
+      "postconditions": [
+        "comma_core.migration-ledger/20261204100000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "bridge-20261204120000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261204120000,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261204120000_index_organizations_for_comma_admin.exs",
+      "checksum": "sha256:07cf7cc0fb6447b797dbc01ed35a1845a8634af35228e94dcd4edb207bc41a53",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 900
+      },
+      "postconditions": [
+        "postgres.index/organizations_created_at_id_idx=valid",
+        "postgres.index/organizations_slug_prefix_idx=valid",
+        "postgres.index/organizations_lower_name_prefix_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "comma-20261204120100",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261204120100,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261204120100_add_org_pool_admin_audit_actions.exs",
+      "postconditions": [
+        "postgres.comma_admin_audit_events.action=allows-org-pool-admin-actions"
+      ],
+      "checksum": "sha256:c488f77e47789235fdc7e8fe1ddb3ef305f35b9cf985aaf91109ef4ac9150e69",
+      "execution": {
+        "transactional": false,
+        "idempotent": true
+      },
+      "repair": "retry_exact_version_idempotently"
+    },
+    {
+      "id": "salix-20261204140000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261204140000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261204140000_index_compute_workloads_keepalive_quota_tenant.exs",
+      "checksum": "sha256:bb8a310e42752111a262b70f91c13b024f15a095e957dc91a51f30647aa754ef",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 900
+      },
+      "postconditions": [
+        "postgres.index/compute_workloads_keepalive_quota_tenant_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
     }
   ],
   "orderingConstraints": [

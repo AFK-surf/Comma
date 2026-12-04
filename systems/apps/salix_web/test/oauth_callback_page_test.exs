@@ -35,6 +35,44 @@ defmodule SalixWeb.OAuthCallbackPageTest do
     end
   end
 
+  test "an MCP named after its server host shows the host's brand name" do
+    for name <- ["api-mobbin-com", "api.mobbin.com", ""] do
+      html = OAuthCallbackPage.render_mcp(name, nil, "https://api.mobbin.com/mcp")
+      assert html =~ "Successfully connected to Mobbin<"
+    end
+
+    assert OAuthCallbackPage.render_mcp("mcp-posthog-com", nil, "https://mcp.posthog.com/mcp") =~
+             "connected to PostHog<"
+
+    assert OAuthCallbackPage.render_mcp("mcp.example.co.uk", nil, "https://mcp.example.co.uk") =~
+             "connected to Example<"
+
+    assert OAuthCallbackPage.render_mcp("10-0-0-1", nil, "http://10.0.0.1:8080/mcp") =~
+             "connected to 10.0.0.1<"
+
+    assert OAuthCallbackPage.render_mcp("Design refs", nil, "https://api.mobbin.com/mcp") =~
+             "connected to Design refs<"
+  end
+
+  test "the generic MCP logo is an intact image" do
+    html = OAuthCallbackPage.render_mcp("docs")
+    [_, png] = Regex.run(~r/data:image\/png;base64,([^"]+)/, html)
+    png = Base.decode64!(png)
+
+    # Every PNG chunk's CRC matches, so browsers draw the whole logo.
+    assert <<137, "PNG", 13, 10, 26, 10, chunks::binary>> = png
+    assert png_chunks_intact?(chunks)
+  end
+
+  defp png_chunks_intact?(<<>>), do: true
+
+  defp png_chunks_intact?(
+         <<len::32, type::binary-4, data::binary-size(len), crc::32, rest::binary>>
+       ),
+       do: :erlang.crc32(type <> data) == crc and png_chunks_intact?(rest)
+
+  defp png_chunks_intact?(_truncated), do: false
+
   test "MCP success escapes the user-controlled alias" do
     html = OAuthCallbackPage.render_mcp(~s|<script>alert("alias")</script>|)
     refute html =~ "<script>"

@@ -1,0 +1,30 @@
+[package]
+name = "comma_tls"
+version = "0.1.0"
+
+# The platform TLS stack through Pion's std/tls, kept in its own package: std/tls brings std's `json`, which must not
+# meet `pion-packages` `json` in one package's graph.
+[dependencies]
+tls = { git = "https://github.com/AFK-surf/pion.git", rev = "8831d5dd9b127f54a093269c18d185ae8d88ff4c", subdir = "std/tls" }
+
+# `shutdown(2)` for `Interrupt` (a cancel that ends a blocked read at once).
+[link.macos]
+c_sources = ["native/comma_sock.c"]
+
+[link.linux]
+c_sources = ["native/comma_sock.c"]
+
+# iOS: std/tls has no `[link.ios]`, so its Apple stack comes from here (native/tls_apple.c: the client; no server).
+[link.ios]
+c_sources = ["native/comma_sock.c", "native/tls_apple.c"]
+cc_flags = ["-fblocks"]
+frameworks = ["Network", "Security", "CoreFoundation"]
+
+# Android: the NDK has no TLS library, so the system's own (javax.net.ssl.SSLEngine, Conscrypt) does the TLS over this
+# package's socket through JNI, with the process's Java VM from Invar's Android host (native/tls_android.c).
+[link.android]
+c_sources = ["native/comma_sock.c", "native/tls_android.c"]
+
+[link.windows]
+c_sources = ["native/comma_sock.c"]
+libs = ["ws2_32"]

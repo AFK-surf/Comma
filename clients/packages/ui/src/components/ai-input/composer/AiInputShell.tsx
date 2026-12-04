@@ -4,6 +4,7 @@ import "../voice/ai-input-voice.css";
 import { cx } from "../../utils";
 import { AiInputAttachmentRow } from "../attachments/AiInputAttachmentRow";
 import { AiInputImagePreview } from "../attachments/AiInputImagePreview";
+import { AiInputVideoPreview } from "../attachments/AiInputVideoPreview";
 import type { AttachmentPreview } from "../attachments/useAttachmentPreview";
 import { AiInputDropOverlay } from "../files/AiInputDropOverlay";
 import type { FileDrop } from "../files/useFileDrop";
@@ -211,6 +212,7 @@ export const AiInputShell = ({
         />
       ) : null}
       <AiInputImagePreview {...preview.dialogProps} />
+      <AiInputVideoPreview {...preview.videoDialogProps} />
     </div>
   );
 };

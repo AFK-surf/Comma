@@ -78,7 +78,7 @@ public struct Message: Codable, Equatable, Identifiable, Sendable {
         if actorType == "system", agentInput != nil { return false }
         if actorType == "system",
            let messageType = metadata?["message_type"]?.string,
-           ["task_status_pending", "task_worker_nudge", "task_worker_stopped"].contains(messageType) {
+           ["task_status_pending", "task_worker_nudge", "task_worker_stopped", "task_cancelled"].contains(messageType) {
             return false
         }
         if actorType == "system" && kind == "app_event" {

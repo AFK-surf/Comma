@@ -198,4 +198,33 @@ describe("SwarmStillfailPage", () => {
     ).toBeVisible();
     expect(tasksRegion.queryByRole("button", { name: /Tasks workspace$/ })).toBeNull();
   });
+
+  it("labels usage cost as a list-price estimate and says when unpriced calls are left out", () => {
+    const priced = baseData.usage[0]!;
+    renderPage({
+      ...baseData,
+      usage: [priced, { ...priced, key: "bob@example.com", calls: 3, cost: null }],
+    });
+    const usage = within(screen.getByRole("region", { name: /Usage by person/ }));
+    expect(usage.getByRole("columnheader", { name: "Est. cost" })).toBeVisible();
+    expect(
+      usage.getByText(
+        "Estimated at public API list prices. Subscription accounts are not charged by the platform."
+      )
+    ).toBeVisible();
+    expect(usage.getByRole("row", { name: /bob@example\.com/ })).toHaveTextContent(
+      "Unpriced"
+    );
+    expect(
+      usage.getByText(
+        "Includes calls to unpriced models. The estimate leaves them out."
+      )
+    ).toBeVisible();
+  });
+
+  it("says nothing of unpriced calls when every model has a price", () => {
+    renderPage(baseData);
+    const usage = within(screen.getByRole("region", { name: /Usage by person/ }));
+    expect(usage.queryByText(/unpriced models/)).toBeNull();
+  });
 });

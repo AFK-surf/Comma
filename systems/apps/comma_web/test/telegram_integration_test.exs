@@ -604,7 +604,7 @@ defmodule CommaWeb.TelegramIntegrationTest do
       session_id: facts.agent["router_session_id"],
       group_id: c.workspace["default_group_id"],
       tenant_id: c.workspace["salix_tenant_id"],
-      trusted_origin: origin
+      acting: {:person, origin, nil}
     }
 
     assert {:ok, _, owner} = CommaWeb.Proactive.scope(ctx)
@@ -638,10 +638,12 @@ defmodule CommaWeb.TelegramIntegrationTest do
       session_id: SalixStore.Ids.new_session_id(),
       tool_call_id: "call-telegram-1",
       group_id: c.workspace["default_group_id"],
-      trusted_origin: %{
-        "provider" => "internal",
-        "principal_ref" => %{"namespace" => "comma_user", "subject_id" => c.user["id"]}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "principal_ref" => %{"namespace" => "comma_user", "subject_id" => c.user["id"]}
+         }, nil}
     }
 
     assert {content, [%{"type" => "async_tool_call_started", "status" => "running"} | _]} =
@@ -810,14 +812,15 @@ defmodule CommaWeb.TelegramIntegrationTest do
       agent_id: agent_id,
       session_id: scope["session_id"],
       role: "router",
-      source_message_id: "source-question",
       source_message_ids: ["source-question", "meeting-context"],
-      trusted_origin: %{
-        "provider" => "telegram",
-        "source_actor_type" => "provider_user",
-        "source_message_id" => "source-question",
-        "provider_context" => Map.put(scope, "message_id", "801")
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "telegram",
+           "source_actor_type" => "provider_user",
+           "source_message_id" => "source-question",
+           "provider_context" => Map.put(scope, "message_id", "801")
+         }, "source-question"}
     }
 
     source_session =
@@ -828,8 +831,8 @@ defmodule CommaWeb.TelegramIntegrationTest do
           "from_queue" => true,
           "message_id" => 1,
           "role" => "user",
-          "source_message_id" => ctx.source_message_id,
-          "trusted_origin" => ctx.trusted_origin,
+          "source_message_id" => SalixStore.ActingPerson.source_message_id(ctx),
+          "trusted_origin" => SalixStore.ActingPerson.origin(ctx),
           "content" => "Ask a question"
         },
         %{
@@ -846,8 +849,6 @@ defmodule CommaWeb.TelegramIntegrationTest do
           "content" => "Both dates are available"
         }
       ])
-
-    ctx = Map.put(ctx, :reply_source_scope, SalixAgent.TerminalReply.source_scope(source_session))
 
     assert CommaWeb.AgentTelegramInteraction.capabilities(ctx)["question"]
     refute CommaWeb.AgentTelegramInteraction.capabilities(ctx)["location"]
@@ -872,31 +873,11 @@ defmodule CommaWeb.TelegramIntegrationTest do
 
     settle_refute_receive(:telegram_provider_sent)
 
+    # Without a Telegram person in the activation, no prompt can bind.
     assert CommaWeb.AgentTelegramInteraction.capabilities(%{
              ctx
-             | source_message_ids: ["source-question"]
+             | acting: {:person, %{"provider" => "internal", "source_actor_type" => "user"}, nil}
            }) == %{}
-
-    for origin <- [nil, %{"provider" => "internal", "source_actor_type" => "user"}] do
-      ambiguous =
-        SalixAgent.InternalSession.apply_events(source_session, [
-          %{
-            "type" => "delivery",
-            "from_queue" => true,
-            "message_id" => 3,
-            "role" => "user",
-            "source_message_id" => "other-input",
-            "trusted_origin" => origin,
-            "content" => "Another input"
-          }
-        ])
-
-      assert CommaWeb.AgentTelegramInteraction.capabilities(%{
-               ctx
-               | source_message_ids: ctx.source_message_ids ++ ["other-input"],
-                 reply_source_scope: SalixAgent.TerminalReply.source_scope(ambiguous)
-             }) == %{}
-    end
 
     previous_info = SystemsRuntime.get_env(:comma_web, :telegram_webhook_info)
     on_exit(fn -> restore_env(:comma_web, :telegram_webhook_info, previous_info) end)
@@ -923,12 +904,14 @@ defmodule CommaWeb.TelegramIntegrationTest do
     assert CommaWeb.AgentTelegramInteraction.capabilities(%{ctx | session_id: "another-session"}) ==
              %{}
 
-    scope = SalixAgent.TerminalReply.context(source_session, ctx, 3, 1)
-    assert scope["eligible"]
+    # The prompt binds to the Telegram person's ledger entry.
+    context = SalixAgent.TerminalReply.context(source_session, ctx, 3, 1)
+    assert context["eligible"]
+    [person] = context["telegram"]
 
     {:ok, result} =
       CommaWeb.AgentTelegramInteraction.request(
-        scope,
+        Map.merge(person, %{"agent_id" => agent_id, "session_id" => scope["session_id"]}),
         "question",
         %{"question" => "今天还是明天？", "choices" => ["今天", "明天"], "locale" => "zh-CN"},
         "native-product"

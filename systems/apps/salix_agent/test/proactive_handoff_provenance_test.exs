@@ -37,7 +37,7 @@ defmodule SalixAgent.ProactiveHandoffProvenanceTest do
 
     named = put_in(@task_create, [:args, "source_message_id"], "msg_owner")
 
-    assert {:ok, %{trusted_origin: %{"source_actor_type" => "user"}}} =
+    assert {:ok, %{acting: {:person, %{"source_actor_type" => "user"}, _}}} =
              ToolCallProvenance.select(named, context)
   end
 
@@ -57,7 +57,7 @@ defmodule SalixAgent.ProactiveHandoffProvenanceTest do
 
     named = fn source -> put_in(@task_create, [:args, "source_message_id"], source) end
 
-    assert {:ok, %{trusted_origin: %{"participant_id" => "usr_owner"}}} =
+    assert {:ok, %{acting: {:person, %{"participant_id" => "usr_owner"}, _}}} =
              ToolCallProvenance.select(named.("msg_owner"), context)
 
     assert {:error, "task_source_invalid"} =
@@ -142,7 +142,7 @@ defmodule SalixAgent.ProactiveHandoffProvenanceTest do
 
       named = put_in(@station_send, [:args, "source_message_id"], "msg_owner")
 
-      assert {:ok, %{trusted_origin: %{"source_actor_type" => "user"}}} =
+      assert {:ok, %{acting: {:person, %{"source_actor_type" => "user"}, _}}} =
                ToolCallProvenance.select(named, context)
     end
 

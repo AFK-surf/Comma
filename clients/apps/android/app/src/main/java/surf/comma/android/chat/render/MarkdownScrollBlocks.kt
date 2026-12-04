@@ -3,7 +3,6 @@ package surf.comma.android.chat.render
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.RectF
 import android.view.View
 import android.widget.FrameLayout
 import androidx.core.content.ContextCompat
@@ -48,7 +47,7 @@ internal class ScrollableBlockBody(context: Context) : View(context) {
             invalidate()
         }
     private val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val bounds = RectF()
+    private val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val density = resources.displayMetrics.density
 
     override fun onDraw(canvas: Canvas) {
@@ -62,17 +61,16 @@ internal class ScrollableBlockBody(context: Context) : View(context) {
     }
 
     /**
-     * 表格：表头下一条实线，行与行之间一条细线，列之间留白不画竖线——
-     * 表格靠留白和字重分栏，不是靠网格线。外框和行线跟着内容一起滚。
+     * 表格滚动区内容：表头底色、行间细线与单元格文字。
+     * 圆角裁切和四边外框画在可见视口（[ChatMessageCell.drawChild]）上，横向滚动时右边仍保持完整圆角边框。
      */
     private fun drawTable(canvas: Canvas, block: PreparedContentBlock.Table) {
-        rulePaint.color = ContextCompat.getColor(context, R.color.token_markdown_border_table)
         val hairline = (1f * density).coerceAtLeast(1f)
-        val radius = TABLE_CORNER_DP * density
-        rulePaint.style = Paint.Style.STROKE
-        rulePaint.strokeWidth = hairline
-        bounds.set(hairline / 2f, hairline / 2f, block.contentWidthPx - hairline / 2f, block.heightPx - hairline / 2f)
-        canvas.drawRoundRect(bounds, radius, radius, rulePaint)
+        if (block.rowEdges.size >= 2) {
+            headerPaint.color = ContextCompat.getColor(context, R.color.token_markdown_bg_table)
+            canvas.drawRect(0f, 0f, block.contentWidthPx.toFloat(), block.rowEdges[1].toFloat(), headerPaint)
+        }
+        rulePaint.color = ContextCompat.getColor(context, R.color.token_markdown_border_table)
         rulePaint.style = Paint.Style.FILL
         block.rowEdges.forEachIndexed { index, edge ->
             if (index == 0 || index == block.rowEdges.lastIndex) return@forEachIndexed
@@ -84,7 +82,7 @@ internal class ScrollableBlockBody(context: Context) : View(context) {
     }
 
     companion object {
-        const val TABLE_CORNER_DP = 6f
+        const val TABLE_CORNER_DP = 12f
     }
 }
 

@@ -187,7 +187,7 @@ describe("Task activity summary", () => {
     );
   });
 
-  it("does not count stopped or failed workers as active, and keeps errors available", () => {
+  it("shows the failed worker error instead of active thinking copy when a Task has both active and error participants", () => {
     const view = render(
       statusView([
         router,
@@ -200,12 +200,14 @@ describe("Task activity summary", () => {
         },
       ])
     );
-    expect(screen.getByRole("alert")).toHaveTextContent("Router");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Designer · Stopped because of an error. Try sending again."
+    );
+    expect(alert).not.toHaveTextContent("Router is thinking");
     expect(screen.getByTestId("participant-status-slot")).toHaveAttribute(
       "title",
-      expect.stringContaining(
-        "Designer · Stopped because of an error. Try sending again."
-      )
+      "Router · Working\nDesigner · Stopped because of an error. Try sending again."
     );
     view.rerender(statusView([]));
     expect(screen.queryByRole("status")).toBeNull();
@@ -214,6 +216,27 @@ describe("Task activity summary", () => {
       "data-active",
       "false"
     );
+  });
+
+  it("shows a Worker subscription reauthorization error even while the Router is thinking", () => {
+    render(
+      statusView([
+        router,
+        {
+          ...worker,
+          issue: "subscription_authentication_required",
+          issueDetail: { source: "claude", profileId: "prof_1" },
+          state: "error",
+          status:
+            "error: the model subscription needs reauthorization in Settings > Model & API",
+        },
+      ])
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Worker · Your Claude subscription needs reauthorization. Open Settings → Model & API, reauthorize the subscription, then retry your message."
+    );
+    expect(alert).not.toHaveTextContent("Router is thinking");
   });
 });
 

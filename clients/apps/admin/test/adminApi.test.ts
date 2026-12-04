@@ -1548,6 +1548,84 @@ describe("AdminApi", () => {
       expect.objectContaining({ confirmation: "cmft-delete-account:acct_1" }),
     ]);
   });
+
+  it("sends a monthly pool grant and its void as the business intent only", async () => {
+    const requests: Array<{ body: Record<string, unknown>; path: string }> = [];
+    const grantId = "7d3c2a91-4b8e-4f0a-9c1d-2e5f6a7b8c90";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      requests.push({
+        body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+        path: url.pathname,
+      });
+      return url.pathname.endsWith("/void")
+        ? jsonResponse({
+            command_id: "c0ffee00-0000-4000-8000-000000000000",
+            grant_command_id: grantId,
+            org_id: "org_acme",
+            newly_voided: 2,
+            voided: [],
+            preserved_active: [],
+          })
+        : jsonResponse(
+            {
+              command_id: grantId,
+              org_id: "org_acme",
+              org_billing_account_id: "ba_acme",
+              pool_billing_account_id: "ba_acme_pool",
+              manual_ref_prefix: `comma_admin:${grantId}`,
+              seats: 25,
+              credits_per_month: 500_000_000,
+              start_month: "2026-12",
+              months: 3,
+              idempotent: false,
+              allocations: [],
+            },
+            201
+          );
+    });
+    const api = createAdminApi({
+      baseUrl: "https://admin.example.test",
+      fetch: fetchMock,
+      sessionTransport: sessionTransport(),
+    });
+
+    await api.grantOrganizationPool("org_acme", {
+      confirmation: "grant-org-monthly-pool:acme-robotics:2026-12:3:25",
+      idempotencyKey: "grant-org-monthly-pool:key-1",
+      months: 3,
+      reason: "Design partner renewal",
+      seats: 25,
+      startMonth: "2026-12",
+    });
+    await api.voidOrganizationPoolGrant("org_acme", grantId, {
+      confirmation: `void-org-monthly-pool:acme-robotics:${grantId}`,
+      idempotencyKey: "void-org-monthly-pool:key-2",
+      reason: "Pilot ended",
+    });
+
+    expect(requests).toEqual([
+      {
+        path: "/v1/comma/admin/organizations/org_acme/pool-grants",
+        body: {
+          confirmation: "grant-org-monthly-pool:acme-robotics:2026-12:3:25",
+          idempotency_key: "grant-org-monthly-pool:key-1",
+          months: 3,
+          reason: "Design partner renewal",
+          seats: 25,
+          start_month: "2026-12",
+        },
+      },
+      {
+        path: `/v1/comma/admin/organizations/org_acme/pool-grants/${grantId}/void`,
+        body: {
+          confirmation: `void-org-monthly-pool:acme-robotics:${grantId}`,
+          idempotency_key: "void-org-monthly-pool:key-2",
+          reason: "Pilot ended",
+        },
+      },
+    ]);
+  });
 });
 
 const sessionId = "11111111-1111-4111-8111-111111111111";

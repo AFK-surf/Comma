@@ -234,6 +234,112 @@ defmodule SalixWeb.StationProfilesDeviceTest do
     settle_receive({:asked, "station_profiles", %{"profiles" => []}})
   end
 
+  test "a connected desktop station receives updated station_profiles when workspace accounts change",
+       %{tenant_id: tenant_id, group_id: group_id} do
+    _conn = connect_station(tenant_id, group_id, "u_member")
+    settle_receive({:asked, "station_profiles", %{"profiles" => []}})
+
+    account = "acct-" <> SubscriptionStore.id()
+    {:ok, sealed} = SubscriptionStore.seal(tenant_id, account, %{"api_key" => "sk-live"})
+
+    {:ok, created} =
+      SubscriptionStore.create(tenant_id, %{
+        "id" => account,
+        "name" => "Anthropic",
+        "credential" => "api_key",
+        "source" => "anthropic",
+        "disabled" => false,
+        "credentials" => sealed,
+        "endpoint" => "https://api.anthropic.com",
+        "protocol" => "anthropic",
+        "auth" => "api_key"
+      })
+
+    settle_receive({:asked, "station_profiles", %{"profiles" => [added]}})
+    assert added["profile"]["runtime"] == "claude"
+    assert added["profile"]["key"] == "sk-live"
+
+    {:ok, disabled} =
+      SubscriptionStore.update_edition(tenant_id, account, created["version"], fn current ->
+        SubscriptionStore.update(
+          tenant_id,
+          Map.put(current, "disabled", true),
+          current["version"]
+        )
+      end)
+
+    settle_receive({:asked, "station_profiles", %{"profiles" => []}})
+
+    # Background metadata writes that do not alter availability do not push profiles.
+    {:ok, _quota_only} =
+      SubscriptionStore.apply_background(tenant_id, account, fn _ -> true end, fn current ->
+        Map.put(current, "quota", %{"remaining" => 50})
+      end)
+
+    settle()
+    refute_received {:asked, "station_profiles", _}
+
+    {:ok, nil} = SubscriptionStore.delete_edition(tenant_id, account, disabled["version"])
+    settle_receive({:asked, "station_profiles", %{"profiles" => []}})
+
+    # Routine token refresh claims (`status: "login"` with active `refresh_deadline`) keep the
+    # subscription available and do not push churn; an actual sign-out (`refresh_deadline: nil`)
+    # pushes removal to connected stations.
+    sub_id = "sub-" <> SubscriptionStore.id()
+    {:ok, sub_sealed} = SubscriptionStore.seal(tenant_id, sub_id, %{"access_token" => "tok-1"})
+
+    {:ok, sub} =
+      SubscriptionStore.create(tenant_id, %{
+        "id" => sub_id,
+        "name" => "Claude Sub",
+        "credential" => "subscription",
+        "source" => "claude",
+        "disabled" => false,
+        "status" => "ok",
+        "credentials" => sub_sealed
+      })
+
+    settle_receive({:asked, "station_profiles", %{"profiles" => [_]}})
+
+    deadline = SystemsClock.system_time(:second) + 60
+
+    {:ok, claimed} =
+      SubscriptionStore.update_background(
+        tenant_id,
+        Map.merge(sub, %{"status" => "login", "refresh_deadline" => deadline}),
+        sub["version"]
+      )
+
+    # While claimed for refresh, the account remains lendable in station_accounts.
+    assert {:ok, [%{"id" => ^sub_id}]} = SubscriptionStore.station_accounts(tenant_id)
+
+    # Completing a refresh back to `status: "ok"` does not broadcast churn.
+    {:ok, refreshed} =
+      SubscriptionStore.apply_background(tenant_id, sub_id, fn _ -> true end, fn current ->
+        Map.merge(current, %{"status" => "ok", "refresh_deadline" => nil})
+      end)
+
+    settle()
+    refute_received {:asked, "station_profiles", _}
+
+    # Re-claim and fail permanently with sign-out (`status: "login", refresh_deadline: nil`):
+    # connected stations are pushed the removal.
+    {:ok, _reclaimed} =
+      SubscriptionStore.update_background(
+        tenant_id,
+        Map.merge(refreshed, %{"status" => "login", "refresh_deadline" => deadline}),
+        refreshed["version"]
+      )
+
+    {:ok, _signed_out} =
+      SubscriptionStore.apply_background(tenant_id, sub_id, fn _ -> true end, fn current ->
+        Map.merge(current, %{"status" => "login", "refresh_deadline" => nil})
+      end)
+
+    settle_receive({:asked, "station_profiles", %{"profiles" => []}})
+    assert claimed["refresh_deadline"] == deadline
+  end
+
   test "a read-only member's station is sent no accounts and refused what it asks",
        %{tenant_id: tenant_id, group_id: group_id} do
     add_api_key(tenant_id)

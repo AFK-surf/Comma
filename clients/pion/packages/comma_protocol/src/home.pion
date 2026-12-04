@@ -1,0 +1,97 @@
+// Home's Router chat and its unread replies, 1:1 with `clients/packages/core/src/chat/http.ts` `ensureGroupChat`
+// (:268) and `chat/workspace-chat.ts` (the account's chat with Comma), and `notifications.ts` `routerUnread` (:329) /
+// `readRouter` (:345).
+//
+// The Comma API has no endpoint that stops a reply (`chat/api.ts` `ChatApi` names none): stopping Home's reply is the
+// chat's own `StopReply` (this client closes its stream and hides the draft).
+
+import "json"
+
+// `MAX_WAIT_S` (workspace-chat.ts:16): the longest wait the core takes between two asks while the workspace is made.
+pub let ASSISTANT_CHAT_MAX_WAIT_S : Int64 = 10L
+
+// `ensureGroupChat` (http.ts:268): POST, body `{}`. `assistant_chat_path` (api.pion) is its route.
+pub fn assistant_chat_body() -> json::Json {
+  jobj([])
+}
+
+// The answer of `ensureGroupChat`: the chat, or `202 {error:"workspace_provisioning", retry_after_seconds?}`
+// (`groupChatProvisioningSchema`, http.ts:45; a missing hint is 1 s, http.ts:280).
+pub enum AssistantChat {
+  Ready(Conversation)
+  Provisioning(Int64)
+}
+
+pub fn decode_assistant_chat(v : json::Json, path : String) -> Result[AssistantChat, DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("error") {
+    Some(json::Json::Str("workspace_provisioning")) => {
+      let retry = match opt_int(v, "retry_after_seconds", path)? {
+        Some(r) => {
+          if r <= 0L {
+            return Err(DecodeError::new(path + ".retry_after_seconds", "expected positive integer"))
+          }
+          r
+        }
+        None => 1L
+      }
+      Ok(AssistantChat::Provisioning(retry))
+    }
+    _ => Ok(AssistantChat::Ready(decode_conversation(v, path)?))
+  }
+}
+
+// The wait before the next ask: the server's hint, 1..10 s (workspace-chat.ts:16).
+pub fn assistant_chat_wait_ms(retry_after_seconds : Int64) -> Int64 {
+  let mut s = retry_after_seconds
+  if s < 1L {
+    s = 1L
+  }
+  if s > ASSISTANT_CHAT_MAX_WAIT_S {
+    s = ASSISTANT_CHAT_MAX_WAIT_S
+  }
+  s * 1000L
+}
+
+// `routerUnreadSchema` (notifications.ts:31).
+pub struct RouterUnread {
+  pub conversation_id : Option[String]
+  pub unread_count : Int64
+  pub latest_message_id : Option[String]
+  pub latest_seq : Int64
+}
+
+pub fn decode_router_unread(v : json::Json, path : String) -> Result[RouterUnread, DecodeError] {
+  let _ = obj_of(v, path)?
+  let conversation_id = match v.get("conversation_id") {
+    Some(json::Json::Null) => None
+    _ => Some(req_str_bounded(v, "conversation_id", path, 1, 256)?)
+  }
+  let latest_message_id = match v.get("latest_message_id") {
+    Some(json::Json::Null) => None
+    _ => Some(req_str_bounded(v, "latest_message_id", path, 0, 256)?)
+  }
+  let unread_count = req_int(v, "unread_count", path)?
+  let latest_seq = req_int(v, "latest_seq", path)?
+  if unread_count < 0L {
+    return Err(DecodeError::new(path + ".unread_count", "expected nonnegative integer"))
+  }
+  if latest_seq < 0L {
+    return Err(DecodeError::new(path + ".latest_seq", "expected nonnegative integer"))
+  }
+  Ok(RouterUnread::{ conversation_id, unread_count, latest_message_id, latest_seq })
+}
+
+// GET (notifications.ts:337).
+pub fn router_unread_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/router-notifications"
+}
+
+// POST `{message_id}` (notifications.ts:354): answers the unread state after it.
+pub fn router_read_path(group : String) -> String {
+  router_unread_path(group) + "/read"
+}
+
+pub fn router_read_body(message_id : String) -> json::Json {
+  jobj([("message_id", jstr(message_id))])
+}

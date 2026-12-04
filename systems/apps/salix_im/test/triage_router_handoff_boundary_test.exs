@@ -247,7 +247,12 @@ defmodule SalixIM.TriageRouterHandoffBoundaryTest do
       }
     }
 
-    context = %{trusted_origin: origin, trusted_origins: [origin], source_message_ids: [ref]}
+    context = %{
+      trusted_origins: [origin],
+      source_message_ids: [ref],
+      acting: {:person, origin, nil}
+    }
+
     opts = [authority_port: TargetAuthority, freshness_port: SourceFreshness]
 
     assert {:ok, authorized} = DelegationAuthorization.prepare(scope, context, params, opts)
@@ -286,10 +291,13 @@ defmodule SalixIM.TriageRouterHandoffBoundaryTest do
           {context, Map.put(params, "triage_delegation_ref", "made-up")},
           {context, Map.put(params, "schedule", %{})},
           {Map.put(context, :source_message_ids, []), params},
-          {Map.put(context, :trusted_origin, %{}), params},
-          {put_in(context, [:trusted_origin, "triage_delegation", "group_id"], "foreign"),
-           params},
-          {put_in(context, [:trusted_origin, "triage_delegation", "index"], 1), params}
+          {Map.put(context, :acting, {:person, %{}, nil}), params},
+          {update_in(context, [:acting], fn {kind, origin, source} ->
+             {kind, put_in(origin, ["triage_delegation", "group_id"], "foreign"), source}
+           end), params},
+          {update_in(context, [:acting], fn {kind, origin, source} ->
+             {kind, put_in(origin, ["triage_delegation", "index"], 1), source}
+           end), params}
         ] do
       assert {:error, _} = DelegationAuthorization.prepare(scope, bad_context, bad_params, opts)
       refute_receive {:authorized_target, _, _, _}, 0

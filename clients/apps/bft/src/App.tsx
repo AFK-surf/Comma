@@ -137,7 +137,13 @@ function OrgPage({ route }: { route: OrgPageRoute }) {
     case "org-swarms":
       return (
         <OrgRoute title={messages.swarms.title}>
-          {(context) => <SwarmsPage org={route.org} orgName={context?.org.name} />}
+          {(context) => (
+            <SwarmsPage
+              org={route.org}
+              orgName={context?.org.name}
+              role={context?.org.role}
+            />
+          )}
         </OrgRoute>
       );
     case "org-plugins":
@@ -1053,6 +1059,7 @@ function GeneralSettingsRoute({ org, page }: { org: string; page: "general" }) {
   const [paymentSession, setPaymentSession] =
     useState<TeamsPaymentSession>(initialSession);
   const [paymentQuoteExpired, setPaymentQuoteExpired] = useState(initialExpired);
+  const { ready: shell } = useOrgShell();
 
   const markPaymentQuoteExpired = useCallback(() => {
     latestPaymentRef.current.expired = true;
@@ -1086,6 +1093,7 @@ function GeneralSettingsRoute({ org, page }: { org: string; page: "general" }) {
       {(data) => (
         <SettingsGeneralPage
           data={data}
+          role={shell?.org.role}
           onPaymentQuoteExpired={markPaymentQuoteExpired}
           onSaved={(general) => {
             // The shell re-reads the context after every write; a new

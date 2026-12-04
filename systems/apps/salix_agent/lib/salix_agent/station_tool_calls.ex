@@ -327,8 +327,11 @@ defmodule SalixAgent.StationToolCalls do
     |> Map.merge(worker_config(ref, role, station))
     |> then(fn ctx ->
       if origin,
-        do: Map.merge(ctx, %{trusted_origin: origin, trusted_origins: [origin]}),
-        else: ctx
+        do:
+          ctx
+          |> Map.put(:trusted_origins, [origin])
+          |> SalixAgent.ToolCallProvenance.act_for(origin),
+        else: SalixAgent.ToolCallProvenance.act_for(ctx, nil)
     end)
   end
 

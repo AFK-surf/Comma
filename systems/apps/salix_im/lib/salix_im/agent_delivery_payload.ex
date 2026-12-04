@@ -542,6 +542,7 @@ defmodule SalixIM.AgentDeliveryPayload do
           provider_reply_help_hint(provider, metadata),
           "provider=" <> reminder_value(provider)
         ] ++
+          slack_channel_context_lines(provider, metadata) ++
           slack_thread_context_lines(provider, metadata) ++
           (keys
            |> Enum.map(fn key -> {key, trim(metadata[key])} end)
@@ -692,6 +693,44 @@ defmodule SalixIM.AgentDeliveryPayload do
   defp source_context_title("line"), do: "LINE message context."
   defp source_context_title("wecom"), do: "WeCom message context."
   defp source_context_title(_provider), do: "IM provider message context."
+
+  defp slack_channel_context_lines("slack", %{"slack_channel_context" => context})
+       when is_map(context) do
+    status = trim(context["status"])
+    count = context["message_count"]
+    has_more = context["has_more"] == true
+    oldest_ts = trim(context["oldest_ts"])
+    latest_ts = trim(context["latest_ts"])
+
+    case status do
+      "preloaded" when is_integer(count) and count > 0 ->
+        bounded = bounded_count(count)
+        noun = if bounded == 1, do: "message", else: "messages"
+
+        [
+          "A preceding untrusted Slack channel-history user delivery contains the #{bounded} most recent channel #{noun} immediately before this thread or message (oldest first). Use it to resolve what the sender is referring to before answering or acting."
+        ] ++
+          if has_more and oldest_ts != "" do
+            [
+              "Older channel messages exist before #{oldest_ts}. If more channel context is needed, call im_api.slack.get_channel_history with source channel_id as channel, latest=#{oldest_ts}, inclusive=false, and limit=15."
+            ]
+          else
+            []
+          end
+
+      "unavailable" ->
+        latest_bound = if latest_ts == "", do: "source thread_ts or message_ts", else: latest_ts
+
+        [
+          "Recent channel history immediately before this thread or message was unavailable at ingress. If the message may depend on earlier channel discussion (short follow-ups, acronyms, pronouns, or topic continuation), call im_api.slack.get_channel_history with source channel_id as channel, latest=#{latest_bound}, inclusive=false, and limit=15 before answering."
+        ]
+
+      _ ->
+        []
+    end
+  end
+
+  defp slack_channel_context_lines(_provider, _metadata), do: []
 
   defp slack_thread_context_lines("slack", %{"slack_thread_context" => context})
        when is_map(context) do

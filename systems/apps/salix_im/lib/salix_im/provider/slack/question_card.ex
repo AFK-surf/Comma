@@ -16,12 +16,32 @@ defmodule SalixIM.Provider.Slack.QuestionCard do
   @pick "bft_question_pick"
   @field "bft_question_text"
   @actions_block "bft_question_actions"
+  @waiting_block "bft_question_waiting"
   @option_chars 75
   @value_chars 2000
 
-  @doc "The blocks a question adds under a message's own blocks."
+  @doc """
+  The blocks a question adds under a message's own blocks: a line that
+  mentions who decides, when the card names someone, so Slack notifies them;
+  then the options or the field, and the button.
+  """
   @spec blocks(map()) :: [map()]
-  def blocks(%{"type" => "options", "options" => options, "locale" => locale}) do
+  def blocks(question), do: waiting_blocks(question) ++ question_blocks(question)
+
+  defp waiting_blocks(%{"assignee" => assignee, "locale" => locale}) when is_binary(assignee),
+    do: [
+      %{
+        "type" => "context",
+        "block_id" => @waiting_block,
+        "elements" => [
+          %{"type" => "mrkdwn", "text" => "⏳ " <> QuestionCard.waiting(locale, "<@#{assignee}>")}
+        ]
+      }
+    ]
+
+  defp waiting_blocks(_question), do: []
+
+  defp question_blocks(%{"type" => "options", "options" => options, "locale" => locale}) do
     labels = Enum.map(options, & &1["label"])
     details = Enum.map(options, & &1["detail"])
 
@@ -77,7 +97,7 @@ defmodule SalixIM.Provider.Slack.QuestionCard do
       ]
   end
 
-  def blocks(%{"type" => "text", "placeholder" => placeholder, "locale" => locale}) do
+  defp question_blocks(%{"type" => "text", "placeholder" => placeholder, "locale" => locale}) do
     hint = if placeholder == "", do: QuestionCard.label(locale, :placeholder), else: placeholder
 
     [
@@ -165,14 +185,15 @@ defmodule SalixIM.Provider.Slack.QuestionCard do
   end
 
   @doc """
-  The answered message: its own blocks without the question's, and who
-  answered what; nothing to press any more.
+  The answered message: its own blocks without the question's (and without
+  the line that waits for the decider), and who answered what; nothing to
+  press any more.
   """
   @spec answered_blocks([map()], String.t(), String.t(), String.t() | nil) :: [map()]
   def answered_blocks(blocks, user_id, said, locale) do
     kept =
       Enum.reject(List.wrap(blocks), fn block ->
-        is_map(block) and block["block_id"] in [@actions_block, @field]
+        is_map(block) and block["block_id"] in [@actions_block, @field, @waiting_block]
       end)
 
     kept ++

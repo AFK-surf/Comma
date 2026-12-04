@@ -63,8 +63,41 @@ describe("Electron app protocol", () => {
             supportFetchAPI: true,
           }),
         },
+        {
+          scheme: "comma-preview",
+          privileges: { standard: true, secure: true },
+        },
       ])
     );
+  });
+
+  it("serves the offline HTML preview runtime only on its exact GET URL", async () => {
+    registerAppProtocol();
+    const handler = electronMocks.handle.mock.calls.find(
+      ([scheme]) => scheme === "comma-preview"
+    )?.[1] as (request: Request) => Response;
+    expect(handler).toBeTypeOf("function");
+
+    const ok = handler(new Request("comma-preview://runtime/"));
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(ok.headers.get("cache-control")).toBe("no-store");
+    expect(ok.headers.get("x-content-type-options")).toBe("nosniff");
+    const csp = ok.headers.get("content-security-policy") ?? "";
+    expect(csp.split("; ")).toEqual(
+      expect.arrayContaining([
+        "sandbox allow-scripts",
+        "connect-src 'none'",
+        "frame-src blob:",
+      ])
+    );
+    expect(csp).not.toContain("allow-same-origin");
+    expect(await ok.text()).toMatch(/^<!doctype html>/);
+
+    expect(handler(new Request("comma-preview://runtime/other")).status).toBe(404);
+    expect(
+      handler(new Request("comma-preview://runtime/", { method: "POST" })).status
+    ).toBe(404);
   });
 
   it("falls back to index.html for missing and escaped renderer paths", () => {

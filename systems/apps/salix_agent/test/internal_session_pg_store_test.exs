@@ -1422,6 +1422,94 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
     assert count(agent, "salix_session_records") == 130
   end
 
+  test "a row written before the activation source ledger loads, converts once and drops the old key",
+       %{agent: agent} do
+    origin = %{
+      "provider" => "telegram",
+      "source_actor_type" => "provider_user",
+      "source_message_id" => "tg-old",
+      "provider_context" => %{"connect_id" => "telegram-1", "chat_id" => "42"}
+    }
+
+    assert {:ok, initial} = PG.create(agent, @session, 1, %{created_at: 1})
+
+    assert {:ok, _} =
+             PG.commit_revision(initial, 1, [
+               %{
+                 "type" => "delivery",
+                 "from_queue" => true,
+                 "message_id" => 1,
+                 "role" => "user",
+                 "content" => "an open request from before the upgrade",
+                 "source_message_id" => "tg-old",
+                 "trusted_origin" => origin
+               }
+             ])
+
+    # The row as the previous release wrote it: the reply obligation map under
+    # its old key (here one owed Task card) and no ledger.
+    control = fn ->
+      %{rows: [[payload]]} =
+        Repo.query!(
+          "SELECT control_payload FROM salix_sessions WHERE agent_id=$1 AND session_id=$2",
+          [agent, @session]
+        )
+
+      PGCodec.decode(payload)
+    end
+
+    card = %{
+      "provider" => "slack",
+      "kind" => "task_card",
+      "conversation_id" => "task-1",
+      "key" => "card"
+    }
+
+    old =
+      control.()
+      |> Map.delete("activation_sources")
+      |> Map.put("provider_reply_obligations", %{"card" => card})
+
+    Repo.query!(
+      "UPDATE salix_sessions SET control_payload=$3 WHERE agent_id=$1 AND session_id=$2",
+      [agent, @session, PGCodec.encode(old)]
+    )
+
+    kinds = fn state ->
+      state
+      |> SalixAgent.ProviderReplyObligation.pending()
+      |> Enum.map(&(&1["kind"] || &1["provider"]))
+      |> Enum.sort()
+    end
+
+    # The open person and the owed card both survive the upgrade.
+    assert {:ok, loaded} = PG.read(agent, @session)
+    assert kinds.(loaded.state) == ["task_card", "telegram"]
+
+    # The person's answer is stored with the ledger, and the old key goes, so
+    # a reload does not reopen them.
+    assert {:ok, answered} =
+             PG.commit_revision(loaded, 1, [
+               %{
+                 "type" => "provider_reply_obligation_resolved",
+                 "egress" =>
+                   SalixAgent.InternalSession.provider_egress_event(
+                     nil,
+                     "im_api.telegram.send_message",
+                     %{"connect_id" => "telegram-1", "chat_id" => "42"},
+                     nil,
+                     nil
+                   )["egress"],
+                 "outcome" => "answered"
+               }
+             ])
+
+    assert kinds.(answered.state) == ["task_card"]
+    refute Map.has_key?(control.(), "provider_reply_obligations")
+    assert {:ok, reloaded} = PG.read(agent, @session)
+    assert kinds.(reloaded.state) == ["task_card"]
+  end
+
   test "paged reload keeps one snapshot while a later page changes", %{agent: agent} do
     assert {:ok, initial} = PG.create(agent, @session, 1, %{created_at: 1})
     events = Enum.map(1..130, &%{"type" => "assistant", "message_id" => &1, "content" => "old"})

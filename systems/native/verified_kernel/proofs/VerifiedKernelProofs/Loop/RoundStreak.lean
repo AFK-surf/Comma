@@ -244,7 +244,7 @@ theorem afterEvent_round_kept {previous next e t : Term} {j r : List Term}
 
 
 round_rule addObligation (state raw)
-round_rule obligationResolve (state key)
+round_rule obligationResolve (state key event)
 round_rule obligationCard (state conversation limit)
 
 theorem write_entry_last {s t v : Term} {name : String} {pre post : List (String × Term)} {j r : List Term}
@@ -375,6 +375,7 @@ theorem sessionAck_round {s e t : Term} {j r : List Term} (call : sessionAck s e
   obtain ⟨_, _, _, call⟩ := bind_ok call
   obtain ⟨_, _, _, call⟩ := bind_ok call
   obtain ⟨advanced, _, _, call⟩ := bind_ok call
+  obtain ⟨_, _, _, call⟩ := bind_ok call
   split at call
   · left; rw [pure_ok call]; rfl
   obtain ⟨keep, _, kread, call⟩ := bind_ok call
@@ -389,7 +390,7 @@ theorem sessionAck_round {s e t : Term} {j r : List Term} (call : sessionAck s e
   obtain ⟨_, _, same, _⟩ := read
   obtain ⟨_, _, _, call⟩ := bind_ok call
   have last := write_entry_last
-    (pre := [("last_ack_message_id", _), ("provider_reply_obligations", _), ("active_source_message_ids", _),
+    (pre := [("last_ack_message_id", _), ("activation_sources", _), ("active_source_message_ids", _),
       ("visible_reply_activation_scope", _), ("visible_reply_egress_facts", _), ("runaway_unsettled_streak", _)])
     call rfl
   unfold RoundKept rounds

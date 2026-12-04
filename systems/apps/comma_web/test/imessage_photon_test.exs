@@ -1356,7 +1356,7 @@ defmodule CommaWeb.IMessagePhotonTest do
       SalixIM.Provider.call_api(agent, "imessage", api, %{
         "connect_id" => connect_id,
         "params" => Map.put(params, "chat_id", @space),
-        "tool_context" => %{"trusted_origin" => origin}
+        "tool_context" => %{"acting" => SalixStore.ActingPerson.encode({:person, origin, nil})}
       })
     end
 

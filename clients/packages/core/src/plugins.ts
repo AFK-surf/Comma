@@ -1007,6 +1007,21 @@ export class Plugins {
                 });
                 return {};
               }
+              if (registration && registration.state !== "waiting") {
+                // A sign-in refused before it began (a Team member's account the organization's app cannot
+                // confirm) is said as a scan that failed later is: never an install that ends in silence.
+                this.#notice(owner, {
+                  kind: "scan_failed",
+                  origin,
+                  plugin: target.plugin,
+                  workspace: target.workspace,
+                  scan: registration.state,
+                  ...(registration.step ? { scanStep: registration.step } : {}),
+                  ...(registration.error ? { message: registration.error } : {}),
+                });
+                if (operation === "reauthorize") this.#sourcesChanged(target);
+                return {};
+              }
               if (answer.configuration) {
                 // (a still.fail line made a station of its own: listed now, not connected yet)
                 this.#stationsChanged(target.workspace, target.plugin);

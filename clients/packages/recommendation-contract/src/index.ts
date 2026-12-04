@@ -71,9 +71,47 @@ export const recommendationQuoteLineSchema = z
   })
   .strict();
 
+export const recommendationOriginSchema = z.object({
+  author: z.string().min(1).max(80).optional(),
+  authorAvatarRef: z.string().min(1).max(1024).optional(),
+  channel: z.string().min(1).max(80).optional(),
+  occurredAt: z.number().int().nonnegative().optional(),
+  relationship: z.string().min(1).max(64).optional(),
+  subject: z.string().min(1).max(120).optional(),
+});
+
+export type RecommendationOrigin = z.infer<typeof recommendationOriginSchema>;
+
+export const recommendationBriefDeliveryModeSchema = z.enum([
+  "send",
+  "send_as_bot",
+  "draft",
+  "prepare",
+]);
+
+export const recommendationBriefOptionSchema = z.object({
+  draft: z.string().min(1).max(1_200).optional(),
+  effect: z.enum(["reply", "task"]),
+  label: z.string().min(1).max(60),
+});
+
+export const recommendationBriefSchema = z.object({
+  deliveryMode: recommendationBriefDeliveryModeSchema,
+  options: z.array(recommendationBriefOptionSchema).min(1).max(3),
+  understanding: z.string().min(1).max(360),
+});
+
+export type RecommendationBriefDeliveryMode = z.infer<
+  typeof recommendationBriefDeliveryModeSchema
+>;
+export type RecommendationBriefOption = z.infer<typeof recommendationBriefOptionSchema>;
+export type RecommendationBrief = z.infer<typeof recommendationBriefSchema>;
+
 export const recommendationInlineLinkSchema = z
   .object({
+    brief: recommendationBriefSchema.optional(),
     href: z.url(),
+    origin: recommendationOriginSchema.optional(),
     previewText: z.string().max(601).optional(),
     // Expanded prompts carry the objective and the intact source URL. The
     // bounded excerpt stays in previewText.
@@ -120,6 +158,95 @@ export function recommendationSourceQuote(
         ? { listItem: true as const, runs: quoteRuns(line.slice(2), sourceHref) }
         : { runs: quoteRuns(line, sourceHref) }
     );
+}
+
+// Mail text as the reader shows it: the quote lines of each paragraph. Outlook
+// writes an HTML mail as text with each link as its words then <address>, and
+// each image as [its alt text or address]. Plain mail has bare and <bracketed>
+// addresses. An image alone on its line is left out. A link's words are a
+// guess (mailLabelStart).
+export function mailTextQuote(
+  text: string,
+  sourceHref: string
+): RecommendationQuoteLine[][] {
+  const paragraphs: RecommendationQuoteLine[][] = [];
+  let lines: string[] = [];
+  const endParagraph = () => {
+    const quote = recommendationSourceQuote(lines.join("\n"), sourceHref);
+    if (quote.length > 0) paragraphs.push(quote);
+    lines = [];
+  };
+  // A body cut to its length can end inside an address.
+  for (const raw of text.replace(/<(?:https?|mailto):[^<>\s]*$/i, "").split(/\r?\n/)) {
+    if (raw.trim() === "") endParagraph();
+    else {
+      const line = mailLine(raw);
+      if (line) lines.push(line);
+    }
+  }
+  endParagraph();
+  return paragraphs;
+}
+
+const mailImage = /\[(?:cid:|https?:\/\/)[^\]\s]*\]/gi;
+const mailImageAlt = /^\[([^[\]]+)\]$/;
+const mailLink = /<((?:https?|mailto):[^<>\s]+)>/gi;
+const mailClauseBreak = /[,.;:!?](?=\s)|[，。；：！？|·•]/gu;
+const mailLabelOpen = /^[\s({"'“‘（「『【]*/u;
+const mailLastWord = /[^\s({"'“‘（「『【]+$/u;
+const mailLabelWords = 5;
+const mailLabelChars = 48;
+
+const encodeQuote = (text: string) =>
+  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function mailLine(raw: string): string {
+  const text = raw.replace(mailImage, "");
+  if (mailImageAlt.test(text.trim())) return "";
+  let line = "";
+  let cursor = 0;
+  for (const match of text.matchAll(mailLink)) {
+    const before = text.slice(cursor, match.index);
+    const url = match[1]!;
+    cursor = match.index + match[0].length;
+    if (/^mailto:/i.test(url)) {
+      const address = url.slice("mailto:".length).split("?")[0]!;
+      line += encodeQuote(
+        !address || before.endsWith(address) ? before : `${before} (${address})`
+      );
+      continue;
+    }
+    // A link written as its own address is already a bare URL.
+    if (before.replace(/\/$/, "").endsWith(url.replace(/\/$/, ""))) {
+      line += encodeQuote(before);
+      continue;
+    }
+    const start = mailLabelStart(before);
+    const words = before.slice(start);
+    const label = words.match(mailImageAlt)?.[1] ?? words;
+    line += `${encodeQuote(before.slice(0, start))}<${encodeQuote(url).replace(/\|/g, "%7C")}${
+      label ? `|${encodeQuote(label)}` : ""
+    }>`;
+  }
+  return (line + encodeQuote(text.slice(cursor))).trim();
+}
+
+// Outlook text marks only where a link's words end, not where they start. A
+// link takes the words after the line start, the link before it or the last
+// clause break when they are at most 5, else only its last word. So a label
+// can be a word too long or too short: GitHub's "…, or unsubscribe<…>" links
+// "or unsubscribe", not "unsubscribe". Exact labels need the HTML body, which
+// the server does not send to the mail reader yet.
+function mailLabelStart(before: string): number {
+  if (before === "" || /\s$/u.test(before)) return before.length;
+  let start = 0;
+  for (const clause of before.matchAll(mailClauseBreak))
+    start = clause.index + clause[0].length;
+  start += before.slice(start).match(mailLabelOpen)![0].length;
+  const words = before.slice(start);
+  if (words.split(/\s+/u).length <= mailLabelWords && words.length <= mailLabelChars)
+    return start;
+  return before.length - (before.match(mailLastWord)?.[0].length ?? 0);
 }
 
 const quoteTokens =
@@ -413,12 +540,47 @@ function expandRecommendationPrompts(
     return z.NEVER;
   }
   const prompts = parsed.data;
+  const rawRecord = input as Record<string, unknown>;
+  const origins: Record<string, RecommendationOrigin> = {};
+  if (
+    "origins" in rawRecord &&
+    rawRecord.origins &&
+    typeof rawRecord.origins === "object" &&
+    !Array.isArray(rawRecord.origins)
+  ) {
+    for (const [id, rawOrigin] of Object.entries(
+      rawRecord.origins as Record<string, unknown>
+    )) {
+      const parsedOrigin = recommendationOriginSchema.safeParse(rawOrigin);
+      if (parsedOrigin.success) {
+        origins[id] = parsedOrigin.data;
+      }
+    }
+  }
+  const briefs: Record<string, RecommendationBrief> = {};
+  if (
+    "briefs" in rawRecord &&
+    rawRecord.briefs &&
+    typeof rawRecord.briefs === "object" &&
+    !Array.isArray(rawRecord.briefs)
+  ) {
+    for (const [id, rawBrief] of Object.entries(
+      rawRecord.briefs as Record<string, unknown>
+    )) {
+      const parsedBrief = recommendationBriefSchema.safeParse(rawBrief);
+      if (parsedBrief.success) {
+        briefs[id] = parsedBrief.data;
+      }
+    }
+  }
   const used = new Set<string>();
   const expanded = new Map(
     Object.entries(prompts).map(([id, prompt]) => [
       id,
       {
         ...prompt,
+        brief: briefs[id],
+        origin: origins[id],
         text: `${prompt.objective}${prompt.sourceUrl ? `\n\n${prompt.sourceUrl}` : ""}`,
       },
     ])
@@ -455,7 +617,9 @@ function expandRecommendationPrompts(
       }
       return {
         ...rest,
+        ...(prompt.brief ? { brief: prompt.brief } : {}),
         objective: prompt.objective,
+        ...(prompt.origin ? { origin: prompt.origin } : {}),
         previewText: prompt.context,
         taskPrompt: prompt.text,
       };
@@ -464,7 +628,12 @@ function expandRecommendationPrompts(
       Object.entries(object).map(([key, child]) => [key, expand(child)])
     );
   };
-  const { prompts: _prompts, ...snapshot } = input as Record<string, unknown>;
+  const {
+    briefs: _briefs,
+    origins: _origins,
+    prompts: _prompts,
+    ...snapshot
+  } = rawRecord;
   const result = expand(snapshot);
   if (used.size !== Object.keys(prompts).length) {
     context.addIssue({ code: "custom", message: "Unreferenced recommendation prompt" });

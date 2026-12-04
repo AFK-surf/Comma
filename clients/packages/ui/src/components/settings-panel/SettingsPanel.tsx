@@ -28,7 +28,13 @@ import {
   SharedSubmenu,
   SharedSubmenuScope,
 } from "../menu";
-import { ArrowUpRightIcon, BellIcon, ChevronDownIcon } from "../icons";
+import {
+  ArrowUpRightIcon,
+  BellIcon,
+  ChevronDownIcon,
+  ChevronRightSmallIcon,
+  PlusSmallIcon,
+} from "../icons";
 import { ModelVendorIcon } from "../model-icons/ModelVendorIcon";
 import { ScrollArea } from "../scroll-area";
 import { Tooltip } from "../tooltip";
@@ -49,6 +55,10 @@ import {
   withLatestCallbacks,
 } from "./settingsIdentity";
 import { cx, definedProps } from "../utils";
+import {
+  SettingsStatusText,
+  settingsListIconClassName,
+} from "../settings/SettingsDetailHeader";
 
 export interface SettingsSegmentedItem {
   disabled?: boolean;
@@ -138,7 +148,11 @@ export type SettingsControl =
   | {
       type: "button";
       label: string;
+      /** Names the button where its label alone repeats another row's (Rename, with its subject). */
+      ariaLabel?: string;
       disabled?: boolean;
+      /** The button opens and shuts the row's `content`: it says whether that is open. */
+      expanded?: boolean;
       onPress?: () => void;
       tone?: "default" | "danger" | "quiet";
     }
@@ -179,6 +193,11 @@ export interface SettingsPanelItem {
   onPressTitle?: () => void;
   /** Names the title button when the title alone repeats another control's name. */
   onPressTitleLabel?: string;
+  /**
+   * Opens the row's own page: the whole row presses (its title is the button), and a chevron ends it. Such a row
+   * holds no control of its own; `controlLeading` and `status` only report.
+   */
+  onOpen?: () => void;
   /** `dense` is for a list of like rows, as an app's Versions: md above and below. */
   density?: "compact" | "dense";
   /** Decorative identity beside the row's searchable text. */
@@ -217,6 +236,13 @@ export interface SettingsPanelItem {
   /** Sits beside the control, for an action that acts on the setting itself. */
   controlLeading?: ReactNode;
   /**
+   * The row's own overflow actions (rename) as an icon menu before its controls, so the
+   * controls' trailing edges line up down the card. It shows while the row is hovered,
+   * holds focus or has the menu open, and always on touch; hidden, it takes no press and
+   * keeps its place, so nothing beside it moves.
+   */
+  overflow?: Extract<SettingsControl, { type: "menu" }> & { icon: ReactNode };
+  /**
    * A labelled button before the control, for an action on the setting, such
    * as applying a choice that waits for a restart. It matches the row's
    * dropdown and button controls in height, radius, border and text.
@@ -231,11 +257,26 @@ export interface SettingsPanelItem {
   content?: ReactNode;
 }
 
+/** One choice of a section laid out as tiles (a provider to add): its mark, its name, and a quiet hint. */
+export interface SettingsPanelTile {
+  id: string;
+  title: string;
+  /** What else it is known by, under its name (a provider's subscription: OpenAI's ChatGPT). */
+  hint?: string;
+  icon?: ReactNode;
+  onPress: () => void;
+}
+
 export interface SettingsPanelSection {
   id: string;
   title: string;
   titleAction?: ReactNode;
   items: SettingsPanelItem[];
+  /**
+   * Choices shown as a grid of tiles in place of the card of rows: one tile each, the same
+   * border, radius, height and mark, two to a line where there is room.
+   */
+  tiles?: readonly SettingsPanelTile[];
   /** A caution at the foot of the section's card, in the warning colour. */
   note?: ReactNode;
   /** A plain explanation under the section's card. */
@@ -250,6 +291,8 @@ export interface SettingsPanelProps {
   className?: string;
   surface?: SettingsPanelSurface;
   title?: string;
+  /** What the page is for, in one plain line under its title. */
+  description?: string | undefined;
   titleAction?: ReactNode;
   emptyTitle?: string;
   emptyDescription?: string;
@@ -321,6 +364,64 @@ const settingsIconMenuButtonStyle = {
   "--comma-button-hover-bg":
     "color-mix(in srgb, var(--color-fg-primary) 10%, transparent)",
 } as CSSProperties;
+
+/**
+ * A list's Add action, over the list as its section's `titleAction` (or a page's): the compact
+ * button with a plus, the one Devices' Add device and Model & API's Add profile share.
+ */
+export const SettingsAddButton = ({
+  label,
+  disabled = false,
+  onPress,
+}: {
+  label: string;
+  disabled?: boolean;
+  onPress: () => void;
+}) => (
+  <Button
+    // It keeps a section header's 24px line: the 28px button hangs 2px past it each way.
+    className={cx(settingsCompactButtonClassName, "-my-xxs pl-md")}
+    hierarchy="secondary-gray"
+    iconLeading={<PlusSmallIcon className="size-4" />}
+    isDisabled={disabled}
+    onPress={onPress}
+    size="sm"
+  >
+    {label}
+  </Button>
+);
+
+/** A tile of a section's grid: a card that is one button, its mark in the list tile. */
+const SettingsTileView = ({ tile }: { tile: SettingsPanelTile }) => {
+  const hintId = useId();
+  return (
+    <button
+      type="button"
+      {...(tile.hint ? { "aria-describedby": hintId } : {})}
+      // A list row's inset and gaps, so a tile reads as one when the grid stacks on a narrow card;
+      // one height, whether or not a hint is under the name.
+      className="flex min-h-[calc(var(--spacing-5xl)+var(--spacing-xl))] w-full min-w-0 cursor-pointer items-center gap-xl rounded-2xl border-[0.5px] border-primary bg-main-panel-item-bg px-xl py-md text-left outline-none transition-colors duration-[var(--motion-duration-state-change)] ease-out hover:bg-secondary focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-inset"
+      data-slot="settings-tile"
+      onClick={tile.onPress}
+    >
+      {tile.icon ? (
+        <span aria-hidden="true" className={settingsListIconClassName}>
+          {tile.icon}
+        </span>
+      ) : null}
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="text-pretty text-sm font-medium text-primary [overflow-wrap:anywhere]">
+          {tile.title}
+        </span>
+        {tile.hint ? (
+          <span aria-hidden="true" className="text-sm text-quaternary" id={hintId}>
+            {tile.hint}
+          </span>
+        ) : null}
+      </span>
+    </button>
+  );
+};
 
 /**
  * A compact panel: its buttons take the compact size and a row's status reads as coloured text, without a dot.
@@ -618,6 +719,8 @@ export const SettingsControlView = ({
         }
         size="sm"
         {...definedProps({
+          "aria-label": control.ariaLabel,
+          "aria-expanded": control.expanded,
           disabled: control.disabled,
           onPress: control.onPress,
         })}
@@ -870,10 +973,15 @@ const SettingsRowView = ({
     );
   }
 
+  // A row that opens its subject's page is a list row (a device's, a profile's): a settings row of
+  // the native height and rule, with its mark in the list tile and a chevron, as the Devices list's.
+  const listRow = Boolean(item.onOpen);
   return (
     <div
       className={cx(
         "group/settings-row flex w-full scroll-m-7xl border-b-[0.5px] border-primary bg-main-panel-item-bg outline-none last:border-b-0",
+        listRow &&
+          "relative cursor-pointer transition-colors duration-[var(--motion-duration-state-change)] ease-out hover:bg-secondary",
         // A field row shares a card with plain rows, so it keeps their inset.
         field
           ? "flex-col items-stretch gap-md px-xl py-xl"
@@ -893,6 +1001,7 @@ const SettingsRowView = ({
       data-active={active ? "true" : "false"}
       data-setting-id={item.id}
       data-slot="settings-row"
+      data-opens={item.onOpen ? "true" : undefined}
       tabIndex={-1}
     >
       {field ? (
@@ -912,7 +1021,11 @@ const SettingsRowView = ({
       {item.icon && !stacked ? (
         <span
           aria-hidden="true"
-          className="inline-flex size-2xl shrink-0 items-center justify-center [&_svg]:size-full"
+          className={
+            listRow
+              ? settingsListIconClassName
+              : "inline-flex size-2xl shrink-0 items-center justify-center [&_svg]:size-full"
+          }
         >
           {item.icon}
         </span>
@@ -926,7 +1039,18 @@ const SettingsRowView = ({
           className="flex min-w-0 flex-1 flex-col gap-xxs text-sm leading-5 tracking-normal"
           data-slot="settings-copy"
         >
-          {item.onPressTitle ? (
+          {item.onOpen ? (
+            <button
+              type="button"
+              className="max-w-full truncate text-left font-medium text-primary outline-none after:absolute after:inset-0 after:rounded-[inherit] after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-brand focus-visible:after:ring-inset"
+              onClick={item.onOpen}
+              {...(item.onPressTitleLabel
+                ? { "aria-label": item.onPressTitleLabel }
+                : {})}
+            >
+              {item.title}
+            </button>
+          ) : item.onPressTitle ? (
             <button
               type="button"
               className="w-fit max-w-full truncate text-left text-primary outline-none focus-visible:ring-2 focus-visible:ring-brand"
@@ -951,17 +1075,39 @@ const SettingsRowView = ({
           )}
         </div>
       )}
-      {item.control || item.controlLeading || item.action || item.status ? (
+      {item.control ||
+      item.controlLeading ||
+      item.overflow ||
+      item.action ||
+      item.status ? (
         <div
           className={cx(
             "flex max-w-full items-center gap-md",
+            // Its own buttons (a meter's tooltip) stand over the title's row-wide press target; its
+            // words and the gaps between them still open the row.
+            listRow && "[&_button]:relative",
             stacked ? "w-full" : "shrink-0 justify-end",
             fixedDropdown && !stacked && "w-64 @max-[500px]/settings-section:w-full"
           )}
           data-slot="settings-control"
         >
           {item.status ? (
-            compact ? (
+            listRow ? (
+              // A list row reports as the Devices list does: a dot, and a word that is quiet
+              // unless it asks something of the reader.
+              <SettingsStatusText
+                status={{
+                  label: item.status.label,
+                  tone:
+                    item.status.color === "success"
+                      ? "good"
+                      : item.status.color === "warning" || item.status.color === "error"
+                        ? "warning"
+                        : "neutral",
+                  ...(item.status.loading ? { loading: true } : {}),
+                }}
+              />
+            ) : compact ? (
               <Badge
                 className="gap-xs text-xs"
                 color={item.status.color}
@@ -989,6 +1135,14 @@ const SettingsRowView = ({
               </Badge>
             )
           ) : null}
+          {item.overflow ? (
+            <span
+              className="comma-settings-row-overflow"
+              data-slot="settings-row-overflow"
+            >
+              <SettingsControlView control={item.overflow} label={item.title} />
+            </span>
+          ) : null}
           {item.controlLeading}
           {item.action ? (
             <Button
@@ -1010,6 +1164,15 @@ const SettingsRowView = ({
             />
           ) : null}
         </div>
+      ) : null}
+      {item.onOpen ? (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none flex shrink-0 text-fg-quaternary"
+          data-slot="settings-row-chevron"
+        >
+          <ChevronRightSmallIcon className="size-4" />
+        </span>
       ) : null}
       {item.errorMessage ? (
         <p
@@ -1056,12 +1219,23 @@ export const SettingsSectionView = ({
           {section.titleAction}
         </div>
       ) : null}
+      {section.tiles ? (
+        <div
+          className="grid w-full grid-cols-1 gap-md @[30rem]/settings-section:grid-cols-2"
+          data-slot="settings-tiles"
+        >
+          {section.tiles.map((tile) => (
+            <SettingsTileView key={tile.id} tile={tile} />
+          ))}
+        </div>
+      ) : null}
       <div
-        className={
+        className={cx(
           appearance === "plain"
             ? "flex w-full flex-col"
-            : "flex w-full flex-col overflow-hidden rounded-2xl border-[0.5px] border-primary bg-main-panel-item-bg"
-        }
+            : "flex w-full flex-col overflow-hidden rounded-2xl border-[0.5px] border-primary bg-main-panel-item-bg",
+          section.tiles && section.items.length === 0 && "hidden"
+        )}
       >
         {section.items.map((item) => (
           <SettingsRow
@@ -1096,6 +1270,7 @@ export const SettingsPanel = ({
   className,
   surface = "standalone",
   title = "General",
+  description,
   titleAction,
   emptyTitle = "No settings available",
   emptyDescription,
@@ -1151,6 +1326,16 @@ export const SettingsPanel = ({
               <div className="shrink-0 pr-xl" data-slot="settings-panel-title-action">
                 {titleAction}
               </div>
+            ) : null}
+            {/* What the page is for, in a line under its title. The column's row gap is the
+                space between title and cards, so the line pulls up to sit 2px under the title. */}
+            {description ? (
+              <p
+                className="col-span-2 m-0 -mt-[calc(var(--spacing-3xl)-var(--spacing-xxs))] px-xl text-pretty text-sm text-tertiary"
+                data-slot="settings-panel-description"
+              >
+                {description}
+              </p>
             ) : null}
             {sections.length > 0 ? (
               <div className="col-span-2 flex w-full flex-col gap-3xl">

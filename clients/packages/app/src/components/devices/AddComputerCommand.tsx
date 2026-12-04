@@ -2,6 +2,8 @@ import { useCall } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { CopyIcon } from "@comma/ui/components/icons";
+import { ScrollArea } from "@comma/ui/components/scroll-area";
+import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
 import { copyWithFeedback } from "@comma/ui/components/toast";
 import { useEffect, useState } from "react";
 import { copyTextToClipboard } from "../chat/thread/inline/linkActions";
@@ -38,12 +40,8 @@ export function AddComputerCommand({ workspace }: { workspace: string }) {
     );
   if (!enrollment)
     return <p className="m-0 text-sm text-tertiary">{m.common_loading()}</p>;
-  return (
-    <DeviceInstallCommand
-      enrollment={enrollment}
-      description={m.settings_devices_install_description()}
-    />
-  );
+  // What to do with it is the dialog's own line, under its title.
+  return <DeviceInstallCommand enrollment={enrollment} />;
 }
 
 export function DeviceInstallCommand({
@@ -51,7 +49,8 @@ export function DeviceInstallCommand({
   description,
 }: {
   enrollment: { command: string; expiresAt: number };
-  description: string;
+  /** What to do with it, where the dialog's own line does not say (a Linux server's). */
+  description?: string;
 }) {
   const m = useCommaMessages();
   const copy = () =>
@@ -62,20 +61,36 @@ export function DeviceInstallCommand({
   });
   return (
     <div className="flex flex-col gap-sm">
-      <p className="m-0 text-sm text-secondary">{description}</p>
-      <div className="flex items-start gap-sm rounded-md border-[0.5px] border-primary bg-popup-secondary p-md">
-        <code
-          className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-xs leading-5 text-primary"
-          data-testid="device-install-command"
+      {description ? (
+        <p className="m-0 text-pretty text-xs text-tertiary">{description}</p>
+      ) : null}
+      {/* One line that scrolls sideways, never a URL or a token broken across lines; Copy takes it
+          whole. The well's radius is its button's plus the 2px between them. */}
+      <div className="flex min-w-0 items-center gap-xs rounded-lg border-[0.5px] border-primary bg-tertiary py-xxs pr-xxs pl-lg">
+        <ScrollArea
+          className="min-w-0 flex-1"
+          edgeEffect="mask"
+          orientation="horizontal"
+          scrollbar={false}
+          viewportProps={{
+            tabIndex: 0,
+            "aria-label": m.settings_devices_install_command(),
+          }}
         >
-          {enrollment.command}
-        </code>
+          <code
+            className="block w-max font-mono text-xs whitespace-pre text-primary select-all"
+            data-testid="device-install-command"
+          >
+            {enrollment.command}
+          </code>
+        </ScrollArea>
         <Button
           aria-label={m.common_copy()}
+          className={settingsCompactButtonClassName}
           hierarchy="secondary-gray"
-          iconLeading={<CopyIcon />}
+          iconLeading={<CopyIcon className="size-3.5" />}
           onPress={copy}
-          size="xs"
+          size="sm"
         >
           {m.common_copy()}
         </Button>

@@ -1,0 +1,214 @@
+// Where the app is (packages/app/src/index.tsx, the routes under `_authed` and `_shell`): signed out at Login; in the
+// shell at Home, a chat, Tasks (its view, its status filter, the task open beside it), or one of the rail's places a
+// later wave fills; Settings a modal over the page beneath it (`/settings?category=`), never a page of its own.
+
+///|
+/// A place on the left rail (SidebarChrome.tsx sidebarItems, in its order): Home, Inbox, People, Drive, Tasks, Apps,
+/// Plugins.
+#derive(Eq, Debug)
+pub enum Nav {
+  Home
+  Inbox
+  People
+  Drive
+  Tasks
+  Apps
+  Plugins
+}
+
+///|
+/// The rail's places in SidebarChrome's default order.
+pub fn rail_places() -> Array[Nav] {
+  [Nav::Home, Nav::Inbox, Nav::People, Nav::Drive, Nav::Tasks, Nav::Apps, Nav::Plugins]
+}
+
+///|
+/// The places the rail shows in the parity baselines (People is reached from a person, not the rail, until it ships
+/// there): Home, Inbox, Tasks, Drive, Apps, Plugins.
+pub fn rail_shown() -> Array[Nav] {
+  [Nav::Home, Nav::Inbox, Nav::Tasks, Nav::Drive, Nav::Apps, Nav::Plugins]
+}
+
+///|
+/// The i18n key of a place's rail label (packages/i18n `nav_*`, SidebarChrome.tsx).
+pub fn Nav::message_key(self : Nav) -> String {
+  match self {
+    Nav::Home => "nav_home"
+    Nav::Inbox => "nav_inbox"
+    Nav::People => "nav_people"
+    Nav::Drive => "nav_drive"
+    Nav::Tasks => "nav_tasks"
+    Nav::Apps => "nav_apps"
+    Nav::Plugins => "nav_plugins"
+  }
+}
+
+///|
+/// How Tasks shows its tasks (task-board TaskView): the feed, a list, or a board of status columns.
+#derive(Eq, Debug)
+pub enum TasksView {
+  Feed
+  List
+  Board
+}
+
+///|
+/// A task's status bucket (packages/i18n task-status.ts visibleTaskStatusBuckets, in its order).
+#derive(Eq, Debug)
+pub enum TaskState {
+  InProgress
+  NeedsReview
+  Done
+  Cancelled
+  Loops
+}
+
+///|
+/// The visible status buckets in order.
+pub fn task_states() -> Array[TaskState] {
+  [TaskState::InProgress, TaskState::NeedsReview, TaskState::Done, TaskState::Cancelled, TaskState::Loops]
+}
+
+///|
+/// A bucket's id as links carry it (`?status=`).
+pub fn TaskState::id(self : TaskState) -> String {
+  match self {
+    TaskState::InProgress => "in_progress"
+    TaskState::NeedsReview => "needs_review"
+    TaskState::Done => "done"
+    TaskState::Cancelled => "cancelled"
+    TaskState::Loops => "loops"
+  }
+}
+
+///|
+/// The bucket a link's `status` names, if it names one (tasksSearch.ts drops the rest).
+pub fn task_state_of(id : String) -> Option[TaskState] {
+  for s in task_states() {
+    if s.id() == id {
+      return Some(s)
+    }
+  }
+  None
+}
+
+///|
+/// A Settings category (AppSettingsRoute.tsx, the sidebar's groups in order).
+#derive(Eq, Debug)
+pub enum SettingsTab {
+  General
+  Privacy
+  Profile
+  Appearance
+  Notifications
+  KeyboardShortcuts
+  UsageBilling
+  Meeting
+  Briefing
+  Channels
+  Browser
+  Labels
+  Models
+  Voice
+  Permissions
+  ArchivedTasks
+  SharedTasks
+}
+
+///|
+/// Settings' sidebar: each group's heading key and its categories, in order (Preferences, Work, System, Archived,
+/// Shared).
+pub fn settings_groups() -> Array[(String, Array[SettingsTab])] {
+  [
+    ("settings_group_preferences", [SettingsTab::General, SettingsTab::Privacy, SettingsTab::Profile, SettingsTab::Appearance, SettingsTab::Notifications, SettingsTab::KeyboardShortcuts, SettingsTab::UsageBilling]),
+    ("settings_group_work", [SettingsTab::Meeting, SettingsTab::Briefing, SettingsTab::Channels, SettingsTab::Browser, SettingsTab::Labels, SettingsTab::Models]),
+    ("settings_group_system", [SettingsTab::Voice, SettingsTab::Permissions]),
+    ("settings_group_archived", [SettingsTab::ArchivedTasks]),
+    ("settings_group_shared", [SettingsTab::SharedTasks]),
+  ]
+}
+
+///|
+/// A category's id as `/settings?category=` carries it.
+pub fn SettingsTab::id(self : SettingsTab) -> String {
+  match self {
+    SettingsTab::General => "general"
+    SettingsTab::Privacy => "privacy"
+    SettingsTab::Profile => "profile"
+    SettingsTab::Appearance => "appearance"
+    SettingsTab::Notifications => "notifications"
+    SettingsTab::KeyboardShortcuts => "keyboard-shortcuts"
+    SettingsTab::UsageBilling => "usage"
+    SettingsTab::Meeting => "meeting"
+    SettingsTab::Briefing => "briefing"
+    SettingsTab::Channels => "channels"
+    SettingsTab::Browser => "browser"
+    SettingsTab::Labels => "labels"
+    SettingsTab::Models => "models"
+    SettingsTab::Voice => "voice"
+    SettingsTab::Permissions => "permissions"
+    SettingsTab::ArchivedTasks => "archived"
+    SettingsTab::SharedTasks => "shared"
+  }
+}
+
+///|
+/// The category `/settings?category=<id>` opens (General for an id it does not know: AppSettingsRoute's fallback).
+pub fn settings_tab_of(id : String) -> SettingsTab {
+  for g in settings_groups() {
+    for t in g.1 {
+      if t.id() == id {
+        return t
+      }
+    }
+  }
+  SettingsTab::General
+}
+
+///|
+/// Where the app is: signed out (Login), or a page of the shell. Settings is not here: it is a modal over a route
+/// (`AppModel::settings`).
+#derive(Eq, Debug)
+pub enum Route {
+  Login
+  Home
+  Chat(String)
+  Tasks(TasksView, Option[TaskState], Option[String])
+  Place(Nav)
+  // The Inbox with a notification open beside its list (`/inbox/$ws/$group/$conv`): the task's id.
+  InboxOpen(String)
+}
+
+///|
+/// The rail place a route lights.
+pub fn Route::nav(self : Route) -> Option[Nav] {
+  match self {
+    Route::Login => None
+    Route::Home | Route::Chat(_) => Some(Nav::Home)
+    Route::Tasks(_, _, _) => Some(Nav::Tasks)
+    Route::Place(n) => Some(n)
+    Route::InboxOpen(_) => Some(Nav::Inbox)
+  }
+}
+
+///|
+/// The route a rail place opens (Tasks on `view`).
+pub fn route_of_nav(n : Nav, view~ : TasksView = TasksView::Board) -> Route {
+  match n {
+    Nav::Home => Route::Home
+    Nav::Tasks => Route::Tasks(view, None, None)
+    other => Route::Place(other)
+  }
+}
+
+///|
+/// The narrowest a route's content may get beside the rail (shellGeometry.ts: Home 393 + 2 × 16, Inbox and Drive
+/// their 320 rail plus the default 240, else the default 240).
+pub fn Route::content_min_width(self : Route) -> Double {
+  match self {
+    Route::Home | Route::Chat(_) => home_content_min_width
+    Route::Place(Nav::Inbox) | Route::InboxOpen(_) => inbox_conversation_rail_width + default_primary_content_min_width
+    Route::Place(Nav::Drive) => drive_space_rail_width + default_primary_content_min_width
+    _ => default_primary_content_min_width
+  }
+}

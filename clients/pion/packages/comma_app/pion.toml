@@ -1,0 +1,24 @@
+# Comma's app in Pion: the pages (Login, Home, Chat, Tasks, Settings) over comma_ui's parts and comma_app_state's
+# model. Pure view code: `pionc test` runs it on Linux CI; comma_ui_shots draws it offscreen.
+[package]
+name = "comma_app"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_app_state = { workspace = true }
+comma_ui = { workspace = true }
+comma_tokens = { workspace = true }
+comma_icons = { workspace = true }
+comma_i18n = { workspace = true }
+mbt_compat = { workspace = true }
+signals = { workspace = true }
+view = { workspace = true }
+headless = { workspace = true }
+ui = { workspace = true }
+paint = { workspace = true }
+pixels = { workspace = true }
+text = { workspace = true }
+markdown = { workspace = true }
+ooxml_zip = { workspace = true }
+xml = { workspace = true }

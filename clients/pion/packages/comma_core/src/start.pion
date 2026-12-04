@@ -1,0 +1,122 @@
+// A new Task (`chat.startTask`, core/src/chat/index.ts:1039): a Task in Comma's cloud in the current workspace, on the
+// Workspace's Task model, its first message the words. Made once under its key: asked again with the same key (a call
+// that failed), it is the same Task. The key is the asker's (the panel's); what goes to the server under it is a random
+// `client_request_id` this core draws once for the key, so two runs of the app never send the same one. Nothing is posted to Home; the Task is listed again and can be opened at once
+// (`open_task` finds it here before the list has it).
+
+import "comma_protocol"
+import "json"
+
+// Where a new Task is.
+pub enum StartState {
+  Starting
+  // Its Group and conversation.
+  Started(String, String)
+  // The refusal's code and what it says beyond it (`refusal_detail`; "" when nothing).
+  StartFailed(String, String)
+}
+
+pub fn Core::started_task(self : Core, key : String) -> Option[StartState] {
+  self.live.starts.get(key)
+}
+
+pub fn Core::version_starts(self : Core) -> Int {
+  self.live.ver_starts
+}
+
+fn Core::bump_starts(self : Core) -> Unit {
+  self.live.ver_starts = self.live.ver_starts + 1
+}
+
+fn Core::start_task(self : Core, key : String, text : String) -> Unit {
+  if key.length() < comma_protocol::START_TASK_KEY_MIN || key.length() > comma_protocol::START_TASK_KEY_MAX {
+    return
+  }
+  match self.live.starts.get(key) {
+    // (one request per key at a time; a Task made is not made again)
+    Some(StartState::Starting) | Some(StartState::Started(_, _)) => return
+    _ => ()
+  }
+  if text.trim() == "" {
+    self.live.starts.set(key, StartState::StartFailed("invalid", ""))
+    self.bump_starts()
+    return
+  }
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => {
+      self.live.starts.set(key, StartState::StartFailed("no_workspace", ""))
+      self.bump_starts()
+      return
+    }
+  }
+  let crid = match self.live.start_ids.get(key) {
+    Some(c) => c
+    None => {
+      let c = self.random_id("task")
+      self.live.start_ids.set(key, c)
+      c
+    }
+  }
+  let sent = self.live_request("POST", comma_protocol::workspace_tasks_path(ws), Some(comma_protocol::start_task_body(crid, text)), LiveReq::StartTask(key))
+  self.live.starts.set(key, if sent { StartState::Starting } else { StartState::StartFailed("signed_out", "") })
+  self.bump_starts()
+}
+
+// What a refusal says beyond its code: a `refused` or `machine_offline` refusal's words (`refusedWithWhy`,
+// chat/index.ts:1417: its `message`), a billing refusal's reason (`billingFailureReason`, billingError.ts:13: its
+// `reason`); "" otherwise.
+fn refusal_detail(r : HttpResult, code : String) -> String {
+  let key = if code == "refused" || code == "machine_offline" {
+    "message"
+  } else if start_billing_refusal(code) {
+    "reason"
+  } else {
+    return ""
+  }
+  match r {
+    HttpResult::Answered(_, _, body) =>
+    match comma_protocol::parse_body(body) {
+      Some(v) =>
+      match v.get(key) {
+        Some(json::Json::Str(why)) => why
+        _ => ""
+      }
+      None => ""
+    }
+    HttpResult::Failed(_) => ""
+  }
+}
+
+// A billing refusal (`billingFailureReason`: a 402, `billing_unavailable` or `budget_exhausted`).
+pub fn start_billing_refusal(code : String) -> Bool {
+  code == "http_402" || code == "billing_unavailable" || code == "budget_exhausted"
+}
+
+fn Core::on_start_task(self : Core, gen : Int, key : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_started_task(v, "$") {
+      Ok(t) => {
+        self.live.starts.set(key, StartState::Started(t.group_id, t.task_id))
+        // (the list reads it again; the Task opens before the list has it)
+        self.refresh_tasks()
+      }
+      Err(_) => self.live.starts.set(key, StartState::StartFailed("bad_response", ""))
+    }
+    self.bump_starts()
+  }, fn(e : comma_protocol::ApiError) {
+    self.live.starts.set(key, StartState::StartFailed(e.code, refusal_detail(r, e.code)))
+    self.bump_starts()
+  })
+}
+
+// The Group of a Task this core made and the list does not hold yet.
+fn Core::started_group(self : Core, conv : String) -> Option[String] {
+  for k in self.live.starts.keys() {
+    match self.live.starts.get(k) {
+      Some(StartState::Started(group, task)) => if task == conv { return Some(group) }
+      _ => ()
+    }
+  }
+  None
+}

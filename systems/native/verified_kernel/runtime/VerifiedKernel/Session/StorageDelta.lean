@@ -16,7 +16,7 @@ def contextFields : List String :=
 def controlFields : List String :=
   ["status", "activity_status", "activity_status_updated_at", "activity_revision", "last_ack_message_id",
    "terminal_reply_ack_hwm", "runtime_failure_reply", "visible_reply_repair", "visible_reply_activation_scope",
-   "visible_reply_intent", "visible_reply_egress_facts", "provider_reply_obligations", "wait",
+   "visible_reply_intent", "visible_reply_egress_facts", "activation_sources", "wait",
    "async_tool_calls", "async_result_refs", "llm_failure_streak", "context_overflow_recovery",
    "runaway_unsettled_streak", "repeated_tool_result_streak", "input_round_streak",
    "active_source_message_ids", "last_compaction_recovery", "fork_request_id", "model", "runtime_node"]

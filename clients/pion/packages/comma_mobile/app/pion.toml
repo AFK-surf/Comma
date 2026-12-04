@@ -1,0 +1,26 @@
+# The phone app's entry: comma_mobile's pages on Invar's native host (iOS: Metal + UIKit; Android: EGL/GLES3 + NDK),
+# over the headless core: the demo (comma_bridge's scripted API), or live through comma_host's net worker (comma_net,
+# comma_tls, comma_store with their `[link.ios]` and `[link.android]` native code). Built for the phone only
+# (scripts/build-mobile.sh: ios_sim_arm64, ios_arm64, android_arm64); never part of the pure packages' test run.
+[package]
+name = "comma_mobile_app"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_mobile = { path = ".." }
+comma_protocol = { path = "../../comma_protocol" }
+comma_net = { path = "../../comma_net" }
+comma_store = { path = "../../comma_store" }
+comma_host = { path = "../../comma_host" }
+comma_i18n = { path = "../../comma_i18n" }
+comma_app_state = { path = "../../comma_app_state" }
+comma_app = { path = "../../comma_app" }
+comma_bridge = { path = "../../comma_bridge" }
+comma_ui = { path = "../../comma_ui" }
+# AFK-surf/invar at the workspace's pin (clients/pion/pion.toml).
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/ui" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/hostapi" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/host" }

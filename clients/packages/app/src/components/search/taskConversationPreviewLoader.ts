@@ -20,21 +20,27 @@ function taskVersion(task: TaskConversationPreviewTarget) {
 /**
  * A task's conversation as the core keeps it for a preview (the last `messageLimit` messages, or all): it reads it
  * when shown and keeps it a while (`taskConversation`); each new `read` (a retry) asks again after a failure.
+ * While not `enabled` (a preview out of sight) it asks nothing and keeps the last answer it had.
  */
 export function useTaskConversation(
   task: TaskConversationPreviewTarget,
   messageLimit: number | undefined,
-  read: number
+  read: number,
+  enabled = true
 ): TaskConversationValue | undefined {
-  const { value } = useTopic({
-    topic: "taskConversation",
-    group: task.groupId,
-    conversation: task.conversationId,
-    limit: messageLimit === undefined ? "" : String(messageLimit),
-    version: taskVersion(task),
-    status: task.status ?? "",
-    read: String(read),
-  });
+  const { value } = useTopic(
+    enabled
+      ? {
+          topic: "taskConversation",
+          group: task.groupId,
+          conversation: task.conversationId,
+          limit: messageLimit === undefined ? "" : String(messageLimit),
+          version: taskVersion(task),
+          status: task.status ?? "",
+          read: String(read),
+        }
+      : null
+  );
   // A newer version or a retry is another topic: until the core answers it, the same Task's last answer stays shown.
   const last = useRef<{ key: string; value: TaskConversationValue } | undefined>(
     undefined

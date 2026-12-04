@@ -1,0 +1,162 @@
+// The phone app: Invar's native host, then comma_mobile's app over the headless core (comma_core), kept in step with
+// its model by comma_bridge.
+//
+// - `COMMA_MOBILE_ENV` unset: the demo (comma_bridge's scripted API, every value made up, no network).
+//   `COMMA_MOBILE_PAGE` opens it signed in on a page (home, tasks, chat, task, inbox, settings, profile, apps, app: the
+//   stand-up Mini App running; `login`, or unset, stays at the sign-in page) and `COMMA_MOBILE_DARK` (1 or 0) sets
+//   dark or light over the system's appearance: the simulator's pictures are taken this way (scripts/build-mobile.sh).
+// - `COMMA_MOBILE_ENV=staging|prod`: live, signed out at the start. The render thread runs the core (comma_host's
+//   `NetApp`); one worker thread runs comma_net's host (HTTPS through the platform's TLS: Network.framework on iOS,
+//   the system's SSLEngine on Android; the session in the Keychain on iOS, on Android a file in the app's own files
+//   sealed with an AES-256-GCM key of the Android Keystore (comma_net native/secret_android.c); the cache in the
+//   system's SQLite on iOS, an append-only file on Android).
+//
+// The push token Invar's host gives (`hostapi::push_token`: APNs on iOS) goes to the bridge, which registers it for
+// the session signed in and ends it at sign-out. A Mini App runs in the system's web view (WKWebView, Android's
+// WebView) through comma_host's Mini App host, the desktop's own (`install_phone_host`), and the composer's + asks the
+// system's pickers (`hostapi::pick`: the document picker on iOS, ACTION_OPEN_DOCUMENT on Android).
+
+import "comma_app_state"
+import "comma_app"
+import "comma_bridge"
+import "comma_host"
+import "comma_i18n"
+import "comma_mobile"
+import "comma_net"
+import "comma_store"
+import "comma_protocol"
+import "comma_ui"
+import "host"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// The bundle the push registration names (scripts/build-mobile.sh's CFBundleIdentifier).
+let BUNDLE_ID : String = "dev.comma.pion.mobile"
+
+// Where the demo opens: signed in for every page but the sign-in page, the phone's navigation there.
+fn open_page(b : comma_bridge::Bridge, nav : comma_mobile::MobileNav, page : String) -> Unit {
+  if page == "" || page == "login" {
+    return
+  }
+  comma_mobile::demo_sign_in(b)
+  if page == "tasks" {
+    nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
+  } else if page == "chat" {
+    nav.open_router()
+  } else if page == "task" {
+    nav.open_task("t-smoke")
+  } else if page == "inbox" {
+    nav.select(comma_mobile::Tab::Inbox)
+  } else if page == "settings" {
+    nav.select(comma_mobile::Tab::Settings)
+  } else if page == "profile" {
+    nav.select(comma_mobile::Tab::Settings)
+    nav.push(comma_mobile::SettingsPage::Profile)
+  } else if page == "apps" {
+    nav.select(comma_mobile::Tab::Apps)
+  } else if page == "app" {
+    nav.select(comma_mobile::Tab::Apps)
+    b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  }
+}
+
+// The look `COMMA_MOBILE_DARK` asks for, over the system's appearance.
+fn set_look() -> Unit {
+  let d = ui::env("COMMA_MOBILE_DARK")
+  if d == "1" {
+    comma_ui::set_dark(Some(true))
+  } else if d == "0" {
+    comma_ui::set_dark(Some(false))
+  }
+}
+
+// The host's push token, read before each frame (the host asks for one as a token comes) and given to the bridge as
+// it changes.
+fn follow_push(b : comma_bridge::Bridge) -> Unit {
+  let mut seen = ""
+  let _ = ui::on_before_frame(fn() {
+    let token = hostapi::push_token()
+    let service = if token == "" { "" } else { hostapi::push_service() }
+    if service + "|" + token != seen {
+      seen = service + "|" + token
+      b.set_push_device(service, token, bundle_id=BUNDLE_ID, locale=signals::untracked(fn() { if comma_app::locale() == comma_i18n::Locale::ZhCn { "zh-CN" } else { "en" } }))
+    }
+  })
+}
+
+// What the phone's host gives the bridge: a Mini App's web view in its slot (comma_host's host, no windows of its own;
+// the broker told it answers for this platform), and the system's file picker for the composer's attachments, its
+// answer read each frame until the system gives it.
+fn install_phone_host(b : comma_bridge::Bridge) -> Unit {
+  b.set_mini_app_platform(if hostapi::platform() == 2 { "android" } else { "ios" })
+  let mini = comma_host::install_mini_app_host(b, log=fn(s : String) { hostapi::log(s) }, windows=false)
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::MiniAppSlot(id) => mini.mount(slot, id)
+      _ => false
+    }
+  }))
+  comma_host::install_picker(b)
+}
+
+fn demo() -> Int {
+  let (_app, b) = comma_mobile::mobile_demo(open_url=fn(u : String) { let _ = hostapi::open_url(u) })
+  install_phone_host(b)
+  let nav = comma_mobile::MobileNav::new()
+  open_page(b, nav, ui::env("COMMA_MOBILE_PAGE"))
+  set_look()
+  ui::run("Comma", fn(root : view::View) { comma_mobile::mobile_app(root, b, nav, platforms=comma_mobile::fixture_platforms()) }, theme=comma_ui::ui_theme)
+  0
+}
+
+// The app's own files: iOS's Application Support in its container (HOME); on Android the app's files directory, the
+// sibling of its cache directory (Context.getFilesDir() beside getCacheDir(), which comma_store says).
+fn data_dir(w : World, channel : comma_protocol::CommaChannel) -> String {
+  if hostapi::platform() == 2 {
+    let parts = comma_store::temp_dir().split("/")
+    let mut app = ""
+    let mut i = 0
+    while i + 1 < parts.length() {
+      app = if i == 0 { parts[i] } else { app + "/" + parts[i] }
+      i = i + 1
+    }
+    return app + "/files/Comma Pion/" + channel.name()
+  }
+  let home = env_get(w, "HOME").unwrap_or(".")
+  home + "/Library/Application Support/Comma Pion/" + channel.name()
+}
+
+fn live(w : World, channel : comma_protocol::CommaChannel) -> Int {
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let queue : ui::EventQueue[comma_net::NetEvent] = ui::EventQueue::new()
+  let place = comma_host::Place::{ memory: false, dir: data_dir(w, channel), keychain_service: comma_net::KEYCHAIN_SERVICE + ".mobile." + channel.name() }
+  let open = fn(u : String) { let _ = hostapi::open_url(u) }
+  let app = comma_host::NetApp::new(comma_mobile::phone_info(channel, comma_net::os_random_i64()), calls, "", open, comma_bridge::apply_settings)
+  let b = comma_bridge::Bridge::new(app.ports(open, comma_app_state::Platform::MacOS, false), w=402.0, h=874.0)
+  app.on_step(fn() { b.sync() })
+  let _ = ui::on_before_frame(fn() { let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) }) })
+  follow_push(b)
+  install_phone_host(b)
+  let nav = comma_mobile::MobileNav::new()
+  set_look()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place) })
+    ui::run("Comma", fn(root : view::View) { comma_mobile::mobile_app(root, b, nav) }, theme=comma_ui::ui_theme)
+    app.quit()
+  })
+  0
+}
+
+pub fn main(world : World) -> Int {
+  host::install()
+  let env = ui::env("COMMA_MOBILE_ENV")
+  if env == "staging" {
+    live(world, comma_protocol::CommaChannel::Staging)
+  } else if env == "prod" {
+    live(world, comma_protocol::CommaChannel::Prod)
+  } else {
+    demo()
+  }
+}

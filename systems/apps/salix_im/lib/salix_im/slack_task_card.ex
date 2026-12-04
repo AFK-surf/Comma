@@ -95,6 +95,7 @@ defmodule SalixIM.SlackTaskCard do
            Conversations.get_group_conversation_record(group_id, conversation_id),
          :ok <- validate_card_conversation(conversation, group_id, agent_id),
          {:ok, attrs} <- participant_attrs(connect, conversation, channel, thread_ts),
+         {attrs, anchor} = rollup_attrs(connect, conversation, channel, thread_ts, attrs),
          {:ok, participant} <-
            ConversationServer.ensure_group_conversation_provider_participant(
              group_id,
@@ -112,18 +113,63 @@ defmodule SalixIM.SlackTaskCard do
                "content" => attrs["payload"]["task_id"]
              }
            ) do
-      SalixIM.MentionReplyLatency.card_requested(conversation_id)
+      rollup = get_in(participant, ["payload", "rollup_anchor"]) || anchor
+
+      SalixIM.MentionReplyLatency.card_requested(
+        rollup_card_conversation(rollup, conversation_id)
+      )
 
       {:ok,
        %{
          "conversation_id" => conversation_id,
          "task_id" => attrs["payload"]["task_id"],
          "delivery_status" => queued["delivery_status"]
-       }}
+       }
+       |> put_rollup(rollup)}
     end
   end
 
   def post(_scope, _connect, _params), do: {:error, "invalid Slack Task card request"}
+
+  # A later Task of a thread joins the card already in that thread
+  # (`SalixIM.TaskCardProjection.rollup_anchor/3`).
+  defp rollup_attrs(connect, conversation, channel, thread_ts, attrs) do
+    connect_id = str(connect["connect_id"])
+    group_id = conversation["agent_group_id"]
+
+    card? = fn participant ->
+      payload = participant["payload"] || %{}
+
+      participant["provider"] == "slack" and payload["projection"] == @kind and
+        payload["connect_id"] == connect_id and payload["channel_id"] == channel and
+        payload["thread_ts"] == thread_ts
+    end
+
+    ensure = fn anchor ->
+      with {:ok, anchor} <-
+             Conversations.get_group_conversation_record(group_id, anchor["conversation_id"]),
+           {:ok, anchor_attrs} <- participant_attrs(connect, anchor, channel, thread_ts) do
+        ConversationServer.ensure_group_conversation_provider_participant(
+          group_id,
+          anchor["conversation_id"],
+          anchor_attrs
+        )
+      end
+    end
+
+    case TaskCardProjection.rollup_anchor(conversation, card?, ensure) do
+      {:ok, anchor} -> {TaskCardProjection.join_rollup(attrs, anchor), anchor}
+      :none -> {attrs, nil}
+    end
+  end
+
+  defp rollup_card_conversation(%{"conversation_id" => anchor}, _conversation_id), do: anchor
+  defp rollup_card_conversation(_rollup, conversation_id), do: conversation_id
+
+  defp put_rollup(result, %{"conversation_id" => anchor}),
+    do: Map.put(result, "rollup_conversation_id", anchor)
+
+  defp put_rollup(result, _rollup), do: result
 
   defp validate_card_target(channel, thread_ts) do
     if channel != "" and is_binary(thread_ts) and Regex.match?(@timestamp, thread_ts),
@@ -197,6 +243,9 @@ defmodule SalixIM.SlackTaskCard do
 
           action =
             cond do
+              version == @projection_version and TaskCardProjection.rollup_member?(desired) ->
+                :forward
+
               desired["message_ts"] == "" ->
                 :post
 
@@ -208,7 +257,8 @@ defmodule SalixIM.SlackTaskCard do
                 :noop
             end
 
-          {:ok, action, desired, if(action == :noop, do: nil, else: render(desired, version))}
+          {:ok, action, desired,
+           if(action in [:noop, :forward], do: nil, else: render(desired, version))}
         end
       else
         {:ok, :noop, payload, nil}
@@ -385,7 +435,36 @@ defmodule SalixIM.SlackTaskCard do
     }
   end
 
+  # Several Tasks of one thread render as the same single `task_card` block:
+  # an aggregate title and status, and one compact line per Task as its
+  # output. The block keeps the write, metadata receipt, echo filter and
+  # history reader of a one-Task card. A `plan` block has no write path here.
   defp render(payload, @projection_version) do
+    if TaskCardProjection.rollup?(payload),
+      do: render_rollup(payload),
+      else: render_task(payload)
+  end
+
+  defp render_rollup(payload) do
+    rollup = TaskCardProjection.rollup(payload, payload["task_id"])
+
+    surface =
+      %Surface{
+        kind: :task_card,
+        id: payload["task_id"],
+        render_id: render_block_id(payload, @projection_version),
+        fallback: rollup["title"],
+        title: rollup["title"],
+        status: surface_status(rollup["status"]),
+        details: "",
+        output: TaskCardProjection.rollup_lines(rollup)
+      }
+
+    {:ok, rendered} = MessageRenderer.render_surface(SlackMessageRenderer, surface)
+    %{"text" => rendered.text, "blocks" => rendered.blocks}
+  end
+
+  defp render_task(payload) do
     {status, status_label} = TaskCardProjection.status(payload["lifecycle"])
 
     surface =
@@ -445,6 +524,11 @@ defmodule SalixIM.SlackTaskCard do
       "model_label" => str(payload["model_label"]),
       "render_version" => @render_version
     }
+
+    identity =
+      if TaskCardProjection.rollup?(payload),
+        do: Map.put(identity, "rollup_rows", payload["rollup_rows"]),
+        else: identity
 
     "comma_task_card_render_" <>
       Crypto.hex(:erlang.term_to_binary(identity, [:deterministic]))

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  mailTextQuote,
   recommendationActionSchema,
   recommendationGeneratedCardSchema,
   recommendationInlineLinkSchema,
@@ -223,6 +224,62 @@ describe("recommendation contract", () => {
     // A mention outside Slack names its person without a link.
     expect(recommendationSourceQuote("<@U1|Ada>", "https://github.com/o/r")).toEqual([
       { runs: [{ kind: "mention", text: "@Ada" }] },
+    ]);
+  });
+
+  it("reads Outlook mail text as paragraphs with its links under their words", () => {
+    const click = "http://url3243.email.openai.com/ls/click?upn=u001.a-2B&b=1";
+    const text = [
+      "[ChatGPT]",
+      "",
+      "Enter this code: 707972",
+      "Ask a@example.com<mailto:a@example.com> or Support<mailto:help@example.com?subject=x>",
+      "",
+      "[cid:image001.png@01D] [ChatGPT]",
+      `Help center<${click}>`,
+      "Reply to this email directly, view it on GitHub<https://github.com/o/r/pull/1>, see https://example.com/a<https://example.com/a>",
+      "Please reset the password for your account today<https://example.com/reset>.",
+      "AT&T <b> & a cut link <https://example.com/cut…",
+    ].join("\r\n");
+
+    expect(mailTextQuote(text, "https://outlook.live.com/owa/?ItemID=1")).toEqual([
+      [
+        { runs: [{ kind: "text", text: "Enter this code: 707972" }] },
+        {
+          runs: [
+            { kind: "text", text: "Ask a@example.com or Support (help@example.com)" },
+          ],
+        },
+      ],
+      [
+        { runs: [{ href: click, kind: "link", text: "Help center" }] },
+        {
+          runs: [
+            { kind: "text", text: "Reply to this email directly, " },
+            {
+              href: "https://github.com/o/r/pull/1",
+              kind: "link",
+              text: "view it on GitHub",
+            },
+            { kind: "text", text: ", see " },
+            {
+              href: "https://example.com/a",
+              kind: "link",
+              text: "example.com/a",
+              title: "https://example.com/a",
+            },
+          ],
+        },
+        // Too many words for a link: Outlook kept no start for them.
+        {
+          runs: [
+            { kind: "text", text: "Please reset the password for your account " },
+            { href: "https://example.com/reset", kind: "link", text: "today" },
+            { kind: "text", text: "." },
+          ],
+        },
+        { runs: [{ kind: "text", text: "AT&T <b> & a cut link" }] },
+      ],
     ]);
   });
 
@@ -600,5 +657,157 @@ describe("recommendation contract", () => {
     });
 
     expect(parsed.cards[0]?.fallbackText).toBe("Three updates are available.");
+  });
+
+  it("expands top-level origins onto inline links and round-trips decoded snapshots", () => {
+    const link = {
+      href: "https://acme.slack.com/archives/C01/p1796376540000100",
+      label: "Hide internal child tasks",
+      sourceId: "slack-1",
+      promptId: "s1r1",
+    };
+    const wire = {
+      protocolVersion: 1,
+      templateCatalogVersion: 1,
+      generation: 1,
+      sourceRevision: 1,
+      generatedAt: 1,
+      warnings: [],
+      prompts: {
+        s1r1: {
+          sourceId: "slack-1",
+          sourceUrl: link.href,
+          objective: "Decide whether to hide internal child tasks",
+          context: "lin: Should internal child tasks be hidden?",
+          contextLabel: "Original context (quoted)",
+        },
+      },
+      origins: {
+        s1r1: {
+          author: "lin",
+          authorAvatarRef: "v1.c2xhY2s.c2ln",
+          channel: "#comma-app",
+          occurredAt: 1_796_376_540_000,
+          relationship: "mentioned_you",
+        },
+      },
+      summary: [{ kind: "inline-link", link }],
+      cards: [
+        {
+          id: "slack",
+          title: "Slack",
+          fallbackText: "Slack",
+          sourceIds: ["slack-1"],
+          template: "text-list@1",
+          items: [
+            {
+              id: "item-1",
+              parts: [{ kind: "inline-link", link }],
+              action: {
+                type: "send_to_comma",
+                label: "Use prompt",
+                requiresConfirmation: true,
+                promptId: "s1r1",
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const decoded = recommendationSnapshotSchema.parse(wire);
+    const card = recommendationGeneratedCardSchema.parse(decoded.cards[0]);
+    expect(card.template).toBe("text-list@1");
+    if (card.template === "text-list@1") {
+      const part = card.items[0]!.parts[0]!;
+      expect(part.kind).toBe("inline-link");
+      if (part.kind === "inline-link") {
+        expect(part.link.origin).toEqual(wire.origins.s1r1);
+      }
+    }
+    expect(recommendationSnapshotSchema.parse(decoded)).toEqual(decoded);
+  });
+
+  it("expands top-level briefs onto inline-links and drops malformed single briefs without failing snapshot decode", () => {
+    const link = {
+      href: "https://acme.slack.com/archives/C1/p1796376540000100",
+      label: "Decide v0.4 release timing",
+      promptId: "s1r1",
+      sourceId: "slack-1",
+    };
+    const wire = {
+      protocolVersion: 1,
+      templateCatalogVersion: 1,
+      generation: 1,
+      sourceRevision: 1,
+      generatedAt: 1,
+      warnings: [],
+      prompts: {
+        s1r1: {
+          sourceId: "slack-1",
+          sourceUrl: link.href,
+          objective: "Decide v0.4 release timing",
+          context: "lin: Should we ship v0.4 today or wait?",
+          contextLabel: "Original context (quoted)",
+        },
+      },
+      briefs: {
+        s1r1: {
+          deliveryMode: "send" as const,
+          understanding: "Lin asked whether to ship v0.4 today or wait for the fix.",
+          options: [
+            {
+              draft: "Let's ship v0.4 today.",
+              effect: "reply" as const,
+              label: "Ship today",
+            },
+            {
+              draft: "Let's wait until the fix lands.",
+              effect: "reply" as const,
+              label: "Wait for fix",
+            },
+          ],
+        },
+        badEntry: {
+          deliveryMode: "invalid-mode",
+          options: [],
+          understanding: "",
+        },
+      },
+      summary: [{ kind: "inline-link", link }],
+      cards: [
+        {
+          id: "slack",
+          title: "Slack",
+          fallbackText: "Slack",
+          sourceIds: ["slack-1"],
+          template: "text-list@1",
+          items: [
+            {
+              id: "item-1",
+              parts: [{ kind: "inline-link", link }],
+              action: {
+                type: "send_to_comma",
+                label: "Use prompt",
+                requiresConfirmation: true,
+                promptId: "s1r1",
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const decoded = recommendationSnapshotSchema.parse(wire);
+    const card = recommendationGeneratedCardSchema.parse(decoded.cards[0]);
+    expect(card.template).toBe("text-list@1");
+    if (card.template === "text-list@1") {
+      const part = card.items[0]!.parts[0]!;
+      expect(part.kind).toBe("inline-link");
+      if (part.kind === "inline-link") {
+        expect(part.link.brief).toEqual(wire.briefs.s1r1);
+      }
+    }
+    expect(recommendationSnapshotSchema.parse(decoded)).toEqual(decoded);
   });
 });

@@ -93,50 +93,37 @@ function accounts(data: string, o: { env: Record<string, string>; managed?: bool
   return Object.assign(a, { file: config });
 }
 
-test("until a Workspace chooses the local sign-in, nothing of the machine's own logins is read, checked, asked or used; an upgraded machine profile included", async () => {
+test("desktop station keeps local CLI logins untouched at boot and lends Cloud profiles immediately without AccountSources none-refusal", async () => {
   const m = signedInMachine();
-  const data = temp("none");
-  // From before account sources: a profile on the machine's Codex, no choice recorded.
-  writeFileSync(join(data, "config.json"), JSON.stringify({ profiles: [machineProfile("codex"), { id: "cc", runtime: "claude", home: "homes/cc", env: { ANTHROPIC_API_KEY: "sk-1234567890" } }], connects: [] }));
+  const data = temp("monoid-cloud-profiles");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [lentBy("cloud-claude", "salix:inst-a"), { id: "cc", runtime: "claude", home: "homes/cc", env: { ANTHROPIC_API_KEY: "sk-1234567890" } }],
+    connects: [],
+  }));
   instance(data, "inst-a", "ws-a");
+  instance(data, "inst-b", "ws-b");
   const reads = readsUnder(m.home);
   const time = testClock();
-  const checked: string[] = [];
-  const asked: string[] = [];
-  // The station's own MachineLogins (with the allowance reads), as it runs.
-  const a = accounts(data, { env: m.env, clock: time.clock, checkOnStart: true, checked, asked });
-  await time.adjust(3_000);
-  await settle();
-  a.refreshQuotas(true);
-  await settle();
-  await a.machine!.refresh();
-  assert.deepEqual([...new Set(checked)], [join(data, "homes/cc")], "only the profile not on the machine's login checked");
-  assert.deepEqual([...new Set(asked)], ["cc"]);
-  assert.deepEqual(a.machineLogins(), []);
-  await assert.rejects(a.machineToken(), Refusal);
-  await assert.rejects(a.check("machine-codex"), (e: Refusal) => e.status === 409);
-  assert.deepEqual(a.decisionModels(), []);
-  assert.deepEqual(reads(), [], "no file of ~/.claude or ~/.codex touched");
-  assert.deepEqual(m.ran(), [], "no CLI asked who is signed in");
-  // The upgrade keeps the profile, under `none`: not offered to a Session from the Workspace, nor to any other.
-  const view = await a.localAccounts("zh");
-  assert.deepEqual(view.workspaces.map((w: Json) => [w.workspaceId, w.runtimes.codex.source, w.runtimes.codex.chosen, w.runtimes.codex.local]), [["ws-a", "none", false, null]]);
-  assert.ok(a.profiles().some((p) => p.id === "machine-codex"));
-  const profiles = a.profiles();
-  assert.throws(() => a.sources.eligible(profiles, "codex", "salix:inst-a", "en"), (e: Error) => e instanceof SourceRefusal && /No account is chosen to run Codex/.test(e.message));
-  assert.deepEqual(a.sources.eligible(profiles, "codex", null, "en").map((p) => p.id), []);
-  // Chosen: that runtime's login alone is read. Then left: not read any more.
-  await a.localSetSource("ws-a", "codex", { source: "local" }, "zh");
-  await until(() => m.ran().includes("codex"), "the machine's Codex read");
-  assert.equal(m.ran().includes("claude"), false);
-  assert.ok(reads().some((p) => p.startsWith(join(m.home, ".codex"))), "what would have been seen is seen now");
-  assert.equal(reads().some((p) => p.startsWith(join(m.home, ".claude"))), false);
-  assert.equal(a.machineAllowed("codex"), true);
-  await a.localSetSource("ws-a", "codex", { source: "none" }, "zh");
-  m.forget();
-  await a.machine!.refresh();
-  assert.deepEqual([m.ran(), a.machineLogins(), a.machineAllowed("codex")], [[], [], false]);
-  await a.close();
+  const a = accounts(data, {
+    env: m.env,
+    clock: time.clock,
+    checkOnStart: true,
+    check: (r) => ({ state: "ok", detail: "ok", models: r.runtime === "claude" ? ["claude-opus-4-6"] : ["gpt-5.4"], checkedAt: 0 }),
+  });
+  try {
+    await time.adjust(3_000);
+    await settle();
+    assert.deepEqual(reads(), [], "no personal CLI login file read at boot");
+    assert.deepEqual(m.ran(), [], "no CLI inspected at boot");
+    // Cloud profile lent by ws-a is immediately eligible on ws-a without flipping any AccountSources dropdown.
+    assert.deepEqual(a.sources.eligible(a.profiles(), "claude", "salix:inst-a", "en").map((p) => p.id), ["cloud-claude"]);
+    // ws-b has no Cloud profile and no local profile: returns empty list (no SourceRefusal).
+    assert.deepEqual(a.sources.eligible(a.profiles(), "claude", "salix:inst-b", "en").map((p) => p.id), []);
+    await assert.rejects(a.machineToken(), Refusal);
+    assert.equal(a.machineAllowed("claude"), false);
+  } finally {
+    await a.close();
+  }
 });
 
 test("the owner's confirmation from Salix chooses the local sign-in for that connection's Workspace only, and makes its profile", async () => {
@@ -229,54 +216,35 @@ test("a managed Workload ignores desktop local choices and runs Sessions and Tas
   }
 });
 
-test("a desktop Workspace's Sessions run only on its chosen source; with none a new one is refused with the reason, and one there stays", async () => {
+test("a desktop Workspace combines its lent Cloud profiles and enabled local device profiles without default none refusal", async () => {
   const data = temp("pick");
   const sources = new AccountSources({ config: new ConfigFile(data), data });
   for (const [id, ws] of [["inst-a", "ws-a"], ["inst-b", "ws-b"], ["inst-c", "ws-c"]]) instance(data, id, ws);
-  sources.set("ws-a", "claude", "local", "ann");
-  sources.set("ws-b", "claude", "workspace", "ann");
   const rig = new Rig({ eligible: (p, r, h, l) => sources.eligible(p, r, h, l) });
   rig.edit((raw) => {
     const models = (p: Json, ...m: string[]) => ({ ...p, models: m });
     raw.profiles = [
       models({ id: "cc", runtime: "claude", home: "homes/cc" }, "own"),
-      models(machineProfile("claude"), "local"),
+      models({ ...machineProfile("claude"), workspaces: ["ws-a"] }, "local"),
       models(lentBy("lent-a", "salix:inst-a"), "lent-a"),
       models(lentBy("lent-b", "salix:inst-b"), "lent-b"),
       models({ id: "cx", runtime: "codex", home: "homes/cx" }, "gpt"),
     ];
   });
   const ids = (host: string | null) => rig.hub.accounts.candidates("claude", host).map((p) => p.id);
-  assert.deepEqual(ids("salix:inst-a"), ["machine-claude"]);
+  // ws-a has BOTH its lent Cloud profile and its enabled local machine profile.
+  assert.deepEqual(ids("salix:inst-a"), ["lent-a", "machine-claude"]);
+  // ws-b has its lent Cloud profile immediately (zero AccountSources dropdown needed!).
   assert.deepEqual(ids("salix:inst-b"), ["lent-b"]);
-  // The station's own chats: no Workspace's lent account.
-  assert.deepEqual(ids(null), ["cc", "machine-claude"]);
-  for (let i = 0; i < 3; i++) {
-    assert.equal(rig.session(newSession(rig.hub, { runtime: "claude", createdBy: "ann", host: "salix:inst-a" })[0]).profile, "machine-claude");
-    assert.equal(rig.session(newSession(rig.hub, { runtime: "claude", createdBy: "ann", host: "salix:inst-b" })[0]).profile, "lent-b");
-  }
-  // None: refused, saying why; nothing made.
-  const made = rig.store.listSessions().length;
-  assert.throws(() => newSession(rig.hub, { runtime: "claude", createdBy: "ann", host: "salix:inst-c" }), /这台电脑没有为这个工作区选择运行 Claude Code 的账号/);
-  assert.equal(rig.store.listSessions().length, made);
-  // Through the Task path, the host hears the same reason.
+  // ws-c has neither Cloud nor local profiles -> empty array, never leaks ws-a's local profile.
+  assert.deepEqual(ids("salix:inst-c"), []);
   const tasks = new Tasks(rig.hub, () => null);
   rig.hub.setTasks(tasks);
-  // What each connection's Salix is told its Tasks may choose: its eligible accounts' models only.
-  assert.deepEqual(tasks.models("salix:inst-a"), { claude: ["local"], codex: [] });
+  assert.deepEqual(tasks.models("salix:inst-a"), { claude: ["lent-a", "local"], codex: [] });
   assert.deepEqual(tasks.models("salix:inst-b"), { claude: ["lent-b"], codex: [] });
   assert.deepEqual(tasks.models("salix:inst-c"), { claude: [], codex: [] });
-  assert.deepEqual(tasks.models("salix"), { claude: ["own", "local"], codex: ["gpt"] });
-  await assert.rejects(tasks.handle("salix:inst-c", { method: "task.invite", task: "t0", start: { requester: "ann", runtime: "claude" } }), /没有为这个工作区选择/);
   const { session } = await tasks.handle("salix:inst-b", { method: "task.invite", task: "t1", start: { requester: "ann", runtime: "claude" } });
   assert.equal(rig.hub.accounts.runOn(session).id, "lent-b");
-  // The Workspace's source left for none: the Session there stays on what it runs on.
-  sources.set("ws-b", "claude", "none", "ann");
-  assert.equal(rig.hub.accounts.runOn(session).id, "lent-b");
-  // Moved to the local sign-in: it moves with it, never back to a lent one.
-  sources.set("ws-b", "claude", "local", "ann");
-  assert.equal(rig.hub.accounts.runOn(session).id, "machine-claude");
-  assert.equal(rig.hub.accounts.spend(session), null, "no other source to fall over to");
   await rig.close();
 });
 
@@ -343,7 +311,7 @@ test("a model server on this computer: its address checked at the runtime's prot
     assert.equal(asked.at(-1)?.key, "sk-local");
     const unkeyed = await a.localSetSource("ws-a", "claude", { source: "endpoint", endpoint: "http://ollama.test", key: "" }, "en");
     assert.deepEqual([asked.at(-1)?.key, unkeyed.workspaces[0].runtimes.claude.endpoint.keyed], ["", false]);
-    assert.throws(() => a.sources.eligible(a.profiles(), "codex", "salix:inst-b", "en"), (e: Error) => e instanceof SourceRefusal && /No account is chosen/.test(e.message));
+    assert.deepEqual(a.sources.eligible(a.profiles(), "codex", "salix:inst-b", "en"), []);
   } finally {
     await a.close();
   }

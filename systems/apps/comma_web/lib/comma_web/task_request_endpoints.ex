@@ -75,6 +75,24 @@ defmodule CommaWeb.TaskRequestEndpoints do
     end)
   end
 
+  def list_blocked(conn, workspace_id) do
+    run(conn, 200, fn user, session ->
+      with {:ok, people} <- TaskRequests.list_blocked(user, session, workspace_id),
+           do: {:ok, %{"data" => people}}
+    end)
+  end
+
+  def block_colleague(conn, workspace_id),
+    do:
+      run(
+        conn,
+        200,
+        &TaskRequests.block_colleague(&1, &2, workspace_id, body(conn)["user_id"])
+      )
+
+  def unblock_colleague(conn, workspace_id, user_id),
+    do: run(conn, 200, &TaskRequests.unblock_colleague(&1, &2, workspace_id, user_id))
+
   def own_mode(conn, workspace_id),
     do: run(conn, 200, &TaskRequests.own_mode(&1, &2, workspace_id))
 
@@ -294,6 +312,10 @@ defmodule CommaWeb.TaskRequestEndpoints do
   end
 
   defp error(conn, :own_workspace), do: json(conn, 409, %{error: "own_workspace"})
+
+  # The Team Workspace's owner blocked the sender.
+  defp error(conn, :task_request_blocked),
+    do: json(conn, 403, %{error: "task_request_blocked"})
 
   # The chat user is an organization member whose own account this is not.
   defp error(conn, :identity_conflict), do: json(conn, 409, %{error: "identity_conflict"})

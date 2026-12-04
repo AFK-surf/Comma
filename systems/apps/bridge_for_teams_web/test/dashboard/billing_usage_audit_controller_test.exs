@@ -47,9 +47,23 @@ defmodule BridgeForTeamsWeb.Dashboard.BillingUsageAuditControllerTest do
 
     assert [%{"project_id" => project_id, "charged_credits" => 3}] = summary["by_swarm"]
     assert project_id == project.id
-    assert [%{"member_user_id" => user_id, "member_email" => email}] = summary["by_member"]
+    # Charges that name no member stay in the member breakdown, so it adds up
+    # to the total.
+    assert [
+             %{"member_user_id" => nil, "member_email" => nil, "charged_credits" => 9},
+             %{"member_user_id" => user_id, "member_email" => email, "charged_credits" => 5}
+           ] = summary["by_member"]
+
     assert user_id == user.id
     assert email == user.email
+
+    assert Enum.sum(Enum.map(summary["by_member"], & &1["charged_credits"])) ==
+             summary["total"]["charged_credits"]
+
+    # No service window: the last 30 days.
+    assert page["period_kind"] == "rolling_30d"
+    assert page["period_start"] == page["filters"]["from"]
+    assert page["period_end"] == page["filters"]["to"]
 
     assert [
              %{"provider" => "test-provider", "model" => "model-a", "charged_credits" => 8},
@@ -111,6 +125,62 @@ defmodule BridgeForTeamsWeb.Dashboard.BillingUsageAuditControllerTest do
         ] do
       assert %{"error" => "invalid_filter"} = conn |> get(path, params) |> json_response(400)
     end
+  end
+
+  test "defaults to the organization's current service window", %{
+    conn: conn,
+    org: org,
+    user: user
+  } do
+    now = SystemsClock.utc_now()
+    member_account = provision_member_account(org, user, now)
+    period_start = DateTime.add(now, -10 * 86_400)
+    period_end = DateTime.add(now, 20 * 86_400)
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      """
+      INSERT INTO team_workspace_pool_windows
+        (id, org_id, pool_billing_account_id, window_index, period_start, period_end, inserted_at)
+      VALUES ($1, $2, $3, 0, $4, $5, $6)
+      """,
+      [
+        "tpw_audit_#{org.id}",
+        org.id,
+        TeamWorkspacePools.pool_billing_account_id(org.id),
+        period_start,
+        period_end,
+        now
+      ]
+    )
+
+    ledger(org.billing_account_id, "in-window", DateTime.add(now, -60), org_id: org.id)
+    ledger(member_account, "before-window", DateTime.add(period_start, -1))
+
+    path = ~p"/dashboard/api/v1/orgs/#{org.slug}/billing/usage-audit"
+    page = conn |> get(path) |> json_response(200)
+
+    assert page["period_kind"] == "billing_period"
+    assert {:ok, start_at, 0} = DateTime.from_iso8601(page["period_start"])
+    assert {:ok, end_at, 0} = DateTime.from_iso8601(page["period_end"])
+    assert DateTime.compare(start_at, period_start) == :eq
+    assert DateTime.compare(end_at, period_end) == :eq
+    assert [%{"source_key" => "in-window"}] = page["items"]
+
+    # A caller that passes nil for both asks for the default window too.
+    assert {:ok, %{period_kind: "billing_period", filters: %{"from" => from}}} =
+             BridgeForTeams.BillingAudit.prepare(org, %{"from" => nil, "to" => nil}, "owner")
+
+    assert DateTime.compare(from, period_start) == :eq
+
+    # An explicit range is the caller's.
+    explicit =
+      conn
+      |> get(path, %{"from" => DateTime.to_iso8601(DateTime.add(now, -30 * 86_400))})
+      |> json_response(200)
+
+    assert explicit["period_kind"] == "custom"
+    assert length(explicit["items"]) == 2
   end
 
   test "requires the requested organization's owner or admin for both endpoints",

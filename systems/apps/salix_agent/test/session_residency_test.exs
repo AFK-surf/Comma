@@ -1,6 +1,7 @@
 defmodule SalixAgent.SessionResidencyTest do
   use SystemsClock.Case, async: false
   use SalixAgent.TestSupport.Settle
+  require SystemsRuntime.Proc
   alias SalixAgent.SessionResidency, as: Residency
 
   defmodule Actor do
@@ -105,5 +106,72 @@ defmodule SalixAgent.SessionResidencyTest do
     assert Residency.admission(table) == :ok
     Residency.handle_info(:tick, %{state | sample: fn -> raise "unavailable" end})
     assert Residency.admission(table) == {:error, :session_memory_pressure}
+  end
+
+  test "over the high mark, where memory is goes to the log once per interval", %{table: table} do
+    me = SystemsRuntime.Proc.self()
+
+    state = %{
+      table: table,
+      cursor: :"$end_of_table",
+      monitors: %{},
+      sample: fn -> {:ok, %{used: 50, limit: 100}} end,
+      interval: 60_000,
+      high: 0.8,
+      low: 0.65,
+      batch: 2,
+      pressure: false,
+      previous: nil,
+      attempted: false,
+      stalled: false,
+      report: fn sample -> SystemsRuntime.Proc.send(me, {:reported, sample.used}) end,
+      report_interval: 300_000,
+      reported_at: nil
+    }
+
+    {:noreply, state} = Residency.handle_info(:tick, state)
+    settle_refute_receive({:reported, _}, 10)
+
+    over = %{state | sample: fn -> {:ok, %{used: 85, limit: 100}} end}
+    {:noreply, state} = Residency.handle_info(:tick, over)
+    settle_receive({:reported, 85})
+    {:noreply, state} = Residency.handle_info(:tick, state)
+    settle_refute_receive({:reported, _}, 10)
+
+    SystemsClock.advance(300_000)
+    {:noreply, state} = Residency.handle_info(:tick, state)
+    settle_receive({:reported, 85})
+
+    # A report that raises leaves residency control as it was.
+    SystemsClock.advance(300_000)
+    {:noreply, state} = Residency.handle_info(:tick, %{state | report: fn _ -> raise "boom" end})
+    assert Residency.admission(table) == {:error, :session_memory_pressure}
+    assert state.pressure
+  end
+
+  test "the memory report names the process with the longest mailbox and no content" do
+    flooded =
+      SystemsRuntime.Proc.spawn(fn ->
+        SystemsRuntime.Proc.receive do
+          :never -> :ok
+        end
+      end)
+
+    secret = "tenant-secret-" <> String.duplicate("x", 64)
+    for _ <- 1..500, do: SystemsRuntime.Proc.send(flooded, {:payload, secret})
+
+    report = SalixAgent.MemoryReport.build(%{used: 85, limit: 100, reclaimable: 0})
+    SystemsRuntime.Proc.exit(flooded, :kill)
+
+    assert report.container_used_bytes == 85
+    assert report.beam.total > 0
+    assert report.process_count > 0
+    assert length(report.top_by_memory) == 10
+
+    [top | _] = report.top_by_message_queue
+    assert top.pid == inspect(flooded)
+    assert top.message_queue_len >= 500
+    assert is_binary(top.current_function)
+    refute inspect(report) =~ "tenant-secret"
   end
 end

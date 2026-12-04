@@ -20,7 +20,7 @@ defmodule SalixIM.CollaborationCommand do
 
     origins =
       [
-        Map.get(ctx, :trusted_origin) || Map.get(ctx, "trusted_origin")
+        SalixStore.ActingPerson.origin(ctx)
         | List.wrap(Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins"))
       ]
       |> Enum.filter(&is_map/1)

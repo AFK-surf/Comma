@@ -21,6 +21,7 @@ import {
   resolve,
 } from "node:path";
 import { realMainClock, type MainClock } from "../../clock";
+import { syncDirectory } from "../../sync-directory";
 
 export const LOCAL_FILE_REF_VERSION = 1;
 export const LOCAL_FILE_INDEX_VERSION = 2;
@@ -1588,15 +1589,6 @@ function requireLocalFileSourcePath(sourcePath: string) {
     sourcePath.includes("\n")
   ) {
     throw new LocalFileSnapshotError("invalid_local_file_ref", "A file is required.");
-  }
-}
-
-async function syncDirectory(path: string) {
-  const handle = await open(path, constants.O_RDONLY);
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
   }
 }
 

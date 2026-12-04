@@ -160,6 +160,12 @@ describe("Electron security guards", () => {
     expect(
       check(contents, "usb", "null", { ...frame, requestingUrl: "comma-ui://runtime/" })
     ).toBe(false);
+    expect(
+      check(contents, "usb", "null", {
+        ...frame,
+        requestingUrl: "comma-preview://runtime/",
+      })
+    ).toBe(false);
     expect(check({ getURL: () => "https://other.test/" }, "usb", "null", frame)).toBe(
       false
     );
@@ -220,6 +226,35 @@ describe("Electron security guards", () => {
     expect(
       cancelled({ url: "https://example.com/", referrer: "comma-app://runtime/" })
     ).toBe(true);
+    // The HTML preview frame gets the same offline network isolation.
+    const previewFrame = {
+      url: "comma-preview://runtime/",
+      parent: { url: "assets://./", parent: null },
+    };
+    expect(
+      cancelled({ url: "comma-preview://runtime/", frame: previewFrame.parent })
+    ).toBe(false);
+    expect(cancelled({ url: "comma-preview://runtime/other" })).toBe(true);
+    expect(cancelled({ url: "blob:null/2", frame: previewFrame })).toBe(false);
+    expect(cancelled({ url: "data:image/svg+xml,<svg/>", frame: previewFrame })).toBe(
+      false
+    );
+    for (const url of [
+      "https://example.com/",
+      "http://127.0.0.1/",
+      "ws://127.0.0.1/",
+      "assets://./v1/comma/workspaces",
+    ])
+      expect(cancelled({ url, frame: previewFrame })).toBe(true);
+    expect(
+      cancelled({
+        url: "https://example.com/",
+        frame: { url: "about:blank", parent: previewFrame },
+      })
+    ).toBe(true);
+    expect(
+      cancelled({ url: "https://example.com/", referrer: "comma-preview://runtime/" })
+    ).toBe(true);
     // The Comma renderer itself is not held.
     expect(cancelled({ url: "https://example.com/", frame: frame.parent })).toBe(false);
   });
@@ -241,6 +276,52 @@ describe("Electron security guards", () => {
 
     expect(navigate.preventDefault).toHaveBeenCalled();
     expect(redirect.preventDefault).toHaveBeenCalled();
+
+    const previewShell = { url: "comma-preview://runtime/", parent: null };
+    const previewNavigate = {
+      preventDefault: vi.fn(),
+      url: "https://example.com/",
+      frame: previewShell,
+      initiator: previewShell,
+    };
+    handler("will-frame-navigate")(previewNavigate);
+    expect(previewNavigate.preventDefault).toHaveBeenCalled();
+
+    // Initial child blob: load initiated by the runtime shell is allowed.
+    const childBlobLoad = {
+      preventDefault: vi.fn(),
+      url: "blob:null/html-doc",
+      frame: { url: "about:blank", parent: previewShell },
+      initiator: previewShell,
+    };
+    handler("will-frame-navigate")(childBlobLoad);
+    expect(childBlobLoad.preventDefault).not.toHaveBeenCalled();
+
+    // Any subsequent navigation from the inner blob: frame (e.g. location.href = https://...) is blocked.
+    const childFrame = { url: "blob:null/html-doc", parent: previewShell };
+    const childEscape = {
+      preventDefault: vi.fn(),
+      url: "https://example.com/leak",
+      frame: childFrame,
+      initiator: childFrame,
+    };
+    handler("will-frame-navigate")(childEscape);
+    expect(childEscape.preventDefault).toHaveBeenCalled();
+
+    const previewRedirect = {
+      preventDefault: vi.fn(),
+      url: "comma-preview://runtime/",
+    };
+    handler("will-redirect")(previewRedirect);
+    const childRedirect = {
+      preventDefault: vi.fn(),
+      url: "https://example.com/",
+      frame: childFrame,
+    };
+    handler("will-redirect")(childRedirect);
+
+    expect(previewRedirect.preventDefault).toHaveBeenCalled();
+    expect(childRedirect.preventDefault).toHaveBeenCalled();
   });
 });
 

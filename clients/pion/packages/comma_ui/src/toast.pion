@@ -1,0 +1,182 @@
+// Comma's toasts (components/toast: Toast.tsx, ToastIcons.tsx, ToastActions.tsx, styles.ts; tokens/layout/toast.ts):
+// cards at the window's bottom-right (`toast-viewport-inset`), stacked `toast-stack-gap` apart, the newest last; each
+// `w-toast-single rounded-2xl border-0-5 border-primary bg-popup-primary px-xl py-lg shadow-lg`, its intent's filled
+// glyph (`size-2xl`) before its title (`text-sm font-medium text-toast-text-primary`), its description under it
+// (`text-sm text-toast-text-secondary`, `gap-xxs`), its close button (`size-3xl rounded-sm text-toast-icon-primary
+// hover:bg-quaternary hover:text-primary`, XIcon `size-2xl`). How they live (each one's time, held while hovered or
+// focused, swiped away, read out politely) is the framework's headless toaster; this is their look.
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "mbt_compat"
+import "signals"
+import "view"
+
+///|
+/// A toast's intent (ToastIntent): its glyph and colour.
+#derive(Eq, Debug)
+pub enum Intent {
+  Info
+  Success
+  Warning
+  Error
+}
+
+///|
+/// A toast shown.
+#derive(Eq, Debug)
+pub struct ToastSaid {
+  id : Int
+  title : String
+  description : String
+  intent : Intent
+}
+
+///|
+/// A window's toasts: those showing, and how long each stays.
+pub struct Toaster {
+  shown : signals::Signal[Array[ToastSaid]]
+  next : mbt_compat::Ref[Int]
+  stays : Map[Int, Double]
+}
+
+///|
+/// A toaster, none showing.
+pub fn Toaster::new() -> Toaster {
+  Toaster::{ shown: signals::signal([]), next: mbt_compat::ref_new(0), stays: Map::new() }
+}
+
+///|
+/// How long a toast stays (Comma's Toaster: 4 s).
+pub let toast_stays : Double = 4000.0
+
+///|
+/// A toast saying `title` (and `description`) with `intent`, gone `stays` ms after it shows.
+pub fn Toaster::show(self : Toaster, title : String, description~ : String = "", intent~ : Intent = Intent::Info, stays~ : Double = toast_stays) -> Unit {
+  let id = self.next.v
+  self.next.v = id + 1
+  self.stays.set(id, stays)
+  let now = signals::untracked(fn() { self.shown.get() }).copy()
+  now.push(ToastSaid::{ id, title, description, intent })
+  self.shown.set(now)
+}
+
+///|
+/// Toast `id` gone.
+pub fn Toaster::dismiss(self : Toaster, id : Int) -> Unit {
+  let _ = self.stays.remove(id)
+  let out : Array[ToastSaid] = []
+  for t in signals::untracked(fn() { self.shown.get() }) {
+    if t.id != id {
+      out.push(t)
+    }
+  }
+  self.shown.set(out)
+}
+
+///|
+/// Where `toaster`'s toasts are drawn in `layer`. Read out a region "Notifications".
+pub fn toaster_node(layer : Layer, toaster : Toaster) -> Unit {
+  let _ = layer.node().box(fn(col : view::View) -> Unit {
+    let inset = comma_tokens::toast_viewport_inset
+    let _ = col
+    .over(view::Live::Is(true))
+    .lies_along(view::Live::Is(view::Lies::End))
+    .lines_up(view::Live::Is(Some(view::Along::End)))
+    .padding(view::Live::Is((inset, inset, inset, inset)))
+    let _ = headless::toaster(
+      col,
+      fn() { toaster.shown.get() },
+      fn(t : ToastSaid) -> String { "\{t.id}" },
+      fn(t : ToastSaid) -> (String, String) { (t.title, t.description) },
+      fn(t : ToastSaid) -> Double { toaster.stays.get(t.id).unwrap_or(toast_stays) },
+      fn(region : view::View) { let _ = region.lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::toast_stack_gap)) },
+      fn(card : view::View, s : headless::ToastItem[ToastSaid]) { toast_card(card, s) },
+      fn(_id : String) { () },
+      fn(id : String) {
+        for t in signals::untracked(fn() { toaster.shown.get() }) {
+          if "\{t.id}" == id {
+            toaster.dismiss(t.id)
+          }
+        }
+      },
+      key="comma-toast",
+      label="Notifications",
+      leave=comma_tokens::ms_toast_exit,
+    )
+  })
+}
+
+///|
+/// The glyph of `intent` (Toast.tsx intentIcon).
+pub fn intent_glyph(intent : Intent) -> comma_icons::Icon {
+  match intent {
+    Intent::Info => comma_icons::filled_circle_info
+    Intent::Success => comma_icons::filled_circle_check
+    Intent::Warning => comma_icons::filled_exclamation_circle
+    Intent::Error => comma_icons::filled_circle_x
+  }
+}
+
+///|
+/// The glyph and colour of `intent` (Toast.tsx intentIcon, intentColor).
+pub fn intent_look(intent : Intent) -> (comma_icons::Icon, Int64) {
+  let c = colors()
+  match intent {
+    Intent::Info => (comma_icons::filled_circle_info, c.toast_icon_primary)
+    Intent::Success => (comma_icons::filled_circle_check, c.fg_success_primary)
+    Intent::Warning => (comma_icons::filled_exclamation_circle, c.fg_warning_primary)
+    Intent::Error => (comma_icons::filled_circle_x, c.fg_error_primary)
+  }
+}
+
+fn toast_card(card : view::View, s : headless::ToastItem[ToastSaid]) -> Unit {
+  toast_look(card, fn() { s.toast() }, fn() { s.close() }, fn(x : view::View) { s.holds_focus(x) })
+}
+
+///|
+/// A toast's card in `card`, saying what `said` says now; its close button calls `close` (and `holds` is told its node,
+/// the toaster's hold on time while it has the focus).
+pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit, holds : (view::View) -> Unit) -> Unit {
+  let has_description = signals::untracked(fn() { said().description != "" })
+  let _ = card.box(fn(shell : view::View) -> Unit {
+    let _ = shell
+    .width(view::Live::Is(Some(comma_tokens::toast_width_single)))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+    face(shell, fn() { comma_tokens::radius_2xl }, fn() { colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+    let _ = shell.box(fn(r : view::View) -> Unit {
+      let _ = r
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(if has_description { view::Along::Start } else { view::Along::Middle })))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      let intent = signals::untracked(fn() { said().intent })
+      let _ = icon_node(r, intent_glyph(intent), comma_tokens::space_2xl, fn() { intent_look(said().intent).1 })
+      let _ = r.box(fn(col : view::View) -> Unit {
+        let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = col.box(fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::By(fn() { said().title }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, wrap=true)).ink(view::Live::By(fn() { colors().toast_text_primary }))
+        })
+        if has_description {
+          let _ = col.box(fn(w : view::View) -> Unit {
+            let _ = w.words(view::Live::By(fn() { said().description }), look=words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { colors().toast_text_secondary }))
+          })
+        }
+      })
+      let _ = headless::button(r, fn() { "Close" }, fn(_v : view::View) { close() }, fn(x : view::View, _b : headless::Button) -> Unit {
+        holds(x)
+        let hand = eased_by(x, fn() { lit(x, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+        let _ = x
+        .width(view::Live::Is(Some(comma_tokens::space_3xl)))
+        .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+        .shrink(view::Live::Is(0.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .radius(view::Live::Is(comma_tokens::radius_sm))
+        .ground(view::Live::By(fn() { alpha(colors().bg_quaternary, hand.shown(x)) }))
+        let _ = icon_node(x, comma_icons::outlined_cross_small, comma_tokens::space_2xl, fn() { let c = colors(); mix(c.text_primary, hand.shown(x), c.toast_icon_primary) })
+        ring_node(x, ink=focus_ink_gray())
+      })
+    })
+  })
+}

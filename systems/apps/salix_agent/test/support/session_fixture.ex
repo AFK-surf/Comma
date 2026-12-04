@@ -32,6 +32,22 @@ defmodule SalixAgent.TestSupport.SessionFixture do
          do: {:ok, committed.state}
   end
 
+  @doc """
+  Turns the Session's queued no-wake input into transcript, as a Session that
+  took its input before an external runtime (CMFT) took over holds it.
+  """
+  def absorb_queued(agent_id, session_id) do
+    {:ok, version} = PG.read(agent_id, session_id)
+    queued = InternalSession.query(version.state, :input_queue_length)
+
+    {events, false, hwm} =
+      InternalSession.materialize_pending_input_events(version.state, queued)
+
+    {:ok, state} = commit(agent_id, session_id, events, hwm: hwm)
+    SalixAgent.InternalSessionActor.written_elsewhere(agent_id, session_id)
+    {:ok, state}
+  end
+
   def reject_writes(agent_id) do
     quoted = String.replace(agent_id, "'", "''")
 

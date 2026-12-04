@@ -1,16 +1,24 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { uiClock } from "../../clock";
-import { Button } from "../Button";
-import { ChevronLeftSmallIcon } from "../icons";
 import { ScrollArea } from "../scroll-area";
-import { isImeKeyEvent } from "../utils";
+import { cx, isImeKeyEvent } from "../utils";
 import { SettingsSectionView, type SettingsPanelSection } from "../settings-panel";
+import {
+  SettingsDetailHeader,
+  type SettingsDetailStatus,
+} from "./SettingsDetailHeader";
 
 export interface SettingsDetailProps {
   /** Identity of the page on screen; a change swaps the stage. */
   id: string;
   title: string;
   description?: ReactNode;
+  /** The subject's mark (a provider's), before its title. */
+  icon?: ReactNode;
+  /** How the subject stands now, beside its title. */
+  status?: SettingsDetailStatus | undefined;
+  /** What needs the reader first (an expired sign-in and its fix), between the title and the sections. */
+  banner?: ReactNode;
   backLabel: string;
   onBack: () => void;
   /** Commit controls, kept in flow directly under the form they submit. */
@@ -33,6 +41,9 @@ export interface SettingsDetailProps {
 export const SettingsDetailView = ({
   title,
   description,
+  icon,
+  status,
+  banner,
   backLabel,
   onBack,
   actions,
@@ -42,7 +53,6 @@ export const SettingsDetailView = ({
   children,
 }: SettingsDetailProps) => {
   const pageRef = useRef<HTMLDivElement>(null);
-  const headerRef = useRef<HTMLDivElement>(null);
 
   /*
    * The control that opened this page unmounts with the rows behind it, so
@@ -114,36 +124,22 @@ export const SettingsDetailView = ({
         scrollbarVisibility="hover"
         viewportClassName="size-full"
       >
-        <div className="mx-auto flex w-[640px] max-w-full flex-col gap-3xl px-[calc(var(--spacing-xl)*2)] py-3xl">
-          <div className="flex flex-col gap-xl" ref={headerRef}>
-            {/* The chevron hangs into its own optical side bearing so the back
-                label starts on the same edge as the title beneath it. */}
-            <div className="-ml-xs flex">
-              <Button
-                hierarchy="link-gray"
-                size="sm"
-                iconLeading={<ChevronLeftSmallIcon />}
-                onPress={onBack}
-              >
-                {backLabel}
-              </Button>
-            </div>
-            <div className="flex items-start gap-xl">
-              <div className="flex min-w-0 flex-1 flex-col gap-xs">
-                <h1 className="m-0 text-balance text-xl font-medium text-primary">
-                  {title}
-                </h1>
-                {description ? (
-                  <p className="m-0 text-pretty text-sm text-tertiary">{description}</p>
-                ) : null}
-              </div>
-              {titleAction ? (
-                <div className="flex shrink-0" data-slot="settings-detail-title-action">
-                  {titleAction}
-                </div>
-              ) : null}
-            </div>
+        {/* The settings panel's own column (SettingsPanel): cards on its --spacing-xl gutter and
+            every line of text one --spacing-xl further in, so a page and the page it opened
+            share one grid and nothing moves when the reader steps between them. */}
+        <div className="mx-auto flex w-[640px] max-w-full flex-col gap-3xl px-xl py-3xl">
+          <div className="px-xl">
+            <SettingsDetailHeader
+              title={title}
+              description={description}
+              icon={icon}
+              status={status}
+              backLabel={backLabel}
+              onBack={onBack}
+              titleAction={titleAction}
+            />
           </div>
+          {banner}
           {sections?.length ? (
             <div className="flex w-full flex-col gap-3xl">
               {sections.map((section) => (
@@ -151,11 +147,19 @@ export const SettingsDetailView = ({
               ))}
             </div>
           ) : null}
-          {children}
+          {/* Content of its own lines up with the text, not the cards. */}
+          {children ? (
+            <div className="px-xl" data-slot="settings-detail-content">
+              {children}
+            </div>
+          ) : null}
           {actions ? (
             // Trailing edge of the content, the way a card's own footer sits.
             <div
-              className="flex flex-wrap justify-end gap-md"
+              className={cx(
+                "flex flex-wrap justify-end gap-md",
+                !sections?.length && "px-xl"
+              )}
               data-slot="settings-detail-actions"
             >
               {actions}

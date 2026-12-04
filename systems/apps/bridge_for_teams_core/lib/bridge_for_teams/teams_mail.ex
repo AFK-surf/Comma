@@ -13,17 +13,21 @@ defmodule BridgeForTeams.TeamsMail do
   @spec configured?() :: boolean()
   def configured?, do: env(:teams_postmark_server_token) != "" and env(:teams_from_email) != ""
 
-  @doc "Send one message to one recipient; returns the provider's MessageID."
-  @spec send_message(String.t(), String.t(), String.t()) ::
+  @doc """
+  Send one message to one recipient; returns the provider's MessageID.
+  `opts` may give an `:html_body` beside the text body, and `:attachments`
+  (Postmark's, inline ones with a `ContentID`).
+  """
+  @spec send_message(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, %{message_id: String.t() | nil}} | {:error, SalixStore.Postmark.send_error()}
-  def send_message(recipient, subject, body),
+  def send_message(recipient, subject, body, opts \\ []),
     do:
       SalixStore.Postmark.send_message(
         env(:teams_from_email),
         recipient,
         subject,
         body,
-        send_opts()
+        Keyword.take(opts, [:html_body, :attachments]) ++ send_opts()
       )
 
   @doc "Send one message to several recipients (all of them in To)."

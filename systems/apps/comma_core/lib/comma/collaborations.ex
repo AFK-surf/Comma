@@ -13,10 +13,21 @@ defmodule Comma.Collaborations do
   host's Workspace. A member leaves (`left`), or the host removes them
   (`removed`), and their access ends at once.
 
-  The members are fixed when the Task starts: no row is added afterwards, so
-  no one reads what was written before they could be named. The host is
-  never a row: owning the Workspace is the host's authority. The Task's
-  usage is the host Workspace's.
+  A personal Workspace's Task, and a Team Workspace's Task started before
+  `open_membership` existed, keep the members named when it started: no row
+  is added afterwards, so no one reads what was written before they could be
+  named. A Team Workspace's Task started since (`open_membership: true` on
+  each of its rows) takes more people afterwards (`add_members/5`): its
+  host adds colleagues of their People, an earlier answer (`declined`,
+  `left`, `removed`) is invited again on the same row, and whoever joins
+  reads the whole Task, what was written before they joined included. Its
+  people hear in the Task who left or was taken out; who joined is not said
+  there yet (clients that know such a line come first).
+
+  A Task holds at most `member_limit/1` invited and active people besides its
+  host: 7 with fixed members, 50 with open membership; one add names at most
+  20. The host is never a row: owning the Workspace is the host's authority.
+  The Task's usage is the host Workspace's.
   See `docs/architecture/DOMAIN_CONCEPTS.md` (Collaborative Task).
   """
 
@@ -31,7 +42,15 @@ defmodule Comma.Collaborations do
 
   alias Comma.{CollaborationGuests, Repo, Workspaces}
 
-  @max_people 7
+  # How many invited and active people a Task holds besides its host, by
+  # whether it takes people after it starts; and how many one add names.
+  @fixed_member_limit 7
+  @open_member_limit 50
+  @max_added_people 20
+  @seated ~w(invited active)
+  @answered ~w(declined left removed)
+  # The line its people read in the Task when one joins, leaves or is taken out.
+  @member_event "collaboration.member_changed"
   @title_bytes 200
   @content_bytes 16_000
   @invite_ttl_seconds 7 * 86_400
@@ -49,9 +68,10 @@ defmodule Comma.Collaborations do
   """
   def start(user, session, workspace_id, attrs) when is_map(attrs) do
     with {:ok, workspace} <- authorize_host(user, session, workspace_id),
+         open? = team_host?(workspace),
          {:ok, emails} <- emails(attrs["emails"], user["email"]),
          :ok <- authorize_external_emails(workspace, emails),
-         {:ok, people} <- people(attrs["people"], user["id"], emails),
+         {:ok, people} <- people(attrs["people"], user["id"], emails, member_limit(open?)),
          emails = emails -- people_emails(people),
          :ok <- email_daily_quota(user["id"], length(emails)),
          {:ok, content} <- text(attrs["content"], @content_bytes, "content"),
@@ -84,6 +104,7 @@ defmodule Comma.Collaborations do
             host_user_id: user["id"],
             user_id: person,
             status: "invited",
+            open_membership: open?,
             inserted_at: now,
             updated_at: now
           }
@@ -102,13 +123,15 @@ defmodule Comma.Collaborations do
               invite_token: new_invite_token(),
               invite_expires_at: DateTime.add(now, @invite_ttl_seconds, :second),
               status: "invited",
+              open_membership: open?,
               inserted_at: now,
               updated_at: now
             }
           end
 
-      # A retried start finds the Task's rows and adds none: its members were
-      # fixed when it started, and a retry naming others is refused.
+      # A retried start finds the Task's rows and adds none: a retry naming
+      # others is refused. With open membership the host may have added people
+      # since, so a retry naming some of its people answers the same Task.
       existing =
         from(c in TaskCollaborator,
           where: c.conversation_id == ^task["conversation_id"],
@@ -139,8 +162,7 @@ defmodule Comma.Collaborations do
           |> Enum.map(& &1.id)
           |> Comma.Workers.CollaborationPush.enqueue_collaboration_invites()
 
-        MapSet.new(existing, fn {id, email} -> email || id end) ==
-            MapSet.new(people ++ emails) ->
+        retried?(existing, people ++ emails, open?) ->
           :ok
 
         true ->
@@ -162,19 +184,200 @@ defmodule Comma.Collaborations do
   def start(_user, _session, _workspace_id, _attrs),
     do: {:error, {:bad_request, "invalid collaboration"}}
 
-  @doc "The members of one of the host's Collaborative Tasks, as the host sees them."
+  defp retried?(existing, named, open?) do
+    held = MapSet.new(existing, fn {id, email} -> email || id end)
+    named = MapSet.new(named)
+    held == named or (open? and MapSet.subset?(named, held))
+  end
+
+  @doc """
+  How many invited and active people a Task holds besides its host: 7 when
+  its members are fixed, 50 when it takes people after it starts.
+  """
+  def member_limit(true), do: @open_member_limit
+  def member_limit(_open?), do: @fixed_member_limit
+
+  @doc """
+  The members of one of the host's Collaborative Tasks, as the host sees them
+  (`data`), and its `membership`: whether it takes people after it starts
+  (`open`), its `limit` and its invited and active people (`count`).
+  """
   def members(user, session, workspace_id, conversation_id) do
     with {:ok, _workspace} <- authorize_host(user, session, workspace_id) do
-      rows =
-        from(c in TaskCollaborator,
-          where: c.workspace_id == ^workspace_id and c.conversation_id == ^conversation_id,
-          order_by: [asc: c.inserted_at, asc: c.id]
-        )
-        |> Repo.all()
-
-      users = users(Enum.map(rows, & &1.user_id))
-      {:ok, Enum.map(rows, &host_member_view(&1, users))}
+      {:ok, roster(workspace_id, conversation_id)}
     end
+  end
+
+  defp roster(workspace_id, conversation_id) do
+    rows = task_rows(workspace_id, conversation_id)
+    users = users(Enum.map(rows, & &1.user_id))
+    open? = Enum.any?(rows, & &1.open_membership)
+
+    %{
+      "data" => Enum.map(rows, &host_member_view(&1, users)),
+      "membership" => %{
+        "open" => open?,
+        "limit" => member_limit(open?),
+        "count" => Enum.count(rows, &(&1.status in @seated))
+      }
+    }
+  end
+
+  defp task_rows(workspace_id, conversation_id),
+    do:
+      from(c in TaskCollaborator,
+        where: c.workspace_id == ^workspace_id and c.conversation_id == ^conversation_id,
+        order_by: [asc: c.inserted_at, asc: c.id]
+      )
+      |> Repo.all()
+
+  @doc """
+  The host adds people of their People (`attrs["people"]`, user ids, at most
+  20) to a Team Workspace's Collaborative Task after it started. Each is
+  invited as at the start: a new row, or the same row again after an earlier
+  answer (`declined`, `left`, `removed`), counted toward the host's invite
+  sends. Someone already invited or in it stays as they are. All of them or
+  none: a Task with fixed members (`:members_fixed`), a cancelled, archived
+  or deleted Task (`:task_closed`), a Task that would hold more than
+  `member_limit/1` (`:member_limit_reached`) or anyone who may not be invited
+  refuses the whole add. Answers as `members/4`.
+  """
+  def add_members(user, session, workspace_id, conversation_id, attrs) when is_map(attrs) do
+    with {:ok, _workspace} <- authorize_host(user, session, workspace_id),
+         %TaskCollaborator{} = first <-
+           List.first(task_rows(workspace_id, conversation_id)) || {:error, :not_found},
+         {:ok, people} <- added_people(attrs["people"], user["id"]),
+         true <- first.open_membership || {:error, {:conflict, "members_fixed"}},
+         {:ok, workspace} <- Workspaces.collaboration_host(workspace_id),
+         :ok <- task_takes_people(workspace, first),
+         :ok <- all_contacts(workspace, user["id"], people),
+         {:ok, {invited, at}} <- seat(first, user["id"], people) do
+      if invited != [] do
+        nonce = Integer.to_string(DateTime.to_unix(at, :microsecond))
+        Comma.Workers.CollaborationInvite.enqueue(invited, nonce)
+        Comma.Workers.CollaborationPush.enqueue_collaboration_invites(invited, nonce)
+      end
+
+      # Whoever was added hears of their invite, and everyone in it of the
+      # new names.
+      from(c in TaskCollaborator,
+        where: c.conversation_id == ^first.conversation_id and c.status in @seated,
+        select: c.user_id
+      )
+      |> Repo.all()
+      |> Enum.each(&changed/1)
+
+      {:ok, roster(workspace_id, conversation_id)}
+    end
+  end
+
+  def add_members(_user, _session, _workspace_id, _conversation_id, _attrs),
+    do: {:error, {:bad_request, "people is required"}}
+
+  defp added_people(people, host_id) when is_list(people) do
+    people = Enum.uniq(people)
+
+    cond do
+      people == [] ->
+        {:error, {:bad_request, "people is required"}}
+
+      length(people) > @max_added_people ->
+        {:error, {:bad_request, "at most #{@max_added_people} people at once"}}
+
+      Enum.any?(people, &(not is_binary(&1) or &1 == "" or &1 == host_id)) ->
+        {:error, {:bad_request, "people are other people's user ids"}}
+
+      true ->
+        {:ok, people}
+    end
+  end
+
+  defp added_people(_people, _host_id), do: {:error, {:bad_request, "people is required"}}
+
+  # People are added only while the Task is open or done; a Task that cannot
+  # be read now adds no one.
+  defp task_takes_people(workspace, row) do
+    client = Comma.Salix.Client.impl()
+    scoped = Workspaces.scope_collaboration_group(workspace, row.group_id)
+
+    with {:ok, resolved} <- client.resolve_workspace_scope(scoped),
+         {:ok, task} <- client.get_group_conversation(resolved, row.conversation_id) do
+      if task["status"] in @closed_invite_statuses,
+        do: {:error, {:conflict, "task_closed"}},
+        else: :ok
+    else
+      {:error, reason} when reason in [:not_found, :workspace_not_found] -> {:error, :not_found}
+      {:error, _reason} = error -> error
+      _other -> {:error, :unavailable}
+    end
+  end
+
+  # One add at a time per Task (a transaction-scoped advisory lock), so two
+  # adds cannot together pass the limit. Answers the rows invited and when.
+  defp seat(%TaskCollaborator{} = first, host_id, people) do
+    now = now()
+    limit = member_limit(true)
+
+    Repo.transaction(fn ->
+      Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        "comma_task_collaborators:" <> first.conversation_id
+      ])
+
+      rows = task_rows(first.workspace_id, first.conversation_id)
+
+      held =
+        for %TaskCollaborator{user_id: id} = row <- rows, is_binary(id), into: %{}, do: {id, row}
+
+      fresh = Enum.reject(people, &Map.has_key?(held, &1))
+
+      again =
+        for id <- people,
+            %TaskCollaborator{status: s} = row <- [held[id]],
+            s in @answered,
+            do: row
+
+      if Enum.count(rows, &(&1.status in @seated)) + length(fresh) + length(again) > limit,
+        do: Repo.rollback({:member_limit_reached, limit})
+
+      # Inviting someone again sends them the invite again: it counts toward
+      # the host's daily invite sends.
+      with {:error, reason} <- email_daily_quota(host_id, length(again)),
+           do: Repo.rollback(reason)
+
+      inserted =
+        for person <- fresh do
+          %{
+            id: new_id("tcb_"),
+            workspace_id: first.workspace_id,
+            group_id: first.group_id,
+            conversation_id: first.conversation_id,
+            title: first.title,
+            host_user_id: host_id,
+            user_id: person,
+            status: "invited",
+            open_membership: true,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+
+      if inserted != [], do: Repo.insert_all(TaskCollaborator, inserted)
+      again_ids = Enum.map(again, & &1.id)
+
+      if again_ids != [] do
+        from(c in TaskCollaborator, where: c.id in ^again_ids and c.status in @answered)
+        |> Repo.update_all(set: [status: "invited", decided_at: nil, updated_at: now])
+
+        Repo.insert_all(
+          CollaborationInviteSend,
+          for id <- again_ids do
+            %{id: new_id("cis_"), host_user_id: host_id, collaborator_id: id, inserted_at: now}
+          end
+        )
+      end
+
+      {Enum.map(inserted, & &1.id) ++ again_ids, now}
+    end)
   end
 
   @doc "The host takes a member (or an invite not yet answered) out of the Task."
@@ -474,6 +677,8 @@ defmodule Comma.Collaborations do
           others
           |> Map.get(row.conversation_id, [])
           |> Enum.map(&member_view(&1, named)),
+        # Its invited and active people besides its host.
+        "member_count" => others |> Map.get(row.conversation_id, []) |> length(),
         "invited_at" => unix(row.inserted_at)
       }
     end)
@@ -486,8 +691,31 @@ defmodule Comma.Collaborations do
            (is_binary(id) && Repo.get_by(TaskCollaborator, id: id, user_id: user["id"])) ||
              {:error, :not_found},
          :ok <- ensure_invite_task_open(row),
+         :ok <- ensure_colleague_active(row),
          {:ok, row} <- settle(row, ~w(invited), "active") do
       {:ok, %{"id" => row.id, "status" => row.status}}
+    end
+  end
+
+  # A Team Workspace's Task is joined only by a colleague whose Team Workspace
+  # of the same org is active now: an invite kept from before they left the
+  # org gives them nothing.
+  defp ensure_colleague_active(%TaskCollaborator{workspace_id: workspace_id, user_id: user_id}) do
+    case Repo.get(Workspace, workspace_id) do
+      %Workspace{kind: "team", org_id: org_id} when is_binary(org_id) ->
+        active? =
+          Repo.exists?(
+            from(w in Workspace,
+              where:
+                w.owner_user_id == ^user_id and w.kind == "team" and w.org_id == ^org_id and
+                  w.status == "active"
+            )
+          )
+
+        if active?, do: :ok, else: {:error, :forbidden}
+
+      _personal ->
+        :ok
     end
   end
 
@@ -556,6 +784,9 @@ defmodule Comma.Collaborations do
 
   def authorize_member(_user, _session, _group_id, _conversation_id), do: {:error, :not_found}
 
+  @doc "Whether a Task together in `status` is closed: cancelled, archived or deleted."
+  def closed_status?(status), do: status in @closed_invite_statuses
+
   @doc """
   The host Workspace of a Task together that `user` may reach the files of:
   its host (who owns the Group) or one of its active members.
@@ -575,6 +806,85 @@ defmodule Comma.Collaborations do
         end
     end
   end
+
+  @doc """
+  Who imports a snapshot (a GitHub repository, a Feishu or Lark document) into
+  a Team Workspace's Task together, and with which account: the Task's host or
+  one of its active members (`task_scope/4`), and that person's own active
+  Team Workspace of the same organization, whose Group's connection is the one
+  used. Never the host's or another member's. With `require_open: true` (the
+  default, for an import) the Task is still open (`open_task/2`); a removal
+  passes `require_open: false`, so the snapshot of a closed Task can still be
+  taken back.
+
+  `{:ok, %{workspace: host, importer: own, host?: boolean}}`; `:not_found`
+  for anyone who cannot reach the Task, `:forbidden` for a personal
+  Workspace's Task or a person with no active Team Workspace in its
+  organization, and `{:conflict, "task_closed"}` for a Task that is
+  `cancelled`, `archived` or `deleted` when it must be open.
+  """
+  def team_import_scope(user, session, group_id, conversation_id, opts \\ []) do
+    with {:ok, workspace} <- task_scope(user, session, group_id, conversation_id),
+         {:ok, org_id} <- team_org(workspace),
+         %Workspace{} = own <- own_team_workspace(user["id"], org_id),
+         :ok <-
+           if(Keyword.get(opts, :require_open, true),
+             do: open_task(workspace, conversation_id),
+             else: :ok
+           ) do
+      {:ok,
+       %{
+         workspace: workspace,
+         importer: %{
+           "id" => own.id,
+           "salix_tenant_id" => own.salix_tenant_id,
+           "salix_group_id" => own.salix_group_id
+         },
+         host?: workspace["owner_user_id"] == user["id"]
+       }}
+    else
+      nil -> {:error, :forbidden}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc """
+  `:ok` while Task `task_id` of Workspace `scope` is not `cancelled`,
+  `archived` or `deleted`; `{:error, {:conflict, "task_closed"}}` once it is.
+  """
+  def open_task(scope, task_id) do
+    client = Comma.Salix.Client.impl()
+
+    with {:ok, resolved} <- client.resolve_workspace_scope(scope),
+         {:ok, task} <- client.get_group_conversation(resolved, task_id) do
+      if closed_status?(task["status"]),
+        do: {:error, {:conflict, "task_closed"}},
+        else: :ok
+    else
+      {:error, reason} when reason in [:not_found, :workspace_not_found] -> {:error, :not_found}
+      {:error, _reason} = error -> error
+      _other -> {:error, :unavailable}
+    end
+  end
+
+  defp team_org(%{"kind" => "team", "org_id" => org_id}) when is_binary(org_id) and org_id != "",
+    do: {:ok, org_id}
+
+  defp team_org(_workspace), do: {:error, :forbidden}
+
+  defp own_team_workspace(user_id, org_id) when is_binary(user_id) do
+    Repo.one(
+      from(w in Workspace,
+        where:
+          w.owner_user_id == ^user_id and w.kind == "team" and w.org_id == ^org_id and
+            w.status == "active" and not is_nil(w.salix_group_id),
+        order_by: [asc: w.inserted_at, asc: w.id],
+        limit: 1
+      )
+    )
+  end
+
+  defp own_team_workspace(_user_id, _org_id), do: nil
 
   defp hosted?(workspace_id, conversation_id),
     do:
@@ -642,7 +952,12 @@ defmodule Comma.Collaborations do
   # already changed, so a failure to write it changes nothing.
   defp announce(%TaskCollaborator{user_id: nil}), do: :ok
 
-  defp announce(%TaskCollaborator{status: status} = row) when status in ~w(left removed) do
+  defp announce(%TaskCollaborator{status: status} = row) when status in ~w(left removed),
+    do: announce(row, status)
+
+  defp announce(_row), do: :ok
+
+  defp announce(row, status) do
     client = Comma.Salix.Client.impl()
 
     with true <-
@@ -653,16 +968,26 @@ defmodule Comma.Collaborations do
       client.append_product_event(
         workspace,
         row.conversation_id,
-        "collaboration.member_changed",
+        @member_event,
         %{"member" => %{"user_id" => row.user_id, "status" => status}},
-        "collaboration:" <> row.id <> ":" <> status
+        announce_key(row, status)
       )
     end
 
     :ok
   end
 
-  defp announce(_row), do: :ok
+  # A row with open membership may be invited again, and so join or leave
+  # again: each answer is its own line.
+  defp announce_key(
+         %TaskCollaborator{open_membership: true, decided_at: %DateTime{} = at} = row,
+         status
+       ),
+       do:
+         "collaboration:" <>
+           row.id <> ":" <> status <> ":" <> Integer.to_string(DateTime.to_unix(at, :microsecond))
+
+  defp announce_key(row, status), do: "collaboration:" <> row.id <> ":" <> status
 
   defp authorize_host(user, session, workspace_id) do
     with :ok <- full_session(session),
@@ -680,15 +1005,20 @@ defmodule Comma.Collaborations do
   defp full_session(%{"restricted" => true}), do: {:error, :forbidden}
   defp full_session(_session), do: :ok
 
-  defp people(people, host_id, emails) when is_list(people) do
+  # The host's Workspace is a Team Workspace: its Tasks started now take
+  # people after they start.
+  defp team_host?(%{"kind" => "team", "org_id" => org_id}) when is_binary(org_id), do: true
+  defp team_host?(_workspace), do: false
+
+  defp people(people, host_id, emails, limit) when is_list(people) do
     people = Enum.uniq(people)
 
     cond do
       people == [] and emails == [] ->
         {:error, {:bad_request, "people is required"}}
 
-      length(people) + length(emails) > @max_people ->
-        {:error, {:bad_request, "at most #{@max_people} people"}}
+      length(people) + length(emails) > limit ->
+        {:error, {:bad_request, "at most #{limit} people"}}
 
       Enum.any?(people, &(not is_binary(&1) or &1 == "" or &1 == host_id)) ->
         {:error, {:bad_request, "people are other people's user ids"}}
@@ -698,8 +1028,10 @@ defmodule Comma.Collaborations do
     end
   end
 
-  defp people(nil, _host_id, [_ | _]), do: {:ok, []}
-  defp people(_people, _host_id, _emails), do: {:error, {:bad_request, "people is required"}}
+  defp people(nil, _host_id, [_ | _], _limit), do: {:ok, []}
+
+  defp people(_people, _host_id, _emails, _limit),
+    do: {:error, {:bad_request, "people is required"}}
 
   # An address of someone already picked from People is that person's seat.
   defp people_emails([]), do: []
@@ -712,8 +1044,8 @@ defmodule Comma.Collaborations do
       )
       |> Repo.all()
 
-  # Host daily invite email limit: at most 20 external email invites (initial +
-  # resends) per 24-hour rolling window.
+  # Host daily invite limit: at most 20 sends per 24-hour rolling window, of
+  # external email invites (initial and resends) and of people invited again.
   defp email_daily_quota(_host_id, 0), do: :ok
 
   defp email_daily_quota(host_id, incoming_count) when incoming_count > 0 do
@@ -786,14 +1118,17 @@ defmodule Comma.Collaborations do
   # Everyone named is in the host's People within the same domain: they hold an
   # active grant with the host, in either direction, scoped to the host's org
   # (for team workspaces) or personal domain (`org_id IS NULL` for standard).
+  # In a Team Workspace each of them also has an active Team Workspace of the
+  # org now (not one being set up, suspended or deleted).
   defp all_contacts(host_workspace, host_id, people) do
     {ws_query, grant_org_id} =
       case host_workspace do
         %{"kind" => "team", "org_id" => org_id} when is_binary(org_id) ->
           {from(w in Workspace,
              where:
-               w.owner_user_id in ^[host_id | people] and w.kind == "team" and
-                 w.org_id == ^org_id and w.status != "deleted",
+               w.kind == "team" and w.org_id == ^org_id and
+                 ((w.owner_user_id == ^host_id and w.status != "deleted") or
+                    (w.owner_user_id in ^people and w.status == "active")),
              select: {w.id, w.owner_user_id}
            ), org_id}
 

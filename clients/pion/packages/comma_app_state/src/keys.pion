@@ -1,0 +1,170 @@
+// Comma's keyboard shortcuts (packages/app/src/components/shortcuts/appShortcutRegistry.ts defaults,
+// settings-shortcut/appKeybinding.ts): chords on the platform's primary modifier (⌘ on macOS, Ctrl elsewhere) and
+// two-key sequences (G then C, I, T, D or P) that must finish within APP_KEYBINDING_SEQUENCE_TIMEOUT_MS; Escape closes
+// what is open. A pure state machine: keys in, an action and the next state out, no clock of its own.
+
+///|
+/// A shortcut's id (appShortcutRegistry.ts AppShortcutId).
+#derive(Eq, Debug)
+pub enum Shortcut {
+  GoSettings
+  GoCommaAssistant
+  GoSearch
+  GoInbox
+  GoDrive
+  GoTasks
+  GoPlugins
+  NewTask
+  ToggleLeftSidebar
+  HistoryBack
+  HistoryForward
+  ToggleRightSidebar
+  Escape
+}
+
+///|
+/// appKeybinding.ts APP_KEYBINDING_SEQUENCE_TIMEOUT_MS.
+pub let sequence_timeout_ms : Double = 1000.0
+
+///|
+/// A key as the window gives it: its physical code (KeyboardEvent.code: "KeyK", "Comma", "BracketLeft", "Escape") and
+/// the modifiers held.
+#derive(Eq, Debug)
+pub struct KeyPress {
+  code : String
+  meta : Bool
+  control : Bool
+  alt : Bool
+  shift : Bool
+}
+
+///|
+/// A key press of `code` with `mods` ("cmd", "ctrl", "alt", "shift" joined by "+").
+pub fn key(code : String, mods~ : String = "") -> KeyPress {
+  KeyPress::{ code, meta: mods.contains("cmd"), control: mods.contains("ctrl"), alt: mods.contains("alt"), shift: mods.contains("shift") }
+}
+
+///|
+/// The platform a binding is read on (appKeybinding.ts AppKeybindingPlatform).
+#derive(Eq, Debug)
+pub enum Platform {
+  MacOS
+  Windows
+  Linux
+}
+
+///|
+/// Where a pending sequence is: its first key and when it came (None: nothing pending).
+#derive(Eq, Debug)
+pub struct KeyState {
+  pending : Option[(String, Double)]
+}
+
+///|
+/// Nothing pending.
+pub let keys_idle : KeyState = KeyState::{ pending: None }
+
+// (a chord's default: code on the primary modifier, alt for the right sidebar)
+fn chord_of(s : Shortcut) -> Option[(String, Bool)] {
+  match s {
+    Shortcut::GoSettings => Some(("Comma", false))
+    Shortcut::GoSearch => Some(("KeyK", false))
+    Shortcut::NewTask => Some(("KeyN", false))
+    Shortcut::ToggleLeftSidebar => Some(("KeyB", false))
+    Shortcut::HistoryBack => Some(("BracketLeft", false))
+    Shortcut::HistoryForward => Some(("BracketRight", false))
+    Shortcut::ToggleRightSidebar => Some(("KeyB", true))
+    _ => None
+  }
+}
+
+// (a sequence's default second key after G)
+fn sequence_of(s : Shortcut) -> Option[String] {
+  match s {
+    Shortcut::GoCommaAssistant => Some("KeyC")
+    Shortcut::GoInbox => Some("KeyI")
+    Shortcut::GoDrive => Some("KeyD")
+    Shortcut::GoTasks => Some("KeyT")
+    Shortcut::GoPlugins => Some("KeyP")
+    _ => None
+  }
+}
+
+///|
+/// Every shortcut a binding table holds, in the registry's order.
+pub fn shortcuts() -> Array[Shortcut] {
+  [
+    Shortcut::GoSettings, Shortcut::GoCommaAssistant, Shortcut::GoSearch, Shortcut::GoInbox, Shortcut::GoDrive, Shortcut::GoTasks,
+    Shortcut::GoPlugins, Shortcut::NewTask, Shortcut::ToggleLeftSidebar, Shortcut::HistoryBack, Shortcut::HistoryForward,
+    Shortcut::ToggleRightSidebar,
+  ]
+}
+
+///|
+/// The keys a shortcut shows as keycaps on `platform` (Settings › Keyboard shortcuts; ⌘ or Ctrl, ⌥ or Alt).
+pub fn keycaps(s : Shortcut, platform : Platform) -> Array[String] {
+  let primary = if platform == Platform::MacOS { "⌘" } else { "Ctrl" }
+  let cap = fn(code : String) -> String {
+    if code.starts_with("Key") {
+      code.slice(3, code.length())
+    } else if code == "Comma" {
+      ","
+    } else if code == "BracketLeft" {
+      "["
+    } else if code == "BracketRight" {
+      "]"
+    } else {
+      code
+    }
+  }
+  match chord_of(s) {
+    Some((code, alt)) => if alt { [if platform == Platform::MacOS { "⌥" } else { "Alt" }, primary, cap(code)] } else { [primary, cap(code)] }
+    None =>
+      match sequence_of(s) {
+        Some(second) => ["G", cap(second)]
+        None => if s == Shortcut::Escape { ["Esc"] } else { [] }
+      }
+  }
+}
+
+///|
+/// What `press` at `now_ms` does on `platform` from `state`: the shortcut it completes (if one), and the state after.
+/// `typing` (the focus in a field) lets only chords through: a letter typed is never a sequence's start
+/// (useAppShortcutListener). `browser`: ⌘/Ctrl+N stays the browser's (new-task has no binding there).
+pub fn key_step(state : KeyState, press : KeyPress, now_ms : Double, platform : Platform, typing~ : Bool = false, browser~ : Bool = false) -> (Option[Shortcut], KeyState) {
+  if press.code == "Escape" && !press.meta && !press.control && !press.alt {
+    return (Some(Shortcut::Escape), keys_idle)
+  }
+  let primary = if platform == Platform::MacOS { press.meta && !press.control } else { press.control && !press.meta }
+  if primary && !press.shift {
+    for s in shortcuts() {
+      match chord_of(s) {
+        Some((code, alt)) =>
+          if code == press.code && alt == press.alt && !(browser && s == Shortcut::NewTask) {
+            return (Some(s), keys_idle)
+          }
+        None => ()
+      }
+    }
+    return (None, keys_idle)
+  }
+  if typing || press.meta || press.control || press.alt || press.shift {
+    return (None, keys_idle)
+  }
+  match state.pending {
+    Some((first, at)) =>
+      if first == "KeyG" && now_ms - at <= sequence_timeout_ms {
+        for s in shortcuts() {
+          if sequence_of(s) == Some(press.code) {
+            return (Some(s), keys_idle)
+          }
+        }
+      }
+    None => ()
+  }
+  if press.code == "KeyG" {
+    (None, KeyState::{ pending: Some(("KeyG", now_ms)) })
+  } else {
+    (None, keys_idle)
+  }
+}

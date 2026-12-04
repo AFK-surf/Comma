@@ -320,25 +320,27 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
         signal: messages.chat_activity_working_signal,
       }[workingProvider]()
     : taskSlot
-      ? named.length > 0
-        ? // Agent names are formatted into the copy; a CJK name sits flush.
-          withRouterNameSpacing(
-            named.length === 1
-              ? messages.chat_active_single({ name: named[0]!.name! })
-              : named.length === 2
-                ? messages.chat_active_pair({
-                    first: named[0]!.name!,
-                    second: named[1]!.name!,
-                  })
-                : router
-                  ? messages.chat_active_router_workers({
-                      router: routerName,
-                      count: named.length - 1,
+      ? errors.length > 0
+        ? errors
+            .map((item) => (item.name ? `${item.name} · ${item.label}` : item.label))
+            .join("; ")
+        : named.length > 0
+          ? // Agent names are formatted into the copy; a CJK name sits flush.
+            withRouterNameSpacing(
+              named.length === 1
+                ? messages.chat_active_single({ name: named[0]!.name! })
+                : named.length === 2
+                  ? messages.chat_active_pair({
+                      first: named[0]!.name!,
+                      second: named[1]!.name!,
                     })
-                  : messages.chat_active_workers({ count: named.length })
-          )
-        : errors.length > 0
-          ? errors.map((item) => `${item.name} · ${item.label}`).join("; ")
+                  : router
+                    ? messages.chat_active_router_workers({
+                        router: routerName,
+                        count: named.length - 1,
+                      })
+                    : messages.chat_active_workers({ count: named.length })
+            )
           : (active[0]?.label ?? "")
       : (presentations[0]?.label ?? "");
   const summary = notice

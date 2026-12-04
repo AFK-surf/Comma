@@ -1,0 +1,30 @@
+// The browser's entry (wasm32 only: pion.toml [targets]): Invar's Web host, then the app at the page's address (the
+// demo, or the API `?api=` names).
+
+import "comma_bridge"
+import "comma_ui"
+import "host_web"
+import "ui"
+import "view"
+
+fn main() -> Unit {
+  host_web::install()
+  let d = ui::env("dark")
+  let dark = if d == "1" || d == "true" || d == "dark" {
+    Some(true)
+  } else if d == "0" || d == "false" || d == "light" {
+    Some(false)
+  } else {
+    None
+  }
+  let api = ui::env("api")
+  let b = if api != "" { start_live(api, dark) } else { start_app(ui::env("page"), dark, ui::env("palette") == "1") }
+  ui::run(
+    "Comma",
+    fn(root : view::View) {
+      comma_bridge::render_app(root, b)
+      comma_bridge::install_keys(root, b)
+    },
+    theme=comma_ui::ui_theme,
+  )
+}

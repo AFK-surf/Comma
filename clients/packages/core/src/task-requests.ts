@@ -373,7 +373,8 @@ export function contactsOf(
   grants: readonly TaskRequestGrant[],
   targets: readonly TaskRequestTarget[],
   incoming: readonly TaskRequestIncoming[],
-  sent: readonly TaskRequestSent[]
+  sent: readonly TaskRequestSent[],
+  blocked: readonly TaskRequestPerson[] = []
 ): TaskRequestContact[] {
   const byId = new Map<string, TaskRequestContact>();
   const of = (person: TaskRequestPerson) => {
@@ -427,6 +428,8 @@ export function contactsOf(
         revision: grant.grantee.avatar_id,
       };
   }
+  // A colleague the owner blocked stays in People, marked, so the owner can unblock them.
+  for (const person of blocked) of(person).blocked = true;
   // The latest request either way names what the two last had to do with each other.
   const latest = new Map<string, number>();
   const note = (contact: TaskRequestContact, at: number | null, title: string) => {
@@ -670,6 +673,31 @@ export class TaskRequests {
           ).pipe(Effect.as(null));
         },
       },
+      "taskRequests.block": {
+        doing: true,
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const user = params.string(p, "user");
+          return change(
+            "POST",
+            ownerPath(workspace, "/task-request-blocks"),
+            z.object({ blocked: z.literal(true) }).strip(),
+            { user_id: user }
+          ).pipe(Effect.as(null));
+        },
+      },
+      "taskRequests.unblock": {
+        doing: true,
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const user = params.string(p, "user");
+          return change(
+            "DELETE",
+            ownerPath(workspace, route`/task-request-blocks/${user}`),
+            z.object({ blocked: z.literal(false) }).strip()
+          ).pipe(Effect.as(null));
+        },
+      },
       "taskRequests.accept": {
         doing: true,
         run: (p) => {
@@ -889,7 +917,16 @@ export class TaskRequests {
               content: params.string(p, "content", 64_000),
               client_request_id: params.string(p, "key", 128),
             }
-          ).pipe(Effect.map(({ id }) => ({ id }))),
+          ).pipe(
+            // A Swarm the server no longer offers (hidden or gone) is refused: read the targets again so it leaves
+            // the list. A whitelist refusal keeps it listed, as the server still does.
+            Effect.tapError((e) =>
+              e.code === "forbidden" || e.code === "not_found"
+                ? this.#reread()
+                : Effect.void
+            ),
+            Effect.map(({ id }) => ({ id }))
+          ),
       },
       "taskRequests.swarmDetail": {
         run: (p) =>
@@ -1181,6 +1218,7 @@ export class TaskRequests {
         swarmSent,
         swarmTargets,
         cftPersonalLinks,
+        blocks,
       ] = yield* Effect.all(
         [
           workspace
@@ -1223,6 +1261,9 @@ export class TaskRequests {
           resolved?.kind === "standard"
             ? get(personalLinkPath, z.object({ links: z.array(personalLinkSchema) }))
             : Effect.succeedNone,
+          workspace && resolved?.kind === "team"
+            ? get(ownerPath(workspace, "/task-request-blocks"), page(personSchema))
+            : Effect.succeedNone,
         ],
         { concurrency: "unbounded" }
       );
@@ -1249,6 +1290,13 @@ export class TaskRequests {
         Option.map(targets, (p) => p.data as TaskRequestTarget[]),
         was.targets
       );
+      const shownBlocked =
+        resolved?.kind === "team"
+          ? value(
+              Option.map(blocks, (p) => p.data as TaskRequestPerson[]),
+              was.blocked ?? null
+            )
+          : null;
       const shownSent = value(
         Option.map(sent, (p) => p.data as TaskRequestSent[]),
         was.sent
@@ -1284,9 +1332,12 @@ export class TaskRequests {
                   shownGrants ?? [],
                   shownTargets,
                   shownReceived ?? [],
-                  shownSent ?? []
+                  shownSent ?? [],
+                  shownBlocked ?? []
                 )
               : null,
+          // Only a Team Workspace has blocks: other pages' values stay as they were.
+          ...(shownBlocked === null ? {} : { blocked: shownBlocked }),
           links: value(
             Option.map(links, (p) => p.data as ProviderUserLink[]),
             was.links

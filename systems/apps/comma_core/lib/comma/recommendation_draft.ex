@@ -149,6 +149,21 @@ defmodule Comma.RecommendationDraft do
              do: Map.put(snapshot, "prompts", context.prompts),
              else: snapshot
            ),
+         snapshot =
+           if(is_map(context[:origins]) and map_size(context[:origins]) > 0,
+             do: Map.put(snapshot, "origins", context.origins),
+             else: snapshot
+           ),
+         briefs =
+           if(is_map(opts[:briefs]) and is_map(context[:prompts]),
+             do: Map.take(opts[:briefs], Map.keys(context.prompts)),
+             else: %{}
+           ),
+         snapshot =
+           if(map_size(briefs) > 0,
+             do: Map.put(snapshot, "briefs", briefs),
+             else: snapshot
+           ),
          snapshot = RecommendationContract.bound(snapshot),
          :ok <- RecommendationContract.validate(snapshot) do
       {:ok, snapshot}
@@ -178,15 +193,125 @@ defmodule Comma.RecommendationDraft do
          }}
       end
 
+    origins =
+      for {id, _prompt} <- prompts,
+          origin = build_origin(candidates[id], context),
+          map_size(origin) > 0,
+          into: %{} do
+        {id, origin}
+      end
+
     references =
       Map.new(context.references, fn {id, link} ->
         {id, if(Map.has_key?(prompts, id), do: Map.put(link, "promptId", id), else: link)}
       end)
 
-    context |> Map.put(:references, references) |> Map.put(:prompts, prompts)
+    context
+    |> Map.put(:references, references)
+    |> Map.put(:prompts, prompts)
+    |> Map.put(:origins, origins)
   end
 
   defp member_prompt_context(context, _draft, _run, _locale), do: context
+
+  # Verified source coordinates collected from provider facts and quotes, kept
+  # separate from AI-authored prose so every card carries trustworthy origin
+  # metadata without depending on the model.
+  defp build_origin(candidate, context) when is_map(candidate) do
+    toolkit = get_in(context, [:sources, candidate["source"], "toolkit"])
+    facts = candidate["facts"] || %{}
+    quote = candidate["quote"] || %{}
+
+    channel =
+      Comma.ProviderDisplay.channel_label(toolkit, facts["channelName"])
+      |> clean_origin_text(80)
+
+    author = clean_origin_text(quote["author"], 80)
+    author_avatar_ref = clean_origin_avatar_ref(quote["authorAvatarRef"])
+
+    subject =
+      case clean_origin_text(quote["title"], 120) do
+        nil -> nil
+        title when title == channel -> nil
+        title -> if(title == facts["channelName"], do: nil, else: title)
+      end
+
+    relationship = clean_origin_text(candidate["relationship"], 64)
+    occurred_at = origin_timestamp_ms(facts)
+
+    %{}
+    |> maybe_put_origin("channel", channel)
+    |> maybe_put_origin("author", author)
+    |> maybe_put_origin("authorAvatarRef", author_avatar_ref)
+    |> maybe_put_origin("subject", subject)
+    |> maybe_put_origin("relationship", relationship)
+    |> maybe_put_origin("occurredAt", occurred_at)
+  end
+
+  defp build_origin(_candidate, _context), do: %{}
+
+  defp clean_origin_text(value, max) when is_binary(value) do
+    trimmed = value |> String.replace(~r/\s+/u, " ") |> String.trim()
+
+    if trimmed != "" and String.length(trimmed) <= max and
+         not Regex.match?(~r/https?:\/\//u, trimmed),
+       do: trimmed,
+       else: nil
+  end
+
+  defp clean_origin_text(_value, _max), do: nil
+
+  defp clean_origin_avatar_ref(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if trimmed != "" and String.length(trimmed) <= 1024 and
+         Regex.match?(~r/^v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/, trimmed),
+       do: trimmed,
+       else: nil
+  end
+
+  defp clean_origin_avatar_ref(_value), do: nil
+
+  defp origin_timestamp_ms(facts) when is_map(facts) do
+    ~w(messageTimestamp ts updatedAt updated_at modifiedTime start)
+    |> Enum.find_value(&parse_origin_ms(facts[&1]))
+  end
+
+  defp origin_timestamp_ms(_facts), do: nil
+
+  defp parse_origin_ms(%{"dateTime" => value}), do: parse_origin_ms(value)
+
+  defp parse_origin_ms(value) when is_integer(value) and value >= 0, do: value
+
+  defp parse_origin_ms(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    cond do
+      trimmed == "" ->
+        nil
+
+      Regex.match?(~r/^\d{9,11}(?:\.\d+)?$/, trimmed) ->
+        case Float.parse(trimmed) do
+          {seconds, ""} when seconds >= 0 -> trunc(seconds * 1_000)
+          _ -> nil
+        end
+
+      true ->
+        case DateTime.from_iso8601(trimmed) do
+          {:ok, dt, _offset} ->
+            ms = DateTime.to_unix(dt, :millisecond)
+            if ms >= 0, do: ms, else: nil
+
+          _ ->
+            nil
+        end
+    end
+  end
+
+  defp parse_origin_ms(_value), do: nil
+
+  defp maybe_put_origin(map, _key, nil), do: map
+  defp maybe_put_origin(map, key, value), do: Map.put(map, key, value)
 
   @doc """
   The source excerpt that a pooled item version covers. A change is new

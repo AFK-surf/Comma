@@ -47,6 +47,8 @@ export interface MarkdownDocumentRendererProps extends PresentationProps {
   blockPresentation?: MarkdownBlockPresentation;
   /** True when the host renders relative document images directly. */
   hasPictureRenderer?: boolean;
+  /** Reports whether bubble presentation currently holds a standalone table slot. */
+  onTablePresenceChange?: ((present: boolean) => void) | undefined;
 }
 
 /**
@@ -62,6 +64,7 @@ export function MarkdownDocumentRenderer({
   wrapRoot,
   blockPresentation = "document",
   hasPictureRenderer = false,
+  onTablePresenceChange,
   ...props
 }: MarkdownDocumentRendererProps) {
   const generatedId = useId();
@@ -215,6 +218,26 @@ export function MarkdownDocumentRenderer({
         hasPictureRenderer,
       }),
     [nodes, blockPresentation, hasPictureRenderer]
+  );
+  const hasTableSlot = useMemo(
+    () =>
+      blockPresentation === "bubbles" && slots.some((slot) => slot.kind === "table"),
+    [blockPresentation, slots]
+  );
+  const reportedTableRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!onTablePresenceChange) return;
+    if (reportedTableRef.current === hasTableSlot) return;
+    reportedTableRef.current = hasTableSlot;
+    onTablePresenceChange(hasTableSlot);
+  }, [onTablePresenceChange, hasTableSlot]);
+  useLayoutEffect(
+    () => () => {
+      if (!reportedTableRef.current) return;
+      reportedTableRef.current = false;
+      onTablePresenceChange?.(false);
+    },
+    [onTablePresenceChange]
   );
   const snapshot = useMemo(
     () => ({

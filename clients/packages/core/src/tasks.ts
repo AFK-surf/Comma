@@ -148,6 +148,9 @@ export function taskItem(
           },
         }),
     ...(conversation.together?.length ? { together: conversation.together } : {}),
+    ...(conversation.together?.length && conversation.together_count !== undefined
+      ? { togetherCount: conversation.together_count }
+      : {}),
     ...(conversation.review_version
       ? { reviewVersion: conversation.review_version }
       : {}),
@@ -276,7 +279,7 @@ export class Tasks {
 
   /** A Task together of the list is noted as one the account hosts, so its files go in its own folder. */
   #noted(item: ProductInboxItem): ProductInboxItem {
-    if (item.together?.length) noteHostedTogether(this.#ctx, item);
+    if (item.together?.length) noteHostedTogether(this.#ctx, item, item.workspaceId);
     return item;
   }
   readonly #workspaces: Workspaces;
@@ -341,6 +344,8 @@ export class Tasks {
         this.#settleKept();
       },
       compute: (topic): Value => ({ ok: this.#value(topic) }),
+      // Nothing kept and nothing read yet is `null` (see `#value`).
+      pending: (topic) => this.#value(topic) === null,
     });
     workspaces.onChange(() => this.#invalidate());
     ctx.session.onChange(() => {

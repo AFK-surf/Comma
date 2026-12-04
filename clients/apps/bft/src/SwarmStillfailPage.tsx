@@ -444,6 +444,9 @@ function Usage({
   if (fresh) last.current = fresh;
   const usage = fresh ?? last.current;
   const busy = fresh === undefined && !current?.error;
+  // A model with no list price has no cost: the estimate leaves its calls out, and says so.
+  const unpriced = usage.some((row) => row.cost === null);
+  const listed = usage.length > 0 && !current?.error;
 
   return (
     <FormSection
@@ -463,6 +466,7 @@ function Usage({
         ) : null
       }
       title={t.usage(page.days)}
+      description={listed ? t.costNote : undefined}
     >
       {current?.error ? (
         <p className="bft-quiet bft-quiet-inline" role="alert">
@@ -496,12 +500,15 @@ function Usage({
                     row.input + row.cache_read + row.cache_write + row.output
                   )}
                 </td>
-                <td>{row.cost === null ? "—" : money.format(row.cost)}</td>
+                <td>{row.cost === null ? t.unpriced : money.format(row.cost)}</td>
               </tr>
             ))}
           </tbody>
         </table>
       )}
+      {listed && unpriced ? (
+        <p className="bft-form-section-note">{t.unpricedNote}</p>
+      ) : null}
     </FormSection>
   );
 }

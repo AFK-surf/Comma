@@ -618,6 +618,12 @@ defmodule SalixStore.Keys do
   def ctl_im_slack_router_status_window(connect_id),
     do: ctl_im_slack_router_status_windows_prefix() <> Crypto.hex(connect_id) <> ".json"
 
+  # The question cards still open in one thread of a connect
+  # (`SalixIM.OpenQuestionCards`): `thread_ref` names the provider, the
+  # channel or chat, and the thread.
+  def ctl_im_question_cards(connect_id, thread_ref),
+    do: "ctl/im_question_cards/#{Crypto.hex(connect_id)}/#{Crypto.hex(thread_ref)}.json"
+
   def ctl_im_wechat_quote(connect_id, message_id),
     do: "ctl/im_wechat_quotes/#{Crypto.hex(connect_id)}/#{Crypto.hex(message_id)}.json"
 
@@ -690,6 +696,13 @@ defmodule SalixStore.Keys do
 
   # The one chat a privacy Worker may read and answer (`SalixAgent.PrivacyCftPolicy`).
   def ctl_privacy_cft_worker(agent_id), do: "ctl/privacy_cft_workers/#{agent_id}.json"
+
+  # The device-code sign-in one person of a privacy connect has begun and not
+  # yet finished (`SalixStore.PrivacyCftBindings`).
+  def ctl_privacy_cft_sign_in(group_id, connect_id, open_id) do
+    identity = Enum.join([connect_id, open_id], ":")
+    "ctl/privacy_cft_sign_ins/#{group_id}/#{Crypto.hex(identity)}.json"
+  end
 
   def ctl_im_telegram_chat(connect_id, chat_id),
     do: "ctl/im_telegram_chats/#{connect_id}/#{Crypto.hex(chat_id)}.json"

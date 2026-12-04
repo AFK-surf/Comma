@@ -7,10 +7,10 @@ import { cursorSignedIn, findCursorSdkSync } from "../agents/cursor.ts";
 import { devinCatalog, devinEmailIn } from "../agents/devin.ts";
 import { dshSignedIn } from "../agents/dsh.ts";
 import { grokMachineEmail, grokModels } from "../agents/grok.ts";
-import { hermesProbe } from "../agents/hermes.ts";
+import { hermesProbe, hermesSignedIn } from "../agents/hermes.ts";
 import { kiroListedModels, kiroProbe, kiroWhoami } from "../agents/kiro.ts";
 import { piSignedIn } from "../agents/pi.ts";
-import { isLocalOnlyRuntime, runtimeLoginHint } from "../agents/runtime.ts";
+import { isLocalOnlyRuntime, runtimeLabel, runtimeLoginHint } from "../agents/runtime.ts";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { Env } from "../agents/machine-logins.ts";
@@ -148,12 +148,14 @@ async function modelIds(response: Response): Promise<string[]> {
 /// Rust's sort of strings (by bytes, which for these ids is by UTF-16 units too).
 const sorted = (list: string[]) => list.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
+class NotInstalledError extends Error {}
+
 /// Runs a runtime's own status command, in `env` only; what it said and how it ended.
 function statusOf(command: string, args: string[], env: Env): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const r = platform.runnable(command, args, env as NodeJS.ProcessEnv);
     execFile(r.file, r.args, { env: env as NodeJS.ProcessEnv, timeout: 20_000, killSignal: "SIGKILL", windowsVerbatimArguments: r.windowsVerbatimArguments }, (error, stdout, stderr) => {
-      if (error && (error as NodeJS.ErrnoException).code === "ENOENT") return reject(new Error(`${command}: ${error.message}`));
+      if (error && (error as NodeJS.ErrnoException).code === "ENOENT") return reject(new NotInstalledError(command));
       if (error && error.killed) return reject(new Error(`${command} ${args.join(" ")} timed out`));
       const code = error ? (typeof (error as any).code === "number" ? (error as any).code : null) : 0;
       resolve({ code, stdout: String(stdout), stderr: String(stderr) });
@@ -168,6 +170,9 @@ export async function checkProfile(o: CheckOptions): Promise<ProfileCheck> {
   try {
     return await checkInner(o, lang);
   } catch (e) {
+    if (e instanceof NotInstalledError) {
+      return check("failed", tr(lang, "station.machine.notInstalled", { name: runtimeLabel(o.runtime) }), null);
+    }
     return check("failed", tr(lang, "station.profile.checkError", { error: (e as Error).message }), null);
   }
 }
@@ -230,7 +235,10 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
   if (o.kind === "subscription" && o.runtime === "agy") {
     // The machine's own sign-in, asked of a session opened on it: the models it offers, by their base names.
     const probe = await agyProbe("agy", o.env);
-    if ("error" in probe) return probe.auth ? check("login", t("station.profile.signedOut"), null) : check("failed", t("station.profile.checkError", { error: probe.error }), null);
+    if ("error" in probe) {
+      if (probe.error === "not installed") return check("failed", t("station.machine.notInstalled", { name: runtimeLabel("agy") }), null);
+      return probe.auth ? check("login", t("station.profile.signedOut"), null) : check("failed", t("station.profile.checkError", { error: probe.error }), null);
+    }
     const catalog = agyCatalog(probe.available);
     const found = check("ok", t("station.profile.works", { n: catalog.models.length }), catalog.models);
     // Each model's thinking levels, as the CLI offers them (none where it offers one variant).
@@ -268,8 +276,12 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     return done;
   }
   if (o.kind === "subscription" && o.runtime === "hermes") {
+    if (platform.findCommand("hermes", o.env) === null) return check("failed", t("station.machine.notInstalled", { name: runtimeLabel("hermes") }), null);
+    if (o.machine && hermesSignedIn(o.env) === null) return check("login", t("station.profile.signedOut"), null);
     const probe = await hermesProbe("hermes", o.env, o.home, true);
-    if ("error" in probe) return probe.auth ? check("login", t("station.profile.signedOut"), null) : check("failed", t("station.profile.checkError", { error: probe.error }), null);
+    if ("error" in probe) {
+      return probe.auth ? check("login", t("station.profile.signedOut"), null) : check("failed", t("station.profile.checkError", { error: probe.error }), null);
+    }
     return check("ok", t("station.profile.works", { n: probe.models.length }), probe.models);
   }
   if (o.kind === "subscription" && o.runtime === "kiro") {
@@ -278,7 +290,7 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     const text = `${who.stdout}${who.stderr}`;
     const parsed = kiroWhoami(who.stdout);
     if (!parsed.loggedIn) {
-      if (who.code === 0 || /not logged in|not authenticated|sign in/i.test(text)) return check("login", t("station.profile.signedOut"), null);
+      if (parsed.recognized || who.code === 0 || /not logged in|not authenticated|sign in/i.test(text)) return check("login", t("station.profile.signedOut"), null);
       throw new Error(`Command failed: kiro-cli whoami --format json\n${text.trim()}`);
     }
     let models: string[] = [];
@@ -299,11 +311,13 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     return done;
   }
   if (o.kind === "subscription" && o.runtime === "dsh") {
+    if (platform.findCommand("dsh", o.env) === null) return check("failed", t("station.machine.notInstalled", { name: runtimeLabel("dsh") }), null);
     const signedIn = dshSignedIn(o.env);
     if (signedIn === null) return check("login", t("station.profile.signedOut"), null);
     return check("ok", [t("station.profile.signedIn"), signedIn.email ?? ""].filter((s) => s !== "").join(t("station.list.comma")), null);
   }
   if (o.kind === "subscription" && o.runtime === "pi") {
+    if (platform.findCommand("pi", o.env) === null) return check("failed", t("station.machine.notInstalled", { name: runtimeLabel("pi") }), null);
     const signedIn = piSignedIn(o.env);
     if (signedIn === null) return check("login", t("station.profile.signedOut"), null);
     return check("ok", [t("station.profile.signedIn"), signedIn.email ?? ""].filter((s) => s !== "").join(t("station.list.comma")), null);

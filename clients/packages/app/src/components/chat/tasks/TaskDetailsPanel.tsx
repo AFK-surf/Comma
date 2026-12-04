@@ -542,6 +542,10 @@ export function TaskDetailsPanel({
 
         {onOpenFile ? (
           <TaskFilesSection
+            // As the server closes a Task to imports: cancelled or archived.
+            closed={
+              conversation.status === "cancelled" || conversation.status === "archived"
+            }
             conversationId={conversation.id}
             groupId={groupId}
             key={conversation.id}

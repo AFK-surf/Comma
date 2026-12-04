@@ -297,7 +297,8 @@ defmodule SalixAgent.Tools.ImRouter do
   defp discovery_context(%_{} = ctx), do: discovery_context(Map.from_struct(ctx))
 
   defp discovery_context(ctx) do
-    if ctx[:trusted_origin] || ctx["trusted_origin"] do
+    # A call bound to nobody keeps no person: never the activation's last one.
+    if Map.has_key?(ctx, :acting) or Map.has_key?(ctx, "acting") do
       provider_tool_context(ctx)
     else
       # The round configuration context carries the session's admitted source
@@ -315,18 +316,19 @@ defmodule SalixAgent.Tools.ImRouter do
             |> Enum.flat_map(&SalixAgent.ToolCallProvenance.message_origins(&1, ids))
         end
 
-      origin = origins |> bound_origins(ctx) |> List.last()
-
       ctx
-      |> Map.put(:trusted_origin, origin)
-      |> Map.put(:source_message_id, origin && origin["source_message_id"])
+      |> SalixAgent.ToolCallProvenance.put_acting(
+        origins
+        |> bound_origins(ctx)
+        |> SalixAgent.ToolCallProvenance.activation_acting()
+      )
       |> provider_tool_context()
     end
   end
 
   # A caller that bound the acting person apart (`requester_source_message_ids`,
-  # the CMFT MCP gateway) left `trusted_origin` empty because no input is
-  # bound: the other origins only place replies and grant nothing here.
+  # the CMFT MCP gateway) left the binding empty because no input is bound:
+  # the other origins only place replies and grant nothing here.
   defp bound_origins(origins, ctx) do
     if is_list(ctx[:requester_source_message_ids]), do: [], else: origins
   end
@@ -937,7 +939,7 @@ defmodule SalixAgent.Tools.ImRouter do
     try do
       case mod.call_api(ctx_agent_id(ctx), provider, api, args) do
         {:ok, result} when is_binary(result) ->
-          result
+          with_egress(result, ctx, provider, connect_id, api, params, nil)
 
         {:ok, %{} = result} ->
           {reservation, result} = Map.pop(result, @egress_archive_reservation_key)
@@ -957,10 +959,14 @@ defmodule SalixAgent.Tools.ImRouter do
               do: SalixAgent.Tools.TaskCard.after_create(result, ctx, params),
               else: result
 
-          encode_provider_result(result)
+          result
+          |> encode_provider_result()
+          |> with_egress(ctx, provider, connect_id, api, params, result)
 
         {:ok, result} ->
-          encode_provider_result(result)
+          result
+          |> encode_provider_result()
+          |> with_egress(ctx, provider, connect_id, api, params, nil)
 
         {:error, %{} = failure} ->
           provider_failure(failure)
@@ -971,6 +977,33 @@ defmodule SalixAgent.Tools.ImRouter do
     after
       SalixAgent.EventArchive.EgressReservationBroker.stop(broker)
     end
+  end
+
+  # The provider confirmed the send: its egress fact (where it went, the call
+  # that sent it) rides with the result, so the ledger settles by where a
+  # message went whichever path sent it, a script's nested call included, and
+  # an async send at its completion.
+  defp with_egress(content, ctx, provider, connect_id, api, params, result) do
+    session_id =
+      case Map.get(ctx, :session_id, Map.get(ctx, "session_id")) do
+        id when is_binary(id) -> id
+        _none -> nil
+      end
+
+    event =
+      SalixAgent.InternalSession.provider_egress_event(
+        session_id,
+        operation_id(provider, api),
+        Map.put(params, "connect_id", connect_id),
+        result,
+        # The transcript call the send belongs to: a `script.run` host call
+        # answers for the outer call, whose round the transcript holds.
+        ctx[:transcript_call_id] || ctx[:tool_call_id],
+        # That call's round, known to the host after compaction too.
+        if(is_integer(ctx[:assistant_message_id]), do: ctx[:assistant_message_id])
+      )
+
+    if is_map(event), do: {content, [event]}, else: content
   end
 
   # A Task the Router creates for its own duty or initiative (`own_work`) is
@@ -1185,7 +1218,7 @@ defmodule SalixAgent.Tools.ImRouter do
   defp provider_tool_context(ctx) when is_map(ctx) do
     activation_source_ids = correlated_source_message_ids(ctx)
     source_message_id = current_source_message_id(ctx, activation_source_ids)
-    trusted_origin = ctx[:trusted_origin] || ctx["trusted_origin"]
+    trusted_origin = SalixStore.ActingPerson.origin(ctx)
 
     {source_message_ids, trusted_origins} =
       operation_provenance(ctx, source_message_id, activation_source_ids, trusted_origin)
@@ -1193,17 +1226,23 @@ defmodule SalixAgent.Tools.ImRouter do
     %{
       "agent_id" => ctx[:agent_id] || ctx["agent_id"],
       "session_id" => ctx[:session_id] || ctx["session_id"],
-      "source_message_id" => source_message_id,
+      # Who the call acts for (`SalixStore.ActingPerson`), the only identity
+      # the provider reads.
+      "acting" => SalixStore.ActingPerson.encode(SalixStore.ActingPerson.get(ctx)),
       "source_message_ids" => source_message_ids,
       # Every source the activation holds, narrowed above for authorization:
       # its send in a held mention's thread answers that mention
       # (`SalixIM.MentionReplyLatency`).
       "activation_source_message_ids" => activation_source_ids,
+      # Passive context that rode in with the input that woke the
+      # activation, such as a finished meeting: it neither grants nor
+      # restricts a provider call (`SalixIM.Provider.passive_source_ids/1`).
+      "passive_source_message_ids" =>
+        ctx[:passive_source_message_ids] || ctx["passive_source_message_ids"],
       "tenant_id" => ctx[:tenant_id] || ctx["tenant_id"],
       "group_id" => ctx[:group_id] || ctx["group_id"],
       "runtime_kind" => ctx[:runtime_kind] || ctx["runtime_kind"],
       "role" => ctx[:role] || ctx["role"],
-      "trusted_origin" => trusted_origin,
       "trusted_origins" => trusted_origins,
       "triage_slack_read_source" => ctx[:triage_slack_read_source],
       "triage_scopes" => ctx[:triage_scopes],
@@ -1256,14 +1295,14 @@ defmodule SalixAgent.Tools.ImRouter do
       case ctx[:activation_source_message_ids] || ctx[:source_message_ids] ||
              ctx["source_message_ids"] do
         message_ids when is_list(message_ids) and message_ids != [] -> message_ids
-        _missing -> [ctx[:source_message_id] || ctx["source_message_id"]]
+        _missing -> [SalixStore.ActingPerson.source_message_id(ctx)]
       end
 
     Enum.filter(source_message_ids, &(is_binary(&1) and &1 != ""))
   end
 
   defp current_source_message_id(ctx, source_message_ids) do
-    current = ctx[:source_message_id] || ctx["source_message_id"]
+    current = SalixStore.ActingPerson.source_message_id(ctx)
 
     if is_binary(current) and current in source_message_ids,
       do: current,

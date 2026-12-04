@@ -131,7 +131,7 @@ defmodule BillingCommerce.PaymentRights do
             end)
           end
 
-          case BillingCore.TeamWorkspacePools.org_id_from_teams_account(account) do
+          case BillingCore.TeamWorkspacePools.resolve_org_id_for_billing_account(repo, account) do
             {:ok, org_id} ->
               provider =
                 if String.starts_with?(payment_intent_id, "m2square:"),

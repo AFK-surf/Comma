@@ -6,11 +6,11 @@
   --compute-muted: var(--color-text-tertiary);
   /* The edge of content inside a card or a panel. */
   --compute-inset: var(--spacing-xl);
-  /* The edge of text outside a panel, relative to the panel's own edge. */
-  --compute-text-inset: var(--spacing-none);
-}
-/* Devices keeps panels on its gutter and lines text up with its title. */
-.comma-devices {
+  /*
+   * The edge of text outside a panel, relative to the panel's own edge: a
+   * section's heading starts where its rows' text does, as on every settings
+   * page (SettingsSectionView).
+   */
   --compute-text-inset: var(--spacing-xl);
 }
 .compute-scroll {
@@ -18,30 +18,29 @@
   height: 100%;
   min-height: 0;
 }
+/*
+ * A device's, a Shell's or the sandbox's page keeps the settings panel's own
+ * column (SettingsPanel, SettingsDetailView): cards on the --spacing-xl gutter
+ * and every line of text one --compute-text-inset further in.
+ */
 .compute-settings {
   width: 100%;
   max-width: 640px;
   margin-inline: auto;
-  padding: var(--spacing-3xl) var(--spacing-4xl);
+  padding: var(--spacing-3xl) var(--spacing-xl);
   color: var(--color-text-primary);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   line-height: var(--text-sm--line-height);
   min-width: 0;
 }
-.compute-settings h1 {
-  margin: 0;
-  font-size: var(--text-xl);
-  line-height: var(--text-xl--line-height);
-  font-weight: 500;
-  letter-spacing: var(--text-xl--letter-spacing);
-  overflow-wrap: anywhere;
-  outline: none;
-}
+/* A section's heading reads as the settings pages' do: quiet, over its card. */
 .compute-settings h2,
 .comma-devices .compute-section h2 {
   margin: 0;
+  color: var(--color-text-quaternary);
   font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
   font-weight: 500;
 }
 .compute-settings h3 {
@@ -60,10 +59,15 @@
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
 }
-.compute-subtitle {
-  margin-top: var(--spacing-xs) !important;
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
+/* Text that stands outside a card starts where the cards' text does. */
+.compute-detail-head,
+.compute-settings > :is(p, output, .compute-actions),
+.compute-section > :is(p, output, .compute-actions) {
+  padding-inline: var(--compute-text-inset);
+}
+/* What needs the reader on the page, between its head and its sections. */
+.compute-banner {
+  margin-top: var(--spacing-3xl);
 }
 .compute-section {
   margin-top: var(--spacing-3xl);
@@ -73,6 +77,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--spacing-lg);
+  min-height: var(--spacing-3xl);
   margin-bottom: var(--spacing-md);
   padding-inline: var(--compute-text-inset);
   flex-wrap: wrap;
@@ -103,8 +108,24 @@
 }
 .compute-row-title {
   font-size: var(--text-sm);
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   overflow-wrap: anywhere;
+}
+/*
+ * A setting's row in a card reads as a native settings row (SettingsPanel):
+ * 76px at the least, its title in the regular weight, its description in the
+ * quaternary text a size up from the muted notes.
+ */
+.compute-panel > .compute-row {
+  min-height: calc(var(--spacing-7xl) + var(--spacing-lg));
+}
+.compute-row > div:first-child > .compute-row-title {
+  font-weight: var(--font-weight-regular);
+}
+.compute-row-description {
+  color: var(--color-text-quaternary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
 }
 .compute-actions {
   display: flex;
@@ -146,6 +167,13 @@
 .compute-notice .compute-actions {
   margin-top: var(--spacing-md);
 }
+/* On a page of its own a notice stands on the cards' edges, a section's distance from the last. */
+.compute-settings > .compute-notice {
+  display: block;
+  margin: var(--spacing-3xl) 0 0;
+  padding: var(--spacing-lg) var(--spacing-xl);
+  border-radius: var(--radius-2xl);
+}
 .compute-foot {
   border-top: var(--compute-hairline);
   background: var(--color-bg-secondary);
@@ -185,7 +213,7 @@
   background: transparent;
   color: inherit;
   text-align: left;
-  cursor: var(--cursor-interaction, default);
+  cursor: pointer;
   font: inherit;
 }
 .compute-resource:focus-visible {
@@ -229,9 +257,6 @@
 .compute-empty > button {
   margin-top: var(--spacing-xl);
 }
-.compute-back {
-  margin-bottom: var(--spacing-2xl);
-}
 .compute-inset {
   padding: var(--spacing-md) var(--compute-inset);
 }
@@ -252,20 +277,16 @@
 .compute-recovery-actions {
   margin-top: var(--spacing-lg);
 }
-.compute-diagnostics {
-  margin-top: var(--spacing-2xl);
-  color: var(--compute-muted);
-  font-size: var(--text-xs);
+/* A folded card's facts under its own row (SettingsDisclosure), parted from it by a hairline. */
+.compute-advanced-facts {
+  border-top: var(--compute-hairline);
 }
-.compute-diagnostics summary {
-  cursor: var(--cursor-interaction, default);
-  padding: var(--spacing-md) 0;
+/* Facts in a fold rule the full width of the card, as every other card's rows do. */
+[data-slot="settings-disclosure"] .compute-inset {
+  padding-inline: 0;
 }
-.compute-diagnostics .compute-section {
-  margin-top: var(--spacing-md);
-}
-.compute-diagnostics .compute-section-heading {
-  display: none;
+[data-slot="settings-disclosure"] .compute-fact {
+  padding-inline: var(--compute-inset);
 }
 .compute-settings dl {
   margin: 0;
@@ -375,9 +396,6 @@
   font-weight: 500;
 }
 @container (max-width: 420px) {
-  .compute-settings {
-    padding: var(--spacing-3xl) var(--spacing-2xl);
-  }
   .compute-row,
   .compute-summary-actions {
     flex-wrap: wrap;

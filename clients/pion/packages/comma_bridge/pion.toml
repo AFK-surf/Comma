@@ -1,0 +1,27 @@
+# The bridge between the headless core (comma_core) and comma_app's model (comma_app_state's `AppModel`), shared by
+# the desktop app (comma_desktop) and the browser app (comma_web): the core's values become the model's actions, what
+# a person does on the pages becomes the core's commands, and the window's router, keys and size. No IO and no
+# platform: each app gives its own through `BridgePorts` (the core, its signals, how a command reaches it, opening a
+# link, the window's buttons, the shell's effects). Also the demo (the core on comma_core's `FakeHost` with a scripted
+# API, every value made up), which both apps run without a network. Outside the workspace, as comma_core is: tested
+# on its own (`pionc test packages/comma_bridge`, no GPU).
+[package]
+name = "comma_bridge"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_protocol = { path = "../comma_protocol" }
+comma_core = { path = "../comma_core" }
+comma_tokens = { path = "../comma_tokens" }
+comma_icons = { path = "../comma_icons" }
+comma_i18n = { path = "../comma_i18n" }
+comma_ui = { path = "../comma_ui" }
+comma_app_state = { path = "../comma_app_state" }
+comma_app = { path = "../comma_app" }
+json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+# AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/ui" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/hostapi" }

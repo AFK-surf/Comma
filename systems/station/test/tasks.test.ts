@@ -833,6 +833,97 @@ test("a turn that cannot start in a Task kept on Salix is told to Salix as such,
   await b.close();
 });
 
+test("back-to-back kicks on the same pending batch post cannot_start once, and retryCannotStart recovers immediately", async () => {
+  const b = new Rig();
+  const tasks = new Tasks(b.hub, () => null);
+  b.hub.setTasks(tasks);
+  const posted: Json[] = [];
+  tasks.attachHost("salix", async (request: Json): Promise<Json> => {
+    if (request.method === "task.hello") return {};
+    posted.push(request);
+    return { seq: 1 + posted.length };
+  });
+  const realOpen = b.claude.open.bind(b.claude);
+  b.claude.open = async () => {
+    throw new Error("no profile runs claude");
+  };
+  const { session } = await tasks.handle("salix", { method: "task.invite", task: "cnv_1", start: { requester: "ann@example.com", runtime: "claude" } });
+  await tasks.handle("salix", { method: "task.put", task: "cnv_1", messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "build it", declared: null, at: 0 }], through: 1 });
+  // Simulate startup `release` + `recover` double-kick while the same message stays pending.
+  b.hub.recover();
+  await settle();
+  assert.equal(posted.length, 1, "back-to-back kicks on the same pending batch must not duplicate cannot_start");
+  assert.deepEqual(posted[0].cannot_start, { error: "no profile runs claude" });
+
+  // Retrying when profiles change but still do not cover claude must not repeat cannot_start.
+  b.hub.retryCannotStart();
+  await settle();
+  assert.equal(posted.length, 1);
+
+  // A new user message while still failing notifies once for the new batch.
+  await tasks.handle("salix", { method: "task.put", task: "cnv_1", messages: [{ seq: 2, author: { kind: "person", id: "ann@example.com" }, text: "ready?", declared: null, at: 1000 }], through: 2 });
+  await settle();
+  assert.equal(posted.length, 2);
+
+  // Once a profile arrives, retryCannotStart starts the turn immediately without waiting for backoff.
+  b.claude.open = realOpen;
+  b.hub.retryCannotStart();
+  await settle();
+  assert.equal(b.store.pendingMessages(session).length, 0);
+  assert.equal(b.claude.last().prompts.length, 1);
+  b.claude.last().complete();
+  await settle();
+  await b.close();
+});
+
+test("a lend failure during open does not trigger an immediate retry loop without backoff", async () => {
+  const { Sharing } = await import("../src/share/index.ts");
+  const { ConfigFile } = await import("../src/ops/config.ts");
+  const b = new Rig();
+  const tasks = new Tasks(b.hub, () => null);
+  b.hub.setTasks(tasks);
+  tasks.attachHost("salix", async (request: Json): Promise<Json> => (request.method === "task.hello" ? {} : { seq: 2 }));
+  const config = new ConfigFile(b.dir);
+  const sharing = new Sharing({
+    data: b.dir,
+    config,
+    cloud: { peersCurrent: true, state: { station: "a".repeat(64), workspace: "w", peers: [] }, removed: () => false, listen: () => () => {} } as any,
+    ask: async () => { throw new Error("peer unavailable"); },
+    agentHome: () => join(b.dir, "agent"),
+    env: {},
+    claudeToken: async () => ({ token: "t", expiresAt: 42 }),
+    codexRunning: () => false,
+    status: () => ({ check: null, quota: null }),
+    changed: () => {},
+    profilesChanged: () => b.hub.retryCannotStart(),
+  });
+  const shareId = "sh-1111111111abcdefghij";
+  sharing.hostProfiles("salix", [{ id: shareId, version: 1, name: "Claude", profile: { name: "Claude", runtime: "claude", credential: "subscription", source: "claude" } }]);
+  sharing.attachHost("salix", async () => { throw new Error("this station does not share that"); });
+  const sub = config.raw().profiles.find((p: any) => p.share?.id === shareId);
+
+  let opens = 0;
+  const realOpen = b.claude.open.bind(b.claude);
+  b.claude.open = async (opts, listener) => {
+    opens++;
+    await sharing.lendClaude(sub);
+    return realOpen(opts, listener);
+  };
+  await tasks.handle("salix", { method: "task.invite", task: "cnv_1", start: { requester: "ann@example.com", runtime: "claude" } });
+  await tasks.handle("salix", { method: "task.put", task: "cnv_1", messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "build it", declared: null, at: 0 }], through: 1 });
+  await settle();
+  assert.equal(opens, 1, "lend failure must stay on backoff and not self-trigger retryCannotStart");
+
+  // Once a new profile version arrives and lending succeeds, profilesChanged wakes the session immediately.
+  sharing.attachHost("salix", async () => ({ token: "fresh-token", expiresAt: 42 }));
+  sharing.hostProfiles("salix", [{ id: shareId, version: 2, name: "Claude", profile: { name: "Claude", runtime: "claude", credential: "subscription", source: "claude" } }]);
+  await settle();
+  assert.equal(opens, 2);
+  b.claude.last().complete();
+  await settle();
+  await b.close();
+});
+
 // The Task runs another model on the same station: a new Session takes the part of the old one in the same thread, and
 // is handed what was not answered when the host gives the Task again; the old one hears nothing more of it.
 test("invited again with replace, a new Session takes over a Task kept on Salix, in its thread", async () => {

@@ -36,7 +36,7 @@ defmodule SalixVerifiedKernel.RunawayRetirementTest do
         %{id: 2, seq: 2, role: "assistant", content: "Done", tool_calls: []},
         %{id: 3, seq: 3, role: "assistant", content: "No reply needed", tool_calls: []}
       ],
-      provider_reply_obligations: %{
+      activation_sources: %{
         "reminder" => %{
           "key" => "reminder",
           "provider" => "slack",
@@ -71,26 +71,40 @@ defmodule SalixVerifiedKernel.RunawayRetirementTest do
     |> Session.open()
   end
 
+  # The "reminder" person has no reply destination, so nobody can be told:
+  # the runaway settles locally, each source with a named outcome.
   for actor <- ["provider_user", "provider_system", "unknown"] do
-    test "#{actor}: cold recovery abandons current replies, not queued human input" do
+    test "#{actor}: the runaway disposition settles every source and leaves queued input queued" do
       {:ok, session} = Session.load(Session.persist(parked(unquote(actor))))
-      assert Session.query(session, :materialize_pending_input_events, 100) == {[], false, 0}
-      assert map_size(Session.get(session, :provider_reply_obligations)) == 2
+      assert map_size(Session.get(session, :activation_sources)) == 2
       assert Session.query(session, :guard_disposition_pending?)
-      events = Session.query(session, :runaway_retirement)
+      events = Session.query(session, :guard_failure_local_settlement)
       assert is_list(events)
       refute Enum.any?(events, &(&1["type"] in ["assistant", "queue_ack", "queue_consume"]))
+
+      outcomes =
+        for %{"type" => "provider_reply_obligation_resolved"} = event <- events,
+            into: %{},
+            do: {event["obligation_key"], event["outcome"]}
+
+      # Loading keys each entry by its normalized destination.
+      kinds =
+        Map.new(Session.get(session, :activation_sources), fn {key, entry} ->
+          {entry["kind"] || "person", key}
+        end)
+
+      assert outcomes == %{kinds["person"] => "unreachable", kinds["task_card"] => "abandoned"}
       retired = Session.apply_batch(session, events)
       assert Session.get(retired, :last_ack_message_id) == 3
       assert Session.get(retired, :queue_ack_id) == 0
       assert length(Session.get(retired, :input_queue)) == 1
-      assert Session.get(retired, :provider_reply_obligations) == %{}
+      assert Session.get(retired, :activation_sources) == %{}
       assert Session.get(retired, :runtime_failure_reply) == nil
-      assert Session.query(retired, :runaway_retirement) == nil
-      fact = List.last(Session.get(retired, :events))
-      assert fact["kind"] == "runtime_runaway_retired"
+      assert Session.query(retired, :guard_failure_local_settlement) == nil
+      fact = Enum.find(events, &(&1["kind"] == "runtime_runaway_retired"))
       assert fact["event"]["outcome"] == "blocked"
-      assert length(fact["event"]["abandoned_reply_obligations"]) == 2
+      assert fact["event"]["failure_reason"] == "runaway"
+      assert fact["event"]["unreachable"] == [kinds["person"]]
       assert fact["event"]["consecutive_unsettled_rounds"] == 2
 
       {:ok, retired} = Session.load(Session.persist(retired))
@@ -100,7 +114,7 @@ defmodule SalixVerifiedKernel.RunawayRetirementTest do
       assert Session.get(next, :next_message_id) == 5
       assert "next" in Session.query(next, :current_source_ids)
       refute Session.query(next, :runaway_unsettled_rounds_exhausted?)
-      assert Session.query(next, :runaway_retirement) == nil
+      assert Session.query(next, :guard_failure_local_settlement) == nil
     end
   end
 
@@ -125,7 +139,7 @@ defmodule SalixVerifiedKernel.RunawayRetirementTest do
       })
 
     session = Session.open(state)
-    events = Session.query(session, :runaway_retirement)
+    events = Session.query(session, :guard_failure_local_settlement)
     retired = Session.apply_batch(session, events)
     assert Session.get(retired, :async_tool_calls) == calls
     assert Session.get(retired, :visible_reply_intent) == nil
@@ -135,16 +149,23 @@ defmodule SalixVerifiedKernel.RunawayRetirementTest do
     assert Session.get(retired, :input_queue) == state.input_queue
   end
 
-  test "one reflection, a settled turn, and other guards are not runaway retirement" do
+  test "one reflection or a settled turn is no disposition; other guards are not runaway" do
     state = parked("provider_system") |> Session.export()
 
+    for patch <- [%{runaway_unsettled_streak: %{"count" => 1}}, %{last_ack_message_id: 3}] do
+      assert Session.query(Session.open(Map.merge(state, patch)), :guard_failure_local_settlement) ==
+               nil
+    end
+
     for patch <- [
-          %{runaway_unsettled_streak: %{"count" => 1}},
-          %{last_ack_message_id: 3},
           %{runaway_unsettled_streak: nil, repeated_tool_result_streak: %{"count" => 5}},
           %{runaway_unsettled_streak: nil, input_round_streak: %{"count" => 120}}
         ] do
-      assert Session.query(Session.open(Map.merge(state, patch)), :runaway_retirement) == nil
+      events =
+        Session.query(Session.open(Map.merge(state, patch)), :guard_failure_local_settlement)
+
+      kinds = for %{"type" => "session_event", "kind" => kind} <- events, do: kind
+      assert kinds == ["runtime_failure_disposed"]
     end
   end
 end

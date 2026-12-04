@@ -1,0 +1,123 @@
+// The window: the app's pages in the root (comma_app's sign-in page or its frame with the router), the window's size,
+// keys and moments told to the model, the same for the desktop window and the browser's canvas.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// A key the window took (ui::set_window_key_handler: before a page or a field) as KeyboardEvent.code with its
+// modifiers; None for a key no shortcut reads.
+pub fn key_press_of(code : Int, mods : Int) -> Option[comma_app_state::KeyPress] {
+  let name = if code == ui::key_escape {
+    "Escape"
+  } else if code >= 1000 + 97 && code <= 1000 + 122 {
+    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "Key" + upper.slice(code - 1097, code - 1096)
+  } else if code == 1000 + 44 {
+    "Comma"
+  } else if code == 1000 + 91 {
+    "BracketLeft"
+  } else if code == 1000 + 93 {
+    "BracketRight"
+  } else {
+    ""
+  }
+  if name == "" {
+    return None
+  }
+  let has = fn(bit : Int) { mods / bit % 2 == 1 }
+  Some(comma_app_state::KeyPress::{
+    code: name,
+    meta: has(ui::mod_cmd),
+    control: has(ui::mod_ctrl),
+    alt: has(ui::mod_alt),
+    shift: has(ui::mod_shift_key),
+  })
+}
+
+// The content panel's router: comma_app's own (`route_page`, the task's conversation from the model, `ChatLoaded`),
+// Home with the model's Router chat as it streams, given the window's width for its deck's first width.
+fn Bridge::route_page(self : Bridge, inner : view::View, f : comma_app::Frame) -> Unit {
+  let m = self.model
+  let home = fn() { match m.route.get() { comma_app_state::Route::Home | comma_app_state::Route::Chat(_) => true; _ => false } }
+  inner.show(home, fn(v : view::View) -> Unit {
+    let _ = v.fill()
+    comma_app::home_page(v, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true)
+  })
+  inner.show(fn() { !home() }, fn(v : view::View) -> Unit {
+    let _ = v.fill()
+    comma_app::route_page(v, f)
+  })
+}
+
+// What the person did on the pages, as the model shows it, crosses to the core through the model's `rev` (one more
+// after each `dispatch`): every change, including those a page makes with no effect (a Drive file previewed, the
+// Inbox's marks, a row deleted, its next page), reaches `Bridge::from_model` without the bridge naming the signals it
+// reads, so none waits for the next core step. A change asks for a frame and the bridge syncs before it: never inside
+// the dispatch that made the change (its effects not yet handed on), and once for all the changes before that frame.
+// A change the bridge's own `sync` made is already seen there. The desktop window, the browser page and the phone each
+// call it once on their root.
+pub fn Bridge::follow_model(self : Bridge, root : view::View) -> Unit {
+  let b = self
+  let m = self.model
+  root.reacts(fn() { m.rev.get() }, fn(rev : Int) { if rev != b.rev_seen { hostapi::request_frame() } }, at_start=false)
+  let _ = ui::on_before_frame(fn() {
+    if signals::untracked(fn() { m.rev.get() }) != b.rev_seen {
+      b.sync()
+    }
+  })
+}
+
+// The whole app in `root`: comma_app's sign-in page while signed out, else its frame with the router above, Settings
+// over it; the window's size, keys and moments told to the model.
+pub fn render_app(root : view::View, b : Bridge) -> Unit {
+  let m = b.model
+  b.sync()
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+  comma_app::follow_device_prefs(root, m)
+  // (what floats, in the window's root itself: over all of it)
+  let layer = comma_app::own_layer(root, None)
+  root.show(fn() { m.route.get() == comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
+    let _ = v.fill()
+    comma_app::login_page(v, m, layer~)
+  })
+  root.show(fn() { m.route.get() != comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
+    let _ = v.fill()
+    comma_app::app_frame(v, m, fn(inner : view::View, f : comma_app::Frame) { b.route_page(inner, f) }, traffic_lights=b.ports.traffic_lights, layer~)
+  })
+  b.follow_model(root)
+  // (the window's size: the rail and Home's folds; a resize settles after its quiet period)
+  root.reacts(fn() { ui::window_size_now() }, fn(wh : (Double, Double)) {
+    if wh.0 > 0.0 && wh.1 > 0.0 && wh != signals::untracked(fn() { m.window.get() }) {
+      let _ = m.dispatch(comma_app_state::AppAction::Resized(wh.0, wh.1, hostapi::now()))
+      ui::wake_after(comma_app_state::resize_quiet_ms + 16.0)
+    }
+  })
+}
+
+// The window's shortcuts (Cmd/Ctrl+K, Cmd+,, Cmd+B, G then C/I/T/D/P, Escape), taken before a page or a field.
+pub fn install_keys(root : view::View, b : Bridge) -> Unit {
+  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
+    match key_press_of(code, mods) {
+      None => false
+      Some(k) => {
+        let before = signals::untracked(fn() { (b.model.route.get(), b.model.settings.get(), b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
+        // (a field being typed in keeps its letters: the model reads no sequence then)
+        let typing = ui::focused_editor_in_node(root)
+        b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
+        let after = signals::untracked(fn() { (b.model.route.get(), b.model.settings.get(), b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
+        before != after
+      }
+    }
+  })
+  // (the resize's quiet period ends on the clock)
+  let _ = ui::on_before_frame(fn() {
+    if signals::untracked(fn() { b.model.resize.get() }) != comma_app_state::resize_still {
+      let _ = b.model.dispatch(comma_app_state::AppAction::Tick(hostapi::now()))
+    }
+  })
+}

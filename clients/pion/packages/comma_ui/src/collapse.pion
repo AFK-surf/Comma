@@ -1,0 +1,54 @@
+// Comma's Collapse (components/collapse/Collapse.tsx, styles.css `.collapse-*`): what it holds shown while open, its
+// content coming in from `--collapse-content-scale-hidden` (0.985), `--collapse-content-translate-y-hidden` (−4px) and
+// opacity 0 over `--collapse-content-duration` on its cubic-bezier, gone the same way; no padding on the container (its
+// GUIDE.md). A title row with a turning chevron is the usual trigger (settings sections), given here as `title`.
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "signals"
+import "view"
+
+///|
+/// The collapse content's curve (styles.css `--collapse-content-bezier-*`).
+pub fn collapse_content_ease() -> comma_tokens::Bezier {
+  comma_tokens::Bezier::{ x1: comma_tokens::css_collapse_content_bezier_x1, y1: comma_tokens::css_collapse_content_bezier_y1, x2: comma_tokens::css_collapse_content_bezier_x2, y2: comma_tokens::css_collapse_content_bezier_y2 }
+}
+
+///|
+/// Comma's collapse in `parent`: `title` (text-sm semibold `text-primary`) with a chevron (`text-quaternary`, turned
+/// half a circle while open over `--collapse-container-duration`) that opens and closes it (a disclosure button), and
+/// what `body` makes under it while `open`. The node.
+pub fn collapse_node(parent : view::View, title : () -> String, open : signals::Signal[Bool], body : (view::View) -> Unit) -> view::View {
+  parent.box(fn(c : view::View) -> Unit {
+    let _ = headless::disclosure(c, title, fn() { open.get() }, fn(_v : view::View) { open.set(!signals::untracked(fn() { open.get() })) }, fn(h : view::View, _d : headless::Disclosure) -> Unit {
+      let ease = comma_tokens::Bezier::{ x1: comma_tokens::css_collapse_container_bezier_x1, y1: comma_tokens::css_collapse_container_bezier_y1, x2: comma_tokens::css_collapse_container_bezier_x2, y2: comma_tokens::css_collapse_container_bezier_y2 }
+      let turn = eased_by(h, fn() { open.get() }, comma_tokens::css_collapse_container_duration, ease)
+      let _ = h
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
+      let _ = h.box(fn(w : view::View) -> Unit {
+        let _ = w
+        .grow(view::Live::Is(1.0))
+        .words(view::Live::By(title), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold))
+        .ink(view::Live::By(fn() { colors().text_primary }))
+      })
+      let chevron = icon_node(h, comma_icons::outlined_chevron_down_small, comma_tokens::space_2xl, fn() { colors().fg_quaternary })
+      let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turn.shown(h) }))
+      ring_node(h, ink=focus_ink_gray())
+    })
+    c.show(fn() { open.get() }, leave=comma_tokens::css_collapse_content_duration, fn(body_box : view::View) -> Unit {
+      let e = Eased::new(0.0)
+      body_box.reacts(fn() { open.get() }, fn(now : Bool) -> Unit {
+        e.go(body_box, if now { 1.0 } else { 0.0 }, comma_tokens::css_collapse_content_duration, collapse_content_ease())
+      })
+      let _ = body_box
+      .alpha(view::Live::By(fn() { let s = e.shown(body_box); comma_tokens::css_collapse_content_opacity_hidden + (1.0 - comma_tokens::css_collapse_content_opacity_hidden) * s }))
+      .scale(view::Live::By(fn() { let s = e.shown(body_box); comma_tokens::css_collapse_content_scale_hidden + (1.0 - comma_tokens::css_collapse_content_scale_hidden) * s }))
+      .offset(view::Live::By(fn() { let s = e.shown(body_box); (0.0, comma_tokens::css_collapse_content_translate_y_hidden * (1.0 - s)) }))
+      body(body_box)
+    })
+  })
+}

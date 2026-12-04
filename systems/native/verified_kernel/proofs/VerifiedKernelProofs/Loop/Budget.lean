@@ -701,18 +701,6 @@ theorem step_fact_rank {ask : Loop.Ask} {state m v : Term} :
   intro sid _ _ _
   simp only [a]
   sat_walk
-  · -- router
-    have inPhase : mkey m "phase" = b "router" := phase_of_beq (hyp% (_ == b "router") = true)
-    refine Sat.mono activation_out (fun out act internal => ?_)
-    rw [mkey_put_same] at act
-    rcases act internal with ⟨outPhase, answered⟩ | outPhase | yield
-    · right; right; right; right
-      refine ⟨outPhase, answered, fun both => ?_⟩
-      simp [a] at both
-    · left
-      rw [inRank_of outPhase, inRank_of inPhase]
-      simp (config := {decide := true}) [phaseRank]
-    · exact Or.inr (Or.inl yield)
   · -- busy
     have inPhase : mkey m "phase" = b "busy" := phase_of_beq (hyp% (_ == b "busy") = true)
     refine Sat.mono expire_out (fun out exp internal => ?_)

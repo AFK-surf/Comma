@@ -174,26 +174,12 @@ defmodule BridgeForTeams.OrgPoolCutover do
   defp check_grants(%{other_unlimited_grant_ids: []}), do: :ok
   defp check_grants(_before), do: {:skip, :other_unlimited_grant}
 
+  # `ensure_pool/3` already moved a pool that older issuers recorded on the
+  # `ba_teams_<org>` placeholder to the legacy account the org owns.
   defp align_pool(org, pool) do
-    canonical_org_account = TeamWorkspacePools.org_billing_account_id(org.id)
-
-    cond do
-      pool.org_billing_account_id == org.billing_account_id ->
-        :ok
-
-      pool.org_billing_account_id == canonical_org_account and
-          String.starts_with?(org.billing_account_id, "bridge-ba-") ->
-        # Older pool issuers derived the canonical account even for legacy organizations.
-        query!(
-          "UPDATE team_workspace_pools SET org_billing_account_id = $2, updated_at = now() WHERE org_id = $1",
-          [org.id, org.billing_account_id]
-        )
-
-        :ok
-
-      true ->
-        {:error, :pool_account_mismatch}
-    end
+    if pool.org_billing_account_id == org.billing_account_id,
+      do: :ok,
+      else: {:error, :pool_account_mismatch}
   end
 
   defp check_routing(org, pool) do

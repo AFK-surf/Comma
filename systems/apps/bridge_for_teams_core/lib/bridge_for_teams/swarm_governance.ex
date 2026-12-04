@@ -38,6 +38,9 @@ defmodule BridgeForTeams.SwarmGovernance do
   alias BridgeForTeams.{InboundPrincipals, Observability, OrgCommaAccounts, Repo}
   alias BridgeForTeams.Schema.{Organization, OrgMembership, Project, ProjectMembership, User}
 
+  # The providers whose personal accounts Salix uses only from a Swarm's lead.
+  @governed_providers ~w(feishu lark)
+
   @doc "Whether the organization's strict Agent Swarm governance is on."
   @spec strict?(Organization.t() | Ecto.UUID.t() | nil) :: boolean()
   def strict?(%Organization{strict_swarm_governance: strict}), do: strict == true
@@ -132,6 +135,33 @@ defmodule BridgeForTeams.SwarmGovernance do
       :ok
     end
   end
+
+  @doc """
+  Under strict governance, whether `user_id` may connect a Feishu or Lark
+  account to the `"standard"` Swarm `project` (`ProjectOAuthConnections`):
+  only the Swarm's lead (an explicit `"admin"` grant) may. Salix uses only a
+  lead's Feishu or Lark connection (`SalixAgent.SwarmGovernance.lead_binding?/2`),
+  so a connection by anyone else, an org `owner` included, could never be
+  used. `{:error, :swarm_lead_required}` for them; `:ok` for any other
+  provider, a `"cxo"` Swarm, or an organization with the switch off.
+  """
+  @spec ensure_account_connector(Project.t(), Ecto.UUID.t() | nil, String.t()) ::
+          :ok | {:error, :swarm_lead_required}
+  def ensure_account_connector(%Project{kind: "standard"} = project, user_id, provider)
+      when provider in @governed_providers do
+    cond do
+      not strict?(project.org_id) -> :ok
+      lead_grant?(project.id, user_id) -> :ok
+      true -> {:error, :swarm_lead_required}
+    end
+  end
+
+  def ensure_account_connector(_project, _user_id, _provider), do: :ok
+
+  defp lead_grant?(project_id, user_id) when is_binary(user_id) and user_id != "",
+    do: match?({:ok, "admin"}, BridgeForTeams.Memberships.project_grant(project_id, user_id))
+
+  defp lead_grant?(_project_id, _user_id), do: false
 
   @doc """
   Whether an org role alone makes its holder an admin of every `"standard"`

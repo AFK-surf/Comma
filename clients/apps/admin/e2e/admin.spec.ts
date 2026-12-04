@@ -765,7 +765,9 @@ test("⌘K finds an account by email and opens its page", async ({ page }) => {
   ).toBeVisible();
 
   await page.keyboard.press("ControlOrMeta+k");
-  const search = page.getByRole("combobox", { name: "Search accounts" });
+  const search = page.getByRole("combobox", {
+    name: "Search accounts and Organizations",
+  });
   await expect(search).toBeFocused();
   await search.fill("owner@");
   const result = page.getByRole("option", { name: /owner@example\.com/ });
@@ -780,8 +782,10 @@ test("⌘K finds an account by email and opens its page", async ({ page }) => {
   ).toBeVisible();
 
   // The sidebar opens the same search, and it also goes to sections.
-  await page.getByRole("button", { name: "Search accounts" }).click();
-  await page.getByRole("combobox", { name: "Search accounts" }).fill("guest");
+  await page.getByRole("button", { name: "Search accounts and Organizations" }).click();
+  await page
+    .getByRole("combobox", { name: "Search accounts and Organizations" })
+    .fill("guest");
   await page.getByRole("option", { name: "Guest mode" }).click();
   await expect(
     page.getByRole("heading", { name: "Guest mode", level: 1 })

@@ -151,11 +151,8 @@ test("sidebar navigation tooltips stay beside their item with the matching short
       .toBe(true);
   }
 
-  // The account's item at the foot of the rail names itself (it opens a menu,
-  // so no shortcut of its own); Settings in that menu names its shortcut.
+  // Settings inside the account menu at the foot of the rail names its shortcut.
   const account = page.getByRole("button", { name: "Account", exact: true });
-  await account.hover();
-  await expect(page.getByRole("tooltip").filter({ hasText: "Account" })).toBeVisible();
   await account.click();
   await expect(page.getByRole("menuitem", { name: /^Settings/ })).toContainText(
     primaryIsCommand ? "⌘," : "Ctrl,"

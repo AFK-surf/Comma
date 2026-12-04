@@ -202,7 +202,10 @@ test("a failed preparation leaves known properties usable while history loads", 
     expect(stub.taskDetailRequestCount).toBe(1);
 
     stub.releaseDelayedTaskDetail();
-    await expect(page.getByText(history, { exact: true })).toBeVisible();
+    // The review banner above offers the same reply as an editable draft.
+    await expect(
+      page.getByTestId("chat-latest-turn").getByText(history, { exact: true })
+    ).toBeVisible();
     await expectManualDoneChoice(properties, true);
     await expect(
       page.getByRole("status", { name: "Loading task history…" })
@@ -506,8 +509,9 @@ test("a prepared task shows recent content immediately while the runtime detail 
     const clickedAt = Date.now();
     await card.click();
     await stub.waitForDelayedTaskDetail();
+    const latestTurn = page.getByTestId("chat-latest-turn");
     await expect(
-      page.getByText("Prepared task update 96", { exact: true })
+      latestTurn.getByText("Prepared task update 96", { exact: true })
     ).toBeVisible();
     const clickToContentMs = Date.now() - clickedAt;
     expect(clickToContentMs).toBeLessThan(500);
@@ -523,7 +527,7 @@ test("a prepared task shows recent content immediately while the runtime detail 
     );
     stub.releaseDelayedTaskDetail();
     await expect(
-      page.getByText("Prepared task update 96", { exact: true })
+      latestTurn.getByText("Prepared task update 96", { exact: true })
     ).toBeVisible();
     expect(stub.taskPreparationRequestCount).toBe(1);
   } finally {

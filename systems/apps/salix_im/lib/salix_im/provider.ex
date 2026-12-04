@@ -10,7 +10,10 @@ defmodule SalixIM.Provider do
   downloads (Slack through router-bound connects), plus the whole Feishu and
   Lark cloud-document and Minutes surface. A current Task execution scope can
   also expose its exact granted IM writes. Both discovery and dispatch
-  validate that scope; every other role sees no external provider.
+  validate that scope; every other role sees no external provider. A Group
+  without a Feishu or Lark bot whose member signed in with the
+  organization's app also has that member's connect (`feishu-member`,
+  `lark-member`), derived here and never stored.
 
   This module is the public provider-tool facade. Concrete provider manuals and
   outbound transports live in `SalixIM.Provider.*` modules.
@@ -20,8 +23,21 @@ defmodule SalixIM.Provider do
 
   alias SalixIM.Provider.{Feishu, Internal, Manuals, OperationRegistry, Slack, Telegram, WeChat}
   alias SalixIM.{GroupDirectory, ProviderConnects}
+  alias SalixStore.PrivacyCftBindings
 
   @internal_connect_id "internal"
+  @privacy_purpose "privacy_cft_worker"
+
+  # A Group without a Feishu or Lark bot whose member signed in with the
+  # organization's own app (a Team Workspace) has a member connect,
+  # `<provider>-member`: derived on each read from that sign-in, never
+  # stored, and never in `SalixIM.ProviderConnects`. It acts only as that
+  # member (`SalixIM.Provider.LarkSuite.API` refuses it any app identity) and
+  # runs only `OperationRegistry.member_api_names/1`.
+  @member_account_ports %{
+    "feishu" => SalixIM.Ports.FeishuUserAccounts,
+    "lark" => SalixIM.Ports.LarkUserAccounts
+  }
 
   # Role-based access remains separate from the exact Task execution scope.
   # Workers see every provider that has an operation they may call; WeChat,
@@ -55,12 +71,14 @@ defmodule SalixIM.Provider do
       requests = SalixIM.TaskExecution.requests(scope, context)
 
       with {:ok, connects} <- list_connects_in_scope(scope, requests) do
+        members = for %{"member_only" => true, "provider" => provider} <- connects, do: provider
+
         manuals =
           connects
           |> Enum.map(& &1["provider"])
           |> Enum.uniq()
           |> Enum.flat_map(fn provider ->
-            case manual_with_requests(provider, scope, requests) do
+            case manual_with_requests(provider, scope, requests, provider in members) do
               {:ok, manual} -> [{provider, manual}]
               _ -> []
             end
@@ -100,11 +118,59 @@ defmodule SalixIM.Provider do
           end
         end)
 
-      {:ok, Enum.uniq_by(delegated ++ [internal_connect() | connects], & &1["connect_id"])}
+      members =
+        for provider <- Map.keys(@member_account_ports),
+            {:ok, _connect} <- [member_connect(scope, provider)],
+            do: %{
+              "connect_id" => member_connect_id(provider),
+              "provider" => provider,
+              "member_only" => true
+            }
+
+      {:ok,
+       Enum.uniq_by(delegated ++ [internal_connect() | connects] ++ members, & &1["connect_id"])}
     end
   end
 
   defp internal_connect, do: %{"connect_id" => @internal_connect_id, "provider" => "internal"}
+
+  defp member_connect_id(provider), do: provider <> "-member"
+
+  # The member connect of `provider` the Agent of `scope` may use: the Group
+  # has no stored connect of the provider (deleted ones aside), the Agent
+  # would see a Group connect of it (the Router or a Worker), and the Group
+  # has a member's sign-in with the organization's app. Who may act as the
+  # member is decided when the call resolves their token.
+  defp member_connect(scope, provider) do
+    with {:ok, port} <- Map.fetch(@member_account_ports, provider),
+         true <- external_provider_visible?(scope, provider),
+         {:ok, group} <- GroupDirectory.get_group(scope.group_id, scope.tenant_id),
+         true <- group_connect_agent?(scope, group),
+         {:ok, []} <- ProviderConnects.list_group_im_connects(scope.group_id, provider),
+         true <- port.member_connect?(scope.group_id) do
+      {:ok,
+       %{
+         "connect_id" => member_connect_id(provider),
+         "provider" => provider,
+         "group_id" => scope.group_id,
+         "tenant_id" => scope.tenant_id,
+         "status" => "connected",
+         "member_only" => true
+       }}
+    else
+      _none -> {:error, :not_found}
+    end
+  end
+
+  # As `SalixIM.ProviderConnects` shows a Group's Feishu or Lark connect:
+  # to its Router and to its Workers.
+  defp group_connect_agent?(%{agent: %{"role" => "worker"}}, _group), do: true
+
+  defp group_connect_agent?(%{agent_id: agent_id}, %{"router_agent_id" => router_agent_id})
+       when is_binary(agent_id) and agent_id != "",
+       do: agent_id == router_agent_id
+
+  defp group_connect_agent?(_scope, _group), do: false
 
   @doc "Providers with group-owned operations that do not require a selected connect."
   def group_providers(agent_id) do
@@ -138,7 +204,33 @@ defmodule SalixIM.Provider do
     end
   end
 
-  defp manual_with_requests(platform, scope, requests) do
+  defp manual_with_requests(platform, scope, requests),
+    do:
+      manual_with_requests(
+        platform,
+        scope,
+        requests,
+        Map.has_key?(@member_account_ports, platform) and
+          match?({:ok, _}, member_connect(scope, platform))
+      )
+
+  # A provider served only by its member connect lists only the member's
+  # operations.
+  defp manual_with_requests(platform, scope, requests, true) do
+    with {:ok, manual} <- manual_with_requests(platform, scope, requests, false) do
+      names = OperationRegistry.member_api_names(platform)
+
+      {:ok,
+       manual
+       |> Map.update("apis", [], fn apis -> Enum.filter(apis, &(&1["name"] in names)) end)
+       |> Map.put(
+         "member_connect",
+         "This Group has no #{platform} bot. Connect #{member_connect_id(platform)} acts only as the member who signed in, for the operations listed here, and has no app identity."
+       )}
+    end
+  end
+
+  defp manual_with_requests(platform, scope, requests, false) do
     granted =
       requests
       |> Enum.filter(&(&1["provider"] == platform))
@@ -304,7 +396,7 @@ defmodule SalixIM.Provider do
       SalixAgent.DeliveryTelemetry.identity(
         scope.agent_id,
         context["session_id"],
-        context["source_message_id"]
+        SalixStore.ActingPerson.source_message_id(context)
       )
       |> Map.merge(%{
         tool_key: SalixAgent.DeliveryTelemetry.source_key(args["tool_call_id"]),
@@ -331,18 +423,35 @@ defmodule SalixIM.Provider do
   end
 
   @doc """
+  The activation's passive sources: staged `no_wake` inputs that rode in
+  with another input that woke the activation, such as a finished meeting's
+  `meeting.completed` context (`SalixAgent.InternalSession.passive_source_ids/2`).
+  They ask for nothing, so they neither grant nor restrict what the
+  activation may do. Only a Router or Session tool call names them; a CMFT
+  call names none.
+  """
+  @spec passive_source_ids(map()) :: [String.t()]
+  def passive_source_ids(context) when is_map(context) do
+    (context["passive_source_message_ids"] || context[:passive_source_message_ids])
+    |> List.wrap()
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+  end
+
+  def passive_source_ids(_context), do: []
+
+  @doc """
   The origin a send without an explicit destination defaults to: the
   `"reply_origin"` of a call that bound the acting person apart (the CMFT MCP
   gateway; `nil` when its reply sources name no single destination, so the
-  caller must name one), else the turn's `"trusted_origin"`. Never use it to
-  decide whom a call acts for: that is `"trusted_origin"`.
+  caller must name one), else the origin the call acts for
+  (`SalixStore.ActingPerson`). Never use it to decide whom a call acts for.
   """
   def reply_origin do
     context = current_tool_context()
 
     if Map.has_key?(context, "reply_origin"),
       do: context["reply_origin"],
-      else: context["trusted_origin"]
+      else: SalixStore.ActingPerson.origin(context)
   end
 
   defp with_tool_context(tool_context, fun) do
@@ -486,7 +595,9 @@ defmodule SalixIM.Provider do
            end),
          :ok <- triage_slack_read_source_fence(provider, api, connect) do
       case fun.(connect) do
-        {:ok, _sent} = result ->
+        {:ok, sent} = result ->
+          SalixIM.LarkSuiteProgressCard.record_outbound(scope, connect, api, params, sent)
+
           SalixIM.QQTiming.measure("platform_message_record", fn ->
             SalixIM.PlatformMessage.record_success(result, scope, connect, api, params)
           end)
@@ -498,6 +609,181 @@ defmodule SalixIM.Provider do
   end
 
   defp external_connect(scope, connect_id, provider, api, params) do
+    case privacy_connect(scope, connect_id, provider, api, params) do
+      :not_privacy -> group_external_connect(scope, connect_id, provider, api, params)
+      result -> result
+    end
+  end
+
+  defp group_external_connect(scope, connect_id, provider, api, params) do
+    with true <- Map.has_key?(@member_account_ports, provider),
+         true <- connect_id == member_connect_id(provider),
+         {:ok, connect} <- member_connect(scope, provider) do
+      member_operation(scope, connect, provider, api)
+    else
+      _stored -> stored_external_connect(scope, connect_id, provider, api, params)
+    end
+  end
+
+  # ---- the privacy bot (`SalixAgent.PrivacyCftPolicy`) ----
+  #
+  # A Feishu or Lark call of a privacy chat's Worker, or of any Agent of a
+  # `privacy` Group, runs only through the Worker's own connect
+  # (`SalixStore.PrivacyCftBindings.worker_scope/1`), and only:
+  #
+  #   * `get_chat_history` of its own chat, as the bot;
+  #   * in an internal private chat (the scope and the chat's binding both
+  #     say `chat_type` `p2p` and `external: false`), the read-only operations
+  #     of `OperationRegistry.privacy_readonly_api_names/1`, as the person the
+  #     call acts for, with their own read-only sign-in. The connect is made
+  #     here, in memory, as a member connect (`member_only`): it carries no
+  #     app identity, so `SalixIM.Provider.LarkSuite.API` gives it no app
+  #     token. The sign-in is read by its fixed id for that person only
+  #     (`Salix.Bindings.IMUserAccounts`); without one the call is refused
+  #     with the step that signs them in (`privacy_im.sign_in`).
+  #
+  # Every other operation is refused, whatever the Agent's tool policy says.
+  defp privacy_connect(scope, connect_id, provider, api, params)
+       when is_map_key(@member_account_ports, provider) do
+    if privacy_agent?(scope) do
+      with {:ok, worker} <- privacy_worker_scope(scope, connect_id, provider) do
+        cond do
+          api == provider <> ".get_chat_history" ->
+            if text(params["chat_id"]) == worker["chat_id"],
+              do: stored_external_connect(scope, connect_id, provider, api, params),
+              else: privacy_refused(api)
+
+          api in OperationRegistry.privacy_readonly_api_names(provider) ->
+            personal_connect(scope, worker, provider)
+
+          true ->
+            privacy_refused(api)
+        end
+      end
+    else
+      :not_privacy
+    end
+  end
+
+  # A privacy Group has only Feishu and Lark connects; its Worker calls no
+  # other provider.
+  defp privacy_connect(%{agent: %{"purpose" => @privacy_purpose}}, _connect, _provider, api, _),
+    do: privacy_refused(api)
+
+  defp privacy_connect(_scope, _connect_id, _provider, _api, _params), do: :not_privacy
+
+  defp privacy_agent?(%{agent: %{"purpose" => @privacy_purpose}}), do: true
+
+  defp privacy_agent?(scope) do
+    match?(
+      {:ok, %{"project_kind" => "privacy"}},
+      GroupDirectory.get_group(scope.group_id, scope.tenant_id)
+    )
+  end
+
+  defp privacy_worker_scope(scope, connect_id, provider) do
+    case PrivacyCftBindings.worker_scope(scope.agent_id) do
+      {:ok,
+       %{
+         "agent_id" => agent_id,
+         "group_id" => group_id,
+         "provider" => ^provider,
+         "connect_id" => ^connect_id
+       } = worker}
+      when agent_id == scope.agent_id and group_id == scope.group_id ->
+        {:ok, worker}
+
+      _none ->
+        {:error, "connect not found"}
+    end
+  end
+
+  defp privacy_refused(api),
+    do: {:error, "#{api} is not available to the privacy bot"}
+
+  defp personal_connect(scope, worker, provider) do
+    with :ok <- private_chat(worker),
+         {:ok, _connect} <-
+           baseline_external_connect(
+             scope,
+             worker["connect_id"],
+             provider,
+             provider <> ".fetch_doc"
+           ),
+         {:ok, alias_name} <- personal_sign_in(scope, worker, provider) do
+      {:ok,
+       %{
+         "connect_id" => worker["connect_id"],
+         "provider" => provider,
+         "group_id" => scope.group_id,
+         "tenant_id" => scope.tenant_id,
+         "status" => "connected",
+         "member_only" => true,
+         "member_alias" => alias_name,
+         "privacy_sign_in" => true
+       }}
+    end
+  end
+
+  # The Worker's scope and the chat's binding both name an internal private
+  # chat. Anything else, a missing `chat_type` too, is refused.
+  defp private_chat(%{"chat_type" => "p2p", "external" => false} = worker) do
+    case PrivacyCftBindings.get(worker["group_id"], worker["connect_id"], worker["chat_id"]) do
+      {:ok, %{"chat_type" => "p2p", "external" => false}} -> :ok
+      _other -> private_chat(nil)
+    end
+  end
+
+  defp private_chat(_worker),
+    do:
+      {:error,
+       "the person's own documents are read only in a private chat of a member of the organization with the bot"}
+
+  # The person's own read-only sign-in, read for the person the call acts for
+  # through this connect only.
+  defp personal_sign_in(scope, worker, provider) do
+    acting = %{
+      "trusted_origin" => SalixStore.ActingPerson.origin(current_tool_context()),
+      "connect_id" => worker["connect_id"],
+      "group_id" => scope.group_id
+    }
+
+    case Map.fetch!(@member_account_ports, provider).list(scope.group_id, acting) do
+      {:ok, [%{"alias" => alias_name, "status" => status}]}
+      when is_binary(alias_name) and status in ["active", nil] ->
+        {:ok, alias_name}
+
+      {:ok, [_expired]} ->
+        {:error, sign_in_step(provider, "Their read-only sign-in expired or was revoked.")}
+
+      {:ok, _none} ->
+        {:error,
+         sign_in_step(provider, "The person has not signed in to read their own documents.")}
+
+      {:error, _reason} ->
+        {:error, "the person's sign-in could not be read now; try again"}
+    end
+  end
+
+  defp sign_in_step(provider, why),
+    do:
+      why <>
+        " Call privacy_im.sign_in with action start, send the person the link to confirm in " <>
+        if(provider == "lark", do: "Lark", else: "Feishu") <>
+        ", then call it with action status, and read again. Nothing is read as the bot."
+
+  defp text(value) when is_binary(value), do: String.trim(value)
+  defp text(_value), do: ""
+
+  defp member_operation(scope, connect, provider, api) do
+    with :ok <- external_operation_fence(scope, provider, api) do
+      if api in OperationRegistry.member_api_names(provider),
+        do: {:ok, connect},
+        else: {:error, "#{api} is not available through #{member_connect_id(provider)}"}
+    end
+  end
+
+  defp stored_external_connect(scope, connect_id, provider, api, params) do
     baseline = baseline_external_connect(scope, connect_id, provider, api)
 
     case baseline do

@@ -58,7 +58,7 @@ defmodule SalixAgent.DailyBriefToolsTest do
 
     assert DailyBriefTools.set_time(%{"brief" => "mine", "time" => "08:30"}, %{
              agent_id: "router",
-             trusted_origin: origin
+             acting: {:person, origin, nil}
            }) == ~s({"brief":"mine","time":"08:30"})
 
     assert_received {:set_time, "group", ^origin, "mine", "08:30"}
@@ -70,7 +70,7 @@ defmodule SalixAgent.DailyBriefToolsTest do
 
       assert DailyBriefTools.set_time(%{"brief" => "mine", "time" => "08:30"}, %{
                agent_id: "router",
-               trusted_origin: origin
+               acting: {:person, origin, nil}
              }) == ~s({"brief":"mine","time":"08:30"})
 
       assert_received {:set_time, "group", ^origin, "mine", "08:30"}
@@ -82,7 +82,7 @@ defmodule SalixAgent.DailyBriefToolsTest do
     assert_raise RuntimeError, ~r/requester_ambiguous/, fn ->
       DailyBriefTools.set_time(%{"brief" => "mine", "time" => "07:00"}, %{
         agent_id: "router",
-        trusted_origin: ann,
+        acting: :unnamed,
         trusted_origins: [ann, ben]
       })
     end
@@ -95,7 +95,7 @@ defmodule SalixAgent.DailyBriefToolsTest do
     assert_raise RuntimeError, ~r/requester_ambiguous/, fn ->
       DailyBriefTools.set_time(%{"brief" => "team", "time" => "07:00"}, %{
         agent_id: "router",
-        trusted_origin: alice,
+        acting: :unnamed,
         trusted_origins: [bob, alice]
       })
     end
@@ -105,7 +105,7 @@ defmodule SalixAgent.DailyBriefToolsTest do
 
   test "a requester changes the channels and projects of their own brief" do
     origin = %{"provider" => "slack", "provider_context" => %{"user_id" => "U1"}}
-    ctx = %{agent_id: "router", trusted_origin: origin}
+    ctx = %{agent_id: "router", acting: {:person, origin, nil}}
 
     assert DailyBriefTools.set_channel(%{"channel" => "#ops", "mode" => "follow_with_bots"}, ctx) =~
              ~s("main_channels":["#ops"])

@@ -1,0 +1,125 @@
+// Comma's Input (components/input/InputBase.tsx) and a TextArea in the same field look: `rounded-md bg-primary
+// shadow-xs ring-1 ring-primary ring-inset`; focused `ring-2 ring-border-brand shadow-focus-brand-shadow-xs`; invalid
+// `ring-error`, focused `ring-2 ring-error-solid shadow-focus-error-shadow-xs`; disabled `bg-disabled opacity-60`. Its
+// words are the framework's field (typing, the input method, selection, undo, Enter).
+
+import "comma_icons"
+import "comma_tokens"
+import "halt"
+import "mbt_compat"
+import "ui"
+import "view"
+
+///|
+/// Comma's input in `parent` editing `field`, of `size` (sm `min-h-9 px-3 py-2`, md `min-h-10 px-3.5 py-2`, its words
+/// text-sm `text-primary`, `placeholder:text-placeholder`); `leading` / `trailing` icons (`text-quaternary`, sm 16 at
+/// `left-3`, md 20 at `left-3.5`, the words moved to `pl-9` / `pl-10`); `lines` > 1 a text area of that many lines;
+/// Enter gives its words to `submitted` (single line). The field's node.
+pub fn input_node(
+  parent : view::View,
+  field : ui::Field,
+  placeholder~ : String = "",
+  label~ : String = "",
+  size~ : ControlSize = ControlSize::ControlMd,
+  leading? : comma_icons::Icon,
+  trailing? : comma_icons::Icon,
+  lines~ : Int = 1,
+  invalid~ : () -> Bool = fn() { false },
+  disabled~ : () -> Bool = fn() { false },
+  edited~ : (String) -> Unit = fn(_s : String) { () },
+  submitted~ : (String) -> Unit = fn(_s : String) { () },
+) -> view::View {
+  let sm = size == ControlSize::ControlSm
+  let height = if sm { tw(9.0) } else { tw(10.0) }
+  let px = if sm { tw(3.0) } else { tw(3.5) }
+  let icon_side = if sm { tw(4.0) } else { tw(5.0) }
+  let icon_room = if sm { tw(9.0) } else { tw(10.0) }
+  let typed : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
+  let _ = parent.box(fn(f : view::View) -> Unit {
+    let writing = fn() {
+      match typed.v {
+        Some(t) => t.focused() && !disabled()
+        None => false
+      }
+    }
+    let _ = f
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(if lines > 1 { view::Along::Start } else { view::Along::Middle })))
+    .min_height(view::Live::Is(Some(height)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .alpha(view::Live::By(fn() { if disabled() { 0.6 } else { 1.0 } }))
+    face(
+      f,
+      fn() { comma_tokens::radius_md },
+      fn() { let c = colors(); if disabled() { c.bg_disabled } else { c.bg_primary } },
+      edge=fn() {
+        let c = colors()
+        match (invalid(), writing()) {
+          (true, true) => (2.0, c.border_error_solid)
+          (true, false) => (comma_tokens::border_width_default, c.border_error)
+          (false, true) => (2.0, c.border_brand)
+          (false, false) => (comma_tokens::border_width_default, c.border_primary)
+        }
+      },
+      shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+    )
+    // (focused: the 4px focus ring round it, brand or error)
+    let _ = f.ring(view::Live::By(fn() {
+      if writing() { (focus_ring_width(), 0.0, if invalid() { focus_ink_error() } else { focus_ink_brand() }) } else { (0.0, 0.0, 0L) }
+    }))
+    let side_icon = fn(i : comma_icons::Icon, at_start : Bool) -> Unit {
+      let _ = f.box(fn(s : view::View) -> Unit {
+        let edges = if at_start { (Some(px), Some(0.0), None, Some(0.0)) } else { (None, Some(0.0), Some(px), Some(0.0)) }
+        let _ = s.over(view::Live::Is(true), edges=edges).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = icon_node(s, i, icon_side, fn() { colors().text_quaternary })
+      })
+    }
+    match leading {
+      Some(i) => side_icon(i, true)
+      None => ()
+    }
+    match trailing {
+      Some(i) => side_icon(i, false)
+      None => ()
+    }
+    let pl = match leading { Some(_) => icon_room; None => px }
+    let pr = match trailing { Some(_) => icon_room; None => px }
+    let _ = f.box(fn(inner : view::View) -> Unit {
+      let _ = inner
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .basis(view::Live::Is(Some(0.0)))
+      .min_width(view::Live::Is(Some(0.0)))
+      .padding(view::Live::Is((pl, tw(2.0), pr, tw(2.0))))
+      let t = ui::field(
+        inner,
+        field,
+        placeholder=placeholder,
+        label=label,
+        min_lines=lines,
+        max_lines=if lines > 1 { lines * 4 } else { 1 },
+        enter_sends=lines == 1,
+        edited=edited,
+        submitted=submitted,
+        size_by=fn() { comma_tokens::type_small.size },
+        line=comma_tokens::type_small.line,
+        colors_by=fn() {
+          let c = colors()
+          (if disabled() { c.text_disabled } else { c.text_primary }, c.text_placeholder, c.fg_brand_primary)
+        },
+      )
+      let _ = t.grow(view::Live::Is(1.0))
+      typed.v = Some(t)
+    })
+  })
+  match typed.v {
+    Some(t) => t
+    None => halt::saying("comma_ui.input_node: its field was not made")
+  }
+}
+
+///|
+/// A text area in Comma's field look: `input_node` of `lines` lines (3 by default), its words wrapping.
+pub fn text_area_node(parent : view::View, field : ui::Field, placeholder~ : String = "", label~ : String = "", lines~ : Int = 3, invalid~ : () -> Bool = fn() { false }, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  input_node(parent, field, placeholder=placeholder, label=label, lines=lines, invalid=invalid, disabled=disabled)
+}

@@ -1,0 +1,13 @@
+// Tailwind's numeric steps as Comma's classes use them (`h-9`, `px-3`, `size-5`): n × `--spacing`, 0.25rem at the
+// 16px root (styles.css pins it to 4px for icon slots: `.comma-icon-slot, [data-comma-icon] { --spacing: 4px }`).
+// A component's arbitrary value (`px-[14px]`, `rounded-[5px]`) is written where it is used, with its source.
+
+///|
+/// Tailwind's `--spacing` in px.
+pub let tw_unit : Double = 4.0
+
+///|
+/// Tailwind step `n` (`h-9` → tw(9.0) = 36).
+pub fn tw(n : Double) -> Double {
+  n * tw_unit
+}

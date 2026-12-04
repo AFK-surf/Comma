@@ -583,10 +583,11 @@ defmodule KernelAgentTest do
   # A crashed model call is lost, as in production: the kernel records the
   # failure at the round's transcript position, and the session idles
   # instead of sending the same request again. The next input processes the
-  # session again: the failed turn runs first, then the new input.
+  # session again: it joins the failed turn's activation, and one round
+  # answers both.
   @tag :capture_log
   test "a crashed model call is recorded, and the next input runs again", ctx do
-    Script.push(ctx.llm, [fn _ -> raise "provider client crashed" end, echo(), echo()])
+    Script.push(ctx.llm, [fn _ -> raise "provider client crashed" end, echo()])
 
     agent = start(ctx)
     assert :committed = KernelAgent.send(agent, "alice", "hello")
@@ -600,12 +601,14 @@ defmodule KernelAgentTest do
     assert :committed = KernelAgent.send(agent, "alice", "again")
     :ok = Session.await_idle(agent)
 
-    assert [_crashed, retried, next] = Script.requests(ctx.llm)
-    assert user_texts(retried) == ["[conversation alice] hello"]
-    assert List.last(user_texts(next)) == "[conversation alice] again"
+    assert [_crashed, retried] = Script.requests(ctx.llm)
 
-    assert [%{"text" => "hi alice"}, %{"text" => "hi alice"}] =
-             KernelAgent.messages(ctx.root, "alice")
+    assert user_texts(retried) == [
+             "[conversation alice] hello",
+             "[conversation alice] again"
+           ]
+
+    assert [%{"text" => "hi alice"}] = KernelAgent.messages(ctx.root, "alice")
   end
 
   defp wait_open(gate) do

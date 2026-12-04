@@ -179,11 +179,13 @@ defmodule CommaWeb.StationsTest do
       tool_call_id: "call_station_1",
       tenant_id: f.tenant,
       group_id: f.group,
-      trusted_origin: %{
-        "provider" => "internal",
-        "conversation_id" => "conv_station",
-        "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "conversation_id" => "conv_station",
+           "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
+         }, nil}
     }
   end
 
@@ -238,7 +240,7 @@ defmodule CommaWeb.StationsTest do
     assert body["context"]["conversation"] == "conv_station"
     assert body["context"]["user_id"] == f.owner["id"]
     refute Map.has_key?(body["args"], "cwd")
-    anonymous = Map.delete(worker, :trusted_origin)
+    anonymous = Map.put(worker, :acting, :none)
 
     assert {:error, :requester_required} =
              Stations.call(anonymous, @station, "exec", %{"command" => "id"})
@@ -320,7 +322,7 @@ defmodule CommaWeb.StationsTest do
 
     settle_receive({:station_task_delivery, ^worker, worker_payload})
     worker_ctx = task_context(f, worker, worker_payload)
-    assert SalixAgent.Principal.from_origin(worker_ctx.trusted_origin) == nil
+    assert SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(worker_ctx)) == nil
 
     stub_gateway(&Req.Test.json(&1, %{"ok" => true, "result" => %{"stdout" => "task"}}))
 
@@ -393,9 +395,8 @@ defmodule CommaWeb.StationsTest do
       tenant_id: f.tenant,
       group_id: f.group,
       session_id: payload[:session_id],
-      trusted_origin: origin,
-      source_message_id: origin["source_message_id"],
-      source_message_ids: [origin["source_message_id"]]
+      source_message_ids: [origin["source_message_id"]],
+      acting: {:person, origin, origin["source_message_id"]}
     }
   end
 
@@ -464,7 +465,7 @@ defmodule CommaWeb.StationsTest do
     assert Stations.call(ctx(f, f.owner), other, "exec", %{"command" => "id"}) ==
              {:error, :station_not_found}
 
-    agent_turn = put_in(ctx(f, f.owner), [:trusted_origin, "principal_ref"], nil)
+    agent_turn = put_in(ctx(f, f.owner), [:acting, Access.elem(1), "principal_ref"], nil)
 
     assert Stations.call(agent_turn, @station, "exec", %{"command" => "id"}) ==
              {:error, :requester_required}
@@ -480,7 +481,7 @@ defmodule CommaWeb.StationsTest do
     on_exit(fn -> SystemsRuntime.delete_env(:salix_agent, :stations) end)
 
     unlinked_chat_user =
-      put_in(ctx(f, f.owner), [:trusted_origin, "principal_ref"], %{
+      put_in(ctx(f, f.owner), [:acting, Access.elem(1), "principal_ref"], %{
         "connect_id" => "con_feishu",
         "subject_id" => "ou_unlinked"
       })
@@ -506,7 +507,7 @@ defmodule CommaWeb.StationsTest do
     outsider =
       put_in(
         %{ctx(f, f.owner) | tenant_id: tenant["tenant_id"], group_id: group["group_id"]},
-        [:trusted_origin, "principal_ref"],
+        [:acting, Access.elem(1), "principal_ref"],
         %{"connect_id" => "con_slack", "subject_id" => "U_OUTSIDE"}
       )
 
@@ -564,7 +565,7 @@ defmodule CommaWeb.StationsTest do
     stub_gateway(&Req.Test.json(&1, %{"ok" => true, "result" => %{"entries" => []}}))
 
     slack =
-      put_in(ctx(f, f.owner), [:trusted_origin, "principal_ref"], %{
+      put_in(ctx(f, f.owner), [:acting, Access.elem(1), "principal_ref"], %{
         "connect_id" => "con_slack",
         "subject_id" => "U123"
       })
@@ -685,7 +686,7 @@ defmodule CommaWeb.StationsTest do
 
   defp sender(f, app, open_id) do
     %{ctx(f, f.owner) | tenant_id: app.tenant, group_id: app.group}
-    |> put_in([:trusted_origin, "principal_ref"], %{
+    |> put_in([:acting, Access.elem(1), "principal_ref"], %{
       "connect_id" => app.connect,
       "subject_id" => open_id
     })

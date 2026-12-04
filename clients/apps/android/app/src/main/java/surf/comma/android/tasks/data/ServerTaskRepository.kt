@@ -276,6 +276,7 @@ class ServerTaskRepository internal constructor(
                 host = item.optJSONObject("host")?.let { readHost(it, item.optString("workspaceId")) },
                 unsupported = wireStrings(item.optJSONArray("unsupported")).toSet(),
                 together = together,
+                togetherCount = item.optInt("togetherCount"),
                 groupId = itemGroup.takeIf(String::isNotEmpty))
         }
         return Listed(tasks, json.optBoolean("hasMore"), workspaces, json.optString("source"), json.optLong("lastSyncedAt"),
@@ -488,5 +489,6 @@ internal fun taskSummaryOf(row: JSONObject): TaskSummary? {
         archivedFrom = row.optString("archived_from_bucket").takeIf(String::isNotEmpty)?.let(TaskStatusBucket::of),
         changedAt = wireMillis(row.optLong("updated_at")),
         together = wireStrings(row.optJSONArray("together")),
+        togetherCount = row.optInt("together_count"),
         groupId = row.optString("group_id").takeIf(String::isNotEmpty))
 }

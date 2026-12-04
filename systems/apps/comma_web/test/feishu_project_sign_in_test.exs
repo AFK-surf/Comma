@@ -514,7 +514,7 @@ defmodule CommaWeb.FeishuProjectSignInTest do
         tool_call_id: tool_call_id,
         group_id: group(c),
         tenant_id: tenant(c),
-        trusted_origin: origin
+        acting: {:person, origin, nil}
       }
     )
   end

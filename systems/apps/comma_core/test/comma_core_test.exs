@@ -613,6 +613,48 @@ defmodule CommaCoreTest do
     end
 
     @impl true
+    def suggestion_target(_workspace, conversation_id, _opts) do
+      case get({:suggestion_target, conversation_id}) do
+        nil ->
+          all = get({:messages, conversation_id}, [])
+          window = Enum.take(all, -50)
+
+          case List.last(window) do
+            %{"message_id" => id} = last ->
+              first_seq = window |> List.first() |> Map.get("seq")
+              has_older = length(all) > length(window)
+
+              {:ok,
+               %{
+                 status: :ready,
+                 target_message_id: id,
+                 target_seq: last["seq"],
+                 messages: window,
+                 first_seq: first_seq,
+                 has_older: has_older
+               }}
+
+            _other ->
+              {:ok,
+               %{
+                 status: :ready,
+                 target_message_id: nil,
+                 target_seq: nil,
+                 messages: [],
+                 first_seq: nil,
+                 has_older: false
+               }}
+          end
+
+        result ->
+          result
+      end
+    end
+
+    def put_suggestion_target(conversation_id, result),
+      do: put({:suggestion_target, conversation_id}, result)
+
+    @impl true
     def list_agent_skills(_workspace), do: {:ok, %{"skills" => []}}
 
     @impl true
@@ -1362,6 +1404,45 @@ defmodule CommaCoreTest do
              })
   end
 
+  test "Task list hides report_to parent_task Worker child Tasks while keeping router-reported children and direct reads" do
+    {user, workspace, session} = setup_user_workspace("child-task-list@example.com")
+    group_id = workspace["default_group_id"]
+
+    parent = RuntimeFake.put_conversation(workspace, %{"title" => "Parent Task"})
+    parent_id = parent["conversation_id"]
+
+    hidden_child =
+      RuntimeFake.put_conversation(workspace, %{
+        "title" => "Internal sandbox subtask",
+        "worker_child_task" => %{
+          "origin_task_conversation_id" => parent_id,
+          "report_to" => "parent_task"
+        }
+      })
+
+    router_child =
+      RuntimeFake.put_conversation(workspace, %{
+        "title" => "Router-reported child task",
+        "worker_child_task" => %{
+          "origin_task_conversation_id" => parent_id,
+          "report_to" => "router"
+        }
+      })
+
+    assert {:ok, listed} = Comma.Conversations.list(user, session, group_id)
+    listed_ids = Enum.map(listed, & &1["id"])
+
+    assert parent_id in listed_ids
+    assert router_child["conversation_id"] in listed_ids
+    refute hidden_child["conversation_id"] in listed_ids
+
+    # Direct read by id still succeeds for links and shares.
+    assert {:ok, fetched} =
+             Comma.Conversations.get(user, session, group_id, hidden_child["conversation_id"])
+
+    assert fetched["id"] == hidden_child["conversation_id"]
+  end
+
   test "Task review acceptance forwards the exact canonical version to Salix" do
     {user, workspace, session} = setup_user_workspace("task-review@example.com")
 
@@ -1504,7 +1585,8 @@ defmodule CommaCoreTest do
     assert {:ok, sparse_source} =
              Comma.Conversations.suggestion_source(user, session, group_id, sparse_id)
 
-    assert RuntimeFake.message_page_opts(sparse_id) == [[limit: 50], [before: 2, limit: 50]]
+    # Initial tail page comes from Salix's suggestion_target snapshot; only older page is fetched.
+    assert RuntimeFake.message_page_opts(sparse_id) == [[before: 2, limit: 50]]
 
     owner = SystemsRuntime.Proc.self()
 
@@ -1521,7 +1603,7 @@ defmodule CommaCoreTest do
     assert_received {:suggestion_transcript,
                      "user: Where should we deploy the billing worker?\nassistant: Done."}
 
-    # Dense chats stop after a single 50-message page once 3 user turns are collected.
+    # Dense chats use the single Salix snapshot window with zero extra page reads.
     dense_task = RuntimeFake.put_conversation(workspace, %{"status" => "active"})
     dense_id = dense_task["conversation_id"]
 
@@ -1540,8 +1622,140 @@ defmodule CommaCoreTest do
     assert {:ok, dense_source} =
              Comma.Conversations.suggestion_source(user, session, group_id, dense_id)
 
-    assert RuntimeFake.message_page_opts(dense_id) == [[limit: 50]]
+    assert RuntimeFake.message_page_opts(dense_id) == []
     assert length(dense_source.messages) == 50
+
+    # Salix suggestion_target short-circuits message reads on deferred, nil target, and stale message_id.
+    gated_task = RuntimeFake.put_conversation(workspace, %{"status" => "active"})
+    gated_id = gated_task["conversation_id"]
+    gated_msg_id = SalixStore.Ids.new_message_id()
+
+    gated_user_msg = %{
+      "seq" => 1,
+      "message_id" => SalixStore.Ids.new_message_id(),
+      "actor_type" => "user",
+      "content" => [%{"type" => "text", "text" => "Ship the fix"}]
+    }
+
+    gated_reply_msg = %{
+      "seq" => 2,
+      "message_id" => gated_msg_id,
+      "actor_type" => "agent",
+      "content" => [%{"type" => "text", "text" => "Done."}]
+    }
+
+    # Simulate a newer user turn arriving concurrently after Salix captured the seq <= 2 window.
+    concurrent_user_msg = %{
+      "seq" => 3,
+      "message_id" => SalixStore.Ids.new_message_id(),
+      "actor_type" => "user",
+      "content" => [%{"type" => "text", "text" => "new user request"}]
+    }
+
+    RuntimeFake.put_messages(gated_id, [gated_user_msg, gated_reply_msg, concurrent_user_msg])
+
+    RuntimeFake.put_suggestion_target(
+      gated_id,
+      {:ok,
+       %{
+         status: :deferred,
+         target_message_id: gated_msg_id,
+         target_seq: nil,
+         messages: [],
+         first_seq: nil,
+         has_older: false
+       }}
+    )
+
+    assert {:ok, %{status: :deferred, target_message_id: ^gated_msg_id, messages: []}} =
+             Comma.Conversations.suggestion_source(user, session, group_id, gated_id,
+               message_id: gated_msg_id
+             )
+
+    # Stale message_id while busy returns :ready (not :deferred) and skips message reads.
+    assert {:ok, %{status: :ready, target_message_id: ^gated_msg_id, messages: []}} =
+             Comma.Conversations.suggestion_source(user, session, group_id, gated_id,
+               message_id: "msg_stale"
+             )
+
+    RuntimeFake.put_suggestion_target(
+      gated_id,
+      {:ok,
+       %{
+         status: :ready,
+         target_message_id: nil,
+         target_seq: nil,
+         messages: [],
+         first_seq: nil,
+         has_older: false
+       }}
+    )
+
+    assert {:ok, %{status: :ready, target_message_id: nil, messages: []}} =
+             Comma.Conversations.suggestion_source(user, session, group_id, gated_id)
+
+    assert RuntimeFake.message_page_opts(gated_id) == []
+
+    # Ready window capped at seq <= 2 never leaks seq 3 into the model transcript.
+    RuntimeFake.put_suggestion_target(
+      gated_id,
+      {:ok,
+       %{
+         status: :ready,
+         target_message_id: gated_msg_id,
+         target_seq: 2,
+         messages: [gated_user_msg, gated_reply_msg],
+         first_seq: 1,
+         has_older: false
+       }}
+    )
+
+    assert {:ok, %{status: :ready, target_message_id: ^gated_msg_id, messages: snap_msgs} = snap} =
+             Comma.Conversations.suggestion_source(user, session, group_id, gated_id,
+               message_id: gated_msg_id
+             )
+
+    assert Enum.map(snap_msgs, & &1["seq"]) == [1, 2]
+    assert RuntimeFake.message_page_opts(gated_id) == []
+
+    assert [%{"label" => "Verify"}] =
+             Comma.ChatSuggestions.generate_from_source(
+               Map.put(snap, :agent_id, SalixStore.Ids.new_agent_id(group_id)),
+               message_id: gated_msg_id,
+               request_fun: fn transcript, _source, _locale ->
+                 send(owner, {:capped_transcript, transcript})
+                 [%{"id" => "sug_1", "label" => "Verify", "prompt" => "Verify it"}]
+               end
+             )
+
+    assert_received {:capped_transcript, "user: Ship the fix\nassistant: Done."}
+
+    # Conditional revalidation with known_target_message_id matching Salix's target returns
+    # :unchanged / "unchanged" with zero extra page reads and zero model calls.
+    assert {:ok, %{status: :unchanged, target_message_id: ^gated_msg_id, messages: []}} =
+             Comma.Conversations.suggestion_source(user, session, group_id, gated_id,
+               message_id: gated_msg_id,
+               known_target_message_id: gated_msg_id
+             )
+
+    assert RuntimeFake.message_page_opts(gated_id) == []
+
+    prev_suggestions_enabled = SystemsRuntime.get_env(:comma_core, :chat_suggestions)
+    SystemsRuntime.put_env(:comma_core, :chat_suggestions, true)
+
+    on_exit(fn -> restore_env(:comma_core, :chat_suggestions, prev_suggestions_enabled) end)
+
+    assert {:ok, %{status: "unchanged", target_message_id: ^gated_msg_id, data: []}} =
+             Comma.ChatSuggestions.generate_response(user, session, group_id, gated_id,
+               message_id: gated_msg_id,
+               known_target_message_id: gated_msg_id,
+               request_fun: fn _transcript, _source, _locale ->
+                 send(owner, :unexpected_model_call)
+                 [%{"id" => "sug_1", "label" => "Dup", "prompt" => "Dup"}]
+               end
+             )
+
+    refute_received :unexpected_model_call
   end
 
   test "manual Task status forwards the user, status and exact version to Salix" do

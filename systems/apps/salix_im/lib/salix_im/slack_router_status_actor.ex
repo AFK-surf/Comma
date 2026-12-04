@@ -1,8 +1,39 @@
 defmodule SalixIM.SlackRouterStatusActor do
   @moduledoc """
-  Source-scoped Slack status projection modeled by `tla/salix/SlackRouterStatusScope.tla`.
-  Provider retry settlement is modeled separately by
-  `tla/salix/SlackRouterStatusDelivery.tla`.
+  Per-thread Slack assistant status for one Slack connect, on the Router owner.
+
+  The Router runs one session for many Slack threads. A thread shows a status
+  only while the Router's activation holds one of that thread's source
+  messages. The status is a short, fixed phrase: "is thinking...", "is working
+  on it...", "is writing a reply..." or "is still working on it..." (any wait).
+  It never names a tool, a wait reason or an id. When the activation also
+  holds a source of another thread or chat, the thread shows only the generic
+  "is working on it...", so no step of another thread reaches it.
+
+  End states, per thread:
+
+    * The turn ends without a reply (the source leaves the activation): the
+      status is cleared. The `:eyes:` ingress reaction stays and means "seen".
+    * A visible reply was sent (`provider_reply_sent/3`): the status is cleared
+      and set again only while the Router keeps working on the thread.
+    * The session reports `error` while it holds the thread's source: the
+      status is cleared and the thread's last source message gets one
+      `:warning:` reaction. The reaction is sent at most once per source
+      message.
+    * The same status text is shown for 30 minutes with no change: it is
+      cleared and stays cleared until the projected text changes or the
+      thread gets a new message.
+
+  Provider writes settle as follows. A transient Slack failure retries after
+  Slack's `Retry-After` or 5 seconds. A permanent `invalid_arguments`
+  rejection is kept for that exact status, so the same arguments are not
+  retried. No TLA+ model covers this projection; implementation tests do.
+
+  Bounds per connect: one actor, at most 20 threads (the oldest thread is
+  evicted and its status cleared), at most 8 remembered source ids per thread,
+  one activity subscription per source session, one refresh timer. A tick
+  writes at most one status per thread, so at most 20 `setStatus` calls; a
+  shown status is refreshed every 90 seconds.
   """
 
   use SystemsRuntime.Server
@@ -11,7 +42,7 @@ defmodule SalixIM.SlackRouterStatusActor do
 
   alias SalixIM.Ports.SessionActivity
   alias SalixIM.Provider.Slack
-  alias SalixIM.SlackConversationStatus
+  alias SalixIM.{SlackConversationStatus, SlackStatusText}
   alias SalixIM.SlackRouterStatusPlacement
   alias SalixIM.{GroupDirectory, ProviderConnects}
   alias SalixStore.{CasRecord, Keys}
@@ -20,12 +51,16 @@ defmodule SalixIM.SlackRouterStatusActor do
 
   @router_source "router_session"
   @conversation_source "conversation"
-  @max_targets 5
+  # Keep the moduledoc bounds in sync with these values.
+  @max_targets 20
+  @max_thread_sources 8
   @default_refresh_ms 90_000
   @default_retry_ms 5_000
+  @default_stale_ms 30 * 60_000
+  @reaction_request_options [timeout_ms: 4_000, pool_retries: 0]
 
   @record_fields ~w(record_type tenant_id group_id connect_id agent_id session_id last_inbound_at targets created_at updated_at)
-  @target_fields ~w(channel_id thread_ts last_message_ts last_source_message_id last_inbound_at source_kind source_agent_id source_session_id source_sessions conversation_id excluded_agent_id last_status last_status_at rejected_projection)
+  @target_fields ~w(channel_id thread_ts last_message_ts last_source_message_id last_inbound_at source_kind source_agent_id source_session_id source_sessions conversation_id excluded_agent_id last_status last_status_at status_since stale_status source_message_ids warned_source_message_id rejected_projection)
 
   defstruct connect_id: nil,
             record: %{},
@@ -212,12 +247,9 @@ defmodule SalixIM.SlackRouterStatusActor do
       {:ok, state} ->
         clear_evicted(state.record, evicted)
 
-        force =
-          if evicted == [],
-            do: MapSet.new([target_key(incoming)]),
-            else: target_keys(state.record)
-
-        state |> run_tick(force) |> schedule_tick()
+        # Only the new message forces a write. Eviction clears the evicted
+        # thread alone, so it does not rewrite every kept thread.
+        state |> run_tick(MapSet.new([target_key(incoming)])) |> schedule_tick()
 
       {:error, state, reason} ->
         Logger.warning(
@@ -329,17 +361,43 @@ defmodule SalixIM.SlackRouterStatusActor do
 
   defp visible_router_status(%{"state" => "stopped"}, _target), do: ""
 
-  defp visible_router_status(%{"state" => state, "status" => status} = activity, target)
-       when state in ["active", "error"] and is_binary(status) and status != "" do
-    source_message_id = str(target["last_source_message_id"])
+  defp visible_router_status(%{"state" => "error"} = activity, target) do
+    if Enum.any?(active_sources(activity), &MapSet.member?(thread_sources(target), &1)),
+      do: :error,
+      else: ""
+  end
 
-    if source_message_id != "" and
-         source_message_id in List.wrap(activity["_active_source_message_ids"]),
-       do: status,
-       else: ""
+  defp visible_router_status(%{"state" => "active", "status" => status} = activity, target)
+       when is_binary(status) and status != "" do
+    ours = thread_sources(target)
+    active = active_sources(activity)
+
+    cond do
+      not Enum.any?(active, &MapSet.member?(ours, &1)) -> ""
+      Enum.all?(active, &MapSet.member?(ours, &1)) -> SlackStatusText.phrase(activity)
+      # The activation also works on another thread or chat. Its step may
+      # belong to that other source, so show only generic work.
+      true -> SlackStatusText.working()
+    end
   end
 
   defp visible_router_status(_activity, _target), do: :unknown
+
+  defp active_sources(activity) do
+    activity["_active_source_message_ids"]
+    |> List.wrap()
+    |> Enum.map(&str/1)
+    |> Enum.reject(&(&1 == ""))
+  end
+
+  defp thread_sources(target) do
+    target["source_message_ids"]
+    |> List.wrap()
+    |> Enum.map(&str/1)
+    |> MapSet.new()
+    |> MapSet.put(str(target["last_source_message_id"]))
+    |> MapSet.delete("")
+  end
 
   defp write_targets(state, projections, force_targets, cleared_targets) do
     timestamp = now()
@@ -355,6 +413,8 @@ defmodule SalixIM.SlackRouterStatusActor do
               do: abandon_assertion(target, timestamp),
               else: target
 
+          {target, desired} = settle_error(state.record, target, desired)
+          {target, desired} = apply_stale_bound(state.record, target, desired, timestamp)
           {target, rejected?} = reconcile_rejected_projection(target, desired)
 
           last = str(target["last_status"])
@@ -390,6 +450,49 @@ defmodule SalixIM.SlackRouterStatusActor do
     %{state | record: Map.put(state.record, "targets", targets), retry_at: retry_at}
   end
 
+  # The session failed while it held this thread's source. The thread loses
+  # its status and the last source message gets one warning reaction.
+  defp settle_error(record, target, :error) do
+    source_message_id = str(target["last_source_message_id"])
+
+    if source_message_id == str(target["warned_source_message_id"]) do
+      {target, ""}
+    else
+      add_warning_reaction(record, target)
+      {Map.put(target, "warned_source_message_id", source_message_id), ""}
+    end
+  end
+
+  defp settle_error(_record, target, desired), do: {target, desired}
+
+  # A status that has not changed for the stale bound is cleared and kept
+  # cleared until the projected text changes or the thread gets a new message.
+  defp apply_stale_bound(record, target, desired, timestamp)
+       when is_binary(desired) and desired != "" do
+    last = str(target["last_status"])
+    since = int_or(target["status_since"], 0)
+
+    cond do
+      desired == str(target["stale_status"]) ->
+        {target, ""}
+
+      desired == last and since > 0 and timestamp - since >= stale_ms() ->
+        Logger.info(
+          "slack status stale, clearing connect=#{record["connect_id"]} channel=#{target["channel_id"]} thread=#{target["thread_ts"]}"
+        )
+
+        {Map.put(target, "stale_status", desired), ""}
+
+      true ->
+        {Map.delete(target, "stale_status"), desired}
+    end
+  end
+
+  defp apply_stale_bound(_record, target, "", _timestamp),
+    do: {Map.delete(target, "stale_status"), ""}
+
+  defp apply_stale_bound(_record, target, desired, _timestamp), do: {target, desired}
+
   defp abandon_assertion(target, timestamp) do
     target
     |> Map.put("last_status", "")
@@ -404,6 +507,7 @@ defmodule SalixIM.SlackRouterStatusActor do
         )
 
         {target
+         |> Map.put("status_since", status_since(target, status, timestamp))
          |> Map.put("last_status", status)
          |> Map.put("last_status_at", timestamp)
          |> Map.delete("rejected_projection"), 0}
@@ -414,25 +518,25 @@ defmodule SalixIM.SlackRouterStatusActor do
         )
 
         if permanent_status_rejection?(error) do
-          # FORMAL-SPEC: tla/salix/SlackRouterStatusDelivery.tla PermanentReject.
           # Slack rejected this exact projection target. Retrying the same
           # immutable arguments cannot converge and creates an unbounded loop.
           {Map.put(target, "rejected_projection", %{"status" => status}), 0}
         else
-          # FORMAL-SPEC: tla/salix/SlackRouterStatusDelivery.tla TransientReject.
+          # A transient failure retries the same projection after the delay.
           {target, timestamp + retry_delay(error)}
         end
     end
   end
 
+  defp status_since(_target, "", _timestamp), do: 0
+
+  defp status_since(target, status, timestamp) do
+    since = int_or(target["status_since"], 0)
+    if status == str(target["last_status"]) and since > 0, do: since, else: timestamp
+  end
+
   defp call_slack(record, target, status) do
-    with true <- local_owner?(record),
-         {:ok, connect} <-
-           ProviderConnects.get_active_connect_by_id(
-             record["group_id"],
-             record["connect_id"],
-             "slack"
-           ) do
+    with_connect(record, fn connect ->
       Slack.set_assistant_thread_status(
         connect["tenant_id"],
         connect,
@@ -440,6 +544,48 @@ defmodule SalixIM.SlackRouterStatusActor do
         target["thread_ts"],
         status
       )
+    end)
+  end
+
+  # Best effort and sent once per source message: a failure is logged and not
+  # retried. Slack's `already_reacted` counts as success.
+  defp add_warning_reaction(record, target) do
+    result =
+      with_connect(record, fn connect ->
+        Slack.call(
+          nil,
+          connect["tenant_id"],
+          connect,
+          "slack.add_reaction",
+          %{
+            "channel" => target["channel_id"],
+            "ts" => target["last_message_ts"],
+            "name" => "warning"
+          },
+          request_options: @reaction_request_options
+        )
+      end)
+
+    case result do
+      {:ok, _response} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning(
+          "slack status warning reaction failed connect=#{record["connect_id"]} channel=#{target["channel_id"]} thread=#{target["thread_ts"]}: #{error_message(error)}"
+        )
+    end
+  end
+
+  defp with_connect(record, fun) do
+    with true <- local_owner?(record),
+         {:ok, connect} <-
+           ProviderConnects.get_active_connect_by_id(
+             record["group_id"],
+             record["connect_id"],
+             "slack"
+           ) do
+      fun.(connect)
     else
       false -> {:error, "status writer lost ownership"}
       {:error, reason} -> {:error, reason}
@@ -616,14 +762,27 @@ defmodule SalixIM.SlackRouterStatusActor do
           normalize_target(incoming)
 
         current ->
+          sources =
+            List.wrap(current["source_message_ids"]) ++ [incoming["last_source_message_id"]]
+
           current
           |> Map.merge(incoming)
+          |> Map.put("source_message_ids", sources)
+          |> Map.delete("stale_status")
+          |> restart_status_since(incoming["last_inbound_at"])
           |> normalize_target()
       end
 
     [target | Enum.reject(targets, &(target_key(&1) == key))]
     |> Enum.sort_by(&{str(&1["last_message_ts"]), int_or(&1["last_inbound_at"], 0)}, :desc)
     |> Enum.split(@max_targets)
+  end
+
+  # A new message in the thread restarts the stale bound of a shown status.
+  defp restart_status_since(target, timestamp) do
+    if str(target["last_status"]) != "",
+      do: Map.put(target, "status_since", int_or(timestamp, 0)),
+      else: target
   end
 
   defp target_key(target), do: {str(target["channel_id"]), str(target["thread_ts"])}
@@ -727,9 +886,30 @@ defmodule SalixIM.SlackRouterStatusActor do
           %{"agent_id" => agent_id, "session_id" => session_id}
         end),
       "last_status" => last_status,
-      "last_status_at" => last_status_at
+      "last_status_at" => last_status_at,
+      "status_since" => if(last_status == "", do: 0, else: int_or(target["status_since"], 0)),
+      "source_message_ids" => normalize_source_ids(target)
     })
+    |> normalize_optional_text("stale_status")
+    |> normalize_optional_text("warned_source_message_id")
     |> normalize_rejected_projection(target["rejected_projection"])
+  end
+
+  defp normalize_source_ids(target) do
+    (List.wrap(target["source_message_ids"]) ++ [target["last_source_message_id"]])
+    |> Enum.map(&str/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.reverse()
+    |> Enum.uniq()
+    |> Enum.take(@max_thread_sources)
+    |> Enum.reverse()
+  end
+
+  defp normalize_optional_text(target, key) do
+    case str(target[key]) do
+      "" -> Map.delete(target, key)
+      value -> Map.put(target, key, value)
+    end
   end
 
   defp reconcile_rejected_projection(target, desired) when is_binary(desired) do
@@ -860,6 +1040,7 @@ defmodule SalixIM.SlackRouterStatusActor do
     do: {:via, SystemsRuntime.Registry, {SalixIM.SlackRouterStatusRegistry, key(connect_id)}}
 
   defp refresh_ms, do: config_ms(:slack_router_status_refresh_ms, @default_refresh_ms)
+  defp stale_ms, do: config_ms(:slack_router_status_stale_ms, @default_stale_ms)
 
   defp config_ms(key, default) do
     case SystemsRuntime.get_env(:salix_im, key, default) do

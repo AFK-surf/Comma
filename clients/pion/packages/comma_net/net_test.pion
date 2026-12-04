@@ -1,0 +1,213 @@
+import "comma_core"
+import "comma_protocol"
+import "comma_store"
+import "json"
+
+fn read_all(chunks : Array[String]) -> (Int, String, Bool) {
+  let r = ResponseReader::new()
+  let mut status = 0
+  let body = StringBuilder::new()
+  let mut ended = false
+  for c in chunks {
+    match r.feed(c.to_bytes()) {
+      Ok(evs) => {
+        for e in evs {
+          match e {
+            ResponseEvent::Head(st, _) => status = st
+            ResponseEvent::Body(b) => body.write_string(b.to_string())
+            ResponseEvent::End => ended = true
+          }
+        }
+      }
+      Err(_) => return (-1, "", false)
+    }
+  }
+  if !ended {
+    match r.close() {
+      Ok(evs) => if evs.length() > 0 { ended = true }
+      Err(_) => ()
+    }
+  }
+  (status, body.to_string(), ended)
+}
+
+test "wire: chunked event stream split anywhere arrives in order" {
+  let (st, body, ended) = read_all([
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n1",
+    "b\r\ndata: {\"type\":\"snapshot\"}\n\n\r\n",
+    "0\r\n\r\n",
+  ])
+  debug_assert(st == 200 && body == "data: {\"type\":\"snapshot\"}\n\n" && ended, body)
+}
+
+test "wire: content-length body and read-until-close body" {
+  let (st, body, ended) = read_all(["HTTP/1.1 401 Unauthorized\r\nContent-Length: 24\r\n\r\n{\"error\":\"unauthorized\"}"])
+  debug_assert(st == 401 && body == "{\"error\":\"unauthorized\"}" && ended, "content-length")
+  let (st2, body2, ended2) = read_all(["HTTP/1.1 200 OK\r\n\r\nabc", "def"])
+  debug_assert(st2 == 200 && body2 == "abcdef" && ended2, "until close")
+}
+
+test "wire: a request never carries a credential the core named; the host's goes in" {
+  let o = match parse_origin("https://salix-staging.comma.surf") {
+    Ok(o) => o
+    Err(e) => {
+      debug_assert(false, e)
+      return
+    }
+  }
+  debug_assert(o.port == 443 && o.host_header() == "salix-staging.comma.surf", "origin")
+  match encode_request(o, "POST", "/v1/comma/auth/email/login", [("accept", "application/json"), ("authorization", "Bearer evil")], Some("Bearer real"), Some("{}")) {
+    Ok(b) => {
+      let s = b.to_string()
+      debug_assert(!s.contains("evil") && s.contains("authorization: Bearer real\r\n"), s)
+      debug_assert(s.contains("content-length: 2\r\n") && s.ends_with("\r\n\r\n{}"), s)
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match parse_origin("http://127.0.0.1:4200") {
+    Ok(d) => debug_assert(d.port == 4200 && d.host_header() == "127.0.0.1:4200", "dev origin")
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(is_loopback_host("127.0.0.1") && !is_loopback_host("salix.comma.surf"), "plain http only to loopback")
+}
+
+fn lease(gen : Int, session : String) -> comma_protocol::SessionLease {
+  comma_protocol::SessionLease::{ audience: "https://salix.comma.surf", authority_instance_id: "a", generation: gen, session_id: session }
+}
+
+fn product(l : comma_protocol::SessionLease) -> comma_core::HttpRequest {
+  comma_core::HttpRequest::{ method: "GET", path: "/v1/comma/workspaces", headers: [], body: None, lease: Some(l), credential: None }
+}
+
+test "vault: a bearer is taken out of the answer, kept in the secret store, attached by reference" {
+  let secrets = MemorySecretStore::new()
+  let v = CredentialVault::open(secrets)
+  let answer = "{\"expires_at\":2000000000,\"session_id\":\"s1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}"
+  let seen = v.strip_issued("https://salix.comma.surf", answer.to_bytes()).to_string()
+  debug_assert(!seen.contains("bearer-1") && seen.contains("\"credential\":\"cred_1\""), seen)
+  match v.change(comma_core::VaultChange::Commit("cred_1")) {
+    comma_core::VaultAnswer::Vault(comma_core::BearerVault::Readable(Some(a), _)) => debug_assert(a.user_id == "u1", "committed")
+    _ => debug_assert(false, "committed")
+  }
+  // Main's gate: the lease it holds gets the bearer; another is refused.
+  v.set_gate(Some(lease(1, "s1")))
+  match v.authorization(product(lease(1, "s1"))) {
+    Ok(Some(a)) => debug_assert(a == "Bearer bearer-1", "attached")
+    _ => debug_assert(false, "attached")
+  }
+  debug_assert(v.authorization(product(lease(0, "s1"))).is_err(), "an old generation is refused")
+  // A restart reads the same store (the bearer persisted in the secret store, not elsewhere).
+  let v2 = CredentialVault::open(secrets)
+  match v2.read() {
+    comma_core::BearerVault::Readable(Some(a), _) => debug_assert(a.ref_ == "cred_1" && a.session_id == "s1", "persisted")
+    _ => debug_assert(false, "persisted")
+  }
+  match secrets.get(VAULT_KEY) {
+    Ok(Some(doc)) => debug_assert(doc.contains("bearer-1"), "the bearer lives only in the secret store")
+    _ => debug_assert(false, "doc")
+  }
+  // Sign-out queues it for revocation; the logout request still carries it by reference.
+  let _ = v2.change(comma_core::VaultChange::SignOut)
+  debug_assert(v2.authorization(product(lease(1, "s1"))).is_err(), "gate closed at sign-out")
+  let logout = comma_core::HttpRequest::{ method: "POST", path: "/v1/comma/auth/logout", headers: [], body: Some("{}"), lease: None, credential: Some("cred_1") }
+  match v2.authorization(logout) {
+    Ok(Some(a)) => debug_assert(a == "Bearer bearer-1", "revocation carries it")
+    _ => debug_assert(false, "revocation")
+  }
+  let _ = v2.change(comma_core::VaultChange::Revoked("cred_1"))
+  match v2.read() {
+    comma_core::BearerVault::Readable(None, p) => debug_assert(p.length() == 0, "gone")
+    _ => debug_assert(false, "gone")
+  }
+}
+
+test "vault: an unreadable store is indeterminate, never empty; a failed write is reported" {
+  let secrets = MemorySecretStore::new()
+  let _ = secrets.set(VAULT_KEY, "{not json")
+  match CredentialVault::open(secrets).read() {
+    comma_core::BearerVault::Indeterminate(c) => debug_assert(c.name() == "credential_store_unreadable", "unreadable")
+    _ => debug_assert(false, "indeterminate")
+  }
+  let s2 = MemorySecretStore::new()
+  let v = CredentialVault::open(s2)
+  let _ = v.strip_issued("https://salix.comma.surf", "{\"expires_at\":1,\"session_id\":\"s\",\"token\":\"t\",\"user\":{\"id\":\"u\",\"email\":\"a@b.c\"}}".to_bytes())
+  s2.break_writes()
+  match v.change(comma_core::VaultChange::Commit("cred_1")) {
+    comma_core::VaultAnswer::Failed(_) => ()
+    _ => debug_assert(false, "write outcome unknown")
+  }
+}
+
+test "loopback: only a GET of the callback from 127.0.0.1/localhost is the browser's return" {
+  let req = parse_loopback_request("GET /oauth2/callback?code=4%2F0Ab&state=xyz HTTP/1.1\r\nHost: 127.0.0.1:53682\r\n\r\n")
+  match req {
+    Some(r) => {
+      debug_assert(is_return(r, 53682, "/oauth2/callback"), "return")
+      debug_assert(!is_return(r, 1, "/oauth2/callback"), "another port")
+      debug_assert(google_return(r.target, "xyz") == Ok("4/0Ab"), "code decoded, state checked")
+      debug_assert(google_return(r.target, "other").is_err(), "state mismatch refused")
+    }
+    None => debug_assert(false, "parsed")
+  }
+  match parse_loopback_request("GET /oauth2/callback HTTP/1.1\r\nHost: evil.example:53682\r\n\r\n") {
+    Some(r) => debug_assert(!is_return(r, 53682, "/oauth2/callback"), "foreign host")
+    None => ()
+  }
+  match parse_loopback_request("GET /oauth2/callback?error=access_denied&state=s HTTP/1.1\r\nHost: localhost:9\r\n\r\n") {
+    Some(r) => debug_assert(google_return(r.target, "s") == Err("cancelled"), "declined")
+    None => debug_assert(false, "parsed")
+  }
+  debug_assert(parse_loopback_request("GET / HTTP/1.1\r\n").is_none(), "head not whole yet")
+}
+
+test "google: PKCE S256 challenge and the authorization URL" {
+  // RFC 7636 appendix B.
+  debug_assert(pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "rfc7636")
+  let u = google_authorization_url("cid.apps", "n-1", google_redirect_uri(53682), "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "st")
+  debug_assert(u.starts_with("https://accounts.google.com/o/oauth2/v2/auth?client_id=cid.apps&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&nonce=n-1&prompt=select_account&redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Foauth2%2Fcallback&response_type=code&scope=openid%20email%20profile&state=st"), u)
+  debug_assert(os_random(32).length() == 32, "os random")
+}
+
+fn bytes_contain(hay : Bytes, needle : String) -> Bool {
+  let n = needle.length()
+  let mut i = 0
+  while i + n <= hay.length() {
+    let mut j = 0
+    while j < n && hay[i + j].to_int() == needle.code_unit_at(j) {
+      j = j + 1
+    }
+    if j == n {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+test "secret: the file store keeps others out (0600, or sealed) and reads back" {
+  let dir = comma_store::temp_dir()
+  let key = "comma_net_test_" + clock_monotonic_us().to_string()
+  let fs = FileSecretStore::new(dir)
+  let doc = "{\"bearer\":\"plain-bearer-7f3a\"}"
+  debug_assert(fs.get(key) == Ok(None), "absent")
+  debug_assert(fs.set(key, doc).is_ok(), "written")
+  debug_assert(fs.mode(key) == 384, "0600")
+  debug_assert(fs.get(key) == Ok(Some(doc)), "read back")
+  if FileSecretStore::sealed() {
+    // Windows: what is on disk is the DPAPI blob, not the document.
+    match fs.on_disk(key) {
+      Ok(Some(raw)) => {
+        debug_assert(raw.length() > doc.length(), "sealed blob")
+        debug_assert(!bytes_contain(raw, "plain-bearer-7f3a"), "no plaintext on disk")
+      }
+      _ => debug_assert(false, "on disk")
+    }
+    // A damaged file does not open: an error (the vault is indeterminate), never an empty store; a new write mends it.
+    debug_assert(fs.put_on_disk(key, "not a dpapi blob").is_ok(), "damaged")
+    debug_assert(fs.get(key).is_err(), "damaged reads as an error")
+    debug_assert(fs.set(key, doc).is_ok() && fs.get(key) == Ok(Some(doc)), "rewritten")
+  }
+  debug_assert(fs.delete(key).is_ok() && fs.get(key) == Ok(None), "deleted")
+  debug_assert(fs.delete(key).is_ok(), "deleting what is gone")
+  ignore(json::Json::Null)
+}

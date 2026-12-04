@@ -29,6 +29,26 @@ defmodule CommaWeb.CmftSessionContextTest do
     %{agent_id: agent_id}
   end
 
+  test "a bound workspace Router uses CFT placement while a station Router can delegate to Monoid",
+       %{agent_id: agent_id} do
+    previous = SystemsRuntime.get_env(:comma_web, :cmft_session_config_fn)
+
+    SystemsRuntime.put_env(:comma_web, :cmft_session_config_fn, fn _, _, _ ->
+      {:ok, %{tool_disclosure: %{"tools" => [], "cloud_vm_retired" => true}}}
+    end)
+
+    on_exit(fn -> restore(:comma_web, :cmft_session_config_fn, previous) end)
+
+    workspace = CommaWeb.CmftContextBundle.build(agent_id, "router", %{}, :workspace)
+    station = CommaWeb.CmftContextBundle.build(agent_id, "router", %{}, :station)
+
+    legacy_placement = ~r/create the Task with explicit runs_on .*device_id/
+    assert station["system_instructions"] =~ legacy_placement
+    refute workspace["system_instructions"] =~ legacy_placement
+    assert workspace["system_instructions"] =~ "im_api.internal.station_task.list"
+    assert workspace["system_instructions"] =~ "Use the configured placement for this workspace"
+  end
+
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 
@@ -51,6 +71,42 @@ defmodule CommaWeb.CmftSessionContextTest do
     )
   end
 
+  # An input staged on the Session's owner, as CMFT inputs were before they
+  # stopped writing the Session: a Router that ran on CMFT for weeks before
+  # holds many archived segments.
+  defp stage_on_session(agent_id, n) do
+    source = "src_#{n}"
+
+    entry = %{
+      source_message_id: source,
+      activate_on_admission: false,
+      payload: %{
+        session_id: @session,
+        kind: "user",
+        role: "user",
+        no_wake: true,
+        cmft_handled: true,
+        content: "input #{n} " <> String.duplicate("x", 200),
+        trusted_origin: %{"provider" => "internal", "source_message_id" => source}
+      }
+    }
+
+    with {:ok, :committed} <-
+           SalixAgent.InternalSessionFleet.stage_delivery(agent_id, @session, entry),
+         {:ok, _} <- SalixAgent.TestSupport.SessionFixture.absorb_queued(agent_id, @session),
+         do: {:ok, :committed}
+  end
+
+  defp records(agent_id) do
+    %{rows: [[count]]} =
+      SalixStore.Repo.query!(
+        "SELECT count(*) FROM salix_session_records WHERE agent_id = $1 AND session_id = $2",
+        [agent_id, @session]
+      )
+
+    count
+  end
+
   defp archive_all(agent_id) do
     case InternalSessionStore.archive_pending(agent_id, @session) do
       {:ok, :archived} -> archive_all(agent_id)
@@ -58,7 +114,8 @@ defmodule CommaWeb.CmftSessionContextTest do
     end
   end
 
-  # Archive segment reads and archive directory queries the block makes.
+  # Archive segment reads, and queries of the Session's row, records or
+  # archive directory, the block makes.
   defp reads(fun) do
     queries = :counters.new(1, [])
     handler = {__MODULE__, SystemsRuntime.Proc.make_ref()}
@@ -67,7 +124,7 @@ defmodule CommaWeb.CmftSessionContextTest do
       handler,
       [:salix_store, :repo, :query],
       fn _event, _measurements, metadata, counter ->
-        if String.contains?(metadata.query || "", "salix_session_archives"),
+        if (metadata.query || "") =~ ~r/\bsalix_session(s|_records|_archives)\b/,
           do: :counters.add(counter, 1, 1)
       end,
       queries
@@ -90,18 +147,20 @@ defmodule CommaWeb.CmftSessionContextTest do
     end)
   end
 
-  test "an inbound bundle and an MCP call read the CMFT Session from its owner, not its archive",
+  test "an inbound bundle and an MCP call read neither the CMFT Session nor its archive",
        %{agent_id: agent_id} do
     for n <- 1..60 do
-      assert {:ok, :committed, []} = stage(agent_id, n)
+      assert {:ok, :committed} = stage_on_session(agent_id, n)
       if rem(n, 10) == 0, do: archive_all(agent_id)
     end
 
     {:ok, session} = InternalSessionStore.read(agent_id, @session)
     assert length(InternalSessionStore.normalized_catalog(session)) >= 10
 
-    # The owner holds the revision its last write returned.
+    # A CMFT input now writes none of the Session's records.
+    kept = records(agent_id)
     assert {:ok, :committed, []} = stage(agent_id, 61)
+    assert records(agent_id) == kept
 
     {bundle, gets, queries} =
       reads(fn ->
@@ -114,9 +173,11 @@ defmodule CommaWeb.CmftSessionContextTest do
 
     assert {gets, queries} == {0, 0}
     assert bundle.session_id == @session
-    assert "src_61" in bundle.source_message_ids and "src_62" in bundle.source_message_ids
+    # The bundle is the dispatched input's: its source id and trusted origin.
+    assert bundle.source_message_ids == ["src_62"]
+    assert [%{"provider" => "internal", "source_message_id" => "src_62"}] = bundle.trusted_origins
 
-    {mcp, gets, queries} =
+    {{:ok, mcp}, gets, queries} =
       reads(fn ->
         CommaWeb.StationMcp.session_context(%{agent_id: agent_id, session_id: @session}, [
           "src_61"

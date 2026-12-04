@@ -234,7 +234,6 @@ function CommaProductSessionOwners() {
       {isGuest ? null : <CommaConnectorRuntimeOwner />}
       <ChatConsumerBoundary>
         {isGuest ? null : <NotchTaskSync />}
-        <MessageNotificationSync />
         <HomeConversationTargetBootstrap />
         <CommaCenterStatusOwner />
       </ChatConsumerBoundary>
@@ -353,6 +352,7 @@ function CommaProductLayoutFrame({ nativeInfo }: { nativeInfo: NativeInfo }) {
       ref={shellRef}
     >
       <CommaSettingsOverlayProvider>
+        <MessageNotificationSync />
         <CommaRailFitProvider shellElement={shellElement}>
           <CommaProductFrame />
         </CommaRailFitProvider>

@@ -1,7 +1,9 @@
 import { expect, test } from "@playwright/test";
+import type { SessionHistoryRecord } from "@comma/core-client";
 import { installBrowserTestSession } from "../../../../e2e/helpers/browser-auth";
 import { waitForFiniteAnimations } from "../../../../e2e/helpers/motion";
 import { startChatSmokeStub } from "../../../../e2e/p0/chat-stub";
+import { chatSmokeTaskConversation } from "../../../../e2e/p0/chat-stub-records";
 import { enableSessionHistory } from "../session-history-settings";
 
 const runningTasks = Array.from({ length: 3 }, (_, index) => ({
@@ -9,6 +11,102 @@ const runningTasks = Array.from({ length: 3 }, (_, index) => ({
   status: "in_progress",
   title: `Idle motion task ${index}`,
 }));
+
+const workerPath = "/participants/ptp-idle-motion-worker/";
+
+/** The running Task's Worker, one step done: the step Home's Tasks shine with. */
+const workerSteps: SessionHistoryRecord[] = [
+  {
+    id: "1",
+    kind: "assistant",
+    content: {
+      tool_calls: [
+        {
+          id: "exec-1",
+          name: "env.exec",
+          args: { command: "read-notes", description: "Reading the launch notes" },
+        },
+      ],
+    },
+    timestamp_ms: 1_720_000_000_000,
+    execution: {
+      id: "model-1",
+      lane: "model",
+      started_at_ms: 1_719_999_998_000,
+      observed_at_ms: 1_720_000_000_000,
+      completed_at_ms: 1_720_000_000_000,
+      duration_ms: 2_000,
+    },
+  },
+  {
+    id: "2",
+    kind: "tool",
+    content: {
+      type: "tool_call_completed",
+      tool_call_id: "exec-1",
+      status: "completed",
+    },
+    timestamp_ms: 1_720_000_003_000,
+    execution: {
+      id: "exec-1",
+      lane: "tool",
+      started_at_ms: 1_720_000_001_000,
+      observed_at_ms: 1_720_000_003_000,
+      completed_at_ms: 1_720_000_003_000,
+      duration_ms: 2_000,
+    },
+  },
+];
+
+/**
+ * The chat stub with running Tasks, one of them with a Worker at work: a
+ * running Task shines only with a step to show.
+ */
+async function startWorkingStub() {
+  const stub = await startChatSmokeStub({
+    externalActivityProvider: "wechat",
+    // Home follows the Workers of its two newest running Tasks: the stub's
+    // own Task, the one with a Worker, is one of them.
+    extraInlineTasks: runningTasks.slice(0, 1),
+    includeTaskInInbox: true,
+    taskStatus: "in_progress",
+    sessionHistory: (url) => ({
+      body: {
+        conversation_id: chatSmokeTaskConversation.id,
+        participant_id: "ptp-idle-motion-worker",
+        records: url.pathname.includes(workerPath) ? workerSteps : [],
+        has_more: false,
+        next_before: null,
+      },
+    }),
+    sessionHistoryEvents: (url, response) => {
+      if (!url.pathname.includes(workerPath)) return;
+      response.write(
+        `event: history\ndata: ${JSON.stringify({
+          conversation_id: chatSmokeTaskConversation.id,
+          participant_id: "ptp-idle-motion-worker",
+          phase: "checkpoint",
+          records: [],
+          live_records: [],
+          server_time_ms: workerSteps.at(-1)!.timestamp_ms,
+          checkpoint: workerSteps.at(-1)!.id,
+        })}\n\n`
+      );
+    },
+  });
+  stub.setTaskParticipants([
+    {
+      actor_id: "actor-idle-motion-worker",
+      actor_role: "worker",
+      name: "Idle Motion Worker",
+      participant_id: "ptp-idle-motion-worker",
+      state: "active",
+      status: "is working...",
+      updated_at: 2,
+    },
+  ]);
+  return stub;
+}
 
 /** Properties the compositor animates without a style recalculation. */
 const compositorProperties = ["opacity", "rotate", "scale", "transform", "translate"];
@@ -21,11 +119,7 @@ const compositorProperties = ["opacity", "rotate", "scale", "transform", "transl
 test("Home's running Tasks shine without restyling the page each frame", async ({
   page,
 }) => {
-  const stub = await startChatSmokeStub({
-    extraInlineTasks: runningTasks,
-    includeTaskInInbox: true,
-    taskStatus: "in_progress",
-  });
+  const stub = await startWorkingStub();
   try {
     await page.setViewportSize({ width: 1600, height: 960 });
     await installBrowserTestSession(page, {
@@ -33,9 +127,14 @@ test("Home's running Tasks shine without restyling the page each frame", async (
       email: "idle-motion@comma.local",
       token: "comma_sess_idle_motion",
     });
+    // Home's running Tasks shine on the Home with a Tasks rail: the desk's
+    // deck holds no running Tasks.
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await page.goto("/");
     await expect(
-      page.getByTestId("home-tasks-rail").locator(".comma-shiny-text").first()
+      page.getByRole("region", { name: "Content" }).locator(".comma-shiny-text").first()
     ).toBeVisible();
     await waitForFiniteAnimations(page);
 
@@ -155,6 +254,10 @@ test("a Home left for another page keeps its loops paused and its Routines as th
       apiBaseUrl: stub.baseUrl,
       email: "idle-motion-hidden@comma.local",
       token: "comma_sess_idle_motion_hidden",
+    });
+    // This test verifies hidden-Home preservation of the legacy Greet Routines rail.
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
     });
     await page.route(
       /\/v1\/comma\/workspaces\/[^/]+\/recommendations(?:\?.*)?$/,
@@ -300,12 +403,7 @@ test("a caret left in Home's composer waits outside the hidden Home and comes ba
 test("a Home left mid-transition leaves the next page's shines to the compositor", async ({
   page,
 }) => {
-  const stub = await startChatSmokeStub({
-    externalActivityProvider: "wechat",
-    extraInlineTasks: runningTasks,
-    includeTaskInInbox: true,
-    taskStatus: "in_progress",
-  });
+  const stub = await startWorkingStub();
   try {
     await page.setViewportSize({ width: 1600, height: 960 });
     await installBrowserTestSession(page, {
@@ -313,10 +411,15 @@ test("a Home left mid-transition leaves the next page's shines to the compositor
       email: "idle-motion-transition@comma.local",
       token: "comma_sess_idle_motion_transition",
     });
+    // Home's running Tasks shine on the Home with a Tasks rail: the desk's
+    // deck holds no running Tasks.
+    await page.addInitScript(() => {
+      localStorage.setItem("comma.home.desk.v1", "0");
+    });
     await page.goto("/");
     const content = page.getByRole("region", { name: "Content" });
     await expect(
-      page.getByTestId("home-tasks-rail").locator(".comma-shiny-text").first()
+      page.getByRole("region", { name: "Content" }).locator(".comma-shiny-text").first()
     ).toBeVisible();
     await waitForFiniteAnimations(page);
 

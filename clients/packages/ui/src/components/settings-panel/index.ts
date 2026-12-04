@@ -1,4 +1,5 @@
 export {
+  SettingsAddButton,
   SettingsControlView,
   SettingsPanel,
   SettingsSectionView,
@@ -7,6 +8,7 @@ export {
 export type {
   SettingsControl,
   SettingsPanelItem,
+  SettingsPanelTile,
   SettingsPanelProps,
   SettingsPanelSection,
   SettingsPanelSurface,

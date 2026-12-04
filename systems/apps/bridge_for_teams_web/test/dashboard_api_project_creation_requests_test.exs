@@ -51,6 +51,25 @@ defmodule BridgeForTeamsWeb.DashboardAPIProjectCreationRequestsTest do
     end
   end
 
+  test "the Swarms page says who asks: anyone but an owner, once the switch is on", ctx do
+    %{conn: conn, org: org, admin_conn: admin_conn, member_conn: member_conn} = ctx
+
+    viewer = fn c -> c |> get(api(org, "/projects")) |> json_response(200) |> data() end
+
+    for c <- [conn, admin_conn, member_conn] do
+      assert %{"strict_swarm_governance" => false, "can_request" => false} = viewer.(c)["viewer"]
+    end
+
+    strict!(conn, org)
+
+    assert %{"can_create" => true, "can_request" => false, "strict_swarm_governance" => true} =
+             viewer.(conn)["viewer"]
+
+    for c <- [admin_conn, member_conn] do
+      assert %{"can_create" => false, "can_request" => true} = viewer.(c)["viewer"]
+    end
+  end
+
   test "off: a member creates a Swarm directly as before; nothing is asked", ctx do
     %{org: org, member_conn: member_conn} = ctx
 

@@ -1260,6 +1260,18 @@ defmodule SalixAgent.Tools.Schemas do
           "type" => "string",
           "description" => "Prompt to execute when the schedule fires."
         },
+        "title" => %{
+          "type" => "string",
+          "description" =>
+            "Optional. What the schedule reminds of, in the asker's words, at most 80 characters " <>
+              "(for example 周报提醒 · 全员). The confirmation the asker gets shows it."
+        },
+        "own_work" => %{
+          "type" => "boolean",
+          "description" =>
+            "Optional. True for a follow-up of your own that nobody asked for, such as checking back " <>
+              "in 30 minutes. No confirmation is sent to the person in this activation."
+        },
         "interval_minutes" => %{
           "type" => "integer",
           "description" =>

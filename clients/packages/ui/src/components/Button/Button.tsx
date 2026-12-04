@@ -95,7 +95,8 @@ export const Button = ({
       ) : (
         leading
       )}
-      {!iconOnly && children && <span className="px-0.5">{children}</span>}
+      {/* Shrinks with a button that is let shrink, so a label that truncates can. */}
+      {!iconOnly && children && <span className="min-w-0 px-0.5">{children}</span>}
       {!iconOnly && iconTrailing && renderIconSlot(iconTrailing)}
       {!iconOnly && adornmentTrailing}
     </AriaButton>

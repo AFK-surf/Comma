@@ -159,6 +159,72 @@ defmodule SalixWeb.VMAuthorizationTest do
     assert decision.entitlement_mode == :metered
   end
 
+  test "a keepalive's VM time must be metered: a legacy unlimited org's Swarm is refused, its Team Workspace and a cut-over org pay from the pool" do
+    now = SystemsClock.utc_now() |> DateTime.truncate(:second)
+    org_id = unique_account_id("org_vm_keep")
+    org_ba = "ba_teams_" <> org_id
+    pool_ba = "ba_team_pool_" <> org_id
+    member_ba = "ba_team_ws_ws_" <> org_id
+    issue_unlimited_grant(org_ba)
+    {:ok, _} = BillingCore.TeamWorkspacePools.ensure_pool(org_id, org_ba, repo: BillingCore.Repo)
+    window = insert_window!(org_id, pool_ba, DateTime.add(now, -3600), DateTime.add(now, 86_400))
+    pool_grant!(pool_ba, DateTime.add(now, -3600), DateTime.add(now, 86_400), "keep1")
+    member_cap!(org_id, pool_ba, member_ba, now)
+
+    keepalive = fn account, metered? ->
+      SalixWeb.VMAuthorization.BillingCore.authorize_vm(%{
+        typed_sink: __MODULE__.ProjectionSink,
+        source_key: "vm-keep-#{account}-#{metered?}",
+        action: :start,
+        billing_owner: vm_billing_owner(account, org_id),
+        require_metered: metered?
+      })
+    end
+
+    # The unlimited Swarm route runs, but keeps nothing running.
+    assert :ok = keepalive.(org_ba, false)
+
+    assert {:error, {:billing_unavailable, %{reason: "keepalive_requires_metered_billing"}}} =
+             keepalive.(org_ba, true)
+
+    assert :ok = keepalive.(member_ba, true)
+
+    # Cut over to the pool: the Swarm pays from it too.
+    revoke_default_entitlement(org_ba)
+    assert :ok = keepalive.(org_ba, true)
+
+    # The month turns: the pool's grant expired and the next is planned, not yet given.
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "UPDATE credit_grants SET expires_at = $2 WHERE billing_account_id = $1",
+      [pool_ba, DateTime.add(now, -1)]
+    )
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "UPDATE team_workspace_pool_windows SET period_end = $2 WHERE id = $1",
+      [window, DateTime.add(now, -1)]
+    )
+
+    next = insert_window!(org_id, pool_ba, DateTime.add(now, -1), DateTime.add(now, 86_400))
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      """
+      INSERT INTO team_workspace_pool_allocations (
+        id, org_id, pool_billing_account_id, window_id, provider, payment_key,
+        target_seats, delta_credits, status, inserted_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'manual', $1, 10, 1000, 'planned', now(), now())
+      """,
+      ["tpa_" <> org_id, org_id, pool_ba, next]
+    )
+
+    # Undecided: a running sandbox's check keeps it; a new keepalive is not granted.
+    for account <- [org_ba, member_ba], metered? <- [false, true] do
+      assert {:error, :pool_grant_pending} = keepalive.(account, metered?)
+    end
+  end
+
   defmodule ProjectionSink do
     # Fee-control checks reach the sink through the nonblocking enqueue path
     # (BillingCore.FeeControl.Server); its rescue would hide a missing clause.
@@ -200,6 +266,55 @@ defmodule SalixWeb.VMAuthorizationTest do
       })
 
     :ok
+  end
+
+  defp insert_window!(org_id, pool_ba, p_start, p_end) do
+    id = unique_account_id("tpw_keep")
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      """
+      INSERT INTO team_workspace_pool_windows (
+        id, org_id, pool_billing_account_id, window_index, period_start, period_end, inserted_at
+      ) VALUES ($1, $2, $3, 0, $4, $5, now())
+      """,
+      [id, org_id, pool_ba, p_start, p_end]
+    )
+
+    id
+  end
+
+  defp pool_grant!(pool_ba, valid_from, expires_at, key) do
+    {:ok, _grant} =
+      BillingCore.Credits.issue_grant(%{
+        repo: BillingCore.Repo,
+        billing_account_id: pool_ba,
+        credits: 1_000,
+        valid_from: valid_from,
+        expires_at: expires_at,
+        source_type: "team_workspace_pool",
+        source_id: key <> pool_ba,
+        source_event_id: key <> pool_ba,
+        idempotency_key: "vm-test:" <> key <> pool_ba
+      })
+  end
+
+  defp member_cap!(org_id, pool_ba, member_ba, at) do
+    {:ok, _} =
+      BillingCore.TeamWorkspacePools.upsert_member_cap(%{
+        repo: BillingCore.Repo,
+        member_billing_account_id: member_ba,
+        pool_billing_account_id: pool_ba,
+        org_id: org_id,
+        bft_user_id: "bft_" <> org_id,
+        comma_user_id: "usr_" <> org_id,
+        workspace_id: "ws_" <> org_id,
+        binding_id: "bind_" <> org_id,
+        binding_version: 1,
+        cap_credits: 400,
+        actor_user_id: "admin_1",
+        at: DateTime.add(at, -3600)
+      })
   end
 
   defp vm_billing_owner(account_id, owner_id) do

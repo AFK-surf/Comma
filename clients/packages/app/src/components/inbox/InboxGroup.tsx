@@ -9,8 +9,10 @@ import {
 } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type { ProductInboxItem } from "@comma/core-client";
+import { MoreHorizontalIcon } from "@comma/ui/components/icons";
 import { TaskListItem } from "@comma/ui/components/TaskListItem";
 import { taskStatusBucket, taskStatusIcon } from "@comma/ui/components/task-workspace";
+import { cx } from "@comma/ui/components/utils";
 import { taskLoopFilterKey, taskLoopLabel } from "../tasks/taskLoopLabels";
 import { requestPersonKey } from "../tasks/requestPeople";
 import {
@@ -22,6 +24,7 @@ import {
   inboxItemMenuTrigger,
   InboxItemMenuPopover,
   useInboxItemMenu,
+  type InboxItemMenuAction,
 } from "./InboxItemMenu";
 
 export type InboxGroupModel<T extends { updatedAt: number } = ProductInboxItem> = {
@@ -43,6 +46,7 @@ export const InboxRow = memo(function InboxRow({
   requestedBy,
   selected,
   unread,
+  onArchive,
   onDelete,
   onMarkRead,
   onMarkUnread,
@@ -61,6 +65,7 @@ export const InboxRow = memo(function InboxRow({
   selected: boolean;
   unread: boolean;
   minute: number;
+  onArchive?: (() => void) | undefined;
   onDelete: () => void;
   onMarkRead: () => void;
   onMarkUnread: () => void;
@@ -69,14 +74,20 @@ export const InboxRow = memo(function InboxRow({
   const locale = useCommaLocale();
   const messages = useCommaMessages();
   const rowRef = useRef<HTMLAnchorElement | null>(null);
+  const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const menu = useInboxItemMenu();
   const openTasksFilter = useOpenTasksFilter();
   // Every Inbox row is a Task, so it draws the same status glyph as Properties.
   const statusBucket = taskStatusBucket(status, { loopState: loop?.state });
   const relativeTime = formatCompactRelative(updatedAt, locale);
+  const menuActions: InboxItemMenuAction[] = [
+    unread ? "mark-read" : "mark-unread",
+    ...(onArchive ? (["archive"] as const) : []),
+    "delete",
+  ];
 
   return (
-    <>
+    <div className="group/inbox-row relative min-w-0">
       <Link
         aria-current={selected ? "page" : undefined}
         aria-label={[title, loop ? taskLoopLabel(loop, messages) : undefined]
@@ -132,30 +143,64 @@ export const InboxRow = memo(function InboxRow({
               </>
             ) : undefined
           }
+          className="group-hover/inbox-row:bg-sidebar-bg-item"
           dot={unread}
           icon={taskStatusIcon(statusBucket)}
           iconKey={statusBucket}
           layout="sidebar"
           selected={selected || menu.isOpen}
           subtitle={latestAgentText}
-          tail={<span>{relativeTime}</span>}
+          tail={
+            <span
+              className={cx(
+                "transition-opacity duration-[50ms]",
+                menu.isOpen
+                  ? "opacity-0"
+                  : "group-hover/inbox-row:opacity-0 group-focus-within/inbox-row:opacity-0"
+              )}
+            >
+              {relativeTime}
+            </span>
+          }
           title={title}
           titleIdentity={conversationId}
         />
       </Link>
+      <button
+        aria-expanded={menu.isOpen}
+        aria-haspopup="menu"
+        aria-label={messages.inbox_item_actions()}
+        className={cx(
+          "absolute right-lg top-md inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-quaternary-hover hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-quaternary-hover aria-expanded:text-sidebar-icon-primary",
+          menu.isOpen
+            ? "opacity-100"
+            : "pointer-events-none opacity-0 group-hover/inbox-row:pointer-events-auto group-hover/inbox-row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
+        )}
+        data-testid="inbox-item-more"
+        onClick={(event) => {
+          event.stopPropagation();
+          if (menu.isOpen) menu.onOpenChange(false);
+          else menu.open(null);
+        }}
+        ref={moreButtonRef}
+        type="button"
+      >
+        <MoreHorizontalIcon className="size-4" />
+      </button>
       <InboxItemMenuPopover
-        actions={[unread ? "mark-read" : "mark-unread", "delete"]}
+        actions={menuActions}
         isOpen={menu.isOpen}
         onAction={(action) => {
           if (action === "delete") onDelete();
+          else if (action === "archive") onArchive?.();
           else if (action === "mark-unread") onMarkUnread();
           else if (action === "mark-read") onMarkRead();
         }}
         onOpenChange={menu.onOpenChange}
         pointerOffsets={menu.pointerOffsets}
-        triggerRef={rowRef}
+        triggerRef={menu.pointerOffsets ? rowRef : moreButtonRef}
       />
-    </>
+    </div>
   );
 });
 

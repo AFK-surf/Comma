@@ -14,11 +14,21 @@ defmodule SalixAgent.PrivacyCftPolicy do
 
     * `:internal` - a Worker of a chat of the organization's own members. It
       may read and list the organization's `/org` Drive, read the organization
-      and Group skills, search and read the public web, and read the history of
-      its own chat.
+      and Group skills, search and read the public web, read the history of
+      its own chat, and sign the person it answers in to Feishu or Lark
+      read-only for themselves (`privacy_im.sign_in`,
+      `SalixAgent.Tools.PrivacySignIn`, private chats only). No other Agent
+      has that tool. In a private chat (the scope says `chat_type` `p2p` and
+      `external: false`) it also reads, as that person and with their
+      read-only sign-in, their Feishu or Lark documents, wiki, Base,
+      spreadsheets, Minutes and Drive: only the operations of
+      `SalixStore.OAuth.LarkDevice.privacy_readonly_api_names/1`, through
+      its own connect. `SalixIM.Provider` checks the same again before it
+      runs one, and never with the app's identity. A scope without
+      `chat_type`, or with any other value, is not a private chat.
     * `:external` - a Worker of an external chat, or of a chat whose kind
-      could not be read. As `:internal`, without `/org` and without the
-      organization and Group skills.
+      could not be read. As `:internal`, without `/org`, without the
+      organization and Group skills, and without the sign-in.
     * `:unbound` - any other Agent of a `privacy` Group, or a Worker whose
       scope is missing or unreadable. Only the public web.
 
@@ -46,9 +56,16 @@ defmodule SalixAgent.PrivacyCftPolicy do
 
   @worker ~w(im_api.internal.send_message)
 
+  # Only an internal privacy chat's Worker has it, never an external one or an
+  # Agent of any other Group.
+  @sign_in ~w(privacy_im.sign_in)
+
   @org_reads ~w(fs.read_file fs.list_files fs.stat_file)
 
   @chat_reads ~w(get_chat_history)
+
+  # What a round reads of the Worker's scope.
+  @scope_keys ~w(provider connect_id chat_id chat_type external)
 
   @org_prefix "/org"
   @skills_prefix "/.runtime/skills"
@@ -82,6 +99,9 @@ defmodule SalixAgent.PrivacyCftPolicy do
 
   defp bound_scope?(_scope), do: false
 
+  @doc "The fields of a Worker's scope a round carries (`SalixAgent.RoundConfig`)."
+  def scope_keys, do: @scope_keys
+
   @doc "The round's context fields this policy reads, for the tool disclosure."
   @spec disclosure(atom(), map() | nil) :: map()
   def disclosure(:ordinary, _scope), do: %{"privacy_cft_policy" => "ordinary"}
@@ -91,8 +111,20 @@ defmodule SalixAgent.PrivacyCftPolicy do
 
     %{
       "privacy_cft_policy" => Atom.to_string(policy),
-      "privacy_cft_scope" => Map.take(scope, ~w(provider connect_id chat_id))
+      "privacy_cft_scope" => Map.take(scope, @scope_keys)
     }
+  end
+
+  @doc """
+  Whether this round may read the person's own documents with their
+  read-only sign-in: an `:internal` Worker of a private chat (`chat_type`
+  `p2p`, `external: false`). Anything missing or else is no.
+  """
+  def personal_docs?(ctx) do
+    scope = scope(ctx)
+
+    policy(ctx) == :internal and scope["chat_type"] == "p2p" and scope["external"] == false and
+      scope["provider"] in ["feishu", "lark"]
   end
 
   @doc "Whether this round runs under the privacy policy."
@@ -106,7 +138,7 @@ defmodule SalixAgent.PrivacyCftPolicy do
 
     case policy(ctx) do
       :ordinary ->
-        true
+        name not in @sign_in
 
       :unbound ->
         name in @common
@@ -115,7 +147,8 @@ defmodule SalixAgent.PrivacyCftPolicy do
         name in @common or name in @worker or chat_read?(ctx, name)
 
       :internal ->
-        name in @common or name in @worker or chat_read?(ctx, name) or name in @org_reads
+        name in @common or name in @worker or name in @sign_in or chat_read?(ctx, name) or
+          name in @org_reads or personal_doc_read?(ctx, name)
 
       :unresolved ->
         false
@@ -134,10 +167,11 @@ defmodule SalixAgent.PrivacyCftPolicy do
     name = to_string(name || "")
 
     cond do
-      policy(ctx) == :ordinary -> :ok
       not allowed_tool?(ctx, name) -> {:error, :blocked}
+      policy(ctx) == :ordinary -> :ok
       not is_map(args) -> {:error, :blocked}
       chat_read?(ctx, name) -> own_chat(ctx, args)
+      personal_doc_read?(ctx, name) -> own_connect(ctx, args)
       name in @org_reads -> readable_path(ctx, name, args)
       true -> :ok
     end
@@ -148,6 +182,14 @@ defmodule SalixAgent.PrivacyCftPolicy do
     scope = scope(ctx)
 
     if arg(args, "connect_id") == scope["connect_id"] and arg(args, "chat_id") == scope["chat_id"],
+      do: :ok,
+      else: {:error, :blocked}
+  end
+
+  # A personal document read goes through the Worker's own connect, named
+  # explicitly. Who it reads as is the person of the call, never an argument.
+  defp own_connect(ctx, args) do
+    if arg(args, "connect_id") == scope(ctx)["connect_id"],
       do: :ok,
       else: {:error, :blocked}
   end
@@ -193,6 +235,17 @@ defmodule SalixAgent.PrivacyCftPolicy do
         Enum.any?(@chat_reads, &(name == "im_api." <> provider <> "." <> &1))
 
       _ ->
+        false
+    end
+  end
+
+  defp personal_doc_read?(ctx, name) do
+    case name do
+      "im_api." <> api ->
+        personal_docs?(ctx) and
+          api in SalixStore.OAuth.LarkDevice.privacy_readonly_api_names(scope(ctx)["provider"])
+
+      _other ->
         false
     end
   end

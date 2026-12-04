@@ -1,0 +1,171 @@
+// What a UI reads of the core: plain values, each area with a change counter (`version_*`) so a projection only
+// re-reads what changed (signals_view.pion). Nothing here carries a credential.
+
+import "comma_protocol"
+
+pub fn Core::session(self : Core) -> comma_protocol::SessionSnapshot {
+  self.snapshot
+}
+
+pub fn Core::config(self : Core) -> comma_protocol::CommaConfig {
+  self.config
+}
+
+// The sign-in under way, as the sign-in page shows it.
+pub struct AuthView {
+  // email | google | none
+  pub kind : String
+  pub email : String
+  // A code was sent (email) or is needed to link Google: the page asks for it.
+  pub awaiting_code : Bool
+  pub in_flight : Bool
+  // The last operation's error code (`sessionOperationErrorCodeSchema`), if any.
+  pub error : Option[String]
+  // A CAPTCHA the sign-in waits for (abuse.pion): shown over the sign-in page, answered by `AnswerCaptcha`.
+  pub captcha : Option[CaptchaView]
+}
+
+pub fn Core::auth(self : Core) -> AuthView {
+  match self.attempt {
+    Some(a) =>
+    AuthView::{
+      kind: match a.kind {
+        AttemptKind::Email => "email"
+        AttemptKind::Google => "google"
+      },
+      email: a.email,
+      awaiting_code: a.challenge_id.is_some(),
+      in_flight: a.in_flight,
+      error: self.last_auth_error,
+      captcha: self.captcha(),
+    }
+    None => AuthView::{ kind: "none", email: "", awaiting_code: false, in_flight: false, error: self.last_auth_error, captcha: None }
+  }
+}
+
+pub fn Core::profile(self : Core) -> Option[comma_protocol::UserProfile] {
+  self.profile
+}
+
+pub fn Core::workspaces(self : Core) -> Array[comma_protocol::Workspace] {
+  self.workspaces
+}
+
+pub fn Core::workspaces_error(self : Core) -> Option[String] {
+  self.workspaces_error
+}
+
+pub fn Core::current_workspace(self : Core) -> Option[String] {
+  self.current_workspace
+}
+
+pub fn Core::bootstrap_status(self : Core) -> BootstrapStatus {
+  self.bootstrap
+}
+
+// One row of a chat as shown: a canonical message, a send not yet taken, or the streaming reply.
+pub enum ChatRow {
+  Message(comma_protocol::SalixMessage)
+  Outgoing(PendingSend)
+  Draft(comma_protocol::AssistantDraft)
+}
+
+pub struct ChatView {
+  pub conversation_id : String
+  pub group_id : String
+  pub title : String
+  pub rows : Array[ChatRow]
+  pub composer : String
+  pub has_older : Bool
+  pub loading : Bool
+  pub loading_older : Bool
+  pub live : Bool
+  pub error : Option[String]
+}
+
+pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
+  match self.chats.get(conv) {
+    None => None
+    Some(c) => {
+      let rows : Array[ChatRow] = []
+      for m in c.messages {
+        rows.push(ChatRow::Message(m))
+      }
+      for s in c.sends {
+        match s.status {
+          // Accepted sends stay shown until the canonical message arrives (same turn, no jump).
+          _ => rows.push(ChatRow::Outgoing(s))
+        }
+      }
+      match c.presentation.active {
+        Some(d) => rows.push(ChatRow::Draft(d))
+        None => ()
+      }
+      Some(ChatView::{
+        conversation_id: c.conversation_id,
+        group_id: c.group_id,
+        title: c.title,
+        rows,
+        composer: c.composer,
+        has_older: c.has_older,
+        loading: c.loading,
+        loading_older: c.loading_older,
+        live: c.stream_id.is_some(),
+        error: c.error,
+      })
+    }
+  }
+}
+
+pub fn Core::open_chats(self : Core) -> Array[String] {
+  let out : Array[String] = []
+  for k in self.chats.keys() {
+    match self.chats.get(k) {
+      Some(c) => if c.open { out.push(k) }
+      None => ()
+    }
+  }
+  out
+}
+
+pub struct TasksView {
+  pub filter : Option[comma_protocol::TaskBucket]
+  pub items : Array[comma_protocol::TaskConversation]
+  pub loading : Bool
+  pub error : Option[String]
+  pub live : Bool
+}
+
+pub fn Core::tasks_view(self : Core) -> TasksView {
+  TasksView::{
+    filter: self.task_filter,
+    items: self.tasks_in(self.task_filter),
+    loading: self.tasks.loading,
+    error: self.tasks.error,
+    live: self.tasks.stream_id.is_some(),
+  }
+}
+
+pub fn Core::settings(self : Core) -> Settings {
+  self.settings
+}
+
+pub fn Core::version_session(self : Core) -> Int {
+  self.ver_session
+}
+
+pub fn Core::version_account(self : Core) -> Int {
+  self.ver_account
+}
+
+pub fn Core::version_chats(self : Core) -> Int {
+  self.ver_chats
+}
+
+pub fn Core::version_tasks(self : Core) -> Int {
+  self.ver_tasks
+}
+
+pub fn Core::version_settings(self : Core) -> Int {
+  self.ver_settings
+}

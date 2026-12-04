@@ -502,6 +502,190 @@ defmodule SalixIM.TaskRunTest do
     assert [^notice] = messages_of_type(ctx, conversation_id, @switched)
   end
 
+  test "a Router switch writes a Router-attributed notice and enforces explicit Group model policy",
+       ctx do
+    {conversation_id, _worker} = start_task(ctx, "router-switch", nil)
+
+    {:ok, _group} =
+      SalixStore.CasRecord.update(Keys.ctl_group(ctx.group_id), fn group ->
+        Map.put(group, "task_model_selection", %{
+          "mode" => "explicit",
+          "profile_id" => "prof_pinned",
+          "actions" => [
+            %{"model" => "claude-opus-5-5", "reasoning_effort" => "xhigh"}
+          ]
+        })
+      end)
+
+    assert {:error, {:bad_request, "choose an allowed model" <> _}} =
+             TaskRun.switch(
+               ctx.group_id,
+               conversation_id,
+               %{"runs_on" => %{"kind" => "salix"}, "model" => @catalog},
+               {:router, ctx.router_id}
+             )
+
+    allowed = %{
+      "kind" => "catalog",
+      "model" => "claude-opus-5-5",
+      "reasoning_effort" => "xhigh",
+      "profile_id" => "prof_pinned"
+    }
+
+    assert {:ok, _record} =
+             TaskRun.switch(
+               ctx.group_id,
+               conversation_id,
+               %{"runs_on" => %{"kind" => "salix"}, "model" => allowed},
+               {:router, ctx.router_id}
+             )
+
+    assert [notice] = messages_of_type(ctx, conversation_id, @switched)
+    assert text(notice["content"]) =~ "The Router switched this Task"
+    assert notice["metadata"][@switched]["by_agent_id"] == ctx.router_id
+    refute Map.has_key?(notice["metadata"][@switched], "by_user_id")
+  end
+
+  test "a plain sandbox Task accepts reasoning_effort on its runtime model and forwards it to the station",
+       ctx do
+    {conversation_id, _worker} =
+      start_task(ctx, "sandbox-effort", nil, %{"runs_on" => %{"kind" => "sandbox"}})
+
+    device = SalixStore.CodingSandboxes.device_id(conversation_id)
+    Stations.answer(:sessions, %{device => "ember:c-1"})
+    Stations.answer(:invite, {:ok, "ember:c-2"})
+
+    assert {:error, {:bad_request, "a sandbox Task's model is {kind: runtime" <> _}} =
+             TaskRun.switch(
+               ctx.group_id,
+               conversation_id,
+               %{
+                 "runs_on" => %{"kind" => "sandbox"},
+                 "model" => %{
+                   "kind" => "runtime",
+                   "provider" => "claude",
+                   "model" => "claude-opus-5-5",
+                   "reasoning_effort" => ""
+                 }
+               },
+               {:router, ctx.router_id}
+             )
+
+    model = %{
+      "kind" => "runtime",
+      "provider" => "claude",
+      "model" => "claude-opus-5-5",
+      "reasoning_effort" => "xhigh"
+    }
+
+    assert {:ok, %{"runs_on" => %{"kind" => "sandbox", "device_id" => ^device}}} =
+             TaskRun.switch(
+               ctx.group_id,
+               conversation_id,
+               %{"runs_on" => %{"kind" => "sandbox"}, "model" => model},
+               {:router, ctx.router_id}
+             )
+
+    assert [
+             {:invite,
+              %{
+                device_id: ^device,
+                start: %{"runtime" => "claude", "model" => "claude-opus-5-5", "effort" => "xhigh"},
+                replace: true
+              }},
+             {:moved, %{to: %{device_id: ^device, session: "ember:c-2"}}}
+           ] = Stations.asked()
+  end
+
+  test "Router switches refuse completed and cancelled Tasks while human switches stay allowed, and archived Tasks refuse both",
+       ctx do
+    {task_id, _worker} = start_task(ctx, "terminal-refused", nil)
+
+    assert {:ok, %{"status" => "cancelled"}} =
+             ConversationServer.update_group_conversation(ctx.group_id, task_id, %{
+               "status" => "cancelled",
+               router_agent_id: ctx.router_id
+             })
+
+    settle()
+
+    assert {:error, {:bad_request, "cannot switch model or place on a cancelled Task" <> _}} =
+             TaskRun.switch(
+               ctx.group_id,
+               task_id,
+               %{"runs_on" => %{"kind" => "salix"}, "model" => @catalog},
+               {:router, ctx.router_id}
+             )
+
+    assert {:ok, %{"status" => "cancelled"}} =
+             TaskRun.switch(
+               ctx.group_id,
+               task_id,
+               %{"runs_on" => %{"kind" => "salix"}, "model" => @catalog},
+               "usr_ann"
+             )
+
+    settle()
+
+    assert {:ok, %{"status" => "active"}} =
+             ConversationServer.update_group_conversation(ctx.group_id, task_id, %{
+               "status" => "active",
+               router_agent_id: ctx.router_id
+             })
+
+    assert {:ok, %{"status" => "completed"}} =
+             ConversationServer.update_group_conversation(ctx.group_id, task_id, %{
+               "status" => "completed",
+               router_agent_id: ctx.router_id
+             })
+
+    assert {:error, {:bad_request, "cannot switch model or place on a completed Task" <> _}} =
+             TaskRun.switch(
+               ctx.group_id,
+               task_id,
+               %{"runs_on" => %{"kind" => "salix"}, "model" => @catalog},
+               {:router, ctx.router_id}
+             )
+
+    assert {:ok, %{"status" => "completed"}} =
+             TaskRun.switch(
+               ctx.group_id,
+               task_id,
+               %{"runs_on" => %{"kind" => "salix"}, "model" => @catalog},
+               "usr_ann"
+             )
+
+    settle()
+
+    assert {:ok, %{"archived_count" => 1, "failed_count" => 0}} =
+             SalixIM.Provider.call_api(ctx.router_id, "internal", "internal.task.archive", %{
+               "connect_id" => "internal",
+               "params" => %{"conversation_ids" => [task_id]}
+             })
+
+    for actor <- ["usr_ann", {:router, ctx.router_id}] do
+      assert {:error, {:bad_request, "cannot switch model or place on an archived Task" <> _}} =
+               TaskRun.switch(
+                 ctx.group_id,
+                 task_id,
+                 %{"runs_on" => %{"kind" => "salix"}, "model" => @catalog},
+                 actor
+               )
+    end
+  end
+
+  test "refusal_message translates placement, station, and validation errors without leaking raw tuples" do
+    assert TaskRun.refusal_message({:station, :task_running}) =~ "middle of a turn"
+    assert TaskRun.refusal_message({:station, :device_offline}) =~ "not connected"
+    assert TaskRun.refusal_message({:station, :sandbox_not_running}) =~ "sandbox is not running"
+    assert TaskRun.refusal_message({:station, :station_outdated}) =~ "update"
+    assert TaskRun.refusal_message({:station, {:station_refused, "no account"}}) == "no account"
+    assert TaskRun.refusal_message({:bad_request, "bad"}) == "bad"
+    assert TaskRun.refusal_message({:conflict, "busy"}) == "busy"
+    assert TaskRun.refusal_message({:placement, {:model, :runtime_requires_runs_on}}) =~ "runtime"
+    assert TaskRun.refusal_message(:unknown_reason) == nil
+  end
+
   defp start_task(ctx, request_id, station, extra \\ %{}) do
     command = "Summarize the thread and report back."
 

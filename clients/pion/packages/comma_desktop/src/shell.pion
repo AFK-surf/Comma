@@ -1,0 +1,442 @@
+// The desktop shell: what the app is in the operating system besides its window, all through Invar's host
+// (`hostapi`), nothing of its own in C.
+//
+// - Links (`<scheme>://…`): the system says one on `hostapi::system_channel` (`{"link": …}`: macOS from the bundle's
+//   CFBundleURLTypes, Windows from the schemes its installer registers and MBUI_SCHEMES hands over, Linux from the
+//   .desktop file's MimeType); comma_app_state reads it (`parse_app_link`, the Electron app's grammar) and the model
+//   opens its place.
+// - The menu bar's (tray's) icon and the app's menus (`hostapi::menu_setup`): Open, Settings, Check for Updates, Quit;
+//   on the Mac also the menu bar's App, Edit and Window menus. Its items come back on the system channel
+//   (`{"menu": action}`). Settings' toggle keeps it or takes it off.
+// - The global shortcut (`hostapi::hotkey_set`): brings the window to the front from any app.
+// - Notifications (`hostapi::notice_show`): a task that newly needs review (the model's `NotifyReview`; opened, it
+//   opens that task in the Inbox: `hostapi::notice_opened`) and a Router reply while the window is not in front
+//   (`NotifyRouter`; opened, Home's chat), each only as this device's Notifications settings allow (System
+//   notifications, Router messages: `AppModel::notices_allowed`). The Dock's (taskbar's) badge counts the unread.
+// - Launch at login (`hostapi::auto_launch` / `set_auto_launch`).
+// - Updates (Invar's `updater`): the release feed fetched on a worker thread (comma_net's HTTPS), checked
+//   (`updater::check_for_update`: a newer version code, a delta where one fits), then downloaded, checked against its
+//   SHA-256 and put in place by the host (`hostapi::update_fetch`, `update_state`, `update_apply`).
+// - The security check's page in a web view of the app's own (`ui::NativeView::site`): a frame round the API's page
+//   whose token comes back as `CoreCmd::AnswerCaptcha` (comma_app_state `captcha_frame_html`, `captcha_answer`).
+// - A running Mini App in a web view of its own (miniapp_host.pion).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_i18n"
+import "comma_net"
+import "comma_protocol"
+import "comma_tls"
+import "comma_tokens"
+import "hostapi"
+import "signals"
+import "ui"
+import "updater"
+import "view"
+
+///|
+/// The global shortcut that brings Comma's window to the front: the Electron app's default, Alt and the comma key (⌥, on
+/// the Mac; native-bridge `defaultOpenCommaShortcut`, open-comma-shortcut.ts `shortcutAccelerator`).
+pub let open_comma_hotkey : String = "Alt+,"
+
+let hotkey_channel : String = "mbui.hotkey"
+
+let hotkey_open : String = "open-comma"
+
+///|
+/// A release feed asked on the update worker: its URL and this build's version code.
+pub enum UpdateCmd {
+  CheckFeed(String, Int)
+}
+
+///|
+/// What the feed said: a newer build (its version, the artifact's URL, SHA-256, size and file name, a delta's JSON or
+/// ""), nothing newer, or why it could not be read.
+pub enum UpdateEv {
+  Newer(String, String, String, Double, String, String)
+  NotNewer
+  FeedFailed(String)
+}
+
+// (an absolute URL's directory: the feed's artifacts are named relative to it)
+fn url_dir(url : String) -> String {
+  let mut i = url.length() - 1
+  while i >= 0 && url.code_unit_at(i) != 0x2F {
+    i = i - 1
+  }
+  if i < 0 { url } else { url.slice(0, i + 1) }
+}
+
+// GET `url` (http or https) through comma_net's transport: the body, or why not.
+fn fetch_text(w : World, url : String) -> Result[String, String] {
+  let o = comma_net::parse_origin(url)?
+  let origin = comma_app_state::url_origin(url)
+  let path = if url.length() > origin.length() { url.slice(origin.length(), url.length()) } else { "/" }
+  let req = comma_net::encode_request(o, "GET", path, [("accept", "application/json")], None, None)?.to_string()
+  let mut status = 0
+  let body = StringBuilder()
+  comma_net::exchange(w, o, req, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+    match ev {
+      comma_net::ResponseEvent::Head(st, _) => status = st
+      comma_net::ResponseEvent::Body(b) => body.write_string(b.to_string())
+      comma_net::ResponseEvent::End => ()
+    }
+    true
+  })?
+  if status != 200 {
+    return Err("the feed answered " + status.to_string())
+  }
+  Ok(body.to_string())
+}
+
+///|
+/// The update worker's step (its own thread: never the render thread's): the feed read and checked.
+pub fn update_step(w : World, cmd : UpdateCmd, emit : (UpdateEv) -> Unit) -> Unit {
+  match cmd {
+    UpdateCmd::CheckFeed(url, code) =>
+    match fetch_text(w, url) {
+      Err(e) => emit(UpdateEv::FeedFailed(e))
+      Ok(text) => {
+        let feed = match updater::parse_release_feed(text) {
+          Ok(f) => f
+          Err(e) => {
+            emit(UpdateEv::FeedFailed(e))
+            return
+          }
+        }
+        match updater::check_for_update(text, code) {
+          Err(e) => emit(UpdateEv::FeedFailed(e))
+          Ok(None) => emit(UpdateEv::NotNewer)
+          Ok(Some(a)) => {
+            let base = url_dir(url)
+            // (a delta from this build: the host takes it, and the whole package where it fails)
+            let delta = if a.is_delta {
+              "{\"url\":" + quoted(base + a.file) + ",\"sha256\":" + quoted(a.sha256) + ",\"size\":" + a.size.to_string() + ",\"makes_sha256\":" + quoted(feed.sha256) + ",\"makes_size\":" + feed.size.to_string() + "}"
+            } else {
+              ""
+            }
+            emit(UpdateEv::Newer(feed.version, base + feed.file, feed.sha256, feed.size.to_double(), feed.file, delta))
+          }
+        }
+      }
+    }
+  }
+}
+
+// (a JSON string of `s`: the feed's paths and digests are checked ASCII, `"` and `\` escaped all the same)
+fn quoted(s : String) -> String {
+  let out = StringBuilder()
+  out.write_string("\"")
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x22 || c == 0x5C {
+      out.write_string("\\")
+    }
+    out.write_string(s.slice(i, i + 1))
+  }
+  out.write_string("\"")
+  out.to_string()
+}
+
+///|
+/// The shell over the bridge's model: `scheme` the channel's link scheme, `feed` the release feed's URL ("" none),
+/// `updates` the update worker.
+pub struct Shell {
+  bridge : comma_bridge::Bridge
+  scheme : String
+  feed : String
+  updates : ui::Worker[UpdateCmd, UpdateEv]
+  mut fetching : String
+  mut menus_said : String
+  // A document's web view asking for its bytes before the core has read them: the file and the answer it waits on.
+  docs_waiting : Array[(String, ui::SiteReply)]
+  // The file picks under way (browser_host.pion).
+  picks : Array[comma_host::PickWait]
+  // The Mini Apps' web views (miniapp_host.pion).
+  mini : comma_host::MiniAppHost
+}
+
+///|
+/// The app's menus as `hostapi::menu_setup` takes them: on the Mac the menu bar's App, Edit and Window menus; with
+/// `icon`, the menu bar's (tray's) icon and its menu. Its words in the app's language.
+pub fn menus_json(mac : Bool, icon : Bool) -> String {
+  let item = fn(title : String, what : String) { "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + "}" }
+  let role = fn(title : String, r : String) { "{\"title\":" + quoted(title) + ",\"role\":" + quoted(r) + "}" }
+  let sep = "{\"separator\":true}"
+  let name = [("productName", "Comma")]
+  let menus : Array[String] = []
+  if mac {
+    menus.push("{\"title\":\"Comma\",\"items\":[" + role("About Comma", "about") + "," + sep + "," + item(comma_app::msg("electron_tray_settings"), "settings") + "," + item(comma_app::msg("electron_tray_check_updates"), "check_updates") + "," + sep + "," + role("Hide Comma", "hide") + "," + role("Hide Others", "hideOthers") + "," + role("Show All", "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
+    menus.push("{\"title\":\"Edit\",\"items\":[" + role("Undo", "undo") + "," + role("Redo", "redo") + "," + sep + "," + role("Cut", "cut") + "," + role("Copy", "copy") + "," + role("Paste", "paste") + "," + role("Select All", "selectAll") + "]}")
+    menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
+  }
+  if icon {
+    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"macos\":true,\"tooltip\":\"Comma\",\"items\":[" + role(comma_app::msg("electron_tray_open", args=name), "show") + "," + item(comma_app::msg("electron_tray_settings"), "settings") + "," + item(comma_app::msg("electron_tray_check_updates"), "check_updates") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
+  }
+  "[" + menus.join(",") + "]"
+}
+
+// (the window out and in front: from the tray, a notification, the global shortcut)
+fn window_to_front() -> Unit {
+  hostapi::window_set_visible(0, true)
+  let _ = hostapi::window_front_id(0)
+}
+
+///|
+/// The shell installed for `bridge` before `ui::run`: what the system says, the shortcut, the menus, the preferences,
+/// and the model's shell effects.
+pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost) -> Shell {
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini }
+  let m = bridge.model
+  let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: true }))
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
+  bridge.on_shell(fn(e : comma_app_state::Effect) { sh.effect(e) })
+  // (links, the menus' items)
+  ui::on_message(hostapi::system_channel, fn(json : String, _b : Option[Bytes]) {
+    for said in hostapi::system_said(json) {
+      match said {
+        hostapi::SystemSaid::Link(url) =>
+        match comma_app_state::parse_app_link(url, sh.scheme) {
+          Some(l) => bridge.act(comma_app_state::AppAction::OpenLink(l))
+          None => hostapi::log("shell: a link not Comma's, left: " + url.slice(0, if url.length() < 24 { url.length() } else { 24 }))
+        }
+        hostapi::SystemSaid::Menu(action) => sh.menu(action)
+        _ => ()
+      }
+    }
+  })
+  // (the global shortcut)
+  if !hostapi::hotkey_set(hotkey_open, open_comma_hotkey) {
+    hostapi::log("shell: the global shortcut " + open_comma_hotkey + " is not this system's to give")
+  }
+  ui::on_message(hotkey_channel, fn(json : String, _b : Option[Bytes]) {
+    if json.contains("\"" + hotkey_open + "\"") {
+      window_to_front()
+    }
+  })
+  // (the updates' answers; a notification opened; the download's progress)
+  updates.bind(fn(ev : UpdateEv) { sh.feed_said(ev) })
+  let _ = ui::on_before_frame(fn() {
+    let opened = hostapi::notice_opened()
+    if opened != "" {
+      window_to_front()
+      bridge.act(comma_app_state::AppAction::NoticeOpened(opened))
+    }
+    if sh.fetching != "" {
+      sh.download_state()
+    }
+    if sh.docs_waiting.length() > 0 {
+      sh.answer_documents()
+    }
+  })
+  // (the security check in the dialog's own web view)
+  bridge.captcha_in_view = true
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool { sh.mount(slot, what) }))
+  // (the surfaces: the file picker, saving to Downloads, the sidebar's browser)
+  install_surfaces(bridge, sh.picks)
+  sh.say_menus()
+  sh
+}
+
+///|
+/// What the shell keeps in step with the model, on the window's root: the menus (the icon's toggle, the language) and
+/// the Dock's (taskbar's) badge.
+pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
+  let m = self.bridge.model
+  root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale()) }, fn(_x : (Bool, comma_i18n::Locale)) { self.say_menus() }, at_start=false)
+  root.reacts(fn() { m.inbox_unread.get().length() }, fn(n : Int) { hostapi::set_badge(n) })
+}
+
+fn Shell::say_menus(self : Shell) -> Unit {
+  let m = self.bridge.model
+  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }))
+  if json != self.menus_said {
+    self.menus_said = json
+    hostapi::menu_setup(json)
+  }
+}
+
+fn Shell::menu(self : Shell, action : String) -> Unit {
+  window_to_front()
+  if action == "settings" {
+    self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  } else if action == "check_updates" {
+    self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    self.bridge.act(comma_app_state::AppAction::CheckUpdates)
+  }
+}
+
+///|
+/// A shell effect of the model's carried out.
+pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
+  let m = self.bridge.model
+  match e {
+    comma_app_state::Effect::LaunchAtLogin(on) =>
+    if !hostapi::set_auto_launch(on) {
+      // (the system said no: the toggle shows what it has)
+      let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..signals::untracked(fn() { m.desktop.get() }), launch_at_login: hostapi::auto_launch() }))
+    }
+    comma_app_state::Effect::MenuBarIcon(_) => self.say_menus()
+    comma_app_state::Effect::CheckUpdates =>
+    if self.feed == "" {
+      let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::NoFeed))
+    } else if !self.updates.send(UpdateCmd::CheckFeed(self.feed, hostapi::app_version())) {
+      let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the update worker has ended")))
+    }
+    comma_app_state::Effect::ApplyUpdate =>
+    match signals::untracked(fn() { m.update.get() }) {
+      comma_app_state::UpdateView::ReadyOnRestart(v) => hostapi::update_apply("Comma " + v)
+      _ => ()
+    }
+    // (this device's Notifications settings gate every system notification: System notifications over all, Router
+    // messages over the Router's replies)
+    comma_app_state::Effect::NotifyReview(id, title) =>
+    if m.notices_allowed(false) {
+      hostapi::notice_show(channel=comma_app::msg("tasks_needs_review"), tag=id, title=comma_app::msg("tasks_needs_review"), body=title, opens=id)
+    }
+    comma_app_state::Effect::NotifyRouter(words) =>
+    if m.notices_allowed(true) && !ui::app_focused() {
+      hostapi::notice_show(channel="Comma", tag=comma_app_state::ROUTER_NOTICE, title="Comma", body=words, opens=comma_app_state::ROUTER_NOTICE)
+    }
+    comma_app_state::Effect::Surface(fx) => surface_effect(self.bridge, self.picks, fx)
+    _ => ()
+  }
+}
+
+fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
+  let m = self.bridge.model
+  match ev {
+    UpdateEv::NotNewer => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpToDate)) }
+    UpdateEv::FeedFailed(e) => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed(e))) }
+    UpdateEv::Newer(version, url, sha, size, name, delta) => {
+      self.fetching = version
+      hostapi::update_fetch(url, sha, size, name, true, delta)
+      let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Downloading(version, -1)))
+      self.download_state()
+    }
+  }
+}
+
+// (the download as the host says it, each frame while it goes; a frame asked for every half second meanwhile)
+fn Shell::download_state(self : Shell) -> Unit {
+  let m = self.bridge.model
+  let raw = hostapi::update_state()
+  let v = self.fetching
+  let next = if raw == "" {
+    self.fetching = ""
+    comma_app_state::UpdateView::UpdateFailed("this build does not update itself")
+  } else {
+    let st = updater::parse_update_state(raw)
+    match st.phase {
+      updater::UpdatePhase::Ready => {
+        self.fetching = ""
+        comma_app_state::UpdateView::ReadyOnRestart(v)
+      }
+      updater::UpdatePhase::Failed => {
+        self.fetching = ""
+        comma_app_state::UpdateView::UpdateFailed(st.error)
+      }
+      _ => comma_app_state::UpdateView::Downloading(v, st.percent)
+    }
+  }
+  if signals::untracked(fn() { m.update.get() }) != next {
+    let _ = m.dispatch(comma_app_state::AppAction::UpdateState(next))
+  }
+  if self.fetching != "" {
+    ui::wake_after(500.0)
+  }
+}
+
+///|
+/// A web view in a comma_app slot: the security check's page, a PDF Drive file (the bytes the core read, served to
+/// the system's own PDF viewer in the web view), or a running Mini App (miniapp_host.pion). An image or an Office file
+/// is drawn by the app itself (comma_app's `office_preview.pion`), never here. Whether it mounted one.
+pub fn Shell::mount(self : Shell, slot : view::View, what : comma_app::WebSlot) -> Bool {
+  match what {
+    comma_app::WebSlot::CaptchaSlot => {
+      let c = match signals::untracked(fn() { self.bridge.ports.signals.auth.get().captcha }) {
+        Some(c) => c
+        None => return false
+      }
+      let html = comma_app_state::captcha_frame_html(c.url, c.challenge_id)
+      let page = ui::NativeView::site("/captcha", fn(req : ui::SiteRequest, reply : ui::SiteReply) {
+        if req.path == "/captcha" || req.path.starts_with("/captcha?") {
+          reply.head(200, [("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store")])
+          reply.chunk(html.to_bytes())
+          reply.end()
+        } else {
+          reply.head(404, [("content-type", "text/plain")])
+          reply.end()
+        }
+      }, leave=fn(u : String) { (self.bridge.ports.open_url)(u) }, said=fn(said : String) {
+        match comma_app_state::captcha_answer(said, c.challenge_id) {
+          Some(token) => (self.bridge.ports.dispatch)(comma_core::CoreCmd::AnswerCaptcha(c.challenge_id, Some(token)))
+          None => ()
+        }
+      })
+      if !page.here() {
+        // (no web view on this system (Windows without WebView2, Linux without WebKitGTK 6.0): the browser's)
+        page.close()
+        (self.bridge.ports.open_url)(c.url)
+        return false
+      }
+      let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_md, comma_tokens::radius_md, comma_tokens::radius_md, comma_tokens::radius_md) }).fill()
+      true
+    }
+    comma_app::WebSlot::DocumentSlot(id) => {
+      let pdf = match comma_app_state::find_file(signals::untracked(fn() { self.bridge.model.files.get() }), id) {
+        Some(f) => f.kind == comma_app_state::FileKind::KindPdf
+        None => false
+      }
+      if !pdf {
+        return false
+      }
+      let page = ui::NativeView::site("/document", fn(_req : ui::SiteRequest, reply : ui::SiteReply) {
+        // (answered once the core has read the file: at once, or on a frame after)
+        self.docs_waiting.push((id, reply))
+        self.answer_documents()
+      }, leave=fn(u : String) { (self.bridge.ports.open_url)(u) })
+      if !page.here() {
+        page.close()
+        return false
+      }
+      let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg) }).fill()
+      true
+    }
+    comma_app::WebSlot::MiniAppSlot(id) => self.mini.mount(slot, id)
+  }
+}
+
+// (the documents' web views waiting on bytes the core has now read, or failed to)
+fn Shell::answer_documents(self : Shell) -> Unit {
+  let keep : Array[(String, ui::SiteReply)] = []
+  for w in self.docs_waiting {
+    let (id, reply) = w
+    if reply.gone() {
+      continue
+    }
+    match self.bridge.document(id) {
+      Some(Ok((bytes, media))) => {
+        reply.head(200, [("content-type", media), ("cache-control", "no-store")])
+        reply.chunk(bytes)
+        reply.end()
+      }
+      Some(Err(why)) => {
+        reply.head(404, [("content-type", "text/plain")])
+        reply.chunk(why.to_bytes())
+        reply.end()
+      }
+      None => keep.push(w)
+    }
+  }
+  self.docs_waiting.clear()
+  for w in keep {
+    self.docs_waiting.push(w)
+  }
+  if keep.length() > 0 {
+    ui::wake_after(100.0)
+  }
+}

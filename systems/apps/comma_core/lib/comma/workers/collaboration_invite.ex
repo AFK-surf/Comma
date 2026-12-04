@@ -4,8 +4,9 @@ defmodule Comma.Workers.CollaborationInvite do
   (`Comma.Collaborations`): to a person on Comma at their account's address
   (linking to Comma's Inbox), or to an external email guest at that address
   (linking directly to `<web_origin>/c/<invite_token>`). One email per seat
-  (`unique`), or one per manual host resend (`enqueue_resend/2` keyed by the
-  rotated token).
+  (`unique`), one per manual host resend (`enqueue_resend/2` keyed by the
+  rotated token), or one per invite of an add (`enqueue/2` keyed by when it
+  was made), so a person invited again is sent it again.
   """
   use Oban.Worker,
     queue: :comma_notifications,
@@ -18,13 +19,17 @@ defmodule Comma.Workers.CollaborationInvite do
   alias Comma.Repo
 
   @doc "Queues the initial email of each seat id."
-  def enqueue(ids) when is_list(ids) do
-    Enum.each(ids, fn id ->
-      case %{"collaborator_id" => id} |> new() |> then(&Oban.insert(Comma.Oban, &1)) do
-        {:ok, _job} -> :ok
-        {:error, reason} -> Logger.warning("invite email not queued reason=#{inspect(reason)}")
-      end
-    end)
+  def enqueue(ids) when is_list(ids), do: Enum.each(ids, &insert(%{"collaborator_id" => &1}))
+
+  @doc "Queues the email of each seat id invited by a host's add at `invite` (its time)."
+  def enqueue(ids, invite) when is_list(ids) and is_binary(invite),
+    do: Enum.each(ids, &insert(%{"collaborator_id" => &1, "invite" => invite}))
+
+  defp insert(args) do
+    case args |> new() |> then(&Oban.insert(Comma.Oban, &1)) do
+      {:ok, _job} -> :ok
+      {:error, reason} -> Logger.warning("invite email not queued reason=#{inspect(reason)}")
+    end
   end
 
   @doc "Queues a manual host resend for an external email seat's rotated token."

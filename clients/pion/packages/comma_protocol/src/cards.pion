@@ -1,0 +1,695 @@
+// The cards in a chat's messages and the answers to them:
+//
+// - question cards (`question` blocks) and a person's answer (`question_answer`), 1:1 with
+//   `clients/packages/core/src/chat/model/inlineElementContract.ts` `questionPartValue` (:287) /
+//   `questionAnswerPartValue` (:333), sent as `sendMessage` sends one (`chat/http.ts:477-500`) under the client
+//   request id `question-answer:<question message>` (`conversationChannel.ts:1183`);
+// - generated UI (`dynamic_ui` blocks: the cards `systems/apps/salix_agent/priv/dynamic_ui/card-contract.json`
+//   describes), read as the message's attachment (`dynamic-ui.ts`, `conversationChannel.ts:4278`);
+// - an Agent's requests to the person (`agentRequests.ts`): their stream, and decline / decide / fill.
+
+import "json"
+
+// --- Question cards ----------------------------------------------------------------------------------------------
+
+pub struct QuestionChoice {
+  pub id : String
+  pub label : String
+  pub description : Option[String]
+  // What the answer says when only this choice is picked (instead of its label).
+  pub reply : Option[String]
+  pub recommended : Bool
+}
+
+pub struct QuestionCard {
+  pub message_id : String
+  pub prompt : String
+  pub choices : Array[QuestionChoice]
+  pub multi_select : Bool
+  pub allow_other : Bool
+  // `skip_behavior: "dismiss"`: skipping dismisses it (its reply says so) and no reply is waited for.
+  pub dismiss_on_skip : Bool
+  pub independent : Bool
+}
+
+// A boolean field, `dflt` when it is absent or no boolean.
+fn flag(v : json::Json, key : String, dflt : Bool) -> Bool {
+  match v.get(key) {
+    Some(json::Json::Bool(b)) => b
+    _ => dflt
+  }
+}
+
+fn nonempty(v : json::Json, key : String) -> Option[String] {
+  match v.get_str(key) {
+    Some(s) => if s == "" { None } else { Some(s) }
+    None => None
+  }
+}
+
+// `questionPartValue` (inlineElementContract.ts:287): None when the block is no card the client can draw (no prompt,
+// 1..6 choices with distinct ids each with an id and a label).
+pub fn decode_question(block : json::Json, message_id : String) -> Option[QuestionCard] {
+  if block.get_str("type") != Some("question") || message_id == "" {
+    return None
+  }
+  let prompt = nonempty(block, "prompt")?
+  let choices : Array[QuestionChoice] = []
+  match block.get("choices") {
+    Some(json::Json::Array(rows)) => {
+      for raw in rows {
+        match raw {
+          json::Json::Object(_) =>
+          match (nonempty(raw, "id"), nonempty(raw, "label")) {
+            (Some(id), Some(label)) =>
+            choices.push(QuestionChoice::{
+              id,
+              label,
+              description: nonempty(raw, "description"),
+              reply: nonempty(raw, "reply"),
+              recommended: flag(raw, "recommended", false),
+            })
+            _ => ()
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  if choices.length() < 1 || choices.length() > 6 {
+    return None
+  }
+  for i, a in choices {
+    let mut j = i + 1
+    while j < choices.length() {
+      if choices[j].id == a.id {
+        return None
+      }
+      j = j + 1
+    }
+  }
+  Some(QuestionCard::{
+    message_id,
+    prompt,
+    choices,
+    multi_select: flag(block, "multi_select", false),
+    allow_other: flag(block, "allow_other", true),
+    dismiss_on_skip: block.get_str("skip_behavior") == Some("dismiss"),
+    independent: flag(block, "independent", false),
+  })
+}
+
+// A person's answer (`questionAnswerPartValue`, inlineElementContract.ts:333).
+pub struct QuestionAnswer {
+  pub question_message_id : String
+  pub choice_ids : Array[String]
+  pub other : Option[String]
+  pub skipped : Bool
+}
+
+pub fn decode_question_answer(block : json::Json) -> Option[QuestionAnswer] {
+  if block.get_str("type") != Some("question_answer") {
+    return None
+  }
+  let q = nonempty(block, "question_message_id")?
+  let ids : Array[String] = []
+  match block.get("choice_ids") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(s) => ids.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Some(QuestionAnswer::{
+    question_message_id: q,
+    choice_ids: ids,
+    other: block.get_str("other"),
+    skipped: flag(block, "skipped", false),
+  })
+}
+
+// The client request id an answer is sent under (conversationChannel.ts:1183): one per question, so the server makes
+// one message of it however many times it is sent.
+pub fn question_answer_request_id(question_message_id : String) -> String {
+  "question-answer:" + question_message_id
+}
+
+// The answer's words (conversationChannel.ts:1205-1224): a skip's reply; else one pick's `reply ?? label`, several
+// picks' labels joined, then the other text, separated by a blank line. `skip_reply`, `dismiss_reply` and `separator`
+// are the locale's `chat_question_skip_reply`, `chat_question_dismiss_reply`, `chat_question_choice_separator`.
+pub fn question_answer_text(
+  card : QuestionCard,
+  answer : QuestionAnswer,
+  skip_reply : String,
+  dismiss_reply : String,
+  separator : String,
+) -> String {
+  if answer.skipped {
+    return if card.dismiss_on_skip { dismiss_reply } else { skip_reply }
+  }
+  let picked : Array[QuestionChoice] = []
+  for c in card.choices {
+    for id in answer.choice_ids {
+      if id == c.id {
+        picked.push(c)
+        break
+      }
+    }
+  }
+  let parts : Array[String] = []
+  if picked.length() == 1 {
+    parts.push(picked[0].reply.unwrap_or(picked[0].label))
+  } else if picked.length() > 1 {
+    let sb = StringBuilder::new()
+    for i, c in picked {
+      if i > 0 {
+        sb.write_string(separator)
+      }
+      sb.write_string(c.label)
+    }
+    parts.push(sb.to_string())
+  }
+  match answer.other {
+    Some(o) => if o.trim() != "" { parts.push(o.trim()) }
+    None => ()
+  }
+  let out = StringBuilder::new()
+  for i, p in parts {
+    if i > 0 {
+      out.write_string("\n\n")
+    }
+    out.write_string(p)
+  }
+  out.to_string()
+}
+
+// `sendMessage`'s body for an answer (http.ts:477-500): `{message:{content:[text, question_answer]},
+// client_request_id, reply_to_message_id}` (the answer replies to its question, conversationChannel.ts:1248).
+pub fn send_question_answer_body(
+  text : String,
+  answer : QuestionAnswer,
+  client_timezone : Option[String],
+) -> json::Json {
+  let content : Array[json::Json] = []
+  if text != "" {
+    content.push(jobj([("type", jstr("text")), ("text", jstr(text))]))
+  }
+  let ids : Array[json::Json] = []
+  for id in answer.choice_ids {
+    ids.push(jstr(id))
+  }
+  let block : Array[(String, json::Json)] = [
+    ("type", jstr("question_answer")),
+    ("question_message_id", jstr(answer.question_message_id)),
+    ("choice_ids", json::Json::Array(ids)),
+  ]
+  match answer.other {
+    Some(o) => block.push(("other", jstr(o)))
+    None => ()
+  }
+  if answer.skipped {
+    block.push(("skipped", json::Json::Bool(true)))
+  }
+  content.push(jobj(block))
+  let pairs : Array[(String, json::Json)] = [
+    ("message", jobj([("content", json::Json::Array(content))])),
+    ("client_request_id", jstr(question_answer_request_id(answer.question_message_id))),
+    ("reply_to_message_id", jstr(answer.question_message_id)),
+  ]
+  match client_timezone {
+    Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
+    None => ()
+  }
+  jobj(pairs)
+}
+
+// --- Generated UI (dynamic_ui) -----------------------------------------------------------------------------------
+
+// `DYNAMIC_UI_RETRY_MS` / `MAX_BYTES` / `MAX_KEPT` / `TRANSIENT` (dynamic-ui.ts:17-20).
+pub let DYNAMIC_UI_RETRY_MS : Int64 = 2000L
+pub let DYNAMIC_UI_MAX_BYTES : Int = 262144
+pub let DYNAMIC_UI_MAX_KEPT : Int = 64
+
+// A failure time can fix (dynamic-ui.ts:29): no answer (network, timeout) or 408, 429, 502, 503, 504.
+pub fn dynamic_ui_transient(status : Option[Int], code : String) -> Bool {
+  match status {
+    None => code == "network" || code == "timeout"
+    Some(s) => s == 408 || s == 429 || s == 502 || s == 503 || s == 504
+  }
+}
+
+// A message's `dynamic_ui` block (conversationChannel.ts:4278): only an Agent's, with a blob reference
+// (`salixBlobRefValue`, :4833: kind `blob`, a 32-hex uuid, a 64-hex hash, a nonnegative size); else the client shows
+// its summary as text.
+pub struct DynamicUiBlock {
+  pub message_id : String
+  // The block's index in the message: the attachment that holds the UI's JSON.
+  pub index : Int
+  pub content_id : String
+  pub ui_ref : String
+  pub title : Option[String]
+  pub summary : String
+  pub version : Int64
+}
+
+fn is_hex(s : String, n : Int) -> Bool {
+  if s.length() != n {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+// `stringValue(block.summary) ?? stringValue(block.text) ?? fallback` (conversationChannel.ts:4282): any string, ""
+// included, is the summary.
+fn summary_of(block : json::Json, fallback : String) -> String {
+  let s = match block.get_str("summary") {
+    Some(s) => s
+    None => block.get_str("text").unwrap_or(fallback)
+  }
+  if s.length() > 4000 { s.slice(0, 4000) } else { s }
+}
+
+// `.replace(/\s+/g, " ").trim()`: each run of white space one space, none at the ends (ASCII white space).
+fn collapse_space(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut gap = false
+  let mut any = false
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 32 || (c >= 9 && c <= 13) {
+      gap = true
+    } else {
+      if gap && any {
+        sb.write_byte((32).to_byte())
+      }
+      gap = false
+      any = true
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+pub fn decode_dynamic_ui(block : json::Json, message : SalixMessage, index : Int) -> Option[DynamicUiBlock] {
+  if block.get_str("type") != Some("dynamic_ui") || message.agent_id.is_none() {
+    return None
+  }
+  let blob = block.get("blob_ref")?
+  if blob.get_str("kind") != Some("blob") {
+    return None
+  }
+  let uuid = blob.get_str("uuid")?
+  let hash = blob.get_str("hash")?
+  let size = blob.get_i64("size")?
+  if !is_hex(uuid, 32) || !is_hex(hash, 64) || size < 0L {
+    return None
+  }
+  let title = match block.get_str("title") {
+    Some(t) => {
+      let one = collapse_space(t)
+      if one == "" { None } else if one.length() > 200 { Some(one.slice(0, 200)) } else { Some(one) }
+    }
+    None => None
+  }
+  Some(DynamicUiBlock::{
+    message_id: message.message_id,
+    index,
+    content_id: uuid,
+    ui_ref: block.get_str("ui_ref").unwrap_or("unavailable"),
+    title,
+    summary: summary_of(block, "UI unavailable"),
+    version: block.get_i64("version").unwrap_or(0L),
+  })
+}
+
+// The attachment's route (dynamic-ui.ts:89; `files.ts:567-568`).
+pub fn message_attachment_path(group : String, conversation : String, message : String, index : Int) -> String {
+  conversation_path(group, conversation) + "/messages/" + enc(message) + "/attachments/" + index.to_string()
+}
+
+// --- Agent requests ----------------------------------------------------------------------------------------------
+
+// `RETRY_MS` (agentRequests.ts:39): the stream opens again after 1 s, 5 s, then every 30 s.
+pub let AGENT_REQUESTS_RETRY_MS : FixedArray[Int64] = [1000L, 5000L, 30000L]
+// `snapshotSchema` (agentRequests.ts:185): at most 500 in a snapshot.
+pub let AGENT_REQUESTS_MAX : Int = 500
+
+pub fn agent_requests_events_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/requests/events"
+}
+
+pub fn agent_request_path(group : String, conversation : String, request : String, action : String) -> String {
+  conversation_path(group, conversation) + "/requests/" + enc(request) + "/" + action
+}
+
+// A field a `secret_fields` input asks for (agentRequests.ts:79): its name, its label (the name when none), whether it
+// is a secret (unless `secret: false`) and whether it may be left empty.
+pub struct RequestInputField {
+  pub name : String
+  pub label : String
+  pub secret : Bool
+  pub optional : Bool
+}
+
+// What a sign-in asks the person to fill in on the card (`oauth.input`, agentRequests.ts:69-99; `decodeInput` :182):
+// a secret (its label), a secret's named fields (its label, 1..8 fields), an app's client id and secret, a device
+// code to enter on the provider's page, the page to open, or a value pasted back. One the app cannot read is left out.
+pub enum RequestInput {
+  InputSecret(Option[String])
+  InputSecretFields(Option[String], Array[RequestInputField])
+  InputApp
+  InputDevice(String)
+  InputOpen
+  InputPaste
+}
+
+pub fn RequestInput::kind(self : RequestInput) -> String {
+  match self {
+    RequestInput::InputSecret(_) => "secret"
+    RequestInput::InputSecretFields(_, _) => "secret_fields"
+    RequestInput::InputApp => "app"
+    RequestInput::InputDevice(_) => "device"
+    RequestInput::InputOpen => "open"
+    RequestInput::InputPaste => "paste"
+  }
+}
+
+// The kinds the app draws (agentRequests.ts:51-183); one it cannot draw is left out.
+pub enum AgentRequestKind {
+  // provider, alias, reason, scopes, authorization_url (https only), what the card asks for
+  OAuth(String, String, String, Array[String], Option[String], Option[RequestInput])
+  // reason
+  Location(String)
+  // title, target, device id
+  Phone(String, String, String)
+  // plugin id, name, reason, workspace id
+  PluginInstall(String, String, String, String)
+}
+
+pub struct AgentRequest {
+  pub id : String
+  pub kind : AgentRequestKind
+  // pending | completed | expired | cancelled | failed
+  pub status : String
+  pub outcome : Option[String]
+  // Unix ms (the server says seconds).
+  pub expires_at : Option[Int64]
+  pub created_at : Option[Int64]
+  pub source_message_id : Option[String]
+  pub raw : json::Json
+}
+
+pub fn AgentRequest::pending(self : AgentRequest) -> Bool {
+  self.status == "pending"
+}
+
+fn bounded(v : json::Json, key : String, max : Int) -> Option[String] {
+  match v.get_str(key) {
+    Some(s) => if s.length() <= max { Some(s) } else { None }
+    None => None
+  }
+}
+
+fn opt_nullish_str(v : json::Json, key : String) -> Option[String] {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn secs_ms(v : json::Json, key : String) -> Option[Int64] {
+  match v.get(key) {
+    Some(json::Json::Int(i)) => Some(i * 1000L)
+    _ => None
+  }
+}
+
+fn status_ok(s : String) -> Bool {
+  s == "pending" || s == "completed" || s == "expired" || s == "cancelled" || s == "failed"
+}
+
+// `text` (agentRequests.ts:40): a string of at most 4,096 characters.
+let TEXT_MAX : Int = 4096
+
+// An optional `text`: absent or a string within the bound; Err for anything else (the schema then fails).
+fn opt_text(v : json::Json, key : String) -> Result[Option[String], Unit] {
+  match v.get(key) {
+    None => Ok(None)
+    Some(json::Json::Str(s)) => if s.length() <= TEXT_MAX { Ok(Some(s)) } else { Err(()) }
+    Some(_) => Err(())
+  }
+}
+
+// A `text.nullish()`: absent, null, or a string within the bound.
+fn nullish_text(v : json::Json, key : String) -> Result[Option[String], Unit] {
+  match v.get(key) {
+    Some(json::Json::Null) => Ok(None)
+    _ => opt_text(v, key)
+  }
+}
+
+fn okay[T](r : Result[T, Unit]) -> Option[T] {
+  match r {
+    Ok(x) => Some(x)
+    Err(_) => None
+  }
+}
+
+// An optional boolean.
+fn opt_flag(v : json::Json, key : String) -> Result[Option[Bool], Unit] {
+  match v.get(key) {
+    None => Ok(None)
+    Some(json::Json::Bool(b)) => Ok(Some(b))
+    Some(_) => Err(())
+  }
+}
+
+// `outcome` (agentRequests.ts:57/110/134/158): null, absent, or one the type names; any other fails the request.
+fn outcome_ok(v : json::Json, allowed : Array[String]) -> Bool {
+  match v.get("outcome") {
+    None | Some(json::Json::Null) => true
+    Some(json::Json::Str(s)) => {
+      for a in allowed {
+        if a == s {
+          return true
+        }
+      }
+      false
+    }
+    Some(_) => false
+  }
+}
+
+// `oauth.input` (agentRequests.ts:69): `.optional().catch(undefined)`, so one that does not read is None.
+fn decode_request_input(i : json::Json) -> Option[RequestInput] {
+  let k = i.get_str("kind")?
+  if k == "secret" {
+    Some(RequestInput::InputSecret(okay(opt_text(i, "label"))?))
+  } else if k == "secret_fields" {
+    let label = okay(opt_text(i, "label"))?
+    let rows = match i.get("fields") {
+      Some(json::Json::Array(rows)) => rows
+      _ => return None
+    }
+    if rows.length() < 1 || rows.length() > 8 {
+      return None
+    }
+    let fields : Array[RequestInputField] = []
+    for r in rows {
+      match r {
+        json::Json::Object(_) => ()
+        _ => return None
+      }
+      let name = match okay(opt_text(r, "name"))? {
+        Some(n) => n
+        None => return None
+      }
+      let label = okay(opt_text(r, "label"))?.unwrap_or("")
+      let secret = okay(opt_flag(r, "secret"))?
+      let optional = okay(opt_flag(r, "optional"))?
+      fields.push(RequestInputField::{
+        name,
+        // (`field.label || field.name`)
+        label: if label == "" { name } else { label },
+        secret: secret != Some(false),
+        optional: optional == Some(true),
+      })
+    }
+    Some(RequestInput::InputSecretFields(label, fields))
+  } else if k == "app" {
+    let _ = okay(opt_text(i, "redirect_uri"))?
+    Some(RequestInput::InputApp)
+  } else if k == "device" {
+    match okay(opt_text(i, "code"))? {
+      Some(c) => Some(RequestInput::InputDevice(c))
+      None => None
+    }
+  } else if k == "open" {
+    Some(RequestInput::InputOpen)
+  } else if k == "paste" {
+    Some(RequestInput::InputPaste)
+  } else {
+    None
+  }
+}
+
+// `decode` (agentRequests.ts:202).
+pub fn decode_agent_request(v : json::Json) -> Option[AgentRequest] {
+  match v {
+    json::Json::Object(_) => ()
+    _ => return None
+  }
+  let id = bounded(v, "id", 512)?
+  if id == "" {
+    return None
+  }
+  let ty = v.get_str("type")?
+  let status = v.get_str("status")?
+  if !status_ok(status) {
+    return None
+  }
+  let kind = if ty == "location" {
+    if !outcome_ok(v, ["shared", "declined"]) {
+      return None
+    }
+    let l = v.get("location")?
+    AgentRequestKind::Location(bounded(l, "reason", 4000)?)
+  } else if ty == "computer_use_start" {
+    if !outcome_ok(v, ["allowed", "denied"]) {
+      return None
+    }
+    let p = v.get("phone")?
+    match p {
+      json::Json::Object(_) => ()
+      _ => return None
+    }
+    AgentRequestKind::Phone(
+      okay(nullish_text(p, "title"))?.unwrap_or(""),
+      okay(nullish_text(p, "target"))?.unwrap_or(""),
+      okay(nullish_text(p, "device_id"))?.unwrap_or(""),
+    )
+  } else if ty == "plugin_install" {
+    if !outcome_ok(v, ["installed", "declined"]) {
+      return None
+    }
+    let p = v.get("plugin")?
+    let _ = okay(nullish_text(p, "brand"))?
+    AgentRequestKind::PluginInstall(
+      bounded(p, "id", TEXT_MAX)?,
+      bounded(p, "name", TEXT_MAX)?,
+      bounded(p, "reason", 4000)?,
+      bounded(p, "workspace_id", TEXT_MAX)?,
+    )
+  } else if ty == "oauth_authorization" {
+    if !outcome_ok(v, ["connected", "declined"]) {
+      return None
+    }
+    let o = v.get("oauth")?
+    let scopes : Array[String] = []
+    match o.get("scopes") {
+      Some(json::Json::Array(xs)) => {
+        if xs.length() > 64 {
+          return None
+        }
+        for x in xs {
+          match x {
+            json::Json::Str(s) => if s.length() <= TEXT_MAX { scopes.push(s) } else { return None }
+            _ => return None
+          }
+        }
+      }
+      None => ()
+      Some(_) => return None
+    }
+    let url = match o.get_str("authorization_url") {
+      Some(u) => if u.starts_with("https://") && u.length() <= 8192 { Some(u) } else { None }
+      None => None
+    }
+    let _ = okay(opt_text(o, "account"))?
+    let _ = okay(opt_text(o, "label"))?
+    let input = match o.get("input") {
+      Some(i) => decode_request_input(i)
+      None => None
+    }
+    AgentRequestKind::OAuth(bounded(o, "provider", TEXT_MAX)?, bounded(o, "alias", TEXT_MAX)?, bounded(o, "reason", 4000)?, scopes, url, input)
+  } else {
+    return None
+  }
+  Some(AgentRequest::{
+    id,
+    kind,
+    status,
+    outcome: opt_nullish_str(v, "outcome"),
+    expires_at: secs_ms(v, "expires_at"),
+    created_at: secs_ms(v, "created_at"),
+    source_message_id: opt_nullish_str(v, "source_message_id"),
+    raw: v,
+  })
+}
+
+// A snapshot event's `{data:[...]}` (agentRequests.ts:479): the requests the app can draw, in the server's order.
+pub fn decode_agent_request_snapshot(v : json::Json) -> Option[Array[AgentRequest]] {
+  let rows = match v.get("data") {
+    Some(json::Json::Array(rows)) => rows
+    _ => return None
+  }
+  if rows.length() > AGENT_REQUESTS_MAX {
+    return None
+  }
+  let out : Array[AgentRequest] = []
+  for r in rows {
+    match decode_agent_request(r) {
+      Some(a) => out.push(a)
+      None => ()
+    }
+  }
+  Some(out)
+}
+
+// `agentRequests.decide` body (agentRequests.ts:392).
+pub fn agent_decision_body(approved : Bool) -> json::Json {
+  jobj([("approved", json::Json::Bool(approved))])
+}
+
+// `agentRequests.fill`'s values (contract.ts:6883) as AgentRequestCard sends them (AgentRequestCard.tsx:235): each
+// field by its name under `fields` for a secret with fields (every field, "" when left empty), the app's client id and
+// secret trimmed, else the one value as typed (the card's field `value`).
+pub fn agent_fill_body(input : Option[RequestInput], values : Array[(String, String)]) -> json::Json {
+  match input {
+    Some(RequestInput::InputSecretFields(_, fields)) => {
+      let pairs : Array[(String, json::Json)] = []
+      for f in fields {
+        pairs.push((f.name, jstr(value_of(values, f.name))))
+      }
+      jobj([("fields", jobj(pairs))])
+    }
+    Some(RequestInput::InputApp) =>
+    jobj([("client_id", jstr(value_of(values, APP_CLIENT_ID).trim())), ("client_secret", jstr(value_of(values, APP_CLIENT_SECRET).trim()))])
+    _ => jobj([("value", jstr(value_of(values, FILL_VALUE)))])
+  }
+}
+
+fn value_of(values : Array[(String, String)], name : String) -> String {
+  for v in values {
+    if v.0 == name {
+      return v.1
+    }
+  }
+  ""
+}
+
+// The names the card gives its fields for a one-value input and for an app's credentials.
+pub let FILL_VALUE : String = "value"
+pub let APP_CLIENT_ID : String = "client_id"
+pub let APP_CLIENT_SECRET : String = "client_secret"

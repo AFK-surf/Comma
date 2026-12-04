@@ -362,6 +362,8 @@ export const taskConversationSchema = lazySchema(() =>
       requested_by_id: z.string().max(256).optional(),
       /** A Task together: the User ids of the people it was started with. */
       together: z.array(z.string().max(256)).max(8).optional(),
+      /** A Task together: how many people it has now, its host included (`together` names at most the first 8). */
+      together_count: z.number().int().nonnegative().optional(),
       /** Their avatar: a `sender-avatar` file of this request at this revision. */
       requested_by_avatar: z
         .object({
@@ -537,6 +539,8 @@ export const taskSummarySchema = lazySchema(() =>
       title: z.string().max(2_048),
       /** A shared task: the User ids of the people it was started with. */
       together: z.array(z.string().max(256)).max(8).optional(),
+      /** A Task together: how many people it has now, its host included (`together` names at most the first 8). */
+      together_count: z.number().int().nonnegative().optional(),
       updated_at: z.number().finite().optional(),
     })
     .strip()
@@ -738,6 +742,7 @@ export const billingTeamPoolSchema = lazySchema(() =>
       pool_total_credits: nullableSafeCreditsIntSchema(),
       pool_used_credits: nullableSafeCreditsIntSchema(),
       pool_remaining_credits: nullableSafeCreditsIntSchema(),
+      pool_prepaid_credits: nullableSafeCreditsIntSchema(),
       cft_billed_separately: z.boolean().optional(),
       member_cap_credits: nullableSafeCreditsIntSchema(),
       member_used_credits: nullableSafeCreditsIntSchema(),

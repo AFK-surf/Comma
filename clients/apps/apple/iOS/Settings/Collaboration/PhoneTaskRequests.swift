@@ -988,7 +988,13 @@ struct PhoneSendRequestView: View {
                             action = "taskRequests.send"
                             fields["grant"] = grant
                         } else { return }
-                        if await model.scope.perform(action, fields) != nil { sent = true; dismiss() }
+                        let swarm = org != nil
+                        let done = await model.scope.perform(action, fields, handled: { refusal in
+                            guard swarm, let words = Self.swarmRefusal(refusal) else { return false }
+                            model.scope.error = words
+                            return true
+                        })
+                        if done != nil { sent = true; dismiss() }
                     }
                 }.surfaceRowFrame().disabled(sent || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (org == nil ? full : title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             }
@@ -996,6 +1002,16 @@ struct PhoneSendRequestView: View {
         }.pageTitle("Send a request").disabled(model.scope.busy || !model.scope.current)
     }
     private var full: Bool { (target.int("sent_today") ?? 0) >= (target.int("daily_limit") ?? 0) || (target.int("pending") ?? 0) >= (target.int("pending_limit") ?? 0) }
+
+    /// Why a company Swarm refused a request, in the app's words. Nil for a refusal it does not know: the page then shows
+    /// the core's message.
+    static func swarmRefusal(_ error: CoreError) -> String? {
+        switch error.code {
+        case "inbound_whitelist_denied": String(localized: "cft_swarm_request_whitelist_denied")
+        case "forbidden", "not_found": String(localized: "cft_swarm_request_forbidden")
+        default: nil
+        }
+    }
 }
 
 /// Full-capsule action button for request review and detail actions, unified across iOS and Android.

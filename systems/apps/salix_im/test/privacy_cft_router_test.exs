@@ -445,6 +445,52 @@ defmodule SalixIM.PrivacyCftRouterTest do
     end
 
     @tag provider: provider
+    test "#{provider}: a Worker's scope names its chat type, and an older scope gets it on the next message",
+         ctx do
+      %{connect: connect} = ctx
+      provider = connect["provider"]
+
+      assert {:ok, _} = socket(provider, connect, p2p("om_t1", "oc_p2p_home"))
+      assert {:ok, _} = socket(provider, connect, mention("om_t2", @chat_a))
+      assert {:ok, private} = binding(connect, "oc_p2p_home")
+      assert {:ok, group} = binding(connect, @chat_a)
+
+      assert {:ok, %{"chat_type" => "p2p", "external" => false}} =
+               PrivacyCftBindings.worker_scope(private["worker_agent_id"])
+
+      assert {:ok, %{"chat_type" => "group"}} =
+               PrivacyCftBindings.worker_scope(group["worker_agent_id"])
+
+      # Scopes written before they carried a chat type.
+      for {binding, chat} <- [{private, "oc_p2p_home"}, {group, @chat_a}] do
+        {:ok, scope} = PrivacyCftBindings.worker_scope(binding["worker_agent_id"])
+
+        {:ok, _} =
+          PrivacyCftBindings.put_worker_scope(
+            binding["worker_agent_id"],
+            Map.delete(scope, "chat_type")
+          )
+
+        assert {:ok, old} = PrivacyCftBindings.worker_scope(binding["worker_agent_id"])
+        refute Map.has_key?(old, "chat_type")
+        assert old["chat_id"] == chat
+      end
+
+      assert {:ok, _} = socket(provider, connect, p2p("om_t3", "oc_p2p_home"))
+      assert {:ok, _} = request_url(provider, connect, mention("om_t4", @chat_a))
+
+      assert {:ok, %{"chat_type" => "p2p", "external" => false, "chat_id" => "oc_p2p_home"}} =
+               PrivacyCftBindings.worker_scope(private["worker_agent_id"])
+
+      assert {:ok, %{"chat_type" => "group", "chat_id" => @chat_a}} =
+               PrivacyCftBindings.worker_scope(group["worker_agent_id"])
+
+      # The same Worker and Task go on.
+      assert {:ok, %{"worker_agent_id" => same}} = binding(connect, "oc_p2p_home")
+      assert same == private["worker_agent_id"]
+    end
+
+    @tag provider: provider
     test "#{provider}: leaving a chat forgets it; coming back starts afresh", ctx do
       %{connect: connect, group_id: group_id} = ctx
       provider = connect["provider"]

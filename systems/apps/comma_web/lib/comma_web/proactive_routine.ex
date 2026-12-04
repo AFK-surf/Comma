@@ -259,31 +259,57 @@ defmodule CommaWeb.ProactiveRoutine do
   # Older snapshots remain readable, but need a Routine refresh before they
   # supply structured attention recipes. Never infer mail identity from a URL.
   def items(snapshot) do
+    briefs_by_source = briefs_by_source(snapshot)
+
     Enum.map(snapshot["attentionItems"] || [], fn item ->
-      %{
-        "evidence" => %{
-          "kind" => "published_routine_snapshot",
-          "generated_at" => snapshot["generatedAt"],
-          "generation" => snapshot["generation"]
-        },
-        "source_id" => item["sourceId"],
-        "title" => item["title"],
-        "body" => item["context"],
-        "url" => item["sourceUrl"],
-        "task_id" => item["taskId"]
-      }
-      |> Map.merge(
-        reference(
-          item["sourceId"],
-          item["sourceUrl"],
-          item["context"],
-          item["threadId"],
-          item["messageId"],
-          item["sourceVersion"],
-          item["toolkit"]
+      base =
+        %{
+          "evidence" => %{
+            "kind" => "published_routine_snapshot",
+            "generated_at" => snapshot["generatedAt"],
+            "generation" => snapshot["generation"]
+          },
+          "source_id" => item["sourceId"],
+          "title" => item["title"],
+          "body" => item["context"],
+          "url" => item["sourceUrl"],
+          "task_id" => item["taskId"]
+        }
+        |> Map.merge(
+          reference(
+            item["sourceId"],
+            item["sourceUrl"],
+            item["context"],
+            item["threadId"],
+            item["messageId"],
+            item["sourceVersion"],
+            item["toolkit"]
+          )
         )
-      )
+
+      case Map.get(briefs_by_source, {item["sourceId"], item["sourceUrl"]}) do
+        %{} = brief ->
+          base
+          |> Map.put("understanding", brief["understanding"])
+          |> Map.put("delivery_mode", brief["deliveryMode"])
+          |> Map.put("options", brief["options"])
+
+        _ ->
+          base
+      end
     end)
+  end
+
+  defp briefs_by_source(snapshot) do
+    prompts = snapshot["prompts"] || %{}
+    briefs = snapshot["briefs"] || %{}
+
+    for {id, brief} <- briefs,
+        is_map(brief),
+        %{"sourceId" => source_id, "sourceUrl" => source_url} <- [Map.get(prompts, id)],
+        into: %{} do
+      {{source_id, source_url}, brief}
+    end
   end
 
   @doc """

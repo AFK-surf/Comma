@@ -89,13 +89,13 @@ defmodule SalixAgent.SessionKernelReplyWaitTest do
       status: :active,
       activity_status: :thinking,
       activity_status_updated_at: 10,
-      provider_reply_obligations: %{"keep" => 1, "remove" => false}
+      activation_sources: %{"keep" => 1, "remove" => false}
     }
 
     assert apply_event(state, "provider_reply_obligation_resolved", %{
              "obligation_key" => "remove"
            }) ===
-             %{state | provider_reply_obligations: %{"keep" => 1}}
+             %{state | activation_sources: %{"keep" => 1}}
 
     for key <- [nil, false, :remove, <<1::1>>] do
       assert apply_event(state, "provider_reply_obligation_resolved", %{"obligation_key" => key}) ===
@@ -103,13 +103,15 @@ defmodule SalixAgent.SessionKernelReplyWaitTest do
     end
   end
 
-  test "ACK preserves Task-card fence and clears advisory scope only on advancement" do
+  test "ACK is fenced by every source it would cover and clears advisory scope only on advancement" do
+    later = %{"key" => "later", "message_id" => 3}
+
     base = %State{
       status: :active,
       activity_status: :thinking,
       activity_status_updated_at: 10,
       last_ack_message_id: 1,
-      provider_reply_obligations: %{"reply" => %{"kind" => nil}},
+      activation_sources: %{"later" => later},
       active_source_message_ids: ["source"],
       visible_reply_activation_scope: scope(),
       visible_reply_egress_facts: %{"done" => true},
@@ -119,7 +121,6 @@ defmodule SalixAgent.SessionKernelReplyWaitTest do
     expected = %{
       base
       | last_ack_message_id: 2,
-        provider_reply_obligations: %{},
         active_source_message_ids: [],
         visible_reply_activation_scope: nil,
         visible_reply_egress_facts: %{},
@@ -128,8 +129,16 @@ defmodule SalixAgent.SessionKernelReplyWaitTest do
 
     assert apply_event(base, "ack", %{"last_ack_message_id" => 2}) === expected
     assert apply_event(base, "ack", %{"last_ack_message_id" => 1}) === base
-    blocked = %{base | provider_reply_obligations: %{"card" => %{"kind" => "task_card"}}}
-    assert apply_event(blocked, "ack", %{"last_ack_message_id" => 2}) === blocked
+
+    # A person still waiting on input the ACK covers, or an owed Task card, fences it.
+    for open <- [
+          %{"key" => "reply", "message_id" => 2},
+          %{"key" => "card", "kind" => "task_card"}
+        ] do
+      blocked = %{base | activation_sources: %{"later" => later, open["key"] => open}}
+      assert apply_event(blocked, "ack", %{"last_ack_message_id" => 2}) === blocked
+    end
+
     falsey = %{base | visible_reply_egress_facts: false}
 
     assert apply_event(falsey, "ack", %{"last_ack_message_id" => 1}) ===

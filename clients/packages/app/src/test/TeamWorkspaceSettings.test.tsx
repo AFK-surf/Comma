@@ -277,15 +277,53 @@ describe("Settings › Team Workspace", () => {
       "MCP",
       "Usage",
     ]);
-    for (const hidden of ["Devices", "Tailscale", "Usage & billing", "Voice"])
+    // Personal AI accounts and the logins on personal computers stay out of a Team Workspace.
+    for (const hidden of [
+      "Devices",
+      "Model & API",
+      "Tailscale",
+      "Usage & billing",
+      "Voice",
+    ])
       expect(within(sidebar()).queryByRole("button", { name: hidden })).toBeNull();
   });
 
-  it("has no organization group in a personal workspace", async () => {
+  it("keeps the standard personal sidebar layout in a personal workspace even with a team workspace", async () => {
     teamSettings({ active: personal });
     await flush();
-    expect(within(sidebar()).queryByText(/^Organization/)).toBeNull();
-    expect(within(sidebar()).queryByRole("button", { name: "Members" })).toBeNull();
+    const nav = within(sidebar());
+    expect(nav.queryByText(/^Organization/)).toBeNull();
+    expect(nav.queryByText("Account & General")).toBeNull();
+    expect(nav.queryByText(/^Current workspace/)).toBeNull();
+    expect(nav.queryByText("Your workspace")).toBeNull();
+    expect(nav.queryByRole("button", { name: "Members" })).toBeNull();
+    for (const group of [
+      "Preferences",
+      "Work",
+      "System",
+      "Archived",
+      "Shared",
+      "Advanced",
+    ]) {
+      expect(nav.getByText(group)).toBeVisible();
+    }
+    const text = sidebar().textContent ?? "";
+    expect(text.indexOf("Preferences")).toBeLessThan(text.indexOf("Usage & billing"));
+    expect(text.indexOf("Usage & billing")).toBeLessThan(text.indexOf("Work"));
+    expect(text.indexOf("Work")).toBeLessThan(text.indexOf("Model & API"));
+    expect(text.indexOf("System")).toBeLessThan(text.indexOf("Voice"));
+    expect(text.indexOf("Archived")).toBeLessThan(text.indexOf("Archived tasks"));
+    expect(text.indexOf("Shared")).toBeLessThan(text.indexOf("Shared tasks"));
+    expect(text.indexOf("Advanced")).toBeLessThan(text.indexOf("Inbound API"));
+    expect(text.indexOf("Advanced")).toBeLessThan(text.indexOf("Devices"));
+    expect(text.indexOf("Advanced")).toBeLessThan(text.indexOf("Tailscale"));
+    // Multi-workspace scope notes on General still clarify they apply only to Personal.
+    expect(
+      setting("replies.style").getByText(/Applies only to Personal\./)
+    ).toBeVisible();
+    expect(
+      setting("router.instructions").getByText(/Applies only to Personal\./)
+    ).toBeVisible();
   });
 
   it("lets an owner edit the org and shows a member the same facts read-only", async () => {
@@ -544,6 +582,27 @@ describe("Settings › Team Workspace › Members", () => {
     expect(memberRow("Ada").getByText("Custom")).toBeVisible();
   });
 
+  it("shows no seat count for an org without purchased seats", async () => {
+    const overview = teamOverview("owner");
+    const { user } = teamSettings({
+      overview: {
+        ...overview,
+        general: { ...overview.general, billing_tier: "self_serve", seat_limit: null },
+        seats: {
+          ...overview.seats,
+          purchased_seats: 0,
+          remaining_seats: null,
+          over_purchased_seats: false,
+        },
+      },
+      page: adminPage("owner"),
+    });
+    await openMembers(user);
+    expect(memberRow("Lin").getByText("$12.50 / $50")).toBeVisible();
+    expect(screen.queryByText(/ of \d+ seats$/u)).toBeNull();
+    expect(screen.getByRole("button", { name: /Invite/ })).toBeVisible();
+  });
+
   it("shows a member the directory with join dates and the seat count, with nothing to manage", async () => {
     const { user } = teamSettings({
       overview: teamOverview("member", { overSeats: true }),
@@ -571,6 +630,37 @@ describe("Settings › Team Workspace › Members", () => {
     expect(memberRow("Ada").getByText("Mar 2025")).toBeVisible();
     expect(screen.queryByRole("button", { name: /Invite/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Actions for/ })).toBeNull();
+  });
+
+  it("shows a member's avatar where the row names one, and initials where it does not", async () => {
+    const ada = {
+      source: "colleague-avatar",
+      workspace: "ws_team",
+      colleague: "ws_ada",
+      revision: "avt_ada",
+    } as const;
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ada");
+    const read = vi.fn((_source: unknown) => ({
+      bytes: new Uint8Array([1]),
+      type: "image/png",
+    }));
+    const { user } = teamSettings({
+      overview: teamOverview("member"),
+      calls: (name, params) => (name === "files.read" ? read(params) : null),
+      page: () => {
+        const page = members();
+        page.page!.members[1] = { ...page.page!.members[1]!, avatar: ada };
+        return page;
+      },
+    });
+    await openMembers(user);
+    await flush();
+    expect(read).toHaveBeenCalledWith(ada);
+    const adaRow = memberDirectory().getByRole("row", { name: /Ada/ });
+    expect(adaRow.querySelector("img")?.getAttribute("src")).toBe("blob:ada");
+    const linRow = memberDirectory().getByRole("row", { name: /Lin/ });
+    expect(linRow.querySelector("img")).toBeNull();
+    expect(within(linRow).getByText("L")).toBeVisible();
   });
 
   it("says when the directory could not be read, and reads it again", async () => {

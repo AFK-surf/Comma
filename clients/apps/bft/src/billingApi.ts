@@ -144,6 +144,13 @@ export const billingAuditSchema = z.object({
     }),
   }),
   filters: auditFiltersSchema.extend({ limit: z.number().int() }),
+  /** What window the server read: the org's current billing period when no range was asked for. */
+  period_kind: z
+    .enum(["billing_period", "rolling_30d", "custom"])
+    .optional()
+    .catch(undefined),
+  period_start: optionalText.optional(),
+  period_end: optionalText.optional(),
 });
 
 export type BillingOverview = z.infer<typeof billingOverviewSchema>;

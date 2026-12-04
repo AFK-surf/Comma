@@ -89,6 +89,27 @@ function reasonDescription(
   }
 }
 
+/**
+ * Why a member's own Feishu or Lark sign-in was refused, by the server's code
+ * (`SalixWeb.OAuthFlow`), in words that say who fixes it and how. Any other
+ * message is the server's own words.
+ */
+function memberSignInDescription(message: string, messages: Messages) {
+  switch (message) {
+    case "member_not_in_directory":
+      return messages.plugins_member_sign_in_not_in_directory();
+    case "directory_unavailable":
+      return messages.plugins_member_sign_in_directory_unavailable();
+    case "member_email_missing":
+      return messages.plugins_member_sign_in_email_missing();
+    case "not_app_owner":
+      return messages.plugins_member_sign_in_not_yours();
+  }
+  return message.endsWith(" organization app is not configured")
+    ? messages.plugins_member_sign_in_no_organization_app()
+    : message;
+}
+
 function sayNotice(notice: PluginNotice, messages: Messages) {
   const app = notice.origin === "onboarding";
   switch (notice.kind) {
@@ -141,7 +162,12 @@ function sayNotice(notice: PluginNotice, messages: Messages) {
               ? messages.plugins_scan_expired()
               : messages.plugins_scan_failed(),
         notice.message
-          ? { description: notice.message }
+          ? {
+              description:
+                notice.scanStep === "member"
+                  ? memberSignInDescription(notice.message, messages)
+                  : notice.message,
+            }
           : notice.reason
             ? { description: reasonDescription(notice.reason, messages) }
             : {}

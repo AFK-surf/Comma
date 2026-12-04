@@ -158,9 +158,14 @@ defmodule SalixCluster.ScheduleToolTest do
       creator = "provider_user|cnx1|U_A"
 
       call_ctx =
-        Map.put(ctx, :trusted_origin, %{
-          "principal_ref" => %{"connect_id" => "cnx1", "subject_id" => "U_A"}
-        })
+        Map.put(
+          ctx,
+          :acting,
+          {:person,
+           %{
+             "principal_ref" => %{"connect_id" => "cnx1", "subject_id" => "U_A"}
+           }, nil}
+        )
 
       out =
         Tool.create_schedule(%{"interval_minutes" => 5, "prompt" => "the daily digest"}, call_ctx)

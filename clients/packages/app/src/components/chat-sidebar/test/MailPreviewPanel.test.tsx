@@ -20,7 +20,7 @@ const outlookPreview: LinkPreview = {
   sender: "Billing Team <billing@example.com>",
   recipients: "peng@example.com",
   receivedAt: Date.UTC(2026, 10, 25, 6, 30),
-  body: "Hello Peng,\n\nYour invoice #4821 for $142.00 is ready.\nPlease pay by Nov 30.",
+  body: "[Acme]\r\n\r\nHello Peng,\r\n\r\nYour invoice #4821 for $142.00 is ready.\r\nPlease pay by Nov 30.\r\n\r\nPay now<https://pay.example.com/i/4821?t=a-2B>",
   startsAt: null,
 };
 
@@ -76,7 +76,15 @@ describe("MailPreviewPanel", () => {
     expect(panel).toHaveTextContent("Billing Team <billing@example.com>");
     expect(panel).toHaveTextContent("peng@example.com");
     expect(panel).toHaveTextContent("Your invoice #4821 for $142.00 is ready.");
+    expect(panel).not.toHaveTextContent("[Acme]");
+    expect(panel).not.toHaveTextContent("pay.example.com");
     expect(onTitleChange).toHaveBeenCalledWith("Q4 Cloud Invoice #4821");
+
+    fireEvent.click(screen.getByRole("link", { name: "Pay now" }));
+    expect(openExternalSpy).toHaveBeenCalledWith(
+      "https://pay.example.com/i/4821?t=a-2B"
+    );
+    openExternalSpy.mockReset();
 
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await flush();

@@ -27,17 +27,23 @@ defmodule SalixIM.Provider.Feishu.MarkdownRequestTest do
       assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer offline-test-token"]
 
       data =
-        if conn.method == "GET" do
-          %{
-            "items" => [
-              %{
-                "message_id" => "om_existing",
-                "sender" => %{"id" => "cli_test", "sender_type" => "app"}
-              }
-            ]
-          }
-        else
-          %{"message_id" => "om_sent"}
+        cond do
+          conn.request_path =~ "batch_get_id" ->
+            users = for "bob@example.com" <- body["emails"], do: %{"user_id" => "ou_bob"}
+            %{"user_list" => users}
+
+          conn.method == "GET" ->
+            %{
+              "items" => [
+                %{
+                  "message_id" => "om_existing",
+                  "sender" => %{"id" => "cli_test", "sender_type" => "app"}
+                }
+              ]
+            }
+
+          true ->
+            %{"message_id" => "om_sent"}
         end
 
       Req.Test.json(conn, %{"code" => 0, "data" => data})
@@ -168,6 +174,82 @@ defmodule SalixIM.Provider.Feishu.MarkdownRequestTest do
                "text" => "Pick one",
                "question" => %{"type" => "options", "options" => []}
              })
+  end
+
+  test "a question names its decider: the card mentions them, an email is looked up" do
+    assert {:ok, _} =
+             Feishu.call("agent", @connect, "feishu.reply_text", %{
+               "message_id" => "om_source",
+               "text" => "部署到哪个环境？",
+               "question" => %{
+                 "type" => "text",
+                 "locale" => "zh-CN",
+                 "assignee" => "Bob@Example.com"
+               }
+             })
+
+    assert_received {:http, "POST", "/open-apis/contact/v3/users/batch_get_id", _query,
+                     %{"emails" => ["bob@example.com"]}, _raw}
+
+    assert_received {:http, "POST", "/open-apis/im/v1/messages/om_source/reply", "", body, _}
+    elements = Jason.decode!(body["content"])["body"]["elements"]
+
+    assert %{"content" => "<font color='grey'>⏳ 等待 <at id=ou_bob></at> 决定</font>"} =
+             Enum.find(elements, &(&1["tag"] == "markdown" and &1["content"] =~ "等待"))
+
+    # The answered card drops the line: the button carries only the words.
+    form = Enum.find(elements, &(&1["tag"] == "form"))
+    [%{"value" => value}] = List.last(form["elements"])["behaviors"]
+    assert value["text"] == "部署到哪个环境？"
+
+    assert {:error, "question.assignee nobody@example.com is nobody this app can see"} =
+             Feishu.call("agent", @connect, "feishu.reply_text", %{
+               "message_id" => "om_source",
+               "text" => "Pick",
+               "question" => %{"type" => "text", "assignee" => "nobody@example.com"}
+             })
+
+    assert {:error, "question.assignee is a user ID" <> _} =
+             Feishu.call("agent", @connect, "feishu.reply_text", %{
+               "message_id" => "om_source",
+               "text" => "Pick",
+               "question" => %{"type" => "text", "assignee" => "Bob"}
+             })
+
+    # Without an explicit assignee, feishu.reply_text defaults to the sender of
+    # the message it replies to.
+    Process.put(:salix_im_provider_tool_context, %{
+      "acting" =>
+        SalixStore.ActingPerson.encode(
+          {:person,
+           %{
+             "provider" => "feishu",
+             "provider_context" => %{
+               "connect_id" => @connect["connect_id"],
+               "chat_id" => "oc_chat",
+               "message_id" => "om_source",
+               "sender_open_id" => "ou_asker"
+             }
+           }, "im_provider:feishu:#{@connect["connect_id"]}:om_source"}
+        )
+    })
+
+    on_exit(fn -> Process.delete(:salix_im_provider_tool_context) end)
+
+    assert {:ok, _} =
+             Feishu.call("agent", @connect, "feishu.reply_text", %{
+               "message_id" => "om_source",
+               "text" => "确认继续？",
+               "question" => %{"type" => "text", "locale" => "zh-CN"}
+             })
+
+    assert_received {:http, "POST", "/open-apis/im/v1/messages/om_source/reply", "", reply_body,
+                     _}
+
+    reply_elements = Jason.decode!(reply_body["content"])["body"]["elements"]
+
+    assert %{"content" => "<font color='grey'>⏳ 等待 <at id=ou_asker></at> 决定</font>"} =
+             Enum.find(reply_elements, &(&1["tag"] == "markdown" and &1["content"] =~ "等待"))
   end
 
   test "update checks bot ownership and sends post via PUT" do

@@ -262,9 +262,12 @@ export function useComputeWorkloadsSection(
   const location = (w: Pick<CommaComputeWorkload, "location">): string => {
     if (w.location?.provider === "cloudflare") return m.compute_location_cloud();
     if (w.location?.provider !== "agent_vmm") return m.compute_location_unknown();
+    // The device by its name, as the devices list shows it; this one by that, until the list names it.
     const device = w.location.device_id;
+    const named = device ? devices?.names.get(device) : undefined;
+    if (named) return named;
     if (device && device === devices?.localId) return m.compute_location_this_device();
-    return (device && devices?.names.get(device)) || m.compute_location_device();
+    return m.compute_location_device();
   };
   /** One short reason while the current generation has a problem. */
   const problemReason = (
@@ -594,5 +597,9 @@ export function useComputeWorkloadsSection(
     firstPage: () => setWorkloadAfter(""),
     nextPage: () => setWorkloadAfter(projection?.next_workload_cursor ?? ""),
     hasPreviousPage: !!workloadAfter,
+    /** The environments a Shell can be created in now, and the one a new Shell goes to. */
+    environments: projection?.environments.filter((e) => e.can_create) ?? [],
+    environmentId,
+    setEnvironment: setEnvironmentChoice,
   };
 }

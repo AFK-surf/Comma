@@ -1,0 +1,230 @@
+// Server-sent events exactly as the TypeScript core reads them (`clients/packages/core/src/sse.ts`):
+// - a frame ends at the first `\r?\n\r?\n` (a lone `\r` ends nothing);
+// - each `data:` line's value has all leading whitespace removed (`trimStart`), lines are joined with `\n`;
+// - `event:` and `id:` take the last such line, trimmed; an empty event name is no name;
+// - a frame without data only reports its id; a frame whose data is not JSON fails the stream (`bad_response`);
+// - bytes after the last boundary when the body ends are dropped.
+// The WHATWG parser of `pion-packages/sse` is not used because it differs on each point above (one leading space
+// stripped, CR line ends, persistent last-event-id, ids with NUL ignored); Comma's servers and the recorded
+// fixtures are framed for the TypeScript reader, so its rules are the contract.
+
+import "json"
+
+pub struct SseFrame {
+  // Absent when the frame named no event (`event || undefined`).
+  pub event : Option[String]
+  // The frame's data joined, or None for an id-only frame.
+  pub data : Option[String]
+  pub id : Option[String]
+}
+
+pub struct SseEvent {
+  pub event : Option[String]
+  pub value : json::Json
+  pub id : Option[String]
+}
+
+pub enum SseError {
+  // An event's data was not JSON (`CoreError("bad_response", "an event was not JSON")`).
+  NotJson
+  // A frame exceeded the reader's bound.
+  TooLarge
+}
+
+pub fn SseError::message(self : SseError) -> String {
+  match self {
+    SseError::NotJson => "an event was not JSON"
+    SseError::TooLarge => "an event stream frame was too large"
+  }
+}
+
+// Bytes buffered without a frame boundary before the stream is refused (the TS reader has none; this bounds memory).
+pub let SSE_MAX_PENDING_BYTES : Int = 8388608
+
+pub struct SseReader {
+  mut buf : Bytes
+  mut len : Int
+  mut failed : Bool
+}
+
+pub fn SseReader::new() -> SseReader {
+  SseReader::{ buf: Bytes::new(1024), len: 0, failed: false }
+}
+
+fn SseReader::append(self : SseReader, chunk : Bytes) -> Unit {
+  let need = self.len + chunk.length()
+  if need > self.buf.length() {
+    let mut cap = self.buf.length() * 2
+    if cap < need {
+      cap = need
+    }
+    let next = Bytes::new(cap)
+    let mut i = 0
+    while i < self.len {
+      next[i] = self.buf[i]
+      i = i + 1
+    }
+    self.buf = next
+  }
+  let mut j = 0
+  while j < chunk.length() {
+    self.buf[self.len + j] = chunk[j]
+    j = j + 1
+  }
+  self.len = need
+}
+
+// Index of the first boundary `\r?\n\r?\n` at or after `from`: (start, length) or None.
+fn find_boundary(buf : Bytes, len : Int) -> Option[(Int, Int)] {
+  let mut i = 0
+  while i < len {
+    let b = buf[i]
+    if b == b'\n' || (b == b'\r' && i + 1 < len && buf[i + 1] == b'\n') {
+      let first = if b == b'\n' { 1 } else { 2 }
+      let k = i + first
+      if k < len && buf[k] == b'\n' {
+        return Some((i, first + 1))
+      }
+      if k + 1 < len && buf[k] == b'\r' && buf[k + 1] == b'\n' {
+        return Some((i, first + 2))
+      }
+      i = i + first
+    } else {
+      i = i + 1
+    }
+  }
+  None
+}
+
+fn is_js_space(c : Byte) -> Bool {
+  c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b'\x0b' || c == b'\x0c'
+}
+
+fn trim_start(s : String) -> String {
+  let mut i = 0
+  while i < s.length() && is_js_space(s.code_unit_at(i).to_byte()) {
+    i = i + 1
+  }
+  s.slice(i, s.length())
+}
+
+fn split_lines(frame : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  let n = frame.length()
+  while i < n {
+    let c = frame.code_unit_at(i)
+    if c == 10 {
+      let end = if i > start && frame.code_unit_at(i - 1) == 13 { i - 1 } else { i }
+      out.push(frame.slice(start, end))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out.push(frame.slice(start, n))
+  out
+}
+
+// Reads one frame's text as `sse.ts` does.
+pub fn parse_frame(frame : String) -> SseFrame {
+  let lines = split_lines(frame)
+  let data : Array[String] = []
+  let mut event : Option[String] = None
+  let mut id : Option[String] = None
+  for line in lines {
+    if line.starts_with("data:") {
+      data.push(trim_start(line.slice(5, line.length())))
+    } else if line.starts_with("event:") {
+      event = Some(line.slice(6, line.length()).trim())
+    } else if line.starts_with("id:") {
+      id = Some(line.slice(3, line.length()).trim())
+    }
+  }
+  let ev = match event {
+    Some(e) => if e == "" { None } else { Some(e) }
+    None => None
+  }
+  let idv = match id {
+    Some(v) => if v == "" { None } else { Some(v) }
+    None => None
+  }
+  if data.length() == 0 {
+    return SseFrame::{ event: ev, data: None, id: idv }
+  }
+  let sb = StringBuilder::new()
+  for i, d in data {
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    sb.write_string(d)
+  }
+  SseFrame::{ event: ev, data: Some(sb.to_string()), id: idv }
+}
+
+// Feeds a chunk; answers the complete frames it closed, in order.
+pub fn SseReader::feed_frames(self : SseReader, chunk : Bytes) -> Result[Array[SseFrame], SseError] {
+  if self.failed {
+    return Err(SseError::TooLarge)
+  }
+  self.append(chunk)
+  let out : Array[SseFrame] = []
+  while true {
+    match find_boundary(self.buf, self.len) {
+      None => break
+      Some((at, size)) => {
+        let text = self.buf.slice(0, at).to_string()
+        let rest = self.len - at - size
+        let mut i = 0
+        while i < rest {
+          self.buf[i] = self.buf[at + size + i]
+          i = i + 1
+        }
+        self.len = rest
+        out.push(parse_frame(text))
+      }
+    }
+  }
+  if self.len > SSE_MAX_PENDING_BYTES {
+    self.failed = true
+    return Err(SseError::TooLarge)
+  }
+  Ok(out)
+}
+
+// Feeds a chunk and reads each frame's data as JSON. An id-only frame is answered with its id and `Json::Null`
+// marked by `data == None` in `feed_frames`; here it is reported through `on_id` only.
+pub fn SseReader::feed(
+  self : SseReader,
+  chunk : Bytes,
+  on_event : (SseEvent) -> Unit,
+  on_id : (String) -> Unit,
+) -> Result[Unit, SseError] {
+  let frames = self.feed_frames(chunk)?
+  for f in frames {
+    match f.data {
+      None =>
+      match f.id {
+        Some(id) => on_id(id)
+        None => ()
+      }
+      Some(d) => {
+        let value = match json::parse(d) {
+          Ok(v) => v
+          Err(_) => return Err(SseError::NotJson)
+        }
+        on_event(SseEvent::{ event: f.event, value, id: f.id })
+        match f.id {
+          Some(id) => on_id(id)
+          None => ()
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+// The body ended: what is left without a boundary is dropped.
+pub fn SseReader::finish(self : SseReader) -> Unit {
+  self.len = 0
+}

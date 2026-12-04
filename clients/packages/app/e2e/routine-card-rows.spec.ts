@@ -103,6 +103,10 @@ for (const [layout, status] of [
       taskStatus: status,
     });
     try {
+      // This test exercises the classic RecommendationRail card rows.
+      await page.addInitScript(() => {
+        localStorage.setItem("comma.home.desk.v1", "0");
+      });
       await installBrowserTestSession(page, {
         apiBaseUrl: stub.baseUrl,
         email: "mail-task@comma.local",

@@ -691,7 +691,9 @@ defmodule SalixIM.LarkSuiteInboundGateTest do
           "principal_ref" => %{"connect_id" => connect["connect_id"], "subject_id" => open_id}
         }
 
-        Process.put(:salix_im_provider_tool_context, %{"trusted_origin" => origin})
+        Process.put(:salix_im_provider_tool_context, %{
+          "acting" => SalixStore.ActingPerson.encode({:person, origin, nil})
+        })
 
         try do
           fun.()

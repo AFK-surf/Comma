@@ -5,7 +5,14 @@ defmodule CommaWeb.RecommendationRuntime do
   alias Comma.{Recommendations, RecommendationDraft, Repo}
   alias Comma.Data.RecommendationProfile
   alias Comma.Workers.{RecommendationGenerate, RecommendationReconcile}
-  alias CommaWeb.{MemberSourceIngest, RecommendationRenderer, RecommendationSourceCollector}
+
+  alias CommaWeb.{
+    MemberSourceIngest,
+    RecommendationCardAuthor,
+    RecommendationRenderer,
+    RecommendationSourceCollector
+  }
+
   alias SalixAgent.AgentControl
 
   def read(ctx), do: read(%{}, ctx)
@@ -112,6 +119,7 @@ defmodule CommaWeb.RecommendationRuntime do
              stage(authorized_workspace(profile), :workspace_unavailable),
            remaining = RecommendationGenerate.remaining_ms(run),
            true <- remaining > 0,
+           :ok <- scheduled_billing_ready(run, profile),
            {:ok, collection} <-
              stage(
                collect(
@@ -151,9 +159,18 @@ defmodule CommaWeb.RecommendationRuntime do
                context,
                remaining
              ),
+           {draft, briefs, metadata} =
+             author_cards(workspace, profile, run, context, draft, evidence, metadata),
            locale = Comma.Accounts.locale(profile.user_id),
            {:ok, snapshot} <-
-             RecommendationDraft.compile(draft, context, run, collection.failures, locale: locale),
+             RecommendationDraft.compile(
+               draft,
+               context,
+               run,
+               collection.failures,
+               locale: locale,
+               briefs: briefs
+             ),
            snapshot = CommaWeb.ProactiveRoutine.attach(snapshot, collection.facts),
            snapshot = CommaWeb.RecommendationMailTasks.project(snapshot, collection.facts),
            :ok <- Comma.RecommendationContract.validate(snapshot),
@@ -226,7 +243,63 @@ defmodule CommaWeb.RecommendationRuntime do
         collection_timeout_ms: timeout_ms
       )
 
+  defp scheduled_billing_ready(%{trigger: "schedule"}, %RecommendationProfile{id: profile_id}) do
+    if CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id),
+      do: {:error, :insufficient_credits},
+      else: :ok
+  end
+
+  defp scheduled_billing_ready(_run, _profile), do: :ok
+
   defp member?(run), do: run.relevance_mode == "member"
+
+  defp author_cards(
+         workspace,
+         profile,
+         %{relevance_mode: "member"} = run,
+         context,
+         %{"selected" => [_ | _] = selected} = draft,
+         evidence,
+         metadata
+       ) do
+    remaining = RecommendationGenerate.remaining_ms(run)
+
+    with true <- remaining >= RecommendationCardAuthor.min_budget_ms(),
+         {:ok, model} <- model(RecommendationRenderer.agent_id(workspace, run)),
+         delivery_modes = RecommendationCardAuthor.delivery_modes(workspace, profile),
+         {:ok, %{briefs: briefs, suppressed_ids: suppressed}, brief_meta} <-
+           RecommendationCardAuthor.author(
+             workspace,
+             model,
+             profile,
+             run,
+             context,
+             draft,
+             delivery_modes,
+             evidence,
+             remaining
+           ) do
+      kept = Enum.reject(selected, &MapSet.member?(suppressed, &1["id"]))
+      {Map.put(draft, "selected", kept), briefs, Map.merge(metadata, brief_meta)}
+    else
+      false ->
+        {draft, %{}, metadata}
+
+      {:error, reason} ->
+        Logger.warning(
+          "routine_card_authoring_fallback " <>
+            Jason.encode!(%{
+              "runId" => run.id,
+              "reason" => reason |> inspect(limit: 2) |> String.slice(0, 160)
+            })
+        )
+
+        {draft, %{}, metadata}
+    end
+  end
+
+  defp author_cards(_workspace, _profile, _run, _context, draft, _evidence, metadata),
+    do: {draft, %{}, metadata}
 
   defp undismissed(profile, evidence),
     do:

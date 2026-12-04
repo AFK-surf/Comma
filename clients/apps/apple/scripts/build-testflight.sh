@@ -73,7 +73,8 @@ fi
 
 for name in APPLE_SOURCE_DIR MARKETING_VERSION BUILD_NUMBER COMMA_API_BASE_URL \
   IOS_DISTRIBUTION_P12_B64 IOS_DISTRIBUTION_P12_PASSWORD \
-  IOS_APP_PROFILE_B64 IOS_ACTIVITY_PROFILE_B64 IOS_WATCH_PROFILE_B64 IOS_WATCH_WIDGETS_PROFILE_B64; do
+  IOS_APP_PROFILE_B64 IOS_ACTIVITY_PROFILE_B64 IOS_SHARE_PROFILE_B64 IOS_WATCH_PROFILE_B64 \
+  IOS_WATCH_WIDGETS_PROFILE_B64; do
   required "$name"
 done
 if [[ "$APPLE_SOURCE_DIR" != /* ]]; then
@@ -143,6 +144,7 @@ if backend.scheme != "https" or not backend.netloc:
 for variable, filename in [("IOS_DISTRIBUTION_P12_B64", "distribution.p12"),
                            ("IOS_APP_PROFILE_B64", "app.mobileprovision"),
                            ("IOS_ACTIVITY_PROFILE_B64", "activity.mobileprovision"),
+                           ("IOS_SHARE_PROFILE_B64", "share.mobileprovision"),
                            ("IOS_WATCH_PROFILE_B64", "watch.mobileprovision"),
                            ("IOS_WATCH_WIDGETS_PROFILE_B64", "watch-widgets.mobileprovision")]:
     try:
@@ -151,7 +153,8 @@ for variable, filename in [("IOS_DISTRIBUTION_P12_B64", "distribution.p12"),
         raise SystemExit(f"{variable} is not valid base64")
     (work / filename).write_bytes(decoded)
 PY
-unset IOS_DISTRIBUTION_P12_B64 IOS_APP_PROFILE_B64 IOS_ACTIVITY_PROFILE_B64 IOS_WATCH_PROFILE_B64 IOS_WATCH_WIDGETS_PROFILE_B64
+unset IOS_DISTRIBUTION_P12_B64 IOS_APP_PROFILE_B64 IOS_ACTIVITY_PROFILE_B64 IOS_SHARE_PROFILE_B64 IOS_WATCH_PROFILE_B64 \
+  IOS_WATCH_WIDGETS_PROFILE_B64
 
 phase=signing
 security create-keychain -p "$keychain_password" "$keychain" >/dev/null
@@ -186,7 +189,7 @@ current = shlex.split(subprocess.check_output(["security", "list-keychains", "-d
 if keychain not in current:
     subprocess.run(["security", "list-keychains", "-d", "user", "-s", keychain, *current], check=True)
 PY
-for profile_name in app activity watch watch-widgets; do
+for profile_name in app activity share watch watch-widgets; do
   security cms -D -i "$work_dir/$profile_name.mobileprovision" \
     >"$work_dir/$profile_name.plist" 2>"$work_dir/$profile_name-decode.log"
 done
@@ -214,6 +217,7 @@ profiles = {}
 targets = {}
 for target, profile_name, bundle in [("Comma", "app", "surf.comma.ios"),
                                     ("CommaLiveActivity", "activity", "surf.comma.ios.activity"),
+                                    ("CommaShareExtension", "share", "surf.comma.ios.share"),
                                     ("CommaWatch", "watch", "surf.comma.ios.watch"),
                                     ("CommaWatchWidgets", "watch-widgets", "surf.comma.ios.watch.widgets")]:
     with (work / f"{profile_name}.plist").open("rb") as file:

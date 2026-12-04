@@ -922,6 +922,78 @@ button.comma-task-panel-pill:focus-visible {
   rotate: 180deg;
 }
 
+/* A repository snapshot of a Task together: the repository on its first line,
+   its branch, commit and read-only mark on a quieter second line. The glyph
+   and the actions button line up with the first line, not the block. The row
+   rounds as a card, not a pill: it is two lines tall. */
+.comma-task-panel-snapshot {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-xxs);
+}
+
+.comma-task-panel-snapshot > button.comma-task-panel-pill {
+  min-width: 0;
+  flex: 1;
+  align-items: flex-start;
+  border-radius: var(--radius-lg);
+  text-align: start;
+}
+
+.comma-task-panel-snapshot-glyph {
+  display: flex;
+  height: var(--text-sm--line-height);
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  inline-size: var(--spacing-2xl);
+}
+
+.comma-task-panel-snapshot-text {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.comma-task-panel-snapshot-title {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: var(--spacing-xs);
+}
+
+.comma-task-panel-snapshot-meta {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--spacing-md);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-regular);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-task-panel-snapshot-fact {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-xxs);
+}
+
+.comma-task-panel-snapshot-fact svg {
+  inline-size: var(--spacing-lg);
+  block-size: var(--spacing-lg);
+  flex: none;
+  color: var(--color-text-quaternary);
+}
+
+.comma-task-panel-snapshot-sha {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 /* A file's hover card shows its preview when it arrives: one that arrives
    after the card opened fades in, one ready as the card opens shows at once,
    and one still loading stays clear over its frame. */
@@ -1119,4 +1191,47 @@ button.comma-task-activity-row:focus-visible {
 /* A Loop that stopped on an error: the error glyph in the error colour. */
 .comma-task-loop-detail[data-tone="error"] svg {
   color: var(--color-fg-error-primary);
+}
+
+/* The import prompt above a Team Task's input: what the link is, then the
+   link itself, cut short on one line. */
+.comma-doc-import-prompt-text {
+  display: flex;
+  min-width: 0;
+  gap: var(--spacing-sm);
+}
+
+/* The import dialog's link, as the message holds it: read before it is
+   confirmed, so it wraps rather than being cut short. */
+.comma-doc-import-link {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-md);
+  padding: var(--spacing-md) var(--spacing-lg);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-secondary);
+}
+
+.comma-doc-import-notice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  margin: 0;
+  padding-inline-start: var(--spacing-xl);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  list-style: disc;
+}
+
+.comma-doc-import-failure {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  padding: var(--spacing-md) var(--spacing-lg);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-error-primary);
+  color: var(--color-text-error-primary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
 }

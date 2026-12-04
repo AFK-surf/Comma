@@ -11,8 +11,14 @@ defmodule SalixAgent.PlatformCapabilities do
     "oauth.request_authorization" => "oauth"
   }
 
+  # A call bound to nobody (several people wait and it names none) reaches
+  # no person, so it can prompt nobody.
   def capabilities(ctx) do
-    origin = ctx[:trusted_origin] || %{}
+    if SalixStore.ActingPerson.unnamed?(ctx), do: %{}, else: origin_capabilities(ctx)
+  end
+
+  defp origin_capabilities(ctx) do
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
 
     case origin["provider"] do
       "telegram" ->
@@ -40,16 +46,35 @@ defmodule SalixAgent.PlatformCapabilities do
 
   def allowed?(_, _), do: true
 
+  # An activation can hold several people: a prompt is offered when any of
+  # them can receive it, and each call then names its person (`allowed?/2`).
   def scope_config(config, ctx) do
-    if external_source?(ctx[:trusted_origin]),
-      do: scope_external_config(config, ctx),
+    people = people(ctx)
+
+    if Enum.any?(people, &external_source?/1),
+      do: scope_external_config(config, ctx, people),
       else: config
+  end
+
+  defp people(ctx) do
+    [SalixStore.ActingPerson.origin(ctx) | List.wrap(ctx[:trusted_origins])]
+    |> Enum.filter(&(is_map(&1) and &1["source_actor_type"] in ["user", "provider_user"]))
+    |> Enum.uniq()
+    |> case do
+      [] -> List.wrap(SalixStore.ActingPerson.origin(ctx))
+      people -> people
+    end
   end
 
   defp external_source?(origin), do: (origin || %{})["provider"] not in [nil, "internal"]
 
-  defp scope_external_config(config, ctx) do
-    capabilities = capabilities(ctx)
+  defp scope_external_config(config, ctx, people) do
+    capabilities =
+      people
+      |> Enum.map(&capabilities(SalixAgent.ToolCallProvenance.act_for(ctx, &1)))
+      |> Enum.reduce(%{}, fn caps, acc ->
+        Map.merge(acc, caps, fn _, x, y -> x == true or y == true end)
+      end)
 
     tools =
       config.tool_disclosure["tools"]

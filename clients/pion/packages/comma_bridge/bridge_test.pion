@@ -1,0 +1,479 @@
+// The bridge end to end over the demo core (comma_core's `FakeHost` and the scripted API, demo.pion): what a person
+// does on comma_app's pages (the model's actions) reaches the core as its commands and the server as requests, and
+// what the core holds comes back into the model. Home's Router chat, the Inbox, the cards in a chat, Drive and
+// Plugins. No network, no window.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "ui"
+import "view"
+
+struct Run {
+  app : DemoApp
+  b : Bridge
+  // The core's commands the bridge sent, by name, and the links it opened.
+  cmds : Array[String]
+  opened : Array[String]
+}
+
+fn cmd_name(c : comma_core::CoreCmd) -> String {
+  match c {
+    comma_core::CoreCmd::OpenHomeChat => "OpenHomeChat"
+    comma_core::CoreCmd::SendHomeMessage(_) => "SendHomeMessage"
+    comma_core::CoreCmd::StopHomeReply => "StopHomeReply"
+    comma_core::CoreCmd::RefreshRouterUnread => "RefreshRouterUnread"
+    comma_core::CoreCmd::MarkHomeRead => "MarkHomeRead"
+    comma_core::CoreCmd::OpenInboxItem(_) => "OpenInboxItem"
+    comma_core::CoreCmd::MarkInboxRead(_) => "MarkInboxRead"
+    comma_core::CoreCmd::MarkInboxUnread(_) => "MarkInboxUnread"
+    comma_core::CoreCmd::MarkAllInboxRead => "MarkAllInboxRead"
+    comma_core::CoreCmd::DeleteInboxItems(_) => "DeleteInboxItems"
+    comma_core::CoreCmd::LoadMoreInbox => "LoadMoreInbox"
+    comma_core::CoreCmd::AnswerCard(_, _, _, _, _) => "AnswerCard"
+    comma_core::CoreCmd::WatchRequests(_, _) => "WatchRequests"
+    comma_core::CoreCmd::UnwatchRequests(_, _) => "UnwatchRequests"
+    comma_core::CoreCmd::SubmitRequest(_, _, _, _) => "SubmitRequest"
+    comma_core::CoreCmd::DeclineRequest(_, _, _) => "DeclineRequest"
+    comma_core::CoreCmd::DecideRequest(_, _, _, _) => "DecideRequest"
+    comma_core::CoreCmd::LoadDynamicUi(_, _, _, _) => "LoadDynamicUi"
+    comma_core::CoreCmd::OpenDrive => "OpenDrive"
+    comma_core::CoreCmd::RefreshDrive => "RefreshDrive"
+    comma_core::CoreCmd::ReadDriveFile(_) => "ReadDriveFile"
+    comma_core::CoreCmd::OpenPlugins => "OpenPlugins"
+    comma_core::CoreCmd::SetPluginEnabled(_, _) => "SetPluginEnabled"
+    comma_core::CoreCmd::DisconnectWeChat => "DisconnectWeChat"
+    comma_core::CoreCmd::DisconnectSignal(_) => "DisconnectSignal"
+    comma_core::CoreCmd::OpenTask(_) => "OpenTask"
+    comma_core::CoreCmd::CloseChat(_) => "CloseChat"
+    comma_core::CoreCmd::StartTask(_, _) => "StartTask"
+    comma_core::CoreCmd::UploadGroupFile(_, _, _) => "UploadGroupFile"
+    comma_core::CoreCmd::RefreshTasks => "RefreshTasks"
+    comma_core::CoreCmd::SelectWorkspace(_) => "SelectWorkspace"
+    _ => "other"
+  }
+}
+
+fn test_info() -> comma_core::HostInfo {
+  comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 7L,
+    google: true,
+    timezone: None,
+  }
+}
+
+// The demo app signed in (the email and the code typed, as a person signs in): at Home.
+fn signed_in() -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      app.dispatch(c)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+fn sent(r : Run, name : String) -> Int {
+  let mut n = 0
+  for c in r.cmds {
+    if c == name {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn asked(r : Run, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for s in r.app.host.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn said(msgs : Array[comma_app_state::Message], text : String) -> Bool {
+  for m in msgs {
+    for p in m.parts {
+      match p {
+        comma_app_state::Part::Said(t) => if t == text { return true }
+        comma_app_state::Part::Markdown(t) => if t == text { return true }
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+fn card_in(msgs : Array[comma_app_state::Message], id : String) -> Option[comma_app_state::Card] {
+  for m in msgs {
+    for p in m.parts {
+      match p {
+        comma_app_state::Part::Card(c) => if c.id() == id { return Some(c) }
+        _ => ()
+      }
+    }
+  }
+  None
+}
+
+test "Home: the Router chat opens at Home, a message sent there goes to it and its reply comes back" {
+  let r = signed_in()
+  let m = r.b.model
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "signed in at Home")
+  debug_assert(sent(r, "OpenHomeChat") == 1, "the Router chat opened once")
+  debug_assert(r.app.host.core.home_chat().status == "ready", "resolved: " + r.app.host.core.home_chat().status)
+  r.b.act(comma_app_state::AppAction::Send("plan my week"))
+  debug_assert(sent(r, "SendHomeMessage") == 1, "sent as Home's message, not a task's")
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages") == 1, "the server got it")
+  debug_assert(said(m.chat.get(), "plan my week"), "the person's words in Home's thread")
+  debug_assert(said(m.chat.get(), "Done. I updated the plan and flagged two open questions for review."), "the reply streamed in")
+  // Away and back: read again, not opened again.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  debug_assert(sent(r, "OpenHomeChat") == 1 && sent(r, "RefreshRouterUnread") == 1, "unread read again")
+}
+
+test "Inbox: the core's rows and unread marks; read, unread, deleted and the next page cross to the core" {
+  let r = signed_in()
+  let m = r.b.model
+  let core = r.app.host.core
+  match m.inbox_feed.get() {
+    Some(f) => debug_assert(f.rows.length() == 3 && f.unread == ["t-smoke"], "three rows, the review unread")
+    None => debug_assert(false, "the Inbox is the core's")
+  }
+  debug_assert(m.unread("t-smoke") && core.inbox().unread_count == 1, "unread both sides")
+  r.b.act(comma_app_state::AppAction::MarkRead("t-smoke"))
+  debug_assert(sent(r, "MarkInboxRead") == 1 && core.inbox().unread_count == 0, "read in the core")
+  r.b.act(comma_app_state::AppAction::MarkUnread("t-q4"))
+  debug_assert(sent(r, "MarkInboxUnread") == 1 && core.inbox().unread_count == 1, "unread in the core")
+  r.b.act(comma_app_state::AppAction::MarkAllRead)
+  debug_assert(core.inbox().unread_count == 0 && !m.unread("t-q4"), "all read")
+  r.b.act(comma_app_state::AppAction::DeleteInbox(["t-trip"]))
+  debug_assert(sent(r, "DeleteInboxItems") == 1, "deleted in the core")
+  let mut kept = true
+  for it in core.inbox().items {
+    if it.id == "g_demo:t-trip" {
+      kept = false
+    }
+  }
+  debug_assert(kept == false || core.inbox().items.length() == 2, "the core's Inbox lost the row")
+  match m.inbox_feed.get() {
+    Some(f) => debug_assert(f.rows.length() == 2, "the model's too")
+    None => ()
+  }
+  r.b.act(comma_app_state::AppAction::LoadMoreInbox)
+  debug_assert(sent(r, "LoadMoreInbox") == 1, "the next page asked of the core")
+  // A row opened in the Inbox: the core opens its Task.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t-smoke")))
+  debug_assert(sent(r, "OpenInboxItem") == 1 && asked(r, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke/messages") >= 1, "opened through the Inbox")
+}
+
+test "Cards: a chat's question card, generated UI and Agent request show in it; their answers reach the server" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  debug_assert(sent(r, "WatchRequests") == 1, "the chat's requests followed")
+  debug_assert(sent(r, "LoadDynamicUi") == 1, "its generated UI asked for")
+  let msgs = m.thread_messages("t-trip")
+  let question = match card_in(msgs, "m-q") {
+    Some(c) => c
+    None => {
+      debug_assert(false, "the question card")
+      return
+    }
+  }
+  match card_in(msgs, "ui:m-q:2") {
+    Some(comma_app_state::Card::Options(_, title, items)) => debug_assert(title == "上海出差 · 酒店" && items.length() == 2, "the hotels as options")
+    _ => debug_assert(false, "generated UI as an options card")
+  }
+  let request = match card_in(msgs, "rq:rq-linear") {
+    Some(c) => c
+    None => {
+      debug_assert(false, "the Agent's request")
+      return
+    }
+  }
+  // The question answered: the server gets the answer, the card shows it answered.
+  r.b.act(comma_app_state::AppAction::CardPick("m-q", "h2"))
+  r.b.act(comma_app_state::AppAction::CardSubmit(question))
+  debug_assert(sent(r, "AnswerCard") == 1, "answered in the core")
+  let answer = r.app.host.core.chat_cards("t-trip").questions[0].state
+  match answer {
+    comma_core::CardState::Answered(a) => debug_assert(a.choice_ids == ["h2"], "the pick")
+    _ => debug_assert(false, "answered by the server's message")
+  }
+  debug_assert(m.card_state(question).answer == comma_app_state::CardAnswer::Picked("h2"), "the model holds it")
+  // The request allowed: a decision, once.
+  r.b.act(comma_app_state::AppAction::CardPick("rq:rq-linear", "allow"))
+  r.b.act(comma_app_state::AppAction::CardSubmit(request))
+  debug_assert(sent(r, "DecideRequest") == 1, "decided")
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/t-trip/requests/rq-linear/decision") == 1, "the server got the decision")
+  debug_assert(r.app.host.core.chat_cards("t-trip").requests[0].status == "completed", "completed")
+  debug_assert(m.card_state(request).answer == comma_app_state::CardAnswer::Picked("allow"), "the card answered")
+  // Leaving the chat lets its requests go.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  debug_assert(sent(r, "UnwatchRequests") == 1, "no longer followed")
+}
+
+test "Drive: the core's spaces and files with their folders; a Markdown file previewed is read; a PDF, an image and an Office document's bytes" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(sent(r, "OpenDrive") == 1 && asked(r, "GET", "/v1/comma/groups/g_demo/drive/tree") == 1, "Drive opened")
+  let files = m.files.get()
+  debug_assert(m.drive_spaces.get().length() == 2 && m.drive.get().space == comma_protocol::DRIVE_HOSTED_SPACE, "the hosted space open")
+  let listing = comma_app_state::drive_listing(files, comma_protocol::DRIVE_HOSTED_SPACE, [])
+  debug_assert(listing.length() == 5 && listing[0].folder && listing[0].name == "reports", "a folder first, then four files")
+  let inside = comma_app_state::drive_listing(files, comma_protocol::DRIVE_HOSTED_SPACE, ["reports"])
+  debug_assert(inside.length() == 3 && inside[0].name == "Q4-report.docx", "the folder's files")
+  let brief = "synch:comma-drive:smoke-brief.md"
+  r.b.act(comma_app_state::AppAction::PreviewFile(Some(brief)))
+  debug_assert(sent(r, "ReadDriveFile") == 1, "read")
+  match comma_app_state::find_file(m.files.get(), brief) {
+    Some(f) => debug_assert(f.body.starts_with("# 冒烟简报"), "its text in the preview: " + f.body)
+    None => debug_assert(false, "the file")
+  }
+  // A PDF is read for the host's document view (its bytes, never the preview's text); an Office document's bytes for
+  // the preview to draw (old behavior: an Office file was not read and showed a placeholder).
+  let pdf = "synch:comma-drive:release-plan.pdf"
+  r.b.act(comma_app_state::AppAction::PreviewFile(Some(pdf)))
+  debug_assert(sent(r, "ReadDriveFile") == 2, "the PDF read")
+  match r.b.document(pdf) {
+    Some(Ok((_, media))) => debug_assert(media == "application/pdf", "its media type: " + media)
+    _ => debug_assert(false, "the PDF's bytes for the document view")
+  }
+  debug_assert(match comma_app_state::find_file(m.files.get(), pdf) { Some(f) => f.body == ""; None => false }, "a PDF is not read as text")
+  let docx = "synch:comma-drive:reports/Q4-report.docx"
+  r.b.act(comma_app_state::AppAction::PreviewFile(Some(docx)))
+  debug_assert(sent(r, "ReadDriveFile") == 3, "the Office document read")
+  match comma_app::file_bytes(docx) {
+    Some(Ok(b)) => debug_assert(comma_app::read_office("Q4-report.docx", b) != comma_app::OfficeDoc::OfficeUnread(comma_app::msg("file_preview_failed")), "its bytes are the package")
+    _ => debug_assert(false, "the previews read its bytes through the bridge")
+  }
+}
+
+test "Surfaces: an attachment sent through the core and named in the message; a save handed to the host; Drive uploads refused; Refresh, a link, a workspace" {
+  let r = signed_in()
+  let m = r.b.model
+  // (an attachment: the bytes to the core's workspace files, the path back, the message naming it)
+  r.b.picked(comma_app_state::PickFor::PickAttach, [("plan.txt", "a plan".to_bytes())])
+  debug_assert(sent(r, "UploadGroupFile") == 1 && asked(r, "POST", "/v1/comma/groups/g_demo/files") == 1, "sent to the workspace's files")
+  match m.ui.attachments.get()[0].stage {
+    comma_app_state::AttachStage::Attached(p) => debug_assert(p == "/uploads/demo-plan.txt", "its path: " + p)
+    _ => debug_assert(false, "uploaded")
+  }
+  r.b.act(comma_app_state::AppAction::Send("Read this"))
+  debug_assert(sent(r, "SendHomeMessage") >= 1 && m.ui.attachments.get().length() == 0, "sent with the message")
+  // (a save: read through the core, handed to the host's Downloads)
+  let saved : Array[String] = []
+  r.b.on_save(fn(name : String, b : Bytes) { saved.push(name + ":" + b.length().to_string()); Ok("Downloads") })
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("synch:comma-drive:greet.ts")))
+  debug_assert(saved.length() == 1 && saved[0].starts_with("greet.ts:"), "saved: " + saved.join(","))
+  debug_assert(m.ui.transfers.get()[0].stage == comma_app_state::TransferStage::Moved("Downloads"), "its row done")
+  // (a Drive upload: refused, the hosted Drive taking no file from a client)
+  r.b.picked(comma_app_state::PickFor::PickUpload, [("a.txt", "x".to_bytes())])
+  match m.ui.transfers.get()[1].stage {
+    comma_app_state::TransferStage::Refused(_) => ()
+    _ => debug_assert(false, "refused")
+  }
+  // (Refresh; a task's link in the channel's scheme; the workspaces in the account menu)
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshHome))
+  debug_assert(sent(r, "RefreshTasks") >= 1, "the tasks asked again")
+  let link = r.b.task_link("t-1")
+  debug_assert(link.starts_with(r.app.host.core.config().url_scheme + "://task?workspace=ws_demo&group=g_demo&task=t-1"), "the link: " + link)
+  debug_assert(comma_app_state::parse_app_link(link, r.app.host.core.config().url_scheme) != None, "a link the app opens")
+  debug_assert(m.ui.workspaces.get().length() == 1 && m.ui.workspace_id.get() == "ws_demo", "the workspaces")
+  // (no shell: the picker and voice say what they cannot do)
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleVoice))
+  debug_assert(m.ui.voice.get() == comma_app_state::VoiceState::VoiceIdle && m.ui.notice.get() != None, "voice unavailable here")
+}
+
+test "Plugins: the catalog, an install that waits on the provider's page (opened once), an uninstall" {
+  let r = signed_in()
+  let m = r.b.model
+  r.app.auth_page = "https://example.com/oauth/github"
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  debug_assert(sent(r, "OpenPlugins") == 1, "opened")
+  let status = fn(id : String) {
+    match comma_app_state::find_plugin(m.plugins.get(), id) {
+      Some(p) => Some(p.status)
+      None => None
+    }
+  }
+  let pv = r.app.host.core.plugins()
+  debug_assert(m.plugins.get().length() == 3, "the catalog: model " + m.plugins.get().length().to_string() + ", core " + pv.plugins.length().to_string() + " error " + pv.error.unwrap_or("-") + " loading " + pv.loading.to_string() + " asked " + asked(r, "GET", "/v1/comma/workspaces/ws_demo/plugins").to_string())
+  debug_assert(status("linear") == Some(comma_app_state::PluginStatus::Connected) && status("github") == Some(comma_app_state::PluginStatus::Available), "added and not")
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/plugins/github/install") == 1, "installed at the server")
+  debug_assert(r.opened == ["https://example.com/oauth/github"], "the provider's page opened once")
+  debug_assert(status("github") == Some(comma_app_state::PluginStatus::NeedsSetup), "waits on the sign-in")
+  r.b.act(comma_app_state::AppAction::SetPlugin("linear", false))
+  debug_assert(asked(r, "DELETE", "/v1/comma/workspaces/ws_demo/plugins/linear") == 1, "uninstalled at the server")
+  debug_assert(status("linear") == Some(comma_app_state::PluginStatus::Available), "taken out")
+}
+
+test "a sign-out forgets the areas: the next account opens Home, Drive and Plugins afresh" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.sign_out()
+  debug_assert(r.b.model.route.get() == comma_app_state::Route::Login, "signed out")
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(sent(r, "OpenHomeChat") == 2 && sent(r, "OpenDrive") == 2, "opened again for the new session")
+}
+
+test "in the window, what the pages change with no effect still reaches the core: an Inbox mark, a Drive preview" {
+  let r = signed_in()
+  let m = r.b.model
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  // (as a page does: the model's own act, which hands no effect for these, then the next frame)
+  m.act(comma_app_state::AppAction::MarkRead("t-smoke"))
+  t.frame()
+  debug_assert(sent(r, "MarkInboxRead") == 1 && r.app.host.core.inbox().unread_count == 0, "read in the core")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.frame()
+  m.act(comma_app_state::AppAction::PreviewFile(Some("synch:comma-drive:greet.ts")))
+  t.frame()
+  debug_assert(sent(r, "ReadDriveFile") == 1, "the code file read")
+  m.act(comma_app_state::AppAction::LoadMoreInbox)
+  t.frame()
+  debug_assert(sent(r, "LoadMoreInbox") == 1, "the next page asked")
+  t.dispose()
+}
+
+test "New task: the panel opened in the window, Create makes the Task once on the server and opens it" {
+  let r = signed_in()
+  let m = r.b.model
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  t.frame()
+  m.act(comma_app_state::AppAction::NewTaskType("Summarize the weekly feedback"))
+  m.act(comma_app_state::AppAction::NewTaskSubmit)
+  t.frame()
+  m.act(comma_app_state::AppAction::NewTaskSubmit)
+  t.frame()
+  let tasks = "/v1/comma/workspaces/ws_demo/tasks"
+  debug_assert(sent(r, "StartTask") == 1 && asked(r, "POST", tasks) == 1, "made once: \{sent(r, "StartTask")} \{asked(r, "POST", tasks)}")
+  let mut body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == tasks {
+      body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(body.contains("\"text\":\"Summarize the weekly feedback\"") && body.contains("\"client_request_id\":\"task_"), body)
+  debug_assert(m.new_task.get() == None, "the panel closed")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-new")), "the Task opens beside the board")
+  debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/t-new/messages") == 1, "its conversation read")
+  t.dispose()
+}
+
+test "Push: the phone's APNs token registers once for the session's workspace; a sign-out ends it before the session" {
+  let r = signed_in()
+  let devices = "/v1/comma/notifications/devices"
+  r.b.set_push_device("apns-sandbox", "tok-1", bundle_id="surf.comma.ios", locale="en")
+  r.b.set_push_device("apns-sandbox", "tok-1", bundle_id="surf.comma.ios", locale="en")
+  debug_assert(asked(r, "POST", devices) == 1, "registered once")
+  let mut body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == devices {
+      body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(body.contains("\"token\":\"tok-1\"") && body.contains("\"environment\":\"sandbox\"") && body.contains("\"workspace_id\":\"ws_demo\"") && body.contains("\"bundle_id\":\"surf.comma.ios\""), body)
+  debug_assert(r.app.host.core.push().status == "registered", "active: " + r.app.host.core.push().status)
+  // A new token registers again.
+  r.b.set_push_device("apns-sandbox", "tok-2", bundle_id="surf.comma.ios", locale="en")
+  debug_assert(asked(r, "POST", devices) == 2, "the new token registered")
+  r.b.sign_out()
+  let mut unregistered_at = -1
+  let mut logout_at = -1
+  for i, s in r.app.host.sent {
+    if s.req.method == "DELETE" && s.req.path == devices {
+      unregistered_at = i
+    }
+    if s.req.method == "POST" && s.req.path == "/v1/comma/auth/logout" {
+      logout_at = i
+    }
+  }
+  debug_assert(unregistered_at >= 0 && logout_at > unregistered_at, "unregistered (\{unregistered_at}) before the logout (\{logout_at})")
+  // Signed in again: the token registers for the new session; an FCM token asks nothing (the server has no FCM).
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let pv = r.app.host.core.push()
+  debug_assert(asked(r, "POST", devices) == 3, "registered for the new session: \{asked(r, "POST", devices)} \{pv.status} \{pv.error.unwrap_or("")} ws=\{r.app.host.core.current_workspace().unwrap_or("-")}")
+  r.b.set_push_device("fcm", "fcm-1", bundle_id="surf.comma.android", locale="en")
+  debug_assert(asked(r, "POST", devices) == 3 && r.app.host.core.push().error == Some("unsupported"), "no FCM request")
+}
+
+test "Sign-in: Try again sends the refused code once more, and a second refusal shows again" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_t\",\"expires_in\":600}"), "the code asked")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.fail("POST", "/v1/comma/auth/email/verify", "offline"), "the code sent")
+  settle()
+  let refused = fn() { match b.model.trouble.get() { comma_app_state::LoginTrouble::CodeRejected(_) => true; _ => false } }
+  debug_assert(refused(), "refused")
+  b.act(comma_app_state::AppAction::RetryCode)
+  debug_assert(host.has_request("POST", "/v1/comma/auth/email/verify"), "the same code sent again")
+  debug_assert(!refused(), "the refusal cleared while it is asked")
+  debug_assert(host.fail("POST", "/v1/comma/auth/email/verify", "offline"), "refused again")
+  settle()
+  debug_assert(refused(), "the second refusal shows, though the core's error reads the same")
+  b.act(comma_app_state::AppAction::RetryCode)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_t\",\"token\":\"t-bearer\",\"user\":{\"id\":\"u_t\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "taken the third time")
+  settle()
+  // (the session is read once signed in)
+  let _ = host.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_t\",\"user\":{\"id\":\"u_t\",\"email\":\"lin@example.com\"}}")
+  settle()
+  debug_assert(b.model.login.get() == comma_app_state::LoginStage::SignedIn || b.model.route.get() != comma_app_state::Route::Login, "signed in")
+}

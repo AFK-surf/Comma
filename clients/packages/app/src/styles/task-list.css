@@ -109,6 +109,19 @@ button.comma-task-label-chip:focus-visible {
   height: var(--spacing-xl);
 }
 
+/* Request person chip: a 16px circular avatar sits concentric with the pill's
+   rounded leading edge (4px inset at the 24px default height, 2px inside the
+   20px list-row height). */
+.comma-task-request-chip {
+  padding-inline-start: var(--spacing-xs);
+}
+
+[data-slot="task-list-item"]
+  [data-slot="task-list-item-badges"]
+  .comma-task-request-chip {
+  padding-inline-start: var(--spacing-xxs);
+}
+
 /* The pull request chip: its state mark (the pull request icons, 16px) sits where the colour mark does, tinted by
    state as the Task panel's pull request card is. */
 .comma-task-pull-request-chip {

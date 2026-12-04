@@ -4,19 +4,20 @@ defmodule SalixIM.TaskReplySourceTest do
 
   defp context(channel, thread, source) do
     %{
-      source_message_id: source,
       source_message_ids: [source],
-      trusted_origin: %{
-        "provider" => "slack",
-        "agent_group_id" => "group",
-        "source_message_id" => source,
-        "provider_context" => %{
-          "connect_id" => "slack",
-          "channel_id" => channel,
-          "thread_ts" => thread,
-          "message_ts" => "100.000001"
-        }
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "slack",
+           "agent_group_id" => "group",
+           "source_message_id" => source,
+           "provider_context" => %{
+             "connect_id" => "slack",
+             "channel_id" => channel,
+             "thread_ts" => thread,
+             "message_ts" => "100.000001"
+           }
+         }, source}
     }
   end
 
@@ -49,19 +50,22 @@ defmodule SalixIM.TaskReplySourceTest do
       source = "im_provider:#{provider}:connect:om_source"
 
       context = %{
-        source_message_id: source,
         source_message_ids: [source],
-        trusted_origin: %{
-          "provider" => provider,
-          "agent_group_id" => "group",
-          "source_message_id" => source,
-          "provider_context" => %{
-            "connect_id" => "connect",
-            "chat_id" => "oc_1",
-            "message_id" => "om_source",
-            "message_thread_id" => "omt_1"
-          }
-        }
+        acting:
+          {:person,
+           %{
+             "provider" => provider,
+             "agent_group_id" => "group",
+             "source_message_id" => source,
+             "provider_context" => %{
+               "connect_id" => "connect",
+               "chat_id" => "oc_1",
+               "message_id" => "om_source",
+               "message_thread_id" => "omt_1",
+               "root_message_id" => "om_root",
+               "chat_type" => "group"
+             }
+           }, source}
       }
 
       refs = TaskReplySource.source_refs(%{group_id: "group"}, context)
@@ -72,6 +76,8 @@ defmodule SalixIM.TaskReplySourceTest do
                "chat_id" => "oc_1",
                "message_id" => "om_source",
                "thread_id" => "omt_1",
+               "root_message_id" => "om_root",
+               "chat_type" => "group",
                "source_message_id" => source
              }
 

@@ -1,0 +1,591 @@
+// The native host that carries out the core's effects (`comma_core::Core`) off the render thread and feeds the results
+// back as inputs, in arrival order, through one channel. Two ways to run it:
+//
+// - `NetHost`: the host alone, on a worker thread. The core runs elsewhere (the desktop's render thread): it sends
+//   each effect as a `HostCall` (`host_call`, a `Send` copy) and gets each result back as a `NetEvent`, which it turns
+//   into an input (`to_input`). Nothing that crosses carries a bearer.
+// - `NetDriver`: the core and the host on one (worker) thread, for tests and tools.
+//
+// The host:
+// - Each HTTP request and event stream runs on its own thread (`exchange`), with an `Interrupt` the core's `Abort` /
+//   `CloseStream` fires: the socket is shut down, so a stream blocked in a read ends at once.
+// - Timers: one clock thread wakes every `TICK_MS` and reports due timers (the core's own deadlines; a cancelled one is
+//   ignored by the core).
+// - The credential vault (vault.pion) and the cache store run on the host's thread; the vault attaches bearers and
+//   refuses requests of a lease its gate does not hold, before anything is sent.
+// - Google sign-in: a loopback listener thread, the system browser opened by whoever runs the host (`OpenBrowser`),
+//   the page held until the core says how the sign-in ended (`GoogleDone`).
+
+import "comma_core"
+import "comma_protocol"
+import "comma_store"
+import "comma_tls"
+
+pub let TICK_MS : Int = 10
+
+// A request as it crosses to the host's thread: everything immutable. `base` is the API origin the core was
+// configured with (its audience).
+pub struct WireRequest {
+  pub base : String
+  pub method : String
+  pub path : String
+  pub headers : ImmArray[(String, String)]
+  pub body : Option[String]
+  pub lease : Option[comma_protocol::SessionLease]
+  pub credential : Option[String]
+}
+
+// `comma_core::Effect`, as it crosses to the host's thread.
+pub enum HostCall {
+  // id, request, whether it is an event stream
+  Http(Int, WireRequest, Bool)
+  // `Abort` and `CloseStream`: stop it now.
+  Cancel(Int)
+  SetTimer(Int, Int64)
+  CancelTimer(Int)
+  ReadVault(Int)
+  ChangeVault(Int, comma_core::VaultChange)
+  Gate(Option[comma_protocol::SessionLease])
+  GoogleSignIn(Int, String, String)
+  CancelGoogle(Int)
+  GoogleDone(String, Bool)
+  StorePut(String, String)
+  StoreDelete(String)
+  StoreDeletePrefix(String)
+}
+
+pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
+  match e {
+    comma_core::Effect::Http(id, r, _) => HostCall::Http(id, wire(base, r), false)
+    comma_core::Effect::OpenStream(id, r) => HostCall::Http(id, wire(base, r), true)
+    comma_core::Effect::Abort(id) => HostCall::Cancel(id)
+    comma_core::Effect::CloseStream(id) => HostCall::Cancel(id)
+    comma_core::Effect::SetTimer(id, at) => HostCall::SetTimer(id, at)
+    comma_core::Effect::CancelTimer(id) => HostCall::CancelTimer(id)
+    comma_core::Effect::ReadVault(id) => HostCall::ReadVault(id)
+    comma_core::Effect::ChangeVault(id, c) => HostCall::ChangeVault(id, c)
+    comma_core::Effect::Gate(l) => HostCall::Gate(l)
+    comma_core::Effect::GoogleSignIn(id, c, n) => HostCall::GoogleSignIn(id, c, n)
+    comma_core::Effect::CancelGoogle(id) => HostCall::CancelGoogle(id)
+    comma_core::Effect::GoogleDone(g, ok) => HostCall::GoogleDone(g, ok)
+    comma_core::Effect::StorePut(k, v) => HostCall::StorePut(k, v)
+    comma_core::Effect::StoreDelete(k) => HostCall::StoreDelete(k)
+    comma_core::Effect::StoreDeletePrefix(p) => HostCall::StoreDeletePrefix(p)
+  }
+}
+
+fn wire(base : String, r : comma_core::HttpRequest) -> WireRequest {
+  WireRequest::{
+    base,
+    method: r.method,
+    path: r.path,
+    headers: r.headers.to_imm(),
+    body: r.body,
+    lease: r.lease,
+    credential: r.credential,
+  }
+}
+
+fn unwire(r : WireRequest) -> comma_core::HttpRequest {
+  comma_core::HttpRequest::{
+    method: r.method,
+    path: r.path,
+    headers: r.headers.to_array(),
+    body: r.body,
+    lease: r.lease,
+    credential: r.credential,
+  }
+}
+
+// The vault's answers as they cross back (no bearer: `BearerCredential` is the reference and who it is).
+pub enum VaultReply {
+  Readable(Option[comma_core::BearerCredential], ImmArray[comma_core::PendingRevocation])
+  Indeterminate(comma_protocol::ProblemCode)
+  Unchanged
+  Queued(Bool)
+  Failed(String)
+}
+
+fn reply_of_vault(v : comma_core::BearerVault) -> VaultReply {
+  match v {
+    comma_core::BearerVault::Readable(a, p) => VaultReply::Readable(a, p.to_imm())
+    comma_core::BearerVault::Indeterminate(c) => VaultReply::Indeterminate(c)
+  }
+}
+
+fn reply_of_answer(a : comma_core::VaultAnswer) -> VaultReply {
+  match a {
+    comma_core::VaultAnswer::Vault(v) => reply_of_vault(v)
+    comma_core::VaultAnswer::Queued(q) => VaultReply::Queued(q)
+    comma_core::VaultAnswer::Unchanged => VaultReply::Unchanged
+    comma_core::VaultAnswer::Failed(e) => VaultReply::Failed(e)
+  }
+}
+
+fn vault_of(r : VaultReply) -> comma_core::BearerVault {
+  match r {
+    VaultReply::Readable(a, p) => comma_core::BearerVault::Readable(a, p.to_array())
+    VaultReply::Indeterminate(c) => comma_core::BearerVault::Indeterminate(c)
+    _ => comma_core::BearerVault::Indeterminate(comma_protocol::ProblemCode::CredentialStoreUnreadable)
+  }
+}
+
+fn answer_of(r : VaultReply) -> comma_core::VaultAnswer {
+  match r {
+    VaultReply::Readable(_, _) => comma_core::VaultAnswer::Vault(vault_of(r))
+    VaultReply::Indeterminate(_) => comma_core::VaultAnswer::Vault(vault_of(r))
+    VaultReply::Unchanged => comma_core::VaultAnswer::Unchanged
+    VaultReply::Queued(q) => comma_core::VaultAnswer::Queued(q)
+    VaultReply::Failed(e) => comma_core::VaultAnswer::Failed(e)
+  }
+}
+
+pub enum NetEvent {
+  // The host is up: what the cache store kept (the core's `Start`), and the host's wall clock (ms since the epoch) at
+  // a moment of the monotonic clock (µs), so a core on another thread keeps the host's time without a `World`.
+  Kept(ImmArray[(String, String)], Int64, Int64)
+  Http(Int, Int, ImmArray[(String, String)], String)
+  HttpFailed(Int, String)
+  StreamHead(Int, Int, String)
+  StreamData(Int, String)
+  StreamEnd(Int, String, Bool)
+  Timer(Int)
+  // window id, code, verifier, redirect uri, the held browser connection
+  GoogleGrant(Int, String, String, String, Int)
+  GoogleFailed(Int, String)
+  VaultRead(Int, VaultReply)
+  VaultChanged(Int, VaultReply)
+  // Open this URL in the system browser (whoever runs the host does it: the render thread on the desktop).
+  OpenBrowser(String)
+  // To the host: carry out the core's effect.
+  Call(HostCall)
+  // To `NetDriver`: a command for the core it runs.
+  Command(comma_core::CoreCmd)
+  Quit
+}
+
+// What a result tells the core; None for what is not a core input (`OpenBrowser`, `Call`, `Command`, `Quit`).
+pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
+  match ev {
+    NetEvent::Kept(entries, _, _) => Some(comma_core::Input::Start(entries.to_array()))
+    NetEvent::Http(id, status, hs, body) =>
+    Some(comma_core::Input::HttpDone(id, comma_core::HttpResult::Answered(status, hs.to_array(), body.to_bytes())))
+    NetEvent::HttpFailed(id, why) => Some(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed(why)))
+    NetEvent::StreamHead(id, status, body) => Some(comma_core::Input::StreamOpened(id, status, body.to_bytes()))
+    NetEvent::StreamData(id, data) => Some(comma_core::Input::StreamChunk(id, data.to_bytes()))
+    NetEvent::StreamEnd(id, why, failed) => Some(comma_core::Input::StreamEnded(id, if failed { Some(why) } else { None }))
+    NetEvent::Timer(id) => Some(comma_core::Input::TimerFired(id))
+    NetEvent::GoogleGrant(id, code, verifier, redirect, _conn) =>
+    Some(comma_core::Input::GoogleGranted(id, Ok(comma_protocol::GoogleGrant::{
+      authorization_code: code,
+      code_verifier: verifier,
+      redirect_uri: redirect,
+      grant: "g" + id.to_string(),
+    })))
+    NetEvent::GoogleFailed(id, why) => Some(comma_core::Input::GoogleGranted(id, Err(why)))
+    NetEvent::VaultRead(id, r) => Some(comma_core::Input::VaultRead(id, Ok(vault_of(r))))
+    NetEvent::VaultChanged(id, r) => Some(comma_core::Input::VaultChanged(id, answer_of(r)))
+    NetEvent::Command(c) => Some(comma_core::Input::Cmd(c))
+    _ => None
+  }
+}
+
+struct Timers {
+  due : Mutex[Array[(Int, Int64)]]
+}
+
+pub struct NetHost {
+  vault : CredentialVault
+  store : dyn comma_store::KvStore
+  events : Channel[NetEvent]
+  cancels : Map[Int, comma_tls::Interrupt]
+  // Google sign-ins waiting for `GoogleDone`: grant -> held browser connection.
+  held : Map[String, Int]
+  // Google sign-ins whose browser has not come back yet: window id -> (listener port, cancel flag).
+  google_listeners : Map[Int, (Int, AtomicInt)]
+  // Requests made without a lease (auth endpoints), with their audience: their answers may carry a bearer to take out.
+  auth_requests : Map[Int, String]
+  timers : Timers
+  quit : AtomicInt
+}
+
+// `events` is the host's one inbox: the calls sent to it and the results its threads post.
+pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store : dyn comma_store::KvStore) -> NetHost {
+  let empty : Array[(Int, Int64)] = []
+  NetHost::{
+    vault: CredentialVault::open(secrets),
+    store,
+    events,
+    cancels: Map::new(),
+    held: Map::new(),
+    google_listeners: Map::new(),
+    auth_requests: Map::new(),
+    timers: Timers::{ due: Mutex::new(empty) },
+    quit: AtomicInt::new(0),
+  }
+}
+
+// Runs until `Quit` (or `deliver` answers false): carries out each `Call`, and hands every result to `deliver` (on
+// this thread). A `Command` is handed on as it is.
+pub fn NetHost::run(self : NetHost, w : World, deliver : (NetEvent) -> Bool) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    self.serve(w, s, deliver)
+  })
+}
+
+fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> Bool) -> Unit {
+  let events = self.events
+  let timers = self.timers
+  let quit = self.quit
+  if !deliver(NetEvent::Kept(self.store.entries().to_imm(), clock_now_ms(w), clock_monotonic_us())) {
+    self.shut(w)
+    return
+  }
+  // The clock.
+  spawn(s, fn() -> Unit {
+    while quit.load() == 0 {
+      sleep_ms(w, TICK_MS)
+      let now = clock_now_ms(w)
+      let fire : Array[Int] = []
+      timers.due.with_lock(fn(due : Array[(Int, Int64)]) -> Unit {
+        let keep : Array[(Int, Int64)] = []
+        for t in due {
+          if t.1 <= now {
+            fire.push(t.0)
+          } else {
+            keep.push(t)
+          }
+        }
+        due.clear()
+        for k in keep {
+          due.push(k)
+        }
+      })
+      for id in fire {
+        events.send(NetEvent::Timer(id))
+      }
+    }
+  })
+  while true {
+    match events.recv() {
+      None => break
+      Some(NetEvent::Quit) => break
+      Some(NetEvent::Call(c)) => self.call(w, s, c)
+      Some(ev) => if !deliver(self.receive(ev)) { break }
+    }
+  }
+  self.shut(w)
+}
+
+// Ends what is under way: every request and stream (its socket shut down now), every Google sign-in.
+fn NetHost::shut(self : NetHost, w : World) -> Unit {
+  self.quit.store(1)
+  for id in self.cancels.keys() {
+    match self.cancels.get(id) {
+      Some(c) => c.fire()
+      None => ()
+    }
+  }
+  self.cancels.clear()
+  // A Google sign-in still waiting for its browser ends with the host: its listener thread is woken and closes it.
+  for id in self.google_listeners.keys() {
+    self.cancel_google(w, id)
+  }
+  for grant in self.held.keys() {
+    match self.held.get(grant) {
+      Some(conn) => loopback_reply(w, conn, LoopbackPage::Denied)
+      None => ()
+    }
+  }
+  self.held.clear()
+}
+
+// What arrives, as the host's thread sees it first: a bearer in an auth answer goes into the vault (the core gets a
+// reference); a Google return's browser connection is held for `GoogleDone`.
+fn NetHost::receive(self : NetHost, ev : NetEvent) -> NetEvent {
+  // A request or stream that reached its end needs no interrupt any more.
+  match ev {
+    NetEvent::Http(id, _, _, _) => self.cancels.remove(id)
+    NetEvent::HttpFailed(id, _) => self.cancels.remove(id)
+    NetEvent::StreamEnd(id, _, _) => self.cancels.remove(id)
+    NetEvent::StreamHead(id, status, _) => if status < 200 || status >= 300 { self.cancels.remove(id) }
+    NetEvent::GoogleGrant(id, _, _, _, _) => self.google_listeners.remove(id)
+    NetEvent::GoogleFailed(id, _) => self.google_listeners.remove(id)
+    _ => ()
+  }
+  match ev {
+    NetEvent::Http(id, status, hs, body) =>
+    match self.auth_requests.get(id) {
+      Some(audience) => {
+        self.auth_requests.remove(id)
+        let stripped = self.vault.strip_issued(audience, body.to_bytes())
+        NetEvent::Http(id, status, hs, stripped.to_string())
+      }
+      None => ev
+    }
+    NetEvent::HttpFailed(id, _) => {
+      self.auth_requests.remove(id)
+      ev
+    }
+    NetEvent::GoogleGrant(id, _, _, _, conn) => {
+      self.held.set("g" + id.to_string(), conn)
+      ev
+    }
+    _ => ev
+  }
+}
+
+// Carries out one effect. Answers (the vault's, a refused request's) are posted to the inbox, so they reach the core
+// after what it asked before them.
+pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit {
+  let events = self.events
+  match c {
+    HostCall::Http(id, req, stream) => self.start_exchange(w, s, id, req, stream)
+    HostCall::Cancel(id) => self.cancel(id)
+    HostCall::SetTimer(id, at) => {
+      let item = (id, at)
+      self.timers.due.with_lock(fn(due : Array[(Int, Int64)]) -> Unit { due.push(item) })
+    }
+    HostCall::CancelTimer(id) =>
+    self.timers.due.with_lock(fn(due : Array[(Int, Int64)]) -> Unit {
+      let keep : Array[(Int, Int64)] = []
+      for t in due {
+        if t.0 != id {
+          keep.push(t)
+        }
+      }
+      due.clear()
+      for k in keep {
+        due.push(k)
+      }
+    })
+    HostCall::ReadVault(id) => events.send(NetEvent::VaultRead(id, reply_of_vault(self.vault.read())))
+    HostCall::ChangeVault(id, change) => events.send(NetEvent::VaultChanged(id, reply_of_answer(self.vault.change(change))))
+    HostCall::Gate(lease) => self.vault.set_gate(lease)
+    HostCall::GoogleSignIn(id, client_id, nonce) => self.start_google(w, s, id, client_id, nonce)
+    HostCall::CancelGoogle(id) => self.cancel_google(w, id)
+    HostCall::GoogleDone(grant, ok) =>
+    match self.held.get(grant) {
+      Some(conn) => {
+        self.held.remove(grant)
+        loopback_reply(w, conn, if ok { LoopbackPage::Received } else { LoopbackPage::Denied })
+      }
+      None => ()
+    }
+    HostCall::StorePut(k, v) => {
+      let _ = self.store.put(k, v)
+    }
+    HostCall::StoreDelete(k) => {
+      let _ = self.store.delete(k)
+    }
+    HostCall::StoreDeletePrefix(p) => {
+      let _ = self.store.delete_prefix(p)
+    }
+  }
+}
+
+fn NetHost::cancel(self : NetHost, id : Int) -> Unit {
+  match self.cancels.get(id) {
+    Some(c) => {
+      c.fire()
+      self.cancels.remove(id)
+    }
+    None => ()
+  }
+}
+
+// Stops a Google sign-in waiting for its browser: its listener thread wakes (a connection to its own port), sees the
+// flag and closes the listener; the port is free again.
+fn NetHost::cancel_google(self : NetHost, w : World, id : Int) -> Unit {
+  match self.google_listeners.get(id) {
+    Some((port, flag)) => {
+      self.google_listeners.remove(id)
+      flag.store(1)
+      let wake = tcp_connect(w, "127.0.0.1", port)
+      if wake >= 0 {
+        tcp_close(w, wake)
+      }
+    }
+    None => ()
+  }
+}
+
+fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : WireRequest, stream : Bool) -> Unit {
+  let events = self.events
+  let fail = fn(why : String) -> Unit {
+    if stream {
+      events.send(NetEvent::StreamEnd(id, why, true))
+    } else {
+      events.send(NetEvent::HttpFailed(id, why))
+    }
+  }
+  let origin = match parse_origin(wr.base) {
+    Ok(o) => o
+    Err(why) => {
+      fail(why)
+      return
+    }
+  }
+  let req = unwire(wr)
+  let auth = match self.vault.authorization(req) {
+    Ok(a) => a
+    Err(why) => {
+      // The gate refused it: never sent.
+      fail(why)
+      return
+    }
+  }
+  let encoded = match encode_request(origin, req.method, req.path, req.headers, auth, req.body) {
+    Ok(b) => b.to_string()
+    Err(why) => {
+      fail(why)
+      return
+    }
+  }
+  // An auth answer may carry a bearer: it is taken out on the host's thread before the core sees it.
+  if req.lease.is_none() {
+    self.auth_requests.set(id, wr.base)
+  }
+  let intr = comma_tls::Interrupt::new()
+  self.cancels.set(id, intr)
+  spawn(s, fn() -> Unit {
+    let mut status = 0
+    let hs_box : Array[(String, String)] = []
+    let body = StringBuilder::new()
+    let mut body_len = 0
+    let r = exchange(w, origin, encoded, intr, fn(ev : ResponseEvent) -> Bool {
+      match ev {
+        ResponseEvent::Head(st, hs) => {
+          status = st
+          for h in hs {
+            hs_box.push(h)
+          }
+          if stream && st >= 200 && st < 300 {
+            events.send(NetEvent::StreamHead(id, st, ""))
+          }
+        }
+        ResponseEvent::Body(b) =>
+        if stream && status >= 200 && status < 300 {
+          events.send(NetEvent::StreamData(id, b.to_string()))
+        } else if body_len < 33554432 {
+          body_len = body_len + b.length()
+          body.write_string(b.to_string())
+        }
+        ResponseEvent::End => ()
+      }
+      !intr.fired()
+    })
+    // Given up by the core: it expects nothing more of this request.
+    if intr.fired() {
+      return
+    }
+    match r {
+      Err(why) =>
+      if stream {
+        events.send(NetEvent::StreamEnd(id, why, true))
+      } else {
+        events.send(NetEvent::HttpFailed(id, why))
+      }
+      Ok(_) =>
+      if stream {
+        if status >= 200 && status < 300 {
+          events.send(NetEvent::StreamEnd(id, "", false))
+        } else {
+          events.send(NetEvent::StreamHead(id, status, body.to_string()))
+        }
+      } else {
+        events.send(NetEvent::Http(id, status, hs_box.to_imm(), body.to_string()))
+      }
+    }
+  })
+}
+
+fn NetHost::start_google(self : NetHost, w : World, s : Scope, id : Int, client_id : String, nonce : String) -> Unit {
+  let events = self.events
+  let l = match loopback_listen(w, GOOGLE_CALLBACK_PATH) {
+    Ok(l) => l
+    Err(why) => {
+      events.send(NetEvent::GoogleFailed(id, why))
+      return
+    }
+  }
+  let verifier = random_token(os_random(32))
+  let state = random_token(os_random(16))
+  let redirect = google_redirect_uri(l.port)
+  let cancelled = AtomicInt::new(0)
+  self.google_listeners.set(id, (l.port, cancelled))
+  events.send(NetEvent::OpenBrowser(google_authorization_url(client_id, nonce, redirect, verifier, state)))
+  spawn(s, fn() -> Unit {
+    let got = loopback_next(w, l, cancelled)
+    // This thread alone closes the listener, whichever way it ended.
+    loopback_close(w, l)
+    match got {
+      Err(why) => events.send(NetEvent::GoogleFailed(id, why))
+      Ok((target, conn)) =>
+      match google_return(target, state) {
+        // The page stays open until the core says how the sign-in ended.
+        Ok(code) => events.send(NetEvent::GoogleGrant(id, code, verifier, redirect, conn))
+        Err(why) => {
+          loopback_reply(w, conn, if why == "cancelled" { LoopbackPage::Denied } else { LoopbackPage::Invalid })
+          events.send(NetEvent::GoogleFailed(id, why))
+        }
+      }
+    }
+  })
+}
+
+// --- The core and the host on one thread --------------------------------------------------------------------------
+
+pub struct NetDriver {
+  core : comma_core::Core
+  host : NetHost
+  events : Channel[NetEvent]
+  mut stepped : Int
+}
+
+pub fn NetDriver::new(core : comma_core::Core, secrets : dyn SecretStore, store : dyn comma_store::KvStore) -> NetDriver {
+  let events : Channel[NetEvent] = Channel::new(0)
+  NetDriver::{ core, host: NetHost::new(events, secrets, store), events, stepped: 0 }
+}
+
+// What another thread (a test, a UI) uses to give the core a command (`NetEvent::Command`) or end it (`Quit`).
+pub fn NetDriver::sender(self : NetDriver) -> Channel[NetEvent] {
+  self.events
+}
+
+pub fn NetDriver::core(self : NetDriver) -> comma_core::Core {
+  self.core
+}
+
+// Runs the core until `Quit` (or `on_step` answers false). `open_browser` opens a URL in the system browser.
+pub fn NetDriver::run(
+  self : NetDriver,
+  w : World,
+  open_browser : (String) -> Unit,
+  on_step : (comma_core::Core) -> Bool,
+) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    self.host.serve(w, s, fn(ev : NetEvent) -> Bool {
+      match ev {
+        NetEvent::OpenBrowser(u) => {
+          open_browser(u)
+          on_step(self.core)
+        }
+        _ =>
+        match to_input(ev) {
+          None => true
+          Some(input) => {
+            let effects = self.core.step(clock_now_ms(w), input)
+            self.stepped = self.stepped + 1
+            // The core reads its settings (the dev channel's API origin among them) at start.
+            let base = self.core.config().api_base_url
+            for e in effects {
+              self.host.call(w, s, host_call(base, e))
+            }
+            on_step(self.core)
+          }
+        }
+      }
+    })
+  })
+}

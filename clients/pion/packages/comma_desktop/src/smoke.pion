@@ -1,0 +1,427 @@
+// `--smoke-test <url>`: the whole app chain against a scripted API (scripts/stub_api.py), no window. This thread plays
+// the render thread: the same `comma_host::NetApp` (the core, its signals, the effects sent across), the same bridge to
+// comma_app's model (comma_bridge), the same net worker on its own thread (real sockets, HTTP/1.1, SSE, the vault,
+// timers). The script acts as a person does on comma_app's pages, through the model's actions (what its pages
+// dispatch) and keys: types the email and the code (signed in at Home), opens a task beside the board and sends (the
+// reply streams in), opens a task whose stream the server holds and closes it with Escape mid-reply (the server must
+// see the client go within 200 ms), filters the board, opens Settings with the shortcut and picks the dark scheme,
+// sends words to Home's Router chat (the server gets them), reads the Inbox's next page after marking its review read,
+// opens Drive and previews a Markdown file (its text read from the server), adds a plugin whose install waits on a
+// sign-in page (the page opened), runs a Mini App (Apps lists it, a session opens through the Workspace's access path,
+// its real ustar bundle is read and unpacked, the page this host serves gets the SDK first and the app's files under a
+// CSP that reaches nothing outside; the broker answers what the manifest asks and the viewer granted, keeps app and
+// device storage, refuses what it does not ask for and holds a Once grant for the viewer; the app closed ends its
+// session), signs out (the credential revoked at the server) and quits (the worker ends and its threads join). One
+// JSON object on stdout; exit 0 only if every check held.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "json"
+import "comma_host"
+import "comma_net"
+import "comma_protocol"
+import "comma_tls"
+import "signals"
+
+struct Mark {
+  name : String
+  ms : Int64
+}
+
+fn ms_since(t0 : Int64) -> Int64 {
+  (clock_monotonic_us() - t0) / 1000L
+}
+
+// The stub's own report (`GET /__stub/hold`).
+fn stub_report(w : World, url : String) -> String {
+  match comma_net::parse_origin(url) {
+    Err(_) => ""
+    Ok(o) =>
+    match comma_net::encode_request(o, "GET", "/__stub/hold", [], None, None) {
+      Err(_) => ""
+      Ok(req) => {
+        let sb = StringBuilder::new()
+        let _ = comma_net::exchange(w, o, req.to_string(), comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+          match ev {
+            comma_net::ResponseEvent::Body(b) => sb.write_string(b.to_string())
+            _ => ()
+          }
+          true
+        })
+        sb.to_string()
+      }
+    }
+  }
+}
+
+fn json_int(text : String, key : String) -> Int64 {
+  let at = text.index_of("\"" + key + "\":")
+  if at < 0 {
+    return 0L
+  }
+  let rest = text.slice(at + key.length() + 3, text.length()).trim()
+  let mut end = 0
+  while end < rest.length() && rest.code_unit_at(end) >= 48 && rest.code_unit_at(end) <= 57 {
+    end = end + 1
+  }
+  rest.slice(0, end).to_int64().unwrap_or(0L)
+}
+
+// The stub's Drive file and the page its GitHub install waits on (scripts/stub_api.py).
+let NOTES : String = "synch:comma-drive:notes.md"
+
+let AUTH_PAGE : String = "https://example.com/oauth/github"
+
+fn said_in(msgs : Array[comma_app_state::Message], text : String) -> Bool {
+  for msg in msgs {
+    for p in msg.parts {
+      match p {
+        comma_app_state::Part::Said(t) => if t == text { return true }
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+// The answer to `call` among `got` (its JSON), Null while none came.
+fn answer_of(got : Array[(String, json::Json)], call : String) -> json::Json {
+  for a in got {
+    if a.0 == call {
+      return a.1
+    }
+  }
+  json::Json::Null
+}
+
+fn jstr(s : String) -> String {
+  comma_protocol::encode(comma_protocol::jstr(s))
+}
+
+pub fn smoke(w : World, url : String) -> Int {
+  let t0 = clock_monotonic_us()
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let results : Channel[comma_net::NetEvent] = Channel::new(0)
+  let opened : Array[String] = []
+  let app = comma_host::NetApp::new(host_info(comma_protocol::CommaChannel::Dev, comma_net::os_random_i64()), calls, url, fn(u : String) {
+    opened.push(u)
+  }, fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { opened.push(u) }, platform_now(), false))
+  app.on_step(fn() { b.sync() })
+  let m = b.model
+  let act = fn(a : comma_app_state::AppAction) { b.act(a) }
+  let press = fn(code : String, mods : String) {
+    b.act(comma_app_state::AppAction::Key(comma_app_state::key(code, mods~), (clock_monotonic_us() / 1000L).to_double(), false))
+  }
+  let primary = if comma_net::keychain_available() { "cmd" } else { "ctrl" }
+  let marks : Array[Mark] = []
+  let failures : Array[String] = []
+  let mark = fn(name : String) { marks.push(Mark::{ name, ms: ms_since(t0) }) }
+  let mut stage = 0
+  let mut send_at = 0L
+  let mut first_token_ms = -1L
+  let mut max_draft = ""
+  let mut cancel_at_wall = 0L
+  let mut cancel_ms = -1L
+  let mut logout = false
+  let mut quit_start = 0L
+  let mut app_key = ""
+  let app_answers : Array[(String, json::Json)] = []
+  let ticking = AtomicInt::new(1)
+  let place = comma_host::Place::{ memory: true, dir: "", keychain_service: "" }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { comma_host::run_net(w, calls, comma_host::Sink::Plain(results), place) })
+    // A tick so the script notices a stall (the core ignores a timer it never set).
+    spawn(s, fn() -> Unit {
+      while ticking.load() == 1 {
+        sleep_ms(w, 50)
+        results.send(comma_net::NetEvent::Timer(-1))
+      }
+    })
+    while true {
+      match results.recv() {
+        None => break
+        Some(ev) => app.receive(ev)
+      }
+      let core = app.core
+      if ms_since(t0) > 30000L {
+        failures.push("timed out at stage " + stage.to_string() + " (" + core.session().phase_name() + ")")
+        break
+      }
+      let phase = core.session().phase_name()
+      match core.chat_view("cnv_1") {
+        Some(v) => {
+          for r in v.rows {
+            match r {
+              comma_core::ChatRow::Draft(d) => {
+                if first_token_ms < 0L && send_at > 0L && d.text != "" {
+                  first_token_ms = ms_since(t0) - send_at
+                }
+                if d.text.length() > max_draft.length() {
+                  max_draft = d.text
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+      let route = signals::untracked(fn() { m.route.get() })
+      if stage == 0 && phase == "signed_out" {
+        mark("signed_out_at_start")
+        stage = 1
+        act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+        act(comma_app_state::AppAction::SubmitEmail)
+      } else if stage == 1 && core.auth().awaiting_code && signals::untracked(fn() { m.login.get() }) == comma_app_state::LoginStage::Code("lin@example.com", "") {
+        mark("email_code_sent")
+        stage = 2
+        act(comma_app_state::AppAction::TypeCode("424242"))
+      } else if stage == 2 && phase == "signed_in" && route == comma_app_state::Route::Home && core.current_workspace() == Some("ws_1") && signals::untracked(fn() { m.tasks.get() }).length() == 4 {
+        mark("home_ready")
+        stage = 3
+        act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+        act(comma_app_state::AppAction::SelectTask(Some("cnv_1")))
+      } else if stage == 3 {
+        match core.chat_view("cnv_1") {
+          Some(v) =>
+          if v.rows.length() >= 1 && v.live && comma_bridge::thread_of(Some(v)).length() >= 1 {
+            mark("chat_history_live")
+            stage = 4
+            send_at = ms_since(t0)
+            act(comma_app_state::AppAction::Send("hello there"))
+          }
+          None => ()
+        }
+      } else if stage == 4 {
+        let mut landed = false
+        for msg in comma_bridge::thread_of(core.chat_view("cnv_1")) {
+          if msg.id == "m3" && msg.parts == [comma_app_state::Part::Markdown("Hello!")] {
+            landed = true
+          }
+        }
+        if landed {
+          mark("reply_streamed_and_landed")
+          stage = 5
+          act(comma_app_state::AppAction::SelectTask(Some("cnv_2")))
+        }
+      } else if stage == 5 {
+        match core.chat_view("cnv_2") {
+          Some(v) => {
+            let mut thinking = false
+            for r in v.rows {
+              match r {
+                comma_core::ChatRow::Draft(d) => if d.text == "Thinking" { thinking = true }
+                _ => ()
+              }
+            }
+            if v.live && thinking {
+              mark("held_stream_mid_reply")
+              stage = 6
+              cancel_at_wall = clock_now_ms(w)
+              // (Escape closes the task open beside the board: its conversation closes, its stream with it)
+              press("Escape", "")
+            }
+          }
+          None => ()
+        }
+      } else if stage == 6 {
+        let closed = json_int(stub_report(w, url), "closed_at_ms")
+        if closed > 0L {
+          cancel_ms = closed - cancel_at_wall
+          mark("held_stream_cancelled")
+          stage = 7
+          act(comma_app_state::AppAction::SetTaskFilter(Some(comma_app_state::TaskState::NeedsReview)))
+        }
+      } else if stage == 7 {
+        let t = core.tasks_view()
+        let shown = comma_app_state::filter_tasks(signals::untracked(fn() { m.tasks.get() }), Some(comma_app_state::TaskState::NeedsReview))
+        if t.items.length() == 1 && t.items[0].id == "t_1" && shown.length() == 1 && shown[0].id == "t_1" {
+          mark("tasks_filtered")
+          stage = 8
+          press("Comma", primary)
+          let st = signals::untracked(fn() { m.studio.get() })
+          act(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ ..st, scheme: comma_app_state::Scheme::Dark }))
+        }
+      } else if stage == 8 {
+        if signals::untracked(fn() { m.settings.get() }) == Some(comma_app_state::SettingsTab::General) && core.settings().theme == comma_core::Theme::Dark {
+          mark("settings_dark_scheme")
+          stage = 20
+          act(comma_app_state::AppAction::CloseSettings)
+          act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+        }
+      } else if stage == 20 {
+        // Home's Router chat resolved: words sent at Home go to it.
+        if core.home_chat().status == "ready" {
+          stage = 21
+          act(comma_app_state::AppAction::Send("plan my week"))
+        }
+      } else if stage == 21 {
+        if said_in(signals::untracked(fn() { m.chat.get() }), "plan my week") && stub_report(w, url).contains("\"home_message\": \"plan my week\"") {
+          mark("home_router_chat")
+          stage = 22
+          act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+          act(comma_app_state::AppAction::MarkRead("t_1"))
+          act(comma_app_state::AppAction::LoadMoreInbox)
+        }
+      } else if stage == 22 {
+        let rows = match signals::untracked(fn() { m.inbox_feed.get() }) { Some(f) => f.rows.length(); None => 0 }
+        if core.inbox().unread_count == 0 && rows == 5 && stub_report(w, url).contains("\"next_page\": true") {
+          mark("inbox_read_and_next_page")
+          stage = 23
+          act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+        }
+      } else if stage == 23 {
+        if comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), NOTES).is_some() {
+          stage = 24
+          act(comma_app_state::AppAction::PreviewFile(Some(NOTES)))
+        }
+      } else if stage == 24 {
+        match comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), NOTES) {
+          Some(f) =>
+          if f.body == "# Notes\n" {
+            mark("drive_file_read")
+            stage = 25
+            act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+          }
+          None => ()
+        }
+      } else if stage == 25 {
+        if comma_app_state::find_plugin(signals::untracked(fn() { m.plugins.get() }), "github").is_some() {
+          stage = 26
+          act(comma_app_state::AppAction::SetPlugin("github", true))
+        }
+      } else if stage == 26 {
+        if opened.contains(AUTH_PAGE) && stub_report(w, url).contains("\"installed\": true") {
+          mark("plugin_install_sign_in_page")
+          stage = 30
+          act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+        }
+      } else if stage == 30 {
+        // Apps lists the Workspace's apps; the board runs.
+        match comma_app_state::find_app(signals::untracked(fn() { m.apps.get() }), "a_board") {
+          Some(a) =>
+          if a.runnable {
+            stage = 31
+            act(comma_app_state::AppAction::RunApp(Some("a_board")))
+          }
+          None => ()
+        }
+      } else if stage == 31 {
+        app_key = b.mini_app_key("a_board").unwrap_or("")
+        match b.mini_app_files(app_key) {
+          Some(files) => {
+            let index = match comma_protocol::mini_app_bundle_file(files, "index.html") {
+              Some(f) => comma_host::with_sdk(f.data.to_string())
+              None => ""
+            }
+            let sdk = comma_host::sdk_for(b.mini_app_init(app_key, false, comma_host::host_runs))
+            if files.length() == 2 && index.contains("<head><script src=\"/__comma/sdk.js\"></script><title>") && sdk.contains("\"name\":\"Lin\"") && !sdk.contains("bearer-smoke") && stub_report(w, url).contains("\"app_opened\": \"workspace/ws_1\"") && stub_report(w, url).contains("\"bundle_read\": true") {
+              mark("mini_app_opened_bundle_unpacked")
+              stage = 32
+              b.mini_app_invoke(app_key, "1", "viewer", "{}")
+              b.mini_app_invoke(app_key, "2", "storage.app.put", "{\"key\":\"notes\",\"value\":[{\"by\":\"Lin\",\"text\":\"smoke\"}]}")
+              b.mini_app_invoke(app_key, "3", "storage.device.put", "{\"key\":\"draft\",\"value\":\"hi\"}")
+              b.mini_app_invoke(app_key, "4", "ai.chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+              b.mini_app_invoke(app_key, "5", "web.search", "{\"query\":\"pion\"}")
+            } else if files.length() > 0 {
+              failures.push("the bundle served wrong: " + files.length().to_string() + " files")
+              break
+            }
+          }
+          None => ()
+        }
+      } else if stage == 32 {
+        for a in b.mini_app_take(app_key) {
+          app_answers.push(a)
+        }
+        let viewer = answer_of(app_answers, "1")
+        let put = answer_of(app_answers, "2")
+        let device = answer_of(app_answers, "3")
+        let ai = answer_of(app_answers, "4")
+        if !viewer.is_null() && !put.is_null() && !device.is_null() && !ai.is_null() && b.mini_app_prompt().is_some() {
+          let granted = viewer.get_str("status") == Some("done") && viewer.get("value").unwrap_or(json::Json::Null).get_str("name") == Some("Lin")
+          let kept = put.get("value").unwrap_or(json::Json::Null).get_i64("version") == Some(1L) && device.get_str("status") == Some("done")
+          let refused = ai.get_str("code") == Some("not_granted")
+          let asked = match b.mini_app_prompt() {
+            Some(p) => p.kind == "grant" && p.capability == "web.search"
+            None => false
+          }
+          if granted && kept && refused && asked && stub_report(w, url).contains("\"notes\": {\"value\": [{\"by\": \"Lin\", \"text\": \"smoke\"}], \"version\": 1}") {
+            mark("mini_app_broker_allowed_and_refused")
+            stage = 33
+            b.mini_app_answer_prompt(false)
+          } else {
+            failures.push("the broker answered wrong: " + comma_protocol::encode(json::Json::Array([viewer, put, device, ai])))
+            break
+          }
+        }
+      } else if stage == 33 {
+        for a in b.mini_app_take(app_key) {
+          app_answers.push(a)
+        }
+        let search = answer_of(app_answers, "5")
+        if search.get_str("code") == Some("denied") {
+          stage = 34
+          act(comma_app_state::AppAction::RunApp(None))
+        }
+      } else if stage == 34 {
+        if b.mini_app_key("a_board").is_none() && core.mini_app_session(app_key).is_none() {
+          mark("mini_app_closed")
+          stage = 9
+          b.sign_out()
+        }
+      } else if stage == 9 && phase == "signed_out" && core.session().cleanup is comma_protocol::Cleanup::Idle && route == comma_app_state::Route::Login {
+        logout = stub_report(w, url).contains("\"logout\": true")
+        mark("signed_out_and_revoked")
+        stage = 10
+        break
+      }
+    }
+    // Quit: the worker ends (every socket shut down), the threads join as the scope ends.
+    ticking.store(0)
+    quit_start = clock_monotonic_us()
+    // (what the worker still posts is not read: the channel is unbounded)
+    app.quit()
+  })
+  let quit_ms = (clock_monotonic_us() - quit_start) / 1000L
+  let ok_cancel = cancel_ms >= 0L && cancel_ms < 200L
+  if stage != 10 && failures.length() == 0 {
+    failures.push("stopped at stage " + stage.to_string())
+  }
+  if !ok_cancel {
+    failures.push("the held stream did not end within 200 ms (" + cancel_ms.to_string() + " ms)")
+  }
+  if max_draft != "Hello!" {
+    failures.push("the reply did not stream as a draft (" + max_draft + ")")
+  }
+  if !logout {
+    failures.push("sign-out did not revoke the credential at the server")
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("{\"ok\":" + (if failures.length() == 0 { "true" } else { "false" }))
+  sb.write_string(",\"api\":" + jstr(url))
+  sb.write_string(",\"tls_backend\":" + jstr(comma_net::tls_backend()))
+  sb.write_string(",\"steps\":[")
+  for i, m in marks {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string("{\"step\":" + jstr(m.name) + ",\"at_ms\":" + m.ms.to_string() + "}")
+  }
+  sb.write_string("],\"first_token_ms\":" + first_token_ms.to_string())
+  sb.write_string(",\"sse_cancel_ms\":" + cancel_ms.to_string())
+  sb.write_string(",\"quit_ms\":" + quit_ms.to_string())
+  sb.write_string(",\"core_steps\":" + app.steps.to_string())
+  sb.write_string(",\"failures\":[")
+  for i, f in failures {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(jstr(f))
+  }
+  sb.write_string("]}")
+  io_println(sb.to_string())
+  if failures.length() == 0 { 0 } else { 1 }
+}

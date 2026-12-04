@@ -1,0 +1,75 @@
+// The abuse challenge's decoding and the CAPTCHA page check (abuse.ts).
+
+import "json"
+
+fn chal(extra : String) -> String {
+  "{\"id\":\"chal_1\",\"secret\":\"sec-1\",\"expires_at\":1700000600,\"method\":\"captcha\",\"enforce\":true,\"action\":\"email_login\",\"email\":\"lin@example.com\"" + extra + "}"
+}
+
+fn decoded(text : String) -> Result[AbuseRequired, DecodeError] {
+  match json::parse(text) {
+    Ok(v) => decode_abuse_required(v, "$")
+    Err(_) => Err(DecodeError::new("$", "json"))
+  }
+}
+
+test "abuse: a challenge decodes with the schema's bounds" {
+  match decoded("{\"error\":\"captcha_required\",\"challenge\":" + chal(",\"pow_difficulty\":12") + ",\"registration_continuation\":\"c\"}") {
+    Ok(r) => {
+      debug_assert(r.error == "captcha_required" && r.challenge.id == "chal_1" && r.challenge.enforce, "fields")
+      debug_assert(r.challenge.pow_difficulty == Some(12L) && r.registration_continuation == Some("c"), "optional fields")
+      debug_assert(abuse_proof_input(r.challenge) == "comma-abuse:chal_1:sec-1", "proof input")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  // Outside the credential alphabet, out of range, or a refusal that is not a challenge.
+  debug_assert(decoded("{\"error\":\"captcha_required\",\"challenge\":" + chal("").replace("chal_1", "chal 1") + "}").is_err(), "id alphabet")
+  debug_assert(decoded("{\"error\":\"captcha_required\",\"challenge\":" + chal(",\"pow_difficulty\":25") + "}").is_err(), "difficulty")
+  debug_assert(decoded("{\"error\":\"rate_limited\",\"challenge\":" + chal("") + "}").is_err(), "error kind")
+  debug_assert(decoded("{\"error\":\"captcha_required\"}").is_err(), "no challenge")
+}
+
+test "abuse: only a 428 naming a challenge is one" {
+  let body = Some(json::Json::obj([("error", json::Json::Str("captcha_required"))]))
+  debug_assert(is_abuse_refusal(428, body), "428 captcha_required")
+  debug_assert(!is_abuse_refusal(400, body), "another status")
+  debug_assert(!is_abuse_refusal(428, Some(json::Json::obj([("error", json::Json::Str("other"))]))), "another error")
+  debug_assert(!is_abuse_refusal(428, None), "no body")
+}
+
+test "abuse: the CAPTCHA page is only this API's own page for exactly this challenge" {
+  let origin = "https://salix.comma.surf"
+  let with_url = fn(u : String) -> AbuseChallenge {
+    match decoded("{\"error\":\"captcha_required\",\"challenge\":" + chal(",\"captcha_url\":\"" + u + "\"") + "}") {
+      Ok(r) => r.challenge
+      Err(e) => {
+        debug_assert(false, e.to_string())
+        panic("unreachable")
+      }
+    }
+  }
+  let good = origin + "/v1/comma/auth/captcha?challenge_id=chal_1&action=email_login"
+  debug_assert(captcha_page(with_url(good), origin) == Some(good), "own page")
+  debug_assert(captcha_page(with_url(origin + "/v1/comma/auth/captcha?action=email_login&challenge_id=chal_1"), origin).is_some(), "either order")
+  debug_assert(captcha_page(with_url("https://evil.example.com/v1/comma/auth/captcha?challenge_id=chal_1&action=email_login"), origin).is_none(), "another origin")
+  debug_assert(captcha_page(with_url(good + "&next=x"), origin).is_none(), "another parameter")
+  debug_assert(captcha_page(with_url(origin + "/v1/comma/auth/captcha?challenge_id=chal_2&action=email_login"), origin).is_none(), "another challenge")
+  debug_assert(captcha_page(with_url(good + "#x"), origin).is_none(), "a fragment")
+  debug_assert(captcha_page(with_url(origin + "/v1/comma/auth/other?challenge_id=chal_1&action=email_login"), origin).is_none(), "another path")
+}
+
+test "abuse: the retry carries the evidence; a registration goes on at its own route" {
+  let c = match decoded("{\"error\":\"captcha_required\",\"challenge\":" + chal("") + "}") {
+    Ok(r) => r
+    Err(e) => panic(e.to_string())
+  }
+  let ev = abuse_evidence_json(c.challenge, AbuseEvidence::Turnstile("tok"))
+  let body = jobj([("email", jstr("lin@example.com")), ("platform", jstr("electron"))])
+  let (route, next) = abuse_retry("/v1/comma/auth/email/login", body, c, ev, false)
+  debug_assert(route == "/v1/comma/auth/email/login", "same route")
+  debug_assert(encode(next) == "{\"email\":\"lin@example.com\",\"platform\":\"electron\",\"abuse\":{\"challenge_id\":\"chal_1\",\"challenge_secret\":\"sec-1\",\"provider\":\"turnstile\",\"captcha_token\":\"tok\"}}", encode(next))
+  let reg = AbuseRequired::{ ..c, registration_continuation: Some("cont") }
+  let (r2, b2) = abuse_retry("/v1/comma/auth/email/login", body, reg, ev, true)
+  debug_assert(r2 == REGISTRATION_COMPLETE_PATH, "registration route")
+  debug_assert(encode(b2).contains("\"registration_continuation\":\"cont\"") && encode(b2).contains("\"native_proof\":true") && !encode(b2).contains("email"), encode(b2))
+}

@@ -10,9 +10,13 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   @drive "https://www.googleapis.com/drive/v3"
   @week 7 * 86_400
   @awaiting "in:inbox -category:promotions newer_than:7d"
+  @primary "in:inbox -category:promotions -category:updates -category:social -category:forums newer_than:7d"
   @promotions "in:inbox category:promotions newer_than:7d"
   @spam "in:spam newer_than:7d"
   @window 15
+  @recent_window 40
+  @max_inbox_threads 40
+  @thread_concurrency 10
   @sent_window 25
   @sent_query "in:sent newer_than:30d"
   @promo_window 5
@@ -120,8 +124,9 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   # aliases and groups), read or not. Provider importance and social
   # categories do not decide whether a matter needs the member. As before,
   # the thread's latest message is not one the member sent. One item per thread.
-  # Important mail keeps its own read window and precedes ordinary mail within
-  # the byte budget. Important threads alone can still exceed that budget.
+  # Important mail and primary-tab mail keep their own read windows and precede
+  # ordinary non-promotion mail (such as Updates digests and security notices)
+  # within a bounded thread cap and the byte budget.
   # When portrait entity terms are provided (`opts[:targets]["terms"]`), one
   # bounded query rescues matching promotions-tab newsletters/digests that
   # specifically name the member's own products or projects.
@@ -133,8 +138,9 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
 
     base_urls = [
       @gmail <> "/profile",
-      threads_url("is:important " <> @awaiting),
-      threads_url(@awaiting),
+      threads_url("is:important " <> @awaiting, @window),
+      threads_url(@primary, @window),
+      threads_url(@awaiting, @recent_window),
       threads_url(@spam, @junk)
     ]
 
@@ -143,7 +149,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
         do: base_urls,
         else: base_urls ++ [threads_url(promotions_query(terms), @promo_window)]
 
-    [profile, important, recent, spam | promo_rest] =
+    [profile, important, primary, recent, spam | promo_rest] =
       RecommendationMemberRead.map(
         urls,
         &request.("GET", &1, []),
@@ -155,21 +161,29 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
     with {:ok, %{"emailAddress" => email}} when is_binary(email) and email != "" <- profile,
          {:ok, important} when is_map(important) <- important,
          {:ok, recent} when is_map(recent) <- recent do
+      primary_threads =
+        case primary do
+          {:ok, %{"threads" => threads}} when is_list(threads) -> threads
+          _ -> []
+        end
+
       results =
-        (List.wrap(important["threads"]) ++ List.wrap(recent["threads"]))
+        (List.wrap(important["threads"]) ++ primary_threads ++ List.wrap(recent["threads"]))
         |> Enum.filter(&(is_map(&1) and valid_id?(&1["id"])))
         |> Enum.uniq_by(& &1["id"])
+        |> Enum.take(@max_inbox_threads)
         |> RecommendationMemberRead.map(
           &request.("GET", @gmail <> "/threads/" <> &1["id"] <> "?format=full", []),
-          8
+          @thread_concurrency
         )
         |> Enum.map(fn
           {:ok, thread} when is_map(thread) -> awaiting(thread, email)
+          {:error, {:member_provider_http, 401}} -> :unauthorized
           _unreadable -> :missing
         end)
 
       readable = for {:ok, item} <- results, do: item
-      missing = Enum.count(results, &(&1 == :missing))
+      missing = Enum.count(results, &(&1 in [:missing, :unauthorized]))
       promoted = promotion_items(promo, request, readable, email, terms)
 
       # Keep readable mail, but never report an unreadable mailbox as caught up.
@@ -187,7 +201,9 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
 
         {:ok, data, %{"provider_mailbox" => email}}
       else
-        {:error, :member_source_context_unavailable}
+        if Enum.any?(results, &(&1 == :unauthorized)),
+          do: {:error, {:member_provider_http, 401}},
+          else: {:error, :member_source_context_unavailable}
       end
     else
       {:error, _} = error -> error
@@ -425,7 +441,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
 
   defp spam_items(_spam, _request, _inbox, _email), do: []
 
-  defp threads_url(query, limit \\ @window),
+  defp threads_url(query, limit),
     do: @gmail <> "/threads?" <> URI.encode_query(%{"q" => query, "maxResults" => limit})
 
   defp drive_files({:ok, %{"files" => files}}) when is_list(files), do: {files, []}
@@ -516,6 +532,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
        |> RecommendationSourceQuote.put(
          title: item["subject"],
          author: sender_name(item["sender"]),
+         author_email: sender_email(item["sender"]),
          body: CommaWeb.ProactiveMailSource.quote_body(message) || {:html, item["snippet"]}
        )}
     else
@@ -532,6 +549,20 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   end
 
   defp sender_name(_from), do: nil
+
+  defp sender_email(from) when is_binary(from) do
+    raw =
+      case Regex.run(~r/<([^<>\s]+@[^<>\s]+)>/u, from) do
+        [_, addr] -> addr
+        _ -> String.trim(from)
+      end
+
+    if Regex.match?(~r/^[^\s@]+@[^\s@]+\.[^\s@]+$/u, raw),
+      do: String.downcase(raw),
+      else: nil
+  end
+
+  defp sender_email(_from), do: nil
 
   defp internal_ms(%{"internalDate" => value}) do
     case Integer.parse(to_string(value)) do
@@ -630,6 +661,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
         |> RecommendationSourceQuote.put(
           title: file["name"],
           author: get_in(latest, ["author", "displayName"]),
+          author_avatar_url: get_in(latest, ["author", "photoLink"]),
           body: {:plain, latest["content"]}
         )
       ]

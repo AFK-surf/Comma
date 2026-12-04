@@ -2,6 +2,18 @@ export { SettingsCategoryIconView } from "./SettingsCategoryIconView";
 export type { SettingsCategoryIconViewProps } from "./SettingsCategoryIconView";
 export { SettingsDetailView } from "./SettingsDetailView";
 export type { SettingsDetailProps } from "./SettingsDetailView";
+export {
+  SettingsBanner,
+  SettingsDetailHeader,
+  SettingsDisclosure,
+  SettingsStatusText,
+  settingsDetailIconClassName,
+  settingsListIconClassName,
+} from "./SettingsDetailHeader";
+export type {
+  SettingsDetailHeaderProps,
+  SettingsDetailStatus,
+} from "./SettingsDetailHeader";
 export { SettingsDialog } from "./SettingsDialog";
 export type { SettingsDialogProps } from "./SettingsDialog";
 export { SettingsPage } from "./SettingsPage";
@@ -16,7 +28,7 @@ export type {
   SettingsRegistryDefinition,
   SettingsSearchResult,
 } from "./settingsRegistry";
-export { DeviceSettings } from "./DeviceSettings";
+export { DeviceSettings, DeviceSettingsRows } from "./DeviceSettings";
 export { CreatedSecretPanel } from "./CreatedSecretPanel";
 export { DeviceSetupStatus, DeviceSetupHelp } from "./DeviceSetupContent";
 export { NotchWidthSetting } from "./NotchWidthSetting";
@@ -32,8 +44,12 @@ export type {
 export type { CreatedSecretPanelProps } from "./CreatedSecretPanel";
 export type {
   DeviceAccessLevel,
+  DeviceSettingsAction,
+  DeviceSettingsAgent,
   DeviceSettingsProps,
   DeviceSettingsItem,
+  DeviceSettingsTone,
+  DeviceSettingsWorkload,
 } from "./DeviceSettings";
 
 export {

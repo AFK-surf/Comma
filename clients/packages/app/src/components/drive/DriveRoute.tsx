@@ -82,8 +82,10 @@ export function DriveRoute() {
   const bridge = getNativeBridge();
   const canReveal = bridge.platform === "electron";
   const fileRevealLabel = canReveal ? revealLabel(bridge.os, locale) : undefined;
-  // This device's node: Drive can change here. Without one (the web), it only reads.
+  // This device's node: Drive can change here. Without one (the web, or a workspace
+  // whose node is off such as a Team Workspace), Drive is read-only without local sync.
   const node = driveNodeAvailable();
+  const nodeActive = node && snapshot.node.status !== "off";
   const revealSearch = useSearch({ strict: false });
   const routeRef = useRef<HTMLElement>(null);
   // The reader may widen the space rail up to half the window; its divider resets it.
@@ -182,7 +184,8 @@ export function DriveRoute() {
   const selectedSpace = snapshot.spaces.find(
     (space) => space.id === snapshot.selectedSpaceId
   );
-  const selectedSpaceWritable = selectedSpace?.writable !== false;
+  const selectedSpaceWritable =
+    selectedSpace !== undefined && selectedSpace.writable !== false;
   // The core lists the picked origin device's copies already.
   const spaceFiles = useMemo(
     () => snapshot.files.filter((file) => file.spaceId === snapshot.selectedSpaceId),
@@ -759,7 +762,7 @@ export function DriveRoute() {
     },
     {
       id: "drive-add-folder",
-      enabled: node,
+      enabled: nodeActive,
       run: () => onRailAction("new-folder"),
     },
     { id: "drive-download", enabled: selectedFiles.length > 0, run: downloadSelected },
@@ -785,7 +788,7 @@ export function DriveRoute() {
         <ContentHeader>
           <DriveToolbar
             className="-mr-xs flex-1"
-            device={node}
+            device={nodeActive}
             devices={snapshot.devices}
             localSyncEnabled={snapshot.localSyncEnabled}
             localSyncRoot={snapshot.localSyncRoot}
@@ -882,7 +885,7 @@ export function DriveRoute() {
               node={snapshot.node}
               selectedFileIds={selectedFileIds}
               selecting={selectedFiles.length > 0}
-              pinnable={node && selectedSpace?.remote !== true}
+              pinnable={nodeActive && selectedSpace?.remote !== true}
               selectionKeptOffline={selectionKeptOffline}
               spaceName={
                 snapshot.spaces.find((space) => space.id === snapshot.selectedSpaceId)

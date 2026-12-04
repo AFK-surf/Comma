@@ -110,6 +110,7 @@ extension CommaStore {
             session = shown
             onSessionChanged?(shown)
             if let shown { validateApple(shown) }
+            if shown == nil { publishShareSnapshot() }
         } else if let shown, shown != session {
             session = shown
         }

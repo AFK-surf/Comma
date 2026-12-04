@@ -23,6 +23,8 @@ defmodule SalixAgent.Application do
     _ = SalixAgent.SkillProjection.create_table()
     # Device screenshots that request builds inline, shared by session actors.
     _ = SalixAgent.ImageRefs.ScreenshotCache.create_table()
+    # Memory file bodies that memory.search reads, shared by session actors.
+    _ = SalixAgent.MemoryBodies.create_table()
     # Node-local cooldown cache for Google Colab GPU accounts.
     _ = SalixAgent.Colab.Pool.create_table()
     # miIO and other LAN codec sessions outlive the tool calls that open them.
@@ -60,6 +62,8 @@ defmodule SalixAgent.Application do
       SalixAgent.SessionWorkRecovery,
       # In-memory last-activity cache; must exist before any agent runs.
       SalixAgent.ActivitySurface,
+      # The inputs an external runtime (CMFT) took for its current turn.
+      SalixAgent.ExternalTurnSources,
       SalixAgent.RouterRequestMonitor,
       background(SalixAgent.DeliveryTelemetry, :delivery_telemetry_worker),
       SalixAgent.DraftSurface,

@@ -29,6 +29,7 @@ defmodule CommaWeb.RecommendationMemberIdentity do
          {:ok, identity} <- from_connection(workspace, user_id, connection) do
       {:ok, Map.put(identity, "binding_id", source["connectionId"])}
     else
+      {:error, :reauthorization_required} = error -> error
       _ -> {:error, :member_identity_unavailable}
     end
   end
@@ -43,9 +44,8 @@ defmodule CommaWeb.RecommendationMemberIdentity do
 
     with true <- present?(user_id) and workspace["owner_user_id"] == user_id,
          true <- connection["tenant"] == workspace["salix_tenant_id"],
-         true <- connection["status"] == "active",
-         %{"user_id" => ^user_id, "workspace_id" => workspace_id} <- connection["comma_member"],
-         true <- present?(workspace_id) and workspace_id == workspace["id"],
+         true <- member_owned?(connection, workspace, user_id),
+         :ok <- active_status(connection["status"]),
          true <- present?(connection["connection_id"]),
          {:ok, provider_identity} <- provider_identity(connection["provider"], metadata) do
       {:ok,
@@ -54,9 +54,27 @@ defmodule CommaWeb.RecommendationMemberIdentity do
          "connection_id" => connection["connection_id"]
        })}
     else
+      {:error, :reauthorization_required} = error -> error
       _ -> {:error, :member_identity_unavailable}
     end
   end
+
+  defp member_owned?(connection, workspace, user_id) do
+    case connection["comma_member"] do
+      %{"user_id" => ^user_id, "workspace_id" => workspace_id} ->
+        present?(workspace_id) and workspace_id == workspace["id"]
+
+      nil ->
+        connection["owner"] == "comma_user|" <> user_id
+
+      _other ->
+        false
+    end
+  end
+
+  defp active_status("active"), do: :ok
+  defp active_status("reauthorization_required"), do: {:error, :reauthorization_required}
+  defp active_status(_status), do: {:error, :member_identity_unavailable}
 
   defp provider_identity("linear", %{"actor" => "user"} = metadata),
     do: scoped_identity(metadata["viewer_id"], metadata["workspace_id"])

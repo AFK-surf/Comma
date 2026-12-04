@@ -1,0 +1,37 @@
+// The host's native web views in comma_app's slots: a security check's page (Login's dialog), a running Mini App
+// (Apps) and a PDF or Office document (Drive's preview). comma_app knows none of them: the host that has web views
+// (comma_desktop: Invar's `ui::NativeView`, WKWebView, WebView2, WebKitGTK) says how to mount one (`set_web_views`);
+// a slot whose host mounts nothing (the pictures, the tests, a host without web views) keeps its placeholder.
+
+import "mbt_compat"
+import "view"
+
+///|
+/// What a slot holds: the security check under way, a Mini App (its id), a Drive file (its id).
+#derive(Eq, Debug)
+pub enum WebSlot {
+  CaptchaSlot
+  MiniAppSlot(String)
+  DocumentSlot(String)
+}
+
+let web_mount : mbt_compat::Ref[Option[(view::View, WebSlot) -> Bool]] = mbt_compat::ref_new(None)
+
+///|
+/// How the host mounts a web view in a slot: `mount(slot, what)` makes it in `slot` (the slot's whole box) and says
+/// whether it did; None: no host web views (every slot its placeholder).
+pub fn set_web_views(mount : Option[(view::View, WebSlot) -> Bool]) -> Unit {
+  web_mount.v = mount
+}
+
+///|
+/// The host's web view for `what` in `slot`, or `placeholder` there where the host mounts none.
+pub fn web_slot(slot : view::View, what : WebSlot, placeholder : (view::View) -> Unit) -> Unit {
+  let mounted = match web_mount.v {
+    Some(f) => f(slot, what)
+    None => false
+  }
+  if !mounted {
+    placeholder(slot)
+  }
+}

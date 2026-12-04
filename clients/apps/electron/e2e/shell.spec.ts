@@ -877,6 +877,13 @@ test(
     try {
       useApi(chatStub.server);
       await signIn({ email: SHELL_E2E_EMAIL, userId: chatStub.userId });
+      // This test probes the classic three-column Home layout across Settings modal return.
+      await appWindow.evaluate(() => {
+        window.localStorage.setItem("comma.home.desk.v1", "0");
+        window.dispatchEvent(
+          new StorageEvent("storage", { key: "comma.home.desk.v1", newValue: "0" })
+        );
+      });
       await setElectronWindowContentSize(app, appWindow, { width: 1_600, height: 900 });
 
       await expect(
@@ -966,6 +973,14 @@ test(
       expect(probe.legacyAddedNodes).toBe(0);
       expect(probe.badFrames).toEqual([]);
     } finally {
+      await appWindow
+        .evaluate(() => {
+          window.localStorage.removeItem("comma.home.desk.v1");
+          window.dispatchEvent(
+            new StorageEvent("storage", { key: "comma.home.desk.v1", newValue: null })
+          );
+        })
+        .catch(() => undefined);
       await chatStub.close();
     }
   }

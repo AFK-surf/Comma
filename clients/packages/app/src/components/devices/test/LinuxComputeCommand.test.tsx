@@ -24,14 +24,10 @@ it("creates an installation only after the user chooses Linux and retries the sa
   );
   await flush();
   expect(core.sent).toHaveLength(0);
-  fireEvent.click(
-    screen.getByRole("button", { name: "Run sandboxes on a Linux arm64 server" })
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Get command" }));
   await flush();
   expect(screen.getByRole("alert")).toBeTruthy();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Run sandboxes on a Linux arm64 server" })
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Get command" }));
   await flush();
   expect(core.sent).toHaveLength(2);
   expect(core.sent[1]).toEqual(core.sent[0]);

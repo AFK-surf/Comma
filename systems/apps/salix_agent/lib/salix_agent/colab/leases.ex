@@ -92,7 +92,7 @@ defmodule SalixAgent.Colab.Leases do
   @doc "Encode `requester_principal` for audit storage only (never part of `owner_scope`)."
   @spec requester_principal(map()) :: String.t() | nil
   def requester_principal(ctx) when is_map(ctx) do
-    origin = Map.get(ctx, :trusted_origin) || Map.get(ctx, "trusted_origin")
+    origin = SalixStore.ActingPerson.origin(ctx)
 
     case SalixAgent.Principal.from_origin(origin) do
       nil -> nil

@@ -21,10 +21,9 @@ A settlement that ends a turn writes `terminal_reply_ack_hwm`. Then
   a terminal kind with `settled_ack_hwm`, `wait_clear`, `ack`, and `status`),
   the tail holds. A blocking card obligation can fence the ACK. Then the ACK
   position stays below the tail position.
-* `local_settlement_stops_continuation`,
-  `runaway_retirement_stops_continuation`: `guard_notice` commits the local
-  guard settlement or the runaway retirement after a guard parks the session.
-  Each ends with such a batch. After it applies,
+* `local_settlement_stops_continuation`: `guard_notice` commits the local
+  guard settlement (a runaway's too) after a guard parks a session whose
+  people have no reply destination. It ends with such a batch. After it applies,
   `needs_transcript_continuation?` answers `false`.
 * `failureAck_final`: `llm_failure_ack?` answers `true` only for a source
   that a notice already reached, or when `failure_reason` gives a reason.
@@ -204,7 +203,7 @@ theorem sessionEvent_terminal {s e : Term}
 /-! ## Reducer frames -/
 
 /-- The keys that `sessionAck` writes. -/
-def ackKeys : List String := ["last_ack_message_id", "provider_reply_obligations", "active_source_message_ids",
+def ackKeys : List String := ["last_ack_message_id", "activation_sources", "active_source_message_ids",
   "visible_reply_activation_scope", "visible_reply_egress_facts", "runaway_unsettled_streak", "input_round_streak",
   "runtime_failure_reply"]
 
@@ -428,46 +427,6 @@ theorem settlement_tail {s t kind details : Term} {h p : Int}
   · exact Or.inl ⟨terminalT, positive, nextT, advanced, Int.le_max_right p h⟩
   · exact Or.inr fenced
 
-/-! ## The local guard settlement -/
-
-/-- The local guard settlement answers `nil` or the settlement events at the
-last message id, of kind `runtime_failure_disposed`. -/
-theorem localSettlement_shape {s : Term} :
-    Gate.SatA (fun out => out = nil ∨ ∃ hwm details, (∃ j j', sub (s.get (a "next_message_id")) (i 1) j = .ok (hwm, j')) ∧
-        out = list (settlementEvents (s.get (a "session_id")) hwm (b "runtime_failure_disposed") details))
-      (Settlement.guardLocalSettlement s) := by
-  unfold Settlement.guardLocalSettlement
-  track_walk
-  all_goals first
-    | exact Or.inl rfl
-    | (rw [settlementEvents_native]
-       exact Or.inr ⟨_, _, ⟨_, _, (hyp% sub _ _ _ = _)⟩, rfl⟩)
-
-theorem queryAsk_local_settlement (state x : Term) :
-    Loop.queryAsk state "guard_failure_local_settlement" x = Settlement.guardLocalSettlement state :=
-  LoopProof.QueryAnswers.guard_local state x
-
-/-- `local_settlement_stops_continuation`: `guard_notice` commits the answer
-of `guard_failure_local_settlement` when it is a list. After those events
-apply to the state that the step read, `needs_transcript_continuation?`
-answers `false`, unless a blocking card obligation fenced the ACK. -/
-theorem local_settlement_stops_continuation {s t : Term} {events : List Term} {h p : Int} {j j' : List Term}
-    (settle : Loop.queryAsk s "guard_failure_local_settlement" nil j = .ok (list events, j'))
-    (positive : 0 < h) (next : s.get (a "next_message_id") = .integer (h + 1))
-    (acked : s.get (a "last_ack_message_id") = .integer p)
-    (land : ResidentBatch s events t) :
-    Gate.SatA (· = false) (StateQuery.needsContinuation t) ∨
-      (t.get (a "last_ack_message_id") = .integer p ∧ p < h) := by
-  rw [queryAsk_local_settlement] at settle
-  rcases localSettlement_shape _ _ _ settle with none | ⟨hwm, details, ⟨k, k', position⟩, same⟩
-  · cases none
-  · rw [next, i, sub_integer, Int.add_sub_cancel] at position
-    cases position
-    cases same
-    rcases settlement_tail (Or.inr (Or.inr (Or.inr (Or.inl rfl)))) positive next acked land with tail | fenced
-    · exact Or.inl (tail_blocks_continuation tail)
-    · exact Or.inr fenced
-
 /-! ## The runaway retirement -/
 
 /-- The fields that a settlement prefix must keep. -/
@@ -491,7 +450,7 @@ theorem write_keeps {s t : Term} {entries : List (String × Term)} {j r : List T
     Keeps s t :=
   fun key mem => write_field_frame h (outside key mem)
 
-theorem obligationResolve_keeps {s key : Term} : Gate.SatA (Keeps s) (obligationResolve s key) := by
+theorem obligationResolve_keeps {s key event : Term} : Gate.SatA (Keeps s) (obligationResolve s key event) := by
   unfold obligationResolve
   track_walk
   all_goals first
@@ -515,28 +474,24 @@ theorem replyRepair_keeps {s e : Term} : Gate.SatA (Keeps s) (replyRepair s e) :
     exact keeps_trans (write_keeps (hyp% write s _ _ = _) (by simp [watchedKeys]))
       (write_keeps written (by simp [watchedKeys]))
 
-/-- The events that `retireRunaway` puts before the settlement events. -/
+/-- The events that the local guard settlement puts before the settlement
+events: the outcome of each ledger entry it leaves, and what a runaway abandons. -/
 def PrefixEvent (sid e : Term) : Prop :=
-  (∃ key, e = .map [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", sid),
-      (b "obligation_key", key), (b "outcome", b "blocked")]) ∨
+  (∃ key outcome, e = .map [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", sid),
+      (b "obligation_key", key), (b "outcome", outcome)]) ∨
   (∃ key, e = .map [(b "type", b "visible_reply_aborted"), (b "session_id", sid), (b "idempotency_key", key)]) ∨
   e = .map [(b "type", b "visible_reply_repair"), (b "session_id", sid), (b "status", b "aborted")]
 
 theorem prefix_keeps {s e t : Term} (step : Prepared s e t) (shape : PrefixEvent (s.get (a "session_id")) e) :
     Keeps s t := by
-  rcases shape with ⟨key, rfl⟩ | ⟨key, rfl⟩ | rfl
+  rcases shape with ⟨key, outcome, rfl⟩ | ⟨key, rfl⟩ | rfl
   · obtain ⟨n, j, r, reduced, frame⟩ := prepared_reduce step (by simp [BinaryKeys, b, Term.text, Term.isBinary])
       (map_get_session _ _ _)
     have ty : (Term.get (.map [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", s.get (a "session_id")),
-        (b "obligation_key", key), (b "outcome", b "blocked")]) (b "type")) = b "provider_reply_obligation_resolved" := by
+        (b "obligation_key", key), (b "outcome", outcome)]) (b "type")) = b "provider_reply_obligation_resolved" := by
       simp [Term.get, binary_key_beq]
-    have hasKey : (Term.map [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", s.get (a "session_id")),
-        (b "obligation_key", key), (b "outcome", b "blocked")]).has (b "obligation_key") = true := by
-      simp [Term.has, binary_key_beq]
-    have getKey : (Term.map [(b "type", b "provider_reply_obligation_resolved"), (b "session_id", s.get (a "session_id")),
-        (b "obligation_key", key), (b "outcome", b "blocked")]).get (b "obligation_key") = key := by
-      simp [Term.get, binary_key_beq]
-    have call : obligationResolve s key j = .ok (n, r) := by simpa +decide [inner, ty, hasKey, getKey] using reduced
+    have call := by simpa +decide [inner, ty] using reduced
+    obtain ⟨found, _, _, call⟩ := bind_ok call
     exact keeps_activity (obligationResolve_keeps _ _ _ call) frame
   · obtain ⟨n, j, r, reduced, frame⟩ := prepared_reduce step (by simp [BinaryKeys, b, Term.text, Term.isBinary])
       (map_get_session _ _ _)
@@ -576,49 +531,57 @@ theorem batch_prefix {s u sid : Term} {pre : List Term} (batch : ResidentBatch s
     have sameNext : _ = sid := (kept "session_id" (by simp [watchedKeys])).trans same
     exact keeps_trans kept (ih sameNext (fun e mem => shape e (List.mem_cons_of_mem _ mem)))
 
-/-- `retireRunaway` answers `nil`, or settlement-prefix events and then the
-settlement events at the last message id, of kind `runtime_runaway_retired`. -/
-theorem retireRunaway_shape {s : Term} :
-    Gate.SatA (fun out => out = nil ∨ ∃ pre hwm details, (∀ e ∈ pre, PrefixEvent (s.get (a "session_id")) e) ∧
+/-- The local guard settlement answers `nil`, or prefix events and then the
+settlement events at the last message id, of kind `runtime_failure_disposed`
+or, for a runaway, `runtime_runaway_retired`. -/
+theorem localSettlement_shape {s : Term} :
+    Gate.SatA (fun out => out = nil ∨ ∃ pre hwm kind details, (∀ e ∈ pre, PrefixEvent (s.get (a "session_id")) e) ∧
         (∃ j j', sub (s.get (a "next_message_id")) (i 1) j = .ok (hwm, j')) ∧
-        out = list (pre ++ settlementEvents (s.get (a "session_id")) hwm (b "runtime_runaway_retired") details))
-      (Settlement.retireRunaway s) := by
-  unfold Settlement.retireRunaway
+        (kind = b "runtime_failure_disposed" ∨ kind = b "runtime_runaway_retired") ∧
+        out = list (pre ++ settlementEvents (s.get (a "session_id")) hwm kind details))
+      (Settlement.guardLocalSettlement s) := by
+  unfold Settlement.guardLocalSettlement
   track_walk
   all_goals first
     | exact Or.inl rfl
     | (rw [settlementEvents_native]
-       refine Or.inr ⟨_, _, _, ?_, ⟨_, _, (hyp% sub _ _ _ = _)⟩, rfl⟩
-       intro e mem
-       simp only [List.mem_append, List.mem_map] at mem
-       rcases mem with (⟨target, _, rfl⟩ | abort) | repair
-       · exact Or.inl ⟨_, rfl⟩
-       · split at abort
-         · simp only [List.mem_singleton] at abort
-           exact Or.inr (Or.inl ⟨_, abort⟩)
-         · simp at abort
-       · split at repair
-         · simp only [List.mem_singleton] at repair
-           exact Or.inr (Or.inr repair)
-         · simp at repair)
+       refine Or.inr ⟨_, _, _, _, ?_, ⟨_, _, (hyp% sub _ _ _ = _)⟩, ?_, rfl⟩
+       · intro e mem
+         simp only [List.mem_append, Settlement.leftEvents, List.mem_map] at mem
+         rcases mem with ⟨entry, _, rfl⟩ | abandon
+         · exact Or.inl ⟨_, _, rfl⟩
+         · split at abandon
+           · simp only [Settlement.abandonEvents, List.mem_append] at abandon
+             rcases abandon with abort | repair
+             · split at abort
+               · simp only [List.mem_singleton] at abort
+                 exact Or.inr (Or.inl ⟨_, abort⟩)
+               · simp at abort
+             · split at repair
+               · simp only [List.mem_singleton] at repair
+                 exact Or.inr (Or.inr repair)
+               · simp at repair
+           · simp at abandon
+       · split <;> simp)
 
-theorem queryAsk_runaway_retirement (state x : Term) :
-    Loop.queryAsk state "runaway_retirement" x = Settlement.retireRunaway state :=
-  LoopProof.QueryAnswers.runaway_retirement state x
+theorem queryAsk_local_settlement (state x : Term) :
+    Loop.queryAsk state "guard_failure_local_settlement" x = Settlement.guardLocalSettlement state :=
+  LoopProof.QueryAnswers.guard_local state x
 
-/-- `runaway_retirement_stops_continuation`: `guard_notice` commits the
-answer of `runaway_retirement` when it is a list. After those events apply
-to the state that the step read, `needs_transcript_continuation?` answers
-`false`, unless a blocking card obligation fenced the ACK. -/
-theorem runaway_retirement_stops_continuation {s t : Term} {events : List Term} {h p : Int} {j j' : List Term}
-    (retire : Loop.queryAsk s "runaway_retirement" nil j = .ok (list events, j'))
+/-- `local_settlement_stops_continuation`: `guard_notice` commits the answer
+of `guard_failure_local_settlement` when it is a list: the outcome of every
+ledger entry the stopped activation leaves, then its settlement. After those
+events apply to the state that the step read, `needs_transcript_continuation?`
+answers `false`, unless a ledger entry still fenced the ACK. -/
+theorem local_settlement_stops_continuation {s t : Term} {events : List Term} {h p : Int} {j j' : List Term}
+    (settle : Loop.queryAsk s "guard_failure_local_settlement" nil j = .ok (list events, j'))
     (positive : 0 < h) (next : s.get (a "next_message_id") = .integer (h + 1))
     (acked : s.get (a "last_ack_message_id") = .integer p)
     (land : ResidentBatch s events t) :
     Gate.SatA (· = false) (StateQuery.needsContinuation t) ∨
       (t.get (a "last_ack_message_id") = .integer p ∧ p < h) := by
-  rw [queryAsk_runaway_retirement] at retire
-  rcases retireRunaway_shape _ _ _ retire with none | ⟨pre, hwm, details, shape, ⟨k, k', position⟩, same⟩
+  rw [queryAsk_local_settlement] at settle
+  rcases localSettlement_shape _ _ _ settle with none | ⟨pre, hwm, kind, details, shape, ⟨k, k', position⟩, kinds, same⟩
   · cases none
   · rw [next, i, sub_integer, Int.add_sub_cancel] at position
     cases position
@@ -627,7 +590,11 @@ theorem runaway_retirement_stops_continuation {s t : Term} {events : List Term} 
     have kept := batch_prefix first rfl shape
     have sid : u.get (a "session_id") = s.get (a "session_id") := kept "session_id" (by simp [watchedKeys])
     rw [← sid] at rest
-    rcases settlement_tail (Or.inr (Or.inr (Or.inr (Or.inr rfl)))) positive
+    have terminal : TerminalKind kind := by
+      rcases kinds with rfl | rfl
+      · exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr rfl)))
+    rcases settlement_tail terminal positive
         ((kept "next_message_id" (by simp [watchedKeys])).trans next)
         ((kept "last_ack_message_id" (by simp [watchedKeys])).trans acked) rest with tail | fenced
     · exact Or.inl (tail_blocks_continuation tail)

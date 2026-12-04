@@ -112,7 +112,7 @@ Comma 的 Agent 会在多次对话之间保留信息。本手册说明 Agent 保
 
 \begin{itemize}
   \item \textbf{专业用户：} 希望了解 Agent 如何记住偏好、如何找回历史内容，以便更有效地与 Agent 协作。
-  \item \textbf{企业管理员：} 负责 Comma for Teams 组织和 Agent Swarm，需要了解记忆保存在哪里、谁可以看到、如何控制跨会话的信息流动，以及开启高级功能的影响。
+  \item \textbf{企业管理员：} 负责 Comma for Teams 组织和 Agent Swarm，需要了解记忆保存在哪里、谁可以看到、哪些内容会跨会话保留，以及开启高级功能的影响。
 \end{itemize}
 
 Comma 中的“工作区”和 Comma for Teams 中的“Agent Swarm”在记忆系统中是同一个概念，本手册统称为 \textbf{Group}。
@@ -275,7 +275,7 @@ Comma 还会写入两类 Router 自己不能写的文件：
 \midrule
 \endhead
 \code{memory.get} & \code{path}（必填，须在 \code{/memory/} 下）、\code{start_line}、\code{num_lines} & 读取一个文件，返回带行号的内容。文件不存在时返回 \code{exists:false}。 \\
-\code{memory.search} & \code{query}（必填）、\code{limit} & 在所有 \code{/memory/**/*.md} 中搜索，不区分大小写。每个词单独匹配，命中词越多排名越靠前。每条结果附带前后各一行。\code{limit} 默认 10，最大 50；结果更多时返回 \code{truncated}。 \\
+\code{memory.search} & \code{query}（必填）、\code{limit} & 在所有 \code{/memory/**/*.md} 中搜索，不区分大小写。每个词单独匹配，命中词越多排名越靠前。每条结果附带前后各一行。\code{limit} 默认 10，最大 50；结果更多时返回 \code{truncated}。有文件没能及时读到时返回 \code{complete:false} 和没读到的文件数 \code{unread_files}，这时没搜到不代表记忆里没有。 \\
 \code{memory.write} & \code{path}、\code{content}（必填）、\code{mode} & \code{mode} 为 \code{write}（默认）时替换整个文件；为 \code{append} 时追加到今天的日志末尾。单个文件最大 10 MB。 \\
 \bottomrule
 \end{longtable}

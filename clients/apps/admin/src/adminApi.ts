@@ -47,6 +47,20 @@ export type AdminAuditEvent = typeof S.AdminAuditEvent.Type;
 export type AdminLookup = typeof S.AdminLookup.Type;
 export type AdminLookupResult = AdminLookup["data"][number];
 export type AdminUserStats = typeof S.AdminUserStats.Type;
+export type AdminOrganizationRef = typeof S.AdminOrganizationRef.Type;
+export type AdminOrganization = typeof S.AdminOrganizationListItem.Type;
+export type AdminOrganizationDetail = typeof S.AdminOrganizationDetail.Type;
+export type AdminOrganizationPoolGrant = typeof S.AdminOrganizationPoolGrant.Type;
+export type AdminOrganizationPoolVoid = typeof S.AdminOrganizationPoolVoid.Type;
+export type AdminTeamWorkspacesVisibility = typeof S.AdminTeamWorkspacesVisibility.Type;
+
+/** A monthly Team Workspace pool grant: the business intent only; the server derives the credits and account. */
+export interface GrantOrganizationPoolInput extends AdminCommandMetadata {
+  months: number;
+  seats: number;
+  /** The first UTC calendar month, `YYYY-MM`. */
+  startMonth: string;
+}
 
 /** What a page of the Audit log is narrowed to; each filter is optional. */
 export interface AdminAuditFilters {
@@ -394,6 +408,21 @@ export interface AdminApiShape {
     } & AdminAuditFilters
   ): Request<AdminPage<AdminAuditEvent>>;
   lookup(query: string): Request<AdminLookup>;
+  listOrganizations(options?: {
+    cursor?: string;
+    limit?: number;
+    query?: string;
+  }): Request<AdminPage<AdminOrganization>>;
+  getOrganization(orgId: string): Request<AdminOrganizationDetail>;
+  grantOrganizationPool(
+    orgId: string,
+    input: GrantOrganizationPoolInput
+  ): Request<AdminOrganizationPoolGrant>;
+  voidOrganizationPoolGrant(
+    orgId: string,
+    grantCommandId: string,
+    metadata: AdminCommandMetadata
+  ): Request<AdminOrganizationPoolVoid>;
   readonly getUserStats: Request<AdminUserStats>;
   readonly listOauthClients: Request<ReadonlyArray<AdminOauthClient>>;
   readonly listPackageVersions: Request<ReadonlyArray<AdminPackageVersion>>;
@@ -1027,6 +1056,34 @@ export const AdminApiLive = Layer.effect(
           })}`,
           S.AdminSessionPage
         ).pipe(Effect.map(page)),
+      listOrganizations: (options = {}) =>
+        lenient(
+          `${organizationsRoot}${queryString({
+            cursor: options.cursor,
+            limit: options.limit,
+            q: options.query,
+          })}`,
+          S.AdminOrganizationPage
+        ).pipe(Effect.map(page)),
+      getOrganization: (orgId) =>
+        lenient(organization(orgId), S.AdminOrganizationDetail),
+      grantOrganizationPool: (orgId, input) =>
+        lenient(`${organization(orgId)}/pool-grants`, S.AdminOrganizationPoolGrant, {
+          // The server refuses any other field: it derives the credits and the billing account itself.
+          body: {
+            ...commandBody(input),
+            months: input.months,
+            seats: input.seats,
+            start_month: input.startMonth,
+          },
+          method: "POST",
+        }),
+      voidOrganizationPoolGrant: (orgId, grantCommandId, metadata) =>
+        lenient(
+          `${organization(orgId)}/pool-grants/${encodeURIComponent(grantCommandId)}/void`,
+          S.AdminOrganizationPoolVoid,
+          { body: commandBody(metadata), method: "POST" }
+        ),
       listUsers: (options = {}) =>
         lenient(
           `/v1/comma/admin/users${queryString({
@@ -1124,6 +1181,9 @@ function page<T>(value: {
 function user(id: string) {
   return `/v1/comma/admin/users/${encodeURIComponent(id)}`;
 }
+
+const organizationsRoot = "/v1/comma/admin/organizations";
+const organization = (id: string) => `${organizationsRoot}/${encodeURIComponent(id)}`;
 
 const cmftRoot = "/v1/comma/admin/cmft";
 const cmftProject = (id: string) => `${cmftRoot}/projects/${encodeURIComponent(id)}`;

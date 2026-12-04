@@ -19,6 +19,25 @@
   padding-inline-end: calc(var(--spacing-xl) + var(--spacing-xxs) + var(--spacing-xs));
 }
 
+/* A Tasks list row's More button (TaskArchiveMenu overlay="task-list-item").
+
+   The row pads its sides by --spacing-lg (TaskListItem layout="content").
+   Placing the 20px (--spacing-2xl) button at right: --spacing-lg, vertically
+   centred on the row, and reserving its width plus a --spacing-md gap in the
+   row's trailing padding keeps the date aligned across rows and ensures
+   revealing the button on hover moves and covers nothing. */
+.comma-task-list-action {
+  position: absolute;
+  top: 50%;
+  right: var(--spacing-lg);
+  display: inline-flex;
+  translate: 0 -50%;
+}
+
+[data-task-list-action] [data-slot="task-list-item"] {
+  padding-inline-end: calc(var(--spacing-lg) + var(--spacing-2xl) + var(--spacing-md));
+}
+
 /* A running Task's progress line (TaskProgressText).
 
    Both lines share one grid cell. A new line rises in from below while the
@@ -60,4 +79,26 @@
   filter: blur(var(--motion-blur-menu-enter));
   pointer-events: none;
   transition-duration: var(--motion-duration-state-swap-exit);
+}
+
+/* Cards that move in a reorder (TaskCardReorder) hold their progress shine
+   still.
+
+   The shine's band is a layer of its own on the compositor
+   (.comma-shiny-text, styles.css), so Chromium also masks the line to its
+   words on the compositor. When the line sits between device pixels, that
+   mask can miss the row or column of device pixels at the line's edges, and
+   the line's ground shows there as a thin line. A held card follows the
+   pointer and leans by fractions of a pixel, and the cards that make room or
+   settle slide on a transform; at 125% or 150% display scaling, even a whole
+   CSS pixel is not a whole device pixel. Without the band, the
+   mask paints with the words, and the line shows as it does at rest.
+
+   The subject names its class outside :is(), so a restyle checks the rule
+   only on progress lines, not on every element. */
+[data-slot="task-card-reorder-list"][data-dragging="true"]
+  .comma-shiny-text.comma-shiny-text::after,
+[data-slot="task-card-reorder-list"][data-settling="true"]
+  .comma-shiny-text.comma-shiny-text::after {
+  display: none;
 }

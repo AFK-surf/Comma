@@ -249,7 +249,7 @@ defmodule SalixAgent.MigrationToolsTest do
     assert finish(ctx, base) =~ "workspace/SOUL.md"
 
     # Instructions change only at a person's request in Comma.
-    from_channel = Map.put(ctx, :trusted_origin, %{"provider" => "schedule"})
+    from_channel = Map.put(ctx, :acting, {:source, %{"provider" => "schedule"}, nil})
 
     assert run_error(from_channel, "migration.append_instructions", %{
              "import" => base,
@@ -607,10 +607,12 @@ defmodule SalixAgent.MigrationToolsTest do
         session_id: @session_id,
         role: "router",
         runtime_kind: :internal,
-        trusted_origin: %{
-          "principal_ref" => %{"subject_id" => "usr_owner"},
-          "source_actor_type" => "user"
-        }
+        acting:
+          {:person,
+           %{
+             "principal_ref" => %{"subject_id" => "usr_owner"},
+             "source_actor_type" => "user"
+           }, nil}
       }
       |> SalixAgent.TestSupport.with_plugin_projection()
 

@@ -189,7 +189,7 @@ def transcriptDelivery (state event : Term) : KernelM Term := do
   let wait ← if noWake then field state "wait" else pure nil
   let repair ← if noWake || message.get (a "role") != b "user" then field state "visible_reply_repair" else pure nil
   let updated ← write appended [("billing_context", billing), ("input_dedupe", dedupe), ("wait", wait), ("visible_reply_repair", repair)]
-  let obligated ← addObligation updated (← Data.event event "provider_reply_obligation")
+  let obligated ← addObligation updated (← sourceEntry updated message)
   resetFresh (← bumpHwm obligated (← Data.event event "message_id")) message
 
 end VerifiedKernel.Session

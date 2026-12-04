@@ -9,6 +9,11 @@ import localGroupSelectors from "../../vite/comma-tailwind";
 import { getCommaConfig, parseCommaChannelStrict } from "@comma/config";
 import { commaI18nVitePlugin } from "@comma/i18n/vite";
 import {
+  htmlPreviewRuntimeCsp,
+  htmlPreviewRuntimeDocument,
+  htmlPreviewWebRuntimePath,
+} from "@comma/chat-contract/html-preview-runtime";
+import {
   miniAppRuntimeCsp,
   miniAppRuntimeDocument,
   miniAppWebRuntimePath,
@@ -73,6 +78,21 @@ const imClaimLinkRequest = /^\/im-claim\/[^/?#]+\/?(?:[?#].*)?$/;
 
 const serveMiniAppRoutes: Connect.NextHandleFunction = (req, res, next) => {
   const path = req.url?.split("?")[0];
+  if (path === htmlPreviewWebRuntimePath) {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { allow: "GET, HEAD" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": htmlPreviewRuntimeCsp,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    });
+    res.end(req.method === "HEAD" ? undefined : htmlPreviewRuntimeDocument());
+    return;
+  }
   if (path === miniAppWebRuntimePath) {
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",

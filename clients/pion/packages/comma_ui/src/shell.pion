@@ -1,0 +1,616 @@
+// Comma's shell primitives: LeftRail (components/left-rail/LeftRail.tsx), WindowBar (packages/app WindowBar.tsx,
+// ShellIconButton.tsx, styles/window-chrome.css), ScrollArea (scroll-area: styles.css `--scroll-area-*`), AiInput
+// (ai-input: styles.ts, composer/AiInputShell.tsx, toolbar/*), ChatBubble (packages/app chat-messages.css
+// `.comma-chat-user-bubble`), MarkdownBlock (markdown-stream: MarkdownStream.tsx, styles.css `.markdown-stream*`) and
+// TaskListItem (TaskListItem/styles.ts).
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "markdown"
+import "paint"
+import "pixels"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// ---- LeftRail
+
+///|
+/// LeftRail.tsx LEFT_RAIL_WIDTH.
+pub let left_rail_width : Double = 68.0
+
+///|
+/// An item of the rail.
+pub struct RailItem {
+  label : String
+  icon : comma_icons::Icon
+  badge : Bool
+  filled : Option[comma_icons::Icon]
+}
+
+///|
+/// A rail item: `icon` at rest, `filled` while selected (AppIcon `filled`; `icon` where none).
+pub fn rail_item(label : String, icon : comma_icons::Icon, badge~ : Bool = false, filled? : comma_icons::Icon) -> RailItem {
+  RailItem::{ label, icon, badge, filled }
+}
+
+// (one item: `rounded-lg py-sm pl-xs pr-md` column, its icon slot `rounded-sm px-sm py-xs text-sidebar-icon-primary`
+// 20 glyph, `bg-sidebar-bg-item` while selected or hovered (50ms), its label `text-xs font-medium` quaternary, the
+// highlight's while selected; the unread pip `size-[7.2px] bg-utility-brand-400` ringed 1.5 in bg-window)
+fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, press : () -> Unit) -> view::View {
+  headless::button(parent, fn() { item.label }, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
+    let hand = eased_by(v, fn() { lit(v, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
+    let _ = v
+    .width(view::Live::Is(Some(left_rail_width - comma_tokens::space_md)))
+    .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+    .radius(view::Live::Is(comma_tokens::radius_lg))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xxs))
+    let _ = v.box(fn(slot : view::View) -> Unit {
+      let _ = slot
+      .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
+      .radius(view::Live::Is(comma_tokens::radius_sm))
+      .ground(view::Live::By(fn() { let c = colors(); if selected() { c.sidebar_bg_item } else { alpha(c.sidebar_bg_item, hand.shown(v)) } }))
+      match item.filled {
+        Some(f) => {
+          slot.show(fn() { !selected() }, fn(x : view::View) -> Unit { let _ = icon_node(x, item.icon, tw(5.0), fn() { colors().sidebar_icon_primary }) })
+          slot.show(selected, fn(x : view::View) -> Unit { let _ = icon_node(x, f, tw(5.0), fn() { colors().sidebar_icon_primary }) })
+        }
+        None => { let _ = icon_node(slot, item.icon, tw(5.0), fn() { colors().sidebar_icon_primary }) }
+      }
+      if item.badge {
+        let _ = slot.box(fn(b : view::View) -> Unit {
+          let _ = b
+          .over(view::Live::Is(true), edges=(None, Some(tw(0.5)), Some(tw(1.0)), None))
+          .width(view::Live::Is(Some(7.2)))
+          .height(view::Live::Is(Some(7.2)))
+          .radius(view::Live::Is(3.6))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { colors().utility_brand_400 }))
+          .ring(view::Live::By(fn() { (1.5, 0.0, colors().bg_window) }))
+        })
+      }
+    })
+    let _ = v.box(fn(w : view::View) -> Unit {
+      let _ = w
+      .words(view::Live::Is(item.label), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium))
+      .ink(view::Live::By(fn() { let c = colors(); if selected() { c.sidebar_text_highlight } else { c.text_quaternary } }))
+    })
+    ring_node(v, ink=focus_ink_gray())
+  })
+}
+
+///|
+/// Comma's left rail in `parent`: `items` (`flex-col items-center gap-xs`), the `chosen` one selected; `footer` pinned to
+/// its foot. Read out a navigation named `label`. The node.
+pub fn left_rail_node(parent : view::View, items : Array[RailItem], chosen : signals::Signal[Int], footer? : RailItem, label~ : String = "Main") -> view::View {
+  let foot = match footer {
+    Some(f) => fn(r : view::View) -> Unit { let _ = rail_item_node(r, f, fn() { chosen.get() == -1 }, fn() { chosen.set(-1) }) }
+    None => fn(_r : view::View) -> Unit { () }
+  }
+  left_rail_of(parent, items, fn(i : Int) { chosen.get() == i }, fn(i : Int) { chosen.set(i) }, foot=foot, label=label)
+}
+
+///|
+/// Comma's left rail in `parent`: `items`, item i selected while `selected(i)`, `press(i)` as it is pressed; what `foot`
+/// makes pinned to its foot (the workspace switcher). Read out a navigation named `label`. The node.
+pub fn left_rail_of(
+  parent : view::View,
+  items : Array[RailItem],
+  selected : (Int) -> Bool,
+  press : (Int) -> Unit,
+  foot~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  label~ : String = "Main",
+) -> view::View {
+  parent.box(fn(r : view::View) -> Unit {
+    // (LeftRail.tsx: `flex h-full flex-col items-center justify-between pt-sm`)
+    let _ = r
+    .width(view::Live::Is(Some(left_rail_width)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xs))
+    .padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
+    .says(view::Live::Is(Some(view::said(view::Role::Navigation, label=label))))
+    let mut i = 0
+    while i < items.length() {
+      let at = i
+      let _ = rail_item_node(r, items[at], fn() { selected(at) }, fn() { press(at) })
+      i += 1
+    }
+    let _ = r.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+    foot(r)
+  })
+}
+
+// ---- WindowBar
+
+///|
+/// ShellIconButton.tsx: a `size-7 p-xs` tertiary-gray icon button, `text-sidebar-icon-primary` (the window bar's
+/// `sidebar-text-secondary`), disabled `sidebar-icon-disabled opacity-80`.
+pub fn shell_icon_button_node(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, disabled=disabled, fn(v : view::View, _b : headless::Button) -> Unit {
+    let hand = eased_by(v, fn() { lit(v, fn() { !disabled() }) }, 50.0, comma_tokens::ease_smooth_out)
+    let _ = v
+    .width(view::Live::Is(Some(tw(7.0))))
+    .height(view::Live::Is(Some(tw(7.0))))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_sm))
+    .ground(view::Live::By(fn() { alpha(colors().button_tertiary_bg_hover, hand.shown(v)) }))
+    .alpha(view::Live::By(fn() { if disabled() { 0.8 } else { 1.0 } }))
+    press_scale(v, comma_tokens::motion_scale_action_pressed, on=fn() { !disabled() })
+    let _ = icon_node(v, icon, tw(5.0), fn() { let c = colors(); if disabled() { c.fg_quaternary } else { c.sidebar_text_secondary } })
+    ring_node(v, ink=focus_ink_gray())
+  })
+}
+
+///|
+/// window-chrome.css `--comma-window-bar-search-max-width`.
+pub let window_bar_search_max_width : Double = 400.0
+
+///|
+/// Comma's window bar in `parent` (WindowBar.tsx: `grid items-center gap-lg pb-xs pr-lg pt-sm`, `pl-sm` with traffic
+/// lights else `pl-lg`, 42 high): its leading flank (`h-8 gap-lg`: the 64 wide traffic-light slot on macOS, back and
+/// forward), the search hint in the middle (`rounded-full border-[0.5px] border-primary bg-main-panel-bg px-xs py-xs
+/// text-xs text-placeholder shadow-xs`, up to 400 wide), and `trailing` at its end. The whole row moves the window. The
+/// node.
+pub fn window_bar_node(
+  parent : view::View,
+  search_hint : () -> String,
+  back : () -> Unit,
+  forward : () -> Unit,
+  traffic_lights~ : Bool = true,
+  can_back~ : () -> Bool = fn() { true },
+  can_forward~ : () -> Bool = fn() { false },
+  search~ : () -> Unit = fn() { () },
+  trailing~ : (view::View) -> Unit = fn(_v : view::View) { () },
+) -> view::View {
+  parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_lg))
+    .padding(view::Live::Is((if traffic_lights { comma_tokens::space_sm } else { comma_tokens::space_lg }, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_xs)))
+    .moves_window(view::Live::Is(true))
+    let _ = bar.box(fn(lead : view::View) -> Unit {
+      let _ = lead.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).height(view::Live::Is(Some(tw(8.0))))
+      if traffic_lights {
+        let _ = lead.box(fn(tl : view::View) -> Unit { let _ = tl.width(view::Live::Is(Some(tw(16.0)))).height(view::Live::Is(Some(tw(8.0)))).shrink(view::Live::Is(0.0)) })
+      }
+      let _ = lead.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = shell_icon_button_node(h, comma_icons::outlined_arrow_left, fn() { "Back" }, back, disabled=fn() { !can_back() })
+        let _ = shell_icon_button_node(h, comma_icons::outlined_arrow_right, fn() { "Forward" }, forward, disabled=fn() { !can_forward() })
+      })
+    })
+    let _ = bar.box(fn(mid : view::View) -> Unit {
+      let _ = mid
+      .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+      .width(view::Live::Is(Some(window_bar_search_max_width + 2.0 * comma_tokens::space_md)))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      let _ = headless::button(mid, search_hint, fn(_v : view::View) { search() }, fn(s : view::View, _b : headless::Button) -> Unit {
+        let hand = eased_by(s, fn() { lit(s, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
+        let _ = s
+        .grow(view::Live::Is(1.0))
+        .row(view::Live::Is(true))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+        face(s, fn() { comma_tokens::radius_full }, fn() { colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        let _ = s.box(fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::By(search_hint), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { let c = colors(); mix(c.text_tertiary, hand.shown(s), c.text_placeholder) }))
+        })
+        ring_node(s, ink=focus_ink_gray())
+      })
+    })
+    let _ = bar.box(fn(tail : view::View) -> Unit {
+      let _ = tail.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_xs))
+      trailing(tail)
+    })
+  })
+}
+
+// ---- ScrollArea
+
+///|
+/// Comma's scroll area in `parent`: what `body` makes scrolling in it (the framework's scroller with its bar and touch
+/// slop), faded at its top and foot only where more goes on past them (its `edgeEffect: mask`, as deep as what goes on,
+/// `space-3xl` at most). Its ancestors bound its height (`fill`); `scroll` the scroller's state when its caller moves
+/// it. The node.
+pub fn scroll_area_node(parent : view::View, body : (view::View) -> Unit, label~ : String = "", scroll? : view::Scroll) -> view::View {
+  parent.box(fn(a : view::View) -> Unit {
+    let _ = a.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=label))))
+    // (`scroll` given: what holds it moves it too, as Back to bottom does)
+    let scroll = match scroll { Some(s) => s; None => view::Scroll::new() }
+    let _ = a.fades(view::Live::By(fn() {
+      let at = scroll.drawn(a.tree)
+      let reach = scroll.reach()
+      let top = if at < 0.0 { 0.0 } else if at > comma_tokens::space_3xl { comma_tokens::space_3xl } else { at }
+      let rest = reach - at
+      let foot = if rest < 0.0 { 0.0 } else if rest > comma_tokens::space_3xl { comma_tokens::space_3xl } else { rest }
+      (0.0, top, 0.0, foot)
+    }))
+    let _ = a.scrolls(scroll, body, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+  })
+}
+
+// ---- AiInput
+
+///|
+/// Comma's AI input (composer) in `parent` editing `field`: its shell (`max-w-[744px] rounded-3xl border border-primary
+/// bg-ai-input-panel-bg-input shadow-xs px-lg pt-lg pb-md`, `gap-xs` between prompt and toolbar), its prompt (text-sm
+/// 13/20, tracking −0.14px, `text-ai-input-panel-text-primary`, placeholder `…-text-placeholder`, two lines at least),
+/// its toolbar (`h-9 gap-xl`): the attach button (`size-[30px] p-sm rounded-full bg-quaternary hover:bg-fg-senary`,
+/// PlusIcon 16), `extra` controls, and the send button (30, `bg-button-primary-bg` with ArrowUp 16 while there is
+/// something to send, `bg-ai-input-panel-bg-disabled` and the disabled icon colour while not; the StopIcon while
+/// `running`). Enter sends. The prompt field's node.
+pub fn ai_input_node(
+  parent : view::View,
+  field : ui::Field,
+  send : (String) -> Unit,
+  placeholder~ : String = "",
+  attach? : () -> Unit,
+  stop? : () -> Unit,
+  running~ : () -> Bool = fn() { false },
+  disabled~ : () -> Bool = fn() { false },
+  extra~ : (view::View) -> Unit = fn(_v : view::View) { () },
+) -> view::View {
+  let typed : signals::Signal[String] = signals::signal("")
+  let prompt : view::View = parent.box(fn(shell : view::View) -> Unit {
+    let _ = shell
+    .max_width(view::Live::Is(Some(744.0)))
+    .gap(view::Live::Is(comma_tokens::space_xs))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_md)))
+    .alpha(view::Live::By(fn() { if disabled() { 0.6 } else { 1.0 } }))
+    face(shell, fn() { comma_tokens::radius_4xl }, fn() { colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+  })
+  let role = with_tracking(comma_tokens::type_small, -0.14 / comma_tokens::type_small.size)
+  let t = ui::field(
+    prompt,
+    field,
+    placeholder=placeholder,
+    min_lines=2,
+    max_lines=16,
+    enter_sends=true,
+    submitted=fn(s : String) { if s != "" && !running() { send(s) } },
+    edited=fn(s : String) { typed.set(s) },
+    size_by=fn() { role.size },
+    line=role.line,
+    colors_by=fn() { let c = colors(); (c.ai_input_panel_text_primary, c.ai_input_panel_text_placeholder, c.fg_brand_primary) },
+    label=placeholder,
+  )
+  let _ = t.grow(view::Live::Is(1.0))
+  let _ = prompt.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).height(view::Live::Is(Some(tw(9.0))))
+    let _ = bar.box(fn(lead : view::View) -> Unit {
+      let _ = lead.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+      match attach {
+        Some(a) => { let _ = round_control(lead, comma_icons::outlined_plus_large, fn() { "Add attachment" }, a, fn() { colors().bg_quaternary }, fn() { colors().fg_senary }, fn() { colors().ai_input_panel_icon_primary }, disabled) }
+        None => ()
+      }
+      extra(lead)
+    })
+    let can_send = fn() { typed.get() != "" && !disabled() }
+    let _ = bar.box(fn(tail : view::View) -> Unit {
+      let _ = tail.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      tail.show(fn() { running() }, fn(s : view::View) -> Unit {
+        let _ = round_control(s, comma_icons::filled_stop, fn() { "Stop" }, fn() { match stop { Some(f) => f(); None => () } }, fn() { colors().button_primary_bg }, fn() { colors().button_primary_bg_hover }, fn() { colors().ai_input_panel_icon_fg }, fn() { false })
+      })
+      tail.show(fn() { !running() }, fn(s : view::View) -> Unit {
+        let _ = round_control(
+          s,
+          comma_icons::outlined_arrow_up,
+          fn() { "Send message" },
+          fn() { let v = signals::untracked(fn() { typed.get() }); if v != "" { send(v) } },
+          fn() { let c = colors(); if can_send() { c.button_primary_bg } else { c.ai_input_panel_bg_disabled } },
+          fn() { let c = colors(); if can_send() { c.button_primary_bg_hover } else { c.ai_input_panel_bg_disabled } },
+          fn() { let c = colors(); if can_send() { c.ai_input_panel_icon_fg } else { c.ai_input_panel_icon_disabled } },
+          fn() { !can_send() },
+        )
+      })
+    })
+  })
+  t
+}
+
+// (an AI input circular control: `size-[30px] p-sm rounded-full`, `--button-press-scale: 0.94`, a 16 glyph)
+fn round_control(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, ground : () -> Int64, hover : () -> Int64, ink : () -> Int64, disabled : () -> Bool) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, disabled=disabled, fn(v : view::View, _b : headless::Button) -> Unit {
+    let hand = eased_by(v, fn() { lit(v, fn() { !disabled() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let _ = v
+    .width(view::Live::Is(Some(30.0)))
+    .height(view::Live::Is(Some(30.0)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(15.0))
+    .ground(view::Live::By(fn() { mix(hover(), hand.shown(v), ground()) }))
+    press_scale(v, comma_tokens::motion_scale_action_pressed, on=fn() { !disabled() })
+    let _ = icon_node(v, icon, tw(4.0), ink)
+    ring_node(v, ink=focus_ink_brand())
+  })
+}
+
+// ---- ChatBubble and MarkdownBlock
+
+///|
+/// Whose a chat bubble is: the person's own (`bg-brand-solid`, `text-white`), or someone else's
+/// (`markdown-bg-message`, `text-primary`).
+#derive(Eq, Debug)
+pub enum BubbleSide {
+  Mine
+  Others
+}
+
+// (chat-messages.css, a tailed bubble's `::before`: the bubble's ground drawn by a mask of its rounded box and the
+// tail (message-tail.svg) `16px 10px` at `calc(100% - 8px) 100%` of a box reaching `-7px` below the bubble, so the
+// tail spans 8–24 from its outer side and hangs 7 below its foot; mirrored (`scaleX(-1)`) on the left)
+let tail_w : Double = 16.0
+
+let tail_h : Double = 10.0
+
+let tail_inset : Double = 8.0
+
+let tail_hang : Double = 7.0
+
+///|
+/// The tail of a chat bubble `side`'s, laid on `bubble` (its ground `ground`): under its foot at the bubble's outer
+/// corner, the person's own on the right, someone else's mirrored on the left.
+pub fn bubble_tail_node(bubble : view::View, side : BubbleSide, ground : () -> Int64) -> view::View {
+  let (vw, vh, d) = comma_icons::chat_message_tail
+  let mine = side == BubbleSide::Mine
+  bubble.box(fn(t : view::View) -> Unit {
+    let at = Some(tail_inset)
+    let _ = t
+    .over(view::Live::Is(true), edges=(if mine { None } else { at }, None, if mine { at } else { None }, Some(-tail_hang)))
+    .width(view::Live::Is(Some(tail_w)))
+    .height(view::Live::Is(Some(tail_h)))
+    .points(view::Live::Is(false))
+    .shapes(view::Live::By(fn() {
+      let sx = tail_w / vw
+      let sy = tail_h / vh
+      let outlines : Array[(Array[Double], Bool)] = []
+      for sub in pixels::svg_path(d, sy * t.pixel_scale()) {
+        let (pts, closed) = sub
+        let out : Array[Double] = []
+        let mut j = 0
+        while j + 1 < pts.length() {
+          let x = pts[j] * sx
+          out.push(if mine { x } else { tail_w - x })
+          out.push(pts[j + 1] * sy)
+          j += 2
+        }
+        outlines.push((out, closed))
+      }
+      [paint::shape_of(outlines, fill=ground())]
+    }))
+  })
+}
+
+///|
+/// Comma's chat bubble in `parent` (`.comma-chat-user-bubble`: `rounded 20px`, `padding 10px 13px`, `min-inline-size
+/// 50px`, text-sm 13/20, wrapping anywhere) saying `words`, at the end of its row when Mine; with its `tail` under its
+/// outer corner (`data-bubble-tail`). The node.
+pub fn chat_bubble_node(parent : view::View, words : () -> String, side~ : BubbleSide = BubbleSide::Mine, tail~ : Bool = false) -> view::View {
+  let ground = fn() { let c = colors(); if side == BubbleSide::Mine { c.bg_brand_solid } else { c.markdown_bg_message } }
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(if side == BubbleSide::Mine { view::Lies::End } else { view::Lies::Start }))
+    let _ = row.box(fn(b : view::View) -> Unit {
+      let _ = b
+      .min_width(view::Live::Is(Some(50.0)))
+      .shrink(view::Live::Is(1.0))
+      .padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
+      .radius(view::Live::Is(20.0))
+      .ground(view::Live::By(ground))
+      if tail {
+        let _ = bubble_tail_node(b, side, ground)
+      }
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w
+        .words(view::Live::By(words), look=words_in(comma_tokens::type_small, wrap=true))
+        .ink(view::Live::By(fn() { let c = colors(); if side == BubbleSide::Mine { c.text_white } else { c.text_primary } }))
+      })
+    })
+  })
+}
+
+// (inline Markdown as runs: strong semibold, emphasis italic, code `markdown-text-inline-code` on
+// `markdown-bg-inline-code` at 0.92em, links `font-medium markdown-text-link`)
+fn inline_runs(inl : Array[markdown::Inline], out : Array[text::Run], weight : Int, italic : Bool) -> Unit {
+  for i in inl {
+    match i {
+      markdown::Inline::Text(s) => {
+        let r = text::plain(s)
+        out.push(text::Run::{ ..r, weight, italic })
+      }
+      markdown::Inline::Code(s) => out.push(text::code(s))
+      markdown::Inline::SoftBreak => out.push(text::plain(" "))
+      markdown::Inline::HardBreak => out.push(text::plain("\n"))
+      markdown::Inline::Emphasis(xs) => inline_runs(xs, out, weight, true)
+      markdown::Inline::Strong(xs) => inline_runs(xs, out, comma_tokens::weight_semibold, italic)
+      markdown::Inline::Strikethrough(xs) => inline_runs(xs, out, weight, italic)
+      markdown::Inline::Link(href, _title, xs) => {
+        let inner : Array[text::Run] = []
+        inline_runs(xs, inner, comma_tokens::weight_medium, italic)
+        for r in inner {
+          out.push(text::link(r.text, href))
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn runs_node(parent : view::View, inl : Array[markdown::Inline], role : comma_tokens::TypeRole, weight : Int) -> Unit {
+  let runs : Array[text::Run] = []
+  inline_runs(inl, runs, weight, false)
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let _ = w
+    .words_runs(view::Live::Is(runs), look=words_in(role, weight=weight, wrap=true))
+    .ink(view::Live::By(fn() { colors().markdown_text_primary }))
+    .runs_look(view::Live::By(fn() {
+      let c = colors()
+      view::RunsLook::{ link: c.markdown_text_link, pressed: c.markdown_text_link, code_ink: c.markdown_text_inline_code, code_ground: c.markdown_bg_inline_code, code_scale: 0.92, words: false, cjk: None, code_cjk: None }
+    }))
+  })
+}
+
+fn block_kind(b : markdown::Block) -> Int {
+  match b {
+    markdown::Block::Heading(_, _) => 1
+    markdown::Block::CodeBlock(_, _, _) => 2
+    markdown::Block::ThematicBreak => 3
+    _ => 0
+  }
+}
+
+// (the gap before block `b` after `prev` (styles.css `.node-slot + .node-slot`): lg; code xl; heading 2xl, after a
+// heading lg; a rule 4xl either side)
+fn gap_before(prev : Int, b : Int) -> Double {
+  if b == 3 || prev == 3 { comma_tokens::space_4xl } else if prev == 1 { comma_tokens::space_lg } else if b == 1 { comma_tokens::space_2xl } else if b == 2 { comma_tokens::space_xl } else { comma_tokens::space_lg }
+}
+
+fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : Double) -> Unit {
+  let mut prev = -1
+  for b in blocks {
+    let k = block_kind(b)
+    let top = if prev < 0 { 0.0 } else if list_gap > 0.0 { list_gap } else { gap_before(prev, k) }
+    let _ = parent.box(fn(slot : view::View) -> Unit {
+      let _ = slot.margin(view::Live::Is((0.0, top, 0.0, 0.0)))
+      match b {
+        markdown::Block::Paragraph(inl) => runs_node(slot, inl, line_role(), comma_tokens::weight_regular)
+        markdown::Block::Heading(level, inl) => {
+          // (h1 text-xl, h2 text-lg, h3 text-md, else text-sm; font-semibold)
+          let role = if level == 1 { comma_tokens::type_scale_text_xl } else if level == 2 { comma_tokens::type_scale_text_lg } else if level == 3 { comma_tokens::type_scale_text_md } else { comma_tokens::type_scale_text_sm }
+          runs_node(slot, inl, role, comma_tokens::weight_semibold)
+        }
+        markdown::Block::CodeBlock(_, _, code) => {
+          // (`markdown-stream-surface rounded-xl border-[0.5px] border-markdown-border-table bg-markdown-bg-tool`, its
+          // pre `p-lg font-mono text-sm leading-5`)
+          let _ = slot.box(fn(s : view::View) -> Unit {
+            let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+            face(s, fn() { comma_tokens::radius_xl }, fn() { colors().markdown_bg_tool }, edge=fn() { (comma_tokens::border_width_0_5, colors().markdown_border_table) })
+            let body = if code.length() > 0 && code.code_unit_at(code.length() - 1) == 0x0A { code.view(0, code.length() - 1).to_string() } else { code }
+            let _ = s.box(fn(w : view::View) -> Unit {
+              let r = text::plain(body)
+              let _ = w
+              .words_runs(view::Live::Is([text::Run::{ ..r, mono: true }]), look=words_in(comma_tokens::type_small, wrap=true))
+              .ink(view::Live::By(fn() { colors().markdown_text_primary }))
+            })
+          })
+        }
+        markdown::Block::List(start, _tight, items) => {
+          // (`padding-inline-start: 2xl`, items `padding-inline-start: xxs`, `margin-top: md` between)
+          let mut n = match start { Some(s) => s.to_int(); None => 0 }
+          let ordered = match start { Some(_) => true; None => false }
+          let mut first = true
+          for it in items {
+            let marker = if ordered { "\{n}." } else { "•" }
+            n += 1
+            let _ = slot.box(fn(li : view::View) -> Unit {
+              let _ = li.row(view::Live::Is(true)).margin(view::Live::Is((0.0, if first { 0.0 } else { comma_tokens::space_md }, 0.0, 0.0)))
+              let _ = li.box(fn(m : view::View) -> Unit {
+                let _ = m.width(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0))
+                .words(view::Live::Is(marker), look=words_in(line_role())).ink(view::Live::By(fn() { colors().markdown_text_primary }))
+              })
+              let _ = li.box(fn(body : view::View) -> Unit {
+                let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
+                blocks_node(body, it.blocks, comma_tokens::space_md)
+              })
+            })
+            first = false
+          }
+        }
+        markdown::Block::BlockQuote(inner) => {
+          let _ = slot.box(fn(q : view::View) -> Unit {
+            let _ = q.padding(view::Live::Is((comma_tokens::space_lg, 0.0, 0.0, 0.0)))
+            blocks_node(q, inner, 0.0)
+          })
+        }
+        markdown::Block::ThematicBreak => {
+          let _ = slot.box(fn(hr : view::View) -> Unit {
+            let _ = hr.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { colors().markdown_border_table }))
+          })
+        }
+        _ => ()
+      }
+    })
+    prev = k
+  }
+}
+
+// (`.markdown-stream`: text-sm with a line of `text-sm + spacing-md`)
+fn line_role() -> comma_tokens::TypeRole {
+  with_line(comma_tokens::type_small, comma_tokens::type_small.size + comma_tokens::space_md)
+}
+
+///|
+/// Comma's Markdown block in `parent`: `source` (CommonMark + GFM, the pion-packages markdown parser) laid out as
+/// MarkdownStream draws a finished document: paragraphs, headings, lists, quotes, rules and code blocks with Comma's
+/// spacing between them. The node.
+pub fn markdown_block_node(parent : view::View, source : String) -> view::View {
+  let doc = markdown::parse_document(source, markdown::Options::gfm())
+  parent.box(fn(m : view::View) -> Unit {
+    let _ = m.min_width(view::Live::Is(Some(0.0)))
+    blocks_node(m, doc.blocks, 0.0)
+  })
+}
+
+// ---- TaskListItem
+
+///|
+/// Comma's task row (TaskListItem content layout: `min-h-11 gap-lg p-lg rounded-xl text-sm leading-5
+/// tracking-[-0.14px]`, `hover:bg-sidebar-bg-item`, selected `bg-sidebar-bg-item`): its status glyph (`size-[18px]`),
+/// its title (`font-medium text-primary`, one line), `badges`, and its date (`text-quaternary`). A press opens it. The
+/// node.
+pub fn task_list_item_node(
+  parent : view::View,
+  title : () -> String,
+  status : TaskStatus,
+  date : () -> String,
+  press : () -> Unit,
+  selected~ : () -> Bool = fn() { false },
+  unread~ : Bool = false,
+  badges~ : (view::View) -> Unit = fn(_v : view::View) { () },
+) -> view::View {
+  let role = with_tracking(with_line(comma_tokens::type_small, tw(5.0)), -0.14 / comma_tokens::type_small.size)
+  headless::button(parent, title, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
+    let hand = eased_by(v, fn() { lit(v, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = v
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_lg))
+    .min_height(view::Live::Is(Some(tw(11.0))))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+    .radius(view::Live::Is(comma_tokens::radius_xl))
+    .ground(view::Live::By(fn() { let c = colors(); if selected() { c.sidebar_bg_item } else { alpha(c.sidebar_bg_item, hand.shown(v)) } }))
+    let _ = v.box(fn(main : view::View) -> Unit {
+      let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = icon_node(main, status.glyph(), 18.0, fn() { status.look().1 })
+      if unread {
+        // (taskListItemDot: `size-2 rounded-full bg-utility-brand-400`)
+        let _ = main.box(fn(d : view::View) -> Unit {
+          let _ = d.width(view::Live::Is(Some(tw(2.0)))).height(view::Live::Is(Some(tw(2.0)))).radius(view::Live::Is(tw(1.0))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { colors().utility_brand_400 }))
+        })
+      }
+      let _ = main.box(fn(w : view::View) -> Unit {
+        let _ = w
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .words(view::Live::By(title), look=words_in(role, weight=comma_tokens::weight_medium, max_lines=1))
+        .ink(view::Live::By(fn() { colors().text_primary }))
+      })
+    })
+    let _ = v.box(fn(bs : view::View) -> Unit {
+      let _ = bs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+      badges(bs)
+    })
+    let _ = v.box(fn(d : view::View) -> Unit {
+      let _ = d.shrink(view::Live::Is(0.0)).words(view::Live::By(date), look=words_in(role)).ink(view::Live::By(fn() { colors().text_quaternary }))
+    })
+    ring_node(v, ink=focus_ink_gray())
+  })
+}

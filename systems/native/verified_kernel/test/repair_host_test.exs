@@ -84,7 +84,8 @@ defmodule SalixVerifiedKernel.RepairHostTest do
     reply = %{"tool_call_id" => "c1", "notification_outcome" => "delivered"}
     assert [] = Session.query(session(%{runtime_failure_reply: reply}), :guard_recovery, [], read)
 
-    live = %{"tool_call_id" => "c1"}
+    # A notice still running in this process is settled by its own result.
+    live = %{"tool_call_id" => "c1", "notices" => [%{"key" => "a", "tool_call_id" => "c1"}]}
 
     assert [] =
              Session.query(session(%{runtime_failure_reply: live}), :guard_recovery, ["c1"], read)

@@ -321,12 +321,14 @@ defmodule CommaWeb.CommaMessageResourceTest do
         role: "router",
         runtime_kind: :internal,
         tool_call_id: call_id,
-        trusted_origin: %{
-          "provider" => "internal",
-          "conversation_id" => conversation_id,
-          "message_id" => message_id,
-          "principal_ref" => %{"subject_id" => owner_id}
-        }
+        acting:
+          {:person,
+           %{
+             "provider" => "internal",
+             "conversation_id" => conversation_id,
+             "message_id" => message_id,
+             "principal_ref" => %{"subject_id" => owner_id}
+           }, nil}
       }
     end
 
@@ -336,6 +338,8 @@ defmodule CommaWeb.CommaMessageResourceTest do
 
     outcome = fn
       {:tool_failure, _json, code, _class, _message, _} -> {:refused, code}
+      # A delivered card carries its send's egress fact beside its content.
+      {json, [%{"egress" => _}]} when is_binary(json) -> {:ok, Jason.decode!(json)}
       json when is_binary(json) -> {:ok, Jason.decode!(json)}
     end
 
@@ -889,9 +893,13 @@ defmodule CommaWeb.CommaMessageResourceTest do
                    "delivery_filter" => %{"participant_ids" => []}
                  },
                  "tool_context" => %{
+                   "acting" => %{
+                     "kind" => "source",
+                     "origin" => %{},
+                     "source_message_id" => source
+                   },
                    "runtime_kind" => "internal",
                    "session_id" => session_id,
-                   "source_message_id" => source,
                    "source_message_ids" => [source]
                  }
                }

@@ -20,6 +20,7 @@ defmodule SalixIM.LarkSuiteProgressCardClient do
 
   @callback post(map(), map(), map(), String.t()) :: {:ok, String.t()} | {:error, term()}
   @callback patch(map(), String.t(), map()) :: :ok | {:error, term()}
+  @callback delete(map(), String.t()) :: :ok | {:error, term()}
 
   @card_gone_codes ~w(230011 230031 230110)
   @rate_limit_codes ~w(230020 99991400)
@@ -55,6 +56,19 @@ defmodule SalixIM.LarkSuiteProgressCardClient do
   def patch(target, card_id, card) do
     with {:ok, connect, module} <- connect(target) do
       case module.update_card(connect, card_id, card) do
+        {:ok, _response} -> :ok
+        {:error, reason} -> {:error, classify(reason, product(target))}
+      end
+    end
+  rescue
+    _ -> {:error, :failed}
+  catch
+    _, _ -> {:error, :failed}
+  end
+
+  def delete(target, card_id) do
+    with {:ok, connect, module} <- connect(target) do
+      case module.delete_card(connect, card_id) do
         {:ok, _response} -> :ok
         {:error, reason} -> {:error, classify(reason, product(target))}
       end

@@ -1,0 +1,617 @@
+// Settings' 17 categories and People between comma_app's model and the core (comma_core workspace_extra.pion):
+// - model → core: a category shown (or People) reads its area (`ExtraCmd::Open`) once each time it is opened; each
+//   `SettingsCmd` the pages ask for becomes its `CoreCmd::Extra` (the language also the core's own setting);
+// - core → model: the core's `ExtraView` as the model's `SettingsFeed` (each change of `version_extra`), this device's
+//   preferences once at start, and a page the core asks to open (Stripe) opened once.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+///|
+/// What the bridge last saw of Settings and People.
+pub struct ExtraBridge {
+  mut tab_seen : Option[comma_app_state::SettingsTab]
+  mut people_seen : Bool
+  mut ver : Int
+  mut page_seen : Int
+  mut prefs_given : Bool
+}
+
+pub fn ExtraBridge::new() -> ExtraBridge {
+  ExtraBridge::{ tab_seen: None, people_seen: false, ver: -1, page_seen: 0, prefs_given: false }
+}
+
+// The account changed or signed out: what is shown is read again for the next one.
+fn ExtraBridge::forget(self : ExtraBridge) -> Unit {
+  self.tab_seen = None
+  self.people_seen = false
+  self.ver = -1
+}
+
+fn extra(c : comma_core::ExtraCmd) -> comma_core::CoreCmd {
+  comma_core::CoreCmd::Extra(c)
+}
+
+// A `SettingsCmd` of the pages as the core's command.
+fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> Unit {
+  let send = self.ports.dispatch
+  match c {
+    comma_app_state::SettingsCmd::OpenArea(a) => send(extra(comma_core::ExtraCmd::Open(a)))
+    comma_app_state::SettingsCmd::RevokeSession(id) => send(extra(comma_core::ExtraCmd::RevokeSession(id)))
+    comma_app_state::SettingsCmd::RevokeOtherSessions => send(extra(comma_core::ExtraCmd::RevokeOtherSessions))
+    comma_app_state::SettingsCmd::RequestDeletionCode => send(extra(comma_core::ExtraCmd::RequestDeletionCode))
+    comma_app_state::SettingsCmd::DeleteAccount(code) => send(extra(comma_core::ExtraCmd::DeleteAccount(code)))
+    comma_app_state::SettingsCmd::SaveName(n) => send(extra(comma_core::ExtraCmd::SaveName(n)))
+    comma_app_state::SettingsCmd::RequestEmailCode => send(extra(comma_core::ExtraCmd::RequestEmailCode))
+    comma_app_state::SettingsCmd::SendNewEmailCode(e, c) => send(extra(comma_core::ExtraCmd::SendNewEmailCode(e, c)))
+    comma_app_state::SettingsCmd::ConfirmEmail(c) => send(extra(comma_core::ExtraCmd::ConfirmEmail(c)))
+    comma_app_state::SettingsCmd::SetLanguage(l) => {
+      // (the core keeps it for this device; the profile is told, as `saveLocale` does)
+      send(comma_core::CoreCmd::SetLocale(if l == "zh-CN" { comma_core::LocalePref::Zh } else { comma_core::LocalePref::En }))
+      send(extra(comma_core::ExtraCmd::SaveProfileLocale(l)))
+    }
+    comma_app_state::SettingsCmd::OpenBillingPortal => send(extra(comma_core::ExtraCmd::OpenBillingPortal))
+    comma_app_state::SettingsCmd::Checkout(p) => send(extra(comma_core::ExtraCmd::Checkout(p)))
+    comma_app_state::SettingsCmd::Redeem(code) => send(extra(comma_core::ExtraCmd::Redeem(code)))
+    comma_app_state::SettingsCmd::CreateLabel(n, col, d) => send(extra(comma_core::ExtraCmd::CreateLabel(n, col, d)))
+    comma_app_state::SettingsCmd::UpdateLabel(id, n, col, d) => send(extra(comma_core::ExtraCmd::UpdateLabel(id, n, col, d)))
+    comma_app_state::SettingsCmd::DeleteLabel(id) => send(extra(comma_core::ExtraCmd::DeleteLabel(id)))
+    comma_app_state::SettingsCmd::SetLabelPolicy(a) => send(extra(comma_core::ExtraCmd::SetLabelPolicy(a)))
+    comma_app_state::SettingsCmd::Unarchive(id) => send(extra(comma_core::ExtraCmd::Unarchive(id)))
+    comma_app_state::SettingsCmd::ArchiveTask(id) => send(extra(comma_core::ExtraCmd::Archive(id)))
+    comma_app_state::SettingsCmd::MoreArchived => send(extra(comma_core::ExtraCmd::MoreArchived))
+    comma_app_state::SettingsCmd::StopSharing(id) => send(extra(comma_core::ExtraCmd::StopSharing(id)))
+    comma_app_state::SettingsCmd::MoreShared => send(extra(comma_core::ExtraCmd::MoreShared))
+    comma_app_state::SettingsCmd::SetBriefing(w, v) => send(extra(comma_core::ExtraCmd::SetBriefing(w, v)))
+    comma_app_state::SettingsCmd::RemoveVoiceNumber(n) => send(extra(comma_core::ExtraCmd::RemoveVoiceNumber(n)))
+    comma_app_state::SettingsCmd::DeleteVoiceKey(k) => send(extra(comma_core::ExtraCmd::DeleteVoiceKey(k)))
+    comma_app_state::SettingsCmd::SetModel(w, model, p) => send(extra(comma_core::ExtraCmd::SetModel(w, model, p)))
+    comma_app_state::SettingsCmd::SetTaskPlace(p) => send(extra(comma_core::ExtraCmd::SetTaskPlace(p)))
+    comma_app_state::SettingsCmd::SetReplyStyle(s) => send(extra(comma_core::ExtraCmd::SetReplyStyle(s)))
+    comma_app_state::SettingsCmd::AddProfile(s, k, n) => send(extra(comma_core::ExtraCmd::AddProfile(s, k, n)))
+    comma_app_state::SettingsCmd::SaveInstructions(t) => send(extra(comma_core::ExtraCmd::SaveInstructions(t)))
+    comma_app_state::SettingsCmd::SetRequestMode(g, a) => send(extra(comma_core::ExtraCmd::SetRequestMode(g, a)))
+    comma_app_state::SettingsCmd::RevokeGrant(g) => send(extra(comma_core::ExtraCmd::RevokeGrant(g)))
+    comma_app_state::SettingsCmd::Block(u) => send(extra(comma_core::ExtraCmd::Block(u)))
+    comma_app_state::SettingsCmd::Unblock(u) => send(extra(comma_core::ExtraCmd::Unblock(u)))
+    comma_app_state::SettingsCmd::SendRequest(g, k, w) => send(extra(comma_core::ExtraCmd::SendRequest(g, k, w)))
+    comma_app_state::SettingsCmd::SetPref(k, v) => send(extra(comma_core::ExtraCmd::SetPref(k, v)))
+  }
+}
+
+// What the pages show asks the core to read it, once each time it is opened.
+fn Bridge::extra_from_model(self : Bridge) -> Unit {
+  let m = self.model
+  let x = self.extra
+  let tab = m.settings.get()
+  if tab != x.tab_seen {
+    x.tab_seen = tab
+    match tab {
+      Some(t) => if t.area() != "" { (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open(t.area()))) }
+      None => ()
+    }
+  }
+  let people = m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People)
+  if people != x.people_seen {
+    x.people_seen = people
+    if people {
+      (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("people")))
+    }
+  }
+}
+
+// Seconds or milliseconds since the epoch as milliseconds (the wire carries seconds; a larger number is already ms).
+fn ms_of_time(t : Double) -> Int64 {
+  if t <= 0.0 { 0L } else if t < 100000000000.0 { (t * 1000.0).to_int64() } else { t.to_int64() }
+}
+
+fn price_of(p : comma_protocol::BillingPlan) -> String {
+  let whole = p.amount_minor / 100L
+  let cents = p.amount_minor % 100L
+  upper_ascii(p.currency) + " " + whole.to_string() + "." + (if cents < 10L { "0" } else { "" }) + cents.to_string()
+}
+
+fn choice_of(c : comma_protocol::ModelChoice) -> (String, String) {
+  match c {
+    comma_protocol::ModelChoice::Builtin => ("", "")
+    comma_protocol::ModelChoice::Catalog(model, p) => (model, p.unwrap_or(""))
+    comma_protocol::ModelChoice::Runtime(model) => (model, "")
+  }
+}
+
+///|
+/// The core's Settings and People as the model's feed.
+pub fn settings_feed_of(v : comma_core::ExtraView) -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{
+    sessions: match v.sessions {
+      Some(rows) => {
+        let out : Array[comma_app_state::DeviceSession] = []
+        for r in rows {
+          out.push(comma_app_state::DeviceSession::{
+            id: r.id,
+            label: match r.device_label { Some(l) => l; None => r.client_kind.unwrap_or("") },
+            platform: r.client_platform.unwrap_or(""),
+            last_seen_ms: ms_of_time(match r.last_seen_at { Some(t) => t; None => r.authenticated_at.unwrap_or(0.0) }),
+            current: r.current,
+          })
+        }
+        Some(out)
+      }
+      None => None
+    },
+    sessions_failed: v.sessions_error,
+    deletion_sent: v.deletion.is_some(),
+    email_step: v.email_step,
+    billing: match v.summary {
+      Some(s) =>
+        Some(comma_app_state::BillingView::{
+          plan: match s.subscription { Some(sub) => match sub.plan { Some(p) => p.name; None => sub.package_code }; None => "" },
+          status: match s.subscription { Some(sub) => sub.status; None => "" },
+          subscribed: s.subscription.is_some(),
+          credits: s.current_credits,
+          non_llm: s.non_llm_credits,
+          org: s.org_name.unwrap_or(""),
+        })
+      None => None
+    },
+    plans: {
+      let out : Array[comma_app_state::BillingPlanRow] = []
+      for p in v.plans {
+        if p.mode == "subscription" {
+          out.push(comma_app_state::BillingPlanRow::{ key: p.plan_key, name: p.name, price: price_of(p), credits: p.grant_credits, period: p.billing_period.unwrap_or("") })
+        }
+      }
+      out
+    },
+    billing_failed: v.billing_error.unwrap_or(""),
+    redeemed: v.redeemed == "ok",
+    models: match v.models {
+      Some(mm) => {
+        let profiles : Array[comma_app_state::ProfileRow] = []
+        for p in v.profiles {
+          if !p.disabled {
+            profiles.push(comma_app_state::ProfileRow::{ id: p.id, name: p.name, source: p.source, models: p.models })
+          }
+        }
+        Some(comma_app_state::ModelsView::{ router: choice_of(mm.router), task: choice_of(mm.task), place: mm.place, sandboxes: mm.sandboxes, reply_style: mm.reply_style, profiles })
+      }
+      None => None
+    },
+    models_failed: v.models_error.unwrap_or(""),
+    instructions: v.instructions,
+    labels: match v.labels {
+      Some(c) => {
+        let out : Array[comma_app_state::LabelRow] = []
+        for l in c.labels {
+          out.push(comma_app_state::LabelRow::{ id: l.id, name: l.name, color: l.color, description: l.description, created_ms: ms_of_time(l.created_at.unwrap_or(0.0)) })
+        }
+        Some(out)
+      }
+      None => None
+    },
+    label_auto: match v.labels { Some(c) => c.auto; None => false },
+    label_colors: match v.labels { Some(c) => c.colors; None => [] },
+    labels_failed: v.labels_error,
+    archived: match v.archived {
+      Some(ts) => {
+        let out : Array[comma_app_state::ArchivedRow] = []
+        for t in ts {
+          out.push(comma_app_state::ArchivedRow::{ id: t.id, title: t.title, from_status: t.archived_from_status.unwrap_or("—"), archived_ms: ms_of_time(t.archived_at.unwrap_or(0.0)) })
+        }
+        Some(out)
+      }
+      None => None
+    },
+    archived_more: v.archived_more,
+    archived_failed: v.archived_error.unwrap_or(""),
+    shared: match v.shared {
+      Some(ts) => {
+        let out : Array[comma_app_state::SharedRow] = []
+        for t in ts {
+          out.push(comma_app_state::SharedRow::{ id: t.id, title: t.title, shared_ms: ms_of_time(t.shared_at), files: t.artifact_count.to_int() })
+        }
+        Some(out)
+      }
+      None => None
+    },
+    shared_more: v.shared_more,
+    shared_failed: v.shared_error.unwrap_or(""),
+    briefing: match v.briefing {
+      Some(b) => {
+        let sources : Array[(String, String, Bool)] = []
+        for s in b.sources {
+          sources.push((s.connection_id, s.app_name, s.enabled))
+        }
+        Some(comma_app_state::BriefingView::{ member: b.member_mode, auto_sources: b.auto_sources, schedule_on: b.schedule_on, hour: b.hour, minute: b.minute, timezone: b.timezone, sources })
+      }
+      None => None
+    },
+    briefing_failed: v.briefing_error.unwrap_or(""),
+    voice: match (v.voice_line, v.voice_keys) {
+      (None, None) => None
+      (line, keys) => {
+        let numbers : Array[(String, Bool, Bool)] = []
+        let lines : Array[String] = []
+        match line {
+          Some(l) => {
+            for x in l.lines {
+              lines.push(x)
+            }
+            for n in l.numbers {
+              numbers.push((n.e164, n.verified, n.pin_set))
+            }
+          }
+          None => ()
+        }
+        let ks : Array[(String, String, String)] = []
+        for k in keys.unwrap_or([]) {
+          ks.push((k.key_id, k.name, k.prefix))
+        }
+        Some(comma_app_state::VoiceView::{ lines, numbers, keys: ks })
+      }
+    },
+    voice_failed: v.voice_error,
+    people: match v.contacts {
+      Some(cs) => {
+        let out : Array[comma_app_state::PersonRow] = []
+        for c in cs {
+          out.push(comma_app_state::PersonRow::{ id: c.id, name: c.name, email: c.email, sends: c.sends, receives: c.receives.unwrap_or(""), blocked: c.blocked })
+        }
+        Some(out)
+      }
+      None => None
+    },
+    people_failed: v.people_error.unwrap_or(""),
+    team: v.team,
+    busy: v.busy,
+    failed: v.failed,
+  }
+}
+
+// The core's Settings and People into the model, as they change.
+fn Bridge::extra_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let x = self.extra
+  if core.version_extra() == x.ver {
+    return
+  }
+  x.ver = core.version_extra()
+  let v = core.extra()
+  if !x.prefs_given {
+    x.prefs_given = true
+    self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded(v.prefs)))
+  }
+  let feed = settings_feed_of(v)
+  if feed != signals::untracked(fn() { self.model.settings_feed.get() }) {
+    self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  }
+  match v.page {
+    Some((n, url)) =>
+      if n > x.page_seen {
+        x.page_seen = n
+        (self.ports.open_url)(url)
+      }
+    None => ()
+  }
+}
+
+// --- The demo's scripted API for Settings and People (every value made up) ------------------------------------------
+
+///|
+/// What the demo's Settings and People hold as they are changed.
+pub struct DemoExtra {
+  // (id, name, colour, description)
+  labels : Array[(String, String, String, String)]
+  mut label_auto : Bool
+  revoked : Array[String]
+  unarchived : Array[String]
+  unshared : Array[String]
+  mut member : Bool
+  mut schedule : Bool
+  mut auto_sources : Bool
+  mut name : String
+  mut instructions : String
+  mut style : String
+  mut grant_auto : Bool
+  mut grant_on : Bool
+  keys_gone : Array[String]
+  mut next : Int
+}
+
+pub fn DemoExtra::new() -> DemoExtra {
+  DemoExtra::{
+    labels: [("lb-bug", "Bug", "#EF4444", "Something is broken"), ("lb-design", "Design", "#8B5CF6", ""), ("lb-ops", "Ops", "#10B981", "Infrastructure work")],
+    label_auto: false,
+    revoked: [],
+    unarchived: [],
+    unshared: [],
+    member: true,
+    schedule: true,
+    auto_sources: true,
+    name: "Lin",
+    instructions: "",
+    style: "default",
+    grant_auto: false,
+    grant_on: true,
+    keys_gone: [],
+    next: 0,
+  }
+}
+
+fn js(s : String) -> String {
+  comma_protocol::encode(comma_protocol::jstr(s))
+}
+
+fn DemoExtra::catalog(self : DemoExtra) -> String {
+  let rows : Array[String] = []
+  for l in self.labels {
+    rows.push("{\"id\":" + js(l.0) + ",\"name\":" + js(l.1) + ",\"color\":" + js(l.2) + ",\"description\":" + js(l.3) + ",\"created_at\":1719900000}")
+  }
+  "{\"approval_policy\":\"" + (if self.label_auto { "auto" } else { "ask" }) + "\",\"labels\":[" + joined_by(rows, ",") + "],\"proposals\":[],\"colors\":[\"#EF4444\",\"#F59E0B\",\"#10B981\",\"#3B82F6\",\"#8B5CF6\",\"#EC4899\"],\"updated_at\":" + (1719900000 + self.next).to_string() + "}"
+}
+
+fn DemoExtra::briefing(self : DemoExtra) -> String {
+  "{\"state\":\"fresh\",\"snapshot\":null,\"settings\":{\"relevanceMode\":\"" + (if self.member { "member" } else { "generic" }) + "\",\"autoEnableNewSources\":" + self.auto_sources.to_string() +
+  ",\"schedule\":{\"enabled\":" + self.schedule.to_string() + ",\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":null,\"sourceRevision\":1,\"sources\":[" +
+  "{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"c-slack\",\"enabled\":true,\"kind\":\"composio\",\"label\":\"Smoke Workspace\"}," +
+  "{\"appId\":\"linear\",\"appName\":\"Linear\",\"connectionId\":\"c-linear\",\"enabled\":false,\"kind\":\"native_mcp_oauth\",\"label\":\"Smoke\"}]}}"
+}
+
+fn DemoExtra::agents(self : DemoExtra) -> String {
+  "{\"workspace_id\":\"ws_demo\",\"agents\":{\"router\":{\"agent_id\":\"ag_router\",\"name\":\"Comma\",\"role\":\"router\",\"reply_style\":\"" + self.style + "\",\"selection\":{\"kind\":\"builtin\"}}}," +
+  "\"task_model\":{\"selection\":{\"kind\":\"builtin\"}},\"task_place\":{\"place\":{\"kind\":\"salix\"},\"sandboxes\":true}}"
+}
+
+fn DemoExtra::grants(self : DemoExtra) -> String {
+  if !self.grant_on {
+    return "[]"
+  }
+  "[{\"id\":\"gr-kai\",\"status\":\"active\",\"mode\":\"" + (if self.grant_auto { "auto_accept" } else { "review" }) + "\",\"daily_limit\":20,\"pending_limit\":5,\"grantee\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"created_at\":1719990000}]"
+}
+
+fn DemoExtra::without_ids(rows : Array[(String, String)], gone : Array[String]) -> String {
+  let out : Array[String] = []
+  for r in rows {
+    if !gone.contains(r.0) {
+      out.push(r.1)
+    }
+  }
+  joined_by(out, ",")
+}
+
+// The id after `key` in `path` (up to the next `/` or `?`).
+fn id_after(path : String, key : String) -> String {
+  let at = path.index_of(key)
+  if at < 0 {
+    return ""
+  }
+  let rest = path.slice(at + key.length(), path.length())
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 0x2F || c == 0x3F {
+      end = i
+      break
+    }
+  }
+  rest.slice(0, end)
+}
+
+///|
+/// Answers Settings' and People's requests the core asked of the demo's API (before the workspaces' list, whose path
+/// every workspace's own begins with); whether it answered any.
+pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String, ws : String) -> Bool {
+  let moved = [false]
+  let answer = fn(method : String, path : String, body : String) { if h.respond(method, path, 200, body) { moved[0] = true } }
+  // Privacy: this Mac and a phone, signed out at once.
+  let sessions = [
+    ("s_demo", "{\"id\":\"s_demo\",\"device_label\":\"MacBook Pro\",\"client_kind\":\"electron\",\"client_platform\":\"macOS\",\"authenticated_at\":1719900000,\"last_seen_at\":1719999990}"),
+    ("s_phone", "{\"id\":\"s_phone\",\"device_label\":\"iPhone\",\"client_kind\":\"ios\",\"client_platform\":\"iOS\",\"authenticated_at\":1719800000,\"last_seen_at\":1719990000}"),
+    ("s_web", "{\"id\":\"s_web\",\"device_label\":\"Chrome\",\"client_kind\":\"web\",\"client_platform\":\"Windows\",\"authenticated_at\":1719700000,\"last_seen_at\":1719950000}"),
+  ]
+  answer("GET", "/v1/comma/auth/sessions?", "{\"data\":[" + DemoExtra::without_ids(sessions, self.revoked) + "],\"has_more\":false,\"next_cursor\":null}")
+  match h.find("DELETE", "/v1/comma/auth/sessions/") {
+    Some(r) => {
+      self.revoked.push(id_after(r.req.path, "/auth/sessions/"))
+      answer("DELETE", r.req.path, "{}")
+    }
+    None => ()
+  }
+  if h.find("POST", "/v1/comma/auth/sessions/revoke-all").is_some() {
+    self.revoked.push("s_phone")
+    self.revoked.push("s_web")
+    answer("POST", "/v1/comma/auth/sessions/revoke-all", "{\"revoked_count\":2}")
+  }
+  answer("POST", "/v1/comma/me/account-deletion/code", "{\"challenge_id\":\"del_demo\"}")
+  answer("POST", "/v1/comma/me/email-change/code", "{\"challenge_id\":\"em_demo\"}")
+  answer("POST", "/v1/comma/me/email-change/new-email-code", "{\"challenge_id\":\"em_demo2\"}")
+  answer("POST", "/v1/comma/me/email-change", "{\"user\":{\"id\":\"u_demo\",\"email\":\"lin.new@example.com\"}}")
+  answer("POST", "/v1/comma/me/account-deletion", "{\"deleted\":true}")
+  // Profile: the name saved.
+  match h.find("PATCH", "/v1/comma/me/profile") {
+    Some(r) => {
+      let n = body_str(r.req.body.unwrap_or(""), "name")
+      if n != "" {
+        self.name = n
+      }
+      answer("PATCH", "/v1/comma/me/profile", "{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":" + js(self.name) + ",\"locale\":\"en\"}")
+    }
+    None => ()
+  }
+  // Usage & billing: a Pro subscription, its balance and two plans; Stripe's page is made up.
+  answer("GET", ws + "/billing/summary", "{\"billing_account_id\":\"ba_demo\",\"current_credits\":12840,\"non_llm_credits\":\"500\",\"workspace_kind\":\"standard\",\"active_subscription\":{\"package_code\":\"pro\",\"package_version\":\"1\",\"status\":\"active\",\"source_id\":\"sub_demo\",\"plan\":{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"}},\"active_grants\":[]}")
+  answer("GET", "/v1/comma/billing/plans", "{\"data\":[{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"},{\"plan_key\":\"max-monthly\",\"package_code\":\"max\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Max\",\"currency\":\"usd\",\"amount_minor\":10000,\"grant_credits\":120000,\"billing_period\":\"month\"}]}")
+  answer("POST", ws + "/billing/portal", "{\"id\":\"bps_demo\",\"provider\":\"stripe\",\"url\":\"https://billing.example.com/portal\"}")
+  answer("POST", ws + "/billing/checkout", "{\"id\":\"cs_demo\",\"provider\":\"stripe\",\"url\":\"https://billing.example.com/checkout\"}")
+  answer("POST", ws + "/billing/redeem", "{\"credits\":1000}")
+  // Model & API.
+  match h.find("PUT", ws + "/reply-style") {
+    Some(r) => {
+      self.style = if r.req.body.unwrap_or("").contains("concise") { "concise" } else { "default" }
+      answer("PUT", r.req.path, "{\"reply_style\":\"" + self.style + "\"}")
+    }
+    None => ()
+  }
+  answer("GET", ws + "/agent-models", self.agents())
+  answer("GET", ws + "/subscription-accounts", "{\"data\":[],\"has_more\":false}")
+  answer("POST", ws + "/subscription-accounts", "{\"id\":\"pf_demo\",\"credential_kind\":\"provider_api_key\",\"source\":\"openai\",\"name\":\"OpenAI\",\"key_hint\":\"sk-…demo\",\"disabled\":false,\"status\":\"ok\",\"version\":\"1\",\"models\":[\"gpt-demo\"]}")
+  answer("PUT", ws + "/task-model", "{\"selection\":{\"kind\":\"builtin\"}}")
+  answer("PUT", ws + "/task-place", "{\"place\":{\"kind\":\"salix\"}}")
+  answer("PUT", ws + "/agents/", "{}")
+  answer("GET", g + "/system-files/instructions", "{\"content\":" + js(self.instructions) + ",\"hash\":\"h" + self.next.to_string() + "\"}")
+  match h.find("PUT", g + "/system-files/instructions") {
+    Some(r) => {
+      self.instructions = body_str(r.req.body.unwrap_or(""), "content")
+      self.next = self.next + 1
+      answer("PUT", r.req.path, "{\"content\":" + js(self.instructions) + ",\"hash\":\"h" + self.next.to_string() + "\"}")
+    }
+    None => ()
+  }
+  // Labels: the catalog, each change answering it.
+  match h.find("POST", g + "/task-labels") {
+    Some(r) => {
+      let b = r.req.body.unwrap_or("")
+      self.next = self.next + 1
+      self.labels.push(("lb-" + self.next.to_string(), body_str(b, "name"), body_str(b, "color"), body_str(b, "description")))
+      answer("POST", r.req.path, self.catalog())
+    }
+    None => ()
+  }
+  match h.find("PATCH", g + "/task-labels/") {
+    Some(r) => {
+      let b = r.req.body.unwrap_or("")
+      if r.req.path.ends_with("/policy") {
+        self.label_auto = b.contains("\"auto\"")
+      } else {
+        let id = id_after(r.req.path, "/task-labels/")
+        for i, l in self.labels {
+          if l.0 == id {
+            let n = body_str(b, "name")
+            let c = body_str(b, "color")
+            self.labels[i] = (id, if n == "" { l.1 } else { n }, if c == "" { l.2 } else { c }, body_str(b, "description"))
+          }
+        }
+      }
+      self.next = self.next + 1
+      answer("PATCH", r.req.path, self.catalog())
+    }
+    None => ()
+  }
+  match h.find("DELETE", g + "/task-labels/") {
+    Some(r) => {
+      let id = id_after(r.req.path, "/task-labels/")
+      let keep : Array[(String, String, String, String)] = []
+      for l in self.labels {
+        if l.0 != id {
+          keep.push(l)
+        }
+      }
+      self.labels.clear()
+      for l in keep {
+        self.labels.push(l)
+      }
+      self.next = self.next + 1
+      answer("DELETE", r.req.path, self.catalog())
+    }
+    None => ()
+  }
+  answer("GET", g + "/task-labels", self.catalog())
+  // Archived and shared Tasks.
+  let archived = [
+    ("t-old1", "{\"group_id\":\"g_demo\",\"id\":\"t-old1\",\"kind\":\"agent_task\",\"status\":\"archived\",\"title\":\"整理 Q3 季度报告\",\"archived_at\":1719500000,\"archived_from_status\":\"completed\",\"updated_at\":1719500000,\"runs_on\":null}"),
+    ("t-old2", "{\"group_id\":\"g_demo\",\"id\":\"t-old2\",\"kind\":\"agent_task\",\"status\":\"archived\",\"title\":\"预订杭州出差行程\",\"archived_at\":1719400000,\"archived_from_status\":\"cancelled\",\"updated_at\":1719400000,\"runs_on\":null}"),
+  ]
+  answer("GET", g + "/conversations?archive=only", "{\"data\":[" + DemoExtra::without_ids(archived, self.unarchived) + "],\"has_more\":false,\"next_cursor\":null}")
+  match h.find("POST", g + "/conversations/") {
+    Some(r) =>
+      if r.req.path.ends_with("/unarchive") {
+        let id = id_after(r.req.path, "/conversations/")
+        self.unarchived.push(id)
+        answer("POST", r.req.path, "{\"group_id\":\"g_demo\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"completed\",\"title\":\"\",\"runs_on\":null}")
+      } else if r.req.path.ends_with("/archive") {
+        let id = id_after(r.req.path, "/conversations/")
+        answer("POST", r.req.path, "{\"group_id\":\"g_demo\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"archived\",\"title\":\"\",\"runs_on\":null}")
+      }
+    None => ()
+  }
+  let shares = [
+    ("t-smoke", "{\"conversation\":{\"id\":\"t-smoke\",\"title\":\"冒烟任务\"},\"shared_at\":1719990000,\"artifact_count\":2}"),
+    ("t-q4", "{\"conversation\":{\"id\":\"t-q4\",\"title\":\"整理 Q4 季度报告\"},\"shared_at\":1719900000,\"artifact_count\":0}"),
+  ]
+  answer("GET", g + "/task-shares", "{\"data\":[" + DemoExtra::without_ids(shares, self.unshared) + "],\"has_more\":false,\"next_cursor\":null}")
+  match h.find("DELETE", g + "/conversations/") {
+    Some(r) =>
+      if r.req.path.ends_with("/share") {
+        self.unshared.push(id_after(r.req.path, "/conversations/"))
+        answer("DELETE", r.req.path, "{\"revoked\":true}")
+      }
+    None => ()
+  }
+  // Briefing.
+  match h.find("PATCH", ws + "/recommendations/settings") {
+    Some(r) => {
+      let b = r.req.body.unwrap_or("")
+      if b.contains("relevanceMode") {
+        self.member = b.contains("\"member\"")
+      }
+      if b.contains("autoEnableNewSources") {
+        self.auto_sources = b.contains("true")
+      }
+      if b.contains("\"enabled\"") && !b.contains("sources") {
+        self.schedule = b.contains("true")
+      }
+      answer("PATCH", r.req.path, self.briefing())
+    }
+    None => ()
+  }
+  answer("GET", ws + "/recommendations", self.briefing())
+  // Voice: one line, a verified number and a key.
+  answer("GET", ws + "/integrations/voice", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}]}")
+  match h.find("DELETE", ws + "/voice-api-keys/") {
+    Some(r) => {
+      self.keys_gone.push(id_after(r.req.path, "/voice-api-keys/"))
+      answer("DELETE", r.req.path, "{}")
+    }
+    None => ()
+  }
+  answer("GET", ws + "/voice-api-keys", if self.keys_gone.contains("vk_demo") { "{\"data\":[]}" } else { "{\"data\":[{\"key_id\":\"vk_demo\",\"name\":\"Desk phone\",\"prefix\":\"cvk_demo\",\"status\":\"active\",\"created_at\":1719900000}]}" })
+  answer("DELETE", ws + "/integrations/voice/numbers/", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[]}")
+  // People: Kai sends requests here (a grant), Mia's Comma takes them (a target).
+  match h.find("PATCH", ws + "/task-request-grants/") {
+    Some(r) => {
+      self.grant_auto = r.req.body.unwrap_or("").contains("auto_accept")
+      answer("PATCH", r.req.path, "{}")
+    }
+    None => ()
+  }
+  if h.find("DELETE", ws + "/task-request-grants/").is_some() {
+    self.grant_on = false
+    answer("DELETE", ws + "/task-request-grants/", "{\"revoked\":true}")
+  }
+  answer("GET", ws + "/task-request-grants", self.grants())
+  answer("GET", "/v1/comma/task-request-targets?", "{\"data\":[{\"grant_id\":\"gt-mia\",\"workspace\":{\"id\":\"ws_mia\",\"name\":\"Mia's Workspace\",\"owner\":{\"id\":\"u_mia\",\"name\":\"Mia\",\"email\":\"mia@example.com\"}},\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"sent_today\":0,\"pending\":0}]}")
+  answer("POST", "/v1/comma/task-request-targets/", "{\"id\":\"rq_demo\",\"workspace\":null,\"title\":\"\",\"content\":\"\",\"status\":\"pending\",\"decline_reason\":null}")
+  moved[0]
+}
+
+fn joined_by(xs : Array[String], sep : String) -> String {
+  let b = StringBuilder::new()
+  for i, x in xs {
+    if i > 0 {
+      b.write_string(sep)
+    }
+    b.write_string(x)
+  }
+  b.to_string()
+}
+
+fn upper_ascii(s : String) -> String {
+  let b = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    b.write_byte((if c >= 0x61 && c <= 0x7A { c - 32 } else { c }).to_byte())
+  }
+  b.to_string()
+}

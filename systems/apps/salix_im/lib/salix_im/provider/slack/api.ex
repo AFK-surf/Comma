@@ -691,12 +691,12 @@ defmodule SalixIM.Provider.Slack.API do
   `conversation_replies/5`, but binds a channel-history selector without a
   caller-supplied method or URL.
   """
-  @spec conversation_history(credential(), String.t(), keyword()) ::
+  @spec conversation_history(credential(), String.t(), keyword(), keyword()) ::
           {[map()], String.t()}
           | {:ok, map(), binary(), map()}
           | {:error, atom()}
           | {:error, atom(), map()}
-  def conversation_history(token, channel, opts \\ []) do
+  def conversation_history(token, channel, opts \\ [], request_opts \\ []) do
     case Keyword.fetch(opts, :receipt) do
       {:ok, :return} ->
         observed_conversation_history(token, channel, opts)
@@ -711,7 +711,7 @@ defmodule SalixIM.Provider.Slack.API do
           |> put_field(:include_all_metadata, encode_bool(opts[:include_all_metadata]))
           |> put_field(:limit, opts[:limit])
 
-        body = get_query(token, "conversations.history", fields)
+        body = get_query(token, "conversations.history", fields, request_opts)
         {Map.get(body, "messages", []), get_in(body, ["response_metadata", "next_cursor"]) || ""}
 
       {:ok, _invalid_mode} ->

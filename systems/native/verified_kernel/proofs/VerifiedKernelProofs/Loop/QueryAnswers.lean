@@ -11,8 +11,6 @@ namespace VerifiedKernel.Session.LoopProof.QueryAnswers
 open Data
 set_option Elab.async false
 
-theorem runaway_retirement (s args : Term) :
-    Loop.queryAsk s "runaway_retirement" args = Settlement.retireRunaway s := by rfl
 theorem guard_local (s args : Term) :
     Loop.queryAsk s "guard_failure_local_settlement" args = Settlement.guardLocalSettlement s := by rfl
 theorem guard_prepare (s args : Term) :
@@ -28,8 +26,6 @@ theorem settle (s args : Term) :
     Loop.queryAsk s "settle_tool_batch" args = Settlement.batch s args := by rfl
 theorem wait_timeout (s args : Term) :
     Loop.queryAsk s "wait_timeout_event" args = Command.waitTimeout s args := by rfl
-theorem yield_events (s args : Term) :
-    Loop.queryAsk s "provider_wait_yield_events" args = StateQuery.waitYieldEvents s args := by rfl
 theorem onboarding (s args : Term) :
     Loop.queryAsk s "onboarding_settlement" args = (do
       let .tuple [results, events, router] := args | fail "function_clause"

@@ -438,6 +438,8 @@ defmodule SalixAgent.ToolPolicyTest do
 
       assert prompt =~ "Monoid (still.fail)"
       assert prompt =~ "stillfail_stations"
+      assert prompt =~ "app.youdid.wtf"
+      assert prompt =~ "im_api.internal.station_task.list"
       assert prompt =~ ~s(runs_on {"kind":"station","device_id":...})
     end
   end

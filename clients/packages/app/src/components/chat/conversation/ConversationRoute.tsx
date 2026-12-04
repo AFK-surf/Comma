@@ -8,7 +8,7 @@ import {
   useRegisterChatSidebarHost,
 } from "../../chat-sidebar/ChatSidebarContext";
 import { isMailPreviewLink, isStillfailChatLink } from "../../links/useLinkPreview";
-import { useActiveWorkspace, useFollowWorkspace } from "../../activeWorkspace";
+import { useActiveWorkspace, useWorkspacePage } from "../../activeWorkspace";
 import type { ResolvedConversationRef } from "@comma/core/chat";
 import { useConversation } from "./useConversation";
 import { ConversationView, type ConversationViewActions } from "./ConversationView";
@@ -50,7 +50,8 @@ export function ConversationRoute() {
   }, [navigate]);
   const call = useCall();
   // A Task opened from a link or a notification of another workspace of the account: the app moves there with it.
-  useFollowWorkspace(workspaceId);
+  // Switched away from it later, the page gives way to its section's list.
+  useWorkspacePage(workspaceId);
   const conversation = useConversation(workspaceId, groupId, conversationId);
   const skills = useWorkspaceSkills(workspaceId);
   const openTasksFilter = useOpenTasksFilter();

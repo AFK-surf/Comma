@@ -23,7 +23,8 @@ defmodule CommaWeb.ProactivePeriodicRetry do
     :member_identity_or_source_unavailable,
     :member_source_identity_mismatch,
     :member_source_unsupported,
-    :missing_oauth
+    :missing_oauth,
+    :reauthorization_required
   ]
 
   @reconnect_codes ~w(
@@ -130,6 +131,9 @@ defmodule CommaWeb.ProactivePeriodicRetry do
   defp permanent_source_error?({kind, 401})
        when kind in [:member_provider_http, :oauth_provider_http],
        do: true
+
+  defp permanent_source_error?({:missing_oauth, reason}) when is_binary(reason),
+    do: permanent_source_error?(reason)
 
   defp permanent_source_error?(reason) when is_binary(reason),
     do: String.contains?(reason, @reconnect_credential_errors)

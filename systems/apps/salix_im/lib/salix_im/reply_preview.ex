@@ -23,6 +23,7 @@ defmodule SalixIM.ReplyPreview do
                                  "task_status_pending",
                                  "task_worker_nudge",
                                  "task_worker_stopped",
+                                 "task_cancelled",
                                  "station_task_watch",
                                  "task_worker_watch"
                                ])
@@ -198,6 +199,21 @@ defmodule SalixIM.ReplyPreview do
   end
 
   defp target_message_id(_message), do: nil
+
+  @doc false
+  def bookkeeping_app_event?(
+        %{
+          "actor_type" => "system",
+          "kind" => "app_event",
+          "metadata" => %{"event_type" => event_type}
+        } = message
+      )
+      when is_binary(event_type) do
+    not is_map(message["platform_message"]) and
+      MapSet.member?(@hidden_app_event_types, event_type)
+  end
+
+  def bookkeeping_app_event?(_message), do: false
 
   defp hidden_message?(%{"platform_message" => %{} = _platform}), do: false
 

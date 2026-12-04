@@ -4,6 +4,7 @@ defmodule SalixIM.MailInteraction do
   @limit 128
   @max_bytes 256_000
   @stale_evict_ms 14 * 24 * 60 * 60 * 1000
+  @automatic_stale_evict_ms 3 * 24 * 60 * 60 * 1000
 
   # Two budgets per owner, each split into an ordinary pool and a reserve.
   # Automatic handoffs wake the Router with evidence; their daily cap bounds
@@ -742,13 +743,14 @@ defmodule SalixIM.MailInteraction do
   # A full store first compacts legacy finalized `last_command` payloads in place,
   # then makes room by dropping Tier-1 settled matters (handled, quiet or failed,
   # with nothing pending, no Schedule, no Task, and not actively watched) oldest
-  # first, and only if none remain drops Tier-2 stale matters untouched for at
-  # least 14 days (unlinked active matters or settled matters retaining an old
-  # task_id, excluding active watches and owned `task` matters still awaiting a
-  # `left:` leave observation). Pending, scheduled, active task-linked, watched,
-  # and recent (<14d) active matters are never dropped; when active watch lookup
-  # is `:unavailable`, eviction fails closed rather than dropping a potentially
-  # watched matter.
+  # first; if none remain, Tier-2 stale matters untouched for at least 14 days
+  # (unlinked active matters or settled matters retaining an old task_id,
+  # excluding active watches and owned `task` matters still awaiting a `left:`
+  # leave observation); and only if neither remains, Tier-3 unlinked automatic
+  # active reminders untouched for at least 3 days (never manual matters, never
+  # pending, scheduled, task-linked, watched, or awaiting-leave `task` matters).
+  # When active watch lookup is `:unavailable`, eviction fails closed across
+  # every tier rather than dropping a potentially watched matter.
   defp fit(values, key, now, protected_keys) do
     if fits?(values) do
       values
@@ -790,10 +792,20 @@ defmodule SalixIM.MailInteraction do
     if tier1 != [] or not is_integer(now) do
       tier1
     else
-      values
-      |> Enum.filter(fn {key, value} -> tier2_evictable?(key, value, now, protected_keys) end)
-      |> Enum.sort_by(fn {_key, value} -> value["changed_at"] || 0 end)
-      |> Enum.map(&elem(&1, 0))
+      tier2 =
+        values
+        |> Enum.filter(fn {key, value} -> tier2_evictable?(key, value, now, protected_keys) end)
+        |> Enum.sort_by(fn {_key, value} -> value["changed_at"] || 0 end)
+        |> Enum.map(&elem(&1, 0))
+
+      if tier2 != [] do
+        tier2
+      else
+        values
+        |> Enum.filter(fn {key, value} -> tier3_evictable?(key, value, now, protected_keys) end)
+        |> Enum.sort_by(fn {_key, value} -> value["changed_at"] || 0 end)
+        |> Enum.map(&elem(&1, 0))
+      end
     end
   end
 
@@ -817,6 +829,18 @@ defmodule SalixIM.MailInteraction do
   end
 
   defp tier2_evictable?(_key, _value, _now, _protected_keys), do: false
+
+  defp tier3_evictable?(key, value, now, protected_keys) when is_map(value) and is_integer(now) do
+    changed_at = value["changed_at"]
+
+    value["state"] == "active" and value["automatic"] == true and
+      is_nil(value["pending"]) and is_nil(value["schedule_id"]) and is_nil(value["task_id"]) and
+      not watched_entry?(key, value, protected_keys) and
+      not pending_task_leave?(value) and
+      is_integer(changed_at) and now - changed_at >= @automatic_stale_evict_ms
+  end
+
+  defp tier3_evictable?(_key, _value, _now, _protected_keys), do: false
 
   defp watched_entry?(key, _value, %MapSet{} = protected), do: MapSet.member?(protected, key)
   defp watched_entry?(_key, _value, :unavailable), do: true

@@ -1,0 +1,287 @@
+// The native iOS app's design values (clients/apps/apple), read from its source and named after it, so the phone
+// shell draws what the iOS app draws. Colours are CommaTheme's (Shared/Design/CommaTheme.swift), which follow
+// Comma's tokens: each is the comma_tokens colour CommaTheme copies, read through comma_ui so the theme and dark
+// mode follow. Type is CommaTheme's type scale: Apple's Dynamic Type styles at the default size, in the system face.
+
+import "comma_tokens"
+import "comma_ui"
+import "view"
+
+// ---- Type (CommaTheme "Type scale": UIFont.preferredFont sizes and leading at the Large content size)
+
+///|
+/// `.title3` (20 on 25): every title (page titles, the Home greeting, the sign-in title).
+pub let type_title3 : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 20.0, line: 25.0, tracking: -0.45 / 20.0 }
+
+///|
+/// `.body` (17 on 22): messages, the composer, list rows, names, buttons.
+pub let type_body : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 17.0, line: 22.0, tracking: -0.43 / 17.0 }
+
+///|
+/// `.subheadline` (15 on 20): details, descriptions, errors, section headers, pills and chips.
+pub let type_subheadline : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 15.0, line: 20.0, tracking: -0.23 / 15.0 }
+
+///|
+/// `.footnote` (13 on 18): timestamps, sender names, counts, hints.
+pub let type_footnote : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 13.0, line: 18.0, tracking: -0.08 / 13.0 }
+
+///|
+/// `.caption` (12 on 16): badges only.
+pub let type_caption : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 12.0, line: 16.0, tracking: 0.0 }
+
+///|
+/// The system face's weights (SF: regular 400, medium 500, semibold 600), not Inter's 450 regular.
+pub let weight_regular : Int = 400
+
+///|
+/// SF medium.
+pub let weight_medium : Int = 500
+
+///|
+/// SF semibold (`.headline`, titles, section headers).
+pub let weight_semibold : Int = 600
+
+///|
+/// Words in an iOS type `role` at `weight`.
+pub fn look(role : comma_tokens::TypeRole, weight~ : Int = weight_regular, wrap~ : Bool = false, max_lines~ : Int = 0) -> view::WordsLook {
+  comma_ui::words_in(role, weight~, wrap~, max_lines~)
+}
+
+// ---- Colours (CommaTheme)
+
+///|
+/// `bgPrimary`: the page.
+pub fn page() -> Int64 {
+  comma_ui::colors().bg_primary
+}
+
+///|
+/// `textPrimary`.
+pub fn ink_primary() -> Int64 {
+  comma_ui::colors().text_primary
+}
+
+///|
+/// `textSecondary`.
+pub fn ink_secondary() -> Int64 {
+  comma_ui::colors().text_secondary
+}
+
+///|
+/// `textTertiary`.
+pub fn ink_tertiary() -> Int64 {
+  comma_ui::colors().text_tertiary
+}
+
+///|
+/// `textQuaternary`: section headers and captions. Light is darker than the desktop's gray-500 (#7F8286, 3.9:1 on
+/// white) so 15pt semibold headers reach 4.5:1: CommaTheme's #6F7276; dark is the desktop's.
+pub fn ink_quaternary() -> Int64 {
+  if comma_ui::is_dark() { comma_ui::colors().text_quaternary } else { 0x6F7276FFL }
+}
+
+///|
+/// `textPlaceholder`.
+pub fn ink_placeholder() -> Int64 {
+  comma_ui::colors().text_placeholder
+}
+
+///|
+/// `borderPrimary`.
+pub fn border() -> Int64 {
+  comma_ui::colors().border_primary
+}
+
+///|
+/// `brandSolid`: the primary button, Send, the unread dot.
+pub fn brand() -> Int64 {
+  comma_ui::colors().bg_brand_solid
+}
+
+///|
+/// `errorPrimary`.
+pub fn error() -> Int64 {
+  comma_ui::colors().text_error_primary
+}
+
+///|
+/// `bgTertiary`: a grouped surface (GroupedSurface.surface) and a filled text field.
+pub fn surface() -> Int64 {
+  comma_ui::colors().bg_tertiary
+}
+
+///|
+/// `bgDisabled`: a filled code cell, a disabled primary button.
+pub fn disabled() -> Int64 {
+  comma_ui::colors().bg_disabled
+}
+
+///|
+/// `cardPrimary`: a platform card (#FFFFFF / #18191B).
+pub fn card() -> Int64 {
+  comma_ui::colors().bg_popup_primary
+}
+
+///|
+/// `glassOverPage`: what the system's glass shows over the page, as the tab bar draws its circles (gray-50 light,
+/// gray-700 dark): the floating controls' fill where glass is drawn solid (Reduce Transparency, a host without it).
+pub fn glass() -> Int64 {
+  let c = comma_ui::colors()
+  if comma_ui::is_dark() { c.bg_quaternary } else { c.bg_secondary }
+}
+
+///|
+/// `sidebarItem`: a pressed task row.
+pub fn row_pressed() -> Int64 {
+  comma_ui::colors().sidebar_bg_item
+}
+
+///|
+/// `bubbleAssistant`: an agent's bubble (the desktop's markdown message ground).
+pub fn bubble_agent() -> Int64 {
+  comma_ui::colors().markdown_bg_message
+}
+
+///|
+/// GroupedSurface.ink: a pressed grouped row (textPrimary at 6%).
+pub fn surface_ink() -> Int64 {
+  comma_ui::alpha(ink_primary(), 0.06)
+}
+
+///|
+/// GlassTabBar `nativePillFill`: the resting selection pill (black 7.2% light, 48% dark).
+pub fn tab_pill() -> Int64 {
+  if comma_ui::is_dark() { 0x0000007AL } else { 0x00000012L }
+}
+
+// ---- Metrics
+
+///|
+/// A touch target's least side (HIG; every row and button of the app keeps it).
+pub let touch : Double = 44.0
+
+///|
+/// GlassTabBar.Metrics: the bottom bar's height, its margin from the screen's sides and foot, the inset of its slots,
+/// a slot's width, the gap to the router's circle, a glyph's side, the resting lens (76 × 54) and the slot stride's
+/// upper bound.
+pub let tab_bar_height : Double = 62.0
+
+///|
+/// GlassTabBar.Metrics.margin.
+pub let tab_bar_margin : Double = 21.0
+
+///|
+/// GlassTabBar.Metrics.inset.
+pub let tab_bar_inset : Double = 4.0
+
+///|
+/// GlassTabBar.Metrics.itemWidth.
+pub let tab_item_width : Double = 76.0
+
+///|
+/// GlassTabBar.Metrics.accessoryGap.
+pub let tab_accessory_gap : Double = 8.0
+
+///|
+/// GlassTabBar.Metrics.glyph.
+pub let tab_glyph : Double = 24.0
+
+///|
+/// GlassTabBar.Metrics.restLens height (the pill is 76 × 54).
+pub let tab_lens_height : Double = 54.0
+
+///|
+/// GlassTabBar.Metrics.maxStride: slots never stand further apart than this.
+pub let tab_max_stride : Double = 76.0
+
+///|
+/// RouterCircleOverlay.markSide: the Comma mark in the router's circle.
+pub let router_mark : Double = 26.0
+
+///|
+/// TabOverflowMenuView.Metrics: a menu row's height and the panel's padding.
+pub let menu_row : Double = 48.0
+
+///|
+/// TabOverflowMenuView.Metrics.menuPadding.
+pub let menu_padding : Double = 8.0
+
+///|
+/// The room the bottom bar takes from a page under it (GlassTabBar `contentInsets`: from the bar's top to the screen's
+/// foot).
+pub fn tab_bar_room() -> Double {
+  tab_bar_margin + tab_bar_height
+}
+
+///|
+/// A navigation bar's height under the status bar (UINavigationBar inline).
+pub let nav_bar_height : Double = 44.0
+
+///|
+/// GroupedSurface: a row's side inset, the page margin, a row's least height, the group's corner radius.
+pub let grouped_inset : Double = 14.0
+
+///|
+/// GroupedSurface.margin.
+pub let grouped_margin : Double = 16.0
+
+///|
+/// GroupedSurface.rowHeight.
+pub let grouped_row : Double = 50.0
+
+///|
+/// GroupedSurface.radius.
+pub let grouped_radius : Double = 24.0
+
+///|
+/// SettingsPage: sections 24 apart, 8 from the bar, 24 at the foot.
+pub let settings_gap : Double = 24.0
+
+///|
+/// TaskStatusSwitcher.height (and HomeView.switcherGap over the bar).
+pub let switcher_height : Double = 48.0
+
+///|
+/// HomeView.switcherGap: between the status switcher and the tab bar.
+pub let switcher_gap : Double = 12.0
+
+///|
+/// The status switcher's inset (TaskStatusSwitcher.inset) and a folded segment's width.
+pub let switcher_inset : Double = 4.0
+
+///|
+/// TaskStatusSwitcher: a folded segment is its glyph's 36 wide.
+pub let switcher_segment : Double = 36.0
+
+///|
+/// AttentionDot.size: the unread dot.
+pub let dot : Double = 8.0
+
+///|
+/// The app's page side margin for words (HomeHeader, section headers, day headers: 20).
+pub let page_margin : Double = 20.0
+
+///|
+/// CommaTheme.bubbleRadius.
+pub let bubble_radius : Double = 20.0
+
+///|
+/// CommaTheme.avatarGutter: a 16pt mark with 4pt margin, plus spacing-md.
+pub let avatar_gutter : Double = 32.0
+
+///|
+/// TaskDockViewController.barHeight: the Task sheet's head.
+pub let task_bar_height : Double = 60.0
+
+///|
+/// PlatformCard: a card's width and corner radius, and its floor height.
+pub let platform_card_width : Double = 160.0
+
+///|
+/// PlatformCard.radius.
+pub let platform_card_radius : Double = 20.0
+
+///|
+/// PlatformCard's floor height at the standard text size: its `minHeight` (104, scaled with `.body`), capped by
+/// `tallestFloor` (140) only at larger sizes.
+pub let platform_card_floor : Double = 104.0

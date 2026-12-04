@@ -254,14 +254,16 @@ function demoAuditRows(params: URLSearchParams): BillingAudit["items"] {
     const swarm =
       index % 3 === 0 ? null : billingDemoSwarms[index % billingDemoSwarms.length]!;
     const charged = (12 - index) * 750_000;
+    // A Swarm Task names no member: it is the org's own.
+    const member = swarm && index % 4 === 1 ? null : person;
     return {
       id: `usage_${index}`,
       inserted_at: postedAt(index + 1),
       source: swarm ? "swarm" : "team_workspace",
       source_key: `charge_${index}`,
-      member_user_id: person.id,
-      member_name: person.name,
-      member_email: person.email,
+      member_user_id: member?.id ?? null,
+      member_name: member?.name ?? null,
+      member_email: member?.email ?? null,
       project_id: swarm?.id ?? null,
       swarm_name: swarm?.name ?? null,
       resource_kind: "llm",
@@ -320,6 +322,10 @@ function billingDemoAudit(params: URLSearchParams): BillingAudit {
       return first ? [{ ...first, ...totals(group) }] : [];
     });
   const source = params.get("source");
+  // No range asked for: the org's current billing period, started 16 days ago.
+  const asked = params.has("from") || params.has("to");
+  const from = params.get("from") ?? (asked ? postedAt(30 * 24) : postedAt(16 * 24));
+  const to = params.get("to") ?? (asked ? postedAt(0) : postedAt(-14 * 24));
   return {
     items: rows.slice(cursor, end),
     next_cursor: end < rows.length ? String(end) : null,
@@ -332,8 +338,8 @@ function billingDemoAudit(params: URLSearchParams): BillingAudit {
       has_more: { by_member: false, by_swarm: false, by_model: false },
     },
     filters: {
-      from: params.get("from") ?? postedAt(30 * 24),
-      to: params.get("to") ?? postedAt(0),
+      from,
+      to,
       source: source === "team_workspace" || source === "swarm" ? source : "all",
       member_user_id: params.get("member_user_id"),
       project_id: params.get("project_id"),
@@ -342,5 +348,8 @@ function billingDemoAudit(params: URLSearchParams): BillingAudit {
       resource_kind: params.get("resource_kind"),
       limit,
     },
+    period_kind: asked ? "custom" : "billing_period",
+    period_start: from,
+    period_end: to,
   };
 }

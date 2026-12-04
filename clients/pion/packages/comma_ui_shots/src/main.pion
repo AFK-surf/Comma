@@ -1,0 +1,283 @@
+// comma_ui's and comma_app's pictures, drawn offscreen by Invar's native renderer (`film::picture`: Metal on macOS,
+// EGL/GLES3 on Linux): the gallery (and each floating part open), the shell specimen, and the app's pages on the
+// fixture data (named as the React parity baselines are: 01-login-desktop, 02-home-1440x900, 02-home-1024x700,
+// 03-chat-1440x900, 04-tasks-list, 04-tasks-detail, 05-inbox, 05-inbox-conversation, 06-settings-{general,appearance,
+// models}), and the surfaces with no React baseline (08 palette, 09 Chat Sidebar and cards, 10 Drive, 11 Plugins, 12
+// Apps, 13 People, 14 the account menu open over Home, 16 Home at this device's Large and Small font sizes), light and
+// dark, at 2x.
+//
+//   COMMA_SHOTS=<dir>      where the PNGs go (default "shots")
+//   COMMA_SHOTS_FONT=<ttf> Inter, registered as the UI face (Comma's font: packages/ui/src/fonts/InterVariable.woff2)
+//   COMMA_SHOTS_MONO=<ttf> Geist Mono, the code face
+//   COMMA_SHOTS_ONLY=<a,b> only the pictures whose names start with one of these
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "host"
+import "hostapi"
+import "ui"
+import "view"
+
+fn main() -> Int {
+  host::install()
+  let dir = if ui::env("COMMA_SHOTS") == "" { "shots" } else { ui::env("COMMA_SHOTS") }
+  let font = ui::env("COMMA_SHOTS_FONT")
+  if font != "" {
+    let _ = ui::face_add(hostapi::face_ui, font, weight=0)
+  }
+  let mono = ui::env("COMMA_SHOTS_MONO")
+  if mono != "" {
+    let _ = ui::face_add(hostapi::face_code, mono, weight=0)
+  }
+  // (a dialog's panel and a toast fade in over the page's words as Comma's do (dialog-enter, toast-enter): those
+  // pairs are the motion itself, and the command palette's list and preview fading in over Home's deck add theirs; the
+  // pictures are taken once it has settled)
+  ui::words_over_known([("", 8)])
+  let only : Array[String] = []
+  if ui::env("COMMA_SHOTS_ONLY") != "" {
+    for part in ui::env("COMMA_SHOTS_ONLY").split(",") {
+      only.push(part)
+    }
+  }
+  let wanted = fn(name : String) -> Bool {
+    if only.length() == 0 {
+      return true
+    }
+    for o in only {
+      if name.starts_with(o) {
+        return true
+      }
+    }
+    false
+  }
+  let mut failed = 0
+  let shots : Array[(String, comma_ui::GalleryOpen)] = [
+    ("gallery", comma_ui::GalleryOpen::Nothing),
+    ("gallery-tooltip", comma_ui::GalleryOpen::Tooltip),
+    ("gallery-menu", comma_ui::GalleryOpen::Menu),
+    ("gallery-dialog", comma_ui::GalleryOpen::Dialog),
+    ("gallery-toast", comma_ui::GalleryOpen::Toast),
+    ("gallery-popup", comma_ui::GalleryOpen::Popup),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    for s in shots {
+      let (name, open) = s
+      if !wanted("\{name}-\{mode}") {
+        continue
+      }
+      comma_ui::set_dark(Some(dark))
+      let path = "\{dir}/\{name}-\{mode}.png"
+      // (the toast is the real Toaster's, shown by pressing the gallery's "Show toast" as a person would)
+      let script = if open == comma_ui::GalleryOpen::Toast { "tap Show toast\nwait 600" } else { "" }
+      let ok = film::picture(fn(root : view::View) { comma_ui::gallery_page(root, open=open) }, path=path, w=1440.0, h=900.0, scale=2.0, dark=dark, script=script, at=1500.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+    if !wanted("shell-\{mode}") {
+      continue
+    }
+    comma_ui::set_dark(Some(dark))
+    let path = "\{dir}/shell-\{mode}.png"
+    let ok = film::picture(fn(root : view::View) { comma_ui::shell_page(root) }, path=path, w=1440.0, h=900.0, scale=2.0, dark=dark, at=1500.0, theme=comma_ui::ui_theme)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok {
+      failed += 1
+    }
+  }
+  // (the app's pages: each a model on the fixture data at its route, as the baselines' scripted stand-in shows it; the
+  // pages past 06 have no React baseline and are named for what they show)
+  let pages : Array[(String, Double, Double, Int)] = [
+    ("01-login-desktop", 1440.0, 900.0, 0),
+    ("02-home-1440x900", 1440.0, 900.0, 1),
+    ("02-home-1024x700", 1024.0, 700.0, 1),
+    ("03-chat-1440x900", 1440.0, 900.0, 2),
+    ("04-tasks-list", 1440.0, 900.0, 3),
+    ("04-tasks-detail", 1440.0, 900.0, 4),
+    ("05-inbox", 1440.0, 900.0, 10),
+    ("05-inbox-conversation", 1440.0, 900.0, 11),
+    ("06-settings-general", 1440.0, 900.0, 5),
+    ("06-settings-appearance", 1440.0, 900.0, 6),
+    ("06-settings-models", 1440.0, 900.0, 7),
+    ("06-settings-appearance-studio", 1440.0, 900.0, 8),
+    ("08-palette", 1440.0, 900.0, 12),
+    ("08-palette-typed", 1440.0, 900.0, 13),
+    ("09-chat-sidebar-cards", 1440.0, 900.0, 14),
+    ("09-chat-sidebar-workers", 1440.0, 900.0, 15),
+    ("09-chat-cards-answered", 1440.0, 900.0, 16),
+    ("10-drive-markdown", 1440.0, 900.0, 17),
+    ("10-drive-code", 1440.0, 900.0, 18),
+    ("10-drive-image-grid", 1440.0, 900.0, 19),
+    ("10-drive-pdf", 1440.0, 900.0, 20),
+    ("10-drive-image", 1440.0, 900.0, 26),
+    ("10-drive-office-docx", 1440.0, 900.0, 27),
+    ("10-drive-office-xlsx", 1440.0, 900.0, 28),
+    ("10-drive-office-pptx", 1440.0, 900.0, 29),
+    ("10-drive-filter-transfers", 1440.0, 900.0, 30),
+    ("15-chat-attachments", 1440.0, 900.0, 31),
+    ("09-chat-sidebar-browser", 1440.0, 900.0, 32),
+    ("11-plugins", 1440.0, 900.0, 21),
+    ("11-plugins-detail", 1440.0, 900.0, 22),
+    ("12-apps", 1440.0, 900.0, 23),
+    ("12-apps-run", 1440.0, 900.0, 24),
+    ("13-people", 1440.0, 900.0, 25),
+    ("14-account-menu", 1440.0, 900.0, 1),
+    // (this device's Font size: Home at Large and at Small, beside 02-home-1440x900 at Default)
+    ("16-home-font-large", 1440.0, 900.0, 33),
+    ("16-home-font-small", 1440.0, 900.0, 34),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    for p in pages {
+      let (name, w, h, which) = p
+      if !wanted("\{name}-\{mode}") {
+        continue
+      }
+      comma_ui::set_dark(Some(dark))
+      let path = "\{dir}/\{name}-\{mode}.png"
+      // (the account menu opened from the rail's workspace switcher, as a person would: a floating part of the frame)
+      let script = if name == "14-account-menu" { "tap SW\nwait 600" } else { "" }
+      let ok = film::picture(fn(root : view::View) { app_page(root, which, w, h) }, path=path, w=w, h=h, scale=2.0, dark=dark, script=script, at=1500.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  if failed > 0 { 1 } else { 0 }
+}
+
+// (page `which` of the list above in `root`, a window `w` × `h`)
+fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let route = match which {
+    0 => comma_app_state::Route::Login
+    3 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
+    4 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
+    10 => comma_app_state::Route::Place(comma_app_state::Nav::Inbox)
+    11 => comma_app_state::Route::InboxOpen("t-smoke")
+    17 | 18 | 19 | 20 | 26 | 27 | 28 | 29 | 30 => comma_app_state::Route::Place(comma_app_state::Nav::Drive)
+    21 | 22 => comma_app_state::Route::Place(comma_app_state::Nav::Plugins)
+    23 | 24 => comma_app_state::Route::Place(comma_app_state::Nav::Apps)
+    25 => comma_app_state::Route::Place(comma_app_state::Nav::People)
+    14 | 15 | 16 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
+    _ => comma_app_state::Route::Home
+  }
+  let chat = match which {
+    2 | 31 => comma_app_state::fixture_home_chat()
+    _ => []
+  }
+  // (the cards' pictures: the smoke task's conversation is the one with the agent's cards)
+  let threads = match which {
+    14 | 15 | 16 => [("t-smoke", comma_app_state::fixture_card_chat())]
+    _ => comma_app_state::fixture_threads()
+  }
+  // (the Inbox baselines: the stand-in's clock then (561 days on), the review read once opened)
+  let inbox = which == 10 || which == 11
+  // (the reports folder's workbook and presentation beside the fixture's files)
+  let files = comma_app_state::fixture_files()
+  files.push(comma_app_state::DriveFile::{ id: "f-revenue", space: "s-smoke", path: ["reports"], name: "revenue.xlsx", folder: false, size: 8192L, modified_ms: comma_app_state::fixture_now_ms - 90000000L, versions: 1, kind: comma_app_state::FileKind::KindOffice, body: "" })
+  files.push(comma_app_state::DriveFile::{ id: "f-deck", space: "s-smoke", path: ["reports"], name: "release-plan.pptx", folder: false, size: 24576L, modified_ms: comma_app_state::fixture_now_ms - 95000000L, versions: 1, kind: comma_app_state::FileKind::KindOffice, body: "" })
+  let m = comma_app_state::AppModel::new(
+    route=route,
+    files=files,
+    w=w,
+    h=h,
+    chat=chat,
+    threads=threads,
+    platform=comma_app_state::Platform::Linux,
+    clock=if inbox { comma_app_state::parity_clock_ms } else { comma_app_state::fixture_now_ms },
+    unread=if which == 11 { [] } else { ["t-smoke"] },
+  )
+  match which {
+    5 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General)) }
+    6 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance)) }
+    7 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models)) }
+    8 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+      let _ = m.dispatch(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ hue: 145.0, chroma: 0.08, lightness: 0.5, scheme: comma_app_state::Scheme::System }))
+    }
+    12 => { let _ = m.dispatch(comma_app_state::AppAction::OpenPalette) }
+    13 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenPalette)
+      let _ = m.dispatch(comma_app_state::AppAction::PaletteType("go"))
+      let _ = m.dispatch(comma_app_state::AppAction::PaletteMove(1, 9))
+    }
+    14 => { let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Context)) }
+    15 => {
+      let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Workers))
+      let _ = m.dispatch(comma_app_state::AppAction::ResizeSidebar(360.0))
+    }
+    16 => {
+      let _ = m.dispatch(comma_app_state::AppAction::CardPick("q-ship", "staged"))
+      let _ = m.dispatch(comma_app_state::AppAction::CardSubmit(comma_app_state::sample_question))
+      let _ = m.dispatch(comma_app_state::AppAction::CardType("r-linear", "key", "lin_api_x"))
+      let _ = m.dispatch(comma_app_state::AppAction::CardSubmit(comma_app_state::sample_request))
+      let _ = m.dispatch(comma_app_state::AppAction::CardPick("o-trip", "h2"))
+      let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+    }
+    17 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-brief"))) }
+    18 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-greet"))) }
+    19 => {
+      let _ = m.dispatch(comma_app_state::AppAction::SetDriveView(comma_app_state::DriveView::DriveGrid))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-shot")))
+    }
+    20 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-plan"))) }
+    22 => { let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("slack"))) }
+    23 => { let _ = m.dispatch(comma_app_state::AppAction::SetAppsView(comma_app_state::AppsView::Gallery)) }
+    24 => { let _ = m.dispatch(comma_app_state::AppAction::RunApp(Some("a-standup"))) }
+    25 => { let _ = m.dispatch(comma_app_state::AppAction::OpenPerson(Some("p-kai"))) }
+    26 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-shot"))) }
+    27 | 28 | 29 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenDrivePath(["reports"]))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some(if which == 27 { "f-q4" } else if which == 28 { "f-revenue" } else { "f-deck" })))
+    }
+    30 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterDocuments)))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("f-brief")))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickUpload, [comma_app_state::PickedFile::{ name: "roadmap.key", size: 2400000L }])))
+      let ids = { let out : Array[Int] = []; for t in m.ui.transfers.get() { out.push(t.id) }; out }
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(ids[0], comma_app_state::TransferStage::Moved("Saved to Downloads"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(ids[1], comma_app_state::TransferStage::Refused("This Drive is read-only here: Agents publish files into it"))))
+    }
+    31 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [comma_app_state::PickedFile::{ name: "launch-checklist.pdf", size: 182000L }, comma_app_state::PickedFile::{ name: "screen.png", size: 286720L }])))
+      let a = m.ui.attachments.get()
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(a[0].id, comma_app_state::AttachStage::Attached("/uploads/x-launch-checklist.pdf"))))
+    }
+    33 | 34 => { let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", if which == 33 { "large" } else { "small" })))) }
+    32 => {
+      let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("example.com")))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("docs.comma.surf/guide")))
+    }
+    _ => ()
+  }
+  // (the files' bytes the previews draw: the made-up samples)
+  comma_app::set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] {
+    if id == "f-shot" {
+      Some(Ok(comma_app::sample_png()))
+    } else if id == "f-q4" {
+      Some(Ok(comma_app::sample_docx()))
+    } else if id == "f-revenue" {
+      Some(Ok(comma_app::sample_xlsx()))
+    } else if id == "f-deck" {
+      Some(Ok(comma_app::sample_pptx()))
+    } else {
+      None
+    }
+  }))
+  if comma_ui::is_dark() && which != 8 {
+    // (the baselines' dark pictures pick the Dark theme in Settings)
+    let _ = m.dispatch(comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Dark))
+  }
+  if which == 8 {
+    comma_ui::set_theme(Some(m.studio.get().theme()))
+  } else {
+    comma_ui::set_theme(None)
+  }
+  comma_app::app_root(root, m)
+}

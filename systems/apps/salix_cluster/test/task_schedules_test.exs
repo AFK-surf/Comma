@@ -1521,7 +1521,11 @@ defmodule SalixCluster.TaskSchedulesTest do
     assert {:ok, messages} =
              Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 10)
 
-    assert length(messages) == 1
+    scheduled_messages =
+      Enum.filter(messages, &get_in(&1, ["metadata", "task_schedule", "scheduled_for"]))
+
+    assert scheduled_messages == []
+    assert Enum.any?(messages, &(get_in(&1, ["metadata", "message_type"]) == "task_cancelled"))
   end
 
   test "a Task that is not active keeps its Schedule and fires again once active", %{

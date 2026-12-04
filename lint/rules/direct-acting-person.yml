@@ -1,0 +1,44 @@
+id: direct-acting-person
+language: elixir
+severity: error
+message: "A tool context carries who a call acts for only under :acting, written by ToolCallProvenance and read through SalixStore.ActingPerson."
+note: |
+  An activation can hold several people. ToolCallProvenance.bind_person binds
+  each call first, to one person, to the activation's one non-person source,
+  to `:unnamed` (several people wait, none named) or to `:none`, and writes
+  only `:acting`. Tool contexts carry no `trusted_origin` and no singular
+  `source_message_id`: such a key could name a person the call does not act
+  for. Read the binding with:
+  SalixStore.ActingPerson.origin(ctx)             -> the bound origin or nil
+  SalixStore.ActingPerson.origin!(ctx)            -> raises the guidance on :unnamed
+  SalixStore.ActingPerson.source_message_id(ctx)  -> the bound request or nil
+  SalixStore.ActingPerson.get(ctx)                -> the whole binding
+  Bind a context with ToolCallProvenance.act_for/3 or put_acting/2.
+  See docs/agent-runtime.md#activation-sources.
+rule:
+  any:
+    - pattern: $C[:trusted_origin]
+    - pattern: $C["trusted_origin"]
+    - pattern: $C.trusted_origin
+    - pattern: $C[:source_message_id]
+    - pattern: $C["source_message_id"]
+    - pattern: Map.get($C, $K)
+    - pattern: Map.get($C, $K, $D)
+    - pattern: Map.fetch($C, $K)
+    - pattern: Map.fetch!($C, $K)
+    - pattern: Map.put($C, $K, $V)
+    - pattern: Map.put_new($C, $K, $V)
+    - pattern: get_in($C, [$K | $_])
+    - pattern: get_in($C, [$K, $$$_])
+    - pattern: $C |> Map.get($K)
+    - pattern: $C |> Map.get($K, $D)
+    - pattern: $C |> Map.put($K, $V)
+constraints:
+  C: { regex: '^(ctx|context|call_ctx|tool_ctx|tool_context|provider_context|scope_ctx)$' }
+  K: { regex: '^(:trusted_origin|"trusted_origin"|:source_message_id|"source_message_id"|:acting|"acting")$' }
+files:
+  - systems/apps/*/lib/**/*.ex
+ignores:
+  # The accessor and the binding itself.
+  - systems/apps/salix_store/lib/salix_store/acting_person.ex
+  - systems/apps/salix_agent/lib/salix_agent/tool_call_provenance.ex

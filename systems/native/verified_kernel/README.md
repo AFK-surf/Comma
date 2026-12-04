@@ -59,8 +59,8 @@ A record carries the message id it was built at. The kernel requests a new recor
 
 The loop owns stale-response steering, model failure and context-overflow recovery, final output,
 `end_turn` classification, tool turns, result settlement, continuation, guard parking, and the runtime
-failure notice. It also owns the activation decision: the Router check, the provider-wait yield, the
-wait extension, and the retry timer. Salix schedules durable waits from its PG due fields.
+failure notice. It also owns the activation decision: the wait extension and the retry timer. A wait
+never yields to queued input: the input joins the activation and wakes it. Salix schedules durable waits from its PG due fields.
 The tool turn advances the proven `AgentLoop.Round`
 machine, so the intent commits before tools run and results commit before the round continues.
 The host keeps provider formatting, tool contexts, tool execution, the workspace commit, and the
@@ -92,17 +92,17 @@ It also proves that each commit, dispatch, and write comes from a listed source 
 
 | Property | Main theorems | Result |
 | --- | --- | --- |
-| A. No false completion | `DischargeFrame.project_discharge_source`, `Discharge.loop_chain_discharge_justified`, `failed_send_keeps_turn_open` | Only `ack` and `provider_reply_obligation_resolved` events move the ACK or remove an obligation. Each such event in a loop commit has a named `Justified` reason. `Settlement.terminal` settles nothing for a non-terminal send result. The reasons listed below can still settle. |
+| A. No false completion | `DischargeFrame.project_discharge_source`, `Discharge.ack_lands_closed`, `Discharge.loop_chain_discharge_justified` | Only `ack` and `provider_reply_obligation_resolved` events move the ACK or remove an entry of the activation source ledger (`activation_sources`). An ACK moves the watermark only when no open entry is at or below it: every person of the acknowledged activation has an outcome and no Task card is owed. Each such event in a loop commit has a named `Justified` reason: `host`, `closed` (an ACK), or `outcome` (an entry's outcome that the kernel records). |
 | B. Recorded, non-duplicated dispatch | `Dispatch.dispatch_after_durable_intent`, `notice_after_durable_record`, `speculative_dispatch`, `dispatch_at_most_once`, `round_refines`, `dispatch_once_per_round` | Over the host model in `Host.lean`, each non-speculative dispatch follows a durable commit of its record, and dispatch is at most once for each `aid`. The only exception is a speculative dispatch whose durable fence failed. |
-| C. Bounded work | `WaitBudget.wait_extension_budget`, `ActivationChain.activation_chain_bounded`, `RequestBound.requests_le_grants`, `TerminalTail.local_settlement_stops_continuation`, `TerminalTail.failureAck_final`, `RoundBudget.failureAck_keeps_rounds`, `RequestBound.requests_not_bounded` | Wait extensions stay within the ceiling. An activation chain is linear in outside writes. On the host model, each model request needs a granted activation, so requests do not exceed grants. A local settlement or a runaway retirement stops continuation unless a Task card fences its ACK. A retryable failure does not ACK a source that no failure notice reached. The loop's failure ACK keeps the stored round count. The bound on model requests for each credit is false on the host model, because the model leaves some host answers free. `Budget.lean` lists the host contracts that a proof needs. |
-| D. Accepted work | `HostEvents.host_events_raw_ordinary`, `WorkEmbedding.loop_commit_ordinary`, `loop_write_ordinary`, `activation_write_staged`, `loop_commit_run` | Every loop commit and yield write is a `RawOrdinaryBatch`. A loop commit extends a `NativeProductRun`, so `NativeProductRun.refinement` applies. |
+| C. Bounded work | `WaitBudget.wait_extension_budget`, `ActivationChain.activation_chain_bounded`, `RequestBound.requests_le_grants`, `TerminalTail.local_settlement_stops_continuation`, `TerminalTail.failureAck_final`, `RoundBudget.failureAck_keeps_rounds`, `RequestBound.requests_not_bounded` | Wait extensions stay within the ceiling. An activation chain is linear in outside writes. On the host model, each model request needs a granted activation, so requests do not exceed grants. A local settlement (a runaway's too) stops continuation unless an open ledger entry fences its ACK. A retryable failure does not ACK a source that no failure notice reached. The loop's failure ACK keeps the stored round count. The bound on model requests for each credit is false on the host model, because the model leaves some host answers free. `Budget.lean` lists the host contracts that a proof needs. |
+| D. Accepted work | `HostEvents.host_events_raw_ordinary`, `WorkEmbedding.loop_commit_ordinary`, `loop_write_ordinary`, `activation_write_staged`, `loop_commit_run` | Every loop commit is a `RawOrdinaryBatch` (no loop step writes outside a commit). A loop commit extends a `NativeProductRun`, so `NativeProductRun.refinement` applies. |
 
 These theorems are conditional. Their hypotheses state these external assumptions:
 
 - The host applies a commit to the state that the step read, and runs later effects only after the commit succeeds (H1).
 - The host returns the loop machine unchanged (`LoopChain`). The wait-timeout commit uses the event that the machine carries.
 - Host answers match their requests (H2). A built record has an integer `base ≤ aid` and carries the assistant event for its calls.
-- The kernel does not check an `ack` or an obligation resolution that the host builds in a record or in tool results. `Justified.host` names this trust.
+- The kernel does not check an `ack` or a ledger resolution that the host builds in a record or in tool results. `Justified.host` names this trust. The reducer still applies its ledger fence to every ACK.
 - On the model-failure path, the ACK watermark `id_snapshot - 1` is the view of the model request (H3).
 - The host dispatches speculatively only read-only calls (H4).
 
@@ -128,27 +128,23 @@ The actor keeps a waiting driver with its model call, and continues it when the 
 The restart, activation, command-driver, and revision-fence proofs do not call these queries, and treat their answers as host data.
 Runtime tests cover the queries. No theorem covers them.
 
-These reasons can clear a reply obligation or advance the ACK without a visible reply:
+These outcomes let a ledger entry close without a visible reply. The ACK still waits for every entry:
 
-| Reason | Contract |
+| Outcome | Contract |
 | --- | --- |
-| Runaway retirement | `docs/agent-runtime.md` guards: a fenced commit abandons replies and ACKs its transcript. The retirement closes the turn (`terminal_reply_ack_hwm`). |
-| Local disposition | `docs/agent-runtime.md`: failures without a safe notification path retire locally. The disposition closes the turn. |
-| Model failure without a destination | `llmFailureAck`: only a final failure with no pending send ACKs. A retryable failure keeps the source for retries or one notice. |
-| `end_turn` without a reply | `docs/tools-integrations.md#ownership-and-failure`: a plain reply target is advisory. Only Task cards fence the ACK. |
-| Silent background `end_turn` | During a repair phase with no blocking obligation, `end_turn` with `outcome: done`, `no_reply: true` and no reply settles cleanly when every origin of every wakeable message in the open activation is a Router Loop or schedule run, or an `internal` `system` handoff. A person, an `agent` sender, an `agent_task` conversation, `provider_system` input, or a missing origin keeps the repair. |
-| Exhausted repair | The repair budget is bounded. The session records `visible_reply_repair_exhausted`. |
-| Provider-wait yield | `docs/agent-runtime.md`: a Router wait yields to queued human input. |
-| Onboarding after a failed send or an exhausted guard | Channel welcomes are optional. |
-| Failure notice with an unknown outcome | No blind retry of an ambiguous send. |
-| Host-built `finish_tool_batch` ACKs | The kernel query computes them. The host relays them (`Justified.host`). |
+| `declined` | `end_turn` with `no_reply: true` names the requests it leaves without a reply (`declined_source_message_ids`); only those close, and other requests of the same entry stay open. A bare `no_reply` names the only waiting entry. `activation_sources_declined` records the decision. |
+| `notified` | A stopped activation (model failure, guard, runaway, exhausted visible-reply repair, `blocked`) sends each person with a destination one runtime notice (`guardPrepare`, `guardSettlement`). A notice with an unknown delivery still counts: no blind retry of an ambiguous send. |
+| `unreachable` | A person of a stopped activation without a reply destination (`guardLocalSettlement`, `prepareEvents`, `guardSettlement`; after a model failure too). |
+| `external_runtime` | An external runtime's turn took the request (`external_ack_events`, before its ACK); that runtime answers its people. |
+| `abandoned` | An owed Task card of a stopped activation. |
+| `awaiting_person` | A delivered interactive Telegram prompt; the answer reopens the entry (`answers_prompt`). |
+| `handed_off` | A successful `task.create` names the person's source, or the only person when it names none. |
+
+Other ACK paths: a silent `end_turn` in a background-only activation during a repair phase, an exhausted repair with nobody waiting, a scheduled-task failure the repair contained, a recovered pending reply (`abort_pending_reply`), the channel welcome, and host-built `finish_tool_batch` ACKs (`Justified.host`). The ledger fence applies to all of them. An ACK the fence holds back leaves the entry open, which keeps the Session's `provider_reply_obligation` work, so the loop runs again for that person; an exhausted repair with people waiting is a stopped activation (`failureReason` `repair`), so the guard notice reaches each of them.
 
 `runtime_failure_disposed` and `runtime_runaway_retired` set `terminal_reply_ack_hwm`, so the tool-result tail waits for new input or a new result.
 
-`StoredObligations.kernel_session_blocking_agree` proves that `obligationBlocking` and `blockingObligationCount` agree on every `KernelSession` state.
-Such a state is created, forked, or loaded from a snapshot without a binary-keyed obligation field, followed by any batch.
-A snapshot persisted from a `KernelSession` state satisfies the load condition (`snapshot_absent`).
-The `open` and `admit` entry points install a host map without normalization. Their state reaches the loop only after persist and load.
+`Discharge.blocking_agree` proves that `obligationBlocking` and `blockingObligationCount` agree on every Session: every open ledger entry counts in both.
 
 A speculative dispatch can repeat. If the durable fence of a speculative intent fails, its read-only calls already ran and `next_message_id` did not advance.
 A later round can dispatch at the same `aid`. The calls are read-only, so the repeat is accepted.
@@ -584,10 +580,8 @@ The Lean name is the Elixir name without `?`. The wire name is the Elixir name.
 | `has_unacked_wakeable_input?` | | boolean | `State.has_unacked_wakeable_input?/1` |
 | `unacked_queue_items` | | list of maps | `State.unacked_queue_items/1` |
 | `materialize_pending_input_events` | limit or `nil` | `{events, wake?, hwm}` | `State.materialize_pending_input_events/2` |
-| `yieldable_provider_wait?` | | boolean | `State.yieldable_provider_wait?/1` |
 | `wait_identity` | | `{:ok, id}`, `{:error, :invalid_wait}`, `nil` when no wait | `Waits.identity/1` on `wait` |
 | `active_human_source_ids` | | sorted list of binaries | private `active_human_source_ids/1` |
-| `provider_wait_yield_events` | `%{wait_identity, next_message_id, last_ack_message_id, active_human_source_ids}` of the expected state | list of events | `State.provider_wait_yield_events/2` |
 | `needs_transcript_continuation?` | | boolean | `State.needs_transcript_continuation?/1` |
 | `visible_reply_repair_required?` | | boolean | `State.visible_reply_repair_required?/1` |
 | `visible_reply_repair_exhausted?` | | boolean | `State.visible_reply_repair_exhausted?/1` |
@@ -610,7 +604,6 @@ The Lean name is the Elixir name without `?`. The wire name is the Elixir name.
 | `total_message_count` | | integer | `State.total_message_count/1` |
 | `human_source_origin?` | origin | boolean | `State.human_source_origin?/1` |
 | `origin_thread` | origin | list or `nil` | `StateCore.originThread` |
-| `active_unanswered_thread` | | list or `nil` | `StateCore.activeUnansweredThread` |
 | `pending_assistant_id` | | integer or `nil` | `TurnOutcome.pending_assistant_id/1` |
 | `decision_required?` | | boolean | `TurnOutcome.decision_required?/1` |
 | `consecutive_timeouts` | | integer | `Waits.consecutive_timeouts/1` on `messages` |
@@ -624,6 +617,9 @@ The Lean name is the Elixir name without `?`. The wire name is the Elixir name.
 | `pending_obligation_count` | | integer | `ProviderReplyObligation.pending_count/1` |
 | `blocking_obligation_count` | | integer | `ProviderReplyObligation.blocking_count/1` |
 | `obligation_admission_full?` | `{payload, limit}` | boolean | `ProviderReplyObligation.admission_full?/3` |
+| `send_resolves` | `{operation, params}` | entry key or `nil` | `FollowupReplyGuard` (would this send answer a held entry) |
+| `provider_egress_event` | `{session_id, operation, params, result, tool_call_id}` | resolution event with `egress`, or `nil` | `ImRouter` seam and `KernelAgent` after a confirmed send |
+| `external_ack_events` | hwm integer | resolution events | `InternalSessionActor.ack_external_input_in_owner/3` |
 | `normalize_obligation` | raw target | target map or `nil` | `ProviderReplyObligation.normalize/1` |
 | `obligation_key` | target | binary | `ProviderReplyObligation.key/1` |
 | `prepare_prompt_snapshot` | configured prompt or `nil` | `{events, effective_prompt}` | `Round.prepare_prompt_snapshot/2` |
@@ -641,7 +637,7 @@ The Lean name is the Elixir name without `?`. The wire name is the Elixir name.
 | `fresh_wakeable_input?` | id snapshot integer | boolean | `Round.fresh_wakeable_input?/2` |
 | `current_source_ids` | | list of binaries | `ToolCallProvenance.current_source_ids/1` |
 | `current_turn_trusted_origins` | list of source ids | list of origin maps | `Round.current_turn_trusted_origins/2` |
-| `current_turn_source` | list of source ids | `{source_message_id, trusted_origin}` | `Round.current_turn_source/2` |
+| `current_turn_source` | list of source ids | `{source_message_id, trusted_origin}` | none: a call's identity is `ToolCallProvenance.bind_person/2` |
 | `context_only_source_ids` | list of source ids | list of binaries | `Tools.GroupSearch` requesters |
 | `async_result_by_seq` | seq integer | result record or `nil` | `Round.resolve_async_result_for_request/4` |
 | `earliest_delivered_at_ms` | list of source ids | integer or `nil` | `PhaseTelemetry.earliest_delivered_at_ms/2` |
@@ -649,8 +645,6 @@ The Lean name is the Elixir name without `?`. The wire name is the Elixir name.
 | `duplicate_delivery?` | source id binary or `nil` | boolean | `InternalSessionActor.duplicate_delivery?/2` |
 | `wait_expired?` | | boolean (reads `observed_time`) | Expiry projection. Actor event selection uses `wait_timeout_event`. |
 | `completion_target` | tool_call_id binary | `{:running, call}`, `:already_resolved`, `:unknown` | `InternalSessionActor.completion_target/2` |
-| `terminal_reply_source_scope` | | scope map or `nil` | `TerminalReply.source_scope/1` |
-| `terminal_reply_targets` | | exact source reply target records | `TerminalReply.context/4` |
 | `terminal_reply_context` | role, trusted origin, source ids, assistant id, call count, `router_authority` | scope map or `nil` | `TerminalReply.context/4` |
 | `terminal_reply_matches?` | binding map | boolean | `TerminalReply.matches?/2` |
 | `terminal_reply_running?` | | boolean | `TerminalReply.running?/1` |

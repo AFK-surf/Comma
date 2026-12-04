@@ -1,46 +1,20 @@
 defmodule SalixAgent.TerminalReply do
   @moduledoc """
-  Source-bound replies for IM and Comma, plus optional channel welcomes (Slack, Feishu, Lark).
-  Ordinary replies can accompany an explicit end_turn decision. Existing
-  terminal records and interactive-card settlement retain their result-commit semantics.
-  A welcome attempt settles on success or refusal without acknowledging later
-  input. The session owner commits its result, source ACK, and idle status
-  together. Feature behavior is covered by implementation regressions.
+  Replies bound to the activation's source ledger, plus optional channel
+  welcomes (Slack, Feishu, Lark). A reply goes to one person of the activation
+  and answers that person's entry; it ends the activation only when every person
+  of it has an outcome. An interactive Telegram prompt binds to its person's
+  entry. A welcome attempt settles on success or refusal without acknowledging
+  later input. The session owner commits its result, source ACK, and idle status
+  together.
   """
 
   alias SalixAgent.InternalSession
-
-  @doc """
-  Derive the one Telegram request owner without dropping activation provenance.
-
-  Trusted Worker/system and no-wake inputs are context, not additional human
-  requests. Several requests of one thread answer there, and their last person
-  owns the reply. Unknown carriers and requests of several places fail closed. This
-  `source_message_id` and `trusted_origin` identify that request and destination.
-  `context_source_message_ids` retains all execution sources for tool
-  checks. This projection is not a capability token or a second source ledger.
-  FORMAL-SPEC: tla/salix/TerminalReplySettlement.tla Allowed / ExactSource.
-  """
-  def source_scope(session), do: InternalSession.query(session, :terminal_reply_source_scope)
-
-  @doc false
-  def source_scope_matches_context?(scope, ctx) when is_map(scope) do
-    scope["source_message_id"] == ctx[:source_message_id] and
-      scope["context_source_message_ids"] == ctx[:source_message_ids] and
-      scope["trusted_origin"] == ctx[:trusted_origin]
-  end
-
-  def source_scope_matches_context?(_scope, _ctx), do: false
 
   def request_authority?(session, role),
     do:
       role == "router" and
         canonical_router?(InternalSession.agent_id(session), InternalSession.session_id(session))
-
-  # This binding permits only local failure disposition. Send authorization
-  # remains in the kernel's terminal_reply_context, including the Router fact.
-  def disposition_context(session, assistant_id),
-    do: InternalSession.query(session, :guard_disposition_binding, assistant_id)
 
   # The kernel builds the scope; the host supplies only the canonical-Router fact.
   def context(session, ctx, assistant_id, call_count) do
@@ -48,8 +22,8 @@ defmodule SalixAgent.TerminalReply do
       "role" => ctx[:role],
       "router_authority" => request_authority?(session, ctx[:role]),
       "agent_id" => ctx[:agent_id],
-      "trusted_origin" => ctx[:trusted_origin],
-      "source_message_id" => ctx[:source_message_id],
+      "trusted_origin" => SalixStore.ActingPerson.origin(ctx),
+      "source_message_id" => SalixStore.ActingPerson.source_message_id(ctx),
       "source_message_ids" => ctx[:source_message_ids],
       "assistant_id" => assistant_id,
       "call_count" => call_count

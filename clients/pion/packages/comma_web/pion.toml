@@ -1,0 +1,29 @@
+# Comma in the browser: comma_app's pages over the headless core (comma_core) on Invar's Web host (wasm32 + WebGL2,
+# host_web with web/host.js and web/pion_host_bridge.mjs). No DOM widgets. Built on its own for wasm32
+# (scripts/build-web.sh): it is not part of the pure packages' test run.
+[package]
+name = "comma_web"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_protocol = { path = "../comma_protocol" }
+comma_core = { path = "../comma_core" }
+comma_tokens = { path = "../comma_tokens" }
+comma_icons = { path = "../comma_icons" }
+comma_i18n = { path = "../comma_i18n" }
+comma_ui = { path = "../comma_ui" }
+comma_app_state = { path = "../comma_app_state" }
+comma_app = { path = "../comma_app" }
+comma_bridge = { path = "../comma_bridge" }
+json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+# AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/ui" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/hostapi" }
+host_web = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/host_web" }
+
+# The browser's entry only for wasm32: natively `pionc test` runs the app (src/web_test.pion) without the Web host.
+[targets]
+"src/web_main.pion" = ["wasm"]

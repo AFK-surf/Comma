@@ -180,6 +180,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
                   .filter((id, i, ids) => ids.indexOf(id) === i)
                   .map((id) => known(id))
               )}
+              total={task.togetherCount}
             />
           ),
           taskEntry: taskSequenceEntry({

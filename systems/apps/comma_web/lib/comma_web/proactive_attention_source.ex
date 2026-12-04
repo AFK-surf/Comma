@@ -54,7 +54,56 @@ defmodule CommaWeb.ProactiveAttentionSource do
       end
   end
 
+  @calendar_reminder_senders MapSet.new(["calendar-notification@google.com"])
+  @calendar_reminder_subject_re ~r/\A\s*(?:notification|reminder|通知|提醒)\s*[:：]/iu
+
   def started_calendar_event?(_matter, _now), do: false
+
+  @doc """
+  Whether a mail matter is an automated routine start-time reminder email
+  (for example, Google Calendar's `Notification: <event> @ <time>` mail)
+  rather than an invitation, reschedule, or cancellation.
+  """
+  def routine_calendar_reminder_mail?(%{"toolkit" => toolkit} = matter)
+      when toolkit in ~w(gmail outlook) do
+    title = matter["title"] || get_in(matter, ["facts", "subject"]) || ""
+
+    is_binary(title) and
+      Regex.match?(@calendar_reminder_subject_re, title) and
+      calendar_reminder_sender?(mail_sender(matter))
+  end
+
+  def routine_calendar_reminder_mail?(_matter), do: false
+
+  defp mail_sender(matter) do
+    case get_in(matter, ["facts", "sender"]) do
+      sender when is_binary(sender) and sender != "" ->
+        sender
+
+      _ ->
+        context_text = get_in(matter, ["context", "text"])
+
+        if is_binary(context_text) do
+          case Regex.run(~r/\A\s*(?:sender|from)\s*:\s*([^\r\n]+)/iu, context_text) do
+            [_, sender] -> String.trim(sender)
+            _ -> nil
+          end
+        end
+    end
+  end
+
+  defp calendar_reminder_sender?(sender) when is_binary(sender) do
+    address =
+      case Regex.run(~r/<([^<>\s]+@[^<>\s]+)>/u, sender) do
+        [_, addr] -> addr
+        _ -> String.trim(sender)
+      end
+      |> String.downcase()
+
+    MapSet.member?(@calendar_reminder_senders, address)
+  end
+
+  defp calendar_reminder_sender?(_sender), do: false
 
   def age_from(item) do
     if supports?(item["toolkit"], :receipt_time), do: receipt_time(item), else: item["arrivedAt"]
@@ -137,10 +186,13 @@ defmodule CommaWeb.ProactiveAttentionSource do
   def mentioned_other_users(%{"toolkit" => "slack"} = item, facts, member_identity) do
     recipient = recipient_id(item, member_identity)
     user_names = if is_map(facts["userNames"]), do: facts["userNames"], else: %{}
+    bots = bot_user_ids(item, facts)
     {mentions, _broadcast?} = slack_mentions(item)
 
     mentions
-    |> Enum.reject(fn {id, _label} -> is_binary(recipient) and id == recipient end)
+    |> Enum.reject(fn {id, _label} ->
+      (is_binary(recipient) and id == recipient) or MapSet.member?(bots, id)
+    end)
     |> Enum.map(fn {id, label} ->
       name =
         cond do
@@ -182,7 +234,11 @@ defmodule CommaWeb.ProactiveAttentionSource do
       recipient ->
         {head_mentions, head_broadcast?} = slack_mentions(item)
         head_ids = Enum.map(head_mentions, &elem(&1, 0))
-        head_other_ids = Enum.reject(head_ids, &(&1 == recipient))
+        bots = bot_user_ids(item)
+
+        head_other_ids =
+          Enum.reject(head_ids, fn id -> id == recipient or MapSet.member?(bots, id) end)
+
         slack_threads = linked_slack_threads(item)
 
         cond do
@@ -282,6 +338,19 @@ defmodule CommaWeb.ProactiveAttentionSource do
   end
 
   defp member_slack_user_id(_identity), do: nil
+
+  defp bot_user_ids(item, facts \\ nil) do
+    raw =
+      case facts do
+        %{"botUserIds" => list} when is_list(list) -> list
+        _ -> get_in(item, ["facts", "botUserIds"])
+      end
+
+    raw
+    |> List.wrap()
+    |> Enum.filter(&is_binary/1)
+    |> MapSet.new()
+  end
 
   defp blank_to_nil(value), do: Comma.ProactiveText.blank_to_nil(value)
 end

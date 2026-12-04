@@ -7,7 +7,7 @@ import VerifiedKernelProofs.Session.WorkSettlementProducers
 
 /-! # Accepted work in the agent loop (property D)
 
-Every commit and every provider-wait yield write of `Loop.step` is a
+Every commit of `Loop.step` is a
 `RawOrdinaryBatch`, the batch contract of the accepted-work refinement.
 
 * `loop_commit_ordinary` and `loop_write_ordinary` are step-local. The commit
@@ -25,9 +25,6 @@ open WorkConservation
 set_option Elab.async false
 set_option maxHeartbeats 1000000
 
-theorem ask_runaway_retirement (s args : Term) :
-    Loop.queryAsk s "runaway_retirement" args = Settlement.retireRunaway s :=
-  QueryAnswers.runaway_retirement s args
 theorem ask_guard_local (s args : Term) :
     Loop.queryAsk s "guard_failure_local_settlement" args = Settlement.guardLocalSettlement s :=
   QueryAnswers.guard_local s args
@@ -46,10 +43,6 @@ theorem ask_settle (s args : Term) :
 theorem ask_wait_timeout (s args : Term) :
     Loop.queryAsk s "wait_timeout_event" args = Command.waitTimeout s args :=
   QueryAnswers.wait_timeout s args
-theorem ask_yield (s args : Term) :
-    Loop.queryAsk s "provider_wait_yield_events" args = StateQuery.waitYieldEvents s args :=
-  QueryAnswers.yield_events s args
-
 theorem ask_onboarding_eq (s args : Term) :
     Loop.queryAsk s "onboarding_settlement" args = (do
       let .tuple [results, events, router] := args | fail "function_clause"
@@ -122,29 +115,6 @@ theorem notice_record_ordinary (sid aid call : Term) :
 theorem wait_set_ordinary (sid wait : Term) : OrdinaryBatch [waitSetEvent sid wait] := by
   unfold waitSetEvent; kernel_ordinary
 
-theorem retire_runaway_ordinary {state output : Term} {journal rest : List Term}
-    (call : Settlement.retireRunaway state journal = .ok (output, rest)) :
-    output = nil ∨ ∃ events, output = list events ∧ OrdinaryBatch events := by
-  unfold Settlement.retireRunaway at call
-  repeat' first
-    | exact (fail_ok call).elim
-    | (execution_head_is call "Pure.pure"; rw [pure_ok call]; left; rfl)
-    | (execution_head_is call "Pure.pure"; rw [pure_ok call]; right; refine ⟨_, rfl, ?_⟩
-       unfold_native "VerifiedKernel.Session.Settlement.terminalEvents"
-       simp only [ordinary_append]
-       refine ⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩
-       · intro event member
-         obtain ⟨target, _, rfl⟩ := List.mem_map.mp member
-         kernel_ordinary
-       all_goals first
-         | exact ordinary_nil
-         | (split <;> first | exact ordinary_nil | kernel_ordinary)
-         | kernel_ordinary)
-    | (execution_head_is call "Bind.bind"
-       have bound := bind_ok call; clear call; rcases bound with ⟨_, _, _, call⟩)
-    | dsimp only at call
-    | split at call
-
 theorem guard_local_ordinary {state output : Term} {journal rest : List Term}
     (call : Settlement.guardLocalSettlement state journal = .ok (output, rest)) :
     output = nil ∨ ∃ events, output = list events ∧ OrdinaryBatch events := by
@@ -154,32 +124,16 @@ theorem guard_local_ordinary {state output : Term} {journal rest : List Term}
     | (execution_head_is call "Pure.pure"; rw [pure_ok call]; left; rfl)
     | (execution_head_is call "Pure.pure"; rw [pure_ok call]; right; refine ⟨_, rfl, ?_⟩
        unfold_native "VerifiedKernel.Session.Settlement.terminalEvents"
-       kernel_ordinary)
+       simp only [ordinary_append]
+       refine ⟨⟨left_events_ordinary _ _ _, ?_⟩, ?_⟩
+       · split
+         · exact abandon_events_ordinary _ _ _
+         · exact ordinary_nil
+       · kernel_ordinary)
     | (execution_head_is call "Bind.bind"
        have bound := bind_ok call; clear call; rcases bound with ⟨_, _, _, call⟩)
     | dsimp only at call
     | split at call
-
-theorem yield_events_ordinary {state expected output : Term} {journal rest : List Term}
-    (call : StateQuery.waitYieldEvents state expected journal = .ok (output, rest)) :
-    ∃ events, output = list events ∧ OrdinaryBatch events := by
-  unfold StateQuery.waitYieldEvents at call
-  repeat' first
-    | exact (fail_ok call).elim
-    | (execution_head_is call "Pure.pure"; rw [pure_ok call]; refine ⟨_, rfl, ?_⟩; done)
-    | (execution_head_is call "Pure.pure"; rw [pure_ok call]; refine ⟨_, rfl, ?_⟩
-       first
-         | exact ordinary_nil
-         | (intro event member
-            simp only [List.mem_cons, List.not_mem_nil, or_false] at member
-            rcases member with rfl | rfl | rfl
-            all_goals exact ⟨stringKeyed_binary_keys _, by
-              simp +decide [OrdinaryKind, StateQuery.stringKeyed, Term.get, b, Term.text]⟩))
-    | (execution_head_is call "Bind.bind"
-       have bound := bind_ok call; clear call; rcases bound with ⟨_, _, _, call⟩)
-    | dsimp only at call
-    | split at call
-
 
 theorem finish_output_form {state args out : Term} {j j' : List Term}
     (h : finishOutputCall state args j = .ok (out, j')) :
@@ -239,25 +193,21 @@ theorem commit_source_ordinary {state machine event opts mode : Term} {events : 
     · exact (failure_ack_ordinary _ _).raw
     · exact ordinary_nil.raw
   | boundaryIdle => exact (status_idle_ordinary _).raw
-  | guardRetire events entry retire =>
-    obtain ⟨j, j', call⟩ := retire
-    rw [ask_runaway_retirement] at call
-    rcases retire_runaway_ordinary call with same | ⟨evs, same, safe⟩
-    · exact (list_ne_nil _ same).elim
-    · cases list_inj same; exact safe.raw
-  | guardLocal retire events entry _ _ settle =>
+  | guardLocal events entry settle =>
     obtain ⟨j, j', call⟩ := settle
     rw [ask_guard_local] at call
     rcases guard_local_ordinary call with same | ⟨evs, same, safe⟩
     · exact (list_ne_nil _ same).elim
     · cases list_inj same; exact safe.raw
-  | notice retire settle reply sid aid disposition callId attempt _ _ _ _ _ _ _ _ _ _ _ _ prepare attemptMap =>
+  | notice settle reply sid aid reserved _ _ _ _ _ _ _ _ prepare reservedMap =>
     obtain ⟨j, j', call⟩ := prepare
     rw [ask_guard_prepare] at call
-    refine raw_ordinary_pair.mpr ⟨(notice_record_ordinary _ _ _).raw, ?_⟩
+    refine raw_ordinary_append (xs := [_]).mpr ⟨(notice_record_ordinary _ _ _).raw, ?_⟩
     rcases guard_prepare_event_ordinary call with rfl | safe
-    · cases attemptMap
-    · exact safe.raw
+    · cases reservedMap
+    · have read : mkey reserved "events" = reserved.get (b "events") := by simp [mkey, reservedMap]
+      rw [read]
+      exact safe.raw
   | noticeCleanup now events entry cleanup =>
     obtain ⟨j, j', call⟩ := cleanup
     rw [ask_guard_cleanup] at call
@@ -293,17 +243,12 @@ theorem loop_commit_ordinary {state machine event machine' opts mode : Term} {ef
     (mem : commitEffect events opts mode ∈ effects) : RawOrdinaryBatch events :=
   commit_source_ordinary (step_commit_source h mem) carried
 
-/-- The provider-wait yield writes a raw ordinary batch. -/
+/-- A kernel loop step has no `write` effect (the provider-wait yield, its
+only source, is removed), so every such batch is vacuously raw ordinary. -/
 theorem loop_write_ordinary {state machine event machine' : Term} {effects events : List Term}
     (h : StepOK Loop.queryAsk state machine event machine' effects)
-    (mem : writeEffect events ∈ effects) : RawOrdinaryBatch events := by
-  cases step_write_source h mem with
-  | yield _ _ _ _ _ entry next identity nextId acked humans yielded nonempty =>
-    obtain ⟨j, j', call⟩ := yielded
-    rw [ask_yield] at call
-    obtain ⟨evs, same, safe⟩ := yield_events_ordinary call
-    cases list_inj same
-    exact safe.raw
+    (mem : writeEffect events ∈ effects) : RawOrdinaryBatch events :=
+  nomatch step_write_source h mem
 
 /-- D, step-local: every commit of a kernel loop step on a machine that the
 kernel produced is a raw ordinary batch. -/
@@ -333,9 +278,8 @@ theorem loop_commit_staging {state machine event machine' opts mode hwm : Term}
     Staging objects cursor objects (.pending next) :=
   .ordinary (hostWrite (loop_commit_ordinary h carried mem)) write
 
-/-- The provider-wait yield write, followed by any staging from the written
-revision (for example the plan and the activation CAS), is one staging
-execution. -/
+/-- A loop `write`, followed by any staging from the written revision, is one
+staging execution. No kernel step emits a `write` (`loop_write_ordinary`). -/
 theorem activation_write_staged {state machine event machine' hwm : Term}
     {effects events written : List Term} {objects last : ArchivePublication.Objects} {cursor finish : Revision.Cursor}
     {middle : PendingRevision.Cursor}

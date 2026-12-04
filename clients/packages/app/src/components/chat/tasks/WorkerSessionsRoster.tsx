@@ -1,4 +1,4 @@
-import type { ChatWorkerSession } from "@comma/core/chat";
+import { STATION_RUNTIME_VENDORS, type ChatWorkerSession } from "@comma/core/chat";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import { Focusable } from "react-aria-components";
@@ -23,10 +23,8 @@ export function hasWorkerSessionLiveState(session: ChatWorkerSession): boolean {
 
 /** The maker whose mark stands for a session, from its runtime with a model-prefix fallback. */
 const RUNTIME_VENDORS: Record<string, string> = {
-  claude: "anthropic",
-  codex: "openai",
   gemini: "google",
-  agy: "google",
+  ...STATION_RUNTIME_VENDORS,
 };
 
 export function workerSessionVendor(
@@ -43,6 +41,8 @@ export function workerSessionVendor(
     ? normalized.slice(normalized.lastIndexOf("/") + 1)
     : normalized;
   if (bare.startsWith("claude")) return "anthropic";
+  if (bare.startsWith("grok")) return "xai";
+  if (bare.startsWith("deepseek")) return "deepseek";
   if (
     bare.startsWith("gpt") ||
     bare.startsWith("o1") ||

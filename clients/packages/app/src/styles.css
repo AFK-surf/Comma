@@ -19,6 +19,7 @@
 @import "./styles/coding-task.css";
 @import "./styles/team-workspace.css";
 @import "./styles/coding-changes.css";
+@import "./styles/repo-snapshot-pr.css";
 @import "./styles/task-list.css";
 @import "./styles/settings-labels.css";
 @import "./chat-messages.css";
@@ -33,6 +34,7 @@
 @import "./styles/native-recorder.css";
 @import "./styles/home-rail-handles.css";
 @import "./styles/task-context-and-inbox.css";
+@import "./styles/home-desk.css";
 
 @source "./";
 @source "../../../apps/web/src";
@@ -345,9 +347,41 @@
 }
 
 .comma-mail-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-lg);
   font-size: var(--text-sm);
   line-height: 1.65;
   color: var(--color-text-primary);
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.comma-mail-paragraph {
+  margin: 0;
+}
+
+.comma-mail-line {
+  display: block;
+}
+
+.comma-mail-line[data-list-item="true"] {
+  position: relative;
+  padding-inline-start: var(--spacing-lg);
+}
+
+.comma-mail-line[data-list-item="true"]::before {
+  position: absolute;
+  inset-inline-start: var(--spacing-xxs);
+  content: "•";
+}
+
+.comma-mail-link {
+  color: var(--color-markdown-text-link);
+  text-decoration-line: none;
+  text-decoration-thickness: var(--border-width-default);
+  text-underline-offset: var(--spacing-xxs);
+}
+
+.comma-mail-link:hover {
+  text-decoration-line: underline;
 }

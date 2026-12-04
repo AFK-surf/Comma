@@ -137,3 +137,78 @@ describe("People › Tasks together per workspace", () => {
     expect(asked(t.api)).toEqual(["ws_personal", "ws_team", "ws_personal"]);
   });
 });
+
+describe("People › adding people to a Task together after it starts", () => {
+  const roster = (count: number, extra: object[] = []) => ({
+    data: [member, ...extra],
+    membership: { open: true, limit: 50, count },
+  });
+
+  it("reads whether the Task takes people, adds them, and shows the answer at once", async () => {
+    const t = setup();
+    t.api.on("GET", "/v1/comma/workspaces/wsp/collaborations/t1/members", roster(1));
+    await t.time.pass(100);
+    expect(t.shown()?.membership).toEqual({ open: true, limit: 50, count: 1 });
+
+    const added = {
+      person: { id: "u3", name: "Lin", avatar_id: null },
+      status: "invited",
+    };
+    t.api.on(
+      "POST",
+      "/v1/comma/workspaces/wsp/collaborations/t1/members",
+      roster(2, [added])
+    );
+    await t.client.call("collaborations.add", {
+      workspace: "wsp",
+      task: "t1",
+      people: ["u3"],
+    });
+    await t.time.pass(100);
+    expect(
+      t.api
+        .seen("POST", "/v1/comma/workspaces/wsp/collaborations/t1/members")
+        .map((request) => request.body)
+    ).toEqual([{ people: ["u3"] }]);
+    expect(t.shown()?.members).toMatchObject([member, added]);
+    expect(t.shown()?.membership).toEqual({ open: true, limit: 50, count: 2 });
+  });
+
+  it("a refusal keeps its code and limit for the words a surface shows", async () => {
+    const t = setup();
+    await t.time.pass(100);
+    t.api.on(
+      "POST",
+      "/v1/comma/workspaces/wsp/collaborations/t1/members",
+      json(409, { error: "member_limit_reached", limit: 50 })
+    );
+    await expect(
+      t.client.call("collaborations.add", {
+        workspace: "wsp",
+        task: "t1",
+        people: ["u3"],
+      })
+    ).rejects.toMatchObject({
+      code: "member_limit_reached",
+      status: 409,
+      detail: { limit: 50 },
+    });
+    // A Task read before membership was said shows none.
+    expect(t.shown()?.membership).toBeNull();
+  });
+
+  it("names 1 to 20 people in one add", async () => {
+    const t = setup();
+    await t.time.pass(100);
+    const people = Array.from({ length: 21 }, (_, i) => `u${i + 10}`);
+    await expect(
+      t.client.call("collaborations.add", { workspace: "wsp", task: "t1", people })
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    await expect(
+      t.client.call("collaborations.add", { workspace: "wsp", task: "t1", people: [] })
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    expect(
+      t.api.seen("POST", "/v1/comma/workspaces/wsp/collaborations/t1/members")
+    ).toHaveLength(0);
+  });
+});

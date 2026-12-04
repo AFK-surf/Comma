@@ -30,6 +30,8 @@ export const menuItemClasses = {
   tileFocused: "shadow-focus-brand-shadow-xs",
   tileSelected: "bg-fg-button-active",
   disabled: "cursor-not-allowed opacity-50",
+  /** The part of an unavailable row that dims when its note stays readable. */
+  dimmed: "opacity-50",
   destructive: "text-error-primary",
   leading: "flex min-w-0 flex-1 items-center gap-md",
   leadingTile: "flex min-w-0 flex-col items-center justify-center gap-xs",
@@ -40,8 +42,13 @@ export const menuItemClasses = {
   iconHovered: "text-fg-secondary",
   label: "min-w-0 flex-1 truncate",
   labelTile: "min-w-0 text-center",
-  shortcut: "shrink-0 whitespace-nowrap text-xs font-regular text-quaternary",
+  shortcut:
+    "shrink-0 whitespace-nowrap text-xs font-regular text-quaternary tabular-nums",
 } as const;
+
+/** A heading inside a menu: in the column of the rows under it (their gutter and chrome inset). */
+export const menuSectionHeaderClasses =
+  "mx-sm px-md pt-sm pb-xs text-xs font-medium text-quaternary";
 
 /**
  * The filter field a searchable surface opens with (Tasks status / worker,

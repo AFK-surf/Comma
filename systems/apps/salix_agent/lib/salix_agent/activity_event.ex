@@ -168,18 +168,80 @@ defmodule SalixAgent.ActivityEvent do
 
   @doc """
   An external runtime (a CMFT machine) is working on the Session: `:typing`
-  while it composes a visible reply, `:thinking` otherwise. The activity says
+  while it composes a visible reply, `{:tool, call}` while it runs a tool,
+  `:thinking` otherwise. The activity says
   `"runtime_kind" => "external"`: no round of the Session's own owner made
   it, so the owner's state does not describe it
   (`SalixAgent.AgentActor.participant_realtime_snapshot/3`). It carries no
   activation scope. `idle/3` clears it.
   """
-  @spec external(String.t(), String.t(), :typing | :thinking) :: :ok
+  @spec external(String.t(), String.t(), :typing | :thinking | {:tool, map()}) :: :ok
   def external(agent_id, session_id, :typing),
     do: emit(agent_id, session_id, Map.put(typing_attrs(), :runtime_kind, "external"), nil)
 
   def external(agent_id, session_id, :thinking),
     do: emit(agent_id, session_id, Map.put(thinking_attrs(nil), :runtime_kind, "external"), nil)
+
+  # A step of the external turn: `call` (`name`, `id`, `args`) is the tool it
+  # runs now, named as a Comma tool (`external_tool_name/1` names a machine's
+  # own tools). A tool that sends a message reads as composing.
+  def external(agent_id, session_id, {:tool, call}) when is_map(call) do
+    name = activity_tool_name(call)
+
+    cond do
+      is_nil(name) ->
+        :ok
+
+      send_tool?(name) ->
+        external(agent_id, session_id, :typing)
+
+      true ->
+        emit(
+          agent_id,
+          session_id,
+          call |> execution_attrs(name) |> Map.put(:runtime_kind, "external"),
+          nil
+        )
+    end
+  end
+
+  def external(_agent_id, _session_id, _step), do: :ok
+
+  @doc """
+  The Comma tool name for a tool an external runtime runs on its own machine
+  (Claude Code's or Codex's, an MCP tool as `mcp__<server>__<tool>`), by the
+  kind of work it does: `env.exec`, `fs.read_file`, `fs.list_files`,
+  `fs.edit_file`, `fs.write_file`, `web.search`, `web.read_pages`,
+  `runtime.delegate`, `runtime.plan`, else `runtime.tool`. Nil for no name.
+  """
+  @spec external_tool_name(term()) :: String.t() | nil
+  def external_tool_name(raw) when is_binary(raw) do
+    lower = raw |> String.trim() |> String.downcase()
+
+    name =
+      case String.split(lower, "__", parts: 3) do
+        ["mcp", _server, tool] when tool != "" -> tool
+        _other -> lower
+      end
+
+    starts = fn prefixes -> String.starts_with?(name, prefixes) end
+
+    cond do
+      name == "" -> nil
+      starts.(~w(grep glob ls list search_files)) -> "fs.list_files"
+      starts.(~w(read view stat)) -> "fs.read_file"
+      starts.(~w(write)) -> "fs.write_file"
+      starts.(~w(edit multiedit apply_patch notebookedit delete copy)) -> "fs.edit_file"
+      starts.(~w(bash shell exec local_shell unified_exec run)) -> "env.exec"
+      starts.(~w(websearch web_search search_query image_query)) -> "web.search"
+      starts.(~w(webfetch fetch browse)) -> "web.read_pages"
+      starts.(~w(task agent spawn)) -> "runtime.delegate"
+      starts.(~w(todowrite update_plan plan)) -> "runtime.plan"
+      true -> "runtime.tool"
+    end
+  end
+
+  def external_tool_name(_raw), do: nil
 
   @doc """
   Emit an "execution" running activity for each non-reply tool about to run.
@@ -190,29 +252,36 @@ defmodule SalixAgent.ActivityEvent do
   @spec tool_calls_started(String.t(), String.t(), [map()], map() | nil) :: :ok
   def tool_calls_started(agent_id, session_id, tool_calls, activation_scope \\ nil) do
     for call <- tool_calls, name = activity_tool_name(call), name != nil, not reply_call?(call) do
-      goal = call_goal(name, call)
-      action = goal || describe_tool(name)
-
-      emit(
-        agent_id,
-        session_id,
-        %{
-          phase: "execution",
-          action: action,
-          summary: action,
-          summary_class: @summary_class_public,
-          goal: goal,
-          target: call_target(name, call),
-          status: "running",
-          tool_name: name,
-          tool_call_id: call_id(call),
-          display_strength: @strength_strong
-        },
-        activation_scope
-      )
+      emit(agent_id, session_id, execution_attrs(call, name), activation_scope)
     end
 
     :ok
+  end
+
+  defp execution_attrs(call, name) do
+    goal = call_goal(name, call)
+    action = goal || describe_tool(name)
+
+    %{
+      phase: "execution",
+      action: action,
+      summary: action,
+      summary_class: @summary_class_public,
+      goal: goal,
+      target: call_target(name, call),
+      status: "running",
+      tool_name: name,
+      tool_call_id: call_id(call),
+      display_strength: @strength_strong
+    }
+  end
+
+  # A tool of an IM provider that sends, replies or posts (an external turn
+  # answers only through such tools).
+  defp send_tool?(name) do
+    name == @reply_tool or
+      (String.starts_with?(name, "im_api.") and
+         name |> String.split(".") |> List.last() |> String.match?(~r/^(send|reply|post)_/))
   end
 
   @doc "Emit a failed execution activity for each errored non-reply result."
@@ -419,6 +488,9 @@ defmodule SalixAgent.ActivityEvent do
     end
   end
 
+  defp call_target("im_api.internal.task.create", call),
+    do: bounded_target(call_args(call)["title"])
+
   defp call_target(_name, _call), do: nil
 
   defp bounded_target(value) do
@@ -454,8 +526,13 @@ defmodule SalixAgent.ActivityEvent do
       "fs.read_file" -> "Reading a file"
       "fs.write_file" -> "Writing a file"
       "fs.edit_file" -> "Editing a file"
+      "fs.list_files" -> "Looking through files"
       "web.search" -> "Searching the web"
+      "web.read_pages" -> "Reading web pages"
       "oauth.request_authorization" -> "Requesting access"
+      "im_api.internal.task.create" -> "Handing off a task"
+      "runtime.delegate" -> "Handing off work"
+      "runtime.plan" -> "Planning"
       _ -> "Working"
     end
   end

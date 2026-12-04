@@ -1,0 +1,12 @@
+[package]
+name = "comma_net_e2e"
+version = "0.1.0"
+
+# The whole chain over real sockets on 127.0.0.1: the core, the native driver (threads, vault, gate, HTTP/1.1 and
+# SSE parsing), and a scripted Comma API on loopback. No outside network.
+[dependencies]
+comma_protocol = { path = "../../comma_protocol" }
+comma_core = { path = "../../comma_core" }
+comma_store = { path = "../../comma_store" }
+comma_net = { path = ".." }
+comma_tls = { path = "../../comma_tls" }

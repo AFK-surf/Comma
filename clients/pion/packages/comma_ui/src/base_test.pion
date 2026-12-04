@@ -1,0 +1,143 @@
+// Base parts as a person uses them: pressed by pointer and keyboard, their roles and states as a screen reader reads
+// them, their sizes from Comma's classes, and Comma's colours at rest and under the hand.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn case(make : (view::View) -> Unit, dark~ : Bool = false, w~ : Double = 900.0, h~ : Double = 600.0) -> ui::Tester {
+  set_dark(Some(dark))
+  ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(page : view::View) -> Unit {
+        let _ = page
+        .grow(view::Live::Is(1.0))
+        .padding(view::Live::Is((40.0, 40.0, 40.0, 40.0)))
+        .gap(view::Live::Is(24.0))
+        .lines_up(view::Live::Is(Some(view::Along::Start)))
+        .ground(view::Live::By(fn() { colors().bg_primary }))
+        make(page)
+      })
+    },
+    w=w,
+    h=h,
+    theme=ui_theme,
+    platform=0,
+    dark=dark,
+  )
+}
+
+fn rect_of(t : ui::Tester, role : view::Role, label : String) -> (Double, Double, Double, Double) {
+  t.get(role, label=label).rect
+}
+
+test "button: presses by pointer and keyboard, its sizes, never while disabled" {
+  let pressed = ui::ref_new(0)
+  let off = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = button_node(p, fn() { "Send" }, fn() { pressed.v = pressed.v + 1 }, size=Size::Md)
+    let _ = button_node(p, fn() { "Small" }, fn() { () }, size=Size::Xs, hierarchy=Hierarchy::SecondaryGray)
+    let _ = button_node(p, fn() { "Off" }, fn() { pressed.v = pressed.v + 100 }, disabled=fn() { off.get() })
+  })
+  let (x, y, w, h) = rect_of(t, view::Role::Button, "Send")
+  debug_assert((h - 40.0).abs() < 0.01, "md is 40 high (h-10): \{h}")
+  let (_, _, _, hs) = rect_of(t, view::Role::Button, "Small")
+  debug_assert((hs - 32.0).abs() < 0.01, "xs is 32 high (h-4xl): \{hs}")
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(500.0)
+  debug_assert(pressed.v == 1, "a tap presses it")
+  t.tab()
+  t.key(ui::key_enter)
+  t.run_shown(500.0)
+  debug_assert(pressed.v == 2, "Tab then Enter presses it")
+  off.set(true)
+  t.run_shown(500.0)
+  let (ox, oy, ow, oh) = rect_of(t, view::Role::Button, "Off")
+  t.tap(ox + ow / 2.0, oy + oh / 2.0)
+  t.run_shown(500.0)
+  debug_assert(pressed.v == 2, "a disabled button takes no press")
+  debug_assert(t.get(view::Role::Button, label="Off").disabled, "and says it is disabled")
+  t.dispose()
+}
+
+test "button: primary ground is Comma's, its hover colour under the pointer" {
+  let t = case(fn(p : view::View) { let _ = button_node(p, fn() { "Go" }, fn() { () }) })
+  let (x, y, w, h) = rect_of(t, view::Role::Button, "Go")
+  let ground_at = fn() -> Int64 {
+    let mut g = 0L
+    for d in t.drawn() {
+      if (d.x - x).abs() < 0.5 && (d.w - w).abs() < 0.5 && (d.h - h).abs() < 0.5 && d.ground != 0L {
+        g = d.ground
+      }
+    }
+    g
+  }
+  debug_assert(ground_at() == comma_tokens::light.button_primary_bg, "at rest: button-primary-bg")
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(400.0)
+  debug_assert(ground_at() == comma_tokens::light.button_primary_bg_hover, "hovered: button-primary-bg-hover")
+  t.dispose()
+}
+
+test "checkbox, toggle, radio group: roles, states and keys" {
+  let on = signals::signal(false)
+  let sw = signals::signal(false)
+  let chosen = signals::signal(0)
+  let t = case(fn(p : view::View) {
+    let _ = check_node(p, fn() { on.get() }, fn(v : Bool) { on.set(v) }, fn() { "Remember me" }, show_label=true)
+    let _ = toggle_node(p, fn() { sw.get() }, fn(v : Bool) { sw.set(v) }, fn() { "Wi-Fi" })
+    let _ = radio_group_node(p, [("One", ""), ("Two", "a hint")], chosen, label="Pick")
+  })
+  t.click(view::Role::Checkbox, label="Remember me")
+  t.run_shown(400.0)
+  debug_assert(on.get(), "a press turns the checkbox on")
+  let checked = match t.get(view::Role::Checkbox, label="Remember me").check {
+    Some(view::Check::On) => true
+    _ => false
+  }
+  debug_assert(checked, "read out checked")
+  let (_, _, tw_, th) = rect_of(t, view::Role::Switch, "Wi-Fi")
+  debug_assert((tw_ - 36.0).abs() < 0.01 && (th - 20.0).abs() < 0.01, "sm toggle is 36 x 20 (h-5 w-9)")
+  t.click(view::Role::Switch, label="Wi-Fi")
+  t.run_shown(400.0)
+  debug_assert(sw.get(), "a press turns the toggle on")
+  t.click(view::Role::Radio, label="Two")
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == 1, "a press chooses a radio")
+  t.dispose()
+}
+
+test "badge and tag: Comma's sizes and tone colours" {
+  let t = case(fn(p : view::View) {
+    let _ = badge_node(p, fn() { "brand" }, tone=Tone::Brand)
+    let _ = tag_node(p, fn() { "Removable" }, remove=fn() { () })
+  })
+  let mut badge_h = 0.0
+  for d in t.drawn() {
+    if d.words == "brand" {
+      debug_assert(d.ink == comma_tokens::css_comma_badge_brand_fg(false), "brand badge words: --comma-badge-brand-fg")
+    }
+  }
+  let (_, _, _, h) = rect_of(t, view::Role::Button, "Remove")
+  debug_assert((h - 16.0).abs() < 0.01, "a tag's ✕ is 12 + 2×2 (size-3 p-0.5): \{h}")
+  badge_h = h
+  debug_assert(badge_h > 0.0, "drawn")
+  t.dispose()
+}
+
+test "avatar initials and ideographic names" {
+  debug_assert(initials("Lin Example") == "LE", "two words: two initials")
+  debug_assert(initials("  mia  ") == "M", "one word, upper case")
+  debug_assert(initials("林 小明") == "林", "a CJK name: one character")
+  debug_assert(initials("") == "", "no name")
+}
+
+test "the whole gallery lays out in light and dark" {
+  for dark in [false, true] {
+    let t = case(fn(root : view::View) { gallery_page(root) }, dark=dark, w=1440.0, h=900.0)
+    t.run_shown(1500.0)
+    debug_assert(t.get(view::Role::Button, label="primary").rect.3 > 0.0, "the gallery's buttons are there")
+    t.dispose()
+  }
+}

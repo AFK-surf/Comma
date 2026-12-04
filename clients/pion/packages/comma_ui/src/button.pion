@@ -1,0 +1,406 @@
+// Comma's Button, icon-only Button and ButtonGroup (clients/packages/ui/src/components/Button: styles.ts, Button.tsx,
+// ButtonGroup.tsx) over the framework's headless button: each hierarchy's colours at rest and under the hand
+// (`transition: … var(--button-state-duration) var(--button-state-easing)`, 150 ms smooth-out), the disabled ones, the
+// xs shadow of the raised hierarchies, its focus ring (brand, grey or error), and the press scale of styles.css.
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "view"
+
+///|
+/// A button's hierarchy (types.ts ButtonHierarchy).
+#derive(Eq, Debug)
+pub enum Hierarchy {
+  Primary
+  SecondaryColor
+  SecondaryGray
+  TertiaryColor
+  TertiaryGray
+  LinkColor
+  LinkGray
+  Destructive
+}
+
+///|
+/// A button's size (types.ts ButtonSize): Xs 32 high (a row's action in a panel), Sm 36, Md 40, Lg 44.
+#derive(Eq, Debug)
+pub enum Size {
+  Xs
+  Sm
+  Md
+  Lg
+}
+
+///|
+/// styles.ts sizeClasses height: xs `h-4xl`, sm `h-9`, md `h-10`, lg `h-11`.
+pub fn Size::height(self : Size) -> Double {
+  match self {
+    Size::Xs => comma_tokens::space_4xl
+    Size::Sm => tw(9.0)
+    Size::Md => tw(10.0)
+    Size::Lg => tw(11.0)
+  }
+}
+
+///|
+/// styles.ts sizeClasses padding x: xs `px-md`, sm `px-3`, md `px-[14px]`, lg `px-4`.
+pub fn Size::pad(self : Size) -> Double {
+  match self {
+    Size::Xs => comma_tokens::space_md
+    Size::Sm => tw(3.0)
+    Size::Md => 14.0
+    Size::Lg => tw(4.0)
+  }
+}
+
+///|
+/// styles.ts: text-sm (compact small) for xs–md, text-md (compact regular) for lg.
+pub fn Size::type_role(self : Size) -> comma_tokens::TypeRole {
+  match self {
+    Size::Lg => comma_tokens::type_regular
+    _ => comma_tokens::type_small
+  }
+}
+
+///|
+/// styles.ts iconSlotClasses: `size-4` for xs and sm, `size-5` for md and lg.
+pub fn Size::icon(self : Size) -> Double {
+  match self {
+    Size::Xs | Size::Sm => tw(4.0)
+    Size::Md | Size::Lg => tw(5.0)
+  }
+}
+
+///|
+/// styles.ts iconOnlySizeClasses padding: xs `p-sm`, sm `p-2`, md `p-2.5`, lg `p-3`.
+fn Size::icon_only_pad(self : Size) -> Double {
+  match self {
+    Size::Xs => comma_tokens::space_sm
+    Size::Sm => tw(2.0)
+    Size::Md => tw(2.5)
+    Size::Lg => tw(3.0)
+  }
+}
+
+///|
+/// The held scale (`--button-press-scale`): 0.97 xs/sm, 0.98 md/lg; icon-only 0.94 xs/sm, 0.95 md/lg.
+fn Size::press(self : Size, icon_only : Bool) -> Double {
+  match (self, icon_only) {
+    (Size::Xs, false) | (Size::Sm, false) => 0.97
+    (_, false) => comma_tokens::css_button_press_scale
+    (Size::Xs, true) | (Size::Sm, true) => comma_tokens::motion_scale_action_pressed
+    (_, true) => 0.95
+  }
+}
+
+///|
+/// What a hierarchy is drawn in at rest and under the hand: (ground, edge, words) each; 0 none.
+fn looks(h : Hierarchy, c : comma_tokens::Colors) -> ((Int64, Int64, Int64), (Int64, Int64, Int64)) {
+  match h {
+    Hierarchy::Primary =>
+      (
+        (c.button_primary_bg, c.button_primary_border, c.button_primary_fg),
+        (c.button_primary_bg_hover, c.button_primary_border_hover, c.button_primary_fg),
+      )
+    Hierarchy::SecondaryColor =>
+      (
+        (c.button_secondary_color_bg, c.button_secondary_color_border, c.button_secondary_color_fg),
+        (c.button_secondary_color_bg_hover, c.button_secondary_color_border_hover, c.button_secondary_color_fg_hover),
+      )
+    Hierarchy::SecondaryGray =>
+      (
+        (c.button_secondary_bg, c.button_secondary_border, c.button_secondary_fg),
+        (c.bg_secondary, c.button_secondary_border, c.text_primary),
+      )
+    Hierarchy::TertiaryColor =>
+      ((alpha(c.button_tertiary_color_bg_hover, 0.0), 0L, c.button_tertiary_color_fg), (c.button_tertiary_color_bg_hover, 0L, c.button_tertiary_color_fg_hover))
+    Hierarchy::TertiaryGray =>
+      ((alpha(c.button_tertiary_bg_hover, 0.0), 0L, c.button_tertiary_fg), (c.button_tertiary_bg_hover, 0L, c.button_tertiary_fg_hover))
+    Hierarchy::LinkColor => ((0L, 0L, c.button_tertiary_color_fg), (0L, 0L, c.button_tertiary_color_fg_hover))
+    Hierarchy::LinkGray => ((0L, 0L, c.button_tertiary_fg), (0L, 0L, c.button_tertiary_fg_hover))
+    Hierarchy::Destructive =>
+      (
+        (c.button_primary_error_bg, c.button_primary_error_border, c.button_primary_error_fg),
+        (c.button_primary_error_bg_hover, c.button_primary_error_border_hover, c.button_primary_error_fg),
+      )
+  }
+}
+
+///|
+/// What it is drawn in while disabled: (ground, edge, words). Destructive: `disabled:bg-error-200
+/// disabled:border-error-200 disabled:text-white/70`.
+fn disabled_looks(h : Hierarchy, c : comma_tokens::Colors) -> (Int64, Int64, Int64) {
+  match h {
+    Hierarchy::Primary | Hierarchy::SecondaryColor | Hierarchy::SecondaryGray => (c.bg_disabled, c.border_secondary, c.text_disabled)
+    Hierarchy::Destructive => (comma_tokens::palette_error_200, comma_tokens::palette_error_200, alpha(c.text_white, 0.7))
+    _ => (0L, 0L, c.text_disabled)
+  }
+}
+
+///|
+/// Whether it stands raised: an edge and the xs shadow (`comma-btn-surface-*`).
+fn Hierarchy::raised(self : Hierarchy) -> Bool {
+  match self {
+    Hierarchy::Primary | Hierarchy::SecondaryColor | Hierarchy::SecondaryGray | Hierarchy::Destructive => true
+    _ => false
+  }
+}
+
+///|
+/// Its focus ring's colour (styles.ts focus-visible: brand, grey, or error for destructive).
+fn Hierarchy::ring(self : Hierarchy) -> Int64 {
+  match self {
+    Hierarchy::SecondaryGray | Hierarchy::TertiaryGray | Hierarchy::LinkGray => focus_ink_gray()
+    Hierarchy::Destructive => focus_ink_error()
+    _ => focus_ink_brand()
+  }
+}
+
+///|
+/// A button's tactile surface (styles.css `comma-btn-surface-*`): Lit (primary, destructive), Flat (secondary), None.
+#derive(Eq, Debug)
+pub enum Surface {
+  Lit
+  Flat
+  Bare
+}
+
+///|
+/// Its tactile surface (styles.ts hierarchyClasses: `comma-btn-surface-primary` on primary and destructive,
+/// `comma-btn-surface-secondary` on both secondaries).
+pub fn Hierarchy::surface(self : Hierarchy) -> Surface {
+  match self {
+    Hierarchy::Primary | Hierarchy::Destructive => Surface::Lit
+    Hierarchy::SecondaryColor | Hierarchy::SecondaryGray => Surface::Flat
+    _ => Surface::Bare
+  }
+}
+
+///|
+/// The vertical luminance of a lit surface at rest (`.comma-btn-surface-primary`: `linear-gradient(180deg, rgb(255 255
+/// 255 / 0.1) 0%, rgb(255 255 255 / 0) 100%)`), dropped while pressed (`background-image: none`).
+pub fn surface_sheen() -> paint::LinearGradient {
+  paint::linear_gradient(from=alpha(0xFFFFFFFFL, 0.1), to=0xFFFFFF00L, angle=180.0)
+}
+
+///|
+/// The surface's inner shadows (`comma-btn-surface-*` box-shadow, its inset layers; the xs shadow is the part's outer
+/// one), at rest or `held`, in light or `dark`; none while disabled (`disabled:shadow-none`).
+///   lit at rest:   `inset 0 1px 0 0 rgb(255 255 255 / 0.2)`      held: `inset 0 1px 2px 0 rgb(0 0 0 / 0.18)`
+///   flat at rest:  `inset 0 1px 0 0 rgb(255 255 255 / 0.72)`, dark `inset 0 0.5px 0 0 rgb(255 255 255 / 0.08)`
+///   flat held:     `inset 0 1px 1.5px 0 rgb(0 0 0 / 0.06)`
+pub fn surface_insets(s : Surface, held : Bool, dark : Bool) -> Array[paint::InsetShadow] {
+  match (s, held) {
+    (Surface::Lit, false) => [paint::inset_shadow(color=alpha(0xFFFFFFFFL, 0.2), dy=1.0)]
+    (Surface::Lit, true) => [paint::inset_shadow(color=alpha(0x000000FFL, 0.18), dy=1.0, blur=2.0)]
+    (Surface::Flat, false) =>
+      if dark { [paint::inset_shadow(color=alpha(0xFFFFFFFFL, 0.08), dy=0.5)] } else { [paint::inset_shadow(color=alpha(0xFFFFFFFFL, 0.72), dy=1.0)] }
+    (Surface::Flat, true) => [paint::inset_shadow(color=alpha(0x000000FFL, 0.06), dy=1.0, blur=1.5)]
+    (Surface::Bare, _) => []
+  }
+}
+
+fn is_link(h : Hierarchy) -> Bool {
+  match h {
+    Hierarchy::LinkColor | Hierarchy::LinkGray => true
+    _ => false
+  }
+}
+
+///|
+/// Comma's button in `parent`: `label` its words (read out a button named so), `press` done as it is pressed; of
+/// `hierarchy` and `size`; `leading` / `trailing` icons in its icon slots; `icon_only` a square of its leading icon
+/// (Central's placeholder where none); `dot` the success dot before its words (dotLeading); `disabled` while it cannot
+/// be pressed; `adornment` made after its trailing icon (adornmentTrailing). The node.
+pub fn button_node(
+  parent : view::View,
+  label : () -> String,
+  press : () -> Unit,
+  hierarchy~ : Hierarchy = Hierarchy::Primary,
+  size~ : Size = Size::Md,
+  leading? : comma_icons::Icon,
+  trailing? : comma_icons::Icon,
+  icon_only~ : Bool = false,
+  dot~ : Bool = false,
+  disabled~ : () -> Bool = fn() { false },
+  adornment~ : (view::View) -> Unit = fn(_v : view::View) { () },
+) -> view::View {
+  let live = fn() { !disabled() }
+  let link = is_link(hierarchy)
+  let corner = if icon_only { comma_tokens::radius_sm } else { comma_tokens::radius_md }
+  headless::button(parent, label, fn(_v : view::View) { press() }, disabled=disabled, fn(v : view::View, _b : headless::Button) -> Unit {
+    let hand = eased_by(v, fn() { lit(v, live) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let off = eased_by(v, disabled, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let now = fn() -> (Int64, Int64, Int64) {
+      let c = colors()
+      let (rest, on) = looks(hierarchy, c)
+      let (dg, de, dw) = disabled_looks(hierarchy, c)
+      let h = hand.shown(v)
+      let o = off.shown(v)
+      let one = fn(a : Int64, b : Int64, d : Int64) -> Int64 { mix(d, o, mix(b, h, a)) }
+      (one(rest.0, on.0, dg), one(rest.1, on.1, de), one(rest.2, on.2, dw))
+    }
+    let _ = v
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .gap(view::Live::Is(if icon_only { 0.0 } else { tw(1.0) }))
+    .shrink(view::Live::Is(0.0))
+    // (`:active` / `[data-pressed]`: the tactile surface settles flush into the plane)
+    let held = fn() { live() && v.pressed() }
+    if !link {
+      let pad = if icon_only { size.icon_only_pad() } else { size.pad() }
+      let _ = v.height(view::Live::Is(Some(size.height())))
+      let _ = v.padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+      if icon_only {
+        let _ = v.width(view::Live::Is(Some(size.height())))
+      }
+      face(
+        v,
+        fn() { corner },
+        fn() { now().0 },
+        edge=fn() { (comma_tokens::border_width_default, now().1) },
+        shadow=fn() {
+          if hierarchy.raised() && !disabled() && !held() {
+            elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+          } else {
+            []
+          }
+        },
+        gradient=fn() { if hierarchy.surface() == Surface::Lit && !held() { Some(surface_sheen()) } else { None } },
+        insets=fn() { if disabled() { [] } else { surface_insets(hierarchy.surface(), held(), is_dark()) } },
+      )
+      press_scale(v, size.press(icon_only), on=live)
+    }
+    let words_ink = fn() { now().2 }
+    if dot {
+      // (dotSizeClasses: size-1.5 xs/sm, size-2 md/lg; bg-fg-success-primary)
+      let side = match size {
+        Size::Xs | Size::Sm => tw(1.5)
+        _ => tw(2.0)
+      }
+      let _ = v.box(fn(d : view::View) -> Unit {
+        let _ = d
+        .width(view::Live::Is(Some(side)))
+        .height(view::Live::Is(Some(side)))
+        .radius(view::Live::Is(side / 2.0))
+        .shrink(view::Live::Is(0.0))
+        .ground(view::Live::By(fn() { colors().fg_success_primary }))
+      })
+    } else if icon_only {
+      let _ = icon_node(v, leading.unwrap_or(comma_icons::outlined_placeholder), size.icon(), words_ink)
+    } else {
+      match leading {
+        Some(i) => { let _ = icon_node(v, i, size.icon(), words_ink) }
+        None => ()
+      }
+    }
+    if !icon_only {
+      // (the label in its own span: `min-w-0 px-0.5`)
+      let _ = v.box(fn(w : view::View) -> Unit {
+        let _ = w
+        .padding(view::Live::Is((tw(0.5), 0.0, tw(0.5), 0.0)))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        let _ = w.box(fn(t : view::View) -> Unit {
+          let _ = t.words(view::Live::By(label), look=words_in(size.type_role(), weight=comma_tokens::weight_medium)).ink(view::Live::By(words_ink))
+        })
+      })
+      match trailing {
+        Some(i) => { let _ = icon_node(v, i, size.icon(), words_ink) }
+        None => ()
+      }
+      // (adornmentTrailing: wider than a glyph, after it, e.g. a dialog's shortcut keycap)
+      adornment(v)
+    }
+    ring_node(v, ink=hierarchy.ring())
+  })
+}
+
+///|
+/// Comma's icon-only button (Button `iconOnly`): `icon` in a square of `size`, read out a button named `label`.
+pub fn icon_button_node(
+  parent : view::View,
+  icon : comma_icons::Icon,
+  label : () -> String,
+  press : () -> Unit,
+  hierarchy~ : Hierarchy = Hierarchy::TertiaryGray,
+  size~ : Size = Size::Sm,
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
+  button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled=disabled)
+}
+
+///|
+/// Comma's button group (ButtonGroup.tsx) in `parent`: `labels` side by side in one box (`rounded-md border
+/// border-primary shadow-xs`), a line between them (`border-r border-primary`); each `min-h-10 px-4 py-2 gap-2
+/// text-sm font-semibold`; the `chosen` one `bg-secondary text-primary`, the rest `bg-primary text-secondary
+/// hover:bg-secondary`; `dot` the index with the success dot. Chosen by a press or the arrow keys (a radio group).
+pub fn button_group_node(parent : view::View, labels : Array[String], chosen : signals::Signal[Int], dot~ : Int = -1, label~ : String = "") -> view::View {
+  parent.box(fn(outer : view::View) -> Unit {
+    let _ = outer.row(view::Live::Is(true))
+    let _ = headless::radio_group(outer, fn() { label }, fn() { chosen.get() }, fn(i : Int) { chosen.set(i) }, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
+      let _ = g
+      .row(view::Live::Is(true))
+      .clips(view::Live::Is(true))
+      .shrink(view::Live::Is(0.0))
+      face(
+        g,
+        fn() { comma_tokens::radius_md },
+        fn() { 0L },
+        edge=fn() { (comma_tokens::border_width_default, colors().border_primary) },
+        shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+      )
+      let mut i = 0
+      while i < labels.length() {
+        let at = i
+        let l = labels[at]
+        let last = at == labels.length() - 1
+        let _ = rg.item(g, fn() { at }, fn() { l }, fn(b : view::View, it : headless::RadioItem) -> Unit {
+          let on = fn() { it.chosen() }
+          let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::css_button_state_easing)
+          let _ = b
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .gap(view::Live::Is(tw(2.0)))
+          .min_height(view::Live::Is(Some(tw(10.0))))
+          .padding(view::Live::Is((tw(4.0), tw(2.0), tw(4.0), tw(2.0))))
+          .ground(view::Live::By(fn() {
+            let c = colors()
+            if on() { c.bg_secondary } else { mix(c.bg_secondary, hand.shown(b), c.bg_primary) }
+          }))
+          if at == dot {
+            let _ = b.box(fn(d : view::View) -> Unit {
+              let _ = d
+              .width(view::Live::Is(Some(tw(2.0))))
+              .height(view::Live::Is(Some(tw(2.0))))
+              .radius(view::Live::Is(tw(1.0)))
+              .ground(view::Live::By(fn() { colors().fg_success_primary }))
+            })
+          }
+          let _ = b.box(fn(w : view::View) -> Unit {
+            let _ = w
+            .words(view::Live::Is(l), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold))
+            .ink(view::Live::By(fn() { if on() { colors().text_primary } else { colors().text_secondary } }))
+          })
+          if !last {
+            // (border-r border-primary, last:border-r-0)
+            let _ = b.box(fn(d : view::View) -> Unit {
+              let _ = d
+              .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+              .width(view::Live::Is(Some(comma_tokens::border_width_default)))
+              .points(view::Live::Is(false))
+              .ground(view::Live::By(fn() { colors().border_primary }))
+            })
+          }
+          ring_node(b, ink=focus_ink_gray())
+        })
+        i += 1
+      }
+    })
+  })
+}

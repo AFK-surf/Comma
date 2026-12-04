@@ -1,0 +1,339 @@
+// Apps (packages/app apps/AppsRoute.tsx, ui mini-apps/MiniAppChrome.tsx): the catalog's column (`gap-xl`): "Mini Apps"
+// (`text-xl font-medium`) with the search and New app (primary sm with Plus), the gallery / list switch (ViewButton),
+// then the apps: gallery cards (`rounded-2xl bg-primary shadow-xs ring-1 ring-primary`: a cover `bg-tertiary` with the
+// app's sheet, the foot `h-16 gap-md border-t-[0.5px]` with its 40 icon, name and meta) at 12rem and up, or list rows
+// (`gap-md rounded-lg px-md py-sm`, a 32 icon on bg-tertiary, name `text-sm font-medium`, meta `text-xs text-tertiary`).
+// An app opened runs in its container: its toolbar (the app's icon, name, reload, open in a window, its details, close)
+// over the slot its isolated web view is mounted in by the host; a grant or a confirm the app asks for stands over it
+// (MiniAppFrame's prompts). What only the host knows (where the app is, its details, a prompt, reload, a window of its
+// own) comes through `set_apps_host`; no host, the container shows the app and its slot alone.
+
+import "comma_app_state"
+import "mbt_compat"
+import "signals"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+///|
+/// AppsRoute.tsx gallery `minmax(min(100%, 12rem), 1fr)`.
+pub let app_card_min_width : Double = 192.0
+
+fn app_icon(parent : view::View, side : Double, glyph : Double, corner : Double) -> view::View {
+  parent.box(fn(i : view::View) -> Unit {
+    let _ = i.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(corner)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+    let _ = comma_ui::icon_node(i, ic("SquareGridCircleIcon"), glyph, fn() { comma_ui::colors().fg_quaternary })
+  })
+}
+
+fn app_meta(a : comma_app_state::MiniApp) -> String {
+  if a.about == "" { a.state } else { a.state + " · " + a.about }
+}
+
+fn gallery_card(parent : view::View, m : comma_app_state::AppModel, a : comma_app_state::MiniApp, width : Double) -> Unit {
+  let id = a.id
+  let _ = plain_button(parent, fn() { a.name }, fn() { m.act(comma_app_state::AppAction::RunApp(Some(id))) }, fn(c : view::View) {
+    let _ = c.width(view::Live::Is(Some(width))).radius(view::Live::Is(comma_tokens::radius_2xl)).clips(view::Live::Is(true))
+    comma_ui::face(c, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    // (MiniAppCard's empty cover: `h-30 justify-center bg-tertiary pt-xl`, a half-width sheet `rounded-t-2xl bg-primary
+    // pt-3xl shadow-sm ring-1 ring-primary` with the 24 glyph)
+    let _ = c.box(fn(cover : view::View) -> Unit {
+      let _ = cover.height(view::Live::Is(Some(comma_ui::tw(30.0)))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, 0.0))).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+      let _ = cover.box(fn(sheet : view::View) -> Unit {
+        let _ = sheet.width(view::Live::Is(Some(width / 2.0))).height(view::Live::Is(Some(comma_ui::tw(30.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0)))
+        comma_ui::face(sheet, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+        let _ = comma_ui::icon_node(sheet, ic("SquareGridCircleIcon"), comma_tokens::space_3xl, fn() { comma_ui::colors().fg_quaternary })
+      })
+    })
+    let _ = c.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_ui::tw(16.0)))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_sm, 0.0)))
+      let _ = foot.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      let _ = app_icon(foot, comma_ui::tw(10.0), comma_tokens::space_2xl, comma_tokens::radius_xl)
+      let _ = foot.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(w, fn() { a.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(w, fn() { app_meta(a) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+      })
+    })
+  })
+}
+
+fn list_row(parent : view::View, m : comma_app_state::AppModel, a : comma_app_state::MiniApp) -> Unit {
+  let id = a.id
+  let _ = plain_button(parent, fn() { a.name }, fn() { m.act(comma_app_state::AppAction::RunApp(Some(id))) }, fn(r : view::View) {
+    let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_5xl, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary, hand.shown(r)) }))
+    let _ = app_icon(r, comma_ui::tw(8.0), comma_tokens::space_2xl, comma_tokens::radius_lg)
+    let _ = r.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(w, fn() { a.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      let _ = words_node(w, fn() { app_meta(a) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    })
+  })
+}
+
+fn gallery(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  catalog_column(parent, comma_tokens::space_xl, msg("mini_apps_title"), fn(col : view::View) {
+    let _ = col.box(fn(h : view::View) -> Unit {
+      let _ = h.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+      let _ = h.box(fn(top : view::View) -> Unit {
+        let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = top.box(fn(t : view::View) -> Unit {
+          let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(t, fn() { msg("mini_apps_title") }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        })
+        let _ = top.box(fn(sb : view::View) -> Unit {
+          let _ = sb.width(view::Live::Is(Some(comma_ui::tw(56.0))))
+          // (AppsRoute's search filters as it is typed)
+          let field = ui::Field::new(text=signals::untracked(fn() { m.apps_query.get() }))
+          let _ = comma_ui::input_node(sb, field, placeholder=msg("mini_apps_search_placeholder"), label=msg("mini_apps_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { m.act(comma_app_state::AppAction::AppsQuery(q)) }, submitted=fn(q : String) { m.act(comma_app_state::AppAction::AppsQuery(q)) })
+        })
+        // (New app: Router Chat with "Build a Comma app that " in its composer, as AppsRoute's `onNewApp`)
+        let _ = comma_ui::button_node(top, fn() { msg("mini_apps_new") }, fn() { new_app(m) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
+      })
+      let _ = h.box(fn(sw : view::View) -> Unit {
+        let _ = sw.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+        view_switch(sw, fn() { m.apps_view.get() == comma_app_state::AppsView::AppsList }, fn(list : Bool) { m.act(comma_app_state::AppAction::SetAppsView(if list { comma_app_state::AppsView::AppsList } else { comma_app_state::AppsView::Gallery })) })
+      })
+    })
+    col.switch_by(fn() { (comma_app_state::filter_apps(m.apps.get(), m.apps_query.get()), m.apps_view.get()) }, fn(body : view::View, key : (Array[comma_app_state::MiniApp], comma_app_state::AppsView)) -> Unit {
+      let (apps, v) = key
+      if v == comma_app_state::AppsView::Gallery {
+        let per_row = ((catalog_max_width + comma_tokens::space_lg) / (app_card_min_width + comma_tokens::space_lg)).floor()
+        let w = (catalog_max_width - (per_row - 1.0) * comma_tokens::space_lg) / per_row
+        let _ = body.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_lg))
+        for a in apps {
+          gallery_card(body, m, a, w)
+        }
+      } else {
+        let _ = body.gap(view::Live::Is(comma_tokens::space_xxs))
+        for a in apps {
+          list_row(body, m, a)
+        }
+      }
+    })
+  })
+}
+
+///|
+/// A Mini App running in `parent` (MiniAppPanel / MiniAppChrome: `bg-main-panel-bg p-sm`; its toolbar `h-11 gap-md`
+/// with the app's 24 icon, its name and state, reload, open in a window and close; under it the host's isolated web
+/// view slot, `rounded-xl` with a 0.5px border-primary ring, said `web-view-host:<app>` for the host to mount it in).
+pub fn app_container(parent : view::View, m : comma_app_state::AppModel, a : comma_app_state::MiniApp) -> Unit {
+  let _ = parent.box(fn(p : view::View) -> Unit {
+    let _ = p.fill().padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    let _ = p.box(fn(bar : view::View) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_xs, 0.0))).shrink(view::Live::Is(0.0))
+      let _ = comma_ui::icon_button_node(bar, ic("ArrowLeftIcon"), fn() { msg("plugins_back") }, fn() { m.act(comma_app_state::AppAction::RunApp(None)) }, size=comma_ui::Size::Xs)
+      let _ = app_icon(bar, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::radius_md)
+      let _ = bar.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = words_node(w, fn() { a.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(w, fn() { app_state_words(a) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+      })
+      let _ = comma_ui::icon_button_node(bar, ic("ReloadIcon"), fn() { msg("mini_app_reload") }, fn() { reload_app(m, a.id) }, size=comma_ui::Size::Xs)
+      let _ = comma_ui::icon_button_node(bar, ic("WindowAppIcon"), fn() { msg("mini_app_open_in_window") }, fn() { open_app_window(a.id) }, size=comma_ui::Size::Xs, disabled=fn() { !app_windows() })
+      let _ = comma_ui::icon_button_node(bar, ic("CircleInfoIcon"), fn() { msg("mini_app_settings") }, fn() { details_open.set(!details_open.untracked()) }, size=comma_ui::Size::Xs)
+      let _ = comma_ui::icon_button_node(bar, ic("XIcon"), fn() { msg("settings_close") }, fn() { m.act(comma_app_state::AppAction::RunApp(None)) }, size=comma_ui::Size::Xs)
+    })
+    prompt_bar(p, a)
+    details_panel(p, a)
+    let _ = p.box(fn(slot : view::View) -> Unit {
+      let _ = slot.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).says(view::Live::Is(Some(view::said(view::Role::Group, label="web-view-host:" + a.id))))
+      comma_ui::face(slot, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+      slot.switch_by(fn() { match apps_host.v { Some(h) => (h.elsewhere)(a.id); None => false } }, fn(s : view::View, away : Bool) -> Unit {
+        let _ = s.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm))
+        if away {
+          // (MiniAppPanel's in-window state)
+          let _ = comma_ui::icon_node(s, ic("WindowAppIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
+          let _ = words_node(s, fn() { msg("mini_app_in_window_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+          let _ = words_node(s, fn() { msg("mini_app_in_window_description") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+        } else {
+          web_slot(s, WebSlot::MiniAppSlot(a.id), fn(ph : view::View) {
+            let _ = comma_ui::icon_node(ph, ic("SquareGridCircleIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
+            let _ = words_node(ph, fn() { a.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+            let _ = words_node(ph, fn() { match apps_host.v { Some(h) => (h.status)(a.id).unwrap_or(en_zh("Runs in its own isolated web view", "运行在独立隔离的 Web 视图中")); None => en_zh("Runs in its own isolated web view", "运行在独立隔离的 Web 视图中") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          })
+        }
+      })
+    })
+  })
+}
+
+///|
+/// Apps in `parent`: the gallery, or the app running.
+pub fn apps_page(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  parent.switch_by(fn() { m.app_running.get() }, fn(v : view::View, running : Option[String]) -> Unit {
+    let _ = v.fill()
+    match running {
+      Some(id) =>
+        match comma_app_state::find_app(m.apps.get(), id) {
+          Some(a) => app_container(v, m, a)
+          None => gallery(v, m)
+        }
+      None => gallery(v, m)
+    }
+  })
+}
+
+// ---- The host's part
+
+///|
+/// What the host that runs Mini Apps gives the Apps page: where a running app is (None: running; else the words for
+/// it, starting or why it stopped), its details as rows, the grant or confirm it asks for (title, words, allow) and
+/// the answer, reload, a window of its own (whether this host opens one, opening it, whether the app runs in one).
+pub struct AppsHost {
+  pub status : (String) -> Option[String]
+  pub details : (String) -> Array[(String, String)]
+  pub prompt : () -> Option[(String, String, String)]
+  pub answer : (Bool) -> Unit
+  pub reload : (String) -> Unit
+  pub windows : () -> Bool
+  pub open_window : (String) -> Unit
+  pub elsewhere : (String) -> Bool
+}
+
+let apps_host : mbt_compat::Ref[Option[AppsHost]] = mbt_compat::ref_new(None)
+
+///|
+/// The host of Mini Apps (None: the page shows the apps and their slots alone).
+pub fn set_apps_host(h : Option[AppsHost]) -> Unit {
+  apps_host.v = h
+}
+
+// Whether the details beside the running app are shown.
+let details_open : signals::Signal[Bool] = signals::signal(false)
+
+// (the Router chat's draft, as a plugin's "Try in Chat" leaves one: Home opens with it in its composer)
+fn new_app(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(msg("mini_apps_new_prompt"))))
+}
+
+fn reload_app(m : comma_app_state::AppModel, id : String) -> Unit {
+  match apps_host.v {
+    Some(h) => (h.reload)(id)
+    None => m.act(comma_app_state::AppAction::RunApp(Some(id)))
+  }
+}
+
+fn app_windows() -> Bool {
+  match apps_host.v {
+    Some(h) => (h.windows)()
+    None => false
+  }
+}
+
+fn open_app_window(id : String) -> Unit {
+  match apps_host.v {
+    Some(h) => (h.open_window)(id)
+    None => ()
+  }
+}
+
+fn app_state_words(a : comma_app_state::MiniApp) -> String {
+  match apps_host.v {
+    Some(h) =>
+    match (h.status)(a.id) {
+      Some(w) => w
+      None => a.state
+    }
+    None => a.state
+  }
+}
+
+// A grant or a confirm the running app asks for, over its slot (MiniAppFrame's prompt: the question, its words, Don't
+// allow and Allow).
+fn prompt_bar(parent : view::View, a : comma_app_state::MiniApp) -> Unit {
+  parent.switch_by(fn() { match apps_host.v { Some(h) => (h.prompt)(); None => None } }, fn(v : view::View, shown : Option[(String, String, String)]) -> Unit {
+    match shown {
+      None => ()
+      Some((title, words, allow)) => {
+        let _ = v.box(fn(card : view::View) -> Unit {
+          let _ = card.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+          comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+          let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-prompt:" + a.id))))
+          let _ = words_node(card, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+          let _ = words_node(card, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          let _ = card.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lies_along(view::Live::Is(view::Lies::End))
+            let _ = comma_ui::button_node(row, fn() { msg("mini_app_grant_deny") }, fn() { answer_prompt(false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            let _ = comma_ui::button_node(row, fn() { allow }, fn() { answer_prompt(true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+          })
+        })
+      }
+    }
+  })
+}
+
+fn answer_prompt(allow : Bool) -> Unit {
+  match apps_host.v {
+    Some(h) => (h.answer)(allow)
+    None => ()
+  }
+}
+
+// The running app's details (MiniAppChrome's App settings): its Version, who can open it, what it may use, as the
+// host reads them.
+fn details_panel(parent : view::View, a : comma_app_state::MiniApp) -> Unit {
+  parent.switch_by(fn() { if details_open.get() { match apps_host.v { Some(h) => (h.details)(a.id); None => [] } } else { [] } }, fn(v : view::View, rows : Array[(String, String)]) -> Unit {
+    if rows.length() == 0 {
+      return
+    }
+    let _ = v.box(fn(card : view::View) -> Unit {
+      let _ = card.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+      comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+      let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-details:" + a.id))))
+      for r in rows {
+        let (label, value) = r
+        let _ = card.box(fn(line : view::View) -> Unit {
+          let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = line.box(fn(l : view::View) -> Unit {
+            // (`w-32` labels)
+            let _ = l.width(view::Live::Is(Some(comma_ui::tw(32.0)))).shrink(view::Live::Is(0.0))
+            let _ = words_node(l, fn() { label }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          })
+          let _ = line.box(fn(x : view::View) -> Unit {
+            let _ = x.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = words_node(x, fn() { value }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary })
+          })
+        })
+      }
+    })
+  })
+}
+
+///|
+/// What the Mini Apps host says of the app `id` now (starting, or why it stopped; None: running, or no host). For the
+/// phone's run sheet, which draws its own chrome over the same host.
+pub fn app_host_status(id : String) -> Option[String] {
+  match apps_host.v {
+    Some(h) => (h.status)(id)
+    None => None
+  }
+}
+
+///|
+/// The grant or confirm the running app asks for now: its title, words and the allow button's words.
+pub fn app_host_prompt() -> Option[(String, String, String)] {
+  match apps_host.v {
+    Some(h) => (h.prompt)()
+    None => None
+  }
+}
+
+///|
+/// The running app's question answered (allowed or not).
+pub fn answer_app_prompt(allow : Bool) -> Unit {
+  answer_prompt(allow)
+}
+
+///|
+/// The app `id` loaded again (over a new session where the host runs it; no host, run again).
+pub fn reload_mini_app(m : comma_app_state::AppModel, id : String) -> Unit {
+  reload_app(m, id)
+}

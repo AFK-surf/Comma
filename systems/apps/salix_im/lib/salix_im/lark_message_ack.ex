@@ -6,9 +6,10 @@ defmodule SalixIM.LarkMessageAck do
   Feishu and Lark show nothing while a message waits for the Router's turn,
   so a message queued behind other work looked unanswered for minutes. The
   reaction is added as soon as ingress has handed the message on, off the
-  callback process, and never affects delivery. Only a message addressed to
-  the bot is marked: one of a private chat, or one that mentions the bot. A
-  thread reply that does not mention the bot is not marked.
+  callback process, and never affects delivery. Every person's message
+  delivered because it is for the bot is marked: one of a private chat, one
+  that mentions the bot, or a reply on a conversation the bot takes part in.
+  A bot's message, a control command, and group talk not for the bot are not.
   """
 
   require Logger
@@ -19,6 +20,15 @@ defmodule SalixIM.LarkMessageAck do
 
   @task_supervisor SalixIM.LarkMessageAckTasks
   @emoji_type "OnIt"
+
+  @doc """
+  Whether a message that ingress delivered to the Router is marked: a
+  person's message is, a bot's (`sender_type` `app`) is not. Delivery is the
+  decision that the message is for the bot. The Feishu and Lark progress card
+  (`SalixIM.LarkSuiteProgressCard`) starts for the same messages.
+  """
+  @spec marked?(term()) :: boolean()
+  def marked?(sender_type), do: str(sender_type) |> String.trim() != "app"
 
   @spec acknowledge(:feishu | :lark, map(), term()) :: :ok
   def acknowledge(provider, connect, message_id)

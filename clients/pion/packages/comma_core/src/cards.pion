@@ -1,0 +1,599 @@
+// The cards in a chat: question cards and their answers, generated UI (`dynamic_ui`) read as its message's attachment,
+// and an Agent's requests to the person with their decisions.
+//
+// - An answer is a message (`question_answer`, comma_protocol cards.pion) sent under the request id
+//   `question-answer:<question>`: the server makes one message of it however often it is sent. A second answer while
+//   one is under way, or to a card already answered, sends nothing (`conversationChannel.ts:1183-1187`); a failed one
+//   is sent again under the same id (`RetrySend`, or `AnswerCard` again).
+// - Generated UI (`dynamic-ui.ts`): read when asked, once more 2 s later after a failure time can fix; over 256 KiB
+//   or no JSON fails `display`; at most 64 kept, the least recently shown going first.
+// - Requests (`agentRequests.ts`): while watched, a stream per conversation (`snapshot`, then `request` events),
+//   opened again after 1 s, 5 s, then every 30 s; a decision, a decline or the values asked for go once per request
+//   (a second while one is under way, or for a request no longer pending, sends nothing: the first decision wins on
+//   the server).
+
+import "comma_protocol"
+import "json"
+
+pub enum CardState {
+  Open
+  Sending
+  Answered(comma_protocol::QuestionAnswer)
+  // The answer did not go (its code); answering again sends it again.
+  AnswerFailed(String)
+}
+
+pub struct QuestionCardView {
+  pub card : comma_protocol::QuestionCard
+  pub state : CardState
+}
+
+pub struct ChatCards {
+  pub questions : Array[QuestionCardView]
+  pub dynamic_uis : Array[comma_protocol::DynamicUiBlock]
+  // Newest first, as the server last said.
+  pub requests : Array[comma_protocol::AgentRequest]
+  pub requests_loading : Bool
+  pub requests_error : Bool
+  pub requests_live : Bool
+  // Requests whose decision or values are under way.
+  pub requests_busy : Array[String]
+  pub request_error : Option[String]
+}
+
+pub fn Core::version_cards(self : Core) -> Int {
+  self.live.ver_cards
+}
+
+fn Core::bump_cards(self : Core) -> Unit {
+  self.live.ver_cards = self.live.ver_cards + 1
+}
+
+fn raw_blocks(m : comma_protocol::SalixMessage) -> Array[json::Json] {
+  match m.raw.get("content") {
+    Some(json::Json::Array(xs)) => xs
+    _ => []
+  }
+}
+
+// The person's answer to `question` among the canonical messages, if any.
+fn answered_in(c : ChatState, question : String) -> Option[comma_protocol::QuestionAnswer] {
+  for m in c.messages {
+    if !m.is_user() {
+      continue
+    }
+    for b in raw_blocks(m) {
+      match comma_protocol::decode_question_answer(b) {
+        Some(a) => if a.question_message_id == question { return Some(a) }
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+fn Core::card_state(self : Core, c : ChatState, question : String) -> CardState {
+  match answered_in(c, question) {
+    Some(a) => return CardState::Answered(a)
+    None => ()
+  }
+  let crid = comma_protocol::question_answer_request_id(question)
+  for s in c.sends {
+    if s.client_request_id == crid {
+      return match s.status {
+        SendStatus::Sending => CardState::Sending
+        SendStatus::Accepted(_) =>
+        match self.live.card_answers.get(crid) {
+          Some(a) => CardState::Answered(a)
+          None => CardState::Sending
+        }
+        SendStatus::Failed(code) => CardState::AnswerFailed(code)
+      }
+    }
+  }
+  CardState::Open
+}
+
+fn feed_key(group : String, conv : String) -> String {
+  group + "/" + conv
+}
+
+pub fn Core::chat_cards(self : Core, conv : String) -> ChatCards {
+  let questions : Array[QuestionCardView] = []
+  let uis : Array[comma_protocol::DynamicUiBlock] = []
+  let mut group = ""
+  match self.chats.get(conv) {
+    Some(c) => {
+      group = c.group_id
+      for m in c.messages {
+        for i, b in raw_blocks(m) {
+          match comma_protocol::decode_question(b, m.message_id) {
+            Some(q) => questions.push(QuestionCardView::{ card: q, state: self.card_state(c, q.message_id) })
+            None => ()
+          }
+          match comma_protocol::decode_dynamic_ui(b, m, i) {
+            Some(u) => uis.push(u)
+            None => ()
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  match self.live.feeds.get(feed_key(group, conv)) {
+    Some(f) => {
+      let busy : Array[String] = []
+      for b in f.busy {
+        busy.push(b)
+      }
+      ChatCards::{
+        questions,
+        dynamic_uis: uis,
+        requests: f.requests,
+        requests_loading: f.loading,
+        requests_error: f.error,
+        requests_live: f.stream_id.is_some(),
+        requests_busy: busy,
+        request_error: f.action_error,
+      }
+    }
+    None =>
+    ChatCards::{
+      questions,
+      dynamic_uis: uis,
+      requests: [],
+      requests_loading: false,
+      requests_error: false,
+      requests_live: false,
+      requests_busy: [],
+      request_error: None,
+    }
+  }
+}
+
+fn question_in(c : ChatState, question : String) -> Option[comma_protocol::QuestionCard] {
+  for m in c.messages {
+    if m.message_id == question {
+      for b in raw_blocks(m) {
+        match comma_protocol::decode_question(b, m.message_id) {
+          Some(q) => return Some(q)
+          None => ()
+        }
+      }
+    }
+  }
+  None
+}
+
+// The locale the answer's words are in: the person's choice, else their profile's.
+fn Core::answer_words(self : Core) -> (String, String, String) {
+  let zh = match self.settings.locale {
+    LocalePref::Zh => true
+    LocalePref::En => false
+    LocalePref::SystemLocale =>
+    match self.profile {
+      Some(p) => p.locale == Some("zh")
+      None => false
+    }
+  }
+  // `chat_question_skip_reply`, `chat_question_dismiss_reply`, `chat_question_choice_separator`
+  // (clients/packages/i18n/messages/en.json:1381-1383, zh-CN.json:1381-1383).
+  if zh {
+    ("跳过这个问题，你来决定。", "已忽略。", "、")
+  } else {
+    ("Skip this question. You decide.", "Dismissed.", ", ")
+  }
+}
+
+fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::QuestionAnswer) -> Unit {
+  let c = match self.chats.get(conv) {
+    Some(c) => c
+    None => return
+  }
+  let card = match question_in(c, answer.question_message_id) {
+    Some(q) => q
+    None => return
+  }
+  let crid = comma_protocol::question_answer_request_id(card.message_id)
+  match self.card_state(c, card.message_id) {
+    CardState::Open => ()
+    CardState::AnswerFailed(_) => ()
+    // One answer per card: under way or answered, nothing more goes.
+    _ => return
+  }
+  // Only the card's own choices, one unless it takes several.
+  let picks : Array[String] = []
+  for id in answer.choice_ids {
+    for ch in card.choices {
+      if ch.id == id {
+        picks.push(id)
+        break
+      }
+    }
+  }
+  if picks.length() != answer.choice_ids.length() || (!card.multi_select && picks.length() > 1) {
+    return
+  }
+  let other = if answer.skipped {
+    None
+  } else {
+    match answer.other {
+      Some(o) => if o.trim() == "" { None } else { Some(o.trim()) }
+      None => None
+    }
+  }
+  if !card.allow_other && other.is_some() {
+    return
+  }
+  if !answer.skipped && picks.length() == 0 && other.is_none() {
+    return
+  }
+  // conversationChannel.ts:1237: a skip sends no picks; no pick sends its other text (even empty).
+  let sent = comma_protocol::QuestionAnswer::{
+    question_message_id: card.message_id,
+    choice_ids: if answer.skipped { [] } else { picks },
+    other: if answer.skipped { None } else if other.is_some() || picks.length() == 0 { Some(other.unwrap_or("")) } else { None },
+    skipped: answer.skipped,
+  }
+  let (skip, dismiss, sep) = self.answer_words()
+  let text = comma_protocol::question_answer_text(card, sent, skip, dismiss, sep)
+  self.live.card_answers.set(crid, sent)
+  let mut again = false
+  for s in c.sends {
+    if s.client_request_id == crid {
+      again = true
+    }
+  }
+  if again {
+    self.set_send_status(c, crid, SendStatus::Sending)
+  } else {
+    c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now })
+  }
+  self.post_send(c, crid, text)
+  self.bump_cards()
+}
+
+// --- Generated UI ----------------------------------------------------------------------------------------------------
+
+fn ui_key(group : String, conv : String, message : String, index : Int) -> String {
+  group + "/" + conv + "/" + message + "/" + index.to_string()
+}
+
+pub fn Core::dynamic_ui(self : Core, group : String, conv : String, message : String, index : Int) -> DynamicUiStatus {
+  match self.live.uis.get(ui_key(group, conv, message, index)) {
+    Some(e) => e.status
+    None => DynamicUiStatus::Idle
+  }
+}
+
+fn Core::touch_ui(self : Core, key : String) -> Unit {
+  let order : Array[String] = []
+  for k in self.live.ui_order {
+    if k != key {
+      order.push(k)
+    }
+  }
+  order.push(key)
+  self.live.ui_order = order
+  // The least recently shown go first past the bound.
+  while self.live.ui_order.length() > comma_protocol::DYNAMIC_UI_MAX_KEPT {
+    let gone = self.live.ui_order[0]
+    self.live.uis.remove(gone)
+    let rest : Array[String] = []
+    for i, k in self.live.ui_order {
+      if i > 0 {
+        rest.push(k)
+      }
+    }
+    self.live.ui_order = rest
+  }
+}
+
+fn Core::load_dynamic_ui(self : Core, group : String, conv : String, message : String, index : Int) -> Unit {
+  let key = ui_key(group, conv, message, index)
+  match self.live.uis.get(key) {
+    Some(e) =>
+    match e.status {
+      DynamicUiStatus::Ready(_) => {
+        // Shown again: it goes to the back of the line.
+        self.touch_ui(key)
+        return
+      }
+      DynamicUiStatus::Loading => return
+      _ => ()
+    }
+    None => ()
+  }
+  self.live.uis.set(key, UiEntry::{ group, conversation: conv, message, index, status: DynamicUiStatus::Loading })
+  self.request_dynamic_ui(key, 0)
+  self.bump_cards()
+}
+
+fn Core::request_dynamic_ui(self : Core, key : String, attempt : Int) -> Unit {
+  match self.live.uis.get(key) {
+    Some(e) => {
+      let path = comma_protocol::message_attachment_path(e.group, e.conversation, e.message, e.index)
+      if !self.live_request("GET", path, None, LiveReq::DynamicUi(key, attempt)) {
+        e.status = DynamicUiStatus::Failed("load", "signed_out")
+        self.bump_cards()
+      }
+    }
+    None => ()
+  }
+}
+
+fn Core::on_dynamic_ui(self : Core, key : String, attempt : Int, r : Result[Bytes, comma_protocol::ApiError]) -> Unit {
+  let e = match self.live.uis.get(key) {
+    Some(e) => e
+    None => return
+  }
+  match r {
+    Ok(body) =>
+    if body.length() > comma_protocol::DYNAMIC_UI_MAX_BYTES {
+      e.status = DynamicUiStatus::Failed("display", "UI exceeds 256 KiB")
+    } else {
+      match comma_protocol::parse_body(body) {
+        Some(v) => {
+          e.status = DynamicUiStatus::Ready(v)
+          self.touch_ui(key)
+        }
+        None => e.status = DynamicUiStatus::Failed("display", "UI is not JSON")
+      }
+    }
+    Err(err) =>
+    if attempt == 0 && comma_protocol::dynamic_ui_transient(err.status, err.code) {
+      self.set_live_timer(LiveTimer::DynamicUiRetry(key), comma_protocol::DYNAMIC_UI_RETRY_MS)
+      return
+    } else {
+      // Not kept: a new `LoadDynamicUi` (the person's retry) reads again.
+      e.status = DynamicUiStatus::Failed("load", err.message)
+    }
+  }
+  self.bump_cards()
+}
+
+// --- Agent requests --------------------------------------------------------------------------------------------------
+
+fn Core::watch_requests(self : Core, group : String, conv : String) -> Unit {
+  let key = feed_key(group, conv)
+  let f = match self.live.feeds.get(key) {
+    Some(f) => f
+    None => {
+      let f = ReqFeed::{
+        group,
+        conversation: conv,
+        requests: [],
+        loading: true,
+        error: false,
+        action_error: None,
+        stream_id: None,
+        reader: comma_protocol::SseReader::new(),
+        retry: 0,
+        incarnation: 0,
+        watching: false,
+        busy: [],
+      }
+      self.live.feeds.set(key, f)
+      f
+    }
+  }
+  f.watching = true
+  self.open_feed(f)
+  self.bump_cards()
+}
+
+fn Core::unwatch_requests(self : Core, group : String, conv : String) -> Unit {
+  match self.live.feeds.get(feed_key(group, conv)) {
+    Some(f) => {
+      f.watching = false
+      self.close_feed(f)
+      self.bump_cards()
+    }
+    None => ()
+  }
+}
+
+fn Core::open_feed(self : Core, f : ReqFeed) -> Unit {
+  if f.stream_id.is_some() || !f.watching {
+    return
+  }
+  match self.open_stream(comma_protocol::agent_requests_events_path(f.group, f.conversation)) {
+    Some(id) => {
+      f.incarnation = f.incarnation + 1
+      f.stream_id = Some(id)
+      f.reader = comma_protocol::SseReader::new()
+      self.live.feed_streams.set(id, feed_key(f.group, f.conversation))
+    }
+    None => ()
+  }
+}
+
+fn Core::close_feed(self : Core, f : ReqFeed) -> Unit {
+  match f.stream_id {
+    Some(id) => {
+      self.emit(Effect::CloseStream(id))
+      self.live.feed_streams.remove(id)
+    }
+    None => ()
+  }
+  f.stream_id = None
+}
+
+// The stream ended or failed: it opens again after 1 s, 5 s, then every 30 s (a clean end waits too: no spin).
+fn Core::feed_lost(self : Core, f : ReqFeed, failed : Bool) -> Unit {
+  self.close_feed(f)
+  if failed {
+    f.error = true
+  }
+  f.loading = false
+  if !f.watching {
+    return
+  }
+  let n = comma_protocol::AGENT_REQUESTS_RETRY_MS.length()
+  let idx = if f.retry < n { f.retry } else { n - 1 }
+  f.retry = f.retry + 1
+  self.set_live_timer(LiveTimer::RequestsReconnect(feed_key(f.group, f.conversation), f.incarnation), comma_protocol::AGENT_REQUESTS_RETRY_MS[idx])
+  self.bump_cards()
+}
+
+fn Core::on_feed_reconnect(self : Core, key : String, inc : Int) -> Unit {
+  match self.live.feeds.get(key) {
+    Some(f) => if f.incarnation == inc && f.stream_id.is_none() && self.lease().is_some() { self.open_feed(f) }
+    None => ()
+  }
+}
+
+fn Core::feed_of_stream(self : Core, id : Int) -> Option[ReqFeed] {
+  match self.live.feed_streams.get(id) {
+    Some(k) => self.live.feeds.get(k)
+    None => None
+  }
+}
+
+fn Core::on_requests_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
+  match self.feed_of_stream(id) {
+    Some(f) =>
+    if status < 200 || status >= 300 {
+      match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
+        comma_protocol::SessionRefusal::Unauthorized => {
+          self.close_feed(f)
+          self.product_unauthorized()
+        }
+        comma_protocol::SessionRefusal::SessionChanged => {
+          self.close_feed(f)
+          self.product_session_changed()
+        }
+        comma_protocol::SessionRefusal::NotSession => self.feed_lost(f, true)
+      }
+    }
+    None => ()
+  }
+}
+
+fn Core::on_requests_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
+  let f = match self.feed_of_stream(id) {
+    Some(f) => f
+    None => return
+  }
+  let events : Array[comma_protocol::SseEvent] = []
+  let r = f.reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
+  for e in events {
+    f.retry = 0
+    let name = e.event.unwrap_or("message")
+    if name == "snapshot" {
+      match comma_protocol::decode_agent_request_snapshot(e.value) {
+        Some(rs) => {
+          f.requests = rs
+          f.loading = false
+          f.error = false
+        }
+        None => ()
+      }
+    } else if name == "request" {
+      match comma_protocol::decode_agent_request(e.value) {
+        Some(a) => upsert_request(f, a)
+        None => ()
+      }
+    }
+  }
+  match r {
+    Ok(_) => ()
+    Err(_) => self.feed_lost(f, true)
+  }
+  self.bump_cards()
+}
+
+fn Core::on_requests_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit {
+  match self.feed_of_stream(id) {
+    Some(f) => {
+      self.live.feed_streams.remove(id)
+      f.stream_id = None
+      self.feed_lost(f, reason.is_some())
+    }
+    None => ()
+  }
+}
+
+fn upsert_request(f : ReqFeed, a : comma_protocol::AgentRequest) -> Unit {
+  let out : Array[comma_protocol::AgentRequest] = [a]
+  for x in f.requests {
+    if x.id != a.id {
+      out.push(x)
+    }
+  }
+  f.requests = out
+}
+
+fn Core::request_action(self : Core, group : String, conv : String, req : String, action : String, body : json::Json) -> Unit {
+  let key = feed_key(group, conv)
+  let f = match self.live.feeds.get(key) {
+    Some(f) => f
+    None => {
+      // Acting on a request of a conversation not watched: its feed starts here.
+      self.watch_requests(group, conv)
+      match self.live.feeds.get(key) {
+        Some(f) => f
+        None => return
+      }
+    }
+  }
+  for b in f.busy {
+    if b == req {
+      return
+    }
+  }
+  for x in f.requests {
+    if x.id == req && !x.pending() {
+      return
+    }
+  }
+  if self.live_request("POST", comma_protocol::agent_request_path(group, conv, req, action), Some(body), LiveReq::RequestAction(key, req)) {
+    f.busy.push(req)
+    f.action_error = None
+    self.bump_cards()
+  }
+}
+
+fn Core::on_request_action(self : Core, key : String, req : String, r : Result[json::Json, String]) -> Unit {
+  let f = match self.live.feeds.get(key) {
+    Some(f) => f
+    None => return
+  }
+  let keep : Array[String] = []
+  for b in f.busy {
+    if b != req {
+      keep.push(b)
+    }
+  }
+  f.busy.clear()
+  for b in keep {
+    f.busy.push(b)
+  }
+  match r {
+    Ok(v) =>
+    match comma_protocol::decode_agent_request(v) {
+      Some(a) => upsert_request(f, a)
+      None => ()
+    }
+    Err(code) => f.action_error = Some(code)
+  }
+  self.bump_cards()
+}
+
+// What a request asks to be filled in (its sign-in's input), as its feed last said.
+fn Core::request_input(self : Core, group : String, conv : String, req : String) -> Option[comma_protocol::RequestInput] {
+  match self.live.feeds.get(feed_key(group, conv)) {
+    Some(f) => {
+      for x in f.requests {
+        if x.id == req {
+          match x.kind {
+            comma_protocol::AgentRequestKind::OAuth(_, _, _, _, _, input) => return input
+            _ => return None
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  None
+}

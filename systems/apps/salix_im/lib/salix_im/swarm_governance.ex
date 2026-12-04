@@ -90,12 +90,10 @@ defmodule SalixIM.SwarmGovernance do
   def authorize_tool(connect, api) when api in @bot_join_apis do
     case SalixIM.GroupDirectory.get_group(text(connect["group_id"])) do
       {:ok, group} ->
-        origin = SalixIM.Provider.current_tool_context()["trusted_origin"]
-
         if not SwarmGovernance.strict?(group) or
              SwarmGovernance.lead?(
                group,
-               SwarmGovernance.requester_key(%{trusted_origin: origin})
+               SwarmGovernance.requester_key(SalixIM.Provider.current_tool_context())
              ),
            do: :ok,
            else:

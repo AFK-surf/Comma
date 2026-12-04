@@ -208,7 +208,8 @@ defmodule CommaWeb.MacAppsPluginTest do
 
     for provider <- ["schedule", "loop"] do
       ctx = %{
-        trusted_origin: %{"provider" => provider, "authority" => %{"principal" => principal}}
+        acting:
+          {:person, %{"provider" => provider, "authority" => %{"principal" => principal}}, nil}
       }
 
       assert {:error, refused} =
@@ -243,7 +244,8 @@ defmodule CommaWeb.MacAppsPluginTest do
   end
 
   # The internal chat delivery of a message the member wrote.
-  defp as(user_id), do: %{trusted_origin: %{"principal_ref" => %{"subject_id" => user_id}}}
+  defp as(user_id),
+    do: %{acting: {:person, %{"principal_ref" => %{"subject_id" => user_id}}, nil}}
 
   # A desktop's Connector in the workspace, owned by `owner_user_id`, whose app
   # answers the Mac apps MCP; each message is reported to the test.

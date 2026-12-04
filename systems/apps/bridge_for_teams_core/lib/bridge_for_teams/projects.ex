@@ -433,6 +433,21 @@ defmodule BridgeForTeams.Projects do
   defp cursor_key(_decoded), do: :error
 
   @doc """
+  The restricted kinds (`"cxo"`, `"privacy"`) of which the organization holds
+  an active (non-archived) Project, sorted. Each kind has at most one.
+  """
+  @spec restricted_kinds_in_use(Ecto.UUID.t()) :: [String.t()]
+  def restricted_kinds_in_use(org_id) do
+    from(p in Project,
+      where: p.org_id == ^org_id and is_nil(p.archived_at) and p.kind in ["cxo", "privacy"],
+      distinct: true,
+      order_by: p.kind,
+      select: p.kind
+    )
+    |> Repo.all()
+  end
+
+  @doc """
   Whether a user may create another Agent Swarm in the org. Org owners/admins
   always may; ordinary members may create at most #{@member_project_quota}
   (counted by non-archived projects they created — archiving frees the slot).

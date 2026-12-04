@@ -399,6 +399,194 @@ defmodule SalixIM.Provider.LarkSuite.Docs do
   end
 
   # ---------------------------------------------------------------------------
+  # Snapshot: one person's read of one document, for a copy kept elsewhere
+  # ---------------------------------------------------------------------------
+
+  @snapshot_url_bytes 2_048
+  @token_rejected_codes ~w(99991661 99991663 99991665 99991668 99991677)
+  # The sign-in or its app lacks a scope (`LarkSuite.API.provider_error/5`).
+  @scope_missing_codes ~w(99991672 99991679)
+  @access_denied_codes ~w(2889902 1770032 131006 1063002)
+  @not_found_codes ~w(2889906 2889914 1770002 131005)
+  # Links of what is not a Docx document: a Base, a spreadsheet, a legacy
+  # document, a Drive file, a mind map or slides.
+  @snapshot_other_kinds ~w(/doc/ /docs/ /base/ /sheets/ /file/ /mindnotes/ /slides/)
+
+  @doc """
+  The region of a document link that a person copies as a snapshot
+  (`snapshot/3`): Feishu for an `https` link on `feishu.cn` or
+  `larkoffice.com`, Lark for one on `larksuite.com`. Any other link is
+  `:invalid_doc_url`, so no request goes to a host the link names.
+  """
+  @spec snapshot_region(term()) :: {:ok, map()} | {:error, :invalid_doc_url}
+  def snapshot_region(url) when is_binary(url) and byte_size(url) <= @snapshot_url_bytes do
+    uri = URI.parse(String.trim(url))
+    host = String.downcase(uri.host || "")
+
+    cond do
+      uri.scheme != "https" or uri.userinfo != nil or uri.port not in [nil, 443] ->
+        {:error, :invalid_doc_url}
+
+      document_host?(host, SalixIM.Provider.LarkSuite.Region.feishu()) ->
+        {:ok, SalixIM.Provider.LarkSuite.Region.feishu()}
+
+      document_host?(host, SalixIM.Provider.LarkSuite.Region.lark()) ->
+        {:ok, SalixIM.Provider.LarkSuite.Region.lark()}
+
+      true ->
+        {:error, :invalid_doc_url}
+    end
+  end
+
+  def snapshot_region(_url), do: {:error, :invalid_doc_url}
+
+  @doc """
+  Reads the document at `url` as the person whose `user_access_token` it is,
+  and nothing else: no app id, app secret or tenant token takes part, and a
+  refused token is not replaced (`:reauthorization_required`). A wiki link is
+  looked up once and must hold a Docx document. Answers the Docx document's
+  token, title, revision and Markdown content (`docs_ai` fetch, `simple`
+  detail: no block ids, styles or embedded media).
+
+  Writes nothing: the caller keeps the content where it belongs.
+
+  Errors: `:invalid_doc_url` (not a `/docx/` or `/wiki/` link of the
+  region), `:unsupported_doc_type` (a Base, spreadsheet, legacy document or
+  a wiki node that holds no Docx), `:reauthorization_required`, or
+  `{:provider, message}`.
+  """
+  @spec snapshot(map(), String.t(), String.t()) ::
+          {:ok, %{String.t() => term()}} | {:error, term()}
+  def snapshot(region, user_access_token, url)
+      when is_binary(user_access_token) and user_access_token != "" and is_binary(url) do
+    # A member connect: the person's token or nothing (`LarkSuite.API`).
+    connect = %{
+      "provider" => region.provider,
+      "member_only" => true,
+      "user_access_token" => user_access_token
+    }
+
+    with {:ok, ref} <- snapshot_ref(url, region),
+         {:ok, target} <- snapshot_target(connect, ref, region),
+         {:ok, info} <-
+           snapshot_call(fn ->
+             region.api.get(connect, "/docx/v1/documents/#{segment(target.obj_token)}", %{})
+           end),
+         {:ok, data} <-
+           snapshot_call(fn ->
+             region.api.post_read(
+               connect,
+               "/docs_ai/v1/documents/#{segment(target.obj_token)}/fetch",
+               %{
+                 "format" => "markdown",
+                 "extra_param" => Jason.encode!(%{"include_comments" => false}),
+                 "export_option" => export_option("simple")
+               }
+             )
+           end) do
+      document = data["document"] || %{}
+      meta = info["document"] || %{}
+      node = target.node || %{}
+
+      {:ok,
+       %{
+         "provider" => region.provider,
+         "doc_token" => target.obj_token,
+         "title" => blank_default(meta["title"], str(node["title"])),
+         "revision_id" => document["revision_id"] || meta["revision_id"],
+         "content" => if(is_binary(document["content"]), do: document["content"], else: "")
+       }}
+    end
+  end
+
+  def snapshot(_region, _token, _url), do: {:error, :reauthorization_required}
+
+  defp snapshot_ref(url, region) do
+    uri = URI.parse(String.trim(url))
+    path = uri.path || ""
+
+    cond do
+      snapshot_region(url) != {:ok, region} -> {:error, :invalid_doc_url}
+      token = path_token(path, "/docx/") -> snapshot_token(:docx, token)
+      token = path_token(path, "/wiki/") -> snapshot_token(:wiki, token)
+      Enum.any?(@snapshot_other_kinds, &path_token(path, &1)) -> {:error, :unsupported_doc_type}
+      true -> {:error, :invalid_doc_url}
+    end
+  end
+
+  defp snapshot_token(kind, token) do
+    if token =~ ~r/\A[A-Za-z0-9_-]{8,64}\z/,
+      do: {:ok, %{kind: Atom.to_string(kind), token: token, input: token}},
+      else: {:error, :invalid_doc_url}
+  end
+
+  defp snapshot_target(connect, %{kind: "docx"} = ref, region), do: resolve(connect, ref, region)
+
+  defp snapshot_target(connect, ref, region) do
+    case snapshot_call(fn ->
+           region.api.get(connect, "/wiki/v2/spaces/get_node", %{
+             token: ref.token,
+             obj_type: "wiki"
+           })
+         end) do
+      {:ok, data} ->
+        node = data["node"] || %{}
+
+        case {str(node["obj_type"]), str(node["obj_token"])} do
+          {"docx", obj_token} when obj_token != "" ->
+            if obj_token =~ ~r/\A[A-Za-z0-9_-]{8,64}\z/,
+              do:
+                {:ok,
+                 %{
+                   kind: "wiki",
+                   obj_token: obj_token,
+                   node: Map.take(node, ~w(space_id node_token obj_token obj_type title))
+                 }},
+              else: {:error, {:provider, "wiki node names an invalid document"}}
+
+          {"", _} ->
+            {:error, {:provider, "#{region.product} wiki node lookup returned no document"}}
+
+          {_other, _} ->
+            {:error, :unsupported_doc_type}
+        end
+
+      error ->
+        error
+    end
+  end
+
+  # A person's token refused by the platform is theirs to renew: no other
+  # identity is tried.
+  defp snapshot_call(fun) do
+    case fun.() do
+      {:ok, data} when is_map(data) ->
+        {:ok, data}
+
+      {:ok, _other} ->
+        {:error, {:provider, "unexpected response"}}
+
+      {:error, reason} when is_binary(reason) ->
+        scope = SalixIM.Provider.LarkSuite.API.missing_scope(reason)
+
+        cond do
+          is_binary(scope) -> {:error, {:doc_scope_missing, scope}}
+          provider_code?(reason, @token_rejected_codes) -> {:error, :reauthorization_required}
+          provider_code?(reason, @scope_missing_codes) -> {:error, {:doc_scope_missing, scope}}
+          provider_code?(reason, @access_denied_codes) -> {:error, :doc_access_denied}
+          provider_code?(reason, @not_found_codes) -> {:error, :doc_not_found}
+          true -> {:error, {:provider, reason}}
+        end
+
+      {:error, reason} ->
+        {:error, {:provider, inspect(reason)}}
+    end
+  end
+
+  defp provider_code?(reason, codes),
+    do: Enum.any?(codes, &String.contains?(reason, "error #{&1} "))
+
+  # ---------------------------------------------------------------------------
   # Document references
   # ---------------------------------------------------------------------------
 

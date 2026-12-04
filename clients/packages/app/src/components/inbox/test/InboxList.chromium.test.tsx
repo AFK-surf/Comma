@@ -15,7 +15,7 @@ import { act, cleanup, render } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { useState } from "react";
 import { afterEach, beforeAll, expect, it } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { InboxFiltersProvider } from "../filters/InboxFiltersState";
 import { InboxList } from "../InboxList";
 
@@ -58,6 +58,7 @@ function show(items: ProductInboxItem[]) {
         <InboxList
           groups={[{ key: "today", label: "Today", items: shown }]}
           renderRequest={() => null}
+          onArchiveItem={() => undefined}
           onDeleteItem={() => undefined}
           onMarkReadItem={() => undefined}
           onMarkUnreadItem={() => undefined}
@@ -204,4 +205,56 @@ it("makes room for the second line when a shown Task gets its first Agent text, 
   expect(second!.height).toBe(36);
   expect(second!.top - first!.bottom).toBe(2);
   expect(document.querySelector('[data-slot="task-list-item-title"]')).toBe(title);
+});
+
+it("reveals the More button on hover in the first-line tail slot and opens Archive task", async () => {
+  await page.viewport(560, 360);
+  show([
+    item({
+      id: "w1:c1",
+      conversationId: "c1",
+      kind: "agent_task",
+      title: "Investigate agent empty reply",
+      latestAgentText: "Worker timed out before returning a visible message.",
+      status: "failed",
+      updatedAt: 1_000,
+      archiveAvailability: { allowed: true, reason: null },
+      archiveVersion: 12,
+    }),
+    item({
+      id: "w1:c2",
+      conversationId: "c2",
+      kind: "agent_task",
+      title: "Redesign mobile navigation flow",
+      latestAgentText: "Completed preview build and attached screenshots.",
+      status: "needs_review",
+      updatedAt: 1_000,
+      archiveAvailability: { allowed: true, reason: null },
+      archiveVersion: 11,
+    }),
+  ]);
+  await expect.element(page.getByText("Investigate agent empty reply")).toBeVisible();
+
+  const firstRow = document.querySelectorAll<HTMLElement>(
+    '[data-slot="task-list-item"]'
+  )[0]!;
+  const moreButton = document.querySelectorAll<HTMLButtonElement>(
+    '[data-testid="inbox-item-more"]'
+  )[0]!;
+  const titleRect = firstRow
+    .querySelector<HTMLElement>('[data-slot="task-list-item-title"]')!
+    .getBoundingClientRect();
+
+  await userEvent.hover(firstRow);
+  const buttonRect = moreButton.getBoundingClientRect();
+  // Aligned vertically with the first-line title even on a two-line row.
+  const titleMidY = (titleRect.top + titleRect.bottom) / 2;
+  const buttonMidY = (buttonRect.top + buttonRect.bottom) / 2;
+  expect(Math.abs(buttonMidY - titleMidY)).toBeLessThanOrEqual(1.5);
+  expect(buttonRect.left).toBeGreaterThanOrEqual(titleRect.right + 4);
+
+  await userEvent.click(moreButton);
+  await expect
+    .element(page.getByRole("menuitem", { name: "Archive task" }))
+    .toBeVisible();
 });

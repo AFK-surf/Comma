@@ -92,13 +92,13 @@ theorem addObligation_step {s raw t : Term} {j r : List Term} :
     addObligation s raw j = .ok (t, r) ↔ Except.ok (t, r) = addObligation s raw j ∧ TranscriptExtends s t :=
   step_iff addObligation_extends
 
-theorem obligationResolve_extends {s key t : Term} {j r : List Term}
-    (h : obligationResolve s key j = .ok (t, r)) : TranscriptExtends s t := by
+theorem obligationResolve_extends {s key event t : Term} {j r : List Term}
+    (h : obligationResolve s key event j = .ok (t, r)) : TranscriptExtends s t := by
   unfold obligationResolve at h
   transcript_walk h
 
-theorem obligationResolve_step {s key t : Term} {j r : List Term} :
-    obligationResolve s key j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key j ∧ TranscriptExtends s t :=
+theorem obligationResolve_step {s key event t : Term} {j r : List Term} :
+    obligationResolve s key event j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key event j ∧ TranscriptExtends s t :=
   step_iff obligationResolve_extends
 
 theorem obligationCard_extends {s conversation limit t : Term} {j r : List Term}

@@ -51,6 +51,11 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
     end
   end
 
+  def delete_card(connect, message_id, region) when is_binary(message_id) do
+    with :ok <- ensure_connected(connect),
+         do: region.api.delete(connect, "/im/v1/messages/#{segment(message_id)}")
+  end
+
   def raw_message(connect, message_id, region) do
     with {:ok, [message | _carried]} <- raw_message_items(connect, message_id, region),
          do: {:ok, message}

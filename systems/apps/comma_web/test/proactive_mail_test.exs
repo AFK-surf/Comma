@@ -164,6 +164,9 @@ defmodule CommaWeb.ProactiveMailTest do
     # Queue assertions concern this test's work, not rows left by multi-connection suites.
     Comma.Repo.delete_all(from(job in Oban.Job, where: job.queue == "comma_external"))
     SalixAgent.TestSupport.stop_all_agents()
+    # Schedules live in node-global SalixStore.Repo, so S3.Fake.reset/0 and
+    # Comma.Repo's sandbox do not clear rows left by earlier tests in this VM.
+    SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs")
 
     old =
       for {app, key} <- [
@@ -257,11 +260,13 @@ defmodule CommaWeb.ProactiveMailTest do
       tenant_id: tenant,
       group_id: group,
       billing_context: %{},
-      trusted_origin: %{
-        "provider" => "internal",
-        "participant_id" => user["id"],
-        "source_actor_type" => "user"
-      }
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "participant_id" => user["id"],
+           "source_actor_type" => "user"
+         }, nil}
     }
 
     {:ok, row} =
@@ -3295,7 +3300,7 @@ defmodule CommaWeb.ProactiveMailTest do
     assert Provider.calls() == [:account]
 
     assert {:error, :comma_owner_authority_required} =
-             ProactiveMail.read(%{"message_id" => "m1"}, %{f.ctx | trusted_origin: %{}})
+             ProactiveMail.read(%{"message_id" => "m1"}, %{f.ctx | acting: {:person, %{}, nil}})
   end
 
   test "Outlook account stays pinned across read, Task follow-up, and consent revocation", f do

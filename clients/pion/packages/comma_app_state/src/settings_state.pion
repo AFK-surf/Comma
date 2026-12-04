@@ -1,0 +1,502 @@
+// Settings' 17 categories and People as the model holds them, without IO: what the host read for each area
+// (`SettingsFeed`, given whole by `SettingsAction::Loaded`), this device's preferences (`prefs`: notifications, fonts,
+// motion, meeting, the default Home view …), the sidebar's search, the dialog open over Settings or People, and the
+// commands the pages ask the host for (`SettingsCmd`, carried out through `Effect::Settings`). The host turns each
+// command into the client core's (comma_bridge: `CoreCmd::Extra`); the model shows a change at once where the React
+// pages do (a toggle, a dropdown, a row taken off its list) and the core's answer replaces it.
+
+import "signals"
+
+///|
+/// One open session of the account (Settings › Privacy › Signed-in devices).
+#derive(Eq, Debug)
+pub struct DeviceSession {
+  id : String
+  label : String
+  platform : String
+  last_seen_ms : Int64
+  current : Bool
+}
+
+///|
+/// A plan Usage & billing offers.
+#derive(Eq, Debug)
+pub struct BillingPlanRow {
+  key : String
+  name : String
+  price : String
+  credits : Int64
+  period : String
+}
+
+///|
+/// The workspace's balance and subscription.
+#derive(Eq, Debug)
+pub struct BillingView {
+  plan : String
+  status : String
+  subscribed : Bool
+  credits : Int64
+  non_llm : Int64
+  org : String
+}
+
+///|
+/// A Task label of the Group's catalog.
+#derive(Eq, Debug)
+pub struct LabelRow {
+  id : String
+  name : String
+  color : String
+  description : String
+  created_ms : Int64
+}
+
+///|
+/// An archived Task.
+#derive(Eq, Debug)
+pub struct ArchivedRow {
+  id : String
+  title : String
+  from_status : String
+  archived_ms : Int64
+}
+
+///|
+/// A Task with a public link.
+#derive(Eq, Debug)
+pub struct SharedRow {
+  id : String
+  title : String
+  shared_ms : Int64
+  files : Int
+}
+
+///|
+/// The briefing's settings.
+#derive(Eq, Debug)
+pub struct BriefingView {
+  member : Bool
+  auto_sources : Bool
+  schedule_on : Bool
+  hour : Int
+  minute : Int
+  timezone : String
+  // (connection, its app's name, on)
+  sources : Array[(String, String, Bool)]
+}
+
+///|
+/// The voice line and the voice API keys.
+#derive(Eq, Debug)
+pub struct VoiceView {
+  lines : Array[String]
+  // (number, verified, PIN set)
+  numbers : Array[(String, Bool, Bool)]
+  // (key id, name, prefix)
+  keys : Array[(String, String, String)]
+}
+
+///|
+/// A provider profile: its id, name, source and the models it serves.
+#derive(Eq, Debug)
+pub struct ProfileRow {
+  id : String
+  name : String
+  source : String
+  models : Array[String]
+}
+
+///|
+/// Model & API: the Router's and the Tasks' model ("" Comma's built-in; else `model` through `profile`), where Tasks
+/// run, how the Router writes, and the provider profiles.
+#derive(Eq, Debug)
+pub struct ModelsView {
+  router : (String, String)
+  task : (String, String)
+  place : String
+  sandboxes : Bool
+  reply_style : String
+  profiles : Array[ProfileRow]
+}
+
+///|
+/// One person of People: the grant they hold from this workspace and whether it auto-accepts, the grant of theirs the
+/// person may ask through ("" none), blocked in a Team workspace.
+#derive(Eq, Debug)
+pub struct PersonRow {
+  id : String
+  name : String
+  email : String
+  sends : Option[(String, Bool)]
+  receives : String
+  blocked : Bool
+}
+
+///|
+/// What the host read for Settings and People (None: not read yet; a `*_failed` the server's code, "" none).
+#derive(Eq, Debug)
+pub struct SettingsFeed {
+  sessions : Option[Array[DeviceSession]]
+  sessions_failed : Bool
+  deletion_sent : Bool
+  // The email change: 0 not begun, 1 the held address's code mailed, 2 the new address's code mailed, 3 changed.
+  email_step : Int
+  billing : Option[BillingView]
+  plans : Array[BillingPlanRow]
+  billing_failed : String
+  redeemed : Bool
+  models : Option[ModelsView]
+  models_failed : String
+  instructions : Option[String]
+  labels : Option[Array[LabelRow]]
+  label_auto : Bool
+  label_colors : Array[String]
+  labels_failed : Bool
+  archived : Option[Array[ArchivedRow]]
+  archived_more : Bool
+  archived_failed : String
+  shared : Option[Array[SharedRow]]
+  shared_more : Bool
+  shared_failed : String
+  briefing : Option[BriefingView]
+  briefing_failed : String
+  voice : Option[VoiceView]
+  voice_failed : Bool
+  people : Option[Array[PersonRow]]
+  people_failed : String
+  team : Bool
+  // The changes in flight by key, and the one that failed last (key, code).
+  busy : Array[String]
+  failed : Option[(String, String)]
+}
+
+///|
+/// Nothing read yet.
+pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
+  sessions: None,
+  sessions_failed: false,
+  deletion_sent: false,
+  email_step: 0,
+  billing: None,
+  plans: [],
+  billing_failed: "",
+  redeemed: false,
+  models: None,
+  models_failed: "",
+  instructions: None,
+  labels: None,
+  label_auto: false,
+  label_colors: [],
+  labels_failed: false,
+  archived: None,
+  archived_more: false,
+  archived_failed: "",
+  shared: None,
+  shared_more: false,
+  shared_failed: "",
+  briefing: None,
+  briefing_failed: "",
+  voice: None,
+  voice_failed: false,
+  people: None,
+  people_failed: "",
+  team: false,
+  busy: [],
+  failed: None,
+}
+
+///|
+/// What the pages ask the host for (one per `CoreCmd::Extra`, plus the language).
+#derive(Eq, Debug)
+pub enum SettingsCmd {
+  // An area shown: privacy, profile, usage, models, general, labels, briefing, voice, archived, shared, people.
+  OpenArea(String)
+  RevokeSession(String)
+  RevokeOtherSessions
+  RequestDeletionCode
+  DeleteAccount(String)
+  SaveName(String)
+  RequestEmailCode
+  // (the new address, the held address's code)
+  SendNewEmailCode(String, String)
+  ConfirmEmail(String)
+  // en | zh-CN
+  SetLanguage(String)
+  OpenBillingPortal
+  Checkout(String)
+  Redeem(String)
+  CreateLabel(String, String, String)
+  UpdateLabel(String, String, String, String)
+  DeleteLabel(String)
+  SetLabelPolicy(Bool)
+  Unarchive(String)
+  // A Task archived (the phone's Task menu).
+  ArchiveTask(String)
+  MoreArchived
+  StopSharing(String)
+  MoreShared
+  SetBriefing(String, String)
+  RemoveVoiceNumber(String)
+  DeleteVoiceKey(String)
+  SetModel(String, String, String)
+  SetTaskPlace(String)
+  SetReplyStyle(String)
+  AddProfile(String, String, String)
+  SaveInstructions(String)
+  SetRequestMode(String, Bool)
+  RevokeGrant(String)
+  Block(String)
+  Unblock(String)
+  // (grant, key, words)
+  SendRequest(String, String, String)
+  SetPref(String, String)
+}
+
+///|
+/// A dialog over Settings or People.
+#derive(Eq, Debug)
+pub enum SettingsDialog {
+  NoDialog
+  EditName
+  ChangeEmail
+  DeleteAccount
+  SystemPrompt
+  AddProvider
+  NewLabel
+  EditLabel(String)
+  // People: a request to a person (their grant, their name).
+  RequestTo(String, String)
+}
+
+///|
+/// What changes Settings' part of the model.
+#derive(Eq, Debug)
+pub enum SettingsAction {
+  // The host's read (whole).
+  Loaded(SettingsFeed)
+  // This device's preferences as kept (the host, at start).
+  PrefsLoaded(Array[(String, String)])
+  // The sidebar's search.
+  Search(String)
+  Dialog(SettingsDialog)
+  // A command for the host; a preference or a change the model shows at once.
+  Do(SettingsCmd)
+}
+
+///|
+/// The preference `key` now, `default` where none is kept.
+pub fn AppModel::pref(self : AppModel, key : String, default : String) -> String {
+  for p in self.prefs.get() {
+    if p.0 == key {
+      return p.1
+    }
+  }
+  default
+}
+
+///|
+/// The preference `key` as on or off (`"true"`).
+pub fn AppModel::pref_on(self : AppModel, key : String, default : Bool) -> Bool {
+  self.pref(key, if default { "true" } else { "false" }) == "true"
+}
+
+fn with_pref(prefs : Array[(String, String)], key : String, value : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for p in prefs {
+    if p.0 != key {
+      out.push(p)
+    }
+  }
+  out.push((key, value))
+  out
+}
+
+fn without_id[T](xs : Array[T], keep : (T) -> Bool) -> Array[T] {
+  let out : Array[T] = []
+  for x in xs {
+    if keep(x) {
+      out.push(x)
+    }
+  }
+  out
+}
+
+///|
+/// Whether the change `key` is in flight.
+pub fn AppModel::settings_busy(self : AppModel, key : String) -> Bool {
+  self.settings_feed.get().busy.contains(key)
+}
+
+///|
+/// Whether the change `key` failed last.
+pub fn AppModel::settings_failed(self : AppModel, key : String) -> Bool {
+  match self.settings_feed.get().failed {
+    Some((k, _)) => k == key
+    None => false
+  }
+}
+
+///|
+/// Whether a change whose key begins with `prefix` failed last.
+pub fn AppModel::settings_failed_prefix(self : AppModel, prefix : String) -> Bool {
+  match self.settings_feed.get().failed {
+    Some((k, _)) => k.starts_with(prefix)
+    None => false
+  }
+}
+
+fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect] {
+  let none : Array[Effect] = []
+  match a {
+    SettingsAction::Loaded(f) => {
+      if signals::untracked(fn() { self.settings_feed.get() }) != f {
+        self.settings_feed.set(f)
+      }
+      none
+    }
+    SettingsAction::PrefsLoaded(ps) => {
+      self.prefs.set(ps)
+      // (signed in before the preferences came, and not moved since: on to the default Home view)
+      if self.landing && signals::untracked(fn() { self.login.get() }) == LoginStage::SignedIn {
+        let want = home_view_route(self.pref("defaultHomeView", "home"), signals::untracked(fn() { self.tasks_view.get() }))
+        if signals::untracked(fn() { self.route.get() }) != want {
+          self.route.set(want)
+          self.refold()
+          self.note_route()
+        }
+      }
+      none
+    }
+    SettingsAction::Search(q) => {
+      self.settings_query.set(q)
+      none
+    }
+    SettingsAction::Dialog(d) => {
+      self.settings_dialog.set(d)
+      none
+    }
+    SettingsAction::Do(c) => {
+      let f = signals::untracked(fn() { self.settings_feed.get() })
+      // (what the React pages show at once)
+      match c {
+        SettingsCmd::SetPref(k, v) => self.prefs.set(with_pref(signals::untracked(fn() { self.prefs.get() }), k, v))
+        SettingsCmd::RevokeSession(id) =>
+          match f.sessions {
+            Some(rows) => self.settings_feed.set(SettingsFeed::{ ..f, sessions: Some(without_id(rows, fn(r : DeviceSession) { r.id != id })) })
+            None => ()
+          }
+        SettingsCmd::RevokeOtherSessions =>
+          match f.sessions {
+            Some(rows) => self.settings_feed.set(SettingsFeed::{ ..f, sessions: Some(without_id(rows, fn(r : DeviceSession) { r.current })) })
+            None => ()
+          }
+        SettingsCmd::SetLabelPolicy(auto) => self.settings_feed.set(SettingsFeed::{ ..f, label_auto: auto })
+        SettingsCmd::SetReplyStyle(s) =>
+          match f.models {
+            Some(m) => self.settings_feed.set(SettingsFeed::{ ..f, models: Some(ModelsView::{ ..m, reply_style: s }) })
+            None => ()
+          }
+        SettingsCmd::SetTaskPlace(p) =>
+          match f.models {
+            Some(m) => self.settings_feed.set(SettingsFeed::{ ..f, models: Some(ModelsView::{ ..m, place: p }) })
+            None => ()
+          }
+        SettingsCmd::SetModel(which, model, profile) =>
+          match f.models {
+            Some(m) => self.settings_feed.set(SettingsFeed::{ ..f, models: Some(if which == "router" { ModelsView::{ ..m, router: (model, profile) } } else { ModelsView::{ ..m, task: (model, profile) } }) })
+            None => ()
+          }
+        SettingsCmd::DeleteVoiceKey(k) =>
+          match f.voice {
+            Some(v) => self.settings_feed.set(SettingsFeed::{ ..f, voice: Some(VoiceView::{ ..v, keys: without_id(v.keys, fn(x : (String, String, String)) { x.0 != k }) }) })
+            None => ()
+          }
+        // (a dialog that sent what it asked closes)
+        SettingsCmd::SaveName(_) | SettingsCmd::SaveInstructions(_) | SettingsCmd::AddProfile(_, _, _) | SettingsCmd::CreateLabel(_, _, _) | SettingsCmd::UpdateLabel(_, _, _, _) | SettingsCmd::SendRequest(_, _, _) =>
+          self.settings_dialog.set(SettingsDialog::NoDialog)
+        _ => ()
+      }
+      [Effect::Settings(c)]
+    }
+  }
+}
+
+///|
+/// A Settings category's words a search matches beside its label (AppSettingsRoute.tsx `keywords`).
+pub fn settings_keywords(t : SettingsTab) -> Array[String] {
+  match t {
+    SettingsTab::General => ["tone", "style", "language", "locale", "system prompt", "语气", "语言", "系统提示词"]
+    SettingsTab::Privacy => ["privacy", "location", "analytics", "telemetry", "sessions", "devices", "隐私", "位置", "统计", "设备"]
+    SettingsTab::Profile => ["account", "name", "email", "avatar", "sign out", "delete", "账户", "邮箱", "头像", "注销"]
+    SettingsTab::Appearance => ["theme", "dark", "light", "font", "motion", "主题", "字体", "深色"]
+    SettingsTab::Notifications => ["notification", "sound", "badge", "通知", "声音"]
+    SettingsTab::KeyboardShortcuts => ["hotkey", "shortcut", "keyboard", "快捷键", "键盘"]
+    SettingsTab::UsageBilling => ["billing", "credits", "subscription", "invoice", "plan", "账单", "额度", "订阅", "发票"]
+    SettingsTab::Meeting => ["meeting", "recording", "transcript", "summary", "会议", "录音", "纪要"]
+    SettingsTab::Briefing => ["briefing", "recommendation", "schedule", "简报", "推荐"]
+    SettingsTab::Channels => ["slack", "feishu", "telegram", "wechat", "signal", "channel", "频道", "微信", "飞书"]
+    SettingsTab::Browser => ["browser", "cookie", "web", "浏览器"]
+    SettingsTab::Labels => ["label", "tag", "标签"]
+    SettingsTab::Models => ["model", "provider", "api", "key", "模型", "密钥"]
+    SettingsTab::Voice => ["voice", "call", "phone", "microphone", "语音", "电话", "麦克风"]
+    SettingsTab::Permissions => ["permission", "privacy", "macOS", "权限", "隐私"]
+    SettingsTab::ArchivedTasks => ["archive", "archived", "unarchive", "归档"]
+    SettingsTab::SharedTasks => ["share", "shared", "link", "public", "分享", "链接"]
+  }
+}
+
+///|
+/// Whether a category whose label reads `label` answers the search `query` (case and spaces ignored; an empty search
+/// keeps every one).
+pub fn settings_matches(t : SettingsTab, label : String, query : String) -> Bool {
+  let q = lower(query).trim(" ").to_string()
+  if q == "" {
+    return true
+  }
+  if lower(label).contains(q) || t.id().contains(q) {
+    return true
+  }
+  for k in settings_keywords(t) {
+    if lower(k).contains(q) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The categories the sidebar shows for `query`, by group (a group with none is left out); `label` names each.
+pub fn settings_groups_for(query : String, label : (SettingsTab) -> String) -> Array[(String, Array[SettingsTab])] {
+  let out : Array[(String, Array[SettingsTab])] = []
+  for g in settings_groups() {
+    let kept : Array[SettingsTab] = []
+    for t in g.1 {
+      if settings_matches(t, label(t), query) {
+        kept.push(t)
+      }
+    }
+    if kept.length() > 0 {
+      out.push((g.0, kept))
+    }
+  }
+  out
+}
+
+///|
+/// The area a category reads when shown ("" none).
+pub fn SettingsTab::area(self : SettingsTab) -> String {
+  match self {
+    SettingsTab::General => "general"
+    SettingsTab::Privacy => "privacy"
+    SettingsTab::Profile => "profile"
+    SettingsTab::UsageBilling => "usage"
+    SettingsTab::Models => "models"
+    SettingsTab::Labels => "labels"
+    SettingsTab::Briefing => "briefing"
+    SettingsTab::Voice => "voice"
+    SettingsTab::ArchivedTasks => "archived"
+    SettingsTab::SharedTasks => "shared"
+    _ => ""
+  }
+}

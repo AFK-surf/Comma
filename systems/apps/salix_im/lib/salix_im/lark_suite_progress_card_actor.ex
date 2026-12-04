@@ -2,19 +2,34 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   @moduledoc """
   One progress-card surface per Feishu or Lark chat, on the Router owner.
 
-  The actor reads canonical Session Activity of the Router session and
-  gates it by the source messages this chat handed to the Router, as
-  `SalixIM.PrivateChatStatusActor` does. A turn starts when the Router's
-  activation holds one of those sources and ends when it holds none of them.
+  A turn starts as the Router takes a source message of this chat: its card
+  is posted at once. The actor reads canonical Session Activity of the
+  Router session and gates it by the source messages this chat handed to
+  the Router, as `SalixIM.PrivateChatStatusActor` does. A source the Router
+  takes while a turn runs joins it. The turn ends when the Router's
+  activation, having held one of its sources, holds none of them, or when
+  it never showed one of them within 10 seconds (a run too short to read).
+  The card then shows the total time if the Router sent a message in this
+  chat during the turn (`SalixIM.LarkSuiteProgressCard.record_outbound/5`),
+  and is taken back if it did not.
 
   The card names a step only while every source of the Router's activation
   belongs to this chat. When the Router works on another chat's message in
   the same activation, the card shows generic work, so no step of another
   chat reaches this one.
 
-  Bounds per actor: 32 accepted sources, each kept at most 30 minutes; one
-  card per turn; a turn's card stops updating after 60 minutes; at most 18
-  writes per card, one kept for the final state; at most one write every 5
+  A turn lasts as long as the Router is live: each read that shows the
+  Router working, here or on another message, renews the turn and its
+  sources. A turn not renewed for 30 minutes ends, as
+  `SalixAgent.ExternalTurnSources` drops a CMFT turn's inputs: the Router
+  was lost without ending its turn. A CMFT machine's `working` heartbeat
+  keeps its activity live (`SalixAgent.ActivitySurface`), however long its
+  turn runs.
+
+  Bounds per actor: 32 accepted sources, each dropped 30 minutes after the
+  last read that showed the Router live; one card per turn; at most 18
+  writes per card, one kept for the final state or the take-back, which
+  waits 3 seconds for a send still on its way; at most one write every 5
   seconds for a new step, and one every 15, 30 or 60 seconds for the elapsed
   time as the turn grows; at most one activity read per second. There is one actor per
   chat with a pending source, at most 1024 per node.
@@ -30,8 +45,11 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   alias SalixIM.Ports.SessionActivity
 
   @max_sources 32
-  @source_ttl_ms 30 * 60_000
-  @post_delay_ms 8_000
+  # As `SalixAgent.ExternalTurnSources`: a record not renewed for this long
+  # belongs to a lost Router.
+  @live_window_ms 30 * 60_000
+  @unseen_ms 10_000
+  @answer_grace_ms 3_000
   @step_write_ms 5_000
   # Feishu and Lark cap how often one message can be edited. The card keeps
   # one write of its budget for the final state, and the elapsed time
@@ -40,7 +58,6 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   @kept_steps 10
   @read_interval_ms 1_000
   @retry_ms 5_000
-  @max_turn_ms 60 * 60_000
   @final_attempts 3
   @realtime_key "_participant_realtime"
 
@@ -83,7 +100,8 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   end
 
   @impl true
-  def handle_continue(:arm, state), do: {:noreply, schedule(state, now() + @post_delay_ms)}
+  # An actor no source reaches ends by itself.
+  def handle_continue(:arm, state), do: {:noreply, schedule(state, now() + @unseen_ms)}
 
   @impl true
   def handle_cast({:activate, source, session_id}, state) do
@@ -93,7 +111,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     if is_binary(source_id) and String.starts_with?(source_id, prefix) and
          is_binary(session_id) and session_id != "" do
       state = switch_session(state, session_id)
-      entry = Map.put(source, "accepted_at", now())
+      entry = Map.put(source, "live_at", now())
 
       sources =
         [entry | Enum.reject(state.sources, &(&1["source_id"] == source_id))]
@@ -105,10 +123,23 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     end
   end
 
+  # The Router sent a message in this chat: the turn's card ends answered.
+  def handle_cast(:answered, %{turn: %{} = turn} = state),
+    do: {:noreply, %{state | turn: %{turn | answered?: true}} |> schedule(now())}
+
+  def handle_cast(:answered, state), do: {:noreply, state}
+
   def handle_cast({:adopt, sources, turn, session_id}, state) do
     state = switch_session(state, session_id)
     known = MapSet.new(state.sources, & &1["source_id"])
     sources = state.sources ++ Enum.reject(sources, &MapSet.member?(known, &1["source_id"]))
+
+    # A turn handed over by an older node lacks the fields it never kept.
+    turn =
+      if is_map(turn),
+        do: Map.merge(%{seen?: true, answered?: false, ended_at: nil, live_at: now()}, turn)
+
+    sources = Enum.map(sources, &Map.put_new(&1, "live_at", now()))
 
     state =
       %{state | sources: Enum.take(sources, @max_sources), turn: state.turn || turn}
@@ -149,13 +180,22 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     state = drop_stale_sources(state, now)
 
     state =
-      if SalixIM.LarkSuiteProgressCard.enabled?(),
-        do: advance(state, read(state), now),
-        else: %{state | sources: [], turn: nil}
+      if SalixIM.LarkSuiteProgressCard.enabled?() do
+        read = read(state)
+        state |> take_sources(now) |> renew(read, now) |> advance(read, now)
+      else
+        %{state | sources: [], turn: nil}
+      end
 
     if is_nil(state.turn) and state.sources == [] do
       {:stop, :normal, state}
     else
+      if System.get_env("PCDBG"),
+        do:
+          IO.puts(
+            "TICK #{inspect(self())} d=#{next_at(state, now) - now} w=#{state.turn && state.turn.writes} f=#{inspect(state.turn && state.turn.final)} t=#{inspect(state.timer)}"
+          )
+
       {:noreply, schedule(state, next_at(state, now))}
     end
   rescue
@@ -189,8 +229,10 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
       snapshot["state"] not in ["active", "error"] or not is_list(active) ->
         :unknown
 
+      # The Router works on other messages: a turn it held is over, one it
+      # has not reached yet waits.
       mine == [] ->
-        :idle
+        :elsewhere
 
       snapshot["state"] == "error" ->
         {:error, mine, error_reason(snapshot["status"])}
@@ -212,10 +254,54 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
 
   # ---- turn ----
 
-  defp advance(state, :unknown, now), do: maybe_expire(state, now)
+  # A source taken while no turn runs starts one; one taken while a turn
+  # runs joins it. The card goes out at once either way.
+  defp take_sources(%{sources: []} = state, _now), do: state
+
+  defp take_sources(%{turn: nil} = state, now),
+    do: start_turn(state, Enum.map(state.sources, & &1["source_id"]), now)
+
+  defp take_sources(%{turn: %{final: nil} = turn} = state, _now) do
+    sources = MapSet.union(turn.sources, MapSet.new(state.sources, & &1["source_id"]))
+    %{state | turn: %{turn | sources: sources}}
+  end
+
+  defp take_sources(state, _now), do: state
+
+  # A read that shows the Router working, on this chat's message or on
+  # another, renews the turn and the sources waiting for it.
+  defp renew(state, read, now) when read == :elsewhere or is_tuple(read) do
+    sources = Enum.map(state.sources, &Map.put(&1, "live_at", now))
+
+    turn =
+      case state.turn do
+        %{final: nil} = turn -> %{turn | live_at: now}
+        turn -> turn
+      end
+
+    %{state | sources: sources, turn: turn}
+  end
+
+  defp renew(state, _read, _now), do: state
+
+  defp advance(state, :unknown, now), do: state |> maybe_expire(now) |> write(now)
 
   defp advance(%{turn: nil} = state, :idle, _now), do: state
+
+  defp advance(%{turn: %{seen?: false} = turn} = state, :idle, now) do
+    if now - turn.started_at >= @unseen_ms,
+      do: finish(state, :done, now),
+      else: state |> maybe_expire(now) |> write(now)
+  end
+
   defp advance(state, :idle, now), do: finish(state, :done, now)
+
+  defp advance(%{turn: nil} = state, :elsewhere, _now), do: state
+
+  defp advance(%{turn: %{seen?: false}} = state, :elsewhere, now),
+    do: state |> maybe_expire(now) |> write(now)
+
+  defp advance(state, :elsewhere, now), do: finish(state, :done, now)
 
   defp advance(%{turn: nil} = state, {:error, _mine, _reason}, _now), do: state
 
@@ -232,14 +318,14 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
           state
 
         turn ->
-          if MapSet.disjoint?(turn.sources, MapSet.new(mine)),
+          if turn.seen? and MapSet.disjoint?(turn.sources, MapSet.new(mine)),
             do: state |> finish(:done, now) |> start_turn(mine, now),
             else: %{state | turn: %{turn | sources: MapSet.union(turn.sources, MapSet.new(mine))}}
       end
 
     case state.turn do
       %{final: nil} = turn ->
-        turn = record_step(turn, realtime, state.target["provider"])
+        turn = record_step(%{turn | seen?: true}, realtime, state.target["provider"])
 
         %{state | turn: turn}
         |> maybe_expire(now)
@@ -262,8 +348,12 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
       sources: MapSet.new(mine),
       reply: reply,
       started_at: now,
+      live_at: now,
       card_id: nil,
       abandoned?: false,
+      seen?: false,
+      answered?: false,
+      ended_at: nil,
       current: nil,
       current_key: nil,
       steps: [],
@@ -324,8 +414,9 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     %{turn | steps: steps, current_key: nil}
   end
 
-  defp maybe_expire(%{turn: %{final: nil, started_at: started}} = state, now)
-       when now - started >= @max_turn_ms,
+  # No read showed the Router live for the window: it was lost mid-turn.
+  defp maybe_expire(%{turn: %{final: nil, live_at: live_at}} = state, now)
+       when now - live_at >= @live_window_ms,
        do: finish(state, :expired, now)
 
   defp maybe_expire(state, _now), do: state
@@ -334,9 +425,17 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     do: write(state, now)
 
   defp finish(state, phase, now) do
-    turn = %{close_step(state.turn) | final: phase}
+    turn = %{close_step(state.turn) | final: phase, ended_at: now}
     write(%{state | turn: turn}, now)
   end
+
+  # A turn that ends done without a message of the Router in this chat takes
+  # its card back, once a send still on its way has had time to arrive.
+  defp take_back?(%{final: :done, answered?: false, card_id: card_id, ended_at: ended_at})
+       when is_binary(card_id) and is_integer(ended_at),
+       do: true
+
+  defp take_back?(_turn), do: false
 
   # ---- card writes ----
 
@@ -346,14 +445,11 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
 
   defp write(%{turn: %{card_id: nil} = turn} = state, now) do
     cond do
-      # A Router that answers within the delay leaves no card behind.
+      # The card never went out: nothing to settle.
       turn.final ->
         end_turn(state)
 
       now < state.backoff_until ->
-        state
-
-      now - turn.started_at < @post_delay_ms ->
         state
 
       true ->
@@ -365,6 +461,12 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     cond do
       now < state.backoff_until ->
         state
+
+      take_back?(turn) and now - turn.ended_at < @answer_grace_ms ->
+        state
+
+      take_back?(turn) ->
+        take_back(state, now)
 
       turn.final ->
         patch(state, now)
@@ -419,6 +521,33 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
       {:error, _reason} ->
         observe(:failed)
         if turn.final, do: end_turn(state), else: %{state | turn: %{turn | abandoned?: true}}
+    end
+  end
+
+  # A take-back that fails leaves the card showing the total time instead.
+  defp take_back(state, now) do
+    turn = state.turn
+
+    case state.client.delete(write_target(state), turn.card_id) do
+      :ok ->
+        observe(:taken_back)
+        end_turn(state)
+
+      {:error, :retry} ->
+        observe(:retry)
+        attempts = turn.final_attempts + 1
+
+        if attempts >= @final_attempts,
+          do: patch(%{state | turn: %{turn | answered?: true}}, now),
+          else: %{
+            state
+            | backoff_until: now + @retry_ms,
+              turn: %{turn | final_attempts: attempts}
+          }
+
+      {:error, _reason} ->
+        observe(:failed)
+        patch(%{state | turn: %{turn | answered?: true}}, now)
     end
   end
 
@@ -494,24 +623,27 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
 
   defp next_at(%{turn: nil} = state, now) do
     case state.sources do
-      [] -> now + @source_ttl_ms
-      sources -> Enum.min(Enum.map(sources, & &1["accepted_at"])) + @source_ttl_ms
+      [] -> now + @live_window_ms
+      sources -> Enum.min(Enum.map(sources, & &1["live_at"])) + @live_window_ms
     end
   end
 
   defp next_at(%{turn: turn} = state, now) do
     at =
       cond do
+        take_back?(turn) -> max(turn.ended_at + @answer_grace_ms, now)
         turn.final -> now + @retry_ms
         turn.abandoned? -> now + 60_000
-        is_nil(turn.card_id) -> turn.started_at + @post_delay_ms
+        is_nil(turn.card_id) -> now
         turn.writes >= @max_writes - 1 -> now + 60_000
         content_key(turn) != turn.written_key -> turn.last_write_at + @step_write_ms
         true -> turn.last_write_at + elapsed_write_ms(turn, now)
       end
 
     at = max(at, state.backoff_until)
-    min(at, turn.started_at + @max_turn_ms)
+    unseen_at = turn.started_at + @unseen_ms
+    at = if turn.seen? or turn.final != nil or now >= unseen_at, do: at, else: min(at, unseen_at)
+    if turn.final, do: at, else: min(at, turn.live_at + @live_window_ms)
   end
 
   defp schedule(%{timer: {_ref, _token, at}} = state, wanted) when at <= wanted, do: state
@@ -538,7 +670,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   end
 
   defp drop_stale_sources(state, now) do
-    %{state | sources: Enum.filter(state.sources, &(now - &1["accepted_at"] < @source_ttl_ms))}
+    %{state | sources: Enum.filter(state.sources, &(now - &1["live_at"] < @live_window_ms))}
   end
 
   defp switch_session(%{session_id: session_id} = state, session_id), do: state

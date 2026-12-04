@@ -9,7 +9,8 @@ defmodule Salix.Bindings.IMUserAccountsGovernanceTest do
   (`SalixAgent.OAuthCredentials`): the calendar sync's
   (`Salix.Bindings.LarkCalendarSource`) and a command's `credential_env`. A
   new lead takes the old lead's accounts away at once. Without governance
-  every account is there as before.
+  every account resolves for an MCP server, and a connect's reads use a
+  person's own sign-in only for that person.
   """
   use SystemsClock.Case, async: false
 
@@ -141,13 +142,18 @@ defmodule Salix.Bindings.IMUserAccountsGovernanceTest do
     })
   end
 
-  @all ~w(feishu-dashboard feishu-lead feishu-lead-shared feishu-legacy feishu-other)
+  test "without governance every account resolves, and a person's own serves only them",
+       ctx do
+    # The read acts for nobody: a person's own sign-in is not there
+    # (`Salix.Bindings.IMUserAccountsPersonalTest`).
+    assert aliases(ctx.group_id, ctx.acting) ==
+             ~w(feishu-dashboard feishu-lead-shared feishu-legacy)
 
-  test "without governance every account is listed and resolves", ctx do
-    assert aliases(ctx.group_id, ctx.acting) == @all
+    assert {:ok, "token-legacy"} = token(ctx, "feishu-legacy")
+    assert {:error, :not_found} = token(ctx, "feishu-lead")
 
     for name <- ~w(lead other legacy) do
-      assert {:ok, "token-" <> ^name} = token(ctx, "feishu-" <> name)
+      assert {:ok, %{"T" => "token-" <> ^name}} = env(ctx, "feishu-" <> name)
       assert {:ok, %{"T" => "token-" <> ^name}} = mcp(ctx, "feishu-" <> name)
     end
   end
@@ -202,13 +208,17 @@ defmodule Salix.Bindings.IMUserAccountsGovernanceTest do
 
   test "the calendar sync reads only as the lead", ctx do
     connect = %{"provider" => "feishu", "group_id" => ctx.group_id, "connect_id" => @connect}
-    assert {:ok, _client} = LarkCalendarSource.identity("feishu", connect, "feishu-other")
+
+    assert {:ok, _client} =
+             LarkCalendarSource.identity("feishu", connect, "feishu-other", :member)
 
     lead!(ctx.group_id, @bot_lead, [])
 
-    assert {:error, :lark_calendar_account_unavailable} =
-             LarkCalendarSource.identity("feishu", connect, "feishu-other")
+    for scope <- [:team, :member] do
+      assert {:error, :lark_calendar_account_unavailable} =
+               LarkCalendarSource.identity("feishu", connect, "feishu-other", scope)
 
-    assert {:ok, _client} = LarkCalendarSource.identity("feishu", connect, "feishu-lead")
+      assert {:ok, _client} = LarkCalendarSource.identity("feishu", connect, "feishu-lead", scope)
+    end
   end
 end

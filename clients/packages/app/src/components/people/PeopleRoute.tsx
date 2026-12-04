@@ -1,4 +1,4 @@
-import { getWorkspaceCapabilities, type TeamColleague } from "@comma/core/contract";
+import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { useCall, useTopic, type TaskRequestContact } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
@@ -82,26 +82,8 @@ export function PeopleRoute() {
   const { value } = useTopic(
     peopleEnabled && prefer !== undefined ? { topic: "taskRequests", prefer } : null
   );
-  const { value: colleaguesValue } = useTopic(
-    isTeamWorkspace && prefer !== undefined
-      ? { topic: "teamColleagues", workspace: prefer }
-      : null
-  );
-  const [connectingColleagueId, setConnectingColleagueId] = useState<string | null>(
-    null
-  );
   const workspace = value?.workspace ?? undefined;
   const people = value?.people ?? null;
-  const connectedIds = new Set((people ?? []).map((p) => p.id));
-  const connectedEmails = new Set(
-    (people ?? []).map((p) => p.email?.toLowerCase()).filter(Boolean)
-  );
-  const colleagues = (colleaguesValue?.colleagues ?? []).filter((c) => {
-    if (c.connected) return false;
-    if (c.commaUserId && connectedIds.has(c.commaUserId)) return false;
-    if (c.email && connectedEmails.has(c.email.toLowerCase())) return false;
-    return true;
-  });
   // A done Task's "same people" opens People on a new Task together with them, already filled in.
   const search = useSearch({ strict: false }) as {
     with?: string;
@@ -168,6 +150,7 @@ export function PeopleRoute() {
   else if (open)
     detail = (
       <Profile
+        isTeamWorkspace={isTeamWorkspace}
         onTaskTogether={() => setPane({ kind: "start", with: [open.id] })}
         person={open}
         workspace={workspace}
@@ -263,95 +246,14 @@ export function PeopleRoute() {
               {(person) => <PersonRow person={person} />}
             </ListBox>
           )}
-          {isTeamWorkspace && colleagues.length > 0 ? (
-            <div
-              className="mt-md border-t border-secondary pt-sm"
-              data-testid="people-team-colleagues"
-            >
-              <p className="mb-xs px-md text-xs font-medium text-tertiary">
-                {m.people_colleagues_section()}
-              </p>
-              <div className="flex flex-col gap-px">
-                {colleagues.map((colleague) => {
-                  const displayName =
-                    colleague.name || colleague.email || colleague.bftUserId;
-                  const connecting = connectingColleagueId === colleague.bftUserId;
-                  return (
-                    <div
-                      className="flex min-w-0 items-center justify-between gap-sm rounded-lg px-md py-xs"
-                      key={colleague.bftUserId}
-                    >
-                      <div className="flex min-w-0 items-center gap-sm">
-                        <ColleagueAvatar
-                          colleague={colleague}
-                          displayName={displayName}
-                        />
-                        <span className="truncate text-sm text-primary">
-                          {displayName}
-                        </span>
-                      </div>
-                      {colleague.connected ? (
-                        <span className="shrink-0 text-xs text-tertiary">
-                          {m.people_colleagues_connected()}
-                        </span>
-                      ) : (
-                        <Button
-                          hierarchy="tertiary-gray"
-                          isDisabled={
-                            connecting || !workspace || !colleague.workspaceId
-                          }
-                          onPress={() => {
-                            if (!workspace || !colleague.workspaceId) return;
-                            setConnectingColleagueId(colleague.bftUserId);
-                            void call("teamColleagues.connect", {
-                              workspace,
-                              targetWorkspaceId: colleague.workspaceId,
-                            })
-                              .catch(() => {
-                                toast.error(m.people_colleagues_connect_failed());
-                              })
-                              .finally(() => setConnectingColleagueId(null));
-                          }}
-                          size="xs"
-                        >
-                          {m.people_colleagues_connect()}
-                        </Button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
         </ScrollArea>
-        {people &&
-        people.length === 0 &&
-        (!isTeamWorkspace || colleagues.length === 0) ? (
+        {people && people.length === 0 ? (
           // As Inbox says it has nothing: on the rail's own middle, level with the detail pane's words beside it.
           <InboxState overlay testId="people-empty" title={m.people_empty_title()} />
         ) : null}
       </aside>
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">{detail}</section>
     </div>
-  );
-}
-
-/** A Team colleague's face, read as the list names it: before any connect. */
-function ColleagueAvatar({
-  colleague,
-  displayName,
-}: {
-  colleague: TeamColleague;
-  displayName: string;
-}) {
-  const avatar = useAvatarUrl(colleague.avatar ?? undefined);
-  return (
-    <UserAvatar
-      {...(avatar ? { avatarUrl: avatar } : {})}
-      displayName={displayName}
-      email={colleague.email ?? ""}
-      size="xs"
-    />
   );
 }
 
@@ -538,10 +440,12 @@ function AddMenu({
  * them, a request when they take requests, what of theirs waits for the account (in Inbox), and the Tasks you share.
  */
 function Profile({
+  isTeamWorkspace,
   onTaskTogether,
   person,
   workspace,
 }: {
+  isTeamWorkspace: boolean;
   onTaskTogether: () => void;
   person: TaskRequestContact;
   workspace: string | undefined;
@@ -576,6 +480,11 @@ function Profile({
           <span className="text-sm text-tertiary">
             {person.email && person.email !== name ? person.email : null}
           </span>
+          {person.blocked ? (
+            <span className="text-sm text-tertiary" data-testid="people-blocked">
+              {m.people_blocked_note({ name })}
+            </span>
+          ) : null}
         </div>
         {/* Two ways to work with them, alike to look at; what each means shows on hover. */}
         <div className="flex items-center gap-sm">
@@ -608,7 +517,12 @@ function Profile({
               </Tooltip>
             ) : null}
           </div>
-          <PersonMenu name={name} person={person} workspace={workspace} />
+          <PersonMenu
+            isTeamWorkspace={isTeamWorkspace}
+            name={name}
+            person={person}
+            workspace={workspace}
+          />
         </div>
       </div>
       <PersonTasks key={person.id} person={person} />
@@ -621,6 +535,9 @@ function Profile({
  * message box is, the first message, who it is with (more are added from People, as recipients to a mail), and
  * start. Started, it opens as any Task does.
  */
+/** How many names the start of a Task together says in full before it counts the rest. */
+const NAMED_AT_MOST = 6;
+
 function StartTogether({
   byEmail,
   everyone,
@@ -654,10 +571,21 @@ function StartTogether({
   const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => field.current?.focus(), []);
   const body = text.trim();
-  const names = new Intl.ListFormat(locale, { type: "conjunction" }).format([
-    ...people.map(nameOf),
-    ...activeEmails,
-  ]);
+  // A few names said in full; past that, how many more (a Team Workspace's Task may start with dozens).
+  const everyName = [...people.map(nameOf), ...activeEmails];
+  const named =
+    everyName.length > NAMED_AT_MOST
+      ? everyName.slice(0, NAMED_AT_MOST - 1)
+      : everyName;
+  const together =
+    named.length < everyName.length
+      ? m.people_together_with_more({
+          names: named.join(locale.startsWith("zh") ? "、" : ", "),
+          count: everyName.length - named.length,
+        })
+      : m.people_together_with({
+          names: new Intl.ListFormat(locale, { type: "conjunction" }).format(named),
+        });
   const faces = [
     ...people,
     // Someone not yet on Comma shows as an address ("@"), as a Task's seat given by email does.
@@ -701,10 +629,13 @@ function StartTogether({
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-md px-xl text-center">
         <AvatarStack animate people={faces} size="sm" />
         <p className="m-0 max-w-(--container-sm) text-sm text-balance text-primary">
-          {m.people_together_with({ names })}
+          {together}
         </p>
         <p className="m-0 max-w-(--container-sm) text-xs text-balance text-tertiary">
-          {m.station_task_together_note()}
+          {/* A Team Workspace's Task takes colleagues after it starts; a personal one keeps who it started with. */}
+          {isTeamWorkspace
+            ? m.people_together_note_team()
+            : m.station_task_together_note()}
         </p>
         {activeEmails.length > 0 ? (
           <p className="m-0 max-w-(--container-sm) text-xs text-balance text-tertiary">
@@ -947,12 +878,17 @@ function PickerAvatar({ person }: { person: TaskRequestContact }) {
   );
 }
 
-/** What else there is to do with one person: how their requests are taken, and stopping them. */
+/**
+ * What else there is to do with one person: how their requests are taken, and stopping them. In a Team workspace a
+ * colleague is blocked instead: they send no requests until unblocked, and making their grant again does not get round it.
+ */
 function PersonMenu({
+  isTeamWorkspace,
   name,
   person,
   workspace,
 }: {
+  isTeamWorkspace: boolean;
   name: string;
   person: TaskRequestContact;
   workspace: string | undefined;
@@ -961,7 +897,7 @@ function PersonMenu({
   const call = useCall();
   const navigate = useNavigate();
   const sends = person.sends;
-  if (!sends || !workspace) return null;
+  if (!workspace || (!sends && !isTeamWorkspace)) return null;
   const change = (write: Promise<unknown>, done?: string) =>
     write.then(
       () => done && toast.success(done),
@@ -986,45 +922,76 @@ function PersonMenu({
           >
             {m.people_their_tasks()}
           </MenuItem>
+          {sends ? <MenuSeparator /> : null}
+          {sends ? (
+            <MenuSection
+              aria-label={m.people_their_requests()}
+              disallowEmptySelection
+              onSelectionChange={(keys) => {
+                if (keys === "all") return;
+                const [mode] = [...keys];
+                if (mode !== "review" && mode !== "auto_accept") return;
+                if (mode === sends.mode) return;
+                void change(
+                  call("taskRequests.setMode", { workspace, grant: sends.grant, mode })
+                );
+              }}
+              selectedKeys={[sends.mode]}
+              selectionMode="single"
+            >
+              <Header className="mx-sm px-md pb-xs pt-sm text-xs font-medium text-quaternary">
+                {m.people_their_requests()}
+              </Header>
+              <MenuItem id="review" selectionIndicator="check">
+                {m.task_requests_mode_review()}
+              </MenuItem>
+              <MenuItem id="auto_accept" selectionIndicator="check">
+                {m.task_requests_mode_auto()}
+              </MenuItem>
+            </MenuSection>
+          ) : null}
           <MenuSeparator />
-          <MenuSection
-            aria-label={m.people_their_requests()}
-            disallowEmptySelection
-            onSelectionChange={(keys) => {
-              if (keys === "all") return;
-              const [mode] = [...keys];
-              if (mode !== "review" && mode !== "auto_accept") return;
-              if (mode === sends.mode) return;
-              void change(
-                call("taskRequests.setMode", { workspace, grant: sends.grant, mode })
-              );
-            }}
-            selectedKeys={[sends.mode]}
-            selectionMode="single"
-          >
-            <Header className="mx-sm px-md pb-xs pt-sm text-xs font-medium text-quaternary">
-              {m.people_their_requests()}
-            </Header>
-            <MenuItem id="review" selectionIndicator="check">
-              {m.task_requests_mode_review()}
+          {isTeamWorkspace ? (
+            person.blocked ? (
+              <MenuItem
+                id="unblock"
+                onAction={() =>
+                  void change(
+                    call("taskRequests.unblock", { workspace, user: person.id }),
+                    m.people_unblocked({ name })
+                  )
+                }
+              >
+                {m.people_unblock({ name })}
+              </MenuItem>
+            ) : (
+              <MenuItem
+                id="block"
+                onAction={() =>
+                  void change(
+                    call("taskRequests.block", { workspace, user: person.id }),
+                    m.people_blocked({ name })
+                  )
+                }
+                tone="destructive"
+              >
+                {m.people_block({ name })}
+              </MenuItem>
+            )
+          ) : sends ? (
+            <MenuItem
+              id="stop"
+              onAction={() =>
+                void change(
+                  call("taskRequests.revokeGrant", { workspace, grant: sends.grant }),
+                  m.people_stopped({ name })
+                )
+              }
+              tone="destructive"
+            >
+              {m.people_stop({ name })}
             </MenuItem>
-            <MenuItem id="auto_accept" selectionIndicator="check">
-              {m.task_requests_mode_auto()}
-            </MenuItem>
-          </MenuSection>
-          <MenuSeparator />
-          <MenuItem
-            id="stop"
-            onAction={() =>
-              void change(
-                call("taskRequests.revokeGrant", { workspace, grant: sends.grant }),
-                m.people_stopped({ name })
-              )
-            }
-            tone="destructive"
-          >
-            {m.people_stop({ name })}
-          </MenuItem>
+          ) : null}
         </Menu>
       </MenuPopover>
     </MenuTrigger>

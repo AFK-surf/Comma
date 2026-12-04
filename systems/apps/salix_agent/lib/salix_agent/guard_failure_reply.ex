@@ -1,25 +1,22 @@
 defmodule SalixAgent.GuardFailureReply do
   @moduledoc false
 
-  # The tool context for the runtime failure notice. The kernel's loop reserves
-  # the notice and builds its call; the host dispatches it with this context.
+  # The tool context for one runtime failure notice. The kernel's loop reserves
+  # one notice per person of the stopped activation and builds its call; the
+  # host dispatches each call with the context of the person it goes to.
 
-  alias SalixAgent.{InternalSession, TerminalReply}
+  alias SalixAgent.InternalSession
 
-  def context(session, config, runtime_context) do
-    sources = InternalSession.query(session, :current_source_ids)
-    scope = TerminalReply.source_scope(session)
-    origin = if is_map(scope), do: scope["trusted_origin"], else: nil
-    source = if is_map(scope), do: scope["source_message_id"], else: nil
+  def context(session, config, runtime_context, entry) do
+    sources = List.wrap(entry["source_message_ids"])
+    origin = entry["trusted_origin"]
 
-    Map.merge(config, %{
+    config
+    |> Map.merge(%{
       agent_id: InternalSession.agent_id(session),
       session_id: InternalSession.session_id(session),
-      source_message_id: source,
       source_message_ids: sources,
-      reply_source_scope: scope,
-      trusted_origin: origin,
-      trusted_origins: InternalSession.query(session, :current_turn_trusted_origins, sources),
+      trusted_origins: if(is_map(origin), do: [origin], else: []),
       organization_scopes: SalixAgent.OrganizationScopes.of(session, sources),
       triage_scopes: SalixAgent.OrganizationScopes.of(session, sources, "triage_investigation"),
       runtime_kind: :internal,
@@ -30,5 +27,16 @@ defmodule SalixAgent.GuardFailureReply do
       visible_reply_scope: runtime_context[:visible_reply_scope],
       trace_ctx: runtime_context[:trace_ctx]
     })
+    |> SalixAgent.ToolCallProvenance.act_for(origin, List.last(sources))
+  end
+
+  @doc "The open ledger entry a notice call goes to."
+  def entry(session, call) do
+    key = call[:obligation_key] || call["obligation_key"]
+
+    session
+    |> InternalSession.query(:ledger_people)
+    |> List.wrap()
+    |> Enum.find(%{}, &(&1["key"] == key))
   end
 end

@@ -37,6 +37,22 @@ export const readFileBlob = async (
   return new Blob([bytes as Uint8Array<ArrayBuffer>], { type });
 };
 
+/**
+ * A file uploaded to a conversation's Group (`path`), whether it is still in the draft or was sent: the same file is
+ * the same source either way.
+ */
+export const groupFileSource = (
+  groupId: string,
+  conversationId: string,
+  path: string
+): FileSource => ({
+  source: "group-file",
+  group: groupId,
+  path,
+  // A Task together's file is read through that Task's own route.
+  ...(path.startsWith("/task/") ? { task: conversationId } : {}),
+});
+
 /** Where the core reads the bytes of a message's file: its attachment, or the upload the person sent with it. */
 export const conversationFileSource = (source: ConversationFileSource): FileSource =>
   source.workspacePath === undefined
@@ -47,15 +63,7 @@ export const conversationFileSource = (source: ConversationFileSource): FileSour
         message: source.messageId,
         index: source.attachmentIndex,
       }
-    : {
-        source: "group-file",
-        group: source.groupId,
-        path: source.workspacePath,
-        // A Task together's file is read through that Task's own route.
-        ...(source.workspacePath.startsWith("/task/")
-          ? { task: source.conversationId }
-          : {}),
-      };
+    : groupFileSource(source.groupId, source.conversationId, source.workspacePath);
 
 /** Saves a message attachment into Downloads as it arrives (desktop): any size, never read whole. */
 export const saveConversationFile =

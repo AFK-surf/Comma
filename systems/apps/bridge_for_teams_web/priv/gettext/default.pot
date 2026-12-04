@@ -477,6 +477,12 @@ msgstr ""
 msgid "Only Agent Swarm admins can connect accounts."
 msgstr ""
 
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex:1860
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_plugins.ex:674
+#, elixir-autogen
+msgid "Only the lead of this Agent Swarm can connect a Feishu or Lark account."
+msgstr ""
+
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex:1640
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex:1717
 #, elixir-autogen
@@ -3582,4 +3588,24 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
 #, elixir-autogen, elixir-format
 msgid "Ask an organization owner to approve a new Agent Swarm."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+#, elixir-autogen, elixir-format
+msgid "Only organization owners can create this type of Agent Swarm."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+#, elixir-autogen, elixir-format
+msgid "This type of Agent Swarm cannot belong to a department."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+#, elixir-autogen, elixir-format
+msgid "Choose an Agent Swarm type."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
+#, elixir-autogen, elixir-format
+msgid "This organization already has an Agent Swarm of this type."
 msgstr ""

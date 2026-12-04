@@ -884,6 +884,12 @@
      },
      {
       "path": [
+       "canCreateTeamWorkspace"
+      ],
+      "set": false
+     },
+     {
+      "path": [
        "status"
       ],
       "set": "ready"

@@ -93,13 +93,13 @@ theorem addObligation_sstep {s raw t : Term} {j r : List Term} :
     addObligation s raw j = .ok (t, r) ↔ Except.ok (t, r) = addObligation s raw j ∧ SeqStep s t :=
   step_iff addObligation_seq
 
-theorem obligationResolve_seq {s key t : Term} {j r : List Term}
-    (h : obligationResolve s key j = .ok (t, r)) : SeqStep s t := by
+theorem obligationResolve_seq {s key event t : Term} {j r : List Term}
+    (h : obligationResolve s key event j = .ok (t, r)) : SeqStep s t := by
   unfold obligationResolve at h
   sorted_walk h
 
-theorem obligationResolve_sstep {s key t : Term} {j r : List Term} :
-    obligationResolve s key j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key j ∧ SeqStep s t :=
+theorem obligationResolve_sstep {s key event t : Term} {j r : List Term} :
+    obligationResolve s key event j = .ok (t, r) ↔ Except.ok (t, r) = obligationResolve s key event j ∧ SeqStep s t :=
   step_iff obligationResolve_seq
 
 theorem obligationCard_seq {s conversation limit t : Term} {j r : List Term}

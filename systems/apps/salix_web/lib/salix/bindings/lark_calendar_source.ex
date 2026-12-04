@@ -6,10 +6,14 @@ defmodule Salix.Bindings.LarkCalendarSource do
   (`feishu_calendar` or `lark_calendar`) and the source locator names the
   connect, the identity and the calendar. The identity is the app (`account`
   `app`), which reads a team calendar it subscribed to, or a person who signed
-  in with the app (an OAuth Binding alias), whose own calendars are read with
-  their user access token (`SalixIM.Ports.LarkUserAccounts`,
-  `SalixIM.Ports.FeishuUserAccounts`). A person's token is resolved for the
-  Group's Router, as the Lark document reads resolve it.
+  in with the app (an OAuth Binding alias), read with that sign-in's user
+  access token (`SalixIM.Ports.LarkUserAccounts`,
+  `SalixIM.Ports.FeishuUserAccounts`), resolved for the Group's Router. A
+  team calendar is read only as the app or a sign-in the whole Group may use:
+  a shared one, or an account connected on the CFT dashboard; under strict
+  Swarm governance only the lead's (`Salix.Bindings.IMUserAccounts`). A
+  person's own sign-in from a chat reads only that person's own calendar, in
+  the meeting calendar of the members' calendars that holds it (`identity/4`).
 
   The event list is incremental: the first page starts a day back
   (`anchor_time`), later reads carry Lark's `sync_token`. A recurring event
@@ -31,6 +35,7 @@ defmodule Salix.Bindings.LarkCalendarSource do
 
   alias Salix.Control.Groups
   alias SalixCalendar.RRule
+  alias SalixCalendar.Server, as: Calendar
   alias SalixIM.Ports.{FeishuUserAccounts, LarkUserAccounts}
   alias SalixIM.Provider.Feishu.API, as: FeishuAPI
   alias SalixIM.Provider.Lark.API, as: LarkAPI
@@ -613,7 +618,8 @@ defmodule Salix.Bindings.LarkCalendarSource do
          true <- group_id != "" and connect_id != "" and account != "" and calendar_id != "",
          {:ok, connect} <-
            ProviderConnects.get_active_connect_by_id(group_id, connect_id, provider),
-         {:ok, client} <- identity(provider, connect, account) do
+         {:ok, client} <-
+           identity(provider, connect, account, scope(group_id, provider, account, source)) do
       {:ok, %{provider: provider, client: client, calendar_id: calendar_id, account: account}}
     else
       :error -> {:error, :invalid_lark_calendar_source}
@@ -623,13 +629,21 @@ defmodule Salix.Bindings.LarkCalendarSource do
     end
   end
 
-  @doc "The connect acting as the app, or as the person `account` names."
-  def identity(_provider, connect, @app), do: {:ok, connect}
+  @doc """
+  The connect acting as the app, or as the person `account` names. `:team`
+  (a team calendar: the picker, a picked calendar) uses only a sign-in the
+  whole Group may use, never a person's own sign-in. `:member` (the members'
+  calendars) also uses a person's own sign-in from a chat, to read that
+  person's own calendar for that person's meetings.
+  """
+  def identity(provider, connect, account, scope \\ :team)
 
-  def identity(provider, connect, alias_name) do
+  def identity(_provider, connect, @app, _scope), do: {:ok, connect}
+
+  def identity(provider, connect, alias_name, scope) when scope in [:team, :member] do
     with {:ok, group} <- Groups.get(connect["group_id"]),
          agent_id when is_binary(agent_id) and agent_id != "" <- group["router_agent_id"],
-         {:ok, token} <- user_token(provider, agent_id, alias_name, acting(connect)) do
+         {:ok, token} <- user_token(provider, agent_id, alias_name, acting(connect, scope)) do
       {:ok, api(provider).as_user(connect, token)}
     else
       {:error, _} -> {:error, :lark_calendar_account_unavailable}
@@ -637,11 +651,40 @@ defmodule Salix.Bindings.LarkCalendarSource do
     end
   end
 
-  # The sync reads for nobody: a member's own sign-in never resolves here. The
-  # Group and the connect still name whose sign-in may: under strict Swarm
-  # governance only a lead's on this connect (`Salix.Bindings.IMUserAccounts`).
-  defp acting(connect),
+  @doc """
+  The identity of the meeting calendar that holds the primary calendar of the
+  person who signed in as `alias_name` (`Salix.Bindings.LarkCalendarEnrollment`).
+  """
+  def member_calendar_identity(provider, alias_name),
+    do: %{
+      "kind" => "meeting_enrollment_member",
+      "version" => 1,
+      "account_id" => provider <> ":" <> alias_name
+    }
+
+  # A source reads as the members' calendar only when it is in the meeting
+  # calendar of the person its account names; every other source, and a read
+  # with no calendar (the series picker), is a team calendar's.
+  defp scope(_group_id, _provider, @app, _source), do: :team
+
+  defp scope(group_id, provider, account, source) do
+    own = source["calendar_id"]
+
+    case Calendar.calendar_id(group_id, member_calendar_identity(provider, account)) do
+      {:ok, ^own} -> :member
+      _ -> :team
+    end
+  end
+
+  # The sync reads for nobody. A team calendar's read uses no person's own
+  # sign-in; a members' calendar read (`"member_calendar"`) uses a person's own
+  # sign-in from a chat, never a member's own sign-in. The Group and the
+  # connect still name whose sign-in may: under strict Swarm governance only a
+  # lead's on this connect (`Salix.Bindings.IMUserAccounts`).
+  defp acting(connect, :team),
     do: %{"group_id" => connect["group_id"], "connect_id" => connect["connect_id"]}
+
+  defp acting(connect, :member), do: Map.put(acting(connect, :team), "member_calendar", true)
 
   defp user_token("lark", agent_id, alias_name, acting),
     do: LarkUserAccounts.access_token(agent_id, alias_name, acting)

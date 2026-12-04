@@ -389,7 +389,10 @@ test("short chat stays non-scrollable and uses a compact latest turn after overf
     await expect(verticalScrollbar).toHaveCount(0);
     await expect.poll(async () => (await readTurnGeometry()).scrollTop).toBe(0);
 
-    await page.setViewportSize({ width: 861, height: 420 });
+    // At <=820px the Home decision desk folds away instead of stacking above Router
+    // Chat, so keep the window short enough for the compact 200px latest turn to
+    // fill the viewport and anchor at topInset.
+    await page.setViewportSize({ width: 861, height: 360 });
 
     await expect
       .poll(async () => (await readTurnGeometry()).meaningfulOverflow)
@@ -410,7 +413,7 @@ test("short chat stays non-scrollable and uses a compact latest turn after overf
     expect(overflowGeometry.paddingBottom).toBe(48);
     expect(overflowGeometry.scrollTop).toBeGreaterThan(0);
 
-    await page.setViewportSize({ width: 760, height: 420 });
+    await page.setViewportSize({ width: 760, height: 360 });
 
     await expect
       .poll(async () => {

@@ -42,6 +42,7 @@ defmodule SalixAgent.Tools.Schedules do
   @visible_write_opts [safety: "write"]
 
   alias SalixAgent.MeetingActivationProvenance
+  alias SalixAgent.Tools.ScheduleReceipt
 
   @doc """
   Tool defs in stable registration order: `{name, description, fun,
@@ -56,7 +57,7 @@ defmodule SalixAgent.Tools.Schedules do
   def defs do
     [
       {"schedule.create",
-       "Create a one-shot or recurring prompt for the calling agent and current session.\n\nUse it for a reminder: a message whose text is known now, sent at a time or on a cadence. Use run_at for one meeting/reminder time, cron for calendar recurrence, or interval_minutes for duration recurrence. For a Feishu reminder the prompt must contain the exact im_api.feishu.send_message connect_id, chat_id, text, and structured mentions/mention_all to execute when it fires. Work that repeats or keeps watching something (a recurring check, digest or monitor that looks something up or decides at each run) is a Loop Task, im_api.internal.task.create with loop, not a schedule; when its Worker or Loop fails, continue in that Task.",
+       "Create a one-shot or recurring prompt for the calling agent and current session.\n\nUse it for a reminder: a message whose text is known now, sent at a time or on a cadence. Use run_at for one meeting/reminder time, cron for calendar recurrence, or interval_minutes for duration recurrence. For a Feishu reminder the prompt must contain the exact im_api.feishu.send_message connect_id, chat_id, text, and structured mentions/mention_all to execute when it fires. Work that repeats or keeps watching something (a recurring check, digest or monitor that looks something up or decides at each run) is a Loop Task, im_api.internal.task.create with loop, not a schedule; when its Worker or Loop fails, continue in that Task.\n\nGive title: what it reminds of, in the asker's words. The person who asked in Feishu, Lark or Slack then gets a confirmation from the platform with the title and the next fire times (receipt.status sent); it is not your answer, so still answer them. Set own_work for a follow-up of your own that nobody asked for: no confirmation is sent.",
        &__MODULE__.create_schedule/2, @normal_auto_wait_seconds, @visible_write_opts},
       {"schedule.list", "List schedules owned by the current agent.",
        &__MODULE__.list_schedules/2, @normal_auto_wait_seconds},
@@ -90,13 +91,23 @@ defmodule SalixAgent.Tools.Schedules do
       %{agent_id: ctx.agent_id, session_id: session_id!(ctx), prompt: prompt}
       |> Map.merge(timing(args))
       |> put_optional(args, "timezone", :timezone)
+      |> put_present(:name, ScheduleReceipt.title(arg(args, "title")))
       |> put_creator(ctx)
 
     case schedules_mod().create(unique_id(), params) do
-      {:ok, sched} -> Jason.encode!(sched)
-      {:error, :already_exists} -> raise "schedule id collision, retry"
-      {:error, :invalid_schedule} -> raise "invalid schedule parameters"
-      {:error, reason} -> raise "create schedule failed: #{inspect(reason)}"
+      {:ok, sched} ->
+        sched
+        |> Map.put("receipt", ScheduleReceipt.publish(sched, ctx, args, fire_times(sched)))
+        |> Jason.encode!()
+
+      {:error, :already_exists} ->
+        raise "schedule id collision, retry"
+
+      {:error, :invalid_schedule} ->
+        raise "invalid schedule parameters"
+
+      {:error, reason} ->
+        raise "create schedule failed: #{inspect(reason)}"
     end
   end
 
@@ -161,6 +172,32 @@ defmodule SalixAgent.Tools.Schedules do
   # `ifc_creator`.
   defp put_creator(params, ctx),
     do: put_present(params, :ifc_creator, SalixAgent.Principal.creator(ctx))
+
+  # The next fire time and, for a recurring schedule, the one after it.
+  defp fire_times(sched) do
+    case next_fire_ms(sched) do
+      next when is_integer(next) ->
+        if is_integer(sched["run_at"]),
+          do: [next],
+          else: [next, next_fire_ms(Map.put(sched, "last_run", next))]
+
+      _none ->
+        []
+    end
+  end
+
+  # The configured store's next fire time, when it can tell one.
+  defp next_fire_ms(sched) do
+    mod = schedules_mod()
+
+    if function_exported?(mod, :next_fire_ms, 1) do
+      try do
+        mod.next_fire_ms(sched)
+      rescue
+        _ -> nil
+      end
+    end
+  end
 
   defp put_present(params, _key, nil), do: params
   defp put_present(params, _key, ""), do: params

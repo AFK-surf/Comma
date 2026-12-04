@@ -1,0 +1,110 @@
+// Comma's theme sample (Theme Studio) and the retint a browser applies to Comma's neutral tokens:
+// `oklch(from <hex> L' C' var(--comma-theme-h))` with, for a token of OKLCH lightness l (colors/oklch.ts),
+//   C' = c · 4l(1 − l)    L' = clamp(0, l + (clamp(Lmin, themeL, Lmax) − 0.5) · 4l(1 − l), 1)
+// worked out as CSS Color 4 does (OKLab → XYZ D65 → linear sRGB, each channel clipped), the same arithmetic as
+// scripts/oklch.mjs, which made the default values in tokens_made.pion.
+
+///|
+/// A theme sample: hue in degrees, peak chroma gain, sample lightness (0.5: every token's own).
+#derive(Eq, Debug)
+pub struct Theme {
+  h : Double
+  c : Double
+  l : Double
+}
+
+fn clamp01(v : Double) -> Double {
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn to_gamma(c : Double) -> Double {
+  let a = if c < 0.0 { -c } else { c }
+  if a > 0.0031308 {
+    let g = 1.055 * a.pow(1.0 / 2.4) - 0.055
+    if c < 0.0 { -g } else { g }
+  } else {
+    12.92 * c
+  }
+}
+
+fn to_linear(c : Double) -> Double {
+  let a = if c < 0.0 { -c } else { c }
+  if a <= 0.04045 {
+    c / 12.92
+  } else {
+    let g = ((a + 0.055) / 1.055).pow(2.4)
+    if c < 0.0 { -g } else { g }
+  }
+}
+
+fn channel(v : Double) -> Int64 {
+  (clamp01(to_gamma(v)) * 255.0).round().to_int64()
+}
+
+///|
+/// OKLCH (l 0..1, c, h degrees) as 0xRRGGBB00 (no alpha), each channel clipped to sRGB.
+pub fn oklch_rgb(l : Double, c : Double, h : Double) -> Int64 {
+  let rad = h * 3.141592653589793 / 180.0
+  let a = c * rad.cos()
+  let b = c * rad.sin()
+  let l1 = l + 0.3963377773761749 * a + 0.2158037573099136 * b
+  let m1 = l - 0.1055613458156586 * a - 0.0638541728258133 * b
+  let s1 = l - 0.0894841775298119 * a - 1.2914855480194092 * b
+  let lc = l1 * l1 * l1
+  let mc = m1 * m1 * m1
+  let sc = s1 * s1 * s1
+  let x = 1.2268798758459243 * lc - 0.5578149944602171 * mc + 0.2813910456659647 * sc
+  let y = -0.0405757452148008 * lc + 1.112286803280317 * mc - 0.0717110580655164 * sc
+  let z = -0.0763729366746601 * lc - 0.4214933324022432 * mc + 1.5869240198367816 * sc
+  let r = 12831.0 / 3959.0 * x - 329.0 / 214.0 * y - 1974.0 / 3959.0 * z
+  let g = -851781.0 / 878810.0 * x + 1648619.0 / 878810.0 * y + 36519.0 / 878810.0 * z
+  let bl = 705.0 / 12673.0 * x - 2585.0 / 12673.0 * y + 705.0 / 667.0 * z
+  (channel(r) << 24) | (channel(g) << 16) | (channel(bl) << 8)
+}
+
+///|
+/// The OKLCH (l, c, h degrees) of a 0xRRGGBBAA colour (its alpha left aside).
+pub fn rgb_oklch(rgba : Int64) -> (Double, Double, Double) {
+  let ch = fn(shift : Int) -> Double { to_linear(((rgba >> shift) & 0xFFL).to_double() / 255.0) }
+  let r = ch(24)
+  let g = ch(16)
+  let b = ch(8)
+  let x = 506752.0 / 1228815.0 * r + 87881.0 / 245763.0 * g + 12673.0 / 70218.0 * b
+  let y = 87098.0 / 409605.0 * r + 175762.0 / 245763.0 * g + 12673.0 / 175545.0 * b
+  let z = 7918.0 / 409605.0 * r + 87881.0 / 737289.0 * g + 1001167.0 / 1053270.0 * b
+  let l1 = (0.819022437996703 * x + 0.3619062600528904 * y - 0.1288737815209879 * z).cbrt()
+  let m1 = (0.0329836539323885 * x + 0.9292868615863434 * y + 0.0361446663506424 * z).cbrt()
+  let s1 = (0.0481771893596242 * x + 0.2642395317527308 * y + 0.6335478284694309 * z).cbrt()
+  let ll = 0.210454268309314 * l1 + 0.7936177747023054 * m1 - 0.0040720430116193 * s1
+  let aa = 1.9779985324311684 * l1 - 2.42859224204858 * m1 + 0.450593709617411 * s1
+  let bb = 0.0259040424655478 * l1 + 0.7827717124575296 * m1 - 0.8086757549230774 * s1
+  let mut h = bb.atan2(aa) * 180.0 / 3.141592653589793
+  if h < 0.0 {
+    h = h + 360.0
+  }
+  (ll, (aa * aa + bb * bb).sqrt(), h)
+}
+
+///|
+/// A neutral token (`hex`, 0xRRGGBBAA, of OKLCH lightness `l0`) as theme sample `t` draws it.
+pub fn retint(t : Theme, hex : Int64, l0 : Double) -> Int64 {
+  let env = 4.0 * l0 * (1.0 - l0)
+  let tl = if t.l < theme_lightness_min {
+    theme_lightness_min
+  } else if t.l > theme_lightness_max {
+    theme_lightness_max
+  } else {
+    t.l
+  }
+  let l = clamp01(l0 + (tl - theme_lightness_neutral) * env)
+  oklch_rgb(l, t.c * env, t.h) | (hex & 0xFFL)
+}
+
+///|
+/// A theme sample taken from a colour the person picks (Theme Studio's swatch): its hue, its chroma as a peak gain,
+/// its lightness clamped to Comma's range.
+pub fn theme_from(rgba : Int64) -> Theme {
+  let (l, c, h) = rgb_oklch(rgba)
+  let env = 4.0 * l * (1.0 - l)
+  Theme::{ h, c: if env < 0.0000001 { 0.0 } else { c / env }, l }
+}

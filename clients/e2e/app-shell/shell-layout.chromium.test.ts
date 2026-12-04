@@ -637,6 +637,9 @@ test("app shell supports routed content and sidebar interactions", async ({ page
       })
     );
   });
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
 
   await expect(page.getByRole("complementary", { name: "App sidebar" })).toBeVisible();
@@ -2126,6 +2129,10 @@ test("a Worker transcript preserves reading position and mounted message heights
 }) => {
   // Expanding the render window legitimately grows scrollHeight. Existing
   // messages must retain their height, and that growth must not move the reader.
+  // The Home with a Tasks rail holds the reported path's Task card.
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
 
   // The reported path: Home's Task card, not a direct URL — it leaves the
@@ -2323,6 +2330,9 @@ for (const reducedMotion of [true]) {
 test("the task route composer is the same input as the Comma assistant's", async ({
   page,
 }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
   const home = page.getByTestId("home-responsive-layout");
   await expect(home.locator(".comma-chat-composer")).toBeVisible();
@@ -2901,6 +2911,9 @@ test("Home Tasks board shows a Task waiting for review on arrival", async ({
 }) => {
   // This workspace's only Task waits for review: the board shows it in its
   // group without the reader picking a status.
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
 
   const tasksRail = page.getByTestId("home-tasks-rail");
@@ -4091,6 +4104,9 @@ test("Settings returns to the complete Home without committing the startup page"
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 800 });
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
   await expect
     .poll(async () => await app.stub().call("workspaceChatResponseStatuses"))
@@ -4322,6 +4338,9 @@ test("Home keeps Workspace recovery available when startup send resolves hidden"
 }) => {
   // The stub holds the Workspace chat request until the test releases it.
   await app.stub().call("setWorkspaceChatHidden", true);
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
   await expect
     .poll(async () => await app.stub().call("workspaceChatRequestCount"))
@@ -4414,6 +4433,9 @@ test("Home preserves focused draft selection across deferred Workspace and conve
 
 test("Home rails collapse by container width and fold in place", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 800 });
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
 
   const homeLayout = page.getByTestId("home-responsive-layout");
@@ -4670,6 +4692,9 @@ const railIsSettled = (rail: {
 
 test("Home rails never rest half eaten after a window resize", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
   await expect(page.getByTestId("home-responsive-layout")).toBeVisible();
   await expect(page.getByTestId("home-greet-rail")).toHaveCount(1);
@@ -4744,6 +4769,9 @@ const readRailAndShellHandleHitTest = (
 
 test("Home rails collapse and expand from their edge handles", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
 
   const homeLayout = page.getByTestId("home-responsive-layout");
@@ -4873,6 +4901,9 @@ test("collapsed Home rail handles do not share shell resize hit regions", async 
   page,
 }) => {
   await page.setViewportSize({ width: 1800, height: 1000 });
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
 
   const greetRail = page.getByTestId("home-greet-rail");
@@ -4920,6 +4951,9 @@ test("Home rail controls keep working when persistence is unavailable", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
 
   await page.evaluate(() => {
@@ -5010,6 +5044,9 @@ test("the Chat Sidebar folds Home's Routine rail, keeps Tasks, and does not sque
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 800 });
+  await page.addInitScript(() => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+  });
   await app.open(page, "/");
   const chatColumn = '[data-testid="comma-route-outlet"] .comma-chat-composer';
   await expect(page.locator(chatColumn)).toBeVisible();

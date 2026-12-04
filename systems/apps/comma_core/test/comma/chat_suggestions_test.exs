@@ -260,6 +260,35 @@ defmodule Comma.ChatSuggestionsTest do
       assert transcript == "user: 查一下今天部署状态\nassistant: staging 已发到最新 main。"
       refute transcript =~ "OrbStack"
     end
+
+    test "reads platform_message roles and skips [[comma-context]] and standalone milestones" do
+      messages = [
+        %{
+          "actor_type" => "system",
+          "platform_message" => %{
+            "provider" => "telegram",
+            "role" => "user",
+            "content" => [%{"type" => "text", "text" => "Check staging"}]
+          },
+          "content" => []
+        },
+        %{
+          "actor_type" => "user",
+          "content" => [%{"type" => "text", "text" => "[[comma-context]]\nhidden note"}]
+        },
+        %{
+          "actor_type" => "agent",
+          "content" => [%{"type" => "milestone", "text" => "Checked"}]
+        },
+        %{
+          "actor_type" => "agent",
+          "content" => [%{"type" => "text", "text" => "Staging is healthy."}]
+        }
+      ]
+
+      assert ChatSuggestions.recent_exchange(messages) ==
+               "user: Check staging\nassistant: Staging is healthy."
+    end
   end
 
   describe "generate_from_source/2" do
@@ -292,14 +321,121 @@ defmodule Comma.ChatSuggestionsTest do
     end
 
     test "answers with no suggestions before the Workspace has a Router agent" do
+      owner = self()
+
       assert [] =
                ChatSuggestions.generate_from_source(
                  %{
                    agent_id: nil,
                    billing_context: %{},
-                   messages: [%{"role" => "user", "content" => "q"}]
+                   status: :ready,
+                   target_message_id: "msg_a1",
+                   messages: [
+                     %{"role" => "user", "content" => "q"},
+                     %{"role" => "assistant", "content" => "a"}
+                   ]
                  },
-                 request_fun: fn _transcript, _source, _locale -> flunk("asked the model") end
+                 request_fun: fn _transcript, _source, _locale ->
+                   send(owner, :model_called)
+                   [%{"id" => "sug_1", "label" => "Sentinel", "prompt" => "Sentinel"}]
+                 end
+               )
+
+      refute_received :model_called
+    end
+
+    test "honors Salix status and strict message_id matching without calling the model" do
+      owner = self()
+      tenant_id = Ids.new_tenant_id()
+      agent_id = tenant_id |> Ids.new_group_id() |> Ids.new_agent_id()
+
+      base = %{
+        agent_id: agent_id,
+        billing_context: %{},
+        messages: [
+          %{"role" => "user", "content" => "question"},
+          %{"role" => "assistant", "content" => "answer"}
+        ]
+      }
+
+      sentinel = fn _transcript, _source, _locale ->
+        send(owner, :model_called)
+        [%{"id" => "sug_1", "label" => "Sentinel", "prompt" => "Sentinel"}]
+      end
+
+      # Deferred -> no model call.
+      assert [] =
+               ChatSuggestions.generate_from_source(
+                 Map.merge(base, %{status: :deferred, target_message_id: "msg_a1"}),
+                 message_id: "msg_a1",
+                 request_fun: sentinel
+               )
+
+      # Unchanged conditional revalidation -> no model call.
+      assert [] =
+               ChatSuggestions.generate_from_source(
+                 Map.merge(base, %{status: :unchanged, target_message_id: "msg_a1"}),
+                 message_id: "msg_a1",
+                 known_target_message_id: "msg_a1",
+                 request_fun: sentinel
+               )
+
+      # Ineligible target (nil) -> no model call.
+      assert [] =
+               ChatSuggestions.generate_from_source(
+                 Map.merge(base, %{status: :ready, target_message_id: nil}),
+                 request_fun: sentinel
+               )
+
+      # Stale message_id -> no model call.
+      assert [] =
+               ChatSuggestions.generate_from_source(
+                 Map.merge(base, %{status: :ready, target_message_id: "msg_a2"}),
+                 message_id: "msg_a1",
+                 request_fun: sentinel
+               )
+
+      refute_received :model_called
+
+      # Matching message_id -> calls model.
+      assert [%{"label" => "Sentinel"}] =
+               ChatSuggestions.generate_from_source(
+                 Map.merge(base, %{status: :ready, target_message_id: "msg_a2"}),
+                 message_id: "msg_a2",
+                 request_fun: sentinel
+               )
+
+      assert_received :model_called
+    end
+
+    test "distinguishes genuine empty suggestions (:ok) from model errors (:error)" do
+      tenant_id = Ids.new_tenant_id()
+      agent_id = tenant_id |> Ids.new_group_id() |> Ids.new_agent_id()
+
+      source = %{
+        agent_id: agent_id,
+        billing_context: %{},
+        status: :ready,
+        target_message_id: "msg_a1",
+        messages: [
+          %{"role" => "user", "content" => "question"},
+          %{"role" => "assistant", "content" => "answer"}
+        ]
+      }
+
+      assert {:ok, []} =
+               ChatSuggestions.generate_from_source_result(source,
+                 request_fun: fn _transcript, _source, _locale -> {:ok, []} end
+               )
+
+      assert {:error, :provider_timeout} =
+               ChatSuggestions.generate_from_source_result(source,
+                 request_fun: fn _transcript, _source, _locale -> {:error, :provider_timeout} end
+               )
+
+      assert {:error, _} =
+               ChatSuggestions.generate_from_source_result(source,
+                 request_fun: fn _transcript, _source, _locale -> raise "boom" end
                )
     end
   end

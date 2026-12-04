@@ -1,23 +1,24 @@
 defmodule SalixAgent.FollowupReplyGuard do
   @moduledoc """
-  Holds a Router's first outbound reply when a follow-up from the same
-  conversation or thread arrived while the model was generating that reply.
+  Holds a Router's outbound reply to a person when a follow-up from that
+  person's conversation or thread arrived while the model was generating it.
 
-  While an open activation has not yet sent a reply or handed work to a Task,
-  `VerifiedKernel.Session.Query.Materialize.materializeBatch` merges new wakeable
-  messages of the same `originThread` into the current activation at the next
-  round boundary. A message that arrives while the model call itself is in
-  flight is not yet in the prompt the model answered, so executing its send or
-  `end_turn` immediately would emit a partial first reply and start a second
-  activation for the follow-up.
+  `VerifiedKernel.Session.Query.Materialize.materializeBatch` merges every
+  queued message into the current activation at the next round boundary. A
+  message that arrives while the model call itself is in flight is not yet in
+  the prompt the model answered, so executing its send or `end_turn`
+  immediately would emit a partial first reply before the model reads the
+  follow-up.
 
-  When `active_unanswered_thread/1` names the open activation's thread and an
-  unacked wakeable human message in `input_queue` shares that thread, this guard
-  turns any outbound send call or `end_turn` (except a standalone `blocked`
-  without `reply`) in the model response into `queued_followup` guidance.
-  Non-sending calls in the same response still run, nothing is sent externally,
-  and the next round materializes the follow-up so the model sends one combined
-  answer.
+  The guard works per entry of the activation source ledger: an entry is held
+  while it is open and an unacked wakeable human message in `input_queue` comes
+  from the same thread. A send the kernel would let answer a held entry (query
+  `send_resolves`, the match that resolves the entry), a Task that names a held
+  entry's source (or names none), and an `end_turn` that would settle (except a
+  standalone `blocked` without `reply`) become `queued_followup` guidance. Sends
+  to other people of the activation still run, nothing reaches a held person,
+  and the next round materializes the follow-up so the model sends that person
+  one combined answer.
   """
 
   require SalixAgent.InternalSession
@@ -48,9 +49,8 @@ defmodule SalixAgent.FollowupReplyGuard do
   def guard(response, session, role, phase) when InternalSession.is_session(session) do
     with true <- role in ["router", :router] and phase == :clean,
          {:ok, calls, put} when calls != [] <- calls(response),
-         thread when is_list(thread) <- InternalSession.active_unanswered_thread(session),
-         true <- queued_same_thread?(session, thread),
-         {guarded, true} <- guard_calls(calls) do
+         held when held != [] <- held_entries(session),
+         {guarded, true} <- guard_calls(calls, {session, held}) do
       put.(guarded)
     else
       _ -> response
@@ -70,27 +70,37 @@ defmodule SalixAgent.FollowupReplyGuard do
 
   def model_calls(_calls), do: nil
 
-  defp queued_same_thread?(session, thread) do
+  # The open person entries a queued, not yet materialized follow-up from the
+  # same thread waits behind.
+  defp held_entries(session) do
+    threads =
+      session
+      |> InternalSession.unacked_queue_items()
+      |> List.wrap()
+      |> Enum.filter(&wakeable_human_item?/1)
+      |> Enum.map(&InternalSession.origin_thread(origin_of(&1)))
+      |> Enum.reject(&is_nil/1)
+      |> MapSet.new()
+
     session
-    |> InternalSession.unacked_queue_items()
-    |> List.wrap()
-    |> Enum.any?(fn item ->
-      wakeable_human_item?(item) and
-        InternalSession.origin_thread(origin_of(item)) == thread
+    |> SalixAgent.ProviderReplyObligation.pending()
+    |> Enum.filter(fn entry ->
+      entry["kind"] != "task_card" and is_map(entry["trusted_origin"]) and
+        MapSet.member?(threads, InternalSession.origin_thread(entry["trusted_origin"]))
     end)
   end
 
-  defp guard_calls([call]) do
-    if intercept_end_turn?(call) or intercept_reaching?(call) do
+  defp guard_calls([call], held) do
+    if intercept_end_turn?(call) or intercept_reaching?(call, held) do
       {[refusal(call)], true}
     else
       {[call], false}
     end
   end
 
-  defp guard_calls(calls) do
+  defp guard_calls(calls, held) do
     Enum.map_reduce(calls, false, fn call, changed? ->
-      if intercept_reaching?(call) do
+      if intercept_reaching?(call, held) do
         {refusal(call), true}
       else
         {call, changed?}
@@ -108,18 +118,43 @@ defmodule SalixAgent.FollowupReplyGuard do
 
   defp intercept_end_turn?(_call), do: false
 
-  defp intercept_reaching?(call) when is_map(call) do
+  defp intercept_reaching?(call, held) when is_map(call) do
     if is_nil(field(call, :guidance_reason)) do
       name = field(call, :name)
       args = decode_args(field(call, :args))
-      target = if name == "call", do: field(args, :tool), else: name
-      reaching_tool?(target)
+
+      {target, params} =
+        if name == "call",
+          do: {field(args, :tool), decode_args(field(args, :params))},
+          else: {name, args}
+
+      reaching_tool?(target) and reaches_held?(target, params, held)
     else
       false
     end
   end
 
-  defp intercept_reaching?(_call), do: false
+  defp intercept_reaching?(_call, _held), do: false
+
+  # A Task holds when it names a held person's source, or names none.
+  defp reaches_held?("im_api.internal.task.create", params, {_session, held}) do
+    case field(params, :source_message_id) do
+      source when is_binary(source) and source != "" ->
+        Enum.any?(held, &(source in List.wrap(&1["source_message_ids"])))
+
+      _ ->
+        true
+    end
+  end
+
+  # A send holds when the kernel would let it answer a held person's entry:
+  # the same match that resolves the entry once the send succeeds.
+  defp reaches_held?(target, params, {session, held}) do
+    case InternalSession.query(session, :send_resolves, {target, params}) do
+      key when is_binary(key) -> Enum.any?(held, &(&1["key"] == key))
+      _ -> false
+    end
+  end
 
   defp reaching_tool?(name)
        when name in ["im_api.internal.send_message", "im_api.internal.task.create"],
